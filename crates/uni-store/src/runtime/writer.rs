@@ -306,8 +306,21 @@ fn refresh_touched_embed_targets(
     }
 }
 
-#[derive(Clone, Debug)]
+/// The schemaless edge type ids among a transaction buffer's edges, each
+/// once. Their names become published when the transaction commits.
+fn schemaless_edge_types_of(tx_l0: &L0Buffer) -> Vec<u32> {
+    let mut ids: Vec<u32> = tx_l0
+        .edge_endpoints
+        .values()
+        .map(|(_, _, edge_type)| *edge_type)
+        .filter(|id| uni_common::core::edge_type::is_schemaless_edge_type(*id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
 
+#[derive(Clone, Debug)]
 pub struct WriterConfig {
     pub max_mutations: usize,
     /// Inert; kept so existing configurations still build.
@@ -1138,7 +1151,10 @@ impl Writer {
                 }
                 _ => continue,
             };
-            let id = self.schema_manager.get_or_assign_edge_type_id(&name);
+            // Replayed edges are committed: their names are published.
+            let id = self
+                .schema_manager
+                .get_or_assign_committed_edge_type_id(&name);
             if *edge_type != id {
                 *edge_type = id;
                 remapped += 1;
@@ -2228,6 +2244,7 @@ impl Writer {
 
         // 1. Write transaction mutations to WAL BEFORE merging into main L0
         // This ensures durability before visibility.
+        let mut commit_ticket = None;
         {
             let tx_l0 = tx_l0_arc.read();
             let main_l0_arc = self.l0_manager.get_current();
@@ -2338,12 +2355,18 @@ impl Writer {
                         });
                     }
                 }
-                wal.append_commit(pending)?;
+                commit_ticket = Some((Arc::clone(wal), wal.append_commit(pending)?));
             }
         }
 
-        // 2. Flush WAL to durable storage - THIS IS THE COMMIT POINT
-        let wal_lsn = self.flush_wal().await?;
+        // 2. Flush WAL to durable storage - THIS IS THE COMMIT POINT. The
+        // answer is this commit's own (`flush_commit`): if the flush fails its
+        // mutations are dropped from the WAL buffer, so a later flush cannot
+        // make durable a commit this call reports as failed (#366).
+        let wal_lsn = match commit_ticket {
+            Some((wal, ticket)) => wal.flush_commit(ticket).await?,
+            None => self.flush_wal().await?,
+        };
 
         // Crash-recovery seam: the WAL is durable but main L0 has NOT merged.
         // A crash here must RECOVER the transaction on replay (it is committed),
@@ -2365,7 +2388,7 @@ impl Writer {
         }
 
         // 3. Merge into main L0 and make visible
-        let version = {
+        let (version, committed_edge_types) = {
             // Write-lock the tx buffer: `merge_take` moves its property maps
             // into main L0 instead of cloning them. The commit consumes the
             // transaction, so the drained maps are never observed afterwards;
@@ -2394,8 +2417,13 @@ impl Writer {
             self.mirror_edges_into_adjacency(&tx_l0, &main_l0, main_l0.current_version);
             // This commit's version: read under the buffer's write lock, so no
             // other commit (or bulk-version reservation) interleaves.
-            main_l0.current_version
+            (main_l0.current_version, schemaless_edge_types_of(&tx_l0))
         };
+        // Edges of these types are committed now, so their names are no
+        // longer provisional and the commit's catalog save writes them. Done
+        // outside the buffer locks: the schema lock is never taken under them.
+        self.schema_manager
+            .publish_schemaless_edge_types(&committed_edge_types);
         // Commit order is fixed here, under `flush_lock`: the announcement
         // order follows it whatever the post-commit work does.
         // The ticket carries the commit's WAL LSN: releasing it raises the
@@ -5334,6 +5362,10 @@ impl Writer {
             let version = l0.read().current_version;
             self.adjacency_manager
                 .insert_edge(src_vid, dst_vid, eid, edge_type, version);
+            // A write to main L0 is committed as it lands, so its schemaless
+            // type is published here; a transaction's are at its commit.
+            self.schema_manager
+                .publish_schemaless_edge_types(&[edge_type]);
         }
 
         metrics::counter!("uni_l0_buffer_mutations_total").increment(1);

@@ -1333,21 +1333,26 @@ impl L0Buffer {
         self.current_version += 1;
         let now = now_nanos();
 
-        if !skip_wal && let Some(wal) = &mut self.wal {
-            wal.append(Mutation::InsertEdge {
-                src_vid,
-                dst_vid,
-                edge_type,
-                eid,
-                version: self.current_version,
-                properties: properties.clone(),
-                edge_type_name: edge_type_name.clone(),
-                created_at: Some(now),
-                updated_at: Some(now),
-            })?;
-        }
+        // Logged only once applied: `apply_edge_insertion` refuses an edge to
+        // a deleted endpoint, and a refused edge appended first would reach
+        // the next segment and replay, although this call reports failure.
+        let wal_record = (!skip_wal && self.wal.is_some()).then(|| Mutation::InsertEdge {
+            src_vid,
+            dst_vid,
+            edge_type,
+            eid,
+            version: self.current_version,
+            properties: properties.clone(),
+            edge_type_name: edge_type_name.clone(),
+            created_at: Some(now),
+            updated_at: Some(now),
+        });
 
         self.apply_edge_insertion(src_vid, dst_vid, edge_type, eid, properties)?;
+
+        if let (Some(record), Some(wal)) = (wal_record, &self.wal) {
+            wal.append(record)?;
+        }
 
         // Store edge type name in metadata if provided
         let type_name_size = if let Some(ref name) = edge_type_name {
@@ -2989,6 +2994,41 @@ mod tests {
             "now_nanos() returned {}, expected < 4.1e18",
             now
         );
+    }
+}
+
+#[cfg(test)]
+mod wal_append_regressions {
+    use super::*;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+
+    /// An edge insert refused for a deleted endpoint reports failure, so it
+    /// must not be logged: a plain append is requeued on a failed flush and
+    /// replayed on recovery as though it had been applied.
+    #[tokio::test]
+    async fn refused_edge_insert_is_not_logged() -> anyhow::Result<()> {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let wal = Arc::new(WriteAheadLog::new(store, Path::from("wal")));
+        let mut l0 = L0Buffer::new(0, Some(Arc::clone(&wal)));
+        let (a, b) = (Vid::new(1), Vid::new(2));
+        l0.insert_vertex(a, Default::default());
+        l0.insert_vertex(b, Default::default());
+        l0.delete_vertex(b)?;
+        let refused = l0.insert_edge(a, b, 1, Eid::new(3), Default::default(), None);
+        assert!(refused.is_err(), "an edge to a deleted endpoint is refused");
+        wal.flush().await?;
+        let logged_edges = wal
+            .replay()
+            .await?
+            .iter()
+            .filter(|m| matches!(m, Mutation::InsertEdge { .. }))
+            .count();
+        assert_eq!(
+            logged_edges, 0,
+            "a refused edge insert must not reach the WAL"
+        );
+        Ok(())
     }
 }
 

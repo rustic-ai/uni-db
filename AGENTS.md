@@ -109,6 +109,12 @@
   units are never waited for and make no table busy. Commits made outside one are loose.
   A unit's guard must travel with whatever finalizes it (a bulk re-drive's included), so
   a dropped future closes the unit.
+- **A failed commit has no effect; only plain appends are requeued.** A WAL
+  flush failure (serialize, put, fsync) drops every commit span it carried
+  (`reject_unflushed`) and puts back only plain `append`s, which are already in
+  main L0. A commit's durability is `WriteAheadLog::flush_commit(ticket)`, its
+  own answer; never restore a failed batch wholesale, and log an L0 mutation
+  only after it has applied.
 - **A commit no WAL holds must not be lost by a rollback at open.** Use
   `open_unit_keeping` for it (bulk), or make the recovery that completes it record it.
 
@@ -254,6 +260,29 @@ from each phase for deeper context.
   ordering is the only recovery lever. This is deliberately the
   opposite of the index path's order, which is how an index can end
   up recorded `Online` with no artifact on disk.
+- **DDL is built on a draft and published only after storage widening
+  and save succeed.** Every DDL entry point (`SchemaBuilder::apply`,
+  `load_schema`, the `uni.schema.*` procedures, the Cypher DDL executor)
+  goes through `SchemaManager::transact`: its closure mutates a
+  `SchemaDraft`, `widen` gets the draft's `SchemaChangeSet`, the draft
+  is saved (CAS), and only then replaces the live catalog. An `Err`
+  anywhere leaves the live catalog and `schema_version` untouched, so a
+  later commit's `save_if_dirty` cannot persist half a DDL (#366 K1).
+  Validation runs on the draft before any label table is written: a new
+  label's backfill runs only after its catalog save, so a refused or
+  crashed declaration leaves no orphan `vertices_{label}` table for a later
+  declaration to misread ("expected Int64 but found LargeBinary").
+  Never mutate the live catalog and then fail; the direct
+  `SchemaManager` mutators are for non-DDL bookkeeping (index build
+  status, schemaless interning, conformance) and the fork overlay path.
+  A fork's merged view (`with_overlay`) refuses both `transact` and
+  `save`: it shares primary's catalog path, and saving it wrote the
+  fork's view over primary's catalog file (Cypher DDL and index DDL on
+  a forked session did exactly that). The executor refuses index DDL on
+  a forked session up front. Index creation is DDL too:
+  `IndexManager::record_index` transacts a new definition, and applies
+  in place only a build-status update of an index the catalog already
+  records (the flush records those, and must not take the DDL order).
 - **Fork-local index files live under the fork's branch.** Drop
   and `drop_fork_cascade` clean them up automatically — never
   special-case index file deletion in the fork drop path.
@@ -281,12 +310,30 @@ from each phase for deeper context.
   unbranched at fork creation made the fork read primary's live table
   (post-fork primary edges leaked in) and branch it at primary's
   current version on the fork's first write.
+- **A label primary declares after a fork was created is migrated at
+  the fork's next open.** The fork's rows of it were written schemalessly
+  into its branch of the main table; once the merged schema declares it,
+  reads go to the label table, which the fork has not branched. A
+  writable open backfills the fork's own branch of each such label table
+  (`migrate_post_fork_labels`, labels with `created_at` at or after the
+  fork's and no fork branch); a read-only view, which cannot write, drops
+  them from its never-saved merged schema and reads them as schemaless
+  (`read_post_fork_labels_schemaless`). Never read such a label through an
+  unbranched label table on a fork.
 - **A reopened fork resumes its version floor from its own snapshot.**
   `UniInner::at_fork` starts the fork writer at
   `max(fork_point_version_hwm, fork_latest.version_high_water_mark + 1)`.
   Starting at the fork point alone let a reopened fork stamp a write at or
   below a version it had already flushed, so a delete or update of a
   fork-flushed row lost to the older row (declared and schemaless alike).
+- **A schemaless edge type name is provisional until committed.** The
+  per-row write path interns it into the shared registry (the id is shared
+  at once, so concurrent writers converge), but it is listed and saved only
+  once an edge of its type is committed: a commit's merge, a main-L0 write,
+  WAL replay and `with_overlay` publish it. Never delete a name on
+  rollback (another open transaction may hold its id), and use
+  `SchemalessEdgeTypeRegistry::all_names` where a type a running
+  transaction may still commit must be covered (fork dataset candidates).
 - **A fork's writer gets the Xervo runtime, as primary's does.**
   `UniInner::at_fork` calls `set_xervo_runtime` on the fork writer before
   its WAL replay. Without it, fork writes to an auto-embedded label fail

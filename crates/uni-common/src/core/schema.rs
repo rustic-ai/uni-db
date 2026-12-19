@@ -15,7 +15,7 @@ use object_store::path::Path as ObjectStorePath;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 mod index_types;
@@ -1045,12 +1045,63 @@ pub struct Constraint {
 /// Edge types not defined in the schema are assigned IDs at runtime with
 /// bit 31 set (see [`crate::core::edge_type`]). This registry maintains
 /// the name-to-ID and ID-to-name mappings for those types.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// # Provisional names
+///
+/// A name is interned on the per-row write path, before the writing
+/// transaction has committed, and its id is shared at once: a concurrent
+/// transaction writing the same type resolves the same id, so the two
+/// converge. Such a name is *provisional* until an edge of its type lands in
+/// the committed store (a transaction's commit merges it, a write outside a
+/// transaction applies it, WAL replay or a fork overlay restores it), when it
+/// is *published* ([`Self::publish`]). A provisional name is never saved and
+/// is not listed by [`Self::names`]; it keeps its id in memory, so a
+/// transaction that still holds the id commits under it. A rolled-back
+/// transaction's names therefore stay provisional and leave no trace in the
+/// catalog. They are not deleted: another open transaction may hold the same
+/// id, and deleting the name would orphan its edges (#366 K1).
+#[derive(Clone, Debug, Deserialize)]
 pub struct SchemalessEdgeTypeRegistry {
     name_to_id: HashMap<String, u32>,
     id_to_name: HashMap<u32, String>,
     /// Next local ID to assign (0 is reserved for invalid).
     next_local_id: u32,
+    /// Ids of names no committed edge uses yet; see the type docs. In memory
+    /// only: a loaded catalog holds published names alone.
+    #[serde(skip)]
+    provisional: std::collections::HashSet<u32>,
+}
+
+/// The saved form of a [`SchemalessEdgeTypeRegistry`]: its published names.
+#[derive(Serialize)]
+struct SavedSchemalessEdgeTypeRegistry<'a> {
+    name_to_id: HashMap<&'a str, u32>,
+    id_to_name: HashMap<u32, &'a str>,
+    next_local_id: u32,
+}
+
+impl Serialize for SchemalessEdgeTypeRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let published = |id: &u32| !self.provisional.contains(id);
+        SavedSchemalessEdgeTypeRegistry {
+            name_to_id: self
+                .name_to_id
+                .iter()
+                .filter(|(_, id)| published(id))
+                .map(|(name, id)| (name.as_str(), *id))
+                .collect(),
+            id_to_name: self
+                .id_to_name
+                .iter()
+                .filter(|(id, _)| published(id))
+                .map(|(id, name)| (*id, name.as_str()))
+                .collect(),
+            // Ids are never reused, so the counter keeps a provisional id's
+            // slot even though its name is not saved.
+            next_local_id: self.next_local_id,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl SchemalessEdgeTypeRegistry {
@@ -1059,10 +1110,14 @@ impl SchemalessEdgeTypeRegistry {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             next_local_id: 1,
+            provisional: std::collections::HashSet::new(),
         }
     }
 
     /// Returns the schemaless ID for `type_name`, assigning a new one if needed.
+    ///
+    /// A newly assigned name is provisional until [`Self::publish`]; see the
+    /// type docs.
     pub fn get_or_assign_id(&mut self, type_name: &str) -> u32 {
         if let Some(&id) = self.name_to_id.get(type_name) {
             return id;
@@ -1073,8 +1128,20 @@ impl SchemalessEdgeTypeRegistry {
 
         self.name_to_id.insert(type_name.to_string(), id);
         self.id_to_name.insert(id, type_name.to_string());
+        self.provisional.insert(id);
 
         id
+    }
+
+    /// Marks `type_id` published: an edge of its type is in the committed
+    /// store. Returns `true` when it was provisional.
+    pub fn publish(&mut self, type_id: u32) -> bool {
+        self.provisional.remove(&type_id)
+    }
+
+    /// Whether `type_id` names a provisional (not yet committed) type.
+    pub fn is_provisional(&self, type_id: u32) -> bool {
+        self.provisional.contains(&type_id)
     }
 
     /// Looks up the edge type name for a schemaless ID.
@@ -1105,8 +1172,21 @@ impl SchemalessEdgeTypeRegistry {
         self.id_to_name.keys().copied().collect()
     }
 
-    /// Returns every registered schemaless type name, in no particular order.
+    /// Returns every published schemaless type name, in no particular order.
+    ///
+    /// Provisional names are left out: no committed edge has their type.
     pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.name_to_id
+            .iter()
+            .filter(|(_, id)| !self.provisional.contains(id))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Returns every interned schemaless type name, provisional ones included.
+    ///
+    /// For callers that must cover a type a running transaction may commit
+    /// later, such as the datasets a new fork branches.
+    pub fn all_names(&self) -> impl Iterator<Item = &str> {
         self.name_to_id.keys().map(String::as_str)
     }
 
@@ -1509,6 +1589,28 @@ impl Schema {
         id
     }
 
+    /// Publishes the schemaless edge types among `type_ids`: edges of theirs
+    /// are now in the committed store. Bumps the schema version when any was
+    /// provisional, so the next `save_if_dirty` writes the names. Declared
+    /// ids and unknown ids are ignored.
+    ///
+    /// Returns `true` when any id was published.
+    pub fn publish_schemaless_edge_types(
+        &mut self,
+        type_ids: impl IntoIterator<Item = u32>,
+    ) -> bool {
+        let mut changed = false;
+        for id in type_ids {
+            if is_schemaless_edge_type(id) {
+                changed |= self.schemaless_registry.publish(id);
+            }
+        }
+        if changed {
+            self.bump_version();
+        }
+        changed
+    }
+
     /// Read-only unified exact lookup: schema-defined edge type id, falling
     /// back to an already-assigned schemaless id.
     ///
@@ -1589,6 +1691,17 @@ pub struct SchemaManager {
     /// a transport error): it may have landed, and the next save that finds
     /// it stored swaps from it instead of taking it for another writer's.
     unconfirmed: std::sync::Mutex<Option<Vec<u8>>>,
+    /// Serializes [`SchemaManager::transact`]s: one DDL's draft, widening,
+    /// save and publish complete before the next DDL takes its base.
+    ddl_order: tokio::sync::Mutex<()>,
+    /// Set when the live catalog holds changes the store lacks although
+    /// `schema_version` says otherwise; see [`SchemaManager::transact`]. Set
+    /// and cleared only under `save_order`.
+    force_dirty: AtomicBool,
+    /// A fork's merged view ([`SchemaManager::with_overlay`]). It shares
+    /// primary's `path`, so it is never saved: fork schema changes persist
+    /// through the fork registry's overlay.
+    overlay: bool,
 }
 
 impl SchemaManager {
@@ -1665,6 +1778,9 @@ impl SchemaManager {
                     save_order: tokio::sync::Mutex::new(()),
                     publisher: std::sync::RwLock::new(None),
                     unconfirmed: std::sync::Mutex::new(None),
+                    ddl_order: tokio::sync::Mutex::new(()),
+                    force_dirty: AtomicBool::new(false),
+                    overlay: false,
                 })
             }
             Err(object_store::Error::NotFound { .. }) => Ok(Self {
@@ -1681,6 +1797,9 @@ impl SchemaManager {
                 save_order: tokio::sync::Mutex::new(()),
                 publisher: std::sync::RwLock::new(None),
                 unconfirmed: std::sync::Mutex::new(None),
+                ddl_order: tokio::sync::Mutex::new(()),
+                force_dirty: AtomicBool::new(false),
+                overlay: false,
             }),
             Err(e) => Err(anyhow::Error::from(e)),
         }
@@ -1723,13 +1842,8 @@ impl SchemaManager {
     }
 
     pub async fn save(&self) -> Result<()> {
-        if let Some(gate) = self.write_gate() {
-            gate.check()?;
-        }
-        let publisher = self.publisher.read().ok().and_then(|p| p.clone());
-        if let Some(publisher) = publisher {
-            publisher.before_save().await?;
-        }
+        self.refuse_overlay()?;
+        self.before_save().await?;
         let _ordered = self.save_order.lock().await;
         let (content, version) = {
             let schema_guard = acquire_read(&self.schema, "schema")?;
@@ -1738,9 +1852,51 @@ impl SchemaManager {
                 schema_guard.schema_version,
             )
         };
+        self.put_catalog(content).await?;
+        // Recorded only after the PUT succeeds, and it is the version that was
+        // actually serialized rather than the live one, so a concurrent bump
+        // between the two leaves the manager dirty instead of falsely clean.
+        self.persisted_version.store(version, Ordering::Release);
+        // The live catalog was read under `save_order`, which a transact's
+        // publish also holds, so whatever forced this save is now written.
+        self.force_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuses a write through a fork's merged view, which shares primary's
+    /// catalog path: saving it would replace primary's catalog with the
+    /// fork's view. Fork schema changes persist through the fork registry.
+    fn refuse_overlay(&self) -> Result<()> {
+        if self.overlay {
+            return Err(anyhow!(
+                "schema DDL is not supported on a forked session; use \
+                 Session::fork_schema() to add labels or edge types to a fork"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The write gate and the publisher, run before every save.
+    async fn before_save(&self) -> Result<()> {
+        if let Some(gate) = self.write_gate() {
+            gate.check()?;
+        }
+        let publisher = self.publisher.read().ok().and_then(|p| p.clone());
+        if let Some(publisher) = publisher {
+            publisher.before_save().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `content` as the catalog, compare-and-swap from the version this
+    /// handle last read or wrote. The caller holds `save_order`.
+    async fn put_catalog(&self, content: String) -> Result<()> {
         // Test-only seam (no-op without `fail/failpoints`): a save holding a
-        // serialized catalog that has not reached the store yet.
-        fail::fail_point!("schema::save::before-put");
+        // serialized catalog that has not reached the store yet. `return`
+        // fails the save as a store error would.
+        fail::fail_point!("schema::save::before-put", |_| Err(anyhow!(
+            "injected: catalog save failed before the put"
+        )));
         let mut expected = self
             .stored
             .lock()
@@ -1766,11 +1922,100 @@ impl SchemaManager {
             .stored
             .lock()
             .map_err(|_| anyhow::anyhow!("schema catalog state poisoned"))? = written;
-        // Recorded only after the PUT succeeds, and it is the version that was
-        // actually serialized rather than the live one, so a concurrent bump
-        // between the two leaves the manager dirty instead of falsely clean.
-        self.persisted_version.store(version, Ordering::Release);
         Ok(())
+    }
+
+    /// Builds a catalog change on a draft and publishes it only if every step
+    /// succeeds.
+    ///
+    /// The steps, in order:
+    /// 1. `build` runs on a private copy of the live catalog (a
+    ///    [`SchemaDraft`]). An `Err` ends the call; nothing has changed.
+    /// 2. When the draft differs from the live catalog, `widen` receives what
+    ///    it adds ([`SchemaChangeSet`]) and must give every added property its
+    ///    storage column. Storage first, catalog second: a column the catalog
+    ///    does not name is invisible, a named column storage lacks is a read
+    ///    failure.
+    /// 3. The draft is saved, compare-and-swap, as every catalog write is.
+    /// 4. The draft replaces the live catalog.
+    ///
+    /// Any `Err` before step 4 leaves the live catalog and its
+    /// `schema_version` exactly as they were, so no later commit's
+    /// `save_if_dirty` can persist half a DDL. A draft identical to the live
+    /// catalog is not saved again; the call still writes a catalog left dirty
+    /// by an earlier change, as every DDL's save did.
+    ///
+    /// # Concurrency
+    ///
+    /// Transacts are serialized (`ddl_order`): DDL is rare, and a second
+    /// DDL's draft must be taken from the first's published result, or its
+    /// widening is computed against a stale base. Synchronous mutators outside
+    /// DDL (schemaless edge-type interning on the write path, index build
+    /// bookkeeping) are not serialized with it. When one changed the live
+    /// catalog after the draft was taken, `build` runs again on the current
+    /// catalog at publish time, so neither change is lost, and the catalog is
+    /// marked dirty for the next save to write both. `build` must therefore be
+    /// repeatable (`FnMut`) and free of side effects. If that second run
+    /// fails, the live catalog keeps the concurrent change, the next save
+    /// overwrites the saved draft, and the call returns the error.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `build`, `widen` or the save. Refused for a fork's
+    /// merged view, which shares primary's catalog path: fork schema changes
+    /// go through `Session::fork_schema()`.
+    pub async fn transact<R, B, W, Fut>(&self, mut build: B, widen: W) -> Result<R>
+    where
+        B: FnMut(&mut SchemaDraft<'_>) -> Result<R>,
+        W: FnOnce(SchemaChangeSet) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.refuse_overlay()?;
+        let _ddl = self.ddl_order.lock().await;
+        let base = self.schema();
+        let mut next = (*base).clone();
+        let result = build(&mut SchemaDraft::new(&mut next))?;
+        if serde_json::to_value(&*base)? == serde_json::to_value(&next)? {
+            self.save_if_dirty().await?;
+            return Ok(result);
+        }
+        widen(SchemaChangeSet::between(&base, &next)).await?;
+        self.before_save().await?;
+        // Held through the publish: a plain `save` that ran between this put
+        // and the swap would write the pre-DDL catalog over the draft and then
+        // count the DDL as persisted.
+        let _ordered = self.save_order.lock().await;
+        let version = next.schema_version;
+        self.put_catalog(serde_json::to_string_pretty(&next)?)
+            .await?;
+        let mut live = acquire_write(&self.schema, "schema")?;
+        if Arc::ptr_eq(&live, &base) {
+            *live = Arc::new(next);
+            self.persisted_version.store(version, Ordering::Release);
+            return Ok(result);
+        }
+        // A synchronous mutator changed the live catalog after the draft was
+        // taken. Holding `base` keeps that catalog shared, so any such change
+        // replaced the `Arc` and is detected here. Rebuild on the current one.
+        let mut rebased = (**live).clone();
+        let result = match build(&mut SchemaDraft::new(&mut rebased)) {
+            Ok(result) => result,
+            Err(e) => {
+                // The store holds the draft, the live catalog does not: the
+                // next save must write the live one over it.
+                self.force_dirty.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        *live = Arc::new(rebased);
+        self.force_dirty.store(true, Ordering::Release);
+        Ok(result)
+    }
+
+    /// Runs `op` on the live catalog in place, for the synchronous mutators.
+    fn edit<R>(&self, op: impl FnOnce(&mut SchemaDraft<'_>) -> Result<R>) -> Result<R> {
+        let mut guard = acquire_write(&self.schema, "schema")?;
+        op(&mut SchemaDraft::new(Arc::make_mut(&mut *guard)))
     }
 
     /// One save attempt: `Ok(Ok(state))` written, `Ok(Err(state))` this
@@ -1871,7 +2116,9 @@ impl SchemaManager {
             let schema_guard = acquire_read(&self.schema, "schema")?;
             schema_guard.schema_version
         };
-        if live == self.persisted_version.load(Ordering::Acquire) {
+        if live == self.persisted_version.load(Ordering::Acquire)
+            && !self.force_dirty.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         self.save().await
@@ -2018,8 +2265,10 @@ impl SchemaManager {
             // registry. The id is assigned here, not restored: primary may
             // have handed the fork's original id to another name since, so
             // only the name is authoritative (WAL replay remaps by name too).
+            // They are committed fork data, so published.
             for name in &overlay.added_schemaless_edge_types {
-                merged.get_or_assign_edge_type_id(name);
+                let id = merged.get_or_assign_edge_type_id(name);
+                merged.publish_schemaless_edge_types([id]);
             }
             merged
         };
@@ -2045,6 +2294,9 @@ impl SchemaManager {
             save_order: tokio::sync::Mutex::new(()),
             publisher: std::sync::RwLock::new(None),
             unconfirmed: std::sync::Mutex::new(None),
+            ddl_order: tokio::sync::Mutex::new(()),
+            force_dirty: AtomicBool::new(false),
+            overlay: true,
         })
     }
 
@@ -2112,48 +2364,51 @@ impl SchemaManager {
         Ok(())
     }
 
+    /// Applies [`SchemaDraft::add_label`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_label`], or when the schema lock is poisoned.
     pub fn add_label(&self, name: &str) -> Result<u16> {
-        self.add_label_with_desc(name, None)
+        self.edit(|draft| draft.add_label(name))
     }
 
+    /// Applies [`SchemaDraft::add_label_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_label_with_desc`], or when the schema lock is poisoned.
     pub fn add_label_with_desc(&self, name: &str, description: Option<String>) -> Result<u16> {
-        Self::validate_schema_element_name("Label", name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        if schema.labels.contains_key(name) {
-            return Err(anyhow!("Label '{}' already exists", name));
-        }
-
-        let id = schema.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
-        if id >= VIRTUAL_LABEL_ID_START {
-            return Err(anyhow!(
-                "Native label space exhausted (next id {id:#x} would enter the \
-                 virtual range {VIRTUAL_LABEL_ID_START:#x}..{VIRTUAL_LABEL_ID_SENTINEL:#x} \
-                 reserved for catalog-resolved labels)"
-            ));
-        }
-        schema.labels.insert(
-            name.to_string(),
-            LabelMeta {
-                id,
-                created_at: Utc::now(),
-                state: SchemaElementState::Active,
-                description,
-            },
-        );
-        schema.bump_version();
-        Ok(id)
+        self.edit(|draft| draft.add_label_with_desc(name, description))
     }
 
+    /// Applies [`SchemaDraft::add_edge_type`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_edge_type`], or when the schema lock is poisoned.
     pub fn add_edge_type(
         &self,
         name: &str,
         src_labels: Vec<String>,
         dst_labels: Vec<String>,
     ) -> Result<u32> {
-        self.add_edge_type_with_desc(name, src_labels, dst_labels, None)
+        self.edit(|draft| draft.add_edge_type(name, src_labels, dst_labels))
     }
 
+    /// Applies [`SchemaDraft::add_edge_type_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_edge_type_with_desc`], or when the schema lock is poisoned.
     pub fn add_edge_type_with_desc(
         &self,
         name: &str,
@@ -2161,74 +2416,22 @@ impl SchemaManager {
         dst_labels: Vec<String>,
         description: Option<String>,
     ) -> Result<u32> {
-        Self::validate_schema_element_name("Edge type", name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        if schema.edge_types.contains_key(name) {
-            return Err(anyhow!("Edge type '{}' already exists", name));
-        }
-
-        let id = schema.edge_types.values().map(|t| t.id).max().unwrap_or(0) + 1;
-
-        // Stay in the schema-defined sub-range (bit 31 = 0, and below the
-        // virtual reservation `VIRTUAL_EDGE_TYPE_ID_START`) — same bound as
-        // `add_edge_type`, so the two entry points cannot disagree on the
-        // legal ceiling.
-        if id >= VIRTUAL_EDGE_TYPE_ID_START {
-            return Err(anyhow!(
-                "Native edge type space exhausted (next id {id:#x} would enter the \
-                 virtual range {VIRTUAL_EDGE_TYPE_ID_START:#x}..{VIRTUAL_EDGE_TYPE_ID_SENTINEL:#x} \
-                 reserved for catalog-resolved edge types)"
-            ));
-        }
-
-        // A new type's edges are all written under enforcement -- unless the
-        // name already labels schemaless edges, which were written unchecked
-        // and which the declared type reads by name.
-        let endpoint_conformance = if schema.schemaless_registry.id_by_name(name).is_some() {
-            EndpointConformance::Unverified
-        } else {
-            EndpointConformance::Enforced
-        };
-        schema.edge_types.insert(
-            name.to_string(),
-            EdgeTypeMeta {
-                id,
-                src_labels,
-                dst_labels,
-                state: SchemaElementState::Active,
-                description,
-                endpoint_conformance,
-            },
-        );
-        schema.bump_version();
-        Ok(id)
+        self.edit(|draft| draft.add_edge_type_with_desc(name, src_labels, dst_labels, description))
     }
 
-    /// Record what is known about `name`'s stored edges conforming to its
-    /// declared endpoints.
+    /// Applies [`SchemaDraft::set_endpoint_conformance`] to the live catalog in place.
     ///
-    /// Bumps the schema version so plans built under the previous state are
-    /// not reused.
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
     ///
     /// # Errors
-    /// When `name` is not a declared edge type, or the schema lock is poisoned.
+    /// As [`SchemaDraft::set_endpoint_conformance`], or when the schema lock is poisoned.
     pub fn set_endpoint_conformance(
         &self,
         name: &str,
         conformance: EndpointConformance,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let meta = schema
-            .edge_types
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Edge type '{}' not found", name))?;
-        if meta.endpoint_conformance != conformance {
-            meta.endpoint_conformance = conformance;
-            schema.bump_version();
-        }
-        Ok(())
+        self.edit(|draft| draft.set_endpoint_conformance(name, conformance))
     }
 
     /// Distrust every verification that started after `fork_created_at`.
@@ -2353,7 +2556,44 @@ impl SchemaManager {
         schema.get_or_assign_edge_type_id(type_name)
     }
 
-    /// Names of every schemaless (undeclared) edge type this schema has interned.
+    /// Publishes the schemaless edge types among `type_ids`; see
+    /// [`Schema::publish_schemaless_edge_types`]. Call it once edges of
+    /// those types are in the committed store.
+    ///
+    /// Read-lock fast path: almost every commit publishes nothing new.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn publish_schemaless_edge_types(&self, type_ids: &[u32]) {
+        {
+            let guard = acquire_read(&self.schema, "schema")
+                .expect("Schema lock poisoned - a thread panicked while holding it");
+            if !type_ids
+                .iter()
+                .any(|id| guard.schemaless_registry.is_provisional(*id))
+            {
+                return;
+            }
+        }
+        let mut guard = acquire_write(&self.schema, "schema")
+            .expect("Schema lock poisoned - a thread panicked while holding it");
+        Arc::make_mut(&mut *guard).publish_schemaless_edge_types(type_ids.iter().copied());
+    }
+
+    /// Interns `type_name` for an edge already in the committed store (WAL
+    /// replay), so the name is published at once.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn get_or_assign_committed_edge_type_id(&self, type_name: &str) -> u32 {
+        let id = self.get_or_assign_edge_type_id(type_name);
+        self.publish_schemaless_edge_types(&[id]);
+        id
+    }
+
+    /// Names of every published schemaless (undeclared) edge type: interned
+    /// and used by a committed edge. A rolled-back transaction's names are
+    /// not among them.
     ///
     /// # Panics
     /// Panics if the schema lock is poisoned.
@@ -2375,8 +2615,528 @@ impl SchemaManager {
         schema.edge_type_name_by_id_unified(type_id)
     }
 
+    /// Applies [`SchemaDraft::add_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_property`], or when the schema lock is poisoned.
     pub fn add_property(
         &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+    ) -> Result<()> {
+        self.edit(|draft| draft.add_property(label_or_type, prop_name, data_type, nullable))
+    }
+
+    /// Applies [`SchemaDraft::add_property_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_property_with_desc`], or when the schema lock is poisoned.
+    pub fn add_property_with_desc(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+        description: Option<String>,
+    ) -> Result<()> {
+        self.edit(|draft| {
+            draft.add_property_with_desc(label_or_type, prop_name, data_type, nullable, description)
+        })
+    }
+
+    /// Applies [`SchemaDraft::declare_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::declare_property`], or when the schema lock is poisoned.
+    pub fn declare_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+        description: Option<String>,
+    ) -> Result<bool> {
+        self.edit(|draft| {
+            draft.declare_property(label_or_type, prop_name, data_type, nullable, description)
+        })
+    }
+
+    /// Applies [`SchemaDraft::add_internal_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_internal_property`], or when the schema lock is poisoned.
+    pub fn add_internal_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+    ) -> Result<bool> {
+        self.edit(|draft| {
+            draft.add_internal_property(label_or_type, prop_name, data_type, nullable)
+        })
+    }
+
+    /// Applies [`SchemaDraft::add_generated_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_generated_property`], or when the schema lock is poisoned.
+    pub fn add_generated_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        expr: String,
+    ) -> Result<()> {
+        self.edit(|draft| draft.add_generated_property(label_or_type, prop_name, data_type, expr))
+    }
+
+    /// Applies [`SchemaDraft::set_label_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_label_description`], or when the schema lock is poisoned.
+    pub fn set_label_description(&self, name: &str, description: Option<String>) -> Result<()> {
+        self.edit(|draft| draft.set_label_description(name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_edge_type_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_edge_type_description`], or when the schema lock is poisoned.
+    pub fn set_edge_type_description(&self, name: &str, description: Option<String>) -> Result<()> {
+        self.edit(|draft| draft.set_edge_type_description(name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_property_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_property_description`], or when the schema lock is poisoned.
+    pub fn set_property_description(
+        &self,
+        entity: &str,
+        prop_name: &str,
+        description: Option<String>,
+    ) -> Result<()> {
+        self.edit(|draft| draft.set_property_description(entity, prop_name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_property_default`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_property_default`], or when the schema lock is poisoned.
+    pub fn set_property_default(
+        &self,
+        entity: &str,
+        prop_name: &str,
+        default: Option<crate::value::Value>,
+    ) -> Result<()> {
+        self.edit(|draft| draft.set_property_default(entity, prop_name, default))
+    }
+
+    /// Applies [`SchemaDraft::add_index`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_index`], or when the schema lock is poisoned.
+    pub fn add_index(&self, index_def: IndexDefinition) -> Result<()> {
+        self.edit(|draft| draft.add_index(index_def))
+    }
+
+    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
+        let schema = self.schema.read().expect("Schema lock poisoned");
+        schema.indexes.iter().find(|i| i.name() == name).cloned()
+    }
+
+    /// Applies [`SchemaDraft::update_index_metadata`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::update_index_metadata`], or when the schema lock is poisoned.
+    pub fn update_index_metadata(
+        &self,
+        index_name: &str,
+        f: impl FnOnce(&mut IndexMetadata),
+    ) -> Result<()> {
+        self.edit(|draft| draft.update_index_metadata(index_name, f))
+    }
+
+    /// Applies [`SchemaDraft::remove_index`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::remove_index`], or when the schema lock is poisoned.
+    pub fn remove_index(&self, name: &str) -> Result<()> {
+        self.edit(|draft| draft.remove_index(name))
+    }
+
+    /// Applies [`SchemaDraft::add_constraint`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_constraint`], or when the schema lock is poisoned.
+    pub fn add_constraint(&self, constraint: Constraint) -> Result<()> {
+        self.edit(|draft| draft.add_constraint(constraint))
+    }
+
+    /// Applies [`SchemaDraft::drop_constraint`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_constraint`], or when the schema lock is poisoned.
+    pub fn drop_constraint(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_constraint(name, if_exists))
+    }
+
+    /// Applies [`SchemaDraft::drop_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_property`], or when the schema lock is poisoned.
+    pub fn drop_property(&self, label_or_type: &str, prop_name: &str) -> Result<()> {
+        self.edit(|draft| draft.drop_property(label_or_type, prop_name))
+    }
+
+    /// Applies [`SchemaDraft::rename_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::rename_property`], or when the schema lock is poisoned.
+    pub fn rename_property(
+        &self,
+        label_or_type: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        self.edit(|draft| draft.rename_property(label_or_type, old_name, new_name))
+    }
+
+    /// Applies [`SchemaDraft::drop_label`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_label`], or when the schema lock is poisoned.
+    pub fn drop_label(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_label(name, if_exists))
+    }
+
+    /// Applies [`SchemaDraft::drop_edge_type`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_edge_type`], or when the schema lock is poisoned.
+    pub fn drop_edge_type(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_edge_type(name, if_exists))
+    }
+}
+
+/// A private copy of the catalog that one DDL is built on.
+///
+/// [`SchemaManager::transact`] hands a draft to the DDL's closure. Every
+/// mutator here changes only the draft; the live catalog changes when the
+/// whole DDL has succeeded, its storage has been widened and the catalog
+/// has been saved. A DDL that fails part-way therefore leaves no trace, live
+/// or on disk.
+#[derive(Debug)]
+pub struct SchemaDraft<'a> {
+    schema: &'a mut Schema,
+}
+
+/// What a draft adds over the catalog it was taken from.
+///
+/// Passed to the `widen` step of [`SchemaManager::transact`], which must give
+/// every added property a storage column before the catalog names it
+/// ("storage first, catalog second").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchemaChangeSet {
+    /// Labels the draft declares that the base catalog lacks.
+    pub added_labels: Vec<String>,
+    /// Edge types the draft declares that the base catalog lacks.
+    pub added_edge_types: Vec<String>,
+    /// `(entity, property, type)` for every property the draft declares that
+    /// the base catalog lacks, sorted.
+    pub added_properties: Vec<(String, String, DataType)>,
+}
+
+impl SchemaChangeSet {
+    /// The additions of `next` over `base`.
+    #[must_use]
+    pub fn between(base: &Schema, next: &Schema) -> Self {
+        let mut added_labels: Vec<String> = next
+            .labels
+            .keys()
+            .filter(|name| !base.labels.contains_key(*name))
+            .cloned()
+            .collect();
+        added_labels.sort();
+        let mut added_edge_types: Vec<String> = next
+            .edge_types
+            .keys()
+            .filter(|name| !base.edge_types.contains_key(*name))
+            .cloned()
+            .collect();
+        added_edge_types.sort();
+        let mut added_properties = Vec::new();
+        for (entity, props) in &next.properties {
+            let before = base.properties.get(entity);
+            for (name, meta) in props {
+                if !before.is_some_and(|b| b.contains_key(name)) {
+                    added_properties.push((entity.clone(), name.clone(), meta.r#type.clone()));
+                }
+            }
+        }
+        added_properties.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Self {
+            added_labels,
+            added_edge_types,
+            added_properties,
+        }
+    }
+
+    /// Whether the draft adds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_labels.is_empty()
+            && self.added_edge_types.is_empty()
+            && self.added_properties.is_empty()
+    }
+
+    /// Checks that storage was widened for every added property.
+    ///
+    /// For a DDL that widened storage itself before building its draft (under
+    /// the writer's declaration lock): `widened` holds the `(entity,
+    /// property)` pairs it widened. A property the draft adds that is not in
+    /// it would reach the catalog with no column behind it.
+    ///
+    /// # Errors
+    /// Names the first added property that `widened` does not cover.
+    pub fn ensure_widened<'w>(
+        &self,
+        widened: impl IntoIterator<Item = (&'w str, &'w str)>,
+    ) -> Result<()> {
+        let widened: std::collections::HashSet<(&str, &str)> = widened.into_iter().collect();
+        for (entity, name, _) in &self.added_properties {
+            if !widened.contains(&(entity.as_str(), name.as_str())) {
+                return Err(anyhow!(
+                    "internal: property '{name}' on '{entity}' would enter the catalog \
+                     before its storage column was added"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `widen` step of [`SchemaManager::transact`] for a change that adds no
+/// property: refuses a draft that does add one, since nothing widened storage
+/// for it.
+///
+/// # Errors
+/// When `changes` adds a property.
+pub async fn no_widening(changes: SchemaChangeSet) -> Result<()> {
+    changes.ensure_widened(std::iter::empty())
+}
+
+impl<'a> SchemaDraft<'a> {
+    /// A draft over `schema`, a copy the caller owns.
+    ///
+    /// The live catalog is reached only through [`SchemaManager::transact`];
+    /// a draft built here changes nothing but `schema`, for checking a change
+    /// on a scratch copy.
+    pub fn new(schema: &'a mut Schema) -> Self {
+        Self { schema }
+    }
+
+    /// The catalog as this draft currently holds it.
+    #[must_use]
+    pub fn schema(&self) -> &Schema {
+        self.schema
+    }
+
+    /// The index named `name`, as this draft holds it.
+    #[must_use]
+    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
+        self.schema
+            .indexes
+            .iter()
+            .find(|i| i.name() == name)
+            .cloned()
+    }
+
+    /// Delegates to [`Schema::get_or_assign_edge_type_id`].
+    pub fn get_or_assign_edge_type_id(&mut self, type_name: &str) -> u32 {
+        self.schema.get_or_assign_edge_type_id(type_name)
+    }
+
+    /// Replaces the whole draft with `schema` (loading a schema file).
+    pub fn replace(&mut self, schema: Schema) {
+        *self.schema = schema;
+    }
+
+    pub fn add_label(&mut self, name: &str) -> Result<u16> {
+        self.add_label_with_desc(name, None)
+    }
+
+    pub fn add_label_with_desc(&mut self, name: &str, description: Option<String>) -> Result<u16> {
+        SchemaManager::validate_schema_element_name("Label", name)?;
+        let schema = &mut *self.schema;
+        if schema.labels.contains_key(name) {
+            return Err(anyhow!("Label '{}' already exists", name));
+        }
+
+        let id = schema.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
+        if id >= VIRTUAL_LABEL_ID_START {
+            return Err(anyhow!(
+                "Native label space exhausted (next id {id:#x} would enter the \
+                 virtual range {VIRTUAL_LABEL_ID_START:#x}..{VIRTUAL_LABEL_ID_SENTINEL:#x} \
+                 reserved for catalog-resolved labels)"
+            ));
+        }
+        schema.labels.insert(
+            name.to_string(),
+            LabelMeta {
+                id,
+                created_at: Utc::now(),
+                state: SchemaElementState::Active,
+                description,
+            },
+        );
+        schema.bump_version();
+        Ok(id)
+    }
+
+    pub fn add_edge_type(
+        &mut self,
+        name: &str,
+        src_labels: Vec<String>,
+        dst_labels: Vec<String>,
+    ) -> Result<u32> {
+        self.add_edge_type_with_desc(name, src_labels, dst_labels, None)
+    }
+
+    pub fn add_edge_type_with_desc(
+        &mut self,
+        name: &str,
+        src_labels: Vec<String>,
+        dst_labels: Vec<String>,
+        description: Option<String>,
+    ) -> Result<u32> {
+        SchemaManager::validate_schema_element_name("Edge type", name)?;
+        let schema = &mut *self.schema;
+        if schema.edge_types.contains_key(name) {
+            return Err(anyhow!("Edge type '{}' already exists", name));
+        }
+
+        let id = schema.edge_types.values().map(|t| t.id).max().unwrap_or(0) + 1;
+
+        // Stay in the schema-defined sub-range (bit 31 = 0, and below the
+        // virtual reservation `VIRTUAL_EDGE_TYPE_ID_START`) — same bound as
+        // `add_edge_type`, so the two entry points cannot disagree on the
+        // legal ceiling.
+        if id >= VIRTUAL_EDGE_TYPE_ID_START {
+            return Err(anyhow!(
+                "Native edge type space exhausted (next id {id:#x} would enter the \
+                 virtual range {VIRTUAL_EDGE_TYPE_ID_START:#x}..{VIRTUAL_EDGE_TYPE_ID_SENTINEL:#x} \
+                 reserved for catalog-resolved edge types)"
+            ));
+        }
+
+        // A new type's edges are all written under enforcement -- unless the
+        // name already labels schemaless edges, which were written unchecked
+        // and which the declared type reads by name.
+        let endpoint_conformance = if schema.schemaless_registry.id_by_name(name).is_some() {
+            EndpointConformance::Unverified
+        } else {
+            EndpointConformance::Enforced
+        };
+        schema.edge_types.insert(
+            name.to_string(),
+            EdgeTypeMeta {
+                id,
+                src_labels,
+                dst_labels,
+                state: SchemaElementState::Active,
+                description,
+                endpoint_conformance,
+            },
+        );
+        schema.bump_version();
+        Ok(id)
+    }
+
+    /// Record what is known about `name`'s stored edges conforming to its
+    /// declared endpoints.
+    ///
+    /// Bumps the schema version so plans built under the previous state are
+    /// not reused.
+    ///
+    /// # Errors
+    /// When `name` is not a declared edge type, or the schema lock is poisoned.
+    pub fn set_endpoint_conformance(
+        &mut self,
+        name: &str,
+        conformance: EndpointConformance,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
+        let meta = schema
+            .edge_types
+            .get_mut(name)
+            .ok_or_else(|| anyhow!("Edge type '{}' not found", name))?;
+        if meta.endpoint_conformance != conformance {
+            meta.endpoint_conformance = conformance;
+            schema.bump_version();
+        }
+        Ok(())
+    }
+
+    pub fn add_property(
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2386,7 +3146,7 @@ impl SchemaManager {
     }
 
     pub fn add_property_with_desc(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2394,8 +3154,7 @@ impl SchemaManager {
         description: Option<String>,
     ) -> Result<()> {
         validate_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2445,7 +3204,7 @@ impl SchemaManager {
     /// historically string-matched to ignore benign re-adds), or when the property
     /// name is invalid.
     pub fn declare_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2453,8 +3212,7 @@ impl SchemaManager {
         description: Option<String>,
     ) -> Result<bool> {
         validate_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2506,15 +3264,14 @@ impl SchemaManager {
     /// so for concurrent callers exactly one observes `true` — letting callers gate
     /// expensive one-time work (e.g. the MUVERA backfill) on the winner.
     pub fn add_internal_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
         nullable: bool,
     ) -> Result<bool> {
         validate_reserved_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2549,7 +3306,7 @@ impl SchemaManager {
     }
 
     pub fn add_generated_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2558,8 +3315,7 @@ impl SchemaManager {
         // System-generated `_gen_*` columns bypass the underscore-prefix rule
         // but must still avoid storage-layer column-name collisions.
         validate_reserved_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2587,9 +3343,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn set_label_description(&self, name: &str, description: Option<String>) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn set_label_description(&mut self, name: &str, description: Option<String>) -> Result<()> {
+        let schema = &mut *self.schema;
         let meta = schema
             .labels
             .get_mut(name)
@@ -2598,9 +3353,12 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn set_edge_type_description(&self, name: &str, description: Option<String>) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn set_edge_type_description(
+        &mut self,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
         let meta = schema
             .edge_types
             .get_mut(name)
@@ -2610,13 +3368,12 @@ impl SchemaManager {
     }
 
     pub fn set_property_description(
-        &self,
+        &mut self,
         entity: &str,
         prop_name: &str,
         description: Option<String>,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let props = schema
             .properties
             .get_mut(entity)
@@ -2631,13 +3388,12 @@ impl SchemaManager {
     /// Set (or clear) the DDL `DEFAULT` of a declared property. `default`
     /// must already be in the property's declared form.
     pub fn set_property_default(
-        &self,
+        &mut self,
         entity: &str,
         prop_name: &str,
         default: Option<crate::value::Value>,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let props = schema
             .properties
             .get_mut(entity)
@@ -2658,9 +3414,8 @@ impl SchemaManager {
     /// without bloating `schema.indexes` and lets the rebuild epilogue inside
     /// every `IndexManager::create_*_index` re-record metadata updates without
     /// duplicating entries (issue rustic-ai/uni-db#63).
-    pub fn add_index(&self, mut index_def: IndexDefinition) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn add_index(&mut self, mut index_def: IndexDefinition) -> Result<()> {
+        let schema = &mut *self.schema;
         // A scalar index's key is chosen from its property's declared type
         // here, where every declaration path registers it. A new index on a
         // column type it cannot index is refused (#356). One already in the
@@ -2692,22 +3447,16 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
-        let schema = self.schema.read().expect("Schema lock poisoned");
-        schema.indexes.iter().find(|i| i.name() == name).cloned()
-    }
-
     /// Updates the lifecycle metadata for an index by name.
     ///
     /// The closure receives a mutable reference to the index's `IndexMetadata`,
     /// allowing callers to update status, timestamps, etc.
     pub fn update_index_metadata(
-        &self,
+        &mut self,
         index_name: &str,
         f: impl FnOnce(&mut IndexMetadata),
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let idx = schema
             .indexes
             .iter_mut()
@@ -2717,9 +3466,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn remove_index(&self, name: &str) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn remove_index(&mut self, name: &str) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(pos) = schema.indexes.iter().position(|i| i.name() == name) {
             schema.indexes.remove(pos);
             schema.bump_version();
@@ -2729,9 +3477,8 @@ impl SchemaManager {
         }
     }
 
-    pub fn add_constraint(&self, constraint: Constraint) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn add_constraint(&mut self, constraint: Constraint) -> Result<()> {
+        let schema = &mut *self.schema;
         if schema.constraints.iter().any(|c| c.name == constraint.name) {
             return Err(anyhow!("Constraint '{}' already exists", constraint.name));
         }
@@ -2740,9 +3487,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn drop_constraint(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_constraint(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(pos) = schema.constraints.iter().position(|c| c.name == name) {
             schema.constraints.remove(pos);
             schema.bump_version();
@@ -2754,9 +3500,8 @@ impl SchemaManager {
         }
     }
 
-    pub fn drop_property(&self, label_or_type: &str, prop_name: &str) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_property(&mut self, label_or_type: &str, prop_name: &str) -> Result<()> {
+        let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
             return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
         };
@@ -2772,7 +3517,7 @@ impl SchemaManager {
     }
 
     pub fn rename_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         old_name: &str,
         new_name: &str,
@@ -2782,8 +3527,7 @@ impl SchemaManager {
         // underscore rule, letting a user property collide with an internal Arrow
         // column (e.g. `_vid`, `src_vid`, `overflow_json`).
         validate_property_name(new_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
             return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
         };
@@ -2804,9 +3548,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn drop_label(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_label(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(label_meta) = schema.labels.get_mut(name) {
             label_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the label
@@ -2819,9 +3562,8 @@ impl SchemaManager {
         }
     }
 
-    pub fn drop_edge_type(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_edge_type(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(edge_meta) = schema.edge_types.get_mut(name) {
             edge_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the edge type
@@ -4140,8 +4882,11 @@ mod tests {
         let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
         let path = ObjectStorePath::from("schema.json");
         let primary = SchemaManager::load_from_store(store, &path).await?;
-        let shared = primary.get_or_assign_edge_type_id("SHARED");
-        let foo = primary.get_or_assign_edge_type_id("FOO");
+        // Primary's types with committed edges; a provisional name (a running
+        // transaction's) is carried with its id but not listed.
+        let shared = primary.get_or_assign_committed_edge_type_id("SHARED");
+        let foo = primary.get_or_assign_committed_edge_type_id("FOO");
+        let pending = primary.get_or_assign_edge_type_id("PENDING");
 
         let delta = SchemaDelta {
             added_schemaless_edge_types: vec!["SHARED".into(), "LINK".into()],
@@ -4160,6 +4905,11 @@ mod tests {
         assert!(is_schemaless_edge_type(link));
         assert_ne!(link, shared);
         assert_ne!(link, foo);
+        assert_ne!(link, pending);
+        assert_eq!(
+            overlay.schema().edge_type_id_unified("PENDING"),
+            Some(pending)
+        );
         assert_eq!(
             overlay.edge_type_name_by_id_unified(link).as_deref(),
             Some("LINK")
@@ -4209,6 +4959,41 @@ mod tests {
     /// (the plan cache keys on it; untyped traversals bake `all_edge_type_ids()`
     /// into the plan, so a stale plan would silently drop edges of the new
     /// type). Re-resolving an existing type must NOT bump. (review C5)
+    /// A schemaless name is provisional until published: unlisted and
+    /// unsaved, yet it keeps its id, so a later publish (a commit that holds
+    /// the id) saves it under that id. Publishing bumps the version so the
+    /// commit's `save_if_dirty` writes it; publishing twice does not.
+    #[test]
+    fn schemaless_name_is_provisional_until_published() -> Result<()> {
+        let mut schema = Schema::default();
+        let id = schema.get_or_assign_edge_type_id("PENDING");
+        assert!(schema.schemaless_registry.is_provisional(id));
+        assert_eq!(schema.schemaless_registry.names().count(), 0);
+        assert_eq!(schema.schemaless_registry.all_names().count(), 1);
+        assert_eq!(schema.get_or_assign_edge_type_id("PENDING"), id);
+
+        let saved: Schema = serde_json::from_str(&serde_json::to_string(&schema)?)?;
+        assert_eq!(saved.schemaless_registry.id_by_name("PENDING"), None);
+        assert_eq!(saved.schemaless_registry.type_name_by_id(id), None);
+        // The counter is saved, so the provisional id is never handed out again.
+        let mut saved = saved;
+        assert_ne!(saved.get_or_assign_edge_type_id("OTHER"), id);
+
+        let v = schema.schema_version;
+        assert!(schema.publish_schemaless_edge_types([id]));
+        assert_eq!(schema.schema_version, v.wrapping_add(1));
+        assert!(!schema.publish_schemaless_edge_types([id]));
+        assert_eq!(schema.schema_version, v.wrapping_add(1));
+        assert_eq!(
+            schema.schemaless_registry.names().collect::<Vec<_>>(),
+            vec!["PENDING"]
+        );
+        let saved: Schema = serde_json::from_str(&serde_json::to_string(&schema)?)?;
+        assert_eq!(saved.schemaless_registry.id_by_name("PENDING"), Some(id));
+        assert!(!saved.schemaless_registry.is_provisional(id));
+        Ok(())
+    }
+
     #[test]
     fn test_new_schemaless_edge_type_bumps_schema_version() {
         let mut schema = Schema::default();
@@ -4259,5 +5044,196 @@ mod tests {
         // Over-length is rejected.
         let long = "x".repeat(MAX_SCHEMA_NAME_LEN + 1);
         assert!(SchemaManager::validate_schema_element_name("Label", &long).is_err());
+    }
+
+    async fn memory_manager() -> (Arc<dyn ObjectStore>, ObjectStorePath, SchemaManager) {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let path = ObjectStorePath::from("catalog/schema.json");
+        let manager = SchemaManager::load_from_store(store.clone(), &path)
+            .await
+            .unwrap();
+        manager.add_label("Base").unwrap();
+        manager.save().await.unwrap();
+        (store, path, manager)
+    }
+
+    /// A build that fails part-way leaves the live catalog, its version and
+    /// the stored catalog as they were.
+    #[tokio::test]
+    async fn transact_build_error_leaves_no_trace() {
+        let (store, path, manager) = memory_manager().await;
+        let before = manager.schema().schema_version;
+        let err = manager
+            .transact(
+                |draft| {
+                    draft.add_label("Ghost")?;
+                    draft.add_property("Ghost", "_vid", DataType::String, true)
+                },
+                no_widening,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("_vid"), "{err}");
+        assert!(!manager.schema().labels.contains_key("Ghost"));
+        assert_eq!(manager.schema().schema_version, before);
+        manager.save_if_dirty().await.unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(!reopened.schema().labels.contains_key("Ghost"));
+    }
+
+    /// A failed widening publishes nothing.
+    #[tokio::test]
+    async fn transact_widen_error_leaves_no_trace() {
+        let (_store, _path, manager) = memory_manager().await;
+        let before = manager.schema().schema_version;
+        let seen = std::sync::Mutex::new(None);
+        let err = manager
+            .transact(
+                |draft| draft.add_property("Base", "p", DataType::Int64, true),
+                |changes| {
+                    *seen.lock().unwrap() = Some(changes);
+                    async { Err(anyhow!("widen failed")) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "widen failed");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.added_properties.clone()),
+            Some(vec![("Base".to_string(), "p".to_string(), DataType::Int64)])
+        );
+        assert!(
+            manager
+                .schema()
+                .properties
+                .get("Base")
+                .is_none_or(|p| !p.contains_key("p"))
+        );
+        assert_eq!(manager.schema().schema_version, before);
+    }
+
+    /// `no_widening` refuses a draft that adds a property.
+    #[tokio::test]
+    async fn transact_no_widening_refuses_an_added_property() {
+        let (_store, _path, manager) = memory_manager().await;
+        let err = manager
+            .transact(
+                |draft| draft.add_property("Base", "p", DataType::Int64, true),
+                no_widening,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("storage column"), "{err}");
+        assert!(
+            manager
+                .schema()
+                .properties
+                .get("Base")
+                .is_none_or(|p| p.is_empty())
+        );
+    }
+
+    #[derive(Debug)]
+    struct Refuse;
+
+    impl crate::core::write_gate::WriteGate for Refuse {
+        fn check(&self) -> anyhow::Result<()> {
+            Err(anyhow!("fenced"))
+        }
+        fn trip(&self, _reason: String) {}
+    }
+
+    /// A refused save publishes nothing, and a later save does not write the
+    /// refused change.
+    #[tokio::test]
+    async fn transact_save_error_leaves_no_trace() {
+        let (_store, _path, manager) = memory_manager().await;
+        manager.set_write_gate(Arc::new(Refuse));
+        let err = manager
+            .transact(|draft| draft.add_label("Ghost"), no_widening)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "fenced");
+        assert!(!manager.schema().labels.contains_key("Ghost"));
+    }
+
+    /// A success is saved and live.
+    #[tokio::test]
+    async fn transact_success_is_saved_and_live() {
+        let (store, path, manager) = memory_manager().await;
+        let id = manager
+            .transact(|draft| draft.add_label("New"), no_widening)
+            .await
+            .unwrap();
+        assert_eq!(manager.schema().labels["New"].id, id);
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert_eq!(reopened.schema().labels["New"].id, id);
+    }
+
+    /// A synchronous mutation of the live catalog while the DDL widens is
+    /// kept, the DDL is applied over it, and the next save writes both.
+    #[tokio::test]
+    async fn transact_keeps_a_concurrent_synchronous_mutation() {
+        let (store, path, manager) = memory_manager().await;
+        manager
+            .transact(
+                |draft| draft.add_label("Ddl"),
+                |_| async {
+                    // A committed name (a provisional one is never saved).
+                    manager.get_or_assign_committed_edge_type_id("RACED");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let live = manager.schema();
+        assert!(live.labels.contains_key("Ddl"));
+        assert!(live.schemaless_registry.id_by_name("RACED").is_some());
+        manager.save_if_dirty().await.unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(reopened.schema().labels.contains_key("Ddl"));
+        assert!(
+            reopened
+                .schema()
+                .schemaless_registry
+                .id_by_name("RACED")
+                .is_some()
+        );
+    }
+
+    /// A fork's merged view refuses DDL: it shares primary's catalog path.
+    #[tokio::test]
+    async fn transact_refuses_a_fork_overlay() {
+        let (_store, _path, manager) = memory_manager().await;
+        let fork = manager.with_overlay(&crate::core::fork::SchemaDelta::default());
+        let err = fork
+            .transact(|draft| draft.add_label("ForkOnly"), no_widening)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("forked session"), "{err}");
+        assert!(!fork.schema().labels.contains_key("ForkOnly"));
+    }
+
+    /// An unchanged draft is not saved again but still writes a dirty catalog.
+    #[tokio::test]
+    async fn transact_unchanged_draft_saves_only_if_dirty() {
+        let (store, path, manager) = memory_manager().await;
+        // A committed name (a provisional one is never saved).
+        manager.get_or_assign_committed_edge_type_id("DIRTY");
+        manager
+            .transact(|draft| draft.drop_label("Missing", true), no_widening)
+            .await
+            .unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(
+            reopened
+                .schema()
+                .schemaless_registry
+                .id_by_name("DIRTY")
+                .is_some()
+        );
     }
 }

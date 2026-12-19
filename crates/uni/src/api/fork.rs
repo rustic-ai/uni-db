@@ -330,8 +330,9 @@ async fn create_fork_2pc(
         for edge_type in schema.edge_types.keys() {
             SchemaManager::validate_schema_element_name("Edge type", edge_type)?;
         }
-        // Schemaless edge types name `deltas_…` datasets and branches too.
-        for edge_type in schema.schemaless_registry.names() {
+        // Schemaless edge types name `deltas_…` datasets and branches too,
+        // provisional ones included: a running transaction may commit them.
+        for edge_type in schema.schemaless_registry.all_names() {
             SchemaManager::validate_schema_element_name("Edge type", edge_type)?;
         }
     }
@@ -602,9 +603,12 @@ pub(crate) fn fork_candidate_dataset_names(
     // edge types alike: a schemaless type flushes to `deltas_{type}_*` just
     // as a declared one does. Leaving it out left its tables unbranched, so
     // the fork read primary's live table and saw primary's post-fork edges.
+    // Provisional names included: a transaction running on the parent may
+    // commit edges of one after the fork point, and an unbranched table would
+    // show them to the fork.
     let schemaless = schema
         .schemaless_registry
-        .names()
+        .all_names()
         .filter(|name| !schema.edge_types.contains_key(*name));
     for edge_type in schema
         .edge_types

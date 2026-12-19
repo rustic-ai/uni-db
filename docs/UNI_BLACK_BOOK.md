@@ -865,6 +865,83 @@ PropertyMeta {
 }
 ```
 
+### DDL publishes a draft
+
+DDL is built on a draft and published only after storage widening and save
+succeed. `SchemaManager` holds the live catalog as `RwLock<Arc<Schema>>`;
+every DDL entry point (`SchemaBuilder::apply`, `load_schema`, the
+`uni.schema.*` procedures, the Cypher `CREATE`/`ALTER`/`DROP` label, edge
+type and constraint executors) calls `SchemaManager::transact(build, widen)`:
+
+1. `build` runs on a `SchemaDraft` over a clone of the live catalog. Every
+   mutator (`add_label`, `add_property_with_desc`, `add_index`, …) is a
+   `SchemaDraft` method; a refusal ends the call with nothing changed.
+2. If the draft differs from the live catalog, `widen` receives its
+   `SchemaChangeSet` (added labels, edge types and `(entity, property,
+   type)`s) and widens storage. DDLs that widened under the writer's
+   declaration lock before building pass `SchemaChangeSet::ensure_widened`
+   with the pairs they widened, which refuses a property that would enter
+   the catalog with no column; changes that add none use `no_widening`.
+3. The draft is saved, compare-and-swap, under `save_order`.
+4. Still under `save_order`, the draft replaces the live `Arc`.
+
+An `Err` before step 4 leaves the live catalog and `schema_version` as they
+were. Before this, `uni.schema.createLabel` added the label to the live
+catalog, then failed on an index definition, and the next commit's
+`save_if_dirty` persisted the label (#366 K1).
+
+Storage effects follow the same rule. What a DDL may do to storage before its
+draft is published is limited to what is harmless without the catalog:
+converting main-table values to their declared form (still valid schemaless
+values), adding all-NULL columns to an already declared label's tables (a
+column the catalog does not name is invisible), and the backfill marker
+(cleared at open when its label is not in the catalog). A new label's table is
+built by the backfill, and the backfill runs only after the transact that
+declares the label has saved and published it; the marker covers a crash
+between the two. Before, the backfill ran before validation and before the
+save: a refused `createLabel` left `vertices_B` behind, and a crash in the
+save left it too. On reopen the label was undeclared but its table remained,
+so declaring it another way read that orphan table: every property NULL, or
+"column types must match schema types, expected Int64 but found LargeBinary"
+when the orphan's columns did not line up with the new declaration (both found
+by the fault-model driver). A crash after widening a declared label's table
+for a property and before the catalog save leaves an all-NULL column; a later
+declaration with the same type is idempotent, and one with another type is
+refused with "cannot add column … it already exists as …", leaving the label
+readable. Transacts are serialized
+(`ddl_order`). Synchronous mutators outside DDL (schemaless interning, index
+build status) are not: if one replaced the live `Arc` after the draft was
+taken, `build` runs again on the current catalog at step 4 and the manager is
+marked dirty (`force_dirty`) so the next save writes both, which is why
+`build` is `FnMut` and must be free of side effects. A fork's merged view
+(`with_overlay`) refuses `transact` and `save`: it shares primary's catalog
+path, and fork schema changes persist through `Session::fork_schema()` and the
+fork registry's overlay. Before this, Cypher `CREATE LABEL` and `CREATE INDEX`
+on a forked session succeeded and wrote the fork's merged catalog over
+primary's catalog file, so primary declared the fork's label or index after a
+reopen; the executor now refuses index DDL on a forked session before building
+anything. Index creation records definitions through the index
+manager, which orders the catalog after the build and records the outcome
+(`Online` / `Failed`); the procedures register the definition through
+`transact` before building.
+
+The index manager's own catalog writes follow the rule too
+(`IndexManager::record_index`). A definition the catalog does not record yet
+is DDL and goes through `transact`; Cypher `CREATE INDEX` used to add it to the
+live catalog and then save, so with the save failing the statement reported
+`Err` and the next commit persisted the index anyway (found by the fault model,
+seeds `0xc0ffee52` / `0xc0ffee54`;
+`bugs::issue_366_catalog_draft::save_failure::issue_366_catalog_create_index_save_fails`).
+A definition already recorded (same kind, name and label, and for a scalar
+index the same properties) is a build-status update from the flush or rebuild
+path: it is applied in place and saved, without the DDL order, which a flush
+must not take (a DDL holding it may wait on the flush); a failed save leaves
+the newer status live, which the artifact already built makes true. `DROP
+INDEX` removes the physical index first (best-effort), then transacts the
+catalog change (the index and any derived or key column it was the last user
+of): a failed save leaves the index recorded, to be rebuilt, rather than gone
+live and reported as failed.
+
 ## Schema Element Lifecycle
 
 Schema elements follow a soft-delete lifecycle to enable safe evolution without data loss:
@@ -1448,6 +1525,24 @@ store at all (WAL segments, a table, no snapshot manifest). Both now require a
 `.manifest` under `_versions/`. Pinned by
 `storage::shutdown_test::an_interrupted_first_create_does_not_wedge_the_store`
 and `a_fork_writes_past_an_interrupted_first_create`.
+
+**A crash inside the first flush is recovered when the WAL still starts at LSN 1.**
+One step past that window, a first flush can commit its tables and crash before
+writing the manifest that would name them: the store then has WAL segments,
+tables with rows, and no manifest, which the issue #72 guard used to refuse
+outright. `Uni::build` now recovers it when the oldest WAL segment is LSN 1
+(`wal_holds_every_commit`, which reads `replay_segments_since(0)`): only a
+published flush truncates the WAL, so a log that still starts at its first LSN
+has lost nothing, and every row the unpublished tables hold is also in it. A
+writable open calls `StorageManager::discard_unpublished_first_flush`, which
+empties every table and deletes every index dataset (none was ever published,
+and the rows carry versions from a counter the replay restarts at 0), marks
+their indexes stale, and replays the WAL from version 0. A read-only open writes
+nothing, so it refuses with an error that says to open writable once. Any other
+shape (oldest segment above LSN 1, as after the #72 lost-manifest case, or a
+fresh store whose first WAL write failed and so consumed LSN 1 with no segment)
+is still refused, conservatively. Pinned by
+`fault_model::tests::pr_trace_first_flush_crash_after_table_commits_recovers`.
 
 `UniSync` owns its runtime, so its `Drop` runs the full `shutdown()` (outside an
 async context; inside one it only signals). It used to signal and drop the
@@ -2492,6 +2587,42 @@ manifest mark of, say, 3: recovery skipped every segment written between the
 reopen and the next flush (`bugs::wal_lsn_after_reopen`). `flushed_lsn` is
 raised to the mark too, so a later manifest's mark never goes backwards.
 Segments carry `writer_features` (see declared-endpoint conformance).
+
+**A failed commit has no effect; only plain appends are requeued (#366).**
+The WAL buffer holds two kinds of entry: a transaction commit's mutations, appended as one
+unit (`append_commit`, recorded as a `CommitSpan` and identified by a `CommitTicket`), and
+plain appends (`append`: non-transactional writes and declared trigger actions, logged by
+the main-L0 mutator that has just applied them). Every flush failure (serialization, segment
+put, fsync) takes one path, `reject_unflushed`: each commit span in the failed batch is
+dropped, never carried into a later segment, and the plain appends are put back, in order,
+ahead of whatever arrived since. A commit asks `flush_commit(ticket)` whether its own span
+became durable, so a later caller's successful flush cannot make a commit durable that was
+reported as failed. Before this, put and serialization failures restored the whole batch, and
+the next unrelated commit wrote the rejected one into its segment: live reads gave `[1,3]`,
+recovery `[1,2,3]`, and a retry was stored twice (`bugs::issue_366_*`; forks too, since they
+share `WriteAheadLog`). A put that reports failure may have landed (a timeout after the store
+accepted it), so the put branch deletes the segment as the fsync branch does; a delete that
+also fails is reported as a hard error, since the segment may survive and replay. A segment
+path is fixed for its flush, so `put_with_timeout`'s retries overwrite one object, and replay
+reads two byte-identical segments under one LSN once and refuses two different ones.
+A main-L0 edge insert refused for a deleted endpoint is logged only once applied, so the
+refusal leaves nothing in the buffer. Seams: `FAIL_NEXT_FLUSH` / `FAIL_NEXT_FSYNC` (unit
+tests), `wal::put-landed-then-fail` (`failpoints`).
+
+**A local WAL directory that is not a directory is refused.**
+`object_store::LocalFileSystem::list` answers `Ok([])` for a prefix that is a
+regular file, so `has_segments`, `find_max_lsn` and `replay_segments_since` took
+an unreadable log for an empty one: the open succeeded and every acknowledged
+commit only the WAL held was lost silently (found by the fault model). When
+`local_root` is set, `WriteAheadLog::check_log_directory` runs first in
+`initialize`, `find_max_lsn`, `replay_segments_since` and `has_segments`: an
+absent directory is a log with no segments yet, a directory is read, and
+anything else (or metadata that cannot be read) fails the open. Every local WAL
+carries the root: the primary WAL, the fork WAL (`fork/writer_factory.rs`), and
+the `wal_check` log `Uni::build` uses for the lost-manifest guard, whose
+`has_segments` error now propagates instead of reading as "no WAL". Pinned by
+`runtime::wal::tests::log_directory_that_is_a_file_is_refused` and
+`fault_model::tests::pr_trace_open_with_wal_path_a_regular_file_is_refused`.
 
 ## PropertyManager
 
@@ -9852,7 +9983,25 @@ interned (after each fork commit and after its WAL replay, through
 them with fresh ids, and WAL replay (`Writer::remap_replayed_edge_types`)
 re-derives each replayed `InsertEdge` / `DeleteEdge` type id from the
 record's `edge_type_name` (primary included; its open saves the catalog
-when replay interned a name). Schemaless edge types are also fork
+when replay interned a name). A schemaless name is *provisional* from
+the moment the per-row write path interns it until an edge of its type is
+committed: a transaction's commit publishes the types of the edges it merges
+(`Writer::commit_transaction_l0_sequenced`, after the merge and outside the
+buffer locks), a write outside a transaction publishes on landing in main L0
+(`write_edge_row`), and replay (`get_or_assign_committed_edge_type_id`) and
+`with_overlay` publish what they restore. A provisional name keeps its id in
+memory, so a concurrent transaction that resolved the same id commits under it,
+but it is not listed (`SchemalessEdgeTypeRegistry::names`,
+`SchemaManager::schemaless_edge_type_names`, and so not recorded in a fork's
+overlay) and not saved (the registry's `Serialize` writes published names and
+the id counter). A rolled-back transaction's names therefore never reach the
+catalog. They are not deleted on rollback: another open transaction may hold the
+id, and deleting the name would orphan its edges. Fork creation lists
+provisional names too (`all_names`) when it validates names and picks the
+datasets to branch, because a transaction on the parent may commit one after
+the fork point (#366 K1;
+`bugs::issue_366_catalog_draft::issue_366_catalog_rolled_back_schemaless_edge_type_not_persisted`,
+`..._shared_schemaless_edge_type_survives_other_tx_rollback`). Schemaless edge types are also fork
 candidate datasets (`fork_candidate_dataset_names`), so their
 `deltas_*` / `adjacency_*` tables are branched at the fork point like a
 declared type's. A reopened fork's writer resumes its version floor from
@@ -9913,6 +10062,33 @@ pins the supported shapes:
   real; the mechanism named was not. It is projection, not
   read-merge — and it was never fork-specific: primary wedged too,
   which is what #249 reported.
+- **Declaring, on primary, a label the fork wrote schemalessly**:
+  migrated when the fork is next opened. The fork's rows of a
+  schemaless label live only in its branch of the main vertex table.
+  Primary's declaration backfills primary's label table (#304) and adds
+  the label to the schema every fork merges on open, so a reopened fork
+  reads the label from its label table, where it has no rows: its label
+  table is unbranched and reads empty, and the fork's rows looked lost.
+  `UniInner::at_fork` therefore finds the labels created at or after the
+  fork's `created_at` whose label table the fork has no branch of
+  (`labels_awaiting_fork_backfill`) and, on a writable open, copies the
+  fork's rows into its own branch of each label table
+  (`migrate_post_fork_labels` → `Writer::backfill_declared_label`),
+  exactly as the declaration does on primary. The backfill is idempotent
+  and appends only to the fork's private branch tip
+  (`BranchedBackend::ensure_branch_for_new` starts it empty), so no
+  primary row written after the fork point leaks in. A label with a
+  branch was declared when the fork's rows were flushed, or was already
+  backfilled.
+
+  A read-only fork view writes nothing and cannot backfill, so
+  `read_post_fork_labels_schemaless` removes those labels (and their
+  properties, indexes and label constraints) from the view's own merged
+  schema, which is never saved: the view reads them as schemaless labels
+  are read, from the main table and L0 by label name, which is where the
+  fork's rows are. The next writable open migrates them. Pinned by
+  `fault_model::tests::pr_trace_fork_keeps_schemaless_rows_after_primary_declares_label`,
+  `..._read_only_reopen`, and `fork::fork_post_fork_declaration`.
 
 Tagged historical primary states (via `Uni::tag_fork`) are also
 unaffected by primary schema evolution — the tagged Lance commit

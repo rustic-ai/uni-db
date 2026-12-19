@@ -531,9 +531,7 @@ impl IndexManager {
             );
         }
 
-        self.schema_manager
-            .add_index(IndexDefinition::Inverted(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::Inverted(config)).await?;
 
         Ok(())
     }
@@ -642,9 +640,7 @@ impl IndexManager {
                 .map(|spec| spec.params.fde_dim());
             resolve_vector_index_defaults(&mut config, dim, fde_dim);
         }
-        self.schema_manager
-            .add_index(IndexDefinition::Vector(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::Vector(config)).await?;
         Ok(rewrote)
     }
 
@@ -988,9 +984,7 @@ impl IndexManager {
                 status: uni_common::core::schema::IndexStatus::Failed,
                 ..Default::default()
             };
-            self.schema_manager
-                .add_index(IndexDefinition::Scalar(config))?;
-            self.schema_manager.save().await?;
+            self.record_index(IndexDefinition::Scalar(config)).await?;
             return Ok(false);
         }
         if config.key.is_some() {
@@ -1055,9 +1049,7 @@ impl IndexManager {
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
 
-        self.schema_manager
-            .add_index(IndexDefinition::Scalar(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::Scalar(config)).await?;
 
         Ok(false)
     }
@@ -1205,9 +1197,7 @@ impl IndexManager {
         fail::fail_point!("index_manager::scalar-built");
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
-        self.schema_manager
-            .add_index(IndexDefinition::Scalar(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::Scalar(config)).await?;
         Ok(rewrote)
     }
 
@@ -1614,9 +1604,7 @@ impl IndexManager {
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
 
-        self.schema_manager
-            .add_index(IndexDefinition::FullText(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::FullText(config)).await?;
 
         Ok(())
     }
@@ -1753,9 +1741,8 @@ impl IndexManager {
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
 
-        self.schema_manager
-            .add_index(IndexDefinition::JsonFullText(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::JsonFullText(config))
+            .await?;
 
         Ok(rewrote)
     }
@@ -1854,6 +1841,41 @@ impl IndexManager {
         Ok(true)
     }
 
+    /// Records `def` in the catalog.
+    ///
+    /// A new index is DDL: it is built on a draft and published only once the
+    /// catalog save succeeds. It used to be added to the live catalog and then
+    /// saved, so a failed save reported `Err` while the live catalog kept the
+    /// index, for the next commit's `save_if_dirty` to persist (#366 K1, found
+    /// by the fault model: `CREATE INDEX` with the catalog save failing).
+    ///
+    /// A definition the catalog already records (same kind, name and label,
+    /// and for a scalar index the same properties) is a build-status update:
+    /// the flush and rebuild paths record an index's outcome after building
+    /// it, and they run inside a flush, where taking the DDL order
+    /// (`SchemaManager::transact`) could wait on a DDL that waits on the
+    /// flush. It is applied to the live catalog and saved, as non-DDL
+    /// bookkeeping is: a failed save leaves the newer status live, which the
+    /// artifact already on disk makes true, for a later save to write.
+    ///
+    /// # Errors
+    /// The definition is refused, or the catalog save fails.
+    async fn record_index(&self, def: IndexDefinition) -> Result<()> {
+        let recorded = self
+            .schema_manager
+            .schema()
+            .indexes
+            .iter()
+            .any(|existing| same_index(existing, &def));
+        if recorded {
+            self.schema_manager.add_index(def)?;
+            return self.schema_manager.save().await;
+        }
+        self.schema_manager
+            .transact(|draft| draft.add_index(def.clone()), |_| async { Ok(()) })
+            .await
+    }
+
     /// Remove an index both physically from the Lance dataset and from the schema.
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
@@ -1891,42 +1913,55 @@ impl IndexManager {
             }
         }
 
-        self.schema_manager.remove_index(name)?;
-        // A JSON full-text index's derived text column goes with the last
-        // index on its column: left registered, it was carried, unfilled, on
-        // every later row. The Lance column stays, invisible to a catalog
-        // that does not name it; re-creating the index backfills it.
-        if let IndexDefinition::JsonFullText(cfg) = &idx_def {
-            let still_indexed = self.schema_manager.schema().indexes.iter().any(|idx| {
-                matches!(idx, IndexDefinition::JsonFullText(other)
-                    if other.label == cfg.label && other.column == cfg.column)
-            });
-            if !still_indexed {
-                let derived = cfg.derived_column();
-                if let Err(e) = self.schema_manager.drop_property(&cfg.label, &derived) {
-                    debug!("derived column '{derived}' of '{name}' was not registered: {e}");
-                }
-            }
-        }
-        // Likewise a keyed index's key columns, with the last index that uses
-        // them.
-        if let IndexDefinition::Scalar(cfg) = &idx_def
-            && let Some(key) = &cfg.key
-        {
-            let schema = self.schema_manager.schema();
-            for column in &key.columns {
-                let still_used = schema.indexes.iter().any(|idx| {
-                    matches!(idx, IndexDefinition::Scalar(other)
-                        if other.label == cfg.label
-                            && other.key.as_ref().is_some_and(|k| k.columns.contains(column)))
-                });
-                if !still_used && let Err(e) = self.schema_manager.drop_property(&cfg.label, column)
-                {
-                    debug!("key column '{column}' of '{name}' was not registered: {e}");
-                }
-            }
-        }
-        self.schema_manager.save().await?;
+        // The catalog half is one draft, published only once saved: a failed
+        // save leaves the index recorded (its artifact is rebuilt), never
+        // dropped live and reported as failed for a later commit to persist.
+        self.schema_manager
+            .transact(
+                |draft| {
+                    draft.remove_index(name)?;
+                    // A JSON full-text index's derived text column goes with
+                    // the last index on its column: left registered, it was
+                    // carried, unfilled, on every later row. The Lance column
+                    // stays, invisible to a catalog that does not name it;
+                    // re-creating the index backfills it.
+                    if let IndexDefinition::JsonFullText(cfg) = &idx_def {
+                        let still_indexed = draft.schema().indexes.iter().any(|idx| {
+                            matches!(idx, IndexDefinition::JsonFullText(other)
+                                if other.label == cfg.label && other.column == cfg.column)
+                        });
+                        if !still_indexed {
+                            let derived = cfg.derived_column();
+                            if let Err(e) = draft.drop_property(&cfg.label, &derived) {
+                                debug!(
+                                    "derived column '{derived}' of '{name}' was not registered: {e}"
+                                );
+                            }
+                        }
+                    }
+                    // Likewise a keyed index's key columns, with the last
+                    // index that uses them.
+                    if let IndexDefinition::Scalar(cfg) = &idx_def
+                        && let Some(key) = &cfg.key
+                    {
+                        for column in &key.columns {
+                            let still_used = draft.schema().indexes.iter().any(|idx| {
+                                matches!(idx, IndexDefinition::Scalar(other)
+                                    if other.label == cfg.label
+                                        && other.key.as_ref().is_some_and(|k| k.columns.contains(column)))
+                            });
+                            if !still_used
+                                && let Err(e) = draft.drop_property(&cfg.label, column)
+                            {
+                                debug!("key column '{column}' of '{name}' was not registered: {e}");
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+                |_| async { Ok(()) },
+            )
+            .await?;
         Ok(())
     }
 
@@ -2122,9 +2157,7 @@ impl IndexManager {
                     metadata: outcome.into_metadata(row_count),
                     key: None,
                 };
-                self.schema_manager
-                    .add_index(IndexDefinition::Scalar(config))?;
-                self.schema_manager.save().await?;
+                self.record_index(IndexDefinition::Scalar(config)).await?;
             } else {
                 debug!(
                     "Label '{}' not flushed yet; composite index for {:?} built on next flush",
@@ -2232,9 +2265,7 @@ impl IndexManager {
             );
         }
 
-        self.schema_manager
-            .add_index(IndexDefinition::Sparse(config))?;
-        self.schema_manager.save().await?;
+        self.record_index(IndexDefinition::Sparse(config)).await?;
 
         Ok(())
     }
@@ -2389,4 +2420,19 @@ fn key_column_array(
         )),
         other => return Err(anyhow!("no key column of type {other:?}")),
     })
+}
+
+/// Whether `a` and `b` are the same catalog index: kind, name and label, and
+/// for a scalar index its properties (an index name names one index).
+fn same_index(a: &IndexDefinition, b: &IndexDefinition) -> bool {
+    if std::mem::discriminant(a) != std::mem::discriminant(b)
+        || a.name() != b.name()
+        || a.label() != b.label()
+    {
+        return false;
+    }
+    match (a, b) {
+        (IndexDefinition::Scalar(x), IndexDefinition::Scalar(y)) => x.properties == y.properties,
+        _ => true,
+    }
 }

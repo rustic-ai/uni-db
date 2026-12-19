@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uni_common::DataType;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{Constraint, ConstraintTarget, ConstraintType};
+use uni_common::core::schema::{Constraint, ConstraintTarget, ConstraintType, no_widening};
 use uni_common::{Path, Value};
 use uni_cypher::ast::{
     AlterAction, AlterEdgeType, AlterLabel, BinaryOp, ConstraintType as AstConstraintType,
@@ -978,36 +978,53 @@ impl Executor {
                     .await?,
             );
         }
-        sm.add_label_with_desc(&clause.name, clause.description)?;
-        for (((prop, dt), nullable), default) in clause
-            .properties
-            .into_iter()
-            .zip(types)
-            .zip(nullability)
-            .zip(defaults)
-        {
-            sm.add_property_with_desc(&clause.name, &prop.name, dt, nullable, prop.description)?;
-            if default.is_some() {
-                sm.set_property_default(&clause.name, &prop.name, default)?;
-            }
-            if prop.unique {
-                let constraint = Constraint {
-                    name: format!("{}_{}_unique", clause.name, prop.name),
-                    constraint_type: ConstraintType::Unique {
-                        properties: vec![prop.name],
-                    },
-                    target: ConstraintTarget::Label(clause.name.clone()),
-                    enabled: true,
-                };
-                sm.add_constraint(constraint)?;
-            }
-        }
+        // Built on a draft and published whole (saved, then live): a refusal
+        // part-way, or a failed save, leaves no label behind for a later
+        // commit's `save_if_dirty` to persist.
+        let widened = declared
+            .iter()
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()));
+        sm.transact(
+            |draft| {
+                draft.add_label_with_desc(&clause.name, clause.description.clone())?;
+                for (((prop, dt), nullable), default) in clause
+                    .properties
+                    .iter()
+                    .zip(&types)
+                    .zip(&nullability)
+                    .zip(&defaults)
+                {
+                    draft.add_property_with_desc(
+                        &clause.name,
+                        &prop.name,
+                        dt.clone(),
+                        *nullable,
+                        prop.description.clone(),
+                    )?;
+                    if default.is_some() {
+                        draft.set_property_default(&clause.name, &prop.name, default.clone())?;
+                    }
+                    if prop.unique {
+                        draft.add_constraint(Constraint {
+                            name: format!("{}_{}_unique", clause.name, prop.name),
+                            constraint_type: ConstraintType::Unique {
+                                properties: vec![prop.name.clone()],
+                            },
+                            target: ConstraintTarget::Label(clause.name.clone()),
+                            enabled: true,
+                        })?;
+                    }
+                }
+                Ok(())
+            },
+            |changes| async move { changes.ensure_widened(widened) },
+        )
+        .await?;
         // Commits from here re-validate against the declaration.
         drop(declaration_lock);
         if is_new {
             self.backfill_declared_label(&clause.name).await?;
         }
-        sm.save().await?;
         if is_new {
             self.storage
                 .clear_label_backfill_marker(&clause.name)
@@ -1138,26 +1155,35 @@ impl Executor {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
                 .await?
         };
-        sm.add_edge_type_with_desc(
-            &clause.name,
-            clause.src_labels,
-            clause.dst_labels,
-            clause.description,
-        )?;
-        for ((prop, dt), default) in clause.properties.into_iter().zip(types).zip(defaults) {
-            sm.add_property_with_desc(
-                &clause.name,
-                &prop.name,
-                dt,
-                prop.nullable,
-                prop.description,
-            )?;
-            if default.is_some() {
-                sm.set_property_default(&clause.name, &prop.name, default)?;
-            }
-        }
+        let widened = declared
+            .iter()
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()));
+        sm.transact(
+            |draft| {
+                draft.add_edge_type_with_desc(
+                    &clause.name,
+                    clause.src_labels.clone(),
+                    clause.dst_labels.clone(),
+                    clause.description.clone(),
+                )?;
+                for ((prop, dt), default) in clause.properties.iter().zip(&types).zip(&defaults) {
+                    draft.add_property_with_desc(
+                        &clause.name,
+                        &prop.name,
+                        dt.clone(),
+                        prop.nullable,
+                        prop.description.clone(),
+                    )?;
+                    if default.is_some() {
+                        draft.set_property_default(&clause.name, &prop.name, default.clone())?;
+                    }
+                }
+                Ok(())
+            },
+            |changes| async move { changes.ensure_widened(widened) },
+        )
+        .await?;
         drop(declaration_lock);
-        sm.save().await?;
         Ok(())
     }
 
@@ -1196,60 +1222,85 @@ impl Executor {
                     true
                 };
                 // Storage before catalog -- before the live catalog, not just
-                // before `sm.save()` below: a Lance column the catalog does not
-                // know about is invisible, while a catalog column Lance lacks is
-                // a hard read failure -- including through a fork branch, which
+                // before its save: a Lance column the catalog does not know
+                // about is invisible, while a catalog column Lance lacks is a
+                // hard read failure -- including through a fork branch, which
                 // carries its own schema copy and is widened here too (issue
-                // #249). Any commit saves a dirty catalog, so declaring first
-                // let one persist the property ahead of its column. A property
-                // already declared is refused by `add_property_with_desc`, and
-                // is not widened to a type it does not have.
-                let declared = sm
-                    .schema()
-                    .properties
-                    .get(entity_name)
-                    .is_some_and(|props| props.contains_key(&prop.name));
-                if !declared {
-                    storage
-                        .widen_for_declared_properties(
+                // #249). `transact` widens from the draft's additions before
+                // anything is published. A property already declared is
+                // refused by `add_property_with_desc` on the draft, so it is
+                // not widened to a type it does not have.
+                sm.transact(
+                    |draft| {
+                        draft.add_property_with_desc(
                             entity_name,
-                            &[(prop.name.clone(), dt.clone())],
-                        )
-                        .await?;
-                }
-                sm.add_property_with_desc(
-                    entity_name,
-                    &prop.name,
-                    dt,
-                    effective_nullable,
-                    prop.description,
-                )?;
-                // New writes only: rows already stored are not backfilled.
-                if default.is_some() {
-                    sm.set_property_default(entity_name, &prop.name, default)?;
-                }
+                            &prop.name,
+                            dt.clone(),
+                            effective_nullable,
+                            prop.description.clone(),
+                        )?;
+                        // New writes only: rows already stored are not backfilled.
+                        if default.is_some() {
+                            draft.set_property_default(entity_name, &prop.name, default.clone())?;
+                        }
+                        Ok(())
+                    },
+                    |changes| async move {
+                        let added: Vec<(String, DataType)> = changes
+                            .added_properties
+                            .into_iter()
+                            .filter(|(entity, _, _)| entity == entity_name)
+                            .map(|(_, name, dt)| (name, dt))
+                            .collect();
+                        storage
+                            .widen_for_declared_properties(entity_name, &added)
+                            .await
+                    },
+                )
+                .await?;
             }
             AlterAction::DropProperty(prop_name) => {
-                sm.drop_property(entity_name, &prop_name)?;
+                sm.transact(
+                    |draft| draft.drop_property(entity_name, &prop_name),
+                    no_widening,
+                )
+                .await?;
             }
             AlterAction::RenameProperty { old_name, new_name } => {
-                sm.rename_property(entity_name, &old_name, &new_name)?;
+                // Catalog only: the stored column keeps its name, so the
+                // renamed declaration widens nothing.
+                sm.transact(
+                    |draft| draft.rename_property(entity_name, &old_name, &new_name),
+                    |_| async { Ok(()) },
+                )
+                .await?;
             }
             AlterAction::SetDescription(desc) => {
-                if sm.schema().labels.contains_key(entity_name) {
-                    sm.set_label_description(entity_name, desc)?;
-                } else {
-                    sm.set_edge_type_description(entity_name, desc)?;
-                }
+                sm.transact(
+                    |draft| {
+                        if draft.schema().labels.contains_key(entity_name) {
+                            draft.set_label_description(entity_name, desc.clone())
+                        } else {
+                            draft.set_edge_type_description(entity_name, desc.clone())
+                        }
+                    },
+                    no_widening,
+                )
+                .await?;
             }
             AlterAction::SetPropertyDescription {
                 property,
                 description,
             } => {
-                sm.set_property_description(entity_name, &property, description)?;
+                sm.transact(
+                    |draft| {
+                        draft.set_property_description(entity_name, &property, description.clone())
+                    },
+                    no_widening,
+                )
+                .await?;
             }
         }
-        sm.save().await?;
         Ok(())
     }
 
@@ -1315,18 +1366,26 @@ impl Executor {
     pub(crate) async fn execute_drop_label(&self, clause: DropLabel) -> Result<()> {
         self.refuse_drop_while_populated(&clause.name, DeclaredEntity::Label)
             .await?;
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_label(&clause.name, clause.if_exists)?;
-        sm.save().await?;
+        self.storage
+            .schema_manager()
+            .transact(
+                |draft| draft.drop_label(&clause.name, clause.if_exists),
+                no_widening,
+            )
+            .await?;
         Ok(())
     }
 
     pub(crate) async fn execute_drop_edge_type(&self, clause: DropEdgeType) -> Result<()> {
         self.refuse_drop_while_populated(&clause.name, DeclaredEntity::EdgeType)
             .await?;
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_edge_type(&clause.name, clause.if_exists)?;
-        sm.save().await?;
+        self.storage
+            .schema_manager()
+            .transact(
+                |draft| draft.drop_edge_type(&clause.name, clause.if_exists),
+                no_widening,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1447,15 +1506,22 @@ impl Executor {
             enabled: true,
         };
 
-        sm.add_constraint(constraint)?;
-        sm.save().await?;
+        sm.transact(
+            |draft| draft.add_constraint(constraint.clone()),
+            no_widening,
+        )
+        .await?;
         Ok(())
     }
 
     pub(crate) async fn execute_drop_constraint(&self, clause: DropConstraint) -> Result<()> {
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_constraint(&clause.name, false)?;
-        sm.save().await?;
+        self.storage
+            .schema_manager()
+            .transact(
+                |draft| draft.drop_constraint(&clause.name, false),
+                no_widening,
+            )
+            .await?;
         Ok(())
     }
 

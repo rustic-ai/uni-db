@@ -9,7 +9,8 @@ use uni_common::{
     UniError,
     core::schema::{
         Constraint, ConstraintTarget, ConstraintType, DataType, EmbeddingConfig, IndexDefinition,
-        ScalarIndexConfig, ScalarIndexType, VectorIndexConfig, validate_identifier,
+        ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft, VectorIndexConfig, no_widening,
+        validate_identifier,
     },
 };
 use uni_store::runtime::writer::Writer;
@@ -109,24 +110,34 @@ fn parse_label_config(config_val: &Value) -> Result<LabelConfig> {
     })
 }
 
-/// Register every declared property against `name` (a label or an edge type).
+/// Register every declared property against `name` (a label or an edge type)
+/// on `draft`.
 fn add_properties(
-    storage: &StorageManager,
+    draft: &mut SchemaDraft<'_>,
     name: &str,
-    properties: HashMap<String, PropertyConfig>,
+    properties: &HashMap<String, PropertyConfig>,
 ) -> Result<()> {
     for (prop_name, prop_config) in properties {
-        validate_identifier(&prop_name)?;
+        validate_identifier(prop_name)?;
         let data_type = parse_data_type(&prop_config.data_type)?;
-        storage.schema_manager().add_property_with_desc(
+        draft.add_property_with_desc(
             name,
-            &prop_name,
+            prop_name,
             data_type,
             prop_config.nullable,
-            prop_config.description,
+            prop_config.description.clone(),
         )?;
     }
     Ok(())
+}
+
+/// The `(entity, property)` pairs `prepare_declaration` widened for
+/// `properties`, for [`uni_common::core::schema::SchemaChangeSet::ensure_widened`].
+fn widened_pairs<'a>(
+    name: &'a str,
+    properties: &'a HashMap<String, PropertyConfig>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    properties.keys().map(move |prop| (name, prop.as_str()))
 }
 
 /// The storage half of declaring `properties` on `name`, before the catalog
@@ -210,13 +221,41 @@ pub async fn create_label(
     // The marker precedes the live catalog; see `mark_label_backfill_pending`.
     storage.mark_label_backfill_pending(name).await?;
 
-    // Create label
+    // Label, properties and constraints are built on a draft and published
+    // together, after every one of them (and every index definition, checked
+    // on a scratch copy) is accepted: a refusal leaves no label behind for a
+    // later commit to persist. Index definitions are registered after the
+    // backfill, as before, so the backfill writes the label table without
+    // them.
+    let description = config.description.clone();
+    let widened = widened_pairs(name, &config.properties);
     storage
         .schema_manager()
-        .add_label_with_desc(name, config.description)?;
-
-    // Add properties
-    add_properties(storage, name, config.properties)?;
+        .transact(
+            |draft| {
+                draft.add_label_with_desc(name, description.clone())?;
+                add_properties(draft, name, &config.properties)?;
+                for c in &config.constraints {
+                    draft.add_constraint(constraint_definition(name, c, true)?)?;
+                }
+                let mut scratch = draft.schema().clone();
+                let mut check = SchemaDraft::new(&mut scratch);
+                for idx in &config.indexes {
+                    if idx.property.is_none() {
+                        return Err(UniError::InvalidArgument {
+                            arg: "indexes".into(),
+                            message: "Property name required for index definition".into(),
+                        }
+                        .into());
+                    }
+                    let def = index_definition(check.schema(), name, idx)?;
+                    check.add_index(def)?;
+                }
+                Ok(())
+            },
+            |changes| async move { changes.ensure_widened(widened) },
+        )
+        .await?;
 
     // Commits from here re-validate against the declaration.
     drop(declaration_lock);
@@ -226,23 +265,11 @@ pub async fn create_label(
     };
 
     // Add indexes
-    for idx in config.indexes {
-        if idx.property.is_none() {
-            return Err(UniError::InvalidArgument {
-                arg: "indexes".into(),
-                message: "Property name required for index definition".into(),
-            }
-            .into());
-        }
-        create_index_internal(storage, name, &idx).await?;
+    for idx in &config.indexes {
+        create_index_internal(storage, name, idx).await?;
     }
 
-    // Add constraints
-    for c in config.constraints {
-        create_constraint_internal(storage, name, &c, true).await?;
-    }
-
-    storage.schema_manager().save().await?;
+    storage.schema_manager().save_if_dirty().await?;
     storage.clear_label_backfill_marker(name).await?;
     Ok(true)
 }
@@ -279,22 +306,27 @@ pub async fn create_edge_type(
         .await?
     };
 
-    storage.schema_manager().add_edge_type_with_desc(
-        name,
-        src_labels,
-        dst_labels,
-        config.description,
-    )?;
-
-    add_properties(storage, name, config.properties)?;
+    let widened = widened_pairs(name, &config.properties);
+    storage
+        .schema_manager()
+        .transact(
+            |draft| {
+                draft.add_edge_type_with_desc(
+                    name,
+                    src_labels.clone(),
+                    dst_labels.clone(),
+                    config.description.clone(),
+                )?;
+                add_properties(draft, name, &config.properties)?;
+                for c in &config.constraints {
+                    draft.add_constraint(constraint_definition(name, c, false)?)?;
+                }
+                Ok(())
+            },
+            |changes| async move { changes.ensure_widened(widened) },
+        )
+        .await?;
     drop(declaration_lock);
-
-    // Constraints
-    for c in config.constraints {
-        create_constraint_internal(storage, name, &c, false).await?;
-    }
-
-    storage.schema_manager().save().await?;
     Ok(true)
 }
 
@@ -315,7 +347,7 @@ pub async fn create_index(
     config.property = Some(property.to_string());
 
     create_index_internal(storage, label, &config).await?;
-    storage.schema_manager().save().await?;
+    storage.schema_manager().save_if_dirty().await?;
     Ok(true)
 }
 
@@ -331,42 +363,77 @@ pub async fn create_constraint(
         name: None,
     };
     // Assume label target
-    create_constraint_internal(storage, label, &config, true).await?;
-    storage.schema_manager().save().await?;
+    let constraint = constraint_definition(label, &config, true)?;
+    storage
+        .schema_manager()
+        .transact(
+            |draft| draft.add_constraint(constraint.clone()),
+            no_widening,
+        )
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_label(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_label(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_label(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_edge_type(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_edge_type(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_edge_type(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_index(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().remove_index(name)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.remove_index(name), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_constraint(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_constraint(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_constraint(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 // Internal helpers
 
+/// Registers the index `config` describes on `label` (through
+/// [`uni_common::core::schema::SchemaManager::transact`]) and builds it.
 async fn create_index_internal(
     storage: &StorageManager,
     label: &str,
     config: &IndexConfig,
 ) -> Result<()> {
+    // As registered: a scalar index's key is resolved there.
+    let def = storage
+        .schema_manager()
+        .transact(
+            |draft| {
+                let def = index_definition(draft.schema(), label, config)?;
+                draft.add_index(def.clone())?;
+                Ok(draft.get_index(def.name()).unwrap_or(def))
+            },
+            no_widening,
+        )
+        .await?;
+    build_index(storage, label, def).await
+}
+
+/// The definition of the index `config` describes on `label`, as `schema`
+/// declares the label's properties. Refuses an index without a property and
+/// an unsupported type.
+fn index_definition(schema: &Schema, label: &str, config: &IndexConfig) -> Result<IndexDefinition> {
     let prop_name = config
         .property
         .as_ref()
@@ -470,9 +537,7 @@ async fn create_index_internal(
         "SPARSE" => {
             // The term-space cardinality comes from the declared
             // `DataType::SparseVector { dimensions }` of the column.
-            let dimensions = storage
-                .schema_manager()
-                .schema()
+            let dimensions = schema
                 .properties
                 .get(label)
                 .and_then(|props| props.get(prop_name))
@@ -517,13 +582,11 @@ async fn create_index_internal(
         }
     };
 
-    storage.schema_manager().add_index(def.clone())?;
-    // As registered: a scalar index's key is resolved there.
-    let def = storage
-        .schema_manager()
-        .get_index(def.name())
-        .unwrap_or(def);
+    Ok(def)
+}
 
+/// Builds the registered index `def` on `label`.
+async fn build_index(storage: &StorageManager, label: &str, def: IndexDefinition) -> Result<()> {
     let idx_mgr = storage.index_manager();
     match def {
         // Vector indexes ALWAYS build, matching the DDL `CREATE VECTOR INDEX` path:
@@ -582,12 +645,12 @@ async fn create_index_internal(
     Ok(())
 }
 
-async fn create_constraint_internal(
-    storage: &StorageManager,
+/// The constraint `config` describes on `target_name`.
+fn constraint_definition(
     target_name: &str,
     config: &ConstraintConfig,
     is_label: bool,
-) -> Result<()> {
+) -> Result<Constraint> {
     let name = config.name.clone().unwrap_or_else(|| {
         format!(
             "{}_{}_{}",
@@ -633,15 +696,12 @@ async fn create_constraint_internal(
         ConstraintTarget::EdgeType(target_name.to_string())
     };
 
-    let constraint = Constraint {
+    Ok(Constraint {
         name,
         constraint_type,
         target,
         enabled: true,
-    };
-
-    storage.schema_manager().add_constraint(constraint)?;
-    Ok(())
+    })
 }
 
 fn parse_data_type(s: &str) -> Result<DataType> {

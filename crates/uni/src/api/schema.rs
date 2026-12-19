@@ -161,7 +161,6 @@ impl<'a> SchemaBuilder<'a> {
 
     pub async fn apply(self) -> Result<()> {
         let manager = &self.db.inner.schema;
-        let mut indexes_to_build = Vec::new();
 
         // Changes apply one at a time to the live schema, so a property name
         // refused part-way would leave the labels and properties before it
@@ -319,207 +318,69 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        for change in self.pending {
-            match change {
-                SchemaChange::AddLabel { name, description } => {
-                    match manager.add_label_with_desc(&name, description) {
-                        Ok(_) => {}
-                        Err(e) if e.to_string().contains("already exists") => {}
-                        Err(e) => {
-                            return Err(UniError::Schema {
-                                message: e.to_string(),
-                            });
-                        }
-                    }
-                }
-                SchemaChange::AddProperty {
-                    label_or_type,
-                    name,
-                    data_type,
-                    nullable,
-                    description,
-                } => {
-                    // `declare_property` is idempotent for an identical re-declaration
-                    // (the register-on-every-open pattern) but errors on a type or
-                    // nullability conflict. The old `add_property_with_desc` +
-                    // swallow-"already exists" combination silently ignored dim
-                    // changes like VECTOR(4) → VECTOR(8) (issue #137).
-                    // A `NOT NULL` property cannot be satisfied by rows that
-                    // already exist -- they have no value for it. `property()`
-                    // defaults to NOT NULL, so rejecting would make the most
-                    // common builder call fail against any populated label.
-                    // Record it as nullable instead, and say so: the catalog
-                    // then matches what the data can actually support, rather
-                    // than asserting a constraint every existing row violates.
-                    // (NOT NULL is enforced forward, at write time, either way.)
-                    //
-                    // That adjustment applies only to a property being added.
-                    // Applying it to one already in the catalog was issue #286:
-                    // a label declared while empty recorded NOT NULL, and every
-                    // later re-declaration of the same unchanged schema was
-                    // rewritten to nullable and then collided with the recorded
-                    // value, so a store could not be reopened once it held rows.
-                    // `declare_property` decides idempotency by comparing the
-                    // declaration against the stored one, so anything that
-                    // rewrites the declaration first defeats that check.
-                    let existing_nullable = manager
-                        .schema()
+        // A new property's nullability depends on whether rows exist that
+        // cannot satisfy NOT NULL, which is an async count; decided here, for
+        // every property the live catalog lacks, so the draft below is built
+        // synchronously.
+        let mut new_nullability: Vec<Option<bool>> = Vec::with_capacity(self.pending.len());
+        {
+            let schema = manager.schema();
+            for change in &self.pending {
+                let decided = match change {
+                    SchemaChange::AddProperty {
+                        label_or_type,
+                        name,
+                        nullable,
+                        ..
+                    } if !schema
                         .properties
-                        .get(&label_or_type)
-                        .and_then(|props| props.get(&name))
-                        .map(|meta| meta.nullable);
-                    let effective_nullable = match existing_nullable {
-                        // Recorded nullable, now re-declared NOT NULL: this is
-                        // the adjustment below, already applied on an earlier
-                        // open. Keep the recorded value so re-registering the
-                        // same schema stays a no-op.
-                        Some(true) if !nullable => true,
-                        // Otherwise pass the declaration through untouched and
-                        // let `declare_property` judge it — identical is a
-                        // no-op, a genuine change still errors (issue #137).
-                        Some(_) => nullable,
-                        // New property: relax NOT NULL only if rows exist that
-                        // cannot satisfy it. Counting rows here rather than
-                        // above also keeps re-registration off the row-count
-                        // path entirely. Unflushed rows exist too; see
-                        // `existing_row_count`.
-                        None => {
-                            let l0 = self
-                                .db
-                                .inner
-                                .writer
-                                .as_ref()
-                                .map(|w| w.committed_l0_context())
-                                .unwrap_or_default();
+                        .get(label_or_type)
+                        .is_some_and(|props| props.contains_key(name)) =>
+                    {
+                        // Unflushed rows exist too; see `existing_row_count`.
+                        let l0 = self
+                            .db
+                            .inner
+                            .writer
+                            .as_ref()
+                            .map(|w| w.committed_l0_context())
+                            .unwrap_or_default();
+                        Some(
                             self.db
                                 .inner
                                 .storage
-                                .new_property_nullability(&label_or_type, &name, nullable, &l0)
+                                .new_property_nullability(label_or_type, name, *nullable, &l0)
                                 .await
-                                .map_err(UniError::Internal)?
-                        }
-                    };
-                    manager
-                        .declare_property(
-                            &label_or_type,
-                            &name,
-                            data_type.clone(),
-                            effective_nullable,
-                            description,
+                                .map_err(UniError::Internal)?,
                         )
-                        .map_err(|e| UniError::Schema {
-                            message: e.to_string(),
-                        })?;
-                }
-                SchemaChange::AddIndex(idx) => {
-                    // The Python config paths build an `IndexDefinition` with no
-                    // schema in scope, so a vector index can still carry the
-                    // `AUTO_SUB_VECTORS` sentinel here. Resolve it (and attach a
-                    // refine default) against the declared column type before it
-                    // is registered, so a persisted schema never holds the
-                    // sentinel regardless of which surface created the index.
-                    let idx = match idx {
-                        uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
-                            let snapshot = manager.schema();
-                            let dim =
-                                uni_store::storage::index_manager::index_build_dim(&snapshot, &cfg);
-                            uni_store::storage::index_manager::resolve_vector_index_defaults(
-                                &mut cfg, dim, None,
-                            );
-                            uni_common::core::schema::IndexDefinition::Vector(cfg)
-                        }
-                        // The key a scalar index is stored with, so that the
-                        // comparison below sees the same configuration. A
-                        // refusal is reported by `add_index`.
-                        uni_common::core::schema::IndexDefinition::Scalar(mut cfg) => {
-                            let _ = manager.schema().resolve_scalar_index(&mut cfg);
-                            uni_common::core::schema::IndexDefinition::Scalar(cfg)
-                        }
-                        other => other,
-                    };
-                    // Skip the synchronous Lance rebuild when the index is
-                    // already registered with the same config — re-applying
-                    // the same schema is the documented "register on every
-                    // KB-open" pattern, and rebuilding all indexes per
-                    // re-apply is what made KB-open take minutes (issue
-                    // rustic-ai/uni-db#63).
-                    //
-                    // Compare configuration only. `IndexDefinition`'s derived
-                    // `PartialEq` includes lifecycle `metadata`, which only the
-                    // storage layer sets after a build, while a declaration
-                    // always carries the default. Comparing with `==` therefore
-                    // reported "different" for every index that had actually
-                    // been built, so this guard stopped working the moment it
-                    // mattered and #63's rebuild-per-open came back.
-                    //
-                    // When the config matches, leave the stored definition
-                    // alone: `add_index` is upsert-by-name and would replace it
-                    // with this metadata-less declaration, discarding the
-                    // build status and timestamp that the index-lifecycle
-                    // reporting reads.
-                    let already_present = manager
-                        .get_index(idx.name())
-                        .is_some_and(|existing| existing.same_config_as(&idx));
-                    if !already_present {
-                        manager
-                            .add_index(idx.clone())
-                            .map_err(|e| UniError::Schema {
-                                message: e.to_string(),
-                            })?;
-                        indexes_to_build.push(idx.label().to_string());
                     }
-                }
-                SchemaChange::AddEdgeType {
-                    name,
-                    from_labels,
-                    to_labels,
-                    description,
-                } => {
-                    // Keep the requested endpoint labels to compare against the
-                    // stored definition if the edge type already exists.
-                    let requested_from = from_labels.clone();
-                    let requested_to = to_labels.clone();
-                    match manager.add_edge_type_with_desc(
-                        &name,
-                        from_labels,
-                        to_labels,
-                        description,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) if e.to_string().contains("already exists") => {
-                            // `add_edge_type_with_desc` errors on NAME collision
-                            // and returns BEFORE updating the stored labels. A
-                            // re-declaration is idempotent only when the existing
-                            // endpoint labels match; a re-declaration with
-                            // different from/to labels is a real conflict that
-                            // must not be silently swallowed (which would leave
-                            // the stale definition). Mirror `declare_property`
-                            // and surface it.
-                            let existing_schema = manager.schema();
-                            let matches = existing_schema
-                                .get_edge_type_case_insensitive(&name)
-                                .is_some_and(|m| {
-                                    m.src_labels == requested_from && m.dst_labels == requested_to
-                                });
-                            if !matches {
-                                return Err(UniError::Schema {
-                                    message: format!(
-                                        "edge type '{name}' already exists with different \
-                                         endpoint labels; drop it before re-declaring with \
-                                         from={requested_from:?} to={requested_to:?}"
-                                    ),
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            return Err(UniError::Schema {
-                                message: e.to_string(),
-                            });
-                        }
-                    }
-                }
+                    _ => None,
+                };
+                new_nullability.push(decided);
             }
         }
+
+        // Every change is built on a draft and published together, after all
+        // of them are accepted, storage is widened and the catalog is saved: a
+        // change refused part-way leaves none of the batch behind (#366 K1).
+        let pending = &self.pending;
+        let widened = by_entity.iter().flat_map(|(entity, props)| {
+            props
+                .iter()
+                .map(move |(name, _)| (entity.as_str(), name.as_str()))
+        });
+        let mut indexes_to_build = manager
+            .transact(
+                |draft| build_draft(draft, pending, &new_nullability),
+                |changes| async move { changes.ensure_widened(widened) },
+            )
+            .await
+            .map_err(|e| match e.downcast::<UniError>() {
+                Ok(uni) => uni,
+                Err(e) => UniError::Schema {
+                    message: e.to_string(),
+                },
+            })?;
 
         // The catalog holds the declaration: commits from here re-validate
         // against it. Released before the backfill, whose flush barrier takes
@@ -545,12 +406,9 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        // Test-only seam (no-op without `fail/failpoints`): the live catalog
-        // holds this batch's properties and is not yet saved, so any commit
-        // here persists it.
+        // Test-only seam (no-op without `fail/failpoints`): the batch is
+        // saved and live, its backfill done, its markers not yet cleared.
         fail::fail_point!("schema_builder::declared-before-save");
-
-        manager.save().await.map_err(UniError::Internal)?;
 
         for label in &new_labels {
             self.db
@@ -576,6 +434,195 @@ impl<'a> SchemaBuilder<'a> {
 
         Ok(())
     }
+}
+
+/// Applies `pending` to `draft`, in order, for [`SchemaBuilder::apply`].
+///
+/// `new_nullability[i]` is the nullability decided for `pending[i]` when it
+/// adds a property the live catalog lacked. Returns the labels whose new
+/// indexes must be built once the draft is live.
+fn build_draft(
+    draft: &mut uni_common::core::schema::SchemaDraft<'_>,
+    pending: &[SchemaChange],
+    new_nullability: &[Option<bool>],
+) -> anyhow::Result<Vec<String>> {
+    let schema_err = |e: anyhow::Error| -> anyhow::Error {
+        UniError::Schema {
+            message: e.to_string(),
+        }
+        .into()
+    };
+    let mut indexes_to_build = Vec::new();
+    for (change, decided) in pending.iter().zip(new_nullability) {
+        match change {
+            SchemaChange::AddLabel { name, description } => {
+                match draft.add_label_with_desc(name, description.clone()) {
+                    Ok(_) => {}
+                    Err(e) if e.to_string().contains("already exists") => {}
+                    Err(e) => return Err(schema_err(e)),
+                }
+            }
+            SchemaChange::AddProperty {
+                label_or_type,
+                name,
+                data_type,
+                nullable,
+                description,
+            } => {
+                // `declare_property` is idempotent for an identical re-declaration
+                // (the register-on-every-open pattern) but errors on a type or
+                // nullability conflict. The old `add_property_with_desc` +
+                // swallow-"already exists" combination silently ignored dim
+                // changes like VECTOR(4) → VECTOR(8) (issue #137).
+                // A `NOT NULL` property cannot be satisfied by rows that
+                // already exist -- they have no value for it. `property()`
+                // defaults to NOT NULL, so rejecting would make the most
+                // common builder call fail against any populated label.
+                // Record it as nullable instead, and say so: the catalog
+                // then matches what the data can actually support, rather
+                // than asserting a constraint every existing row violates.
+                // (NOT NULL is enforced forward, at write time, either way.)
+                //
+                // That adjustment applies only to a property being added.
+                // Applying it to one already in the catalog was issue #286:
+                // a label declared while empty recorded NOT NULL, and every
+                // later re-declaration of the same unchanged schema was
+                // rewritten to nullable and then collided with the recorded
+                // value, so a store could not be reopened once it held rows.
+                // `declare_property` decides idempotency by comparing the
+                // declaration against the stored one, so anything that
+                // rewrites the declaration first defeats that check.
+                let existing_nullable = draft
+                    .schema()
+                    .properties
+                    .get(label_or_type)
+                    .and_then(|props| props.get(name))
+                    .map(|meta| meta.nullable);
+                let effective_nullable = match existing_nullable {
+                    // Recorded nullable, now re-declared NOT NULL: this is
+                    // the adjustment below, already applied on an earlier
+                    // open. Keep the recorded value so re-registering the
+                    // same schema stays a no-op.
+                    Some(true) if !nullable => true,
+                    // Otherwise pass the declaration through untouched and
+                    // let `declare_property` judge it — identical is a
+                    // no-op, a genuine change still errors (issue #137).
+                    Some(_) => *nullable,
+                    // New property: relax NOT NULL only if rows exist that
+                    // cannot satisfy it, as decided before the draft.
+                    None => decided.unwrap_or(*nullable),
+                };
+                draft
+                    .declare_property(
+                        label_or_type,
+                        name,
+                        data_type.clone(),
+                        effective_nullable,
+                        description.clone(),
+                    )
+                    .map_err(schema_err)?;
+            }
+            SchemaChange::AddIndex(idx) => {
+                // The Python config paths build an `IndexDefinition` with no
+                // schema in scope, so a vector index can still carry the
+                // `AUTO_SUB_VECTORS` sentinel here. Resolve it (and attach a
+                // refine default) against the declared column type before it
+                // is registered, so a persisted schema never holds the
+                // sentinel regardless of which surface created the index.
+                let idx = match idx.clone() {
+                    uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
+                        let dim = uni_store::storage::index_manager::index_build_dim(
+                            draft.schema(),
+                            &cfg,
+                        );
+                        uni_store::storage::index_manager::resolve_vector_index_defaults(
+                            &mut cfg, dim, None,
+                        );
+                        uni_common::core::schema::IndexDefinition::Vector(cfg)
+                    }
+                    // The key a scalar index is stored with, so that the
+                    // comparison below sees the same configuration. A
+                    // refusal is reported by `add_index`.
+                    uni_common::core::schema::IndexDefinition::Scalar(mut cfg) => {
+                        let _ = draft.schema().resolve_scalar_index(&mut cfg);
+                        uni_common::core::schema::IndexDefinition::Scalar(cfg)
+                    }
+                    other => other,
+                };
+                // Skip the synchronous Lance rebuild when the index is
+                // already registered with the same config — re-applying
+                // the same schema is the documented "register on every
+                // KB-open" pattern, and rebuilding all indexes per
+                // re-apply is what made KB-open take minutes (issue
+                // rustic-ai/uni-db#63).
+                //
+                // Compare configuration only. `IndexDefinition`'s derived
+                // `PartialEq` includes lifecycle `metadata`, which only the
+                // storage layer sets after a build, while a declaration
+                // always carries the default. Comparing with `==` therefore
+                // reported "different" for every index that had actually
+                // been built, so this guard stopped working the moment it
+                // mattered and #63's rebuild-per-open came back.
+                //
+                // When the config matches, leave the stored definition
+                // alone: `add_index` is upsert-by-name and would replace it
+                // with this metadata-less declaration, discarding the
+                // build status and timestamp that the index-lifecycle
+                // reporting reads.
+                let already_present = draft
+                    .get_index(idx.name())
+                    .is_some_and(|existing| existing.same_config_as(&idx));
+                if !already_present {
+                    let label = idx.label().to_string();
+                    draft.add_index(idx).map_err(schema_err)?;
+                    indexes_to_build.push(label);
+                }
+            }
+            SchemaChange::AddEdgeType {
+                name,
+                from_labels,
+                to_labels,
+                description,
+            } => {
+                match draft.add_edge_type_with_desc(
+                    name,
+                    from_labels.clone(),
+                    to_labels.clone(),
+                    description.clone(),
+                ) {
+                    Ok(_) => {}
+                    Err(e) if e.to_string().contains("already exists") => {
+                        // `add_edge_type_with_desc` errors on NAME collision
+                        // and returns BEFORE updating the stored labels. A
+                        // re-declaration is idempotent only when the existing
+                        // endpoint labels match; a re-declaration with
+                        // different from/to labels is a real conflict that
+                        // must not be silently swallowed (which would leave
+                        // the stale definition). Mirror `declare_property`
+                        // and surface it.
+                        let matches = draft
+                            .schema()
+                            .get_edge_type_case_insensitive(name)
+                            .is_some_and(|m| {
+                                &m.src_labels == from_labels && &m.dst_labels == to_labels
+                            });
+                        if !matches {
+                            return Err(UniError::Schema {
+                                message: format!(
+                                    "edge type '{name}' already exists with different \
+                                     endpoint labels; drop it before re-declaring with \
+                                     from={from_labels:?} to={to_labels:?}"
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                    Err(e) => return Err(schema_err(e)),
+                }
+            }
+        }
+    }
+    Ok(indexes_to_build)
 }
 
 #[must_use = "builders do nothing until .done() or .apply() is called"]
@@ -1433,9 +1480,34 @@ impl Uni {
                 .map_err(UniError::Internal)?;
         }
 
-        // We need a way to update the schema in SchemaManager.
-        // I'll add a `replace_schema` or similar to SchemaManager.
-        self.inner.schema.replace_schema(schema);
+        // Published through a draft: saved before it goes live, so a failed
+        // save leaves the catalog as it was rather than a loaded schema that
+        // only a later commit's `save_if_dirty` might persist.
+        let widened = added.iter().flat_map(|(entity, _, props)| {
+            props
+                .iter()
+                .map(move |(name, _)| (entity.as_str(), name.as_str()))
+        });
+        let loaded = &schema;
+        self.inner
+            .schema
+            .transact(
+                |draft| {
+                    draft.replace(schema.clone());
+                    Ok(())
+                },
+                |mut changes| async move {
+                    // A property of an entity the file declares neither as a
+                    // label nor as an edge type has no table to widen, as
+                    // `added` above reflects.
+                    changes.added_properties.retain(|(entity, _, _)| {
+                        loaded.labels.contains_key(entity) || loaded.edge_types.contains_key(entity)
+                    });
+                    changes.ensure_widened(widened)
+                },
+            )
+            .await
+            .map_err(UniError::Internal)?;
         // Commits from here re-validate against the loaded schema.
         drop(declaration_lock);
 

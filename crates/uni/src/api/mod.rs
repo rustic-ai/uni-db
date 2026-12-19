@@ -783,6 +783,9 @@ impl UniInner {
         merged_schema
             .distrust_verifications_after(trusted_since)
             .map_err(UniError::Internal)?;
+        if self.is_read_only() {
+            read_post_fork_labels_schemaless(&scope, &merged_schema);
+        }
         let forked_storage = Arc::new(
             self.storage
                 .at_fork_with_schema(scope.clone(), merged_schema.clone()),
@@ -903,6 +906,17 @@ impl UniInner {
                 .await
                 .map_err(UniError::Internal)?;
         }
+        // A label primary declared after this fork was created arrives in the
+        // merged schema, so this view reads it from its label table. But the
+        // fork's rows of it were written while it was schemaless, into the
+        // fork's branch of the main table only: primary's declaration
+        // backfilled primary's label table, never the fork's. Copy them now,
+        // as the declaration would have. See `migrate_post_fork_labels`.
+        if !self.is_read_only() {
+            migrate_post_fork_labels(&scope, &merged_schema, &forked_writer_arc)
+                .await
+                .map_err(UniError::Internal)?;
+        }
         // The fork's catalog view is never saved, so a downgrade stays in it.
         forked_writer_arc
             .distrust_conformance_after_unmarked_writes(false)
@@ -949,6 +963,134 @@ impl UniInner {
             recovered_commits,
         ))
     }
+}
+
+/// Whether the WAL still holds every commit this store ever made: its oldest
+/// segment is LSN 1, the first a fresh log assigns.
+///
+/// Only a published flush truncates the WAL, deleting the segments at or below
+/// its mark, so a store with no manifest whose log still starts at LSN 1 has
+/// lost nothing to truncation. A store whose manifests were lost after a flush
+/// (issue #72) has had its oldest segments truncated and fails this. So does a
+/// fresh store whose very first WAL write failed (that LSN is consumed but no
+/// segment holds it): it is refused as before, conservatively.
+///
+/// # Errors
+///
+/// The WAL could not be listed or read.
+async fn wal_holds_every_commit(wal: &WriteAheadLog) -> Result<bool> {
+    let replay = wal
+        .replay_segments_since(0)
+        .await
+        .map_err(UniError::Internal)?;
+    Ok(replay.segments.first().is_some_and(|s| s.lsn == 1))
+}
+
+/// Labels primary declared after `scope`'s fork was created whose table the
+/// fork has no branch of.
+///
+/// Rows of a schemaless label live only in the main vertex table. Declaring
+/// the label on primary backfills primary's label table (#304) and adds the
+/// label to the schema every fork merges on open, so a reopened fork reads the
+/// label from its label table -- where the fork has no rows: they are in its
+/// branch of the main table, and its label table is unbranched (it reads
+/// empty). A label whose table the fork has a branch of was declared when the
+/// fork's rows of it were flushed, or was backfilled already.
+///
+/// Only labels created after the fork are considered, so an open does not
+/// scan the main table for every declared label. A catalog saved before
+/// labels carried `created_at` loads them as created now, which only costs
+/// an idempotent backfill.
+fn labels_awaiting_fork_backfill(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::Schema,
+) -> Vec<String> {
+    let created = scope.fork_info().created_at;
+    schema
+        .labels
+        .iter()
+        .filter(|(_, meta)| {
+            matches!(
+                meta.state,
+                uni_common::core::schema::SchemaElementState::Active
+            ) && meta.created_at >= created
+        })
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            scope
+                .branch_for(&uni_store::backend::table_names::vertex_table_name(name))
+                .is_none()
+        })
+        .collect()
+}
+
+/// Backfill a writable fork's label tables for the labels
+/// [`labels_awaiting_fork_backfill`] names.
+///
+/// Copies the fork's rows from its fused view of the main table into its
+/// branch of the label table, exactly as the declaration does on primary.
+/// The backfill is idempotent and appends only, so it is fork-safe: the
+/// writes land on a private branch tip (`BranchedBackend::ensure_branch_for_new`
+/// starts it empty even though primary's table already has rows), never on
+/// main, so no primary row written after the fork point leaks in.
+///
+/// # Errors
+///
+/// Propagates the backfill's failures.
+async fn migrate_post_fork_labels(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+    writer: &uni_store::runtime::writer::Writer,
+) -> anyhow::Result<()> {
+    for label in labels_awaiting_fork_backfill(scope, &schema.schema()) {
+        let copied = writer.backfill_declared_label(&label).await?;
+        if copied > 0 {
+            tracing::info!(
+                fork_id = %scope.fork_id(),
+                label,
+                copied,
+                "backfilled a fork's rows of a label primary declared after the fork"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Leave the labels [`labels_awaiting_fork_backfill`] names out of a
+/// read-only fork view's schema.
+///
+/// A read-only view writes nothing, so it cannot backfill them; read as
+/// declared, it would find their label tables empty. Left undeclared, they are
+/// read as schemaless labels are -- from the main table and L0, by label name
+/// -- which is where every row this fork has of them is. The schema is the
+/// view's own merged copy, never saved.
+fn read_post_fork_labels_schemaless(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+) {
+    let current = schema.schema();
+    let pending = labels_awaiting_fork_backfill(scope, &current);
+    if pending.is_empty() {
+        return;
+    }
+    let mut view = (*current).clone();
+    for label in &pending {
+        view.labels.remove(label);
+        view.properties.remove(label);
+    }
+    view.indexes
+        .retain(|i| !pending.iter().any(|l| l == i.label()));
+    view.constraints.retain(|c| {
+        !matches!(&c.target,
+            uni_common::core::schema::ConstraintTarget::Label(l) if pending.contains(l))
+    });
+    schema.replace_schema(view);
+    tracing::info!(
+        fork_id = %scope.fork_id(),
+        labels = ?pending,
+        "read-only fork view reads labels primary declared after the fork as schemaless \
+         until a writable open backfills them"
+    );
 }
 
 impl Uni {
@@ -2612,6 +2754,9 @@ impl UniBuilder {
 
         // The manifest the store resumes from, for its ID marks.
         let mut recovered_manifest = latest_snapshot.clone();
+        // Labels and edge types whose tables a crashed first flush's discard
+        // emptied: their indexes are rebuilt, as after a reconcile.
+        let mut first_flush_discarded: Vec<String> = Vec::new();
         let (start_version, wal_high_water_mark) = if let Some(ref snapshot) = latest_snapshot {
             (
                 snapshot.version_high_water_mark + 1,
@@ -2625,9 +2770,15 @@ impl UniBuilder {
                 .await
                 .unwrap_or(false);
 
+            // The same local root as the primary WAL below, so a `<db>/wal`
+            // that is not a directory fails here instead of reading as an
+            // empty log; and the error propagates, since taking "cannot tell"
+            // for "no WAL" opened the store as if it had no unpublished
+            // commits.
             let wal_check =
-                WriteAheadLog::new(wal_store.clone(), object_store::path::Path::from("wal"));
-            let has_wal = wal_check.has_segments().await.unwrap_or(false);
+                WriteAheadLog::new(wal_store.clone(), object_store::path::Path::from("wal"))
+                    .with_local_root(persistence_data_path.clone());
+            let has_wal = wal_check.has_segments().await.map_err(UniError::Internal)?;
 
             if has_manifests {
                 // Manifests exist but latest pointer is missing — try to recover from manifests
@@ -2704,6 +2855,29 @@ impl UniBuilder {
                          crashed before its first flush. Replaying WAL from version 0."
                     );
                     (0, 0)
+                } else if !self.read_only && wal_holds_every_commit(&wal_check).await? {
+                    // A crash inside the first flush, after it committed tables
+                    // and before its manifest: the #275 window, one step later.
+                    // Nothing was ever published (no manifest exists) and the
+                    // WAL was never truncated (only a published flush truncates
+                    // it, and it still starts at its first LSN), so the tables
+                    // hold nothing the WAL does not. Discard them as unpublished
+                    // commits are discarded, and replay from 0.
+                    first_flush_discarded = storage
+                        .discard_unpublished_first_flush()
+                        .await
+                        .map_err(UniError::Internal)?;
+                    (0, 0)
+                } else if self.read_only && wal_holds_every_commit(&wal_check).await? {
+                    // The same crash, but a read-only handle writes nothing, so
+                    // it cannot discard the unpublished tables it would read.
+                    return Err(UniError::Internal(anyhow::anyhow!(
+                        "Database crashed during its first flush: {} table(s) hold \
+                         commits no manifest names, and the WAL holds every commit. \
+                         Open it writable once to recover; a read-only open cannot \
+                         discard the unpublished tables.",
+                        tables.len()
+                    )));
                 } else {
                     return Err(UniError::Internal(anyhow::anyhow!(
                         "Database has WAL segments and {} table(s) but no snapshot \
@@ -2738,6 +2912,10 @@ impl UniBuilder {
                 .map_err(UniError::Internal)?;
             // An index recorded built over a version the reconcile rolled
             // back is rebuilt.
+            let mut undone = undone;
+            undone.extend(first_flush_discarded);
+            undone.sort_unstable();
+            undone.dedup();
             stale_index_labels = storage
                 .mark_indexes_stale(&undone)
                 .await

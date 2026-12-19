@@ -29,21 +29,43 @@ fn parse_lsn_from_filename(path: &Path) -> Option<u64> {
     filename.get(..20).and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Put a batch whose flush failed back in front of what arrived since,
-/// shifting the later commit spans past it.
-fn restore_unflushed(state: &mut WalState, batch: Vec<Mutation>, spans: Vec<CommitSpan>) {
-    let offset = batch.len();
-    let new_mutations = std::mem::take(&mut state.buffer);
-    let new_spans = std::mem::take(&mut state.spans);
-    state.buffer = batch;
-    state.buffer.extend(new_mutations);
-    state.spans = spans;
-    state
-        .spans
-        .extend(new_spans.into_iter().map(|span| CommitSpan {
-            start: span.start + offset,
-            len: span.len,
-        }));
+/// Reject a batch whose flush failed: one policy for every failure branch.
+///
+/// A failed commit has no effect. Every commit span's mutations are dropped,
+/// never requeued: the commit reports failure and is not merged into L0, so
+/// carrying its mutations into a later segment would resurrect a write the
+/// caller was told failed (#366). Plain appends are different: a declared
+/// trigger's action or a non-transactional write is already applied to main
+/// L0 when it is appended, so they are put back, in their order, ahead of
+/// whatever arrived since, and reach the next segment. Each dropped commit's
+/// ticket is recorded as rejected for [`WriteAheadLog::flush_commit`].
+fn reject_unflushed(
+    state: &mut WalState,
+    batch: Vec<Mutation>,
+    spans: &[CommitSpan],
+    tickets: &[u64],
+) {
+    let mut in_commit = vec![false; batch.len()];
+    for span in spans {
+        for owned in in_commit.iter_mut().skip(span.start).take(span.len) {
+            *owned = true;
+        }
+    }
+    let requeue: Vec<Mutation> = batch
+        .into_iter()
+        .zip(in_commit)
+        .filter_map(|(mutation, owned)| (!owned).then_some(mutation))
+        .collect();
+    let offset = requeue.len();
+    let newer = std::mem::take(&mut state.buffer);
+    state.buffer = requeue;
+    state.buffer.extend(newer);
+    for span in &mut state.spans {
+        span.start += offset;
+    }
+    for ticket in tickets {
+        state.outcomes.insert(*ticket, CommitOutcome::Rejected);
+    }
 }
 
 /// Magic prefix of checksummed (v2) WAL segments.
@@ -107,6 +129,23 @@ pub fn decode_segment(bytes: &[u8]) -> std::result::Result<WalSegment, String> {
 #[cfg(test)]
 pub(crate) static FAIL_NEXT_FSYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only fault injection for the serialize and put branches of a flush:
+/// [`FAULT_NONE`], [`FAULT_SERIALIZE`] (serialization fails),
+/// [`FAULT_PUT`] (the put fails and writes nothing) or
+/// [`FAULT_PUT_LANDED`] (the put writes the segment, then reports failure).
+/// Consumed by the next flush. Process-isolated under nextest.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_FLUSH: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(FAULT_NONE);
+#[cfg(test)]
+pub(crate) const FAULT_NONE: u8 = 0;
+#[cfg(test)]
+pub(crate) const FAULT_SERIALIZE: u8 = 1;
+#[cfg(test)]
+pub(crate) const FAULT_PUT: u8 = 2;
+#[cfg(test)]
+pub(crate) const FAULT_PUT_LANDED: u8 = 3;
 
 /// Fsync a freshly written file and its parent directory.
 ///
@@ -294,6 +333,44 @@ pub struct WalSegment {
     pub commits: Vec<CommitSpan>,
 }
 
+/// A buffered commit, returned by [`WriteAheadLog::append_commit`] and
+/// redeemed by [`WriteAheadLog::flush_commit`], which reports whether that
+/// commit's own mutations became durable.
+#[must_use = "a commit is durable only once `flush_commit` reports it"]
+#[derive(Debug)]
+pub struct CommitTicket(Option<u64>);
+
+/// What became of a buffered commit's span.
+#[derive(Debug, Clone, Copy)]
+enum CommitOutcome {
+    /// Written in the segment at this LSN.
+    Durable(u64),
+    /// Its flush failed; the span was dropped.
+    Rejected,
+}
+
+/// The result of one flush attempt.
+#[must_use]
+enum FlushOutcome {
+    /// Nothing to write; the highest flushed LSN.
+    Unchanged(u64),
+    /// The segment at this LSN is durable.
+    Durable(u64),
+    /// The flush failed. Its commits were dropped and its plain appends
+    /// requeued (`reject_unflushed`).
+    Rejected(anyhow::Error),
+}
+
+impl FlushOutcome {
+    /// The flushed LSN, or the failure.
+    fn into_result(self) -> Result<u64> {
+        match self {
+            Self::Unchanged(lsn) | Self::Durable(lsn) => Ok(lsn),
+            Self::Rejected(e) => Err(e),
+        }
+    }
+}
+
 /// A transaction commit's mutations within a [`WalSegment`]:
 /// `mutations[start..start + len]`.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,9 +483,16 @@ pub struct WriteAheadLog {
 }
 
 struct WalState {
+    /// Buffered mutations: commit spans and, between them, plain appends.
     buffer: Vec<Mutation>,
     /// The commits among `buffer`; see [`WalSegment::commits`].
     spans: Vec<CommitSpan>,
+    /// The [`CommitTicket`] of each span, parallel to `spans`.
+    span_tickets: Vec<u64>,
+    /// The next [`CommitTicket`] id.
+    next_ticket: u64,
+    /// Outcomes of flushed commits not yet redeemed by `flush_commit`.
+    outcomes: std::collections::HashMap<u64, CommitOutcome>,
     /// The highest announced mark a durable segment records.
     written_announced: u64,
     /// Current LSN counter (incremented per flush)
@@ -428,6 +512,9 @@ impl WriteAheadLog {
             state: Mutex::new(WalState {
                 buffer: Vec::new(),
                 spans: Vec::new(),
+                span_tickets: Vec::new(),
+                next_ticket: 0,
+                outcomes: std::collections::HashMap::new(),
                 written_announced: 0,
                 next_lsn: 1, // Start at 1 so 0 means "no WAL"
                 flushed_lsn: 0,
@@ -488,8 +575,44 @@ impl WriteAheadLog {
         }
     }
 
+    /// Refuses a local log whose directory is something other than a
+    /// directory.
+    ///
+    /// `object_store::LocalFileSystem::list` answers `Ok([])` for a prefix
+    /// that is a regular file, so every reader of the log took a WAL it could
+    /// not read for an empty one: the open succeeded and every acknowledged
+    /// commit the log held was lost without a word. An absent directory is a
+    /// log with no segments yet; anything else that is not a directory (or
+    /// cannot be inspected) fails here. A no-op for remote stores, which have
+    /// no such thing as a prefix that is a file.
+    ///
+    /// # Errors
+    /// When the log's path exists and is not a directory, or its metadata
+    /// cannot be read.
+    async fn check_log_directory(&self) -> Result<()> {
+        let Some(root) = &self.local_root else {
+            return Ok(());
+        };
+        let dir = root.join(self.prefix.as_ref());
+        match tokio::fs::metadata(&dir).await {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(anyhow::anyhow!(
+                "WAL directory {} is not a directory; refusing to read it as an empty log",
+                dir.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e)
+                .context(format!("cannot inspect WAL directory {}", dir.display()))),
+        }
+    }
+
     /// Initialize WAL state from existing segments (called on startup)
+    ///
+    /// # Errors
+    /// When the log's directory is not a directory
+    /// ([`Self::check_log_directory`]), or the log cannot be listed or read.
     pub async fn initialize(&self) -> Result<u64> {
+        self.check_log_directory().await?;
         self.wait_for_pending_seals().await;
         let max_lsn = self.find_max_lsn().await?;
         {
@@ -522,6 +645,7 @@ impl WriteAheadLog {
     /// Find the maximum LSN in existing WAL segments by parsing filenames.
     /// Only downloads segments if filename parsing fails (fallback).
     async fn find_max_lsn(&self) -> Result<u64> {
+        self.check_log_directory().await?;
         let metas = list_with_timeout(&self.store, Some(&self.prefix), DEFAULT_TIMEOUT).await?;
         let mut max_lsn: u64 = 0;
 
@@ -568,21 +692,58 @@ impl WriteAheadLog {
     /// Append a transaction commit's mutations as one unit, recorded as a
     /// [`CommitSpan`] of the segment they are flushed in.
     ///
+    /// The commit is durable only when [`Self::flush_commit`] says so. If the
+    /// flush carrying it fails, its mutations are dropped, never carried into
+    /// a later segment.
+    ///
     /// # Errors
     /// When the state lock is poisoned.
-    pub fn append_commit(&self, mutations: Vec<Mutation>) -> Result<()> {
+    pub fn append_commit(&self, mutations: Vec<Mutation>) -> Result<CommitTicket> {
         if mutations.is_empty() {
-            return Ok(());
+            return Ok(CommitTicket(None));
         }
         let mut state = acquire_mutex(&self.state, "wal_state")?;
         let span = CommitSpan {
             start: state.buffer.len(),
             len: mutations.len(),
         };
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
         metrics::counter!("uni_wal_entries_total").increment(mutations.len() as u64);
         state.buffer.extend(mutations);
         state.spans.push(span);
-        Ok(())
+        state.span_tickets.push(ticket);
+        Ok(CommitTicket(Some(ticket)))
+    }
+
+    /// Flush, then report whether the commit behind `ticket` is durable.
+    ///
+    /// Returns the LSN of the segment holding the commit. The answer is the
+    /// commit's own: if another caller's flush already wrote it, that
+    /// segment's LSN is returned even when this flush finds nothing to write;
+    /// if a flush dropped it, this fails even when a later flush succeeds.
+    /// A commit with no mutations reports the flush's own result.
+    ///
+    /// # Errors
+    /// When the flush carrying the commit failed, or the state lock is
+    /// poisoned.
+    pub async fn flush_commit(&self, ticket: CommitTicket) -> Result<u64> {
+        let flushed = self.flush().await;
+        let Some(id) = ticket.0 else {
+            return flushed;
+        };
+        let outcome = acquire_mutex(&self.state, "wal_state")?
+            .outcomes
+            .remove(&id);
+        match outcome {
+            Some(CommitOutcome::Durable(lsn)) => Ok(lsn),
+            Some(CommitOutcome::Rejected) => Err(flushed.err().unwrap_or_else(|| {
+                anyhow::anyhow!("WAL commit was dropped by an earlier failed flush")
+            })),
+            None => Err(flushed
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("WAL commit {id} has no flush outcome"))),
+        }
     }
 
     /// The announced mark this log stamps into its segments. The writer's
@@ -616,7 +777,7 @@ impl WriteAheadLog {
     /// # Errors
     /// As [`Self::flush`].
     pub async fn seal(&self) -> Result<u64> {
-        self.flush_inner(true).await
+        self.flush_inner(true).await?.into_result()
     }
 
     /// Whether [`Self::seal`] would write: the announced mark is ahead of
@@ -632,26 +793,35 @@ impl WriteAheadLog {
     /// Flush buffered mutations to a WAL segment. Returns the LSN of the flushed segment.
     #[instrument(skip(self), fields(lsn, mutations_count, size_bytes))]
     pub async fn flush(&self) -> Result<u64> {
-        self.flush_inner(false).await
+        self.flush_inner(false).await?.into_result()
     }
 
     /// [`Self::flush`]; with `seal`, also when the buffer is empty but the
     /// announced mark is ahead of every durable segment's (see [`Self::seal`]).
-    async fn flush_inner(&self, seal: bool) -> Result<u64> {
+    ///
+    /// Every failure branch (serialize, put, fsync) ends in
+    /// [`FlushOutcome::Rejected`] through `reject_unflushed`: the batch's
+    /// commits are dropped and its plain appends requeued.
+    ///
+    /// # Errors
+    /// Only when the state lock is poisoned; a failed write is
+    /// [`FlushOutcome::Rejected`].
+    async fn flush_inner(&self, seal: bool) -> Result<FlushOutcome> {
         let start = std::time::Instant::now();
-        let (batch, spans, announced_through, lsn) = {
+        let (batch, spans, tickets, announced_through, lsn) = {
             let mut state = acquire_mutex(&self.state, "wal_state")?;
             // Read under the state lock: a segment never records a mark from
             // after a later segment's.
             let announced_through = self.announced.load(Ordering::Acquire);
             if state.buffer.is_empty() && !(seal && announced_through > state.written_announced) {
-                return Ok(state.flushed_lsn);
+                return Ok(FlushOutcome::Unchanged(state.flushed_lsn));
             }
             let lsn = state.next_lsn;
             state.next_lsn += 1;
             (
                 std::mem::take(&mut state.buffer),
                 std::mem::take(&mut state.spans),
+                std::mem::take(&mut state.span_tickets),
                 announced_through,
                 lsn,
             )
@@ -663,7 +833,7 @@ impl WriteAheadLog {
         // Serialize a borrowed view of the segment (serde output is identical
         // to `WalSegment` — see `wal_segment_ref_serializes_identically`), so
         // the batch is not deep-cloned per flush. `batch` itself stays owned
-        // for the restore-on-failure paths below.
+        // so a failed flush can requeue its plain appends.
         let segment = WalSegmentRef {
             lsn,
             mutations: &batch,
@@ -672,16 +842,31 @@ impl WriteAheadLog {
             commits: &spans,
         };
 
-        // Serialize segment; restore buffer on failure
-        let json = match serde_json::to_vec(&segment) {
+        let serialized = serde_json::to_vec(&segment).map_err(anyhow::Error::from);
+        #[cfg(test)]
+        let serialized = serialized.and_then(|json| {
+            if FAIL_NEXT_FLUSH
+                .compare_exchange(
+                    FAULT_SERIALIZE,
+                    FAULT_NONE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                Err(anyhow::anyhow!(
+                    "injected WAL segment serialization failure"
+                ))
+            } else {
+                Ok(json)
+            }
+        });
+        let json = match serialized {
             Ok(j) => j,
             Err(e) => {
-                warn!(lsn, error = %e, "Failed to serialize WAL segment, restoring buffer");
-                // Restore buffer on serialization failure
-                let mut state = acquire_mutex(&self.state, "wal_state")?;
-                restore_unflushed(&mut state, batch, spans);
+                warn!(lsn, error = %e, "Failed to serialize WAL segment; rejecting its commits");
                 // Don't roll back LSN - gap is harmless and maintains monotonicity
-                return Err(e.into());
+                return self.reject(batch, &spans, &tickets, e);
             }
         };
         // Wrap in the checksummed v2 envelope so torn/corrupt segments are
@@ -690,24 +875,34 @@ impl WriteAheadLog {
         tracing::Span::current().record("size_bytes", body.len());
         metrics::counter!("uni_wal_bytes_written_total").increment(body.len() as u64);
 
-        // Include LSN in filename for easy ordering and identification
+        // Include LSN in filename for easy ordering and identification. The
+        // path is fixed for this flush, so `put_with_timeout`'s retries
+        // overwrite one object rather than leaving several.
         let filename = format!("{:020}_{}.wal", lsn, Uuid::new_v4());
         let path = self.prefix.clone().join(filename);
 
-        // Attempt to write; restore buffer on failure to prevent data loss
-        if let Err(e) = put_with_timeout(&self.store, &path, body.into(), DEFAULT_TIMEOUT).await {
+        let put_result = self.put_segment(&path, body).await;
+        if let Err(e) = put_result {
             warn!(
                 lsn,
                 error = %e,
-                "Failed to flush WAL segment, restoring buffer (LSN gap preserved for monotonicity)"
+                "Failed to flush WAL segment; rejecting its commits (LSN gap preserved for monotonicity)"
             );
-            // Restore buffer so data isn't lost on transient failures
-            let mut state = acquire_mutex(&self.state, "wal_state")?;
-            // Prepend the failed batch to any new mutations that arrived
-            restore_unflushed(&mut state, batch, spans);
+            // The put may have landed even though it reported failure (a
+            // timeout after the store accepted it). A segment left in place
+            // would replay a commit this flush reports as failed, so remove
+            // it, as the fsync branch does.
+            let err = match self.delete_segment_if_present(&path).await {
+                Ok(_) => e,
+                Err(del_err) => anyhow::anyhow!(
+                    "WAL segment put failed ({e}) and the cleanup delete of segment at \
+                     lsn {lsn} also failed ({del_err}); the WAL may contain a segment \
+                     for a commit reported as failed"
+                ),
+            };
             // Don't roll back LSN - gap is harmless and maintains strict monotonicity
             // All WAL consumers use `>` / `<=` comparisons, not equality checks
-            return Err(e);
+            return self.reject(batch, &spans, &tickets, err);
         }
 
         // Local stores: fsync the segment + its directory before reporting
@@ -742,15 +937,15 @@ impl WriteAheadLog {
                 // in an indeterminate state (a non-durable segment may survive
                 // and replay); surface that as a hard error rather than a
                 // routine flush failure so the caller does not silently retry.
-                if let Err(del_err) = delete_with_timeout(&self.store, &path, DEFAULT_TIMEOUT).await
-                {
-                    return Err(anyhow::anyhow!(
+                let err = match delete_with_timeout(&self.store, &path, DEFAULT_TIMEOUT).await {
+                    Ok(()) => err,
+                    Err(del_err) => anyhow::anyhow!(
                         "WAL segment fsync failed ({err}) and the cleanup delete \
                          of segment at lsn {lsn} also failed ({del_err}); the WAL \
                          may contain a non-durable segment"
-                    ));
-                }
-                return Err(err);
+                    ),
+                };
+                return self.reject(batch, &spans, &tickets, err);
             }
         }
 
@@ -759,6 +954,9 @@ impl WriteAheadLog {
             let mut state = acquire_mutex(&self.state, "wal_state")?;
             state.flushed_lsn = lsn;
             state.written_announced = state.written_announced.max(announced_through);
+            for ticket in &tickets {
+                state.outcomes.insert(*ticket, CommitOutcome::Durable(lsn));
+            }
         }
 
         let duration = start.elapsed();
@@ -779,7 +977,58 @@ impl WriteAheadLog {
             );
         }
 
-        Ok(lsn)
+        Ok(FlushOutcome::Durable(lsn))
+    }
+
+    /// Put one segment, with the test-only put faults applied.
+    async fn put_segment(&self, path: &Path, body: Vec<u8>) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_FLUSH
+            .compare_exchange(FAULT_PUT, FAULT_NONE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(anyhow::anyhow!("injected WAL segment put failure"));
+        }
+        put_with_timeout(&self.store, path, body.into(), DEFAULT_TIMEOUT).await?;
+        #[cfg(test)]
+        if FAIL_NEXT_FLUSH
+            .compare_exchange(
+                FAULT_PUT_LANDED,
+                FAULT_NONE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return Err(anyhow::anyhow!(
+                "injected: WAL segment put landed, then reported failure"
+            ));
+        }
+        // Test-only seam for integration tests: the put landed, yet the caller
+        // sees a failure (a timeout after the object store accepted it).
+        #[cfg(feature = "failpoints")]
+        if fail::eval("wal::put-landed-then-fail", |_| ()).is_some() {
+            return Err(anyhow::anyhow!(
+                "injected: WAL segment put landed, then reported failure"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The rejection branch shared by every flush failure.
+    ///
+    /// # Errors
+    /// When the state lock is poisoned.
+    fn reject(
+        &self,
+        batch: Vec<Mutation>,
+        spans: &[CommitSpan],
+        tickets: &[u64],
+        err: anyhow::Error,
+    ) -> Result<FlushOutcome> {
+        let mut state = acquire_mutex(&self.state, "wal_state")?;
+        reject_unflushed(&mut state, batch, spans, tickets);
+        Ok(FlushOutcome::Rejected(err))
     }
 
     /// Get the highest LSN that has been flushed.
@@ -834,6 +1083,7 @@ impl WriteAheadLog {
     /// As [`Self::replay_since`].
     #[instrument(skip(self), level = "debug")]
     pub async fn replay_segments_since(&self, high_water_mark: u64) -> Result<WalSegmentReplay> {
+        self.check_log_directory().await?;
         self.wait_for_pending_seals().await;
         let start = std::time::Instant::now();
         debug!(high_water_mark, "Replaying WAL segments");
@@ -856,6 +1106,9 @@ impl WriteAheadLog {
 
         let mut segments_replayed = 0;
         let mut unmarked_segments = 0;
+        // The previous replayed segment's LSN and bytes, to recognize a
+        // second copy of one flush (defence in depth for an ambiguous put).
+        let mut previous: Option<(u64, bytes::Bytes)> = None;
 
         for (idx, path) in paths.iter().enumerate() {
             // A segment can disappear between the listing above and this read.
@@ -920,6 +1173,24 @@ impl WriteAheadLog {
                     ));
                 }
             };
+
+            // One flush writes one LSN, so two segments with the same LSN are
+            // copies of one flush: replay it once. Different contents under
+            // one LSN are not a copy, and nothing here can say which is right.
+            if let Some((prev_lsn, prev_bytes)) = &previous
+                && *prev_lsn == segment.lsn
+            {
+                if *prev_bytes == bytes {
+                    warn!(path = %path, lsn = segment.lsn, "Duplicate WAL segment; replaying it once");
+                    continue;
+                }
+                return Err(anyhow::anyhow!(
+                    "two different WAL segments share lsn {} ('{path}'); refusing to replay \
+                     either — manual inspection required",
+                    segment.lsn
+                ));
+            }
+            previous = Some((segment.lsn, bytes.clone()));
 
             // Double-check LSN from segment content (handles fallback case)
             if segment.lsn > high_water_mark {
@@ -1028,7 +1299,12 @@ impl WriteAheadLog {
     }
 
     /// Check if any WAL segments exist (for detecting database with lost manifest).
+    ///
+    /// # Errors
+    /// When the log's directory is not a directory
+    /// ([`Self::check_log_directory`]), or the log cannot be listed.
     pub async fn has_segments(&self) -> Result<bool> {
+        self.check_log_directory().await?;
         let metas = list_with_timeout(&self.store, Some(&self.prefix), DEFAULT_TIMEOUT).await?;
         Ok(!metas.is_empty())
     }
@@ -1195,6 +1471,164 @@ mod tests {
         assert_eq!(lsn2, lsn1 + 1);
         assert_eq!(lsn3, lsn2 + 1);
 
+        Ok(())
+    }
+
+    // ── #366: a failed commit has no effect; only plain appends are requeued ──
+
+    fn delete_vertex(vid: u64) -> Mutation {
+        Mutation::DeleteVertex {
+            vid: Vid::new(vid),
+            labels: vec![],
+        }
+    }
+
+    fn deleted_vids(mutations: &[Mutation]) -> Vec<u64> {
+        mutations
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::DeleteVertex { vid, .. } => Some(vid.as_u64()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drives one failure branch: a plain append (vid 1) and a commit
+    /// (vids 2, 3) are flushed and the flush fails through `fault`. Then a
+    /// later commit (vid 4) flushes successfully. The rejected commit must be
+    /// absent from every durable segment; the plain append must be present.
+    async fn rejected_commit_is_dropped_and_plain_appends_requeued(
+        arm: impl FnOnce(),
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let wal = WriteAheadLog::new(store, Path::from("wal"))
+            .with_local_root(Some(dir.path().to_path_buf()));
+
+        wal.append(delete_vertex(1))?;
+        let rejected = wal.append_commit(vec![delete_vertex(2), delete_vertex(3)])?;
+        arm();
+        assert!(
+            wal.flush_commit(rejected).await.is_err(),
+            "the commit whose flush failed must be reported as failed"
+        );
+        assert!(
+            wal.replay().await?.is_empty(),
+            "a failed flush must leave no durable segment"
+        );
+
+        let later = wal.append_commit(vec![delete_vertex(4)])?;
+        let lsn = wal.flush_commit(later).await?;
+
+        let replay = wal.replay_segments_since(0).await?;
+        let durable: Vec<u64> = replay
+            .segments
+            .iter()
+            .flat_map(|seg| deleted_vids(&seg.mutations))
+            .collect();
+        assert_eq!(
+            durable,
+            vec![1, 4],
+            "the next segment carries the requeued plain append and the later commit, \
+             never the rejected commit"
+        );
+        let segment = &replay.segments[0];
+        assert_eq!(
+            segment.lsn, lsn,
+            "flush_commit reports the commit's own segment"
+        );
+        assert_eq!(
+            segment.commits,
+            vec![CommitSpan { start: 1, len: 1 }],
+            "the requeued plain append is not a commit; the later commit's span follows it"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serialize_failure_drops_commit_requeues_plain_appends() -> Result<()> {
+        rejected_commit_is_dropped_and_plain_appends_requeued(|| {
+            FAIL_NEXT_FLUSH.store(FAULT_SERIALIZE, Ordering::SeqCst);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn put_failure_drops_commit_requeues_plain_appends() -> Result<()> {
+        rejected_commit_is_dropped_and_plain_appends_requeued(|| {
+            FAIL_NEXT_FLUSH.store(FAULT_PUT, Ordering::SeqCst);
+        })
+        .await
+    }
+
+    /// The put landed although it reported failure: the landed segment must
+    /// be removed, or it replays a commit reported as failed.
+    #[tokio::test]
+    async fn landed_put_failure_drops_commit_requeues_plain_appends() -> Result<()> {
+        rejected_commit_is_dropped_and_plain_appends_requeued(|| {
+            FAIL_NEXT_FLUSH.store(FAULT_PUT_LANDED, Ordering::SeqCst);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn fsync_failure_drops_commit_requeues_plain_appends() -> Result<()> {
+        rejected_commit_is_dropped_and_plain_appends_requeued(|| {
+            FAIL_NEXT_FSYNC.store(true, Ordering::SeqCst);
+        })
+        .await
+    }
+
+    /// A commit already written by another caller's flush is reported durable
+    /// at that segment's LSN, even though its own flush writes nothing.
+    #[tokio::test]
+    async fn flush_commit_reports_a_commit_written_by_an_earlier_flush() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let wal = WriteAheadLog::new(store, Path::from("wal"));
+        let ticket = wal.append_commit(vec![delete_vertex(1)])?;
+        let lsn = wal.flush().await?;
+        assert_eq!(wal.flush_commit(ticket).await?, lsn);
+        Ok(())
+    }
+
+    /// Two byte-identical segments under one LSN replay once; two different
+    /// ones under one LSN refuse to replay.
+    #[tokio::test]
+    async fn replay_deduplicates_copies_of_one_segment() -> Result<()> {
+        use futures::StreamExt;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let prefix = Path::from("wal");
+        let wal = WriteAheadLog::new(Arc::clone(&store), prefix.clone());
+        let ticket = wal.append_commit(vec![delete_vertex(1)])?;
+        let lsn = wal.flush_commit(ticket).await?;
+        let original = store
+            .list(Some(&prefix))
+            .next()
+            .await
+            .expect("one segment")?
+            .location;
+        let bytes = store.get(&original).await?.bytes().await?;
+        let copy = prefix.clone().join(format!("{lsn:020}_copy.wal"));
+        store.put(&copy, bytes.into()).await?;
+        assert_eq!(
+            deleted_vids(&wal.replay().await?),
+            vec![1],
+            "one flush replays once"
+        );
+
+        let other = WalSegment {
+            lsn,
+            mutations: vec![delete_vertex(9)],
+            writer_features: vec![],
+            announced_through: 0,
+            commits: vec![],
+        };
+        let body = encode_segment_envelope(&serde_json::to_vec(&other)?);
+        store.put(&copy, body.into()).await?;
+        assert!(
+            wal.replay().await.is_err(),
+            "different segments under one LSN must not replay silently"
+        );
         Ok(())
     }
 
@@ -1799,14 +2233,14 @@ mod tests {
 
         // A direct write, then a commit of two mutations.
         wal.append(mutation(1))?;
-        wal.append_commit(vec![mutation(2), mutation(3)])?;
+        let _ = wal.append_commit(vec![mutation(2), mutation(3)])?;
         let first = wal.flush().await?;
         assert!(!wal.needs_seal(), "nothing announced yet");
 
         // The commit is announced; the next segment records it.
         mark.store(first, Ordering::Release);
         assert!(wal.needs_seal());
-        wal.append_commit(vec![mutation(4)])?;
+        let _ = wal.append_commit(vec![mutation(4)])?;
         let second = wal.flush().await?;
         assert!(!wal.needs_seal(), "the second segment carries the mark");
 
@@ -2221,6 +2655,61 @@ mod tests {
             wal.replay().await.is_err(),
             "a non-NotFound read error must still fail recovery"
         );
+        Ok(())
+    }
+
+    /// A local log whose directory is a regular file is refused by every
+    /// reader, not read as empty. `LocalFileSystem::list` answers `Ok([])`
+    /// for such a prefix (asserted below, so the test notices if that
+    /// changes), which made an open succeed and drop every acknowledged
+    /// commit the log held.
+    #[tokio::test]
+    async fn log_directory_that_is_a_file_is_refused() -> Result<()> {
+        use futures::TryStreamExt;
+        let dir = tempdir()?;
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let open = || {
+            WriteAheadLog::new(store.clone(), Path::from("wal"))
+                .with_local_root(Some(dir.path().to_path_buf()))
+        };
+
+        // Absent: a log with no segments yet.
+        let wal = open();
+        assert!(!wal.has_segments().await?);
+        assert_eq!(wal.initialize().await?, 0);
+
+        // A directory holding one acknowledged commit.
+        let ticket = wal.append_commit(vec![delete_vertex(7)])?;
+        wal.flush_commit(ticket).await?;
+        assert!(open().has_segments().await?);
+
+        // The directory replaced by a regular file.
+        let wal_dir = dir.path().join("wal");
+        std::fs::rename(&wal_dir, dir.path().join("wal.saved"))?;
+        std::fs::File::create_new(&wal_dir)?;
+        assert!(
+            store
+                .list(Some(&Path::from("wal")))
+                .try_collect::<Vec<_>>()
+                .await?
+                .is_empty(),
+            "premise: LocalFileSystem lists a file prefix as empty"
+        );
+
+        let wal = open();
+        for (what, result) in [
+            ("has_segments", wal.has_segments().await.map(|_| ())),
+            ("initialize", wal.initialize().await.map(|_| ())),
+            ("find_max_lsn", wal.find_max_lsn().await.map(|_| ())),
+            (
+                "replay_segments_since",
+                wal.replay_segments_since(0).await.map(|_| ()),
+            ),
+            ("replay", wal.replay().await.map(|_| ())),
+        ] {
+            let err = result.expect_err(what);
+            assert!(err.to_string().contains("not a directory"), "{what}: {err}");
+        }
         Ok(())
     }
 }

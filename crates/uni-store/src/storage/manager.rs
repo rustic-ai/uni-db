@@ -1479,6 +1479,55 @@ impl StorageManager {
         Ok(versions)
     }
 
+    /// Empties every table and deletes every index dataset: the recovery of a
+    /// store whose first flush crashed after committing tables and before
+    /// publishing the manifest that would have named them.
+    ///
+    /// No manifest names any of it, so by the read-cut rule none of it was
+    /// ever published, and every row it holds is in the WAL, which only a
+    /// published flush truncates; the caller establishes both before calling
+    /// (`Uni::build`). The WAL replay that follows writes the rows again.
+    /// Leaving the tables as they are would not do: their rows carry versions
+    /// from a counter the replay restarts at 0.
+    ///
+    /// Returns the labels and edge types it emptied, as
+    /// [`Self::reconcile_read_cut`] does, for [`Self::mark_indexes_stale`].
+    ///
+    /// # Errors
+    /// A table could not be read or rewritten, or an index dataset deleted.
+    pub async fn discard_unpublished_first_flush(&self) -> Result<Vec<String>> {
+        let mut undone = Vec::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for table in self.head.table_names().await? {
+            if self.head.count_rows(&table, None).await? == 0 {
+                continue;
+            }
+            let schema = self
+                .head
+                .get_table_schema(&table)
+                .await?
+                .ok_or_else(|| anyhow!("table '{table}' has no schema"))?;
+            self.head
+                .replace_table_atomic(&table, Vec::new(), schema)
+                .await?;
+            undone.push(table.clone());
+            affected.extend(indexed_entity_of(&table));
+        }
+        let datasets =
+            crate::storage::index_datasets::reconcile(self, &std::collections::BTreeMap::new())
+                .await?;
+        for key in &datasets {
+            affected.extend(indexed_entity_of(key));
+        }
+        undone.extend(datasets);
+        tracing::warn!(
+            undone = ?undone,
+            "discarded a crashed first flush's commits, which no manifest names; \
+             the WAL replays them"
+        );
+        Ok(affected.into_iter().collect())
+    }
+
     /// After a writable open's recoveries, before WAL replay: rolls every
     /// table back to the version `resume` (the manifest the store resumes
     /// from) names, and empties every table it does not name. What is undone

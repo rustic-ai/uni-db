@@ -13,6 +13,8 @@ pub mod fork_drop_cleanup;
 pub mod fork_drop_inflight;
 pub mod fork_drop_open_race;
 pub mod fork_schemaless_edge_types;
+// A declaration on primary after fork creation must not hide the fork's rows.
+pub mod fork_post_fork_declaration;
 // Phase 9: crash inside every fork 2PC window and prove recovery lands on
 // Active or absent, never a torn state.
 pub mod fork_2pc_recovery_matrix;

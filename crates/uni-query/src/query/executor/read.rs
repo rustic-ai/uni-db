@@ -2965,6 +2965,29 @@ impl Executor {
             if let Some(ctx) = ctx {
                 ctx.check_timeout()?;
             }
+            // Index DDL records its definition in the catalog, and a forked
+            // session's catalog is a merged view of primary's that is never
+            // saved: saving it wrote the fork's view over primary's catalog
+            // file (#366 K1). Fork-local indexes are built with
+            // `Session::build_fork_local_index`.
+            if self.storage.fork_scope().is_some()
+                && matches!(
+                    plan,
+                    LogicalPlan::CreateVectorIndex { .. }
+                        | LogicalPlan::CreateSparseIndex { .. }
+                        | LogicalPlan::CreateFullTextIndex { .. }
+                        | LogicalPlan::CreateInvertedIndex { .. }
+                        | LogicalPlan::CreateScalarIndex { .. }
+                        | LogicalPlan::CreateJsonFtsIndex { .. }
+                        | LogicalPlan::DropIndex { .. }
+                )
+            {
+                return Err(anyhow!(
+                    "index DDL is not supported on a forked session; declare the index on \
+                     primary (live forks are widened), or build a fork-local index with \
+                     Session::build_fork_local_index"
+                ));
+            }
             match plan {
                 LogicalPlan::Union { left, right, all } => {
                     self.execute_union(left, right, all, prop_manager, params, ctx)

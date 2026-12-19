@@ -254,3 +254,9 @@ pub mod locy_similarity_cross_join_scale;
 // #330: a pattern predicate on one side of a join ran once per joined pair.
 pub mod exists_join;
 pub mod pattern_predicate_join_side;
+// K1 catalog half: a DDL that fails leaves no trace in the catalog.
+pub mod issue_366_catalog_draft;
+// #366: a commit rejected before its WAL segment was written resurrects on recovery.
+pub mod issue_366_rejected_commit_resurrected;
+// #366 class probes: fork WAL ghost and L0 merge after the WAL commit point.
+pub mod issue_366_class_probes;
