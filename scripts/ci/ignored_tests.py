@@ -75,8 +75,13 @@ DEDICATED_LANES: list[tuple[str, str, str]] = [
     ),
     (
         ".github/workflows/pr.yml",  # failpoint crash suite, --run-ignored all
-        "test(/resilience|recovery|durability|crash_harness/)",
+        "test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_/)",
         "package(uni-db) | package(uni-store)",
+    ),
+    (
+        ".github/workflows/nightly.yml",  # fault model, needs --features failpoints
+        "test(/fault_model::/)",
+        "binary_id(uni-db::integration)",
     ),
     (
         ".github/workflows/ci.yml",  # reranker (ONNX), --run-ignored all

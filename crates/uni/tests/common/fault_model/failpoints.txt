@@ -1,0 +1,81 @@
+# Every failpoint name in non-test code, one per line: `<name> <kind>`. A
+# failpoint is a `fail_point!` macro or a direct `fail::eval("name", ..)` call;
+# the latter always has a closure, and is `error` when firing it fails the
+# operation and `value` when it does something else (a stall).
+#
+# kind:
+#   bare   `fail_point!("name")`: no closure, so only a callback (abort) or a
+#          panic does anything there; `return` panics in fail-rs.
+#   error  `fail_point!("name", |_| Err(..))`: `return` makes the enclosing
+#          function fail with an "injected ..." error.
+#   value  a closure that returns an ordinary value (an override), not an
+#          error, or a `fail::eval` whose firing stalls; the fault model
+#          never arms `return` on these.
+#
+# Checked by `fault_model::registry::failpoint_registry_is_complete` and by
+# `scripts/ci/check_source_patterns.py`: a name added to or removed from source
+# without this file is a failure. The fault model draws `ArmFailpoint` targets
+# from here, so a new failpoint enters its search space by being listed.
+backup::after-latest bare
+bulk::commit::after-committed-marker bare
+bulk::commit::before-commit-point error
+bulk::commit::complete-publish error
+bulk::commit::marker-read error
+bulk::commit::marker-write value
+bulk::commit::publish-table error
+bulk::commit::save-snapshot error
+bulk::commit::schema-save error
+bulk::events::before-announce bare
+bulk::events::before-chunk bare
+bulk::events::mid-scan bare
+bulk::receipt::write error
+bulk::recover::after-table error
+bulk::redrive::attempt error
+commit::abandon-after-commit-point error
+commit::after-flush-lock bare
+commit::after-merge bare
+commit::after-validate bare
+commit::after-wal-flush bare
+commit::before-notify bare
+commit::mid-wal bare
+compaction::after-adj-replace-before-delta-clear bare
+compaction::after-compact-files-before-cleanup bare
+compaction::after-vertex-replace bare
+compaction::between-fwd-and-bwd bare
+compaction::between-labels bare
+delta::before-write-run bare
+flush::after-complete-before-cache-clear bare
+flush::after-rotate-before-lance bare
+flush::after-stream-stall value
+flush::before-async-finalize bare
+flush::before-label-tables bare
+flush::before-manifest bare
+flush::rotate-fail error
+flush::stream-async-stall value
+fork::create-after-allocator bare
+fork::create-after-begin bare
+fork::create-before-begin bare
+fork::create-before-capture bare
+fork::create-bulk-publish-wait value
+fork::create-mid-finish bare
+fork::drop-after-artifacts bare
+fork::drop-after-begin bare
+fork::drop-before-finish bare
+fork::drop-mid-delete-loop bare
+index_manager::scalar-built bare
+index_rebuild::execute error
+index_rebuild::save-state bare
+locy::after-command bare
+locy::lazy-derive error
+main_edge::exists-by-eid error
+nested_fork_before_branch bare
+nontx::after-capture bare
+property_manager::scan error
+restore::after-table bare
+restore::table-fail error
+schema::save::before-put error
+schema_builder::declared-before-save bare
+schema_builder::label-declared-before-backfill bare
+snapshot::swap-ack-lost error
+storage::widen-declared-properties bare
+wal::put-landed-then-fail error

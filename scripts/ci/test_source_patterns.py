@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024-2026 Dragonscale Team
+"""Negative control for scripts/ci/check_source_patterns.py.
+
+Points the guard at scripts/ci/fixtures/source_patterns/, a tree built to trip
+every rule, and asserts each violation is reported and that the exemptions
+(unit-test modules, `tests/` directories, comments) are not. A guard that
+passed everything would pass the real tree too; this is what tells the two
+apart.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FIXTURE = HERE / "fixtures" / "source_patterns"
+
+MUST_REPORT = [
+    "`demo::unregistered` (crates/demo/src/lib.rs:8) is not in",
+    "`demo::wrong-kind` (crates/demo/src/lib.rs:17) is listed as 'error'",
+    "`demo::stale` is listed but no longer in source",
+    "`demo::eval-unregistered` (crates/demo/src/lib.rs:24) is not in",
+]
+MUST_NOT_REPORT = [
+    "demo::registered",
+    "demo::in-comment",
+    "demo::eval-in-comment",
+    "demo::in-unit-test",
+    "demo::in-tests-dir",
+]
+
+
+def main() -> int:
+    done = subprocess.run(
+        [sys.executable, str(HERE / "check_source_patterns.py"), "--root", str(FIXTURE),
+         "--registry", str(FIXTURE / "failpoints.txt")],
+        capture_output=True,
+        text=True,
+    )
+    out = done.stdout + done.stderr
+    problems = []
+    if done.returncode != 1:
+        problems.append(f"expected exit 1 on the fixture, got {done.returncode}")
+    problems += [f"not reported: {m!r}" for m in MUST_REPORT if m not in out]
+    problems += [f"wrongly reported: {m!r}" for m in MUST_NOT_REPORT if m in out]
+    if problems:
+        print("check_source_patterns.py negative control failed:")
+        print("\n".join(f"  - {p}" for p in problems))
+        print("--- guard output ---\n" + out)
+        return 1
+    print(f"OK: the fixture trips all {len(MUST_REPORT)} violations and none of the "
+          f"{len(MUST_NOT_REPORT)} exemptions")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

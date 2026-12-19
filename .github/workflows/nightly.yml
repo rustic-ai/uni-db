@@ -163,6 +163,53 @@ jobs:
             --run-ignored ignored-only \
             -E "$(python3 scripts/ci/ignored_tests.py sweep-filter)"
 
+  # The fault-model state machine's long randomized run (RFC 2026-12-19,
+  # section 6.1; crates/uni/tests/common/fault_model/). It needs
+  # `--features failpoints`, which `ignored-sweep` does not build, so the sweep
+  # would never see it: this lane runs it instead and is registered in
+  # `scripts/ci/ignored_tests.py` DEDICATED_LANES. The seed comes from the
+  # clock and is printed with every report; replay one with
+  # `FAULT_MODEL_SEED=<seed> FAULT_MODEL_RUNS=1`.
+  fault-model:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Fault-model state machine (failpoints)
+    runs-on: ubuntu-xlarge
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # pr.yml's failpoints job writes this cache; the feature resolution
+          # is the same, so reuse it rather than evicting "ci" entries.
+          shared-key: "failpoints"
+          cache-on-failure: true
+          save-if: false
+
+      # `ignored-only` over every `fault_model::` test: `soak_nightly` does the
+      # work; the child entry point and `minimize_seed` return at once without
+      # their environment, and running them keeps them compiling and honest.
+      - name: Run randomized fault-model seeds
+        env:
+          FAULT_MODEL_RUNS: 20
+          FAULT_MODEL_STEPS: 200
+        run: |
+          cargo nextest run --profile soak -p uni-db --features failpoints \
+            --run-ignored ignored-only \
+            -E 'test(/fault_model::/)'
+
   cloud:
     if: github.repository == 'rustic-ai/uni-db'
     name: Cloud Integration (LocalStack)

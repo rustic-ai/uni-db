@@ -1,0 +1,4 @@
+# Fixture registry: one correct entry, one wrong kind, one stale.
+demo::registered bare
+demo::wrong-kind error
+demo::stale bare

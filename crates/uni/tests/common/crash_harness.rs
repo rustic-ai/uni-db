@@ -152,6 +152,83 @@ pub fn run_child(entry_test: &str, scenario: &str, db_path: &Path) {
     );
 }
 
+/// How a child started by [`run_child_outcome`] ended.
+#[derive(Debug)]
+pub struct ChildOutcome {
+    /// It died of `SIGABRT`.
+    pub aborted: bool,
+    /// Its exit code, when it exited rather than died of a signal.
+    pub code: Option<i32>,
+    /// It was killed for outliving the deadline.
+    pub timed_out: bool,
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+}
+
+/// Runs `entry_test` in a child process and reports how it ended.
+///
+/// Unlike [`run_child`], a clean exit is not a failure here: the fault model's
+/// child ends an epoch with either a graceful shutdown (exit 0) or an abort,
+/// and the caller decides which one it expected. A child still running after
+/// `deadline` is killed and reported as `timed_out`, so a hang is a finding
+/// rather than a stuck test.
+pub fn run_child_outcome(
+    entry_test: &str,
+    scenario: &str,
+    db_path: &Path,
+    deadline: std::time::Duration,
+) -> ChildOutcome {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(&exe)
+        .args([entry_test, "--exact", "--nocapture", "--ignored"])
+        .env(SCENARIO_VAR, scenario)
+        .env(PATH_VAR, db_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn child {}: {e}", exe.display()));
+    // Drain both pipes on threads, so a chatty child cannot block on a full
+    // pipe while this thread waits for it to exit.
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out_pipe.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err_pipe.read_to_string(&mut s);
+        s
+    });
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if started.elapsed() > deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().expect("wait after kill");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    ChildOutcome {
+        aborted: status.signal() == Some(ABORT_SIGNAL),
+        code: status.code(),
+        timed_out,
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    }
+}
+
 /// [`run_child`] from an async test, without blocking a runtime worker.
 ///
 /// A panic inside the blocking task is re-raised here rather than surfacing as

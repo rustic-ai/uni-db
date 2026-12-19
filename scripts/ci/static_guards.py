@@ -97,6 +97,20 @@ GUARDS: list[tuple[str, list[str], str]] = [
         "update scripts/ci/ignored_tests.py (a lane filter changed, or an "
         "on-demand entry names a test that is gone)",
     ),
+    # Rust source patterns that may appear only where an allowlist says
+    # (RFC 2026-12-19, section 5.3). Today: every `fail_point!` is in the
+    # fault model's failpoint registry, so a new seam enters its search space.
+    (
+        "Rust source patterns",
+        [sys.executable, "scripts/ci/check_source_patterns.py"],
+        "list the failpoint in crates/uni/tests/common/fault_model/failpoints.txt "
+        "(or remove the stale entry)",
+    ),
+    (
+        "source-pattern guard negative control",
+        [sys.executable, "scripts/ci/test_source_patterns.py"],
+        "keep every check_source_patterns.py rule able to trip on its fixture",
+    ),
     (
         "Rust/Python drift guard negative controls",
         [sys.executable, "scripts/ci/test_rust_python_parity.py"],

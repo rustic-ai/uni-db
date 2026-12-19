@@ -75,6 +75,9 @@ mod compaction_resilience;
 mod crash_harness;
 #[path = "common/dense_resilience.rs"]
 mod dense_resilience;
+// Fault-model state machine (K1): seeded ops, real crashes, model check.
+#[path = "common/fault_model/mod.rs"]
+mod fault_model;
 #[path = "common/first_flush_resilience.rs"]
 mod first_flush_resilience;
 #[path = "common/fixture_shape/mod.rs"]
