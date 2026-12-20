@@ -25,7 +25,6 @@ use tempfile::tempdir;
 use uni_common::Value;
 use uni_common::core::schema::{DataType, SchemaManager};
 use uni_query::query::executor::Executor;
-use uni_query::query::planner::QueryPlanner;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
@@ -67,7 +66,7 @@ impl Harness {
             schema_manager.clone(),
             100,
         ));
-        let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+        let executor = Executor::root_with_writer(storage.clone(), writer.clone());
         Harness {
             executor,
             prop_manager,
@@ -83,7 +82,7 @@ impl Harness {
 
     async fn run(&self, cypher: &str) -> anyhow::Result<Vec<HashMap<String, Value>>> {
         let query = uni_cypher::parse(cypher)?;
-        let planner = QueryPlanner::new(self.schema_manager.schema());
+        let planner = uni_query::PlannerEnv::detached(self.schema_manager.schema()).planner();
         let plan = planner.plan(query)?;
         self.executor
             .execute(plan, &self.prop_manager, &HashMap::new())
@@ -220,7 +219,7 @@ async fn repro_03_apply_startswith_input_filter() {
             "MATCH (a:Person), (b:Prefix) CALL uni.schema.labels() YIELD label RETURN a.name AS name, label AS label",
         )
         .unwrap();
-        let planner = QueryPlanner::new(h.schema_manager.schema());
+        let planner = uni_query::PlannerEnv::detached(h.schema_manager.schema()).planner();
         set_apply_filter(planner.plan(query).unwrap(), f)
     };
     let name_pred = |op, rhs: &str| AstExpr::BinaryOp {
@@ -1637,7 +1636,7 @@ fn build_locy_plan(
     use uni_query::query::locy_planner::LocyPlanBuilder;
     let ast = uni_cypher::parse_locy(program).map_err(|e| anyhow::anyhow!("parse_locy: {e:?}"))?;
     let compiled = uni_locy::compile(&ast).map_err(|e| anyhow::anyhow!("compile: {e:?}"))?;
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
     let builder = LocyPlanBuilder::new(&planner);
     builder
         .build_program_plan(

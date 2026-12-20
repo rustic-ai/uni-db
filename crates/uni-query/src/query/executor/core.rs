@@ -405,6 +405,12 @@ pub struct Executor {
     /// live L0, so a transaction's reads are isolated from concurrent commits.
     /// `None` (the default, when no snapshot has been pinned) means live reads.
     pub(crate) read_snapshot: Option<uni_store::runtime::SnapshotView>,
+    /// The planning environment of the statement this executor runs: every
+    /// planner the executor builds while running it (a profile's EXPLAIN, a
+    /// per-row subquery, a MERGE match, a procedure's inner query) is built
+    /// from it. The API installs the environment it planned the statement
+    /// with ([`Self::set_planner_env`]).
+    pub(crate) planner_env: Arc<crate::query::planner::PlannerEnv>,
 }
 
 impl std::fmt::Debug for Executor {
@@ -491,13 +497,23 @@ impl Clone for Executor {
             prop_manager_arc: self.prop_manager_arc.clone(),
             df_session_template: self.df_session_template.clone(),
             read_snapshot: self.read_snapshot.clone(),
+            planner_env: Arc::clone(&self.planner_env),
         }
     }
 }
 
 impl Executor {
-    /// Create a read-only executor backed by the given storage manager.
-    pub fn new(storage: Arc<StorageManager>) -> Self {
+    /// Create a root executor over bare storage: read-only, with the built-in
+    /// procedures and a planning environment read from `storage`, and no
+    /// database configuration beyond that.
+    ///
+    /// A database builds exactly one root per handle (its executor template)
+    /// and derives every executor it runs from it; an executor that runs on
+    /// another's behalf is [`Self::child`]. Anything else calling this outside
+    /// tests builds an executor that silently lacks the database's
+    /// configuration, the defect class `scripts/ci/check_source_patterns.py`
+    /// guards against.
+    pub fn root(storage: Arc<StorageManager>) -> Self {
         // A declaration judges the values a property already holds by the
         // write path's rule; see `uni_store::storage::declared_values`.
         uni_store::storage::declared_values::install_coercion(
@@ -507,9 +523,22 @@ impl Executor {
         // setups that bypass `Uni::build` still see `uni.schema.*` and
         // `uni.algo.*` procedures (which no longer have hardcoded
         // dispatch arms in `procedure_call.rs`).
+        let plugin_registry = crate::procedures_plugin::default_host_plugin_registry();
         let proc_registry = Arc::new(ProcedureRegistry::new());
-        proc_registry.set_plugin_registry(crate::procedures_plugin::default_host_plugin_registry());
+        proc_registry.set_plugin_registry(Arc::clone(&plugin_registry));
+        let planner_env = Arc::new(crate::query::planner::PlannerEnv {
+            schema: storage.schema_manager().schema(),
+            plugin_registry,
+            params: crate::query::planner::ParamBinding::bound(HashMap::new()),
+            cardinality: Some(Arc::clone(storage.cardinality())),
+            index_keys_vouched: storage.version_high_water_mark().is_none()
+                && storage.fork_scope().is_none(),
+            replacement_scans: false,
+            fork_indexes: Some(Arc::clone(&storage)
+                as Arc<dyn crate::query::planner::ForkIndexLookup + Send + Sync>),
+        });
         Self {
+            planner_env,
             storage,
             writer: None,
             l0_manager: None,
@@ -555,15 +584,98 @@ impl Executor {
         self.df_session_template = Some(tmpl);
     }
 
-    /// Create a write-enabled executor with an attached `Writer`.
-    pub fn new_with_writer(storage: Arc<StorageManager>, writer: Arc<Writer>) -> Self {
-        let mut executor = Self::new(storage);
+    /// Create a write-enabled root executor with an attached `Writer`; see
+    /// [`Self::root`].
+    pub fn root_with_writer(storage: Arc<StorageManager>, writer: Arc<Writer>) -> Self {
+        let mut executor = Self::root(storage);
         executor.writer = Some(writer);
         executor
     }
 
+    /// An executor for a query run on this executor's behalf, as part of the
+    /// same statement: a procedure's inner Cypher, a declared procedure body.
+    ///
+    /// Inherits everything the parent was configured with (storage, writer,
+    /// L0 manager, configuration, registries, custom functions, the Xervo
+    /// runtime, the planning environment, the transaction buffer and read
+    /// snapshot, the deadline and cancellation token) and shares the parent's
+    /// counters and statement memory pool, so the nested query spends the
+    /// statement's budget and its work is counted. Only the warning collector
+    /// is its own. The caller narrows what differs (a read-only inner query
+    /// drops the writer, a procedure host substitutes the outer query's L0
+    /// view).
+    ///
+    /// Every field is listed, so a field added to `Executor` fails to compile
+    /// here until it decides whether a child inherits it.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            storage: Arc::clone(&self.storage),
+            writer: self.writer.clone(),
+            l0_manager: self.l0_manager.clone(),
+            algo_registry: Arc::clone(&self.algo_registry),
+            use_transaction: self.use_transaction,
+            config: self.config.clone(),
+            gen_expr_cache: Arc::clone(&self.gen_expr_cache),
+            procedure_registry: self.procedure_registry.clone(),
+            xervo_runtime: self.xervo_runtime.clone(),
+            warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
+            counters: Arc::clone(&self.counters),
+            statement_memory: self.statement_memory.clone(),
+            transaction_l0_override: self.transaction_l0_override.clone(),
+            id_reservoir: self.id_reservoir.clone(),
+            custom_function_registry: self.custom_function_registry.clone(),
+            cancellation_token: self.cancellation_token.clone(),
+            inherited_deadline: self.inherited_deadline.clone(),
+            prop_manager_arc: self.prop_manager_arc.clone(),
+            df_session_template: self.df_session_template.clone(),
+            read_snapshot: self.read_snapshot.clone(),
+            planner_env: Arc::clone(&self.planner_env),
+        }
+    }
+
+    /// Install the planning environment of the statement this executor runs.
+    ///
+    /// The API passes the environment it planned the statement with, so a
+    /// planner built during execution (PROFILE's EXPLAIN, a per-row subquery,
+    /// a procedure's inner query) sees the same catalog providers,
+    /// parameters, statistics and session settings.
+    pub fn set_planner_env(&mut self, env: Arc<crate::query::planner::PlannerEnv>) {
+        self.planner_env = env;
+    }
+
+    /// The planning environment of the statement this executor runs.
+    #[must_use]
+    pub fn planner_env(&self) -> &Arc<crate::query::planner::PlannerEnv> {
+        &self.planner_env
+    }
+
+    /// A planner for a plan built while this executor runs its statement.
+    ///
+    /// Inherits the statement's environment but reads the current schema of
+    /// the executor's storage: the statement may have changed the catalog it
+    /// runs against (Cypher DDL, a schema procedure, schemaless interning),
+    /// and a planner built mid-execution must see that, as these planners
+    /// always have.
+    pub(crate) fn subquery_planner(&self) -> crate::query::planner::QueryPlanner {
+        self.planner_env
+            .with_schema(self.storage.schema_manager().schema())
+            .planner()
+    }
+
     /// Attach an external procedure registry for user-defined procedures.
+    ///
+    /// When the registry carries a plugin registry, it also becomes the
+    /// planning environment's: the physical planner resolves plugin surfaces
+    /// through the procedure registry's plugin registry, and the logical
+    /// planner must resolve against the same one.
     pub fn set_procedure_registry(&mut self, registry: Arc<ProcedureRegistry>) {
+        if let Some(plugins) = registry.plugin_registry() {
+            self.planner_env = Arc::new(crate::query::planner::PlannerEnv {
+                plugin_registry: plugins,
+                ..(*self.planner_env).clone()
+            });
+        }
         self.procedure_registry = Some(registry);
     }
 
@@ -1293,10 +1405,13 @@ impl Executor {
         plan: crate::query::planner::LogicalPlan,
         params: &HashMap<String, Value>,
     ) -> Result<(Vec<HashMap<String, Value>>, ProfileOutput)> {
-        // Generate ExplainOutput first
-        let planner =
-            crate::query::planner::QueryPlanner::new(self.storage.schema_manager().schema())
-                .with_params(params.clone());
+        // Generate ExplainOutput first, under the statement's own planning
+        // environment: a planner built from the schema alone estimated 100
+        // rows where EXPLAIN read the cardinality cache (#365).
+        let planner = self
+            .planner_env
+            .with_params(crate::query::planner::ParamBinding::bound(params.clone()))
+            .planner();
         let explain_output = planner.explain_logical_plan(&plan)?;
 
         let start = Instant::now();

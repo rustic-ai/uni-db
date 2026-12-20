@@ -854,7 +854,13 @@ async fn execute_cypher_inline(
     session_ctx: &Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: &Arc<StorageManager>,
 ) -> DFResult<Vec<FactRow>> {
-    let planner = crate::query::planner::QueryPlanner::new(Arc::clone(schema_info));
+    // The statement's environment, with the program's parameters bound so a
+    // passthrough's `LIMIT $k` folds as the same query run directly would.
+    let planner = graph_ctx
+        .planner_env()
+        .with_schema(Arc::clone(schema_info))
+        .with_params(crate::query::planner::ParamBinding::bound(params.clone()))
+        .planner();
     let logical_plan = planner.plan(query.clone()).map_err(|e| {
         datafusion::error::DataFusionError::Execution(format!("Cypher plan error: {e}"))
     })?;

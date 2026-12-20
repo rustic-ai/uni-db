@@ -778,6 +778,7 @@ async fn execute_mutation_inner(
         let params = &mutation_ctx.params;
         let ctx = mutation_ctx.query_ctx.as_ref();
 
+        let mark = WriteMark::take(&mutation_ctx.writer, mutation_ctx.tx_l0_override.as_ref());
         let mut result_rows = exec
             .execute_merge(
                 rows,
@@ -801,6 +802,10 @@ async fn execute_mutation_inner(
             "MERGE mutation complete"
         );
 
+        // An earlier row's binding misses the ON MATCH / ON CREATE writes of
+        // the rows after it (see the non-MERGE arm below).
+        refresh_after_write(&mark, &mut result_rows, &mutation_ctx).await?;
+
         // Reconstruct output batches from modified rows so downstream operators
         // (RETURN, WITH, subsequent mutations) see the merged/created variables.
         sync_all_props_in_maps(&mut result_rows);
@@ -817,6 +822,7 @@ async fn execute_mutation_inner(
     }
 
     let tx_l0 = mutation_ctx.tx_l0_override.as_ref();
+    let mark = WriteMark::take(&mutation_ctx.writer, tx_l0);
     apply_mutations(
         &mutation_ctx,
         &mutation_kind,
@@ -825,6 +831,16 @@ async fn execute_mutation_inner(
         tx_l0,
     )
     .await?;
+    // A row ran before the rows after it wrote, so its bindings miss their
+    // writes; the clauses after this one must see them all. CREATE writes
+    // only the entities it binds, each in its one row, and DELETE changes no
+    // property, so neither leaves a binding behind.
+    if matches!(
+        mutation_kind,
+        MutationKind::Set { .. } | MutationKind::Remove { .. }
+    ) {
+        refresh_after_write(&mark, &mut rows, &mutation_ctx).await?;
+    }
 
     tracing::debug!(
         mutation = mutation_label,
@@ -845,6 +861,30 @@ async fn execute_mutation_inner(
     baseline.record_output(output_rows);
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
+}
+
+/// Refreshes the bindings `rows` hold of entities written since `mark`, after
+/// a SET, REMOVE or MERGE has run every row.
+///
+/// Those operators write through the binding they change, which the write
+/// itself refreshes, so only an entity bound more than once (in two rows, or
+/// under two variables) can be left stale.
+async fn refresh_after_write(
+    mark: &WriteMark,
+    rows: &mut [HashMap<String, Value>],
+    mutation_ctx: &MutationContext,
+) -> DFResult<()> {
+    mark.refresh_rows(
+        rows,
+        2,
+        &mutation_ctx.writer,
+        &mutation_ctx.prop_manager,
+        mutation_ctx.query_ctx.as_ref(),
+    )
+    .await
+    .map_err(|e| {
+        datafusion::error::DataFusionError::Execution(format!("refreshing written entities: {e}"))
+    })
 }
 
 /// Collects and classifies DELETE targets into nodes and edges.
@@ -919,6 +959,359 @@ impl DeleteCollector {
     }
 }
 
+/// The identity of the entity `val` binds, if it binds one, through the one
+/// identity accessor ([`Value::entity_ref`]).
+pub(crate) fn entity_id(val: &Value) -> Option<EntityId> {
+    val.entity_ref()
+}
+
+/// The identity of a bound node or relationship.
+pub(crate) type EntityId = uni_common::value::EntityRef;
+
+/// The variable a `SET` item writes through, when it names one.
+pub(crate) fn set_item_variable(item: &SetItem) -> Option<&str> {
+    match item {
+        SetItem::Property { expr, .. } => match expr {
+            Expr::Property(base, _) => match base.as_ref() {
+                Expr::Variable(v) => Some(v.as_str()),
+                _ => None,
+            },
+            _ => None,
+        },
+        SetItem::Labels { variable, .. }
+        | SetItem::Variable { variable, .. }
+        | SetItem::VariablePlus { variable, .. } => Some(variable.as_str()),
+    }
+}
+
+/// The variables a `SET` clause writes through.
+fn set_target_variables(items: &[SetItem]) -> Vec<String> {
+    let mut vars: Vec<String> = Vec::new();
+    for var in items.iter().filter_map(set_item_variable) {
+        if !vars.iter().any(|v| v == var) {
+            vars.push(var.to_string());
+        }
+    }
+    vars
+}
+
+/// Replaces each target binding of `row` whose entity an earlier row already
+/// wrote with that row's post-write binding, and refreshes the row's flat
+/// `var.prop` columns from it.
+pub(crate) fn refresh_entity_bindings(
+    row: &mut HashMap<String, Value>,
+    targets: &[String],
+    latest: &HashMap<EntityId, Value>,
+) {
+    for var in targets {
+        let Some(fresh) = row
+            .get(var)
+            .and_then(entity_id)
+            .and_then(|id| latest.get(&id))
+            .cloned()
+        else {
+            continue;
+        };
+        row.insert(var.clone(), fresh);
+        sync_flat_properties(row, var);
+    }
+}
+
+/// Copies the user properties of the entity bound to `var` into the row's
+/// flat `var.prop` columns.
+///
+/// The expression evaluator reads `n.p` from the flat column before the
+/// binding, and a write updates only the binding. Called between clauses (a
+/// FOREACH body's clauses and iterations, rows of one SET), never between the
+/// items of one SET clause, whose right-hand sides read the row as it entered
+/// the clause.
+pub(crate) fn sync_flat_properties(row: &mut HashMap<String, Value>, var: &str) {
+    let Some(binding) = row.get(var).cloned() else {
+        return;
+    };
+    let prefix = format!("{var}.");
+    let flat: Vec<String> = row
+        .keys()
+        .filter(|k| {
+            k.strip_prefix(prefix.as_str())
+                .is_some_and(|prop| !prop.starts_with('_'))
+        })
+        .cloned()
+        .collect();
+    for key in flat {
+        let prop = &key[prefix.len()..];
+        row.insert(key.clone(), binding.entity_property(prop));
+    }
+}
+
+/// The variables of `row` that bind a node or relationship.
+pub(crate) fn entity_variables(row: &HashMap<String, Value>) -> Vec<String> {
+    row.iter()
+        .filter(|(name, value)| !name.contains('.') && entity_id(value).is_some())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// How far the buffer a write operator writes to had got when it started.
+///
+/// An operator that runs its writes once per input row hands every row the
+/// entities its input bound, each as it was when the input read it. A row
+/// must see the writes of the rows before it, and the operators after it
+/// must see the writes of every row, as running the statement one clause at
+/// a time does: `MATCH (n) UNWIND [1, 2] AS x CALL { WITH n, x SET n.p =
+/// n.p + x } RETURN n.p` leaves `p = 3` and returns 3 twice.
+///
+/// The write helpers update a row's binding when they write *through* it,
+/// which covers neither a write made through another variable bound to the
+/// same entity nor one made inside a sub-plan (a `CALL` body, a `FOREACH`
+/// body's `MERGE`). Every write of the statement lands in one buffer,
+/// though, stamped with that buffer's next version, so the entities written
+/// since the mark are exactly those whose stamp is past it. Those are read
+/// back whole and handed to [`refresh_entity_bindings`], the same
+/// replacement a SET uses for the rows of its own input.
+#[derive(Debug)]
+pub(crate) struct WriteMark {
+    /// The buffer the operator's writes land in.
+    l0: Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+    /// Its version when the mark was taken.
+    version: u64,
+    /// Whether `l0` is the main buffer, which a flush can rotate away.
+    main: bool,
+}
+
+impl WriteMark {
+    /// Marks the buffer writes go to: the transaction's own when there is
+    /// one, the writer's current main buffer otherwise.
+    pub(crate) fn take(
+        writer: &Writer,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    ) -> Self {
+        let (l0, main) = match tx_l0 {
+            Some(l0) => (Arc::clone(l0), false),
+            None => (writer.l0_manager.get_current(), true),
+        };
+        let version = l0.read().current_version;
+        Self { l0, version, main }
+    }
+
+    /// The current form of every entity among `bindings` written since the
+    /// mark and bound at least `min_occurrences` times.
+    ///
+    /// Each is built from the first binding seen, so it keeps that binding's
+    /// encoding, with its properties (and a vertex's labels) as stored now.
+    /// A deleted entity is left out: its binding stays as it was.
+    ///
+    /// `min_occurrences` lets an operator whose writes always go through the
+    /// binding they change (SET, REMOVE, MERGE) skip the read for an entity
+    /// bound once, which that write already refreshed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties fails.
+    pub(crate) async fn fresh_bindings<'a>(
+        &self,
+        bindings: &[&'a Value],
+        min_occurrences: usize,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> Result<HashMap<EntityId, Value>> {
+        let mut seen: HashMap<EntityId, (usize, &'a Value)> = HashMap::new();
+        for &binding in bindings {
+            if let Some(id) = entity_id(binding) {
+                seen.entry(id).or_insert((0, binding)).0 += 1;
+            }
+        }
+        seen.retain(|_, (n, _)| *n >= min_occurrences);
+        if seen.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A rotated main buffer took the stamps with it: every entity is
+        // then a candidate.
+        let rotated = self.main && !Arc::ptr_eq(&writer.l0_manager.get_current(), &self.l0);
+        let written: Vec<(EntityId, &Value)> = {
+            let l0 = self.l0.read();
+            seen.into_iter()
+                .filter(|(id, _)| {
+                    rotated
+                        || match id {
+                            EntityId::Vertex(vid) => l0.vertex_write_version(*vid) > self.version,
+                            EntityId::Edge(eid) => {
+                                l0.edge_versions.get(eid).is_some_and(|v| *v > self.version)
+                            }
+                        }
+                })
+                .map(|(id, (_, binding))| (id, binding))
+                .collect()
+        };
+        let mut fresh = HashMap::with_capacity(written.len());
+        for (id, binding) in written {
+            let stored = match id {
+                EntityId::Vertex(vid) => pm.get_all_vertex_props_with_ctx(vid, ctx).await?,
+                EntityId::Edge(eid) => pm.get_all_edge_props_with_ctx(eid, ctx).await?,
+            };
+            let Some(stored) = stored else {
+                continue;
+            };
+            let props: HashMap<String, Value> = stored
+                .into_iter()
+                .filter(|(k, v)| {
+                    !v.is_null() && !uni_common::core::schema::is_reserved_property_name(k)
+                })
+                .collect();
+            let removed: Vec<String> = binding
+                .property_names()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|k| !props.contains_key(k))
+                .collect();
+            let mut value = binding.clone();
+            // A map binding spells its properties as top-level keys as well
+            // as in its container; a native one ignores the per-key writes
+            // after the whole-map replacement below.
+            for name in &removed {
+                value.set_entity_property(name, Value::Null);
+            }
+            for (name, v) in &props {
+                value.set_entity_property(name, v.clone());
+            }
+            value.set_entity_properties(props, &removed);
+            if let (EntityId::Vertex(vid), Some(ctx)) = (id, ctx)
+                && let Some(labels) =
+                    uni_store::runtime::l0_visibility::get_vertex_labels_optional(vid, ctx)
+            {
+                value.set_entity_labels(labels);
+            }
+            fresh.insert(id, value);
+        }
+        Ok(fresh)
+    }
+
+    /// Refreshes, in every row, each binding of an entity written since the
+    /// mark (see [`WriteMark::fresh_bindings`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties fails.
+    pub(crate) async fn refresh_rows(
+        &self,
+        rows: &mut [HashMap<String, Value>],
+        min_occurrences: usize,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> Result<()> {
+        let vars: Vec<Vec<String>> = rows.iter().map(entity_variables).collect();
+        let bindings: Vec<&Value> = rows
+            .iter()
+            .zip(&vars)
+            .flat_map(|(row, vars)| vars.iter().filter_map(|v| row.get(v)))
+            .collect();
+        let fresh = self
+            .fresh_bindings(&bindings, min_occurrences, writer, pm, ctx)
+            .await?;
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        for (row, vars) in rows.iter_mut().zip(&vars) {
+            refresh_entity_bindings(row, vars, &fresh);
+            sync_label_columns(row, vars);
+        }
+        Ok(())
+    }
+
+    /// [`WriteMark::refresh_rows`] over an Arrow batch: the cells that change
+    /// are re-encoded in their column's type, every other cell is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties or re-encoding a
+    /// cell fails.
+    pub(crate) async fn refresh_batch(
+        &self,
+        batch: &RecordBatch,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> DFResult<RecordBatch> {
+        let df_err = |e: anyhow::Error| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "refreshing written entities: {e}"
+            ))
+        };
+        if batch.num_rows() == 0 {
+            return Ok(batch.clone());
+        }
+        let before = batches_to_rows(std::slice::from_ref(batch)).map_err(df_err)?;
+        let mut after = before.clone();
+        self.refresh_rows(&mut after, 1, writer, pm, ctx)
+            .await
+            .map_err(df_err)?;
+        let schema = batch.schema();
+        let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(batch.num_columns());
+        let mut any_changed = false;
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let name = field.name();
+            let changed = |r: usize| cell_changed(before[r].get(name), after[r].get(name));
+            if !(0..batch.num_rows()).any(changed) {
+                columns.push(Arc::clone(batch.column(idx)));
+                continue;
+            }
+            any_changed = true;
+            let cells = (0..batch.num_rows())
+                .map(|r| {
+                    if changed(r) {
+                        super::apply::value_to_single_row_array(
+                            after[r].get(name).unwrap_or(&Value::Null),
+                            field.data_type(),
+                        )
+                    } else {
+                        Ok(batch.column(idx).slice(r, 1))
+                    }
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            let refs: Vec<&dyn arrow_array::Array> = cells.iter().map(|a| a.as_ref()).collect();
+            columns.push(arrow::compute::concat(&refs)?);
+        }
+        if !any_changed {
+            // Also the only way through for a batch with no columns, which
+            // `RecordBatch::try_new` cannot rebuild without a row count.
+            return Ok(batch.clone());
+        }
+        Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+/// Whether a refresh changed a cell. Entities compare by identity
+/// (`Value`'s `PartialEq`), so their properties and labels are compared too.
+fn cell_changed(before: Option<&Value>, after: Option<&Value>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) if entity_id(b).is_some() => {
+            b != a
+                || b.entity_properties() != a.entity_properties()
+                || b.entity_labels() != a.entity_labels()
+        }
+        (b, a) => b != a,
+    }
+}
+
+/// Copies the labels of each vertex bound to one of `vars` into the row's
+/// `var._labels` column, where it has one.
+fn sync_label_columns(row: &mut HashMap<String, Value>, vars: &[String]) {
+    for var in vars {
+        let key = format!("{var}._labels");
+        if !row.contains_key(&key) {
+            continue;
+        }
+        if let Some(labels) = row.get(var).and_then(Value::entity_labels) {
+            row.insert(
+                key,
+                Value::List(labels.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+}
+
 /// Apply mutations to rows using the appropriate executor helper.
 async fn apply_mutations(
     mutation_ctx: &MutationContext,
@@ -973,12 +1366,32 @@ async fn apply_mutations(
                 .await
                 .map_err(|e| df_err("SET prefetch failed", e))?;
             carry_created_at(&prefetch, writer, tx_l0).await?;
+            // Rows run in order, and a row sees the writes of the rows before
+            // it: `MATCH (n) UNWIND [1, 1, 2] AS x SET n.v = coalesce(n.v, 0)
+            // + x` leaves 4, as running the SET once per row does. Each row
+            // carries its own copy of `n` from the MATCH, so the latest
+            // post-SET binding of every entity is kept and copied into a
+            // later row that binds the same entity before it runs -- under
+            // every variable of that row that binds it, not only the SET's
+            // targets: `MATCH (n), (m) ... SET n.p = m.p + x` with `m` and `n`
+            // one node reads the earlier rows' writes through `m`.
+            let targets = set_target_variables(items);
+            let mut latest: HashMap<EntityId, Value> = HashMap::new();
             for row in rows.iter_mut() {
+                let bound = entity_variables(row);
+                refresh_entity_bindings(row, &bound, &latest);
                 exec.execute_set_items_locked(
                     items, row, writer, pm, params, ctx, tx_l0, &prefetch,
                 )
                 .await
                 .map_err(|e| df_err("SET failed", e))?;
+                for var in &targets {
+                    if let Some(binding) = row.get(var)
+                        && let Some(id) = entity_id(binding)
+                    {
+                        latest.insert(id, binding.clone());
+                    }
+                }
             }
         }
         MutationKind::Remove { items } => {

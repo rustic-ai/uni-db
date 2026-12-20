@@ -419,25 +419,32 @@ impl std::fmt::Debug for HybridPhysicalPlanner {
 impl HybridPhysicalPlanner {
     /// Create a new hybrid physical planner.
     ///
+    /// Takes the statement's [`PlannerEnv`](crate::query::planner::PlannerEnv)
+    /// rather than a bare schema, so every subquery the physical planner (or
+    /// an operator it builds) plans inherits the statement's configuration.
+    ///
     /// # Arguments
     ///
     /// * `session_ctx` - DataFusion session context
     /// * `storage` - Storage manager for dataset access
     /// * `l0` - Current L0 buffer for MVCC
     /// * `property_manager` - Property manager for lazy loading
-    /// * `schema` - Uni schema for lookups
+    /// * `planner_env` - The statement's planning environment; its schema is
+    ///   the one labels and edge types are looked up in
     pub fn new(
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
         l0: Arc<RwLock<L0Buffer>>,
         property_manager: Arc<PropertyManager>,
-        schema: Arc<UniSchema>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
         params: HashMap<String, uni_common::Value>,
     ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
         let graph_ctx = Arc::new(GraphExecutionContext::new(
             storage.clone(),
             l0,
             property_manager,
+            planner_env,
         ));
 
         Self {
@@ -590,14 +597,16 @@ impl HybridPhysicalPlanner {
         storage: Arc<StorageManager>,
         l0_context: L0Context,
         property_manager: Arc<PropertyManager>,
-        schema: Arc<UniSchema>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
         params: HashMap<String, uni_common::Value>,
         outer_values: HashMap<String, uni_common::Value>,
     ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
         let graph_ctx = Arc::new(GraphExecutionContext::with_l0_context(
             storage.clone(),
             l0_context,
             property_manager,
+            planner_env,
         ));
 
         Self {
@@ -615,6 +624,15 @@ impl HybridPhysicalPlanner {
             multiplicity_insensitive: AtomicBool::new(false),
             statement_time: chrono::Utc::now(),
         }
+    }
+
+    /// Record the executor running the statement on the graph context, so a
+    /// procedure host can derive its inner query's executor from it.
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Option<Arc<crate::Executor>>) -> Self {
+        let ctx = self.take_graph_ctx().with_parent_executor(parent);
+        self.graph_ctx = Arc::new(ctx);
+        self
     }
 
     /// Produce an owned `GraphExecutionContext` for the consuming `with_*`
@@ -1507,7 +1525,7 @@ impl HybridPhysicalPlanner {
             }
 
             LogicalPlan::Limit { input, skip, fetch } => {
-                self.plan_limit(input, *skip, *fetch, all_properties)
+                self.plan_limit(input, skip.as_ref(), fetch.as_ref(), all_properties)
             }
 
             LogicalPlan::Union { left, right, all } => {
@@ -2000,12 +2018,14 @@ impl HybridPhysicalPlanner {
                 self.plan_sort(input, order_by, all_properties, alias_map)
             }
             LogicalPlan::Limit { input, skip, fetch } => {
+                let (input, skip, fetch) =
+                    self.resolve_limit_counts(input, skip.as_ref(), fetch.as_ref())?;
                 // Propagate aliases through Limit to reach Sort
                 let input_plan =
-                    self.plan_internal_with_aliases(input, all_properties, alias_map)?;
+                    self.plan_internal_with_aliases(&input, all_properties, alias_map)?;
                 if let Some(offset) = skip.filter(|&s| s > 0) {
                     use datafusion::physical_plan::limit::GlobalLimitExec;
-                    Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, *fetch)))
+                    Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)))
                 } else {
                     Ok(Arc::new(LocalLimitExec::new(
                         input_plan,
@@ -2743,7 +2763,7 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Limit {
                 input: inner,
                 skip: None,
-                fetch: Some(0),
+                fetch: Some(crate::query::planner::CountExpr::Const(0)),
             } => inner.as_ref(),
             _ => subquery,
         };
@@ -5712,7 +5732,7 @@ impl HybridPhysicalPlanner {
         optional_variables: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        use crate::query::planner::{QueryPlanner, WhereScope};
+        use crate::query::planner::WhereScope;
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 
@@ -5730,7 +5750,7 @@ impl HybridPhysicalPlanner {
         };
 
         // The body: its pattern, filtered by the conjuncts that read it alone.
-        let planner = QueryPlanner::new(Arc::clone(&self.schema));
+        let planner = self.graph_ctx.subquery_planner(&self.schema);
         let mut body_scope = Vec::new();
         let Ok(body) =
             planner.plan_pattern_scoped(shape.pattern, &[], &mut body_scope, &HashMap::new())
@@ -7547,14 +7567,50 @@ impl HybridPhysicalPlanner {
     }
 
     /// Plan a limit operation.
+    /// Resolve a `Limit`'s counts against this execution's parameters.
+    ///
+    /// A count is a [`CountExpr::Param`] only in a statement planned before
+    /// its parameters existed (`prepare`). Such a plan also left any KNN below
+    /// the limit unsized, so it is sized here, by the planner's own rule, now
+    /// that the counts are known.
+    ///
+    /// [`CountExpr::Param`]: crate::query::planner::CountExpr::Param
+    fn resolve_limit_counts<'p>(
+        &self,
+        input: &'p LogicalPlan,
+        skip: Option<&crate::query::planner::CountExpr>,
+        fetch: Option<&crate::query::planner::CountExpr>,
+    ) -> Result<(
+        std::borrow::Cow<'p, LogicalPlan>,
+        Option<usize>,
+        Option<usize>,
+    )> {
+        use crate::query::planner::{QueryPlanner, resolve_count};
+        let deferred = skip.is_some_and(|c| c.as_const().is_none())
+            || fetch.is_some_and(|c| c.as_const().is_none());
+        let skip = resolve_count(skip, "SKIP", &self.params)?;
+        let fetch = resolve_count(fetch, "LIMIT", &self.params)?;
+        let input = if deferred {
+            std::borrow::Cow::Owned(QueryPlanner::size_knn_from_limit(
+                input.clone(),
+                skip,
+                fetch,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(input)
+        };
+        Ok((input, skip, fetch))
+    }
+
     fn plan_limit(
         &self,
         input: &LogicalPlan,
-        skip: Option<usize>,
-        fetch: Option<usize>,
+        skip: Option<&crate::query::planner::CountExpr>,
+        fetch: Option<&crate::query::planner::CountExpr>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
+        let (input, skip, fetch) = self.resolve_limit_counts(input, skip, fetch)?;
+        let input_plan = self.plan_internal(&input, all_properties)?;
 
         // Handle SKIP via GlobalLimitExec (LocalLimitExec doesn't support offset)
         if let Some(offset) = skip.filter(|&s| s > 0) {
@@ -11345,8 +11401,8 @@ fn merge_unwind_in_filters(
         },
         LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
             input: Box::new(merge_unwind_in_filters(input, params)),
-            skip: *skip,
-            fetch: *fetch,
+            skip: skip.clone(),
+            fetch: fetch.clone(),
         },
         LogicalPlan::Distinct { input } => LogicalPlan::Distinct {
             input: Box::new(merge_unwind_in_filters(input, params)),

@@ -83,7 +83,14 @@ impl PreparedGuards {
 /// Interior state for schema-staleness detection.
 struct PreparedQueryInner {
     ast: uni_query::CypherQuery,
+    /// Planned under `env`, before the statement-level rewrites (applied per
+    /// execution). A `SKIP`/`LIMIT` parameter is a `CountExpr::Param`,
+    /// resolved against each execution's parameters.
     plan: uni_query::LogicalPlan,
+    /// The environment the plan was built under, with deferred parameters.
+    /// Each execution binds its parameters into a copy of it, so the
+    /// executor, PROFILE and every subquery plan under the same settings.
+    env: uni_query::PlannerEnv,
     schema_version: u32,
 }
 
@@ -147,6 +154,7 @@ impl PreparedQuery {
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
         is_write_procedure: &(dyn Fn(&str) -> bool + Sync),
+        replacement_scans: bool,
     ) -> Result<Self> {
         let (ast, parameters) = parse_cypher_with_parameters(cypher)?;
         // Session-prepared queries must be read-only, mirroring `Session::query`
@@ -161,7 +169,15 @@ impl PreparedQuery {
                 query: Some(cypher.to_string()),
             }
         })?;
-        Self::build(db, cypher, (ast, parameters), None, guards, cancel)
+        Self::build(
+            db,
+            cypher,
+            (ast, parameters),
+            None,
+            guards,
+            cancel,
+            replacement_scans,
+        )
     }
 
     /// Create a transaction-bound prepared query (mutations allowed, routed to
@@ -174,7 +190,9 @@ impl PreparedQuery {
         cancel: crate::api::impl_query::CancelScope,
     ) -> Result<Self> {
         let parsed = parse_cypher_with_parameters(cypher)?;
-        Self::build(db, cypher, parsed, Some(binding), guards, cancel)
+        // A transaction's statements plan with replacement scans off, as its
+        // other paths do.
+        Self::build(db, cypher, parsed, Some(binding), guards, cancel, false)
     }
 
     /// Plan `ast` and assemble the prepared query.
@@ -185,13 +203,16 @@ impl PreparedQuery {
         tx: Option<PreparedTxBinding>,
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
+        replacement_scans: bool,
     ) -> Result<Self> {
         let schema_version = db.schema.schema().schema_version;
-        let planner = uni_query::QueryPlanner::new(db.schema.schema().clone());
-        let plan = planner.plan(ast.clone()).map_err(|e| UniError::Query {
-            message: e.to_string(),
-            query: Some(cypher.to_string()),
-        })?;
+        // Planned before the parameters exist: `LIMIT $k` stays a parameter
+        // until execution instead of failing as "not a constant integer".
+        let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
+        let plan = env
+            .planner()
+            .plan(ast.clone())
+            .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
 
         Ok(Self {
             db,
@@ -203,6 +224,7 @@ impl PreparedQuery {
             inner: std::sync::RwLock::new(PreparedQueryInner {
                 ast,
                 plan,
+                env,
                 schema_version,
             }),
         })
@@ -262,14 +284,18 @@ impl PreparedQuery {
         }
 
         self.ensure_plan_fresh()?;
-        let plan = {
+        let (plan, env) = {
             let inner = self.inner.read().unwrap();
-            inner.plan.clone()
+            let env = inner
+                .env
+                .with_params(uni_query::ParamBinding::bound(params.clone()));
+            (inner.plan.clone(), Arc::new(env))
         };
 
         self.db
             .execute_plan_internal(
                 plan,
+                &env,
                 &self.query_text,
                 params,
                 self.db.config.clone(),
@@ -309,13 +335,17 @@ impl PreparedQuery {
             return Ok(());
         }
 
-        let planner = uni_query::QueryPlanner::new(self.db.schema.schema().clone());
-        inner.plan = planner
+        // A fresh environment over the new schema, keeping the settings the
+        // statement was prepared with.
+        let env = self.db.planner_env(
+            uni_query::ParamBinding::Deferred,
+            inner.env.replacement_scans,
+        );
+        inner.plan = env
+            .planner()
             .plan(inner.ast.clone())
-            .map_err(|e| UniError::Query {
-                message: e.to_string(),
-                query: Some(self.query_text.clone()),
-            })?;
+            .map_err(|e| crate::api::impl_query::into_query_error(e, &self.query_text))?;
+        inner.env = env;
         inner.schema_version = current_version;
         Ok(())
     }

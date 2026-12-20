@@ -340,9 +340,9 @@ async fn vnode_typed_yield_round_trips_through_cypher_expression() {
     // `Executor::new` auto-wires the default host plugin registry,
     // which already includes `uni.create.vNode` via
     // `procedures_plugin::default_host_plugin_registry`.
-    let executor = Executor::new(Arc::clone(&storage));
+    let executor = Executor::root(Arc::clone(&storage));
 
-    let planner = QueryPlanner::new(storage.schema_manager().schema());
+    let planner = uni_query::PlannerEnv::detached(storage.schema_manager().schema()).planner();
     let ast = uni_cypher::parse(
         r#"CALL uni.create.vNode(['Ghost'], {answer: 42}) YIELD node RETURN node.answer AS got"#,
     )
@@ -411,8 +411,8 @@ async fn run_cypher(cypher: &str) -> Vec<std::collections::HashMap<String, uni_c
         .await
         .expect("storage"),
     );
-    let executor = Executor::new(Arc::clone(&storage));
-    let planner = QueryPlanner::new(storage.schema_manager().schema());
+    let executor = Executor::root(Arc::clone(&storage));
+    let planner = uni_query::PlannerEnv::detached(storage.schema_manager().schema()).planner();
     let plan = planner
         .plan(uni_cypher::parse(cypher).expect("parse"))
         .expect("plan");

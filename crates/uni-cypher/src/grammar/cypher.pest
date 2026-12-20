@@ -762,9 +762,12 @@ foreach_body_clause = _{
 }
 
 call_clause = {
-    CALL ~ "{" ~ statement ~ "}"                              // Subquery
+    CALL ~ "{" ~ call_subquery_body ~ "}"                     // Subquery
     | CALL ~ qualified_name ~ ("(" ~ expression_list? ~ ")")? ~ yield_clause?  // Procedure
 }
+// A `CALL { … }` body: one statement, or statements combined by `UNION` /
+// `UNION ALL`, as Neo4j and GQL allow.
+call_subquery_body = { statement ~ (union_operator ~ statement)* }
 qualified_name = { identifier_or_keyword ~ ("." ~ identifier_or_keyword)* }
 yield_clause = { YIELD ~ yield_items ~ where_clause? }
 yield_items = {

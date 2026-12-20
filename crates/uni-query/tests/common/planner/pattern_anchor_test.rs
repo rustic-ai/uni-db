@@ -41,7 +41,7 @@ async fn planner() -> QueryPlanner {
     sm.add_edge_type("HAS_MEMBER", vec!["Forum".into()], vec!["Person".into()])
         .unwrap();
 
-    QueryPlanner::new(sm.schema())
+    uni_query::PlannerEnv::detached(sm.schema()).planner()
 }
 
 /// Does any node in the plan tree cross-join?
@@ -304,7 +304,7 @@ async fn planner_with_index() -> QueryPlanner {
     }))
     .unwrap();
 
-    QueryPlanner::new(sm.schema())
+    uni_query::PlannerEnv::detached(sm.schema()).planner()
 }
 
 /// The variable bound by the plan's leading `Scan` — the node the walk starts at.
@@ -537,7 +537,7 @@ async fn endpoint_planner_with(
         sm.set_endpoint_conformance(name, c).unwrap();
     }
 
-    QueryPlanner::new(sm.schema())
+    uni_query::PlannerEnv::detached(sm.schema()).planner()
 }
 
 /// Every type enforced, as for a catalog created by this release.

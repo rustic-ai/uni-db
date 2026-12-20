@@ -95,8 +95,8 @@ async fn test_cypher_filtering() -> anyhow::Result<()> {
         .await?;
 
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Test 1: Equality (Name = 'Alice')
     println!("--- Test 1: Equality ---");

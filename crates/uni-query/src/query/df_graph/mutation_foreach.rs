@@ -8,7 +8,7 @@
 //! passed through unchanged (FOREACH does not modify the caller-visible result).
 
 use super::common::compute_plan_properties;
-use super::mutation_common::{MutationContext, batches_to_rows};
+use super::mutation_common::{MutationContext, WriteMark, batches_to_rows};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
@@ -205,7 +205,18 @@ async fn execute_foreach_inner(
     let writer_lock = &mutation_ctx.writer;
     let writer: &uni_store::Writer = writer_lock.as_ref();
 
+    // Input rows run in order, and a row's body sees the writes of the bodies
+    // before it, as running the statement once per row does. Each row carries
+    // its own copy of every entity from the MATCH, so before a row runs, every
+    // entity it binds that an earlier body wrote -- through any variable, a
+    // body `MERGE`'s included -- is read back into it (see `WriteMark`).
+    let mark = WriteMark::take(writer, mutation_ctx.tx_l0_override.as_ref());
     for row in &rows {
+        let mut row = row.clone();
+        mark.refresh_rows(std::slice::from_mut(&mut row), 1, writer, pm, ctx)
+            .await
+            .map_err(|e| df_err("refreshing written entities", &e))?;
+        let row = &row;
         // Evaluate the list expression
         let list_val = exec
             .evaluate_expr(&list_expr, row, pm, params, ctx)
@@ -233,22 +244,29 @@ async fn execute_foreach_inner(
         // openCypher requires a later iteration to observe an earlier one's
         // writes. Reachable only since #176 gave the clause a front end.
         let mut scope = row.clone();
-        for item in items {
+        for (i, item) in items.into_iter().enumerate() {
             scope.insert(variable.clone(), item);
-
-            for plan in &body {
-                exec.execute_foreach_body_plan(
-                    plan.clone(),
-                    &mut scope,
-                    writer,
-                    pm,
-                    params,
-                    ctx,
-                    mutation_ctx.tx_l0_override.as_ref(),
-                )
-                .await
-                .map_err(|e| df_err("body execution failed", &e))?;
+            // An iteration sees the writes of the iterations before it. Those
+            // made through a scope variable are in the scope already; this
+            // picks up one made through another variable bound to the same
+            // entity (a body `MERGE` that matched it).
+            if i > 0 {
+                mark.refresh_rows(std::slice::from_mut(&mut scope), 1, writer, pm, ctx)
+                    .await
+                    .map_err(|e| df_err("refreshing written entities", &e))?;
             }
+
+            exec.execute_foreach_body(
+                &body,
+                &mut scope,
+                writer,
+                pm,
+                params,
+                ctx,
+                mutation_ctx.tx_l0_override.as_ref(),
+            )
+            .await
+            .map_err(|e| df_err("body execution failed", &e))?;
         }
     }
 
@@ -276,7 +294,13 @@ async fn execute_foreach_inner(
     //
     // Only reachable since #176 gave `FOREACH` a front end; see
     // `cypher_write::foreach_test`.
-    let result_batches = input_batches;
+    //
+    // Every cell of an entity a body wrote is refreshed, though: the clauses
+    // after this one see the writes of every row.
+    let mut result_batches = Vec::with_capacity(input_batches.len());
+    for batch in &input_batches {
+        result_batches.push(mark.refresh_batch(batch, writer, pm, ctx).await?);
+    }
     let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
     baseline.record_output(output_rows);
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();

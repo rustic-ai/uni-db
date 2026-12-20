@@ -3,6 +3,7 @@ mod grammar;
 pub mod locy_ast;
 pub mod pattern_requirements;
 pub mod plugin_aggregates;
+pub mod visit;
 
 pub use grammar::{
     ParseError, parse, parse_expression, parse_locy, parse_locy_with_parameters,

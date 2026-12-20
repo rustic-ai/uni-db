@@ -230,7 +230,7 @@ pub struct UniInner {
     /// after which only per-query fields (transaction_l0, id_reservoir,
     /// custom_functions, cancellation_token) need to be set.
     ///
-    /// Skips ~25 µs/query of `Executor::new` + repeated setter dispatches.
+    /// Skips ~25 µs/query of `Executor::root` + repeated setter dispatches.
     pub(crate) executor_template: Arc<uni_query::Executor>,
     /// Fork registry — persists `catalog/fork_registry.json` and runs
     /// the create/drop 2PC. Built once during `Uni::open` and shared
@@ -421,7 +421,7 @@ pub struct Uni {
 ///
 /// Populates every session-constant field on `Executor` so each query can
 /// clone this template (cheap Arc bumps + a fresh `warnings` Mutex via the
-/// manual `Clone` impl) instead of running `Executor::new` + six setters.
+/// manual `Clone` impl) instead of running `Executor::root` + six setters.
 #[allow(clippy::too_many_arguments)]
 fn build_executor_template(
     storage: Arc<StorageManager>,
@@ -433,7 +433,7 @@ fn build_executor_template(
     properties: Arc<PropertyManager>,
     df_session_template: Arc<datafusion::execution::context::SessionContext>,
 ) -> Arc<uni_query::Executor> {
-    let mut e = uni_query::Executor::new(storage);
+    let mut e = uni_query::Executor::root(storage);
     e.set_config(config);
     e.set_xervo_runtime(xervo_runtime);
     e.set_procedure_registry(procedure_registry);

@@ -24,6 +24,7 @@ use crate::query::df_graph::common::{
     execute_subplan_with_outer_row, execute_subplan_with_properties, extract_row_params,
     operator_reservation,
 };
+use crate::query::df_graph::mutation_common::WriteMark;
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
 use crate::query::planner::LogicalPlan;
 use arrow_array::builder::{
@@ -455,48 +456,90 @@ fn slice_kept_row(batch: &RecordBatch, row_idx: usize, kept: &[usize]) -> Vec<Ar
         .collect()
 }
 
-/// Check if a logical plan is or contains a ProcedureCall node.
-/// This helps distinguish procedure calls (CALL...YIELD) from regular subqueries (CALL { ... }).
+/// Whether a subquery plan is a procedure call (`CALL p(…) YIELD …`), possibly
+/// under row-preserving wrappers, rather than a `CALL { … }` body.
+///
+/// A shape predicate, not a search: a `CALL { … }` body that calls a procedure
+/// somewhere inside is still a subquery body. Every variant is classified, so
+/// a new one must decide whether it is such a wrapper.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn is_procedure_call(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::ProcedureCall { .. } => true,
+        // Wrappers a `YIELD … WHERE … RETURN …` tail or a fork-fusion marker
+        // put over the call.
         LogicalPlan::Project { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Distinct { input } => is_procedure_call(input),
-        _ => false,
-    }
-}
-
-/// Recursively check whether a logical plan contains any write operation.
-///
-/// Subqueries that mutate state must execute once per correlated input row;
-/// the IN-list batching optimization is safe only for read-only subqueries.
-fn plan_contains_writes(plan: &LogicalPlan) -> bool {
-    use crate::query::planner::LogicalPlan as LP;
-    match plan {
-        LP::Create { .. }
-        | LP::CreateBatch { .. }
-        | LP::Merge { .. }
-        | LP::Delete { .. }
-        | LP::Set { .. }
-        | LP::Remove { .. }
-        | LP::Foreach { .. } => true,
-        LP::Project { input, .. }
-        | LP::Filter { input, .. }
-        | LP::Sort { input, .. }
-        | LP::Limit { input, .. }
-        | LP::Distinct { input }
-        | LP::Unwind { input, .. }
-        | LP::Aggregate { input, .. } => plan_contains_writes(input),
-        LP::Apply {
-            input, subquery, ..
-        }
-        | LP::SubqueryCall { input, subquery } => {
-            plan_contains_writes(input) || plan_contains_writes(subquery)
-        }
-        _ => false,
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::FusedIndexScanWrapped { inner: input, .. } => is_procedure_call(input),
+        // Intentional stops: any other node makes this a subquery body.
+        LogicalPlan::Union { .. }
+        | LogicalPlan::Scan { .. }
+        | LogicalPlan::FusedIndexScan { .. }
+        | LogicalPlan::MultiplicityInsensitive { .. }
+        | LogicalPlan::ExtIdLookup { .. }
+        | LogicalPlan::ScanAll { .. }
+        | LogicalPlan::ScanMainByLabels { .. }
+        | LogicalPlan::Empty
+        | LogicalPlan::OuterRow { .. }
+        | LogicalPlan::Unwind { .. }
+        | LogicalPlan::Traverse { .. }
+        | LogicalPlan::TraverseMainByType { .. }
+        | LogicalPlan::Create { .. }
+        | LogicalPlan::CreateBatch { .. }
+        | LogicalPlan::Merge { .. }
+        | LogicalPlan::Set { .. }
+        | LogicalPlan::Remove { .. }
+        | LogicalPlan::Delete { .. }
+        | LogicalPlan::Foreach { .. }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Window { .. }
+        | LogicalPlan::CrossJoin { .. }
+        | LogicalPlan::Apply { .. }
+        | LogicalPlan::RecursiveCTE { .. }
+        | LogicalPlan::SubqueryCall { .. }
+        | LogicalPlan::VectorKnn { .. }
+        | LogicalPlan::ShortestPath { .. }
+        | LogicalPlan::AllShortestPaths { .. }
+        | LogicalPlan::QuantifiedPattern { .. }
+        | LogicalPlan::CreateVectorIndex { .. }
+        | LogicalPlan::CreateSparseIndex { .. }
+        | LogicalPlan::CreateFullTextIndex { .. }
+        | LogicalPlan::CreateInvertedIndex { .. }
+        | LogicalPlan::CreateScalarIndex { .. }
+        | LogicalPlan::CreateJsonFtsIndex { .. }
+        | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::ShowIndexes { .. }
+        | LogicalPlan::Backup { .. }
+        | LogicalPlan::Explain { .. }
+        | LogicalPlan::ShowDatabase
+        | LogicalPlan::ShowConfig
+        | LogicalPlan::ShowStatistics
+        | LogicalPlan::Vacuum
+        | LogicalPlan::Checkpoint
+        | LogicalPlan::CopyTo { .. }
+        | LogicalPlan::CopyFrom { .. }
+        | LogicalPlan::CreateLabel(_)
+        | LogicalPlan::CreateEdgeType(_)
+        | LogicalPlan::AlterLabel(_)
+        | LogicalPlan::AlterEdgeType(_)
+        | LogicalPlan::DropLabel(_)
+        | LogicalPlan::DropEdgeType(_)
+        | LogicalPlan::CreateConstraint(_)
+        | LogicalPlan::DropConstraint(_)
+        | LogicalPlan::ShowConstraints(_)
+        | LogicalPlan::BindZeroLengthPath { .. }
+        | LogicalPlan::BindPath { .. }
+        | LogicalPlan::LocyProgram { .. }
+        | LogicalPlan::LocyFold { .. }
+        | LogicalPlan::LocyBestBy { .. }
+        | LogicalPlan::LocyPriority { .. }
+        | LogicalPlan::LocyDerivedScan { .. }
+        | LogicalPlan::LocyProject { .. }
+        | LogicalPlan::LocyModelInvoke { .. }
+        | LogicalPlan::LocyGenerate { .. } => false,
     }
 }
 
@@ -566,7 +609,7 @@ async fn run_apply(
     // A procedure call is never served from the cache: whether it writes, or
     // answers differently on each call (`uni.create.uuid()`), is the
     // procedure's business, and a cache hit ran it once for two equal rows.
-    let subquery_has_writes = plan_contains_writes(subquery_plan) || is_proc_call;
+    let subquery_has_writes = subquery_plan.contains_writes() || is_proc_call;
     let is_unit_subquery = output_schema.fields().len() == kept_input_indices.len();
 
     // 3. No input rows, no output rows. The body runs once per input row, so
@@ -602,9 +645,36 @@ async fn run_apply(
     // so a hash collision can never serve a different row's results. (review H7)
     let mut subplan_cache: HashMap<BTreeMap<String, Value>, Vec<HashMap<String, Value>>> =
         HashMap::new();
+    // Rows emitted, counted apart from the column accumulators: an output
+    // with no columns (a standalone unit `CALL { CREATE … }`) has none to
+    // count them by.
+    let mut output_rows: usize = 0;
     let mut cache_hits = 0;
 
-    for (batch, row_idx, row_params) in &filtered_entries {
+    // A writing body runs once per outer row, and each run must see the
+    // writes of the runs before it: every outer row carries the entities its
+    // input bound as the input read them, so before a row runs, each entity
+    // it binds that an earlier run wrote is read back into it.
+    let write_mark = mutation_ctx
+        .filter(|_| subquery_has_writes)
+        .map(|m| (WriteMark::take(&m.writer, m.tx_l0_override.as_ref()), m));
+
+    for (index, (batch, row_idx, row_params)) in filtered_entries.iter().enumerate() {
+        let refreshed = match &write_mark {
+            Some((mark, m)) if index > 0 => {
+                let slice = batch.slice(*row_idx, 1);
+                let fresh = mark
+                    .refresh_batch(&slice, &m.writer, &m.prop_manager, m.query_ctx.as_ref())
+                    .await?;
+                let params = extract_row_params(&fresh, 0)?;
+                Some((fresh, params))
+            }
+            _ => None,
+        };
+        let (batch, row_idx, row_params) = match &refreshed {
+            Some((fresh, params)) => (fresh, 0, params),
+            None => (*batch, *row_idx, row_params),
+        };
         // For procedure calls (CALL...YIELD), pass row_params as outer_values to avoid
         // shadowing user parameters. For regular subqueries (CALL { ... }), merge them
         // into parameters for backward compatibility with correlated variables.
@@ -665,7 +735,7 @@ async fn run_apply(
                 execute_subplan_with_outer_row(
                     &bound_subquery_plan,
                     &sub_params,
-                    batch.slice(*row_idx, 1),
+                    batch.slice(row_idx, 1),
                     graph_ctx,
                     session_ctx,
                     storage,
@@ -692,7 +762,7 @@ async fn run_apply(
             rows
         };
 
-        let input_row_arrays = slice_kept_row(batch, *row_idx, kept_input_indices);
+        let input_row_arrays = slice_kept_row(batch, row_idx, kept_input_indices);
 
         if sub_rows.is_empty() {
             if is_unit_subquery {
@@ -701,6 +771,7 @@ async fn run_apply(
                 for (col_idx, arr) in input_row_arrays.iter().enumerate() {
                     column_arrays[col_idx].push(arr.clone());
                 }
+                output_rows += 1;
             }
             // else: inner-join semantics — skip this input row.
             continue;
@@ -725,11 +796,21 @@ async fn run_apply(
                 kept_input_overrides,
                 is_unit_subquery,
             )?;
+            output_rows += 1;
         }
     }
 
     // 5. Concatenate all accumulated arrays per column
-    let result = concat_column_arrays(&column_arrays, output_schema);
+    let result = concat_column_arrays(&column_arrays, output_schema, output_rows);
+    // The clauses after this one see the writes of every run, an earlier
+    // row's included.
+    let result = match (&write_mark, result) {
+        (Some((mark, m)), Ok(batch)) => {
+            mark.refresh_batch(&batch, &m.writer, &m.prop_manager, m.query_ctx.as_ref())
+                .await
+        }
+        (_, result) => result,
+    };
 
     let apply_elapsed = apply_start.elapsed();
     tracing::debug!(
@@ -782,7 +863,7 @@ fn single_row_typed_column(val: &Value, data_type: &DataType) -> DFResult<ArrayR
 }
 
 /// Convert a single Value to a single-row Arrow array of the given type.
-fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DFResult<ArrayRef> {
+pub(crate) fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DFResult<ArrayRef> {
     Ok(match data_type {
         DataType::UInt64 => single_row_array(
             UInt64Builder::with_capacity(1),
@@ -997,15 +1078,28 @@ fn append_cross_join_row(
     Ok(())
 }
 
-/// Concatenate per-column array accumulators into a single `RecordBatch`.
+/// Concatenate per-column array accumulators into a single `RecordBatch` of
+/// `rows` rows.
 ///
-/// Returns an empty batch if no rows were accumulated.
+/// Returns an empty batch if no rows were accumulated. An output with no
+/// columns (a standalone unit subquery, `CALL { CREATE … } RETURN 1`) is a
+/// batch of `rows` rows and no columns; indexing the first accumulator
+/// panicked there.
 fn concat_column_arrays(
     column_arrays: &[Vec<ArrayRef>],
     output_schema: &SchemaRef,
+    rows: usize,
 ) -> DFResult<RecordBatch> {
-    if column_arrays[0].is_empty() {
+    if rows == 0 {
         return Ok(RecordBatch::new_empty(output_schema.clone()));
+    }
+    if column_arrays.is_empty() {
+        return RecordBatch::try_new_with_options(
+            output_schema.clone(),
+            Vec::new(),
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .map_err(arrow_err);
     }
 
     let mut final_columns: Vec<ArrayRef> = Vec::with_capacity(column_arrays.len());

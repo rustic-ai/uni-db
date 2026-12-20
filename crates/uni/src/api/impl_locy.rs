@@ -17,7 +17,7 @@ use uni_locy::{
     CommandResult, CompiledProgram, DerivedFactSet, FactRow, LocyCompileError, LocyConfig,
     LocyError, LocyStats, RuntimeWarning, RuntimeWarningCode,
 };
-use uni_query::{QueryMetrics, QueryPlanner};
+use uni_query::QueryMetrics;
 
 use crate::api::locy_result::LocyResult;
 use uni_query::query::df_graph::locy_ast_builder::build_match_return_query;
@@ -1089,8 +1089,14 @@ impl<'a> LocyEngine<'a> {
         // plans every stratum's clause bodies up front, and was the one
         // planning step a Locy result did not report.
         let plan_start = Instant::now();
-        let schema = self.db.schema.schema();
-        let query_planner = uni_query::QueryPlanner::new(schema);
+        // The program's planning environment: the handle's catalog providers
+        // and statistics, with the program's parameters bound. The executor
+        // below and every clause body planned during the run use it too.
+        let env = Arc::new(
+            self.db
+                .planner_env(uni_query::ParamBinding::bound(config.params.clone()), false),
+        );
+        let query_planner = env.planner();
         let semiring_kind = config
             .resolve()
             .map_err(|e| UniError::Query {
@@ -1158,16 +1164,16 @@ impl<'a> LocyEngine<'a> {
         }
         let plan_time = plan_start.elapsed();
 
-        // 2. Create executor + physical planner
-        let mut df_executor = uni_query::Executor::new(self.db.storage.clone());
+        // 2. Create executor + physical planner. The handle's statement
+        // executor carries the writer, the WAL-replayed L0 of a read-only
+        // open, the Xervo runtime, the registries and the custom functions;
+        // built by hand it lacked the L0 manager, so Locy on a read-only
+        // handle missed every WAL-only row Cypher saw.
         let executor_config = self.executor_config(config);
         let limits = LocyLimits::new(&executor_config, config);
-        df_executor.set_config(executor_config);
+        let mut df_executor = self.db.statement_executor(executor_config, &env);
         df_executor.set_counters(self.counters.clone());
         df_executor.set_statement_memory(self.statement_memory.clone());
-        if let Some(ref w) = self.db.writer {
-            df_executor.set_writer(w.clone());
-        }
         // Install the transaction's private L0 on the executor — exactly like
         // the Cypher path (`execute_internal_with_tx_l0`). This gives Locy
         // clause bodies read-your-writes over the transaction's uncommitted
@@ -1185,13 +1191,6 @@ impl<'a> LocyEngine<'a> {
         // the transaction does.
         if read_snapshot.is_some() {
             df_executor.set_read_snapshot(read_snapshot.clone());
-        }
-        df_executor.set_xervo_runtime(self.db.xervo_runtime.clone());
-        df_executor.set_procedure_registry(self.db.procedure_registry.clone());
-        if let Ok(reg) = self.db.custom_functions.read()
-            && !reg.is_empty()
-        {
-            df_executor.set_custom_functions(std::sync::Arc::new(reg.clone()));
         }
 
         let (session_ctx, planner, _prop_mgr) = df_executor
@@ -1918,8 +1917,11 @@ impl<'a> LocyEngine<'a> {
         tracker: Option<Arc<ProvenanceStore>>,
     ) -> Result<StrataRun> {
         let plan_start = Instant::now();
-        let schema = self.db.schema.schema();
-        let query_planner = uni_query::QueryPlanner::new(schema);
+        let env = Arc::new(
+            self.db
+                .planner_env(uni_query::ParamBinding::bound(config.params.clone()), false),
+        );
+        let query_planner = env.planner();
         // Reused strata are copied, not evaluated, so they are not planned.
         let plan_builder = uni_query::query::locy_planner::LocyPlanBuilder::new(&query_planner)
             .with_provenance(tracker.is_some())
@@ -1967,15 +1969,12 @@ impl<'a> LocyEngine<'a> {
             })?;
         let plan_time = plan_start.elapsed();
 
-        let mut df_executor = uni_query::Executor::new(self.db.storage.clone());
+        // The handle's statement executor, as the program's own run uses.
         let executor_config = self.executor_config(config);
         let limits = LocyLimits::new(&executor_config, config);
-        df_executor.set_config(executor_config);
+        let mut df_executor = self.db.statement_executor(executor_config, &env);
         df_executor.set_counters(self.counters.clone());
         df_executor.set_statement_memory(self.statement_memory.clone());
-        if let Some(ref w) = self.db.writer {
-            df_executor.set_writer(w.clone());
-        }
         // Pass the tx_l0_override so the fixpoint planner sees uncommitted mutations
         // (ASSUME/ABDUCE hypothetical state, session DERIVE mutations, etc.)
         if let Some(ref l0) = self.tx_l0_override {
@@ -1986,13 +1985,6 @@ impl<'a> LocyEngine<'a> {
         // strata it reuses were derived under them.
         if self.read_snapshot.is_some() {
             df_executor.set_read_snapshot(self.read_snapshot.clone());
-        }
-        df_executor.set_xervo_runtime(self.db.xervo_runtime.clone());
-        df_executor.set_procedure_registry(self.db.procedure_registry.clone());
-        if let Ok(reg) = self.db.custom_functions.read()
-            && !reg.is_empty()
-        {
-            df_executor.set_custom_functions(std::sync::Arc::new(reg.clone()));
         }
 
         let (session_ctx, planner, _) = df_executor
@@ -2464,6 +2456,7 @@ impl<'a> NativeExecutionAdapter<'a> {
                     self.effective_storage(),
                     l0_ctx,
                     self.graph_ctx.property_manager().clone(),
+                    Arc::clone(self.graph_ctx.planner_env()),
                 ),
                 &self.graph_ctx,
             ));
@@ -2500,13 +2493,17 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
         where_conditions: &[Expr],
     ) -> std::result::Result<Vec<RecordBatch>, LocyError> {
         let query = build_match_return_query(pattern, where_conditions);
-        let schema = self.db.schema.schema();
-        let logical_plan =
-            QueryPlanner::new(schema)
-                .plan(query)
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
+        // The program's environment (its catalog providers and parameters),
+        // over the current schema.
+        let logical_plan = self
+            .graph_ctx
+            .planner_env()
+            .with_schema(self.db.schema.schema().clone())
+            .planner()
+            .plan(query)
+            .map_err(|e| LocyError::ExecutorError {
+                message: e.to_string(),
+            })?;
 
         // Storage pinned to the transaction's snapshot version (C2) when a read
         // snapshot is installed, else live storage.
@@ -2648,6 +2645,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                     self.params.clone(),
                     self.db.config.clone(),
                     self.cancel.clone(),
+                    false,
                 )
                 .await
         }
@@ -2719,6 +2717,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                 params,
                 self.db.config.clone(),
                 self.cancel.clone(),
+                false,
             )
             .await
             .map_err(|e| LocyError::ExecutorError {

@@ -86,6 +86,19 @@
   that has not been shown to exist; a progress comment asserts a state the
   merged code has not reached, since local commits sit unpushed.
 
+## Planner and executor construction — invariant
+- **Never construct a planner or executor from scratch; use `env.planner()` /
+  `planner.child()` and `executor.child()`.** A statement's planners all descend
+  from the one `PlannerEnv` the API builds (`UniInner::planner_env`); a planner
+  built mid-execution takes the executor's (`Executor::subquery_planner`,
+  `GraphExecutionContext::subquery_planner`). The API's executors come from
+  `UniInner::statement_executor`, and a query run on a statement's behalf is
+  `Executor::child()`. `QueryPlanner::new` is private; `PlannerEnv::detached` and
+  `Executor::root` are for tests and the allowlisted factory sites only
+  (`scripts/ci/check_source_patterns.py`, rule `fresh-construction`). Building
+  from scratch dropped the plugin registry, parameters, statistics, the L0
+  manager or the config at ~19 sites (#362-#365 class K3).
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`

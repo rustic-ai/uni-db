@@ -113,6 +113,13 @@ pub struct QueryProcedureHost {
     /// produces stamps the incremented depth onto the host it builds for
     /// its own triggers.
     trigger_depth: u32,
+    /// The executor of the statement this host runs inside, when there is
+    /// one. [`Self::execute_inner_query`] derives the inner query's executor
+    /// from it ([`Executor::child`]), so the inner query inherits the
+    /// database's configuration (`strict_schema`, the file sandbox, limits),
+    /// custom functions and planning environment instead of starting from
+    /// built-in defaults.
+    parent_executor: Option<Arc<crate::query::executor::Executor>>,
 }
 
 impl QueryProcedureHost {
@@ -165,6 +172,7 @@ impl QueryProcedureHost {
             transient_counter: graph_ctx.transient_ids(),
             writer: None,
             trigger_depth: 0,
+            parent_executor: graph_ctx.parent_executor().cloned(),
         }
     }
 
@@ -194,6 +202,7 @@ impl QueryProcedureHost {
             transient_counter: Arc::new(AtomicU64::new(0)),
             writer: None,
             trigger_depth: 0,
+            parent_executor: None,
         }
     }
 
@@ -237,6 +246,7 @@ impl QueryProcedureHost {
             transient_counter: Arc::new(AtomicU64::new(0)),
             writer: None,
             trigger_depth,
+            parent_executor: None,
         }
     }
 
@@ -246,6 +256,19 @@ impl QueryProcedureHost {
     #[must_use]
     pub fn trigger_depth(&self) -> u32 {
         self.trigger_depth
+    }
+
+    /// Derive inner queries' executors from `parent`; see
+    /// [`Self::execute_inner_query`].
+    ///
+    /// A host built from a graph context takes the statement's executor from
+    /// it. A host built from components (the commit path's trigger host)
+    /// should be given the database's executor template here, or its inner
+    /// queries run without the database's configuration.
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Arc<crate::query::executor::Executor>) -> Self {
+        self.parent_executor = Some(parent);
+        self
     }
 
     /// Attach the outer transaction's writer handle to this host.
@@ -460,21 +483,35 @@ impl QueryProcedureHost {
         use uni_store::runtime::property_manager::PropertyManager as PM;
 
         use crate::query::executor::Executor;
-        use crate::query::planner::QueryPlanner;
 
         let needs_writer = !matches!(mode, ProcedureMode::Read);
-        let mut executor = if needs_writer {
-            let writer = self.writer.as_ref().ok_or_else(|| {
+        let writer = if needs_writer {
+            Some(Arc::clone(self.writer.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "inner write requires a writer-enabled procedure host \
                      (mode = {mode:?}); call QueryProcedureHost::with_writer \
                      at construction time"
                 )
-            })?;
-            Executor::new_with_writer(Arc::clone(&self.storage), Arc::clone(writer))
+            })?))
         } else {
-            Executor::new(Arc::clone(&self.storage))
+            None
         };
+        // A child of the statement's executor inherits the database's
+        // configuration, custom functions and planning environment. Before,
+        // this built an executor from scratch and copied a hand-picked list of
+        // fields, which left out the configuration (`strict_schema`, the file
+        // sandbox, every limit) and the custom functions (#362-#365 class K3).
+        let mut executor = match &self.parent_executor {
+            Some(parent) => parent.child(),
+            None => Executor::root(Arc::clone(&self.storage)),
+        };
+        // The host's view decides what the inner query reads and may write:
+        // the storage the outer plan reads, this host's writer (none for a
+        // read-only procedure), and below, the outer query's L0 view.
+        executor.storage = Arc::clone(&self.storage);
+        executor.writer = writer;
+        executor.transaction_l0_override = None;
+        executor.read_snapshot = None;
 
         // These are parts of one statement, including nested/per-row calls.
         // Share the atomics rather than merging snapshots after execution.
@@ -538,18 +575,16 @@ impl QueryProcedureHost {
         }
 
         let schema_manager_arc = self.storage.schema_manager_arc();
-        let schema = self.storage.schema_manager().schema();
-        let mut planner = QueryPlanner::new(schema);
-        if let Some(registry) = self
-            .procedure_registry
-            .as_ref()
-            .and_then(|r| r.plugin_registry())
-        {
-            planner = planner.with_plugin_registry(registry);
-        }
+        // The statement's environment over the current schema, with the inner
+        // query's own parameters bound: its `LIMIT $k` folds as a top-level
+        // query's does.
+        let env = executor
+            .planner_env()
+            .with_schema(self.storage.schema_manager().schema())
+            .with_params(crate::query::planner::ParamBinding::bound(params.clone()));
         let ast = uni_cypher::parse(cypher)?;
-        let plan = planner.plan(ast)?;
-        let plan = crate::query::planner::rewrite_for_fork_fusion(plan, self.storage.as_ref());
+        let plan = env.finish(env.planner().plan(ast)?);
+        executor.set_planner_env(Arc::new(env));
 
         let prop_manager = if let Some(pm) = &self.property_manager {
             Arc::clone(pm)
@@ -630,7 +665,10 @@ mod tests {
         let past = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("the clock is more than a second past its origin");
-        GraphExecutionContext::new(storage, l0, property_manager).with_deadline(past)
+        let env = Arc::new(crate::query::planner::PlannerEnv::detached(
+            storage.schema_manager().schema(),
+        ));
+        GraphExecutionContext::new(storage, l0, property_manager, env).with_deadline(past)
     }
 
     /// Idle credit granted after the host was built still reaches its checks.

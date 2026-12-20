@@ -648,6 +648,43 @@ fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Exp
     }
 }
 
+/// Rewrites `ORDER BY` items to read the output columns of a projection.
+///
+/// `projected` holds each projection's source expression and alias, and
+/// `output_names` the column each one produces, index for index. An item (or a
+/// sub-expression of it) that names an alias or repeats a projected expression
+/// becomes a reference to that projection's output column; anything else is
+/// left as written.
+///
+/// This is how a sort is planned *above* a `DISTINCT`: the deduplication is a
+/// hash aggregate, which emits groups in no promised order (a spilling one
+/// re-sorts them by group key), so the sort must run on its output, where only
+/// the projected columns exist.
+fn order_by_over_projection_output(
+    order_by: &[SortItem],
+    projected: &[(Expr, Option<String>)],
+    output_names: &[String],
+) -> Vec<SortItem> {
+    let mut columns: HashMap<String, Expr> = HashMap::new();
+    for ((expr, _), out) in projected.iter().zip(output_names) {
+        columns.insert(expr.to_string_repr(), Expr::Variable(out.clone()));
+    }
+    // An alias names its column even where it spells another projection's
+    // expression, so aliases are entered last.
+    for ((_, alias), out) in projected.iter().zip(output_names) {
+        if let Some(a) = alias {
+            columns.insert(a.clone(), Expr::Variable(out.clone()));
+        }
+    }
+    order_by
+        .iter()
+        .map(|item| SortItem {
+            expr: rewrite_order_by_expr_with_aliases(&item.expr, &columns),
+            ascending: item.ascending,
+        })
+        .collect()
+}
+
 /// Validate function call argument types.
 /// Returns error if type constraints are violated.
 fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableInfo]) -> Result<()> {
@@ -1275,9 +1312,11 @@ fn eval_const_numeric_expr(
                 name,
                 other
             )),
-            None => Err(anyhow!(
-                "SyntaxError: InvalidArgumentType - expression is not a constant integer expression"
-            )),
+            // A parameter the caller did not supply is a missing parameter,
+            // not a malformed expression: openCypher's `ParameterMissing`.
+            None => Err(anyhow!(uni_common::UniError::parameter_missing_message([
+                name
+            ]))),
         },
         Expr::UnaryOp {
             op: uni_cypher::ast::UnaryOp::Neg,
@@ -2016,18 +2055,17 @@ fn bind_outer_row_in_place(plan: &mut LogicalPlan, outer: &arrow_schema::Schema)
                 v.kind = outer_import_kind(&v.name, outer);
             }
         }
-        LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
-            bind_outer_row_in_place(left, outer);
-            bind_outer_row_in_place(right, outer);
-        }
-        // The input side only: see the function documentation.
+        // The input side only: a nested subquery imports from *its* input
+        // row and is bound by its own operator (see `bind_outer_row`).
         LogicalPlan::Apply { input, .. } | LogicalPlan::SubqueryCall { input, .. } => {
             bind_outer_row_in_place(input, outer);
         }
+        // The input side only: the iteration sub-plan runs against each
+        // iteration's frontier, never against the outer row.
         LogicalPlan::QuantifiedPattern { input, .. } => bind_outer_row_in_place(input, outer),
         other => {
-            if let Some(input) = other.input_mut() {
-                bind_outer_row_in_place(input, outer);
+            for child in other.children_mut() {
+                bind_outer_row_in_place(child, outer);
             }
         }
     }
@@ -2081,6 +2119,19 @@ fn hoist_procedure_arguments(
         projections,
     };
     (projected, rewritten)
+}
+
+/// The `ON MATCH` / `ON CREATE` action of a planned MERGE: `None` when the
+/// clause has none.
+///
+/// An empty list is `None`, never `Some` with no items. The executor gates
+/// work on presence (the pre-`SET` property read of a matched node, the
+/// relationship fast paths), and an always-`Some` action made a plain MERGE
+/// pay for an `ON MATCH SET` it does not have (#367).
+fn merge_set_clause(items: &[SetItem]) -> Option<SetClause> {
+    (!items.is_empty()).then(|| SetClause {
+        items: items.to_vec(),
+    })
 }
 
 /// Logical query plan produced by [`QueryPlanner`].
@@ -2321,8 +2372,11 @@ pub enum LogicalPlan {
     },
     Limit {
         input: Box<LogicalPlan>,
-        skip: Option<usize>,
-        fetch: Option<usize>,
+        /// Rows to skip. A [`CountExpr::Param`] only under
+        /// [`ParamBinding::Deferred`]; resolved when the physical plan is built.
+        skip: Option<CountExpr>,
+        /// Rows to keep, resolved like `skip`.
+        fetch: Option<CountExpr>,
     },
     Aggregate {
         input: Box<LogicalPlan>,
@@ -2686,78 +2740,53 @@ pub enum LogicalPlan {
     },
 }
 
-impl LogicalPlan {
-    /// Mutable access to this node's single child input, when it has one.
-    ///
-    /// `..` works in a *pattern* even though enum struct-variants have no
-    /// functional-update syntax for *construction* — which is what makes this
-    /// one line per variant while rebuilding a node by hand is not.
-    fn input_mut(&mut self) -> Option<&mut LogicalPlan> {
-        match self {
-            LogicalPlan::Unwind { input, .. }
-            | LogicalPlan::Traverse { input, .. }
-            | LogicalPlan::TraverseMainByType { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Create { input, .. }
-            | LogicalPlan::CreateBatch { input, .. }
-            | LogicalPlan::Merge { input, .. }
-            | LogicalPlan::Set { input, .. }
-            | LogicalPlan::Remove { input, .. }
-            | LogicalPlan::Delete { input, .. }
-            | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Distinct { input, .. }
-            | LogicalPlan::Window { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Apply { input, .. }
-            | LogicalPlan::SubqueryCall { input, .. }
-            | LogicalPlan::ShortestPath { input, .. }
-            | LogicalPlan::AllShortestPaths { input, .. }
-            | LogicalPlan::QuantifiedPattern { input, .. }
-            | LogicalPlan::BindZeroLengthPath { input, .. }
-            | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::LocyFold { input, .. }
-            | LogicalPlan::LocyBestBy { input, .. }
-            | LogicalPlan::LocyPriority { input, .. }
-            | LogicalPlan::LocyProject { input, .. }
-            | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. }
-            | LogicalPlan::MultiplicityInsensitive { input } => Some(input),
-            _ => None,
-        }
-    }
-
-    /// This node's child plans, in evaluation order.
-    ///
-    /// The immutable counterpart to [`Self::input_mut`], widened to the
-    /// multi-child variants so a read-only survey can reach every node. A
-    /// missing arm here silently hides a subtree from any analysis built on it,
-    /// so the single-input list is kept identical to `input_mut`'s.
-    pub(crate) fn children(&self) -> Vec<&LogicalPlan> {
-        match self {
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
-                vec![left, right]
+/// The one variant-to-children map behind [`LogicalPlan::children`] and
+/// [`LogicalPlan::children_mut`].
+///
+/// Written once and expanded twice, so the two can never disagree about which
+/// fields are children: match ergonomics bind `&` in one expansion and
+/// `&mut` in the other. Every variant has an explicit arm and there is no
+/// wildcard, so a new variant fails to compile here until it is classified.
+macro_rules! logical_plan_children {
+    ($plan:expr, $iter:ident $(, $mutkw:tt)?) => {
+        match $plan {
+            // ── Two or more children ─────────────────────────────────────
+            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
+                vec![& $($mutkw)? **left, & $($mutkw)? **right]
             }
             LogicalPlan::Apply {
                 input, subquery, ..
             }
-            | LogicalPlan::SubqueryCall { input, subquery } => vec![input, subquery],
+            | LogicalPlan::SubqueryCall { input, subquery } => vec![& $($mutkw)? **input, & $($mutkw)? **subquery],
             LogicalPlan::RecursiveCTE {
                 initial, recursive, ..
-            } => vec![initial, recursive],
-            LogicalPlan::Explain { plan } => vec![plan],
+            } => vec![& $($mutkw)? **initial, & $($mutkw)? **recursive],
+            // One iteration's sub-plan is a child: it is planned and run.
             LogicalPlan::QuantifiedPattern {
                 input,
                 pattern_plan,
                 ..
-            } => vec![input, pattern_plan],
+            } => vec![& $($mutkw)? **input, & $($mutkw)? **pattern_plan],
+            // The body clauses follow the input, in body order. Each body
+            // plan is a standalone node over `Empty` (see
+            // `plan_foreach_body_clause`).
             LogicalPlan::Foreach { input, body, .. } => {
-                let mut kids = vec![&**input];
-                kids.extend(body.iter());
+                let mut kids = vec![& $($mutkw)? **input];
+                kids.extend(body.$iter());
                 kids
             }
+            // Every clause body of every rule of every stratum, in stratum
+            // order. A walker that must not enter Locy rule bodies (the
+            // fallback executor's routing, for one) says so with an explicit
+            // arm of its own.
+            LogicalPlan::LocyProgram { strata, .. } => strata
+                .$iter()
+                .flat_map(|stratum| stratum.rules.$iter())
+                .flat_map(|rule| rule.clauses.$iter())
+                .map(|clause| & $($mutkw)? clause.body)
+                .collect(),
+
+            // ── One child ────────────────────────────────────────────────
             LogicalPlan::Unwind { input, .. }
             | LogicalPlan::Traverse { input, .. }
             | LogicalPlan::TraverseMainByType { input, .. }
@@ -2771,42 +2800,134 @@ impl LogicalPlan {
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Distinct { input, .. }
+            | LogicalPlan::Distinct { input }
             | LogicalPlan::Window { input, .. }
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::ShortestPath { input, .. }
             | LogicalPlan::AllShortestPaths { input, .. }
             | LogicalPlan::BindZeroLengthPath { input, .. }
             | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::FusedIndexScanWrapped { inner: input, .. }
             | LogicalPlan::MultiplicityInsensitive { input }
             | LogicalPlan::LocyFold { input, .. }
             | LogicalPlan::LocyBestBy { input, .. }
             | LogicalPlan::LocyPriority { input, .. }
             | LogicalPlan::LocyProject { input, .. }
             | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. } => vec![input],
-            _ => Vec::new(),
+            | LogicalPlan::LocyGenerate { input, .. } => vec![& $($mutkw)? **input],
+            // Observability wrapper: runtime behaviour is the inner node's.
+            LogicalPlan::FusedIndexScanWrapped { inner, .. } => vec![& $($mutkw)? **inner],
+            LogicalPlan::Explain { plan } => vec![& $($mutkw)? **plan],
+
+            // ── Leaves ───────────────────────────────────────────────────
+            LogicalPlan::Scan { .. }
+            | LogicalPlan::FusedIndexScan { .. }
+            | LogicalPlan::ExtIdLookup { .. }
+            | LogicalPlan::ScanAll { .. }
+            | LogicalPlan::ScanMainByLabels { .. }
+            | LogicalPlan::Empty
+            | LogicalPlan::OuterRow { .. }
+            | LogicalPlan::ProcedureCall { .. }
+            | LogicalPlan::VectorKnn { .. }
+            | LogicalPlan::LocyDerivedScan { .. }
+            | LogicalPlan::CreateVectorIndex { .. }
+            | LogicalPlan::CreateSparseIndex { .. }
+            | LogicalPlan::CreateFullTextIndex { .. }
+            | LogicalPlan::CreateInvertedIndex { .. }
+            | LogicalPlan::CreateScalarIndex { .. }
+            | LogicalPlan::CreateJsonFtsIndex { .. }
+            | LogicalPlan::DropIndex { .. }
+            | LogicalPlan::ShowIndexes { .. }
+            | LogicalPlan::Backup { .. }
+            | LogicalPlan::ShowDatabase
+            | LogicalPlan::ShowConfig
+            | LogicalPlan::ShowStatistics
+            | LogicalPlan::Vacuum
+            | LogicalPlan::Checkpoint
+            | LogicalPlan::CopyTo { .. }
+            | LogicalPlan::CopyFrom { .. }
+            | LogicalPlan::CreateLabel(_)
+            | LogicalPlan::CreateEdgeType(_)
+            | LogicalPlan::AlterLabel(_)
+            | LogicalPlan::AlterEdgeType(_)
+            | LogicalPlan::DropLabel(_)
+            | LogicalPlan::DropEdgeType(_)
+            | LogicalPlan::CreateConstraint(_)
+            | LogicalPlan::DropConstraint(_)
+            | LogicalPlan::ShowConstraints(_) => Vec::new(),
         }
+    };
+}
+
+impl LogicalPlan {
+    /// This node's child plans, in evaluation order.
+    ///
+    /// Exhaustive: every variant is classified, with no wildcard arm, so a
+    /// plan walker built on this reaches every subtree, including a
+    /// `FOREACH` body, both sides of an `Apply` / `SubqueryCall`, a quantified
+    /// pattern's iteration plan, the inner node of `FusedIndexScanWrapped` and
+    /// every Locy clause body under `LocyProgram`. Walkers that matched a few
+    /// variants and ended in `_ => {}` are what RFC 2026-12-19 calls class K2
+    /// (EXPLAIN index usage lost under `DISTINCT` / `SET`, #362; a `CALL {}`
+    /// write served from the read cache).
+    ///
+    /// A walker that must stop at some node says so with an explicit arm and
+    /// a comment before falling back to this.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[must_use]
+    pub fn children(&self) -> Vec<&LogicalPlan> {
+        logical_plan_children!(self, iter)
     }
 
-    /// Replace this node's single child input, leaving every other field intact.
+    /// Mutable access to this node's child plans, in the order of
+    /// [`Self::children`].
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn children_mut(&mut self) -> Vec<&mut LogicalPlan> {
+        logical_plan_children!(self, iter_mut, mut)
+    }
+
+    /// Replaces every child plan with `f(child)`, leaving every other field
+    /// intact, and returns the rebuilt node.
     ///
     /// Rust has no functional update (`..rest`) for enum struct-variants, so
     /// swapping one field of a 19-field variant like `Traverse` otherwise means
-    /// destructuring and rebuilding all nineteen at the call site — and
-    /// silently dropping whichever one you forget. The plan rewriters carried
-    /// that 38-line dance once each.
+    /// destructuring and rebuilding all of them at the call site, and silently
+    /// dropping whichever one is forgotten.
     ///
-    /// Nodes with no single input are returned unchanged, matching the
-    /// `other => other` arm those rewriters already had.
+    /// Every child is mapped, in [`Self::children`] order, through the same
+    /// exhaustive variant map, so no subtree is skipped. A rewriter that
+    /// threads state where the children are separate scopes (the two arms of
+    /// a `UNION`, a subquery body) handles those variants with arms of its
+    /// own first.
     #[must_use]
-    pub fn map_input(mut self, f: impl FnOnce(LogicalPlan) -> LogicalPlan) -> Self {
-        if let Some(input) = self.input_mut() {
-            let taken = std::mem::replace(input, LogicalPlan::Empty);
-            *input = f(taken);
+    pub fn map_children(mut self, mut f: impl FnMut(LogicalPlan) -> LogicalPlan) -> Self {
+        for child in self.children_mut() {
+            let taken = std::mem::replace(child, LogicalPlan::Empty);
+            *child = f(taken);
         }
         self
+    }
+
+    /// Whether this plan writes anywhere in its tree: a `CREATE`, `MERGE`,
+    /// `SET`, `REMOVE`, `DELETE` or `FOREACH` at any depth, below a
+    /// `UNION`, a traversal, a subquery or any other node.
+    ///
+    /// A procedure call is not counted: its mode is not in the plan, and the
+    /// callers that care (the `CALL {}` read cache) classify it themselves.
+    #[must_use]
+    pub fn contains_writes(&self) -> bool {
+        match self {
+            LogicalPlan::Create { .. }
+            | LogicalPlan::CreateBatch { .. }
+            | LogicalPlan::Merge { .. }
+            | LogicalPlan::Set { .. }
+            | LogicalPlan::Remove { .. }
+            | LogicalPlan::Delete { .. }
+            | LogicalPlan::Foreach { .. } => true,
+            other => other
+                .children()
+                .into_iter()
+                .any(LogicalPlan::contains_writes),
+        }
     }
 }
 
@@ -3103,42 +3224,268 @@ fn extract_approx_eq(expr: &Expr) -> Option<KnnPredicate> {
     None
 }
 
+/// A `SKIP` or `LIMIT` count in a [`LogicalPlan::Limit`].
+///
+/// Planning with bound parameters folds every count to [`CountExpr::Const`].
+/// Only a statement planned under [`ParamBinding::Deferred`] (a prepared
+/// statement, planned before its parameters exist) keeps a
+/// [`CountExpr::Param`], which the physical planner resolves against the
+/// execution's parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CountExpr {
+    /// A count known at plan time.
+    Const(usize),
+    /// A count computed from parameters at execution time: `$k`, or an
+    /// expression over parameters and literals only (`$page * $size`).
+    ///
+    /// An expression rather than a parameter name because bound planning
+    /// accepts the compound forms; a name-only variant would make `prepare`
+    /// refuse statements that `query` runs.
+    Param(Expr),
+}
+
+impl CountExpr {
+    /// The count, when it is known at plan time.
+    #[must_use]
+    pub fn as_const(&self) -> Option<usize> {
+        match self {
+            Self::Const(n) => Some(*n),
+            Self::Param(_) => None,
+        }
+    }
+
+    /// The count for an execution with `params`.
+    ///
+    /// `clause` is `"SKIP"` or `"LIMIT"`, for the error message.
+    ///
+    /// # Errors
+    ///
+    /// A missing parameter (`ParameterMissing`), or a value that is not a
+    /// non-negative integer, exactly as bound planning reports them.
+    pub fn resolve(
+        &self,
+        clause: &str,
+        params: &HashMap<String, uni_common::Value>,
+    ) -> Result<usize> {
+        match self {
+            Self::Const(n) => Ok(*n),
+            Self::Param(expr) => {
+                parse_non_negative_integer(expr, clause, params).map(|n| n.unwrap_or(0))
+            }
+        }
+    }
+}
+
+/// Resolve an optional `SKIP`/`LIMIT` count for an execution.
+///
+/// # Errors
+///
+/// See [`CountExpr::resolve`].
+pub(crate) fn resolve_count(
+    count: Option<&CountExpr>,
+    clause: &str,
+    params: &HashMap<String, uni_common::Value>,
+) -> Result<Option<usize>> {
+    count.map(|c| c.resolve(clause, params)).transpose()
+}
+
+/// How a planner treats the statement's parameters.
+#[derive(Debug, Clone)]
+pub enum ParamBinding {
+    /// The parameters are known: `LIMIT $k` folds to a constant, and the
+    /// fold is recorded (`QueryPlanner::folded_limit_skip_params`) so a plan
+    /// cache keys on the folded value.
+    Bound(Arc<HashMap<String, uni_common::Value>>),
+    /// The parameters arrive at execution (`prepare`): a parameter in
+    /// `SKIP`/`LIMIT` is kept as [`CountExpr::Param`].
+    Deferred,
+}
+
+impl ParamBinding {
+    /// Bind `params`.
+    #[must_use]
+    pub fn bound(params: HashMap<String, uni_common::Value>) -> Self {
+        Self::Bound(Arc::new(params))
+    }
+
+    /// The bound parameters, or an empty map under [`Self::Deferred`].
+    fn values(&self) -> &HashMap<String, uni_common::Value> {
+        static EMPTY: LazyLock<HashMap<String, uni_common::Value>> = LazyLock::new(HashMap::new);
+        match self {
+            Self::Bound(params) => params,
+            Self::Deferred => &EMPTY,
+        }
+    }
+}
+
+/// Everything planning depends on, chosen once per statement.
+///
+/// The only way to obtain a [`QueryPlanner`] is [`PlannerEnv::planner`] or
+/// [`QueryPlanner::child`], so a planner built for a subquery, a profile, a
+/// prepared statement or a Locy rule body sees the same catalog providers,
+/// parameters and statistics as the statement's own planner. Before this
+/// type existed each of ~19 construction sites chose which settings to copy,
+/// and most copied only the schema: a `COUNT {}` over a catalog label counted
+/// 0, `prepare("… LIMIT $k")` failed, and PROFILE estimated 100 rows where
+/// EXPLAIN read 32 from the cardinality cache (#365).
+///
+/// There is deliberately no `Default`: an environment is built from a full
+/// struct literal, so adding a field breaks every construction site until
+/// it decides the field's value. [`PlannerEnv::detached`] is the one
+/// shorthand, for tests and tools that plan without a database.
+#[derive(Clone)]
+pub struct PlannerEnv {
+    /// The catalog labels, edge types and properties resolve against.
+    pub schema: Arc<Schema>,
+    /// Consulted when a label, edge type, procedure or function misses the
+    /// schema (catalog providers, replacement scans, virtual-label write
+    /// rejection).
+    pub plugin_registry: Arc<uni_plugin::PluginRegistry>,
+    /// The statement's parameters, or [`ParamBinding::Deferred`] for a
+    /// prepared statement.
+    pub params: ParamBinding,
+    /// Cached row counts for EXPLAIN's estimates (#260). Nothing chooses a
+    /// plan from them.
+    pub cardinality: Option<Arc<uni_store::storage::cardinality::CardinalityCache>>,
+    /// Whether the view planned for lets a keyed index bound its key, as the
+    /// physical planner decides it (`build_indexed_property_pushdown`): not on
+    /// a pinned snapshot or a fork. EXPLAIN reports a keyed index `used` only
+    /// when it is.
+    pub index_keys_vouched: bool,
+    /// Gate for replacement-scan dispatch on unknown identifiers (M5b),
+    /// a per-session setting.
+    pub replacement_scans: bool,
+    /// Where [`PlannerEnv::finish`]'s fusion rewrite looks up fork-local
+    /// indexes: the storage the statement reads. On primary it holds none,
+    /// and the rewrite then only labels index-backed procedure calls
+    /// (`uni.vector.query`, `uni.search`, …) for EXPLAIN. `None` skips the
+    /// rewrite, for a detached environment with no storage.
+    pub fork_indexes: Option<Arc<dyn ForkIndexLookup + Send + Sync>>,
+}
+
+impl std::fmt::Debug for PlannerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannerEnv")
+            .field("schema_version", &self.schema.schema_version)
+            .field("params", &self.params)
+            .field("has_cardinality", &self.cardinality.is_some())
+            .field("index_keys_vouched", &self.index_keys_vouched)
+            .field("replacement_scans", &self.replacement_scans)
+            .field("has_fork_indexes", &self.fork_indexes.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlannerEnv {
+    /// An environment with no database behind it: an empty plugin registry,
+    /// no parameters, no statistics, no fork.
+    ///
+    /// For tests and offline tools only. A query a database runs must plan
+    /// under the environment its API built (`scripts/ci/check_source_patterns.py`
+    /// refuses this constructor in non-test code outside an allowlist).
+    #[must_use]
+    pub fn detached(schema: Arc<Schema>) -> Self {
+        Self {
+            schema,
+            plugin_registry: Arc::new(uni_plugin::PluginRegistry::new()),
+            params: ParamBinding::Bound(Arc::new(HashMap::new())),
+            cardinality: None,
+            index_keys_vouched: true,
+            replacement_scans: false,
+            fork_indexes: None,
+        }
+    }
+
+    /// A planner for this environment: the statement's root planner.
+    #[must_use]
+    pub fn planner(&self) -> QueryPlanner {
+        QueryPlanner::new(Arc::new(self.clone()))
+    }
+
+    /// This environment with `params` bound in place of its own.
+    #[must_use]
+    pub fn with_params(&self, params: ParamBinding) -> Self {
+        Self {
+            params,
+            ..self.clone()
+        }
+    }
+
+    /// This environment over `schema`.
+    ///
+    /// For a planner built while a statement executes (a per-row subquery, a
+    /// MERGE match, a DDL's populated-label check): the statement may have
+    /// changed the catalog it runs against, so such planners read the
+    /// executor's current schema and inherit every other setting.
+    #[must_use]
+    pub fn with_schema(&self, schema: Arc<Schema>) -> Self {
+        Self {
+            schema,
+            ..self.clone()
+        }
+    }
+
+    /// The rewrites every statement-level plan gets before execution: fork
+    /// index fusion (Phase 5a), then CREATE/SET fusion.
+    ///
+    /// Not cached with the plan: fusion must reflect the fork's live
+    /// fork-local indexes, so callers holding a cached plan finish it per
+    /// execution.
+    #[must_use]
+    pub fn finish(&self, plan: LogicalPlan) -> LogicalPlan {
+        let plan = match &self.fork_indexes {
+            Some(lookup) => rewrite_for_fork_fusion(plan, &DynForkLookup(&**lookup)),
+            None => plan,
+        };
+        fuse_create_set(plan)
+    }
+}
+
+/// A [`ForkIndexLookup`] trait object as a sized lookup, for the generic
+/// rewrite.
+struct DynForkLookup<'a>(&'a (dyn ForkIndexLookup + Send + Sync));
+
+impl ForkIndexLookup for DynForkLookup<'_> {
+    fn fork_index_has(
+        &self,
+        label: &str,
+        column: &str,
+        kind: uni_store::fork::ForkLocalIndexKind,
+    ) -> bool {
+        self.0.fork_index_has(label, column, kind)
+    }
+
+    fn fork_index_has_label_id(
+        &self,
+        label_id: u16,
+        column: &str,
+        kind: uni_store::fork::ForkLocalIndexKind,
+    ) -> bool {
+        self.0.fork_index_has_label_id(label_id, column, kind)
+    }
+}
+
 /// Translates a parsed Cypher AST into a [`LogicalPlan`].
 ///
 /// `QueryPlanner` applies semantic validation (variable scoping, label
 /// resolution, type checking) and produces a plan tree that the executor
-/// can run against storage.
+/// can run against storage. Obtain one from [`PlannerEnv::planner`], or from
+/// [`QueryPlanner::child`] for a nested plan.
 #[derive(Debug)]
 pub struct QueryPlanner {
-    schema: Arc<Schema>,
+    /// The configuration this planner and every child of it plan under.
+    env: Arc<PlannerEnv>,
     /// Cache of parsed generation expressions, keyed by (label_name, gen_col_name).
-    gen_expr_cache: HashMap<(String, String), Expr>,
+    /// Shared with child planners: it depends on the schema only.
+    gen_expr_cache: Arc<HashMap<(String, String), Expr>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: std::sync::atomic::AtomicUsize,
-    /// Optional query parameters for resolving $param in SKIP/LIMIT.
-    params: HashMap<String, uni_common::Value>,
-    /// Optional plugin registry consulted when label / edge-type / identifier
-    /// resolution misses the local schema (M5b — Catalog / ReplacementScan).
-    plugin_registry: Option<Arc<uni_plugin::PluginRegistry>>,
-    /// Gate for replacement-scan dispatch on unknown identifiers (M5b).
-    replacement_scans_enabled: bool,
-    /// Cached row counts, when the caller wired them in (#260).
-    ///
-    /// Optional because most planner construction sites — tests, the Locy
-    /// front-end — have no storage to read from, and a planner without
-    /// statistics must still work exactly as it did.
-    cardinality: Option<Arc<uni_store::storage::cardinality::CardinalityCache>>,
     /// Names of parameters folded into a `LIMIT`/`SKIP` position during the
     /// plan. The resulting `LogicalPlan::Limit` bakes the concrete values in, so
     /// a plan cache keyed on query text must additionally key on these
     /// parameters' values (see `folded_limit_skip_params`). Interior-mutable
     /// because `plan` takes `&self`.
     folded_limit_skip_params: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// Whether the view planned for lets a keyed index bound its key, as the
-    /// physical planner decides it (`build_indexed_property_pushdown`): not on
-    /// a pinned snapshot or a fork. EXPLAIN reports a keyed index `used` only
-    /// when it is.
-    index_keys_vouched: bool,
 }
 
 struct TraverseParams<'a> {
@@ -3189,14 +3536,17 @@ enum RewriteTarget {
 }
 
 impl QueryPlanner {
-    /// Create a new planner for the given schema.
+    /// Create a root planner for `env`.
+    ///
+    /// Private: [`PlannerEnv::planner`] and [`Self::child`] are the only
+    /// constructors, so no planner exists without a full environment.
     ///
     /// Pre-parses all generation expressions defined in the schema so that
     /// repeated plan calls avoid redundant parsing.
-    pub fn new(schema: Arc<Schema>) -> Self {
+    fn new(env: Arc<PlannerEnv>) -> Self {
         // Pre-parse all generation expressions for caching
         let mut gen_expr_cache = HashMap::new();
-        for (label, props) in &schema.properties {
+        for (label, props) in &env.schema.properties {
             for (gen_col, meta) in props {
                 if let Some(expr_str) = &meta.generation_expression
                     && let Ok(parsed_expr) = uni_cypher::parse_expression(expr_str)
@@ -3206,40 +3556,34 @@ impl QueryPlanner {
             }
         }
         Self {
-            schema,
-            gen_expr_cache,
+            env,
+            gen_expr_cache: Arc::new(gen_expr_cache),
             anon_counter: std::sync::atomic::AtomicUsize::new(0),
-            params: HashMap::new(),
-            plugin_registry: None,
-            replacement_scans_enabled: false,
-            cardinality: None,
             folded_limit_skip_params: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-            index_keys_vouched: true,
         }
     }
 
-    /// Give the planner access to cached row counts (#260).
+    /// A planner for a plan nested in this one's statement (a subquery body,
+    /// a Locy clause), inheriting this planner's whole environment.
     #[must_use]
-    pub fn with_cardinality(
-        mut self,
-        cardinality: Arc<uni_store::storage::cardinality::CardinalityCache>,
-    ) -> Self {
-        self.cardinality = Some(cardinality);
-        self
+    pub fn child(&self) -> Self {
+        Self {
+            env: Arc::clone(&self.env),
+            gen_expr_cache: Arc::clone(&self.gen_expr_cache),
+            anon_counter: std::sync::atomic::AtomicUsize::new(0),
+            folded_limit_skip_params: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        }
     }
 
-    /// Say whether the view planned for lets a keyed index bound its key
-    /// (not a pinned snapshot, not a fork), so that EXPLAIN reports what the
-    /// physical planner will do.
+    /// The environment this planner plans under.
     #[must_use]
-    pub fn with_index_keys_vouched(mut self, vouched: bool) -> Self {
-        self.index_keys_vouched = vouched;
-        self
+    pub fn env(&self) -> &PlannerEnv {
+        &self.env
     }
 
     /// Graph schema this planner resolves labels and property types against.
     pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
+        &self.env.schema
     }
 
     /// Record the parameters referenced by a successfully-folded `LIMIT`/`SKIP`
@@ -3254,43 +3598,51 @@ impl QueryPlanner {
         }
     }
 
+    /// Plan a `SKIP`/`LIMIT` expression into a count.
+    ///
+    /// Under bound parameters the count is folded and the fold recorded for
+    /// the plan cache. Under [`ParamBinding::Deferred`] a count that reads a
+    /// parameter is kept as [`CountExpr::Param`], after the checks that do not
+    /// need its value (no row variables).
+    fn plan_count(&self, expr: &Expr, clause: &str) -> Result<CountExpr> {
+        match &self.env.params {
+            ParamBinding::Bound(params) => {
+                self.note_folded_limit_skip(expr);
+                parse_non_negative_integer(expr, clause, params)
+                    .map(|n| CountExpr::Const(n.unwrap_or(0)))
+            }
+            ParamBinding::Deferred => {
+                let mut names = Vec::new();
+                collect_expr_parameters(expr, &mut names);
+                if names.is_empty() {
+                    return parse_non_negative_integer(expr, clause, &HashMap::new())
+                        .map(|n| CountExpr::Const(n.unwrap_or(0)));
+                }
+                if !collect_expr_variables(expr).is_empty() {
+                    return Err(anyhow!(
+                        "SyntaxError: NonConstantExpression - {} requires expression independent of row variables",
+                        clause
+                    ));
+                }
+                Ok(CountExpr::Param(expr.clone()))
+            }
+        }
+    }
+
     /// Parameter names folded into `LIMIT`/`SKIP` positions during the last
     /// [`plan`](Self::plan).
     ///
     /// The cached plan bakes these values in, so a text-keyed plan cache must
     /// fold their current values into its key — otherwise two calls differing
     /// only in a LIMIT/SKIP parameter would wrongly share one cached plan.
-    /// Returns an empty vector when no parameter was folded.
+    /// Returns an empty vector when no parameter was folded (always, under
+    /// [`ParamBinding::Deferred`], which folds none).
     #[must_use]
     pub fn folded_limit_skip_params(&self) -> Vec<String> {
         self.folded_limit_skip_params
             .lock()
             .map(|acc| acc.iter().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// Set query parameters for resolving `$param` references in SKIP/LIMIT.
-    pub fn with_params(mut self, params: HashMap<String, uni_common::Value>) -> Self {
-        self.params = params;
-        self
-    }
-
-    /// Attach a plugin registry for catalog / replacement-scan fallbacks
-    /// (M5b). When absent, label / edge-type resolution behaves exactly as
-    /// before; when present, an unknown label is offered to each
-    /// `CatalogProvider` before erroring.
-    #[must_use]
-    pub fn with_plugin_registry(mut self, registry: Arc<uni_plugin::PluginRegistry>) -> Self {
-        self.plugin_registry = Some(registry);
-        self
-    }
-
-    /// Enable replacement-scan dispatch on unknown identifiers (M5b §4.23).
-    /// Default off; opt-in only.
-    #[must_use]
-    pub fn with_replacement_scans(mut self, enabled: bool) -> Self {
-        self.replacement_scans_enabled = enabled;
-        self
     }
 
     /// Allocate (or look up) a virtual label ID for `name` by consulting
@@ -3309,9 +3661,7 @@ impl QueryPlanner {
         &self,
         name: &str,
     ) -> Result<Option<(u16, Arc<dyn uni_plugin::traits::catalog::CatalogTable>)>> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(None);
-        };
+        let registry = &self.env.plugin_registry;
         // 1. CatalogProvider (always consulted, no gate — Batch 2 semantics).
         let mut claimed: Option<Arc<dyn uni_plugin::traits::catalog::CatalogTable>> = None;
         for cat in registry.catalogs() {
@@ -3347,9 +3697,7 @@ impl QueryPlanner {
     /// without affecting the external catalog. Errors with a clear,
     /// actionable message.
     fn reject_virtual_label_writes(&self, labels: &[String], op: &str) -> Result<()> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(());
-        };
+        let registry = &self.env.plugin_registry;
         for label in labels {
             if registry.virtual_label_by_name(label).is_some() {
                 return Err(anyhow!(
@@ -3367,9 +3715,7 @@ impl QueryPlanner {
         &self,
         name: &str,
     ) -> Result<Option<(u32, Arc<dyn uni_plugin::traits::catalog::CatalogTable>)>> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(None);
-        };
+        let registry = &self.env.plugin_registry;
         let mut claimed: Option<Arc<dyn uni_plugin::traits::catalog::CatalogTable>> = None;
         for cat in registry.catalogs() {
             if let Some(t) = cat.resolve_edge_type(name) {
@@ -3395,10 +3741,10 @@ impl QueryPlanner {
         &self,
         request: uni_plugin::traits::catalog::ReplacementRequest<'_>,
     ) -> Option<uni_plugin::traits::catalog::Replacement> {
-        if !self.replacement_scans_enabled {
+        if !self.env.replacement_scans {
             return None;
         }
-        let registry = self.plugin_registry.as_ref()?;
+        let registry = &self.env.plugin_registry;
         for r in registry.replacement_scans().iter() {
             if let Some(replacement) = r.replace(&request) {
                 tracing::debug!(
@@ -3430,7 +3776,7 @@ impl QueryPlanner {
         &self,
         user_name: &str,
     ) -> Option<Arc<uni_plugin::registry::ProcedureEntry>> {
-        let registry = self.plugin_registry.as_ref()?;
+        let registry = &self.env.plugin_registry;
         // Try every namespace/local split (first-dot → last-dot) so dotted
         // plugin ids resolve alongside the first-dot M9/builtin convention.
         // Mirrors `ProcedureRegistry::resolve_user_procedure`.
@@ -3470,7 +3816,7 @@ impl QueryPlanner {
         &self,
         query: uni_cypher::ast::Query,
     ) -> Result<uni_cypher::ast::Query> {
-        if !self.replacement_scans_enabled || self.plugin_registry.is_none() {
+        if !self.env.replacement_scans {
             return Ok(query);
         }
         let mut rename = |name: &str| -> Result<Option<String>> {
@@ -3891,6 +4237,9 @@ impl QueryPlanner {
             };
         }
 
+        // `RETURN DISTINCT … ORDER BY` sorts the deduplicated rows: the sort is
+        // added above the `Distinct` below (see `order_by_over_projection_output`).
+        let mut order_after_distinct: Option<&[SortItem]> = None;
         if let Some(order_by) = &return_clause.order_by {
             let alias_exprs: HashMap<String, Expr> = projections
                 .iter()
@@ -3978,27 +4327,31 @@ impl QueryPlanner {
                     )?;
                 }
             }
-            let rewritten_order_by: Vec<SortItem> = order_by
-                .iter()
-                .map(|item| SortItem {
-                    expr: {
-                        let mut rewritten =
-                            rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
-                        if let Some(windows) = &grouped_windows {
-                            rewritten = windows.replace(&rewritten);
-                        }
-                        if has_agg && !has_window_exprs {
-                            rewritten = replace_aggregates_with_columns(&rewritten);
-                        }
-                        rewritten
-                    },
-                    ascending: item.ascending,
-                })
-                .collect();
-            plan = LogicalPlan::Sort {
-                input: Box::new(plan),
-                order_by: rewritten_order_by,
-            };
+            if return_clause.distinct {
+                order_after_distinct = Some(order_by.as_slice());
+            } else {
+                let rewritten_order_by: Vec<SortItem> = order_by
+                    .iter()
+                    .map(|item| SortItem {
+                        expr: {
+                            let mut rewritten =
+                                rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
+                            if let Some(windows) = &grouped_windows {
+                                rewritten = windows.replace(&rewritten);
+                            }
+                            if has_agg && !has_window_exprs {
+                                rewritten = replace_aggregates_with_columns(&rewritten);
+                            }
+                            rewritten
+                        },
+                        ascending: item.ascending,
+                    })
+                    .collect();
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    order_by: rewritten_order_by,
+                };
+            }
         }
 
         // SKIP/LIMIT are parsed here (so a bad expression errors early and the
@@ -4010,25 +4363,21 @@ impl QueryPlanner {
             let skip = return_clause
                 .skip
                 .as_ref()
-                .map(|e| {
-                    self.note_folded_limit_skip(e);
-                    parse_non_negative_integer(e, "SKIP", &self.params)
-                })
-                .transpose()?
-                .flatten();
+                .map(|e| self.plan_count(e, "SKIP"))
+                .transpose()?;
             let fetch = return_clause
                 .limit
                 .as_ref()
-                .map(|e| {
-                    self.note_folded_limit_skip(e);
-                    parse_non_negative_integer(e, "LIMIT", &self.params)
-                })
-                .transpose()?
-                .flatten();
+                .map(|e| self.plan_count(e, "LIMIT"))
+                .transpose()?;
             Some((skip, fetch))
         } else {
             None
         };
+
+        // The projection as written, for a sort planned above `Distinct`.
+        let source_projections = order_after_distinct.map(|_| projections.clone());
+        let mut output_names: Vec<String> = Vec::new();
 
         if !projections.is_empty() {
             // If we created an Aggregate or Window node, we need to adjust the final projections
@@ -4080,6 +4429,12 @@ impl QueryPlanner {
                 projections
             };
 
+            // Each column is named as `plan_project_from_input` names it.
+            output_names = final_projections
+                .iter()
+                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.to_string_repr()))
+                .collect();
+
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
                 projections: final_projections,
@@ -4092,10 +4447,24 @@ impl QueryPlanner {
             };
         }
 
+        // ORDER BY after DISTINCT sorts the deduplicated rows. Below the
+        // `Distinct` it would rely on the hash aggregate emitting groups in
+        // input order, which it does not promise and a spilling one breaks.
+        if let (Some(order_by), Some(source)) = (order_after_distinct, &source_projections) {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                order_by: order_by_over_projection_output(order_by, source, &output_names),
+            };
+        }
+
         // SKIP/LIMIT last — applied to the projected, deduplicated rows.
         if let Some((skip, fetch)) = skip_limit {
             plan = LogicalPlan::Limit {
-                input: Box::new(Self::size_knn_from_limit(plan, skip, fetch)),
+                input: Box::new(Self::size_knn_from_counts(
+                    plan,
+                    skip.as_ref(),
+                    fetch.as_ref(),
+                )),
                 skip,
                 fetch,
             };
@@ -4266,7 +4635,7 @@ impl QueryPlanner {
                             // plan; the rewritten name must itself resolve or
                             // we error immediately (no second-tier consult — caps
                             // rewrite depth at one).
-                            let procedure_name = if self.replacement_scans_enabled
+                            let procedure_name = if self.env.replacement_scans
                                 && !self.procedure_resolves(procedure)
                             {
                                 use uni_plugin::traits::catalog::{
@@ -4429,12 +4798,8 @@ impl QueryPlanner {
                     plan = LogicalPlan::Merge {
                         input: Box::new(plan),
                         pattern: merge_clause.pattern.clone(),
-                        on_match: Some(SetClause {
-                            items: merge_clause.on_match.clone(),
-                        }),
-                        on_create: Some(SetClause {
-                            items: merge_clause.on_create.clone(),
-                        }),
+                        on_match: merge_set_clause(&merge_clause.on_match),
+                        on_create: merge_set_clause(&merge_clause.on_create),
                     };
 
                     for path in &merge_clause.pattern.paths {
@@ -4758,8 +5123,30 @@ impl QueryPlanner {
             | LogicalPlan::Foreach { .. } => LogicalPlan::Limit {
                 input: Box::new(plan),
                 skip: None,
-                fetch: Some(0),
+                fetch: Some(CountExpr::Const(0)),
             },
+            // A unit subquery (`CALL { … }` with no RETURN, which must write)
+            // also ends a statement: `MATCH (n) CALL { WITH n SET n.v = 1 }`
+            // returns no rows. Its body is the `LIMIT 0` built here for the
+            // inner statement. Without this arm the rows of the MATCH that
+            // fed the call reach the top and the result namer refuses their
+            // internal columns.
+            LogicalPlan::SubqueryCall { subquery, .. }
+                if matches!(
+                    subquery.as_ref(),
+                    LogicalPlan::Limit {
+                        skip: None,
+                        fetch: Some(CountExpr::Const(0)),
+                        ..
+                    }
+                ) =>
+            {
+                LogicalPlan::Limit {
+                    input: Box::new(plan),
+                    skip: None,
+                    fetch: Some(CountExpr::Const(0)),
+                }
+            }
             _ => plan,
         };
 
@@ -5184,12 +5571,13 @@ impl QueryPlanner {
     /// Plan a MATCH clause, handling both shortestPath and regular patterns.
     /// Plan one clause of a `FOREACH` body into the node `ForeachExec` expects.
     ///
-    /// The body is not a pipeline: `Executor::execute_foreach_body_plan`
-    /// matches each plan by shape (`Set { items, .. }`, `Create`, `Merge`,
-    /// `Delete`, `Remove`, or a nested `Foreach`) and evaluates it against a
-    /// per-item scope, ignoring `input` entirely. So each body clause becomes a
-    /// standalone node over [`LogicalPlan::Empty`] rather than being chained
-    /// onto the clause before it.
+    /// `Executor::execute_foreach_body` runs the body clauses in order over
+    /// a per-item scope, matching each plan by shape (`Set { items, .. }`,
+    /// `Create`, `Merge`, `Delete`, `Remove`, or a nested `Foreach`) and
+    /// ignoring `input` entirely; a `Merge` goes through the MERGE executor
+    /// and may yield several rows for the clauses after it. So each body
+    /// clause becomes a standalone node over [`LogicalPlan::Empty`] rather
+    /// than being chained onto the clause before it.
     ///
     /// The grammar already restricts the body to update clauses, so the final
     /// arm is defensive rather than reachable; it exists because `Clause` is a
@@ -5235,12 +5623,8 @@ impl QueryPlanner {
                 LogicalPlan::Merge {
                     input: Box::new(LogicalPlan::Empty),
                     pattern: c.pattern.clone(),
-                    on_match: Some(SetClause {
-                        items: c.on_match.clone(),
-                    }),
-                    on_create: Some(SetClause {
-                        items: c.on_create.clone(),
-                    }),
+                    on_match: merge_set_clause(&c.on_match),
+                    on_create: merge_set_clause(&c.on_create),
                 }
             }
             Clause::Foreach(c) => {
@@ -5904,14 +6288,17 @@ impl QueryPlanner {
             // `ReplacementScanProvider` and allocate a virtual label-id
             // (M5b follow-up #6). Virtual ids dispatch to
             // `CatalogVertexScanExec` at physical-plan time.
-            let target_label_id =
-                if let Some(meta) = self.schema.get_label_case_insensitive(target_label_name) {
-                    Some(meta.id)
-                } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
-                    Some(vid)
-                } else {
-                    None
-                };
+            let target_label_id = if let Some(meta) = self
+                .env
+                .schema
+                .get_label_case_insensitive(target_label_name)
+            {
+                Some(meta.id)
+            } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
+                Some(vid)
+            } else {
+                None
+            };
 
             if let Some(target_label_id) = target_label_id {
                 // An entry naming another variable — `(b {x: a.x})` — cannot be
@@ -5960,7 +6347,7 @@ impl QueryPlanner {
         // Add ShortestPath operator
         let edge_type_ids = if rel.types.is_empty() {
             // If no type specified, fetch all edge types (both schema and schemaless)
-            self.schema.all_edge_type_ids()
+            self.env.schema.all_edge_type_ids()
         } else {
             let mut ids = Vec::new();
             for type_name in &rel.types {
@@ -5969,11 +6356,11 @@ impl QueryPlanner {
                 // schemaless id, as an untyped pattern does. A type with neither
                 // has no edges, so it contributes nothing to walk — the answer
                 // an ordinary `-[:T]->` gives for it, not an error.
-                if let Some(meta) = self.schema.edge_types.get(type_name) {
+                if let Some(meta) = self.env.schema.edge_types.get(type_name) {
                     ids.push(meta.id);
                 } else if let Some((vid, _)) = self.allocate_virtual_edge_type(type_name)? {
                     ids.push(vid);
-                } else if let Some(id) = self.schema.edge_type_id_unified(type_name) {
+                } else if let Some(id) = self.env.schema.edge_type_id_unified(type_name) {
                     ids.push(id);
                 }
             }
@@ -6430,6 +6817,7 @@ impl QueryPlanner {
             match node.labels.names() {
                 [label]
                     if self
+                        .env
                         .schema
                         .scalar_index_for_property(label, &property)
                         .is_some() =>
@@ -7264,10 +7652,12 @@ impl QueryPlanner {
                         for (rel, node) in &qpp_rels {
                             let mut step_edge_type_ids = Vec::new();
                             if rel.types.is_empty() {
-                                step_edge_type_ids = self.schema.all_edge_type_ids();
+                                step_edge_type_ids = self.env.schema.all_edge_type_ids();
                             } else {
                                 for type_name in &rel.types {
-                                    if let Some(edge_meta) = self.schema.edge_types.get(type_name) {
+                                    if let Some(edge_meta) =
+                                        self.env.schema.edge_types.get(type_name)
+                                    {
                                         step_edge_type_ids.push(edge_meta.id);
                                     }
                                 }
@@ -7453,7 +7843,7 @@ impl QueryPlanner {
                         let target_label_meta = target_node
                             .labels
                             .first()
-                            .and_then(|l| self.schema.get_label_case_insensitive(l));
+                            .and_then(|l| self.env.schema.get_label_case_insensitive(l));
 
                         // Collect scope match variables
                         let mut scope_match_variables: HashSet<String> = vars_in_scope
@@ -7685,12 +8075,12 @@ impl QueryPlanner {
         if params.rel.types.is_empty() {
             // All types - include both schema and schemaless edge types
             // This ensures MATCH (a)-[r]->(b) finds edges even when no schema is defined
-            edge_type_ids = self.schema.all_edge_type_ids();
+            edge_type_ids = self.env.schema.all_edge_type_ids();
         } else {
             src_labels = Some(Vec::new());
             dst_labels = Some(Vec::new());
             for type_name in &params.rel.types {
-                if let Some(edge_meta) = self.schema.edge_types.get(type_name) {
+                if let Some(edge_meta) = self.env.schema.edge_types.get(type_name) {
                     // Known type - use standard Traverse with type_id
                     edge_type_ids.push(edge_meta.id);
                     Self::narrowing_side(&mut src_labels, edge_meta, &edge_meta.src_labels);
@@ -7757,7 +8147,7 @@ impl QueryPlanner {
                 // `Scan`.
                 let all_resolvable = labels
                     .iter()
-                    .all(|l| self.schema.get_label_case_insensitive(l).is_some());
+                    .all(|l| self.env.schema.get_label_case_insensitive(l).is_some());
                 // Single label only, and measured rather than cautious: with
                 // one label the rewrite is a plain `Scan`, the plan the
                 // hand-written `(:Person)-[...]` form gets. With two or more it
@@ -7866,7 +8256,8 @@ impl QueryPlanner {
         if !unknown_types.is_empty() && !mixes_virtual {
             let mut type_names = unknown_types.clone();
             for type_name in &params.rel.types {
-                if self.schema.edge_types.contains_key(type_name) && !type_names.contains(type_name)
+                if self.env.schema.edge_types.contains_key(type_name)
+                    && !type_names.contains(type_name)
                 {
                     type_names.push(type_name.clone());
                 }
@@ -8100,7 +8491,7 @@ impl QueryPlanner {
         } else if let Some(label_name) = params.target_node.labels.first() {
             // Use first label for target_label_id
             // For schemaless support, allow unknown target labels
-            match self.schema.get_label_case_insensitive(label_name) {
+            match self.env.schema.get_label_case_insensitive(label_name) {
                 Some(meta) => Some(meta),
                 None => {
                     if let Some((vid, _)) = self.allocate_virtual_label(label_name)? {
@@ -8135,7 +8526,7 @@ impl QueryPlanner {
                 .into_iter()
                 .collect();
             if unique.len() == 1 {
-                self.schema.get_label_case_insensitive(&unique[0])
+                self.env.schema.get_label_case_insensitive(&unique[0])
             } else {
                 // Several (or no) labels: allow any target, as for
                 // `MATCH (a)-[:EDGE_TYPE]-(b) WHERE b:Label`.
@@ -8512,11 +8903,11 @@ impl QueryPlanner {
         }
         let mut iter = labels.iter();
         let first = iter.next().expect("len >= 2");
-        let Some(first_props) = self.schema.properties.get(first) else {
+        let Some(first_props) = self.env.schema.properties.get(first) else {
             return false;
         };
         for label in iter {
-            let Some(props) = self.schema.properties.get(label) else {
+            let Some(props) = self.env.schema.properties.get(label) else {
                 return false;
             };
             if props.len() != first_props.len() {
@@ -8644,6 +9035,7 @@ impl QueryPlanner {
                     }
                 } else {
                     let meta = self
+                        .env
                         .schema
                         .get_label_case_insensitive(label_name)
                         .expect("share_property_schema true implies all labels in schema");
@@ -8678,7 +9070,7 @@ impl QueryPlanner {
         let label_name = &node.labels[0];
 
         // Check if label exists in schema
-        if let Some(label_meta) = self.schema.get_label_case_insensitive(label_name) {
+        if let Some(label_meta) = self.env.schema.get_label_case_insensitive(label_name) {
             // Known label: use standard Scan
             let scan = LogicalPlan::Scan {
                 label_id: label_meta.id,
@@ -8709,7 +9101,7 @@ impl QueryPlanner {
                 let joined = Self::join_with_plan(plan, scan);
                 return Ok(apply_residual_filter(joined, node_residual_filter));
             }
-            if self.replacement_scans_enabled {
+            if self.env.replacement_scans {
                 return Err(anyhow!(
                     "Label `{}` is not defined in schema and no \
                      CatalogProvider or ReplacementScanProvider claimed it; \
@@ -8882,7 +9274,7 @@ impl QueryPlanner {
                     let mut ids: Vec<u32> = Vec::with_capacity(types.len());
                     let mut all_known = true;
                     for t in &types {
-                        match self.schema.edge_types.get(t) {
+                        match self.env.schema.edge_types.get(t) {
                             Some(meta) => ids.push(meta.id),
                             None => {
                                 all_known = false;
@@ -9034,10 +9426,14 @@ impl QueryPlanner {
         for var in vars_in_scope {
             if let Some(label_id) = Self::find_scan_label_id(plan, &var.name) {
                 // Find label name
-                let label_name = self.schema.label_name_by_id(label_id).map(str::to_owned);
+                let label_name = self
+                    .env
+                    .schema
+                    .label_name_by_id(label_id)
+                    .map(str::to_owned);
 
                 if let Some(label) = label_name
-                    && let Some(props) = self.schema.properties.get(&label)
+                    && let Some(props) = self.env.schema.properties.get(&label)
                 {
                     for (gen_col, meta) in props {
                         if meta.generation_expression.is_some() {
@@ -9326,6 +9722,7 @@ impl QueryPlanner {
                         }
                     } else {
                         let meta = self
+                            .env
                             .schema
                             .get_label_case_insensitive(label)
                             .expect("share_property_schema true implies all labels in schema");
@@ -9388,7 +9785,7 @@ impl QueryPlanner {
                     }
                 }
             }
-            other @ LogicalPlan::Traverse { .. } => other.map_input(|child| {
+            other @ LogicalPlan::Traverse { .. } => other.map_children(|child| {
                 self.replace_scan_all_with_label_union(child, variable, labels, optional)
             }),
             other => other,
@@ -9811,7 +10208,12 @@ impl QueryPlanner {
 
         // Non-aggregating WITH allows ORDER BY to reference incoming variables.
         // Carry those variables through the projection so Sort can resolve them.
-        if !has_agg && let Some(order_by) = &with_clause.order_by {
+        // Not under DISTINCT: its sort runs on the deduplicated rows, which hold
+        // only the projected columns.
+        if !has_agg
+            && !with_clause.distinct
+            && let Some(order_by) = &with_clause.order_by
+        {
             for item in order_by {
                 for name in collect_expr_variables(&item.expr) {
                     if !projected_names.contains(name.as_str())
@@ -9978,6 +10380,9 @@ impl QueryPlanner {
         // Validate and apply ORDER BY for WITH clause.
         // Keep pre-WITH vars in scope for parser compatibility, then apply
         // stricter checks for aggregate-containing ORDER BY items.
+        // `WITH DISTINCT … ORDER BY` sorts the deduplicated rows: the sort is
+        // added above the `Distinct` below.
+        let mut order_after_distinct: Option<Vec<SortItem>> = None;
         if let Some(order_by) = &with_clause.order_by {
             // Build a mapping from aliases and projected expression reprs to
             // output columns of the preceding Project/Aggregate pipeline.
@@ -10030,33 +10435,61 @@ impl QueryPlanner {
                     )?;
                 }
             }
-            let rewritten_order_by: Vec<SortItem> = order_by
-                .iter()
-                .map(|item| {
-                    // A projected window sorts by its alias; any other reads
-                    // the column the Window node computed.
-                    let mut expr = windows.replace(&rewrite_order_by_expr_with_aliases(
-                        &item.expr,
-                        &with_order_aliases,
-                    ));
-                    if has_agg {
-                        // Rewrite any aggregate calls to the aggregate output
-                        // columns produced by Aggregate.
-                        expr = replace_aggregates_with_columns(&expr);
-                        // Then re-map projected property expressions to aliases
-                        // from the WITH projection.
-                        expr = rewrite_order_by_expr_with_aliases(&expr, &with_order_aliases);
+            if with_clause.distinct {
+                // Sorted above the `Distinct` below, on its output columns.
+                let source = &projections[..projections.len() - passthrough_extras.len()];
+                let output_names: Vec<String> = source
+                    .iter()
+                    .map(|(expr, alias)| {
+                        if let Some(a) = alias {
+                            a.clone()
+                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                            aggregate_column_name(expr)
+                        } else {
+                            expr.to_string_repr()
+                        }
+                    })
+                    .collect();
+                let rewritten = order_by_over_projection_output(order_by, source, &output_names);
+                // What is left after the rewrite must be a projected column:
+                // DISTINCT drops everything else (`ORDER BY a.age` after
+                // `WITH DISTINCT a.name AS name`), as in RETURN DISTINCT. An
+                // unaliased expression is refused below with its own error.
+                if !has_unaliased_non_variable_expr {
+                    for item in &rewritten {
+                        validate_expression_variables(&item.expr, &new_vars)?;
                     }
-                    SortItem {
-                        expr,
-                        ascending: item.ascending,
-                    }
-                })
-                .collect();
-            plan = LogicalPlan::Sort {
-                input: Box::new(plan),
-                order_by: rewritten_order_by,
-            };
+                }
+                order_after_distinct = Some(rewritten);
+            } else {
+                let rewritten_order_by: Vec<SortItem> = order_by
+                    .iter()
+                    .map(|item| {
+                        // A projected window sorts by its alias; any other reads
+                        // the column the Window node computed.
+                        let mut expr = windows.replace(&rewrite_order_by_expr_with_aliases(
+                            &item.expr,
+                            &with_order_aliases,
+                        ));
+                        if has_agg {
+                            // Rewrite any aggregate calls to the aggregate output
+                            // columns produced by Aggregate.
+                            expr = replace_aggregates_with_columns(&expr);
+                            // Then re-map projected property expressions to aliases
+                            // from the WITH projection.
+                            expr = rewrite_order_by_expr_with_aliases(&expr, &with_order_aliases);
+                        }
+                        SortItem {
+                            expr,
+                            ascending: item.ascending,
+                        }
+                    })
+                    .collect();
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    order_by: rewritten_order_by,
+                };
+            }
         }
 
         // Non-variable expressions in WITH must be aliased.
@@ -10073,21 +10506,13 @@ impl QueryPlanner {
         let skip = with_clause
             .skip
             .as_ref()
-            .map(|e| {
-                self.note_folded_limit_skip(e);
-                parse_non_negative_integer(e, "SKIP", &self.params)
-            })
-            .transpose()?
-            .flatten();
+            .map(|e| self.plan_count(e, "SKIP"))
+            .transpose()?;
         let fetch = with_clause
             .limit
             .as_ref()
-            .map(|e| {
-                self.note_folded_limit_skip(e);
-                parse_non_negative_integer(e, "LIMIT", &self.params)
-            })
-            .transpose()?
-            .flatten();
+            .map(|e| self.plan_count(e, "LIMIT"))
+            .transpose()?;
 
         // SKIP/LIMIT applied to the DISTINCT result — the `Limit` node is added
         // AFTER the Distinct below, not here (openCypher applies it to the
@@ -10116,10 +10541,24 @@ impl QueryPlanner {
             };
         }
 
+        // ORDER BY after DISTINCT sorts the deduplicated rows. Below the
+        // `Distinct` it would rely on the hash aggregate emitting groups in
+        // input order, which it does not promise and a spilling one breaks.
+        if let Some(order_by) = order_after_distinct {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                order_by,
+            };
+        }
+
         // SKIP/LIMIT last — applied to the projected, deduplicated rows.
         if let Some((skip, fetch)) = skip_limit {
             plan = LogicalPlan::Limit {
-                input: Box::new(Self::size_knn_from_limit(plan, skip, fetch)),
+                input: Box::new(Self::size_knn_from_counts(
+                    plan,
+                    skip.as_ref(),
+                    fetch.as_ref(),
+                )),
                 skip,
                 fetch,
             };
@@ -10516,7 +10955,24 @@ impl QueryPlanner {
     /// configured default). A filter is the important case: the `fetch`
     /// nearest rows, then filtered, would return fewer rows than the `LIMIT`
     /// asked for. A `Limit` without `fetch` (`SKIP` alone) sizes nothing.
-    fn size_knn_from_limit(
+    /// [`Self::size_knn_from_limit`] for plan-time counts. A count that is a
+    /// deferred parameter leaves the KNN unsized here; the physical planner
+    /// sizes it once the count resolves (`plan_limit`), with the same rule.
+    fn size_knn_from_counts(
+        plan: LogicalPlan,
+        skip: Option<&CountExpr>,
+        fetch: Option<&CountExpr>,
+    ) -> LogicalPlan {
+        let (Some(skip), Some(fetch)) = (
+            skip.map_or(Some(None), |c| c.as_const().map(Some)),
+            fetch.map_or(Some(None), |c| c.as_const().map(Some)),
+        ) else {
+            return plan;
+        };
+        Self::size_knn_from_limit(plan, skip, fetch)
+    }
+
+    pub(crate) fn size_knn_from_limit(
         plan: LogicalPlan,
         skip: Option<usize>,
         fetch: Option<usize>,
@@ -10967,7 +11423,10 @@ impl QueryPlanner {
             other @ (LogicalPlan::Traverse { .. }
             | LogicalPlan::ShortestPath { .. }
             | LogicalPlan::AllShortestPaths { .. }) => {
-                other.map_input(|child| Self::push_predicate_to_scan(child, variable, predicate))
+                // One child each, so the predicate is cloned once.
+                other.map_children(|child| {
+                    Self::push_predicate_to_scan(child, variable, predicate.clone())
+                })
             }
             other => other,
         }
@@ -11499,7 +11958,7 @@ impl QueryPlanner {
                 right: Box::new(Self::push_predicates_to_apply(*right, current_predicate)),
             },
             other @ LogicalPlan::Traverse { .. } => {
-                other.map_input(|child| Self::push_predicates_to_apply(child, current_predicate))
+                other.map_children(|child| Self::push_predicates_to_apply(child, current_predicate))
             }
             other => other,
         }
@@ -11724,15 +12183,16 @@ impl QueryPlanner {
                 // same analyzer the physical planner uses; if it reports an
                 // index hit, surface it in EXPLAIN under the type that serves
                 // it, so a BTree is not reported as a HASH.
-                if let Some(label_name) = self.schema.label_name_by_id(*label_id) {
-                    let analyzer = crate::query::pushdown::IndexAwareAnalyzer::new(&self.schema);
+                if let Some(label_name) = self.env.schema.label_name_by_id(*label_id) {
+                    let analyzer =
+                        crate::query::pushdown::IndexAwareAnalyzer::new(&self.env.schema);
                     let strategy = analyzer.analyze(filter, variable, *label_id);
                     push_candidate_usage(&strategy, label_name, usage);
                     push_keyed_usage(
                         &strategy,
                         label_name,
-                        &self.params,
-                        self.index_keys_vouched,
+                        self.env.params.values(),
+                        self.env.index_keys_vouched,
                         usage,
                     );
                     for (prop, kind) in strategy.indexed_equality_columns {
@@ -11789,7 +12249,7 @@ impl QueryPlanner {
             LogicalPlan::VectorKnn {
                 label_id, property, ..
             } => {
-                let label_name = self.schema.label_name_by_id(*label_id).unwrap_or("?");
+                let label_name = self.env.schema.label_name_by_id(*label_id).unwrap_or("?");
                 usage.push(IndexUsage {
                     label_or_type: label_name.to_string(),
                     property: property.clone(),
@@ -11812,31 +12272,31 @@ impl QueryPlanner {
                     ..
                 } = input.as_ref()
                     && labels.len() <= 1
-                    && let Some(label_name) = self.schema.label_name_by_id(*label_id)
+                    && let Some(label_name) = self.env.schema.label_name_by_id(*label_id)
                 {
-                    let analyzer = crate::query::pushdown::IndexAwareAnalyzer::new(&self.schema);
+                    let analyzer =
+                        crate::query::pushdown::IndexAwareAnalyzer::new(&self.env.schema);
                     let strategy = analyzer.analyze(predicate, variable, *label_id);
                     push_candidate_usage(&strategy, label_name, usage);
                     push_keyed_usage(
                         &strategy,
                         label_name,
-                        &self.params,
-                        self.index_keys_vouched,
+                        self.env.params.values(),
+                        self.env.index_keys_vouched,
                         usage,
                     );
                 }
                 self.collect_index_usage(input, usage)
             }
-            LogicalPlan::Project { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Limit { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Sort { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Aggregate { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Traverse { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                self.collect_index_usage(left, usage);
-                self.collect_index_usage(right, usage);
+            // Every other node reports through its children. The hand-listed
+            // arms this replaced stopped at DISTINCT, the write clauses,
+            // UNWIND and every subquery, so EXPLAIN dropped an index lookup
+            // beneath them (#362).
+            other => {
+                for child in other.children() {
+                    self.collect_index_usage(child, usage);
+                }
             }
-            _ => {}
         }
     }
 
@@ -11862,7 +12322,7 @@ impl QueryPlanner {
         const UNKNOWN_ROWS: f64 = 100.0;
         const COST_PER_ROW: f64 = 0.1;
 
-        let Some(cardinality) = self.cardinality.as_ref() else {
+        let Some(cardinality) = self.env.cardinality.as_ref() else {
             return Ok(CostEstimates {
                 estimated_rows: UNKNOWN_ROWS,
                 estimated_cost: 10.0,
@@ -11895,18 +12355,11 @@ impl QueryPlanner {
     fn collect_scanned_labels(plan: &LogicalPlan, out: &mut Vec<String>) {
         match plan {
             LogicalPlan::Scan { labels, .. } => out.extend(labels.iter().cloned()),
-            LogicalPlan::Explain { plan } => Self::collect_scanned_labels(plan, out),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Traverse { input, .. } => Self::collect_scanned_labels(input, out),
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                Self::collect_scanned_labels(left, out);
-                Self::collect_scanned_labels(right, out);
+            other => {
+                for child in other.children() {
+                    Self::collect_scanned_labels(child, out);
+                }
             }
-            _ => {}
         }
     }
 
@@ -11936,27 +12389,11 @@ impl QueryPlanner {
                 // Recurse into input
                 self.collect_temporal_suggestions(input, suggestions);
             }
-            LogicalPlan::Explain { plan } => self.collect_temporal_suggestions(plan, suggestions),
-            LogicalPlan::Project { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
+            other => {
+                for child in other.children() {
+                    self.collect_temporal_suggestions(child, suggestions);
+                }
             }
-            LogicalPlan::Limit { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Sort { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Aggregate { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Traverse { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                self.collect_temporal_suggestions(left, suggestions);
-                self.collect_temporal_suggestions(right, suggestions);
-            }
-            _ => {}
         }
     }
 
@@ -12035,7 +12472,7 @@ impl QueryPlanner {
         // We need to check all labels since we may not know the exact label from the variable
         let mut has_index = false;
 
-        for index in &self.schema.indexes {
+        for index in &self.env.schema.indexes {
             if let IndexDefinition::Scalar(config) = index
                 && config.properties.contains(&property.to_string())
             {
@@ -12118,6 +12555,7 @@ impl QueryPlanner {
                 // and would otherwise fall through to the dense IVF_PQ default.
                 if c.options.get("type").and_then(|v| v.as_str()) == Some("sparse") {
                     let dimensions = self
+                        .env
                         .schema
                         .properties
                         .get(&c.label)
@@ -12791,7 +13229,7 @@ fn has_chained_alias(alias_source: &HashMap<String, String>, v: &str) -> bool {
 fn ends_in_write(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Limit {
         input,
-        fetch: Some(0),
+        fetch: Some(CountExpr::Const(0)),
         ..
     } = plan
     else {
@@ -13090,6 +13528,11 @@ fn survey_unwind_sources(
 
 /// Replace each `UNWIND`'s source expression with a null literal, so the only
 /// remaining mentions of a source variable are genuine other readers.
+///
+/// Walks every child through [`LogicalPlan::map_children`], the same
+/// exhaustive map [`survey_unwind_sources`] counts with: the hand-listed arms
+/// this replaced reached neither a `FOREACH` body nor a quantified pattern's
+/// iteration plan, so an `UNWIND` the survey counted there was never blanked.
 fn blank_unwind_sources(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Unwind {
@@ -13108,41 +13551,7 @@ fn blank_unwind_sources(plan: LogicalPlan) -> LogicalPlan {
                 variable,
             }
         }
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(blank_unwind_sources(*left)),
-            right: Box::new(blank_unwind_sources(*right)),
-            all,
-        },
-        LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-            left: Box::new(blank_unwind_sources(*left)),
-            right: Box::new(blank_unwind_sources(*right)),
-        },
-        LogicalPlan::Apply {
-            input,
-            subquery,
-            input_filter,
-        } => LogicalPlan::Apply {
-            input: Box::new(blank_unwind_sources(*input)),
-            subquery: Box::new(blank_unwind_sources(*subquery)),
-            input_filter,
-        },
-        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
-            input: Box::new(blank_unwind_sources(*input)),
-            subquery: Box::new(blank_unwind_sources(*subquery)),
-        },
-        LogicalPlan::RecursiveCTE {
-            cte_name,
-            initial,
-            recursive,
-        } => LogicalPlan::RecursiveCTE {
-            cte_name,
-            initial: Box::new(blank_unwind_sources(*initial)),
-            recursive: Box::new(blank_unwind_sources(*recursive)),
-        },
-        LogicalPlan::Explain { plan } => LogicalPlan::Explain {
-            plan: Box::new(blank_unwind_sources(*plan)),
-        },
-        other => other.map_input(blank_unwind_sources),
+        other => other.map_children(blank_unwind_sources),
     }
 }
 
@@ -15099,7 +15508,7 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
         // A traversal both carries expressions of its own and contributes the
         // binding every rewrite above it depends on.
         plan @ (LogicalPlan::Traverse { .. } | LogicalPlan::TraverseMainByType { .. }) => {
-            let mut plan = plan.map_input(|input| resolve_endpoints_node(input, endpoints));
+            let mut plan = plan.map_children(|input| resolve_endpoints_node(input, endpoints));
             let binding = match &mut plan {
                 LogicalPlan::Traverse {
                     direction,
@@ -15307,11 +15716,49 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
         LogicalPlan::Explain { plan } => LogicalPlan::Explain {
             plan: Box::new(resolve_endpoints_node(*plan, endpoints)),
         },
-        // Everything else either carries no expression that can name a
-        // relationship endpoint or is a leaf. `map_input` still walks the single
-        // child, so a traversal underneath is reached and a rewrite above it
-        // still fires.
-        other => other.map_input(|input| resolve_endpoints_node(input, endpoints)),
+        // Intentional stops: the input side is walked, the other children are
+        // not. A quantified pattern's iteration plan holds a step variable
+        // that is a list (see the function documentation). A FOREACH body's
+        // expressions are evaluated per item against the row, outside the
+        // property pruning this rewrite feeds. A recursive CTE's arms and the
+        // Locy clause bodies are planned and run apart from this pipeline.
+        // Rewriting there is an optimization this pass has never claimed;
+        // without it the endpoint is read off the relationship value.
+        LogicalPlan::Foreach {
+            input,
+            variable,
+            list,
+            body,
+        } => LogicalPlan::Foreach {
+            input: Box::new(resolve_endpoints_node(*input, endpoints)),
+            variable,
+            list,
+            body,
+        },
+        LogicalPlan::QuantifiedPattern {
+            input,
+            pattern_plan,
+            min_iterations,
+            max_iterations,
+            path_variable,
+            start_variable,
+            binding_variable,
+        } => LogicalPlan::QuantifiedPattern {
+            input: Box::new(resolve_endpoints_node(*input, endpoints)),
+            pattern_plan,
+            min_iterations,
+            max_iterations,
+            path_variable,
+            start_variable,
+            binding_variable,
+        },
+        other @ (LogicalPlan::RecursiveCTE { .. } | LogicalPlan::LocyProgram { .. }) => other,
+        // Everything else carries no expression that can name a relationship
+        // endpoint, and has at most one child: `map_children` walks it, so a
+        // traversal underneath is reached and a rewrite above it still fires.
+        // A variant with several children that share no scope needs an arm
+        // above, or this would thread one child's bindings into the next.
+        other => other.map_children(|input| resolve_endpoints_node(input, endpoints)),
     }
 }
 
@@ -15444,28 +15891,6 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
                 knn
             }
         }
-        // Tree-recursive variants — only the ones that can carry a
-        // Scan in their subtree need to recurse here. Adding more is
-        // safe (a missing recursion just means fusion doesn't fire
-        // for that nested context, not incorrect results).
-        LogicalPlan::Filter {
-            input,
-            predicate,
-            optional_variables,
-        } => LogicalPlan::Filter {
-            input: Box::new(rewrite_node(*input, lookup)),
-            predicate,
-            optional_variables,
-        },
-        LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-            input: Box::new(rewrite_node(*input, lookup)),
-            projections,
-        },
-        LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
-            input: Box::new(rewrite_node(*input, lookup)),
-            skip,
-            fetch,
-        },
         LogicalPlan::Sort { input, order_by } => {
             // Phase 5a-impl Sorted fusion: when the immediate child
             // is a single-label Scan AND the sole sort key is a
@@ -15507,15 +15932,39 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
                 order_by,
             }
         }
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(rewrite_node(*left, lookup)),
-            right: Box::new(rewrite_node(*right, lookup)),
-            all,
+        // Already fused: the rewrite is idempotent, and descending into a
+        // wrapper's `inner` would wrap it a second time.
+        fused
+        @ (LogicalPlan::FusedIndexScan { .. } | LogicalPlan::FusedIndexScanWrapped { .. }) => fused,
+        // A procedure that is the whole body of a correlated `CALL` keeps its
+        // bare node: `plan_apply`, the fallback executor's routing and the
+        // apply operator recognise a procedure subquery by its root.
+        LogicalPlan::Apply {
+            input,
+            subquery,
+            input_filter,
+        } => LogicalPlan::Apply {
+            input: Box::new(rewrite_node(*input, lookup)),
+            subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
+            input_filter,
         },
-        // Everything else passes through unchanged. Adding more
-        // arms is purely additive — fusion just doesn't fire inside
-        // un-recursed-into subtrees.
-        other => other,
+        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
+            input: Box::new(rewrite_node(*input, lookup)),
+            subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
+        },
+        // Every other node: rewrite each child. The walk used to recurse
+        // through Filter, Project, Limit, Sort and Union only, so a scan under
+        // a traversal, a DISTINCT, a write or a subquery never fused.
+        other => other.map_children(|child| rewrite_node(child, lookup)),
+    }
+}
+
+/// [`rewrite_node`] for the body of an `Apply` / `SubqueryCall`, leaving a
+/// procedure call at its root unwrapped.
+fn rewrite_subquery_body<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPlan {
+    match plan {
+        call @ LogicalPlan::ProcedureCall { .. } => call,
+        other => rewrite_node(other, lookup),
     }
 }
 
@@ -17075,7 +17524,8 @@ mod write_endpoint_projection_tests {
     /// planner sees them.
     fn resolved(cypher: &str) -> HashMap<String, HashSet<String>> {
         let ast = uni_cypher::parse(cypher).unwrap_or_else(|e| panic!("parse {cypher}: {e}"));
-        let plan = QueryPlanner::new(Arc::new(Schema::default()))
+        let plan = PlannerEnv::detached(Arc::new(Schema::default()))
+            .planner()
             .plan(ast)
             .unwrap_or_else(|e| panic!("plan {cypher}: {e}"));
         let mut props = collect_properties_from_plan(&plan);

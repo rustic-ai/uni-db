@@ -364,11 +364,18 @@ impl<'a> SchemaBuilder<'a> {
         // of them are accepted, storage is widened and the catalog is saved: a
         // change refused part-way leaves none of the batch behind (#366 K1).
         let pending = &self.pending;
-        let widened = by_entity.iter().flat_map(|(entity, props)| {
-            props
-                .iter()
-                .map(move |(name, _)| (entity.as_str(), name.as_str()))
-        });
+        // Collected, not a lazy iterator: an iterator adapter's closure held
+        // across the `transact` await makes the future's type depend on a
+        // closure over borrowed lifetimes, which the Python binding's
+        // `future_into_py` rejects ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = by_entity
+            .iter()
+            .flat_map(|(entity, props)| {
+                props
+                    .iter()
+                    .map(move |(name, _)| (entity.as_str(), name.as_str()))
+            })
+            .collect();
         let mut indexes_to_build = manager
             .transact(
                 |draft| build_draft(draft, pending, &new_nullability),
@@ -1483,11 +1490,15 @@ impl Uni {
         // Published through a draft: saved before it goes live, so a failed
         // save leaves the catalog as it was rather than a loaded schema that
         // only a later commit's `save_if_dirty` might persist.
-        let widened = added.iter().flat_map(|(entity, _, props)| {
-            props
-                .iter()
-                .map(move |(name, _)| (entity.as_str(), name.as_str()))
-        });
+        // Collected for the reason given in `SchemaBuilder::apply`.
+        let widened: Vec<(&str, &str)> = added
+            .iter()
+            .flat_map(|(entity, _, props)| {
+                props
+                    .iter()
+                    .map(move |(name, _)| (entity.as_str(), name.as_str()))
+            })
+            .collect();
         let loaded = &schema;
         self.inner
             .schema

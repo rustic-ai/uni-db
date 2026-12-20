@@ -1098,7 +1098,11 @@ impl Executor {
             self.effective_storage(),
             Some(Arc::clone(&self.algo_registry)),
             self.procedure_registry.clone(),
-        );
+        )
+        // The body's executor is a child of this one: the database's
+        // configuration (`strict_schema`, the file sandbox, limits), custom
+        // functions and planning environment carry into it.
+        .with_parent_executor(Arc::new(self.child()));
         // FU-1 / M11 #6: attach the outer executor's writer handle so
         // declared `WRITE`-mode procedures synthesized by
         // `CypherProcedureSynthesizer` can mutate via the write-enabled
@@ -1219,6 +1223,7 @@ impl Executor {
                 Some(Arc::clone(&self.algo_registry)),
                 self.procedure_registry.clone(),
             )
+            .with_parent_executor(Arc::new(self.child()))
             .with_property_manager(self.live_property_manager());
         // The resolver's `nodeQuery` / `edgeQuery` must observe the same L0
         // snapshot the outer projection does (`l0_manager`, above). Without this

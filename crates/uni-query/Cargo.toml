@@ -9,6 +9,9 @@ repository.workspace = true
 
 autotests = false
 
+[lints]
+workspace = true
+
 [dependencies]
 url = { workspace = true }
 uni-common = { workspace = true }

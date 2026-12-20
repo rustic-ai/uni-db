@@ -32,10 +32,10 @@ async fn test_explain() -> anyhow::Result<()> {
 
     let ast = uni_cypher::parse(query)?;
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(ast)?;
 
-    let executor = Executor::new(storage.clone());
+    let executor = Executor::root(storage.clone());
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let result = executor.execute(plan, &prop_mgr, &HashMap::new()).await?;

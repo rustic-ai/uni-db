@@ -215,7 +215,7 @@ let db = Uni::open("./my_db")
 
 The primary read scope. Created via `db.session()`. Cheap, synchronous, infallible. Implements `Clone` (clones share the plan cache).
 
-`session.query()` is **read-only** — mutation clauses (CREATE, SET, DELETE, MERGE, REMOVE) return an error. Use `session.tx()` for writes.
+`session.query()` is **read-only** — mutation clauses (CREATE, SET, DELETE, MERGE, REMOVE, FOREACH) return an error, at any depth: inside a `FOREACH` body, a `CALL { }` body or a `UNION` arm too. Use `session.tx()` for writes.
 
 ```rust
 let session = db.session();
@@ -1044,7 +1044,19 @@ let result = prepared.bind()
 
 // Can be shared across threads via Arc
 let shared = Arc::new(prepared);
+
+// SKIP / LIMIT parameters stay parameters until execution
+let page = session
+    .prepare("MATCH (n:Person) RETURN n.name AS name ORDER BY name SKIP $s LIMIT $k")
+    .await?;
+let first = page.execute(&[("s", Value::from(0)), ("k", Value::from(10))]).await?;
+let second = page.execute(&[("s", Value::from(10)), ("k", Value::from(10))]).await?;
 ```
+
+A prepared statement plans under the same configuration as `query_with`:
+the database's catalog providers, the session's replacement-scan setting, and
+deferred `SKIP`/`LIMIT` parameters resolved per execution. A missing parameter
+fails `execute` with `UniError::ParameterMissing { names }`.
 
 | Method | Returns | Description |
 |--------|---------|-------------|

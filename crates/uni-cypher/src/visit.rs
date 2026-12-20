@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! Exhaustive, read-only traversal of the Cypher AST.
+//!
+//! A [`Visitor`] overrides the `visit_*` methods for the nodes it cares about
+//! and calls the matching `walk_*` function to continue into the children.
+//! The default of every method is to walk, so a visitor that overrides nothing
+//! reaches every node: every clause, including a `FOREACH` body and a
+//! `CALL { … }` body; every expression, including the bodies of `EXISTS { … }`,
+//! `COUNT { … }` and `COLLECT { … }` and the pattern of a pattern
+//! comprehension; and every pattern.
+//!
+//! The `walk_*` functions match every variant with no wildcard arm, and deny
+//! `clippy::wildcard_enum_match_arm`, so a new `Clause` or `Expr` variant does
+//! not compile until it is decided here how the walk enters it. That is the
+//! point of the module: walkers written as a `match` that handled a few
+//! variants and ended in `_ => {}` missed `FOREACH` writes in the read-only
+//! check and subquery bodies in authorization (RFC 2026-12-19, class K2).
+//!
+//! # Examples
+//!
+//! ```
+//! use uni_cypher::ast::NodePattern;
+//! use uni_cypher::visit::{Visitor, walk_node_pattern};
+//!
+//! #[derive(Default)]
+//! struct Labels(Vec<String>);
+//!
+//! impl Visitor for Labels {
+//!     fn visit_node_pattern(&mut self, node: &NodePattern) {
+//!         self.0.extend(node.labels.names().iter().cloned());
+//!         walk_node_pattern(self, node);
+//!     }
+//! }
+//!
+//! let q = uni_cypher::parse("MATCH (a:A) WHERE EXISTS { MATCH (:B) } RETURN a").unwrap();
+//! let mut labels = Labels::default();
+//! labels.visit_query(&q);
+//! assert_eq!(labels.0, ["A", "B"]);
+//! ```
+
+// Rust guideline compliant
+
+use crate::ast::{
+    AlterAction, CallClause, CallKind, Clause, Expr, MapProjectionItem, NodePattern, PathPattern,
+    Pattern, PatternElement, Query, RelationshipPattern, RemoveItem, ReturnItem, SchemaCommand,
+    SetItem, SortItem, Statement,
+};
+
+/// A read-only visitor over the Cypher AST.
+///
+/// Every method defaults to the matching `walk_*` function, which visits the
+/// node's children. Override a method to observe a node; call the `walk_*`
+/// function from the override to keep descending, or return without calling
+/// it to prune that subtree.
+pub trait Visitor {
+    /// Visits a query: a statement, a `UNION`, a schema command, an `EXPLAIN`
+    /// or a time-travel wrapper.
+    fn visit_query(&mut self, query: &Query) {
+        walk_query(self, query);
+    }
+
+    /// Visits a statement, a sequence of clauses.
+    fn visit_statement(&mut self, statement: &Statement) {
+        walk_statement(self, statement);
+    }
+
+    /// Visits one clause.
+    fn visit_clause(&mut self, clause: &Clause) {
+        walk_clause(self, clause);
+    }
+
+    /// Visits a schema (DDL or admin) command.
+    fn visit_schema_command(&mut self, command: &SchemaCommand) {
+        walk_schema_command(self, command);
+    }
+
+    /// Visits a pattern: one or more comma-separated paths.
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        walk_pattern(self, pattern);
+    }
+
+    /// Visits a node in a pattern.
+    fn visit_node_pattern(&mut self, node: &NodePattern) {
+        walk_node_pattern(self, node);
+    }
+
+    /// Visits a relationship in a pattern.
+    fn visit_relationship_pattern(&mut self, relationship: &RelationshipPattern) {
+        walk_relationship_pattern(self, relationship);
+    }
+
+    /// Visits one item of a `SET` clause, or of `ON MATCH` / `ON CREATE`.
+    fn visit_set_item(&mut self, item: &SetItem) {
+        walk_set_item(self, item);
+    }
+
+    /// Visits one item of a `REMOVE` clause.
+    fn visit_remove_item(&mut self, item: &RemoveItem) {
+        walk_remove_item(self, item);
+    }
+
+    /// Visits an expression.
+    fn visit_expr(&mut self, expr: &Expr) {
+        walk_expr(self, expr);
+    }
+}
+
+/// Visits the children of `query`.
+pub fn walk_query<V: Visitor + ?Sized>(visitor: &mut V, query: &Query) {
+    match query {
+        Query::Single(statement) => visitor.visit_statement(statement),
+        Query::Union { left, right, .. } => {
+            visitor.visit_query(left);
+            visitor.visit_query(right);
+        }
+        Query::Schema(command) => visitor.visit_schema_command(command),
+        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => {
+            visitor.visit_query(inner);
+        }
+    }
+}
+
+/// Visits each clause of `statement`.
+pub fn walk_statement<V: Visitor + ?Sized>(visitor: &mut V, statement: &Statement) {
+    for clause in &statement.clauses {
+        visitor.visit_clause(clause);
+    }
+}
+
+/// Visits the patterns, expressions, items and nested clauses or queries of
+/// `clause`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn walk_clause<V: Visitor + ?Sized>(visitor: &mut V, clause: &Clause) {
+    match clause {
+        Clause::Match(m) => {
+            visitor.visit_pattern(&m.pattern);
+            visit_opt(visitor, m.where_clause.as_ref());
+        }
+        Clause::Create(c) => visitor.visit_pattern(&c.pattern),
+        Clause::Merge(m) => {
+            visitor.visit_pattern(&m.pattern);
+            for item in m.on_match.iter().chain(&m.on_create) {
+                visitor.visit_set_item(item);
+            }
+        }
+        Clause::With(w) => {
+            walk_return_items(visitor, &w.items);
+            walk_sort_items(visitor, w.order_by.as_deref());
+            visit_opt(visitor, w.skip.as_ref());
+            visit_opt(visitor, w.limit.as_ref());
+            visit_opt(visitor, w.where_clause.as_ref());
+        }
+        Clause::WithRecursive(w) => {
+            visitor.visit_query(&w.query);
+            walk_return_items(visitor, &w.items);
+        }
+        Clause::Unwind(u) => visitor.visit_expr(&u.expr),
+        Clause::Return(r) => {
+            walk_return_items(visitor, &r.items);
+            walk_sort_items(visitor, r.order_by.as_deref());
+            visit_opt(visitor, r.skip.as_ref());
+            visit_opt(visitor, r.limit.as_ref());
+        }
+        Clause::Delete(d) => {
+            for item in &d.items {
+                visitor.visit_expr(item);
+            }
+        }
+        Clause::Set(s) => {
+            for item in &s.items {
+                visitor.visit_set_item(item);
+            }
+        }
+        Clause::Remove(r) => {
+            for item in &r.items {
+                visitor.visit_remove_item(item);
+            }
+        }
+        Clause::Call(call) => walk_call(visitor, call),
+        Clause::Foreach(f) => {
+            visitor.visit_expr(&f.expr);
+            for inner in &f.body {
+                visitor.visit_clause(inner);
+            }
+        }
+    }
+}
+
+/// Visits the arguments or body, and the `WHERE`, of a `CALL` clause.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn walk_call<V: Visitor + ?Sized>(visitor: &mut V, call: &CallClause) {
+    match &call.kind {
+        CallKind::Procedure { arguments, .. } => {
+            for arg in arguments {
+                visitor.visit_expr(arg);
+            }
+        }
+        CallKind::Subquery(query) => visitor.visit_query(query),
+    }
+    visit_opt(visitor, call.where_clause.as_ref());
+}
+
+/// Visits the expressions a schema command carries: index expressions and
+/// predicates, constraint expressions and property defaults.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn walk_schema_command<V: Visitor + ?Sized>(visitor: &mut V, command: &SchemaCommand) {
+    match command {
+        SchemaCommand::CreateScalarIndex(c) => {
+            for expr in &c.expressions {
+                visitor.visit_expr(expr);
+            }
+            visit_opt(visitor, c.where_clause.as_ref());
+        }
+        SchemaCommand::CreateConstraint(c) => visit_opt(visitor, c.expression.as_ref()),
+        SchemaCommand::CreateLabel(c) => {
+            for property in &c.properties {
+                visit_opt(visitor, property.default.as_ref());
+            }
+        }
+        SchemaCommand::CreateEdgeType(c) => {
+            for property in &c.properties {
+                visit_opt(visitor, property.default.as_ref());
+            }
+        }
+        SchemaCommand::AlterLabel(crate::ast::AlterLabel { action, .. })
+        | SchemaCommand::AlterEdgeType(crate::ast::AlterEdgeType { action, .. }) => match action {
+            AlterAction::AddProperty(property) => visit_opt(visitor, property.default.as_ref()),
+            AlterAction::DropProperty(_)
+            | AlterAction::RenameProperty { .. }
+            | AlterAction::SetDescription(_)
+            | AlterAction::SetPropertyDescription { .. } => {}
+        },
+        // No expressions.
+        SchemaCommand::CreateVectorIndex(_)
+        | SchemaCommand::CreateFullTextIndex(_)
+        | SchemaCommand::CreateJsonFtsIndex(_)
+        | SchemaCommand::CreateInvertedIndex(_)
+        | SchemaCommand::DropIndex(_)
+        | SchemaCommand::DropConstraint(_)
+        | SchemaCommand::DropLabel(_)
+        | SchemaCommand::DropEdgeType(_)
+        | SchemaCommand::ShowConstraints(_)
+        | SchemaCommand::ShowIndexes(_)
+        | SchemaCommand::ShowDatabase
+        | SchemaCommand::ShowConfig
+        | SchemaCommand::ShowStatistics
+        | SchemaCommand::Vacuum
+        | SchemaCommand::Checkpoint
+        | SchemaCommand::Backup { .. }
+        | SchemaCommand::CopyTo(_)
+        | SchemaCommand::CopyFrom(_) => {}
+    }
+}
+
+/// Visits every node and relationship of every path in `pattern`.
+pub fn walk_pattern<V: Visitor + ?Sized>(visitor: &mut V, pattern: &Pattern) {
+    for path in &pattern.paths {
+        walk_path_pattern(visitor, path);
+    }
+}
+
+/// Visits every element of one path, entering parenthesized sub-paths.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn walk_path_pattern<V: Visitor + ?Sized>(visitor: &mut V, path: &PathPattern) {
+    for element in &path.elements {
+        match element {
+            PatternElement::Node(node) => visitor.visit_node_pattern(node),
+            PatternElement::Relationship(rel) => visitor.visit_relationship_pattern(rel),
+            PatternElement::Parenthesized { pattern, .. } => walk_path_pattern(visitor, pattern),
+        }
+    }
+}
+
+/// Visits a node pattern's property map and inline `WHERE`.
+pub fn walk_node_pattern<V: Visitor + ?Sized>(visitor: &mut V, node: &NodePattern) {
+    visit_opt(visitor, node.properties.as_ref());
+    visit_opt(visitor, node.where_clause.as_ref());
+}
+
+/// Visits a relationship pattern's property map and inline `WHERE`.
+pub fn walk_relationship_pattern<V: Visitor + ?Sized>(visitor: &mut V, rel: &RelationshipPattern) {
+    visit_opt(visitor, rel.properties.as_ref());
+    visit_opt(visitor, rel.where_clause.as_ref());
+}
+
+/// Visits the expressions of a `SET` item.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn walk_set_item<V: Visitor + ?Sized>(visitor: &mut V, item: &SetItem) {
+    match item {
+        SetItem::Property { expr, value } => {
+            visitor.visit_expr(expr);
+            visitor.visit_expr(value);
+        }
+        SetItem::Variable { value, .. } | SetItem::VariablePlus { value, .. } => {
+            visitor.visit_expr(value);
+        }
+        SetItem::Labels { .. } => {}
+    }
+}
+
+/// Visits the expression of a `REMOVE` item.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn walk_remove_item<V: Visitor + ?Sized>(visitor: &mut V, item: &RemoveItem) {
+    match item {
+        RemoveItem::Property(expr) => visitor.visit_expr(expr),
+        RemoveItem::Labels { .. } => {}
+    }
+}
+
+/// Visits every direct child of `expr`, including subquery bodies and the
+/// pattern of a pattern comprehension.
+///
+/// Unlike [`Expr::for_each_child`], which stops at a subquery because it
+/// opens a new variable scope, this walk enters it: a visitor asking what a
+/// statement does (writes, labels, procedures) must see inside.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn walk_expr<V: Visitor + ?Sized>(visitor: &mut V, expr: &Expr) {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) | Expr::Wildcard => {}
+        Expr::Property(base, _) => visitor.visit_expr(base),
+        Expr::List(items) => {
+            for item in items {
+                visitor.visit_expr(item);
+            }
+        }
+        Expr::Map(entries) => {
+            for (_, value) in entries {
+                visitor.visit_expr(value);
+            }
+        }
+        Expr::FunctionCall {
+            args, window_spec, ..
+        } => {
+            for arg in args {
+                visitor.visit_expr(arg);
+            }
+            if let Some(spec) = window_spec {
+                for e in &spec.partition_by {
+                    visitor.visit_expr(e);
+                }
+                walk_sort_items(visitor, Some(&spec.order_by));
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            visitor.visit_expr(left);
+            visitor.visit_expr(right);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsUnique(expr)
+        | Expr::LabelCheck { expr, .. } => visitor.visit_expr(expr),
+        Expr::Case {
+            expr,
+            when_then,
+            else_expr,
+        } => {
+            visit_opt(visitor, expr.as_deref());
+            for (when, then) in when_then {
+                visitor.visit_expr(when);
+                visitor.visit_expr(then);
+            }
+            visit_opt(visitor, else_expr.as_deref());
+        }
+        Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
+            visitor.visit_query(query);
+        }
+        Expr::In { expr, list } => {
+            visitor.visit_expr(expr);
+            visitor.visit_expr(list);
+        }
+        Expr::ArrayIndex { array, index } => {
+            visitor.visit_expr(array);
+            visitor.visit_expr(index);
+        }
+        Expr::ArraySlice { array, start, end } => {
+            visitor.visit_expr(array);
+            visit_opt(visitor, start.as_deref());
+            visit_opt(visitor, end.as_deref());
+        }
+        Expr::Quantifier {
+            list, predicate, ..
+        } => {
+            visitor.visit_expr(list);
+            visitor.visit_expr(predicate);
+        }
+        Expr::Reduce {
+            init, list, expr, ..
+        } => {
+            visitor.visit_expr(init);
+            visitor.visit_expr(list);
+            visitor.visit_expr(expr);
+        }
+        Expr::ListComprehension {
+            list,
+            where_clause,
+            map_expr,
+            ..
+        } => {
+            visitor.visit_expr(list);
+            visit_opt(visitor, where_clause.as_deref());
+            visitor.visit_expr(map_expr);
+        }
+        Expr::PatternComprehension {
+            pattern,
+            where_clause,
+            map_expr,
+            ..
+        } => {
+            visitor.visit_pattern(pattern);
+            visit_opt(visitor, where_clause.as_deref());
+            visitor.visit_expr(map_expr);
+        }
+        Expr::ValidAt {
+            entity, timestamp, ..
+        } => {
+            visitor.visit_expr(entity);
+            visitor.visit_expr(timestamp);
+        }
+        Expr::MapProjection { base, items } => {
+            visitor.visit_expr(base);
+            for item in items {
+                match item {
+                    MapProjectionItem::LiteralEntry(_, value) => visitor.visit_expr(value),
+                    MapProjectionItem::Property(_)
+                    | MapProjectionItem::AllProperties
+                    | MapProjectionItem::Variable(_) => {}
+                }
+            }
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn walk_return_items<V: Visitor + ?Sized>(visitor: &mut V, items: &[ReturnItem]) {
+    for item in items {
+        match item {
+            ReturnItem::Expr { expr, .. } => visitor.visit_expr(expr),
+            ReturnItem::All => {}
+        }
+    }
+}
+
+fn walk_sort_items<V: Visitor + ?Sized>(visitor: &mut V, items: Option<&[SortItem]>) {
+    for item in items.unwrap_or_default() {
+        visitor.visit_expr(&item.expr);
+    }
+}
+
+fn visit_opt<V: Visitor + ?Sized>(visitor: &mut V, expr: Option<&Expr>) {
+    if let Some(expr) = expr {
+        visitor.visit_expr(expr);
+    }
+}
+
+/// Finds a write clause at any depth.
+#[derive(Default)]
+struct WriteFinder {
+    found: bool,
+}
+
+impl Visitor for WriteFinder {
+    fn visit_clause(&mut self, clause: &Clause) {
+        if self.found {
+            return;
+        }
+        if clause.is_write() {
+            self.found = true;
+            return;
+        }
+        walk_clause(self, clause);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if !self.found {
+            walk_expr(self, expr);
+        }
+    }
+}
+
+impl Clause {
+    /// Whether this clause itself writes to the graph.
+    ///
+    /// `CREATE`, `MERGE`, `DELETE`, `SET` and `REMOVE` write; a `FOREACH`
+    /// writes when its body does, which the grammar makes always. A `CALL`
+    /// does not count here: whether its procedure writes depends on the
+    /// procedure's registered mode, and its subquery body is a query of its
+    /// own. Use [`Query::contains_write`] or [`Expr::contains_write`] for the
+    /// answer at any depth.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[must_use]
+    pub fn is_write(&self) -> bool {
+        match self {
+            Clause::Create(_)
+            | Clause::Merge(_)
+            | Clause::Delete(_)
+            | Clause::Set(_)
+            | Clause::Remove(_) => true,
+            Clause::Foreach(f) => f.body.iter().any(Clause::is_write),
+            Clause::Match(_)
+            | Clause::With(_)
+            | Clause::WithRecursive(_)
+            | Clause::Unwind(_)
+            | Clause::Return(_)
+            | Clause::Call(_) => false,
+        }
+    }
+}
+
+impl Query {
+    /// Whether a write clause appears anywhere in this query: in its own
+    /// clauses, a `FOREACH` body, a `CALL { … }` body, a `UNION` arm or an
+    /// expression subquery.
+    ///
+    /// Procedure calls are not classified (their mode is not in the AST), and
+    /// a schema command is not a write clause: callers that must refuse those
+    /// check them separately, as `uni_query::validate_read_only_with` does.
+    #[must_use]
+    pub fn contains_write(&self) -> bool {
+        let mut finder = WriteFinder::default();
+        finder.visit_query(self);
+        finder.found
+    }
+}
+
+impl Expr {
+    /// Whether a write clause appears in a subquery anywhere inside this
+    /// expression (`EXISTS { … }`, `COUNT { … }`, `COLLECT { … }`).
+    ///
+    /// openCypher makes those bodies read-only; this is what checks it.
+    #[must_use]
+    pub fn contains_write(&self) -> bool {
+        let mut finder = WriteFinder::default();
+        finder.visit_expr(self);
+        finder.found
+    }
+}
+
+impl SchemaCommand {
+    /// Whether the command only reports state (`SHOW …`). Every other schema
+    /// or admin command changes the database or its files.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            SchemaCommand::ShowConstraints(_)
+            | SchemaCommand::ShowIndexes(_)
+            | SchemaCommand::ShowDatabase
+            | SchemaCommand::ShowConfig
+            | SchemaCommand::ShowStatistics => true,
+            SchemaCommand::CreateVectorIndex(_)
+            | SchemaCommand::CreateFullTextIndex(_)
+            | SchemaCommand::CreateScalarIndex(_)
+            | SchemaCommand::CreateJsonFtsIndex(_)
+            | SchemaCommand::CreateInvertedIndex(_)
+            | SchemaCommand::DropIndex(_)
+            | SchemaCommand::CreateConstraint(_)
+            | SchemaCommand::DropConstraint(_)
+            | SchemaCommand::CreateLabel(_)
+            | SchemaCommand::CreateEdgeType(_)
+            | SchemaCommand::AlterLabel(_)
+            | SchemaCommand::AlterEdgeType(_)
+            | SchemaCommand::DropLabel(_)
+            | SchemaCommand::DropEdgeType(_)
+            | SchemaCommand::Vacuum
+            | SchemaCommand::Checkpoint
+            | SchemaCommand::Backup { .. }
+            | SchemaCommand::CopyTo(_)
+            | SchemaCommand::CopyFrom(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(cypher: &str) -> Query {
+        crate::parse(cypher).expect("parse")
+    }
+
+    #[test]
+    fn contains_write_reaches_every_context() {
+        for cypher in [
+            "CREATE (:A)",
+            "MATCH (n) FOREACH (x IN [1] | SET n.p = x)",
+            "MATCH (n) FOREACH (x IN [1] | FOREACH (y IN [2] | DELETE n))",
+            "CALL { CREATE (:A) } RETURN 1",
+            "RETURN 1 AS a UNION MATCH (n) SET n.p = 1 RETURN 2 AS a",
+            "EXPLAIN MATCH (n) DETACH DELETE n",
+            "MATCH (n) MERGE (n)-[:R]->(:B)",
+            "MATCH (n) REMOVE n:L",
+        ] {
+            assert!(parse(cypher).contains_write(), "{cypher}");
+        }
+        for cypher in [
+            "MATCH (n) RETURN n",
+            "MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n",
+            "UNWIND [1, 2] AS x CALL { WITH x RETURN x * 2 AS y } RETURN y",
+            "CALL db.labels() YIELD label RETURN label",
+        ] {
+            assert!(!parse(cypher).contains_write(), "{cypher}");
+        }
+    }
+
+    /// A `CALL { }` body may be a `UNION`; both arms are walked.
+    #[test]
+    fn call_body_union_parses_and_is_walked() {
+        let q = parse(
+            "UNWIND [1, 1] AS r CALL { MATCH (n) RETURN 1 AS v \
+             UNION ALL CREATE (:B) RETURN 2 AS v } RETURN v",
+        );
+        let Query::Single(stmt) = &q else {
+            panic!("single statement")
+        };
+        let Clause::Call(call) = &stmt.clauses[1] else {
+            panic!("CALL clause")
+        };
+        assert!(matches!(
+            &call.kind,
+            CallKind::Subquery(body) if matches!(body.as_ref(), Query::Union { all: true, .. })
+        ));
+        assert!(q.contains_write(), "the second arm writes");
+    }
+
+    #[test]
+    fn is_write_classifies_foreach_by_its_body() {
+        let Query::Single(stmt) = parse("MATCH (n) FOREACH (x IN [1] | SET n.p = x)") else {
+            panic!("single statement")
+        };
+        assert!(!stmt.clauses[0].is_write());
+        assert!(stmt.clauses[1].is_write());
+    }
+
+    /// The walk enters subquery bodies and pattern comprehensions, which
+    /// [`Expr::for_each_child`] deliberately does not.
+    #[test]
+    fn walk_reaches_nodes_inside_subqueries_and_comprehensions() {
+        #[derive(Default)]
+        struct Labels(Vec<String>);
+        impl Visitor for Labels {
+            fn visit_node_pattern(&mut self, node: &NodePattern) {
+                self.0.extend(node.labels.names().iter().cloned());
+                walk_node_pattern(self, node);
+            }
+        }
+        let q = parse(
+            "MATCH (a:A) WHERE COUNT { MATCH (:B) } > 0 \
+             CALL { MATCH (:C) RETURN 1 AS one } \
+             FOREACH (x IN [1] | CREATE (:D)) \
+             RETURN [(a)-->(:E) | 1] AS l, COLLECT { MATCH (:F) RETURN 1 } AS c",
+        );
+        let mut labels = Labels::default();
+        labels.visit_query(&q);
+        labels.0.sort();
+        assert_eq!(labels.0, ["A", "B", "C", "D", "E", "F"]);
+    }
+}

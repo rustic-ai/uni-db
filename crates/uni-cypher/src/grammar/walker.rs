@@ -529,11 +529,21 @@ fn build_call_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
 
     // Check by Rule type, not string content
     match target.as_rule() {
-        Rule::statement => {
-            // Subquery variant: CALL { statement }
-            let stmt = build_statement(target)?;
+        Rule::call_subquery_body => {
+            // Subquery variant: CALL { statement [UNION [ALL] statement]* }
+            let mut parts = target.into_inner();
+            let mut body = Query::Single(build_statement(parts.next().unwrap())?);
+            while let Some(op_pair) = parts.next() {
+                let all = op_pair.into_inner().count() > 1; // UNION: 1 token, UNION ALL: 2
+                let right = Query::Single(build_statement(parts.next().unwrap())?);
+                body = Query::Union {
+                    left: Box::new(body),
+                    right: Box::new(right),
+                    all,
+                };
+            }
             Ok(Clause::Call(CallClause {
-                kind: CallKind::Subquery(Box::new(Query::Single(stmt))),
+                kind: CallKind::Subquery(Box::new(body)),
                 yield_items: vec![],
                 where_clause: None,
             }))

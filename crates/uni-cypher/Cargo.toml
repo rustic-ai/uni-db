@@ -13,6 +13,9 @@ categories.workspace = true
 
 autotests = false
 
+[lints]
+workspace = true
+
 [dependencies]
 pest = "2.8"
 pest_derive = "2.8"

@@ -83,9 +83,9 @@ async fn run_query(
     schema_manager: &Arc<SchemaManager>,
     cypher: &str,
 ) -> anyhow::Result<Vec<HashMap<String, uni_db::Value>>> {
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(uni_cypher::parse(cypher)?)?;
     Ok(executor
         .execute(plan, &prop_manager, &HashMap::new())

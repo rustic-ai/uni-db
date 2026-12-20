@@ -2,7 +2,9 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use super::core::*;
-use crate::query::df_graph::mutation_common::Prefetch;
+use crate::query::df_graph::mutation_common::{
+    Prefetch, WriteMark, set_item_variable, sync_flat_properties,
+};
 use crate::query::planner::LogicalPlan;
 use anyhow::{Result, anyhow};
 use std::borrow::Cow;
@@ -238,6 +240,18 @@ struct MergeRelKeyedShape<'p> {
     probe_dir: uni_store::storage::direction::Direction,
     type_id: u32,
     rel_var: Option<String>,
+}
+
+/// Whether `expr` names one of `vars`, at any depth outside a subquery.
+fn references_any_variable(expr: &Expr, vars: &HashSet<String>) -> bool {
+    if let Expr::Variable(name) = expr
+        && vars.contains(name)
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.for_each_child(&mut |child| found = found || references_any_variable(child, vars));
+    found
 }
 
 impl Executor {
@@ -981,9 +995,14 @@ impl Executor {
         // Built on a draft and published whole (saved, then live): a refusal
         // part-way, or a failed save, leaves no label behind for a later
         // commit's `save_if_dirty` to persist.
-        let widened = declared
+        // Collected, not a lazy iterator: an iterator adapter's closure moved
+        // into the `transact` future makes its type depend on a closure over
+        // borrowed lifetimes, which fails the higher-ranked `Send` check where
+        // the future is spawned ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = declared
             .iter()
-            .map(|(name, _)| (clause.name.as_str(), name.as_str()));
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()))
+            .collect();
         sm.transact(
             |draft| {
                 draft.add_label_with_desc(&clause.name, clause.description.clone())?;
@@ -1155,9 +1174,14 @@ impl Executor {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
                 .await?
         };
-        let widened = declared
+        // Collected, not a lazy iterator: an iterator adapter's closure moved
+        // into the `transact` future makes its type depend on a closure over
+        // borrowed lifetimes, which fails the higher-ranked `Send` check where
+        // the future is spawned ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = declared
             .iter()
-            .map(|(name, _)| (clause.name.as_str(), name.as_str()));
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()))
+            .collect();
         sm.transact(
             |draft| {
                 draft.add_edge_type_with_desc(
@@ -1425,7 +1449,7 @@ impl Executor {
             DeclaredEntity::Label => format!("MATCH (n:{quoted}) RETURN count(n) AS c"),
             DeclaredEntity::EdgeType => format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS c"),
         };
-        let planner = crate::query::planner::QueryPlanner::new(schema);
+        let planner = self.planner_env.with_schema(schema).planner();
         let plan = planner.plan(uni_cypher::parse(&cypher)?)?;
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
@@ -2585,7 +2609,11 @@ impl Executor {
                     // two property reads per matched node where it used to pay
                     // one — pure waste on the commonest MERGE shape, which has
                     // no `ON MATCH SET` at all.
-                    let props = if on_match.is_some() {
+                    // Gated on the action having items, not merely being
+                    // present: a caller holding `Some` with no items (the
+                    // planner emitted that for every MERGE until #367) has
+                    // nothing to consume the read.
+                    let props = if on_match.is_some_and(|set| !set.items.is_empty()) {
                         read_vertex_props_with_prefetch(
                             vid,
                             prefetched.as_deref().unwrap_or(&empty_prefetch),
@@ -2686,7 +2714,9 @@ impl Executor {
         // the general path), and the per-statement persisted prefetch over the
         // deduped key tuples — ONE chunked scan instead of one scan per row.
         // Key expressions only see the row's own bindings + params, so
-        // evaluating them ahead of any creates cannot observe earlier rows.
+        // evaluating them ahead of any creates cannot observe earlier rows --
+        // unless an earlier row's SET wrote an entity a key reads, which the
+        // `key_source` gate below sends to the per-row path.
         let mut row_fast: Vec<Option<(HashMap<String, Value>, MergeKey)>> = Vec::new();
         let mut fast_persisted: HashMap<MergeKey, Vec<Vid>> = HashMap::new();
         let mut fast_labels: HashMap<Vid, Vec<String>> = HashMap::new();
@@ -2706,6 +2736,23 @@ impl Executor {
         };
         let key_source =
             key_source.filter(|(node, label)| self.merge_keys_are_stored_columns(node, label));
+        // The fast path evaluates every row's key before any row runs. A key
+        // that reads a bound entity must instead see the ON MATCH / ON CREATE
+        // writes of the rows before it (`MATCH (n) UNWIND [1, 2] AS x MERGE
+        // (q:Q {k: n.p}) ON CREATE SET n.p = n.p + x` looks up k = 0, then
+        // k = 1), so such a MERGE takes the per-row path.
+        let merge_sets = on_match.is_some_and(|s| !s.items.is_empty())
+            || on_create.is_some_and(|s| !s.items.is_empty());
+        let key_source = key_source.filter(|(node, _)| {
+            !merge_sets
+                || node.properties.as_ref().is_none_or(|props| {
+                    let bound: HashSet<String> = rows
+                        .iter()
+                        .flat_map(crate::query::df_graph::mutation_common::entity_variables)
+                        .collect();
+                    !references_any_variable(props, &bound)
+                })
+        });
         if let Some((node, label)) = key_source {
             let mut key_names: Vec<String> = match &node.properties {
                 Some(Expr::Map(entries)) => entries.iter().map(|(k, _)| k.clone()).collect(),
@@ -2843,6 +2890,7 @@ impl Executor {
                 self.effective_storage(),
                 l0_context,
                 pm_arc,
+                Arc::clone(&self.planner_env),
             );
             // Carry the statement's budget into the fastpath's operators; see #207.
             if let Some(c) = ctx {
@@ -2861,8 +2909,23 @@ impl Executor {
             gctx
         });
 
+        // A row sees the ON MATCH / ON CREATE writes of the rows before it,
+        // as running the MERGE once per row does: an entity the row binds that
+        // an earlier row wrote is read back into it first (see `WriteMark`).
+        let write_mark = WriteMark::take(writer_lock.as_ref(), tx_l0_override);
         let mut results = Vec::new();
         for (idx, mut row) in rows.into_iter().enumerate() {
+            if idx > 0 {
+                write_mark
+                    .refresh_rows(
+                        std::slice::from_mut(&mut row),
+                        1,
+                        writer_lock.as_ref(),
+                        prop_manager,
+                        ctx,
+                    )
+                    .await?;
+            }
             // Rows with a pre-evaluated scalar key take the fast path; rows
             // with a non-scalar key fall through to the general path below.
             if let Some((node, label)) = &fastpath
@@ -3876,6 +3939,16 @@ impl Executor {
         // state and ordering semantics are preserved.
         let mut pending_v: HashMap<String, PendingVertexSet> = HashMap::new();
         let mut pending_e: HashMap<String, PendingEdgeSet> = HashMap::new();
+        // Which writes an item sees (Neo4j 5 and 25 agree): a plain
+        // `n.p = expr` reads the row as the items before it left the row's
+        // flat `var.prop` columns, which a plain item does not update -- so
+        // the plain items of one run all read the same state. A map item
+        // (`n += map`, `n = map`) is seen by every item after it, and itself
+        // sees every item before it: `SET n += {x: 100}, n.y = n.x + 1`
+        // gives `y = 101` while `SET n.x = 100, n.y = n.x + 1` gives 11.
+        // `written` lists the variables written so far, whose bindings carry
+        // the writes their flat columns do not yet show.
+        let mut written: Vec<String> = Vec::new();
 
         for item in items {
             match item {
@@ -4155,6 +4228,9 @@ impl Executor {
                     if matches!(row.get(variable.as_str()), None | Some(Value::Null)) {
                         continue;
                     }
+                    for var in &written {
+                        sync_flat_properties(row, var);
+                    }
                     let rhs = self
                         .evaluate_expr(value, row, prop_manager, params, ctx)
                         .await?;
@@ -4180,7 +4256,13 @@ impl Executor {
                         prefetched,
                     )
                     .await?;
+                    sync_flat_properties(row, variable);
                 }
+            }
+            if let Some(var) = set_item_variable(item)
+                && !written.iter().any(|w| w == var)
+            {
+                written.push(var.to_string());
             }
         }
 
@@ -4592,6 +4674,7 @@ impl Executor {
             self.effective_storage(),
             l0_context,
             pm_arc,
+            Arc::clone(&self.planner_env),
         );
         for (name, type_id, dir, endpoint, allowed) in probes {
             if !graph_ctx.get_neighbors(vid, type_id, dir).is_empty() {
@@ -4909,8 +4992,7 @@ impl Executor {
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // Construct a LogicalPlan for the MATCH part of MERGE
-        let planner =
-            crate::query::planner::QueryPlanner::new(self.storage.schema_manager().schema());
+        let planner = self.subquery_planner();
 
         // We need to construct a CypherQuery to use the planner's plan() method,
         // or we can manually construct the LogicalPlan.

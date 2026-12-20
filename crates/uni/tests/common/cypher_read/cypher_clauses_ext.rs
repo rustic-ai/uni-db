@@ -42,8 +42,8 @@ impl PersonTestHarness {
                 .await
                 .unwrap(),
         );
-        let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-        let planner = QueryPlanner::new(schema_manager.schema());
+        let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+        let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
         let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
         Ok(Self {
@@ -93,8 +93,8 @@ async fn test_cypher_unwind() -> anyhow::Result<()> {
         )
         .await?,
     );
-    let executor = Executor::new(storage.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root(storage.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let sql = "UNWIND [1, 2, 3] AS x RETURN x";
@@ -189,8 +189,8 @@ async fn test_cypher_with() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Create a node (name-only schema, no age property)

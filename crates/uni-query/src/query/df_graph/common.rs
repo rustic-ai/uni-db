@@ -2003,15 +2003,25 @@ async fn execute_subplan_planned_with(
     Vec<RecordBatch>,
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 )> {
+    // The sub-plan plans under the outer statement's environment, over the
+    // sub-plan's schema and parameters.
+    let planner_env = Arc::new(crate::query::planner::PlannerEnv {
+        schema: Arc::clone(schema_info),
+        params: crate::query::planner::ParamBinding::bound(params.clone()),
+        ..(**graph_ctx.planner_env()).clone()
+    });
     let mut planner = HybridPhysicalPlanner::with_l0_context(
         session_ctx.clone(),
         storage.clone(),
         graph_ctx.l0_context().clone(),
         graph_ctx.property_manager().clone(),
-        schema_info.clone(),
+        planner_env,
         params.clone(),
         outer_values.clone(),
-    );
+    )
+    // A procedure called inside the sub-plan derives its inner executor from
+    // the statement's, as one called at the top level does.
+    .with_parent_executor(graph_ctx.parent_executor().cloned());
     planner.set_outer_entity_vars(outer_entity_vars.clone());
     if let Some(row) = outer_row {
         planner = planner.with_outer_row(row);

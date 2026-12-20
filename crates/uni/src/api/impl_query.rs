@@ -627,11 +627,6 @@ impl QueryOverrides {
         }
     }
 
-    /// Whether nothing is overridden, so the database config applies as is.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.timeout.is_none() && self.max_memory.is_none()
-    }
-
     /// The effective config for a statement run against `base`.
     pub(crate) fn apply(&self, base: &UniConfig) -> UniConfig {
         let mut config = base.clone();
@@ -726,44 +721,96 @@ impl crate::api::UniInner {
         }
     }
 
-    /// Install this database's session-constant state onto a fresh executor.
+    /// The planning environment of one statement on this handle.
     ///
-    /// Sets the Xervo runtime, procedure registry, the custom-function registry
-    /// (only when non-empty, to avoid a needless clone), and the writer handle.
-    /// The per-query `config` and transaction overrides are applied separately
-    /// by callers.
-    fn apply_session_executor_state(&self, executor: &mut uni_query::Executor) {
-        executor.set_xervo_runtime(self.xervo_runtime.clone());
-        executor.set_procedure_registry(self.procedure_registry.clone());
+    /// The one place the API chooses how a statement is planned: every
+    /// planner the statement uses (its own, PROFILE's EXPLAIN, a prepared
+    /// statement's, every subquery planned while it executes) is built from
+    /// the environment returned here, so none of them can lose the plugin
+    /// registry, the parameters or the statistics (#362-#365 class K3).
+    ///
+    /// `replacement_scans` is the session's setting
+    /// (`Session::set_replacement_scans`); paths that no session owns pass
+    /// `false`, the setting's default.
+    pub(crate) fn planner_env(
+        &self,
+        params: uni_query::ParamBinding,
+        replacement_scans: bool,
+    ) -> uni_query::PlannerEnv {
+        let fork = self.storage.fork_scope().is_some();
+        uni_query::PlannerEnv {
+            schema: self.schema.schema().clone(),
+            plugin_registry: Arc::clone(&self.plugin_registry),
+            params,
+            // Read by EXPLAIN's cost estimate (#260); nothing chooses a plan
+            // from it.
+            cardinality: Some(Arc::clone(self.storage.cardinality())),
+            // The physical planner bounds no index key on a pinned snapshot or
+            // a fork (`build_indexed_property_pushdown`); EXPLAIN says the same.
+            index_keys_vouched: self.storage.version_high_water_mark().is_none() && !fork,
+            replacement_scans,
+            // Always the statement's storage: on primary the fusion rewrite
+            // still labels index-backed procedure calls for EXPLAIN.
+            fork_indexes: Some(
+                Arc::clone(&self.storage) as Arc<dyn uni_query::ForkIndexLookup + Send + Sync>
+            ),
+        }
+    }
+
+    /// The executor for one statement on this handle.
+    ///
+    /// A copy of the handle's executor template (writer, L0 manager, Xervo
+    /// runtime, procedure registry, shared property manager and session
+    /// template) with fresh per-statement state (warnings, counters, memory
+    /// pool), the statement's `config`, the current custom functions and the
+    /// statement's planning environment. The one place the API creates an
+    /// executor; a query run on a statement's behalf is that statement
+    /// executor's [`uni_query::Executor::child`].
+    ///
+    /// Not `child()` of the template: a child shares its parent's counters and
+    /// memory pool, which is right inside a statement and wrong across them.
+    pub(crate) fn statement_executor(
+        &self,
+        config: UniConfig,
+        env: &Arc<uni_query::PlannerEnv>,
+    ) -> uni_query::Executor {
+        // `Clone` installs fresh warnings, counters and statement memory.
+        let mut executor = (*self.executor_template).clone();
+        executor.set_config(config);
         if let Ok(reg) = self.custom_functions.read()
             && !reg.is_empty()
         {
             executor.set_custom_functions(Arc::new(reg.clone()));
         }
-        if let Some(w) = &self.writer {
-            executor.set_writer(w.clone());
-        }
-        // A read-only open has no writer but does carry the WAL-replayed L0
-        // (`UniInner::l0_manager`); without this the executor's `get_context`
-        // returns `None` and every read on the session is L0-blind.
-        if let Some(m) = &self.l0_manager {
-            executor.set_l0_manager(Arc::clone(m));
-        }
+        executor.set_planner_env(Arc::clone(env));
+        executor
     }
 
-    /// Build a planner carrying this session's schema and plugin registry.
+    /// The executor for work on this handle that no statement owns (a
+    /// declared trigger's after-commit action): the handle's configuration
+    /// and functions, no parameters, replacement scans off.
     ///
-    /// The plugin registry is not optional: without it the plugin-catalog
-    /// features (virtual-label resolution, replacement scans, virtual-label
-    /// write rejection) all silently no-op, so a query would drop catalog rows
-    /// the default path returns.
-    fn base_planner(&self) -> uni_query::QueryPlanner {
-        // The cardinality cache is wired here so `EXPLAIN`'s cost estimate can
-        // report the size of the labels a plan scans instead of a constant
-        // (#260). Nothing chooses a plan from it.
-        uni_query::QueryPlanner::new(self.schema.schema().clone())
-            .with_plugin_registry(Arc::clone(&self.plugin_registry))
-            .with_cardinality(Arc::clone(self.storage.cardinality()))
+    /// A procedure host built from components derives its inner queries'
+    /// executors from it (`QueryProcedureHost::with_parent_executor`).
+    pub(crate) fn background_executor(&self) -> Arc<uni_query::Executor> {
+        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(HashMap::new()), false));
+        Arc::new(self.statement_executor(self.config.clone(), &env))
+    }
+
+    /// Plan `ast` under `env` and apply the statement-level rewrites
+    /// ([`uni_query::PlannerEnv::finish`]): fork-index fusion and CREATE/SET
+    /// fusion.
+    fn plan_statement(
+        &self,
+        env: &uni_query::PlannerEnv,
+        ast: uni_cypher::ast::Query,
+        cypher: &str,
+    ) -> Result<LogicalPlan> {
+        let plan = env
+            .planner()
+            .plan(ast)
+            .map_err(|e| into_query_error(e, cypher))?;
+        Ok(env.finish(plan))
     }
 
     /// [`check_parameters`] for a parsed statement, letting a semantic error
@@ -786,7 +833,8 @@ impl crate::api::UniInner {
             return Ok(());
         };
         let (ast, _) = split_time_travel(ast.clone());
-        match self.base_planner().with_params(params.clone()).plan(ast) {
+        let env = self.planner_env(uni_query::ParamBinding::bound(params.clone()), false);
+        match env.planner().plan(ast) {
             Err(e) => match into_query_error(e, cypher) {
                 UniError::ParameterMissing { .. } => Err(missing),
                 semantic => Err(semantic),
@@ -805,29 +853,6 @@ impl crate::api::UniInner {
         let (ast, names) = uni_cypher::parse_with_parameters(cypher).map_err(into_parse_error)?;
         self.check_statement_parameters(&ast, &names, params, cypher)?;
         Ok(ast)
-    }
-
-    /// Plan `ast`, then apply the two rewrites every call site must run.
-    ///
-    /// `rewrite_for_fork_fusion` is load-bearing: per CLAUDE.md's Phase-5a
-    /// invariant, any planner call site that skips it makes fork-local indexes
-    /// silently stop fusing. `fuse_create_set` follows it. Centralised here so
-    /// the pair cannot drift apart across the call sites in this file.
-    ///
-    /// Rewrites a plan is not *valid* without do not belong here — this helper
-    /// is one of eight places a plan is built from Cypher, and the other seven
-    /// would silently skip them. Those live at the end of
-    /// `QueryPlanner::plan_with_scope`, which every one of the eight goes
-    /// through.
-    fn plan_and_rewrite(
-        &self,
-        planner: &uni_query::QueryPlanner,
-        ast: uni_cypher::ast::Query,
-        cypher: &str,
-    ) -> Result<LogicalPlan> {
-        let logical_plan = planner.plan(ast).map_err(|e| into_query_error(e, cypher))?;
-        let logical_plan = uni_query::rewrite_for_fork_fusion(logical_plan, &*self.storage);
-        Ok(uni_query::fuse_create_set(logical_plan))
     }
 
     /// Resolve a time-travel spec to an instance pinned at that snapshot.
@@ -850,6 +875,7 @@ impl crate::api::UniInner {
         &self,
         cypher: &str,
         params: HashMap<String, ApiValue>,
+        replacement_scans: bool,
     ) -> Result<ExplainOutput> {
         let ast = uni_cypher::parse(cypher).map_err(into_parse_error)?;
         let (ast, tt_spec) = split_time_travel(ast);
@@ -863,15 +889,17 @@ impl crate::api::UniInner {
             // Read-only validation is deliberately *not* applied, matching the
             // non-time-travel explain path: EXPLAIN never executes, so
             // describing a write plan is legitimate introspection.
-            return Box::pin(
-                self.pinned_at(&spec)
-                    .await?
-                    .explain_ast_internal(ast, cypher, params),
-            )
+            return Box::pin(self.pinned_at(&spec).await?.explain_ast_internal(
+                ast,
+                cypher,
+                params,
+                replacement_scans,
+            ))
             .await;
         }
 
-        self.explain_ast_internal(ast, cypher, params).await
+        self.explain_ast_internal(ast, cypher, params, replacement_scans)
+            .await
     }
 
     async fn explain_ast_internal(
@@ -879,21 +907,14 @@ impl crate::api::UniInner {
         ast: uni_cypher::ast::Query,
         cypher: &str,
         params: HashMap<String, ApiValue>,
+        replacement_scans: bool,
     ) -> Result<ExplainOutput> {
-        // The physical planner bounds no index key on a pinned snapshot or a
-        // fork (`build_indexed_property_pushdown`); EXPLAIN says the same.
-        let planner = self
-            .base_planner()
-            .with_params(params)
-            .with_index_keys_vouched(
-                self.storage.version_high_water_mark().is_none()
-                    && self.storage.fork_scope().is_none(),
-            );
-        // Phase 5a-impl: `plan_and_rewrite` applies the fork-aware fusion
+        let env = self.planner_env(uni_query::ParamBinding::bound(params), replacement_scans);
+        // Phase 5a-impl: `plan_statement` applies the fork-aware fusion
         // rewrite so explain output reflects the operators the executor will
         // actually pick on a forked session.
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
-        planner
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
+        env.planner()
             .explain_logical_plan(&logical_plan)
             .map_err(|e| into_query_error(e, cypher))
     }
@@ -905,6 +926,7 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         cancel: CancelScope,
         overrides: QueryOverrides,
+        replacement_scans: bool,
     ) -> Result<(QueryResult, ProfileOutput)> {
         let ast = self.parse_checking_parameters(cypher, &params)?;
         let (ast, tt_spec) = split_time_travel(ast);
@@ -914,15 +936,18 @@ impl crate::api::UniInner {
             // profiling the live version would report timings for rows the
             // caller did not ask about.
             uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
-            return Box::pin(
-                self.pinned_at(&spec)
-                    .await?
-                    .profile_ast_internal(ast, cypher, params, cancel, overrides),
-            )
+            return Box::pin(self.pinned_at(&spec).await?.profile_ast_internal(
+                ast,
+                cypher,
+                params,
+                cancel,
+                overrides,
+                replacement_scans,
+            ))
             .await;
         }
 
-        self.profile_ast_internal(ast, cypher, params, cancel, overrides)
+        self.profile_ast_internal(ast, cypher, params, cancel, overrides, replacement_scans)
             .await
     }
 
@@ -933,17 +958,22 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         cancel: CancelScope,
         overrides: QueryOverrides,
+        replacement_scans: bool,
     ) -> Result<(QueryResult, ProfileOutput)> {
         let plan_start = Instant::now();
-        let planner = self.base_planner();
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        // One environment for the plan and for PROFILE's embedded EXPLAIN: it
+        // used to plan without the parameters (`LIMIT $k` failed) and explain
+        // without the cardinality cache (#365).
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            replacement_scans,
+        ));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
         let plan_time = plan_start.elapsed();
 
         let config = overrides.apply(&self.config);
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -974,6 +1004,7 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
+        replacement_scans: bool,
     ) -> Result<QueryCursor> {
         let ast = self.parse_checking_parameters(cypher, &params)?;
         let (ast, tt_spec) = split_time_travel(ast);
@@ -982,15 +1013,18 @@ impl crate::api::UniInner {
             // Streaming executes too, so the cursor must be built on the pinned
             // instance -- its storage is what the stream reads from.
             uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
-            return Box::pin(
-                self.pinned_at(&spec)
-                    .await?
-                    .cursor_from_ast(ast, cypher, params, config, cancel),
-            )
+            return Box::pin(self.pinned_at(&spec).await?.cursor_from_ast(
+                ast,
+                cypher,
+                params,
+                config,
+                cancel,
+                replacement_scans,
+            ))
             .await;
         }
 
-        self.cursor_from_ast(ast, cypher, params, config, cancel)
+        self.cursor_from_ast(ast, cypher, params, config, cancel, replacement_scans)
             .await
     }
 
@@ -1001,14 +1035,16 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
+        replacement_scans: bool,
     ) -> Result<QueryCursor> {
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            replacement_scans,
+        ));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
 
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         cancel.install(&mut executor);
 
         Ok(self.build_guarded_cursor(executor, logical_plan, params, cypher, &config, cancel))
@@ -1233,6 +1269,7 @@ impl crate::api::UniInner {
             params,
             self.config.clone(),
             CancelScope::default(),
+            false,
         )
         .await
     }
@@ -1260,6 +1297,7 @@ impl crate::api::UniInner {
         overrides: QueryOverrides,
     ) -> Result<QueryResult> {
         let total_start = Instant::now();
+        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
 
         // Write-path plan cache: a hit skips parse + planning for a repeated
         // statement shape (the dominant ingest pattern, e.g. `UNWIND … CREATE`).
@@ -1305,7 +1343,7 @@ impl crate::api::UniInner {
 
                 let plan_start = Instant::now();
                 let (lp, folded) = {
-                    let planner = self.base_planner().with_params(params.clone());
+                    let planner = env.planner();
                     let lp = planner.plan(ast).map_err(|e| into_query_error(e, cypher))?;
                     let folded = planner.folded_limit_skip_params();
                     (lp, folded)
@@ -1336,36 +1374,16 @@ impl crate::api::UniInner {
         // Rewrites run on every execution: cheap tree-walks that must reflect
         // live fork-index state, so they are intentionally not cached. The
         // owned plan is produced here, outside the plan-cache mutex.
-        let logical_plan = {
-            let lp = uni_query::rewrite_for_fork_fusion(
-                Arc::unwrap_or_clone(logical_plan_raw),
-                &*self.storage,
-            );
-            uni_query::fuse_create_set(lp)
-        };
+        let logical_plan = env.finish(Arc::unwrap_or_clone(logical_plan_raw));
 
-        // Clone the cached executor template instead of running
-        // `Executor::new` + six session-constant setters every query.
-        // The manual `Clone` impl installs a fresh `warnings` Mutex so
-        // each query gets its own warnings accumulator.
         self.storage.refresh_read_cut().await;
-        let mut executor = (*self.executor_template).clone();
         // Overrides have to reach the executor's config before execution: the
         // DataFusion pool is built from `config.max_query_memory` at plan time,
         // and every operator's deadline from `config.query_timeout`, so setting
-        // either afterwards would bound nothing. Only done when overridden, so
-        // the common path keeps the template's config untouched.
-        if !overrides.is_empty() {
-            executor.set_config(overrides.apply(&self.config));
-        }
+        // either afterwards would bound nothing.
+        let mut executor = self.statement_executor(overrides.apply(&self.config), &env);
         let timeout_duration = overrides.timeout_or(&self.config);
         let max_mem = overrides.max_memory_or(&self.config);
-        // Per-query state.
-        if let Ok(reg) = self.custom_functions.read()
-            && !reg.is_empty()
-        {
-            executor.set_custom_functions(Arc::new(reg.clone()));
-        }
         // The statement's scope on the transaction buffer: its writes pay the
         // write throttle once, and its side-effect counts see what it created.
         let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
@@ -1474,15 +1492,13 @@ impl crate::api::UniInner {
         }
 
         let plan_start = Instant::now();
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
         let plan_time = plan_start.elapsed();
 
         let config = overrides.apply(&self.config);
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         // The statement's scope on the transaction buffer: its writes pay the
         // write throttle once, and its side-effect counts see what it created.
         let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
@@ -1548,13 +1564,11 @@ impl crate::api::UniInner {
             });
         }
 
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
 
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         executor.set_transaction_l0(tx_l0);
         executor.set_read_snapshot(read_snapshot);
         if let Some(r) = id_reservoir {
@@ -1571,6 +1585,7 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
+        replacement_scans: bool,
     ) -> Result<QueryResult> {
         let total_start = Instant::now();
 
@@ -1587,12 +1602,12 @@ impl crate::api::UniInner {
             let snapshot_id = self.resolve_time_travel(&spec).await?;
             let pinned = self.at_snapshot(&snapshot_id).await?;
             return pinned
-                .execute_ast_internal(ast, cypher, params, config, cancel)
+                .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
                 .await;
         }
 
         let mut result = self
-            .execute_ast_internal(ast, cypher, params, config, cancel)
+            .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
             .await?;
         result.update_parse_timing(parse_time, total_start.elapsed());
         Ok(result)
@@ -1605,6 +1620,7 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
+        replacement_scans: bool,
     ) -> Result<QueryResult> {
         let total_start = Instant::now();
 
@@ -1619,15 +1635,21 @@ impl crate::api::UniInner {
             let snapshot_id = self.resolve_time_travel(&spec).await?;
             let pinned = self.at_snapshot(&snapshot_id).await?;
             return pinned
-                .execute_ast_internal(ast, cypher, params, config, cancel)
+                .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
                 .await;
         }
 
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            replacement_scans,
+        ));
+        let logical_plan = env
+            .planner()
+            .plan(ast)
+            .map_err(|e| into_query_error(e, cypher))?;
 
         let mut result = self
-            .execute_plan_internal(logical_plan, cypher, params, config, cancel)
+            .execute_plan_internal(logical_plan, &env, cypher, params, config, cancel)
             .await?;
         result.update_parse_timing(parse_time, total_start.elapsed());
         Ok(result)
@@ -1646,14 +1668,12 @@ impl crate::api::UniInner {
         let total_start = Instant::now();
 
         let plan_start = Instant::now();
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
         let plan_time = plan_start.elapsed();
 
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         // The statement's scope on the transaction buffer: its writes pay the
         // write throttle once, and its side-effect counts see what it created.
         let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
@@ -1718,19 +1738,21 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
+        replacement_scans: bool,
     ) -> Result<QueryResult> {
         let total_start = Instant::now();
         let deadline = total_start + config.query_timeout;
 
         let plan_start = Instant::now();
-        let planner = self.base_planner().with_params(params.clone());
-        let logical_plan = self.plan_and_rewrite(&planner, ast, cypher)?;
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            replacement_scans,
+        ));
+        let logical_plan = self.plan_statement(&env, ast, cypher)?;
         let plan_time = plan_start.elapsed();
 
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), &env);
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1813,21 +1835,25 @@ impl crate::api::UniInner {
     /// Execute a pre-built logical plan, skipping parse and plan phases.
     ///
     /// Used by the plan cache and prepared statements to re-execute
-    /// previously planned queries.
+    /// previously planned queries. `plan` is the planner's output before the
+    /// statement-level rewrites, which are applied here under `env` on every
+    /// execution (fork-index fusion must reflect live fork state): the plan
+    /// cache and prepared statements used to execute their plans without
+    /// them.
     pub(crate) async fn execute_plan_internal(
         &self,
         plan: uni_query::LogicalPlan,
+        env: &Arc<uni_query::PlannerEnv>,
         cypher: &str,
         params: HashMap<String, ApiValue>,
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
         let total_start = Instant::now();
+        let plan = env.finish(plan);
 
         self.storage.refresh_read_cut().await;
-        let mut executor = uni_query::Executor::new(self.storage.clone());
-        executor.set_config(config.clone());
-        self.apply_session_executor_state(&mut executor);
+        let mut executor = self.statement_executor(config.clone(), env);
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&plan);

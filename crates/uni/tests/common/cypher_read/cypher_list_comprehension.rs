@@ -29,13 +29,13 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
         .await?,
     );
 
-    let executor = Executor::new(storage.clone());
+    let executor = Executor::root(storage.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // 1. Literal Mapping - transform all elements
     let cypher = "RETURN [x IN [1, 2, 3] | 10]";
     let query_ast = uni_cypher::parse(cypher)?;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(query_ast)?;
     let results = executor
         .execute(plan, &prop_manager, &HashMap::new())

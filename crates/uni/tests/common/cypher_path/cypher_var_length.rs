@@ -131,8 +131,8 @@ async fn test_cypher_var_length() -> anyhow::Result<()> {
         .await?;
 
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let executor = Executor::new(storage.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root(storage.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Test 1: Fixed *2 (A->C)
     println!("--- Test 1: *2 ---");

@@ -17,7 +17,6 @@ use crate::query::df_graph::raw_bytes_marker;
 use crate::query::df_graph::reduce::ReduceExecExpr;
 use crate::query::df_graph::similar_to_expr::SimilarToExecExpr;
 use crate::query::df_graph::unwind::arrow_to_json_value;
-use crate::query::planner::QueryPlanner;
 use crate::query::similar_to::SimilarToError;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::BooleanBuilder;
@@ -35,9 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
 use uni_common::core::schema::{DistanceMetric, IndexDefinition, Schema as UniSchema};
-use uni_cypher::ast::{
-    BinaryOp, Clause, CypherLiteral, Expr, MapProjectionItem, Query, ReturnItem, UnaryOp,
-};
+use uni_cypher::ast::{BinaryOp, Clause, CypherLiteral, Expr, MapProjectionItem, Query, UnaryOp};
 use uni_store::storage::manager::StorageManager;
 
 /// Check if a data type represents CypherValue (LargeBinary) or BTIC (FixedSizeBinary(24)).
@@ -3502,7 +3499,7 @@ impl ExistsExecExpr {
         // rewrite of `a.x` to `$a.x` and of `(a:L)` to a `$a._labels` test
         // predated that binding and was removed once measured redundant.
         // 7.4: Plan ONCE; each row's execution binds the imports to that row.
-        let planner = QueryPlanner::new(self.uni_schema.clone());
+        let planner = self.graph_ctx.subquery_planner(&self.uni_schema);
         let typed_scope = crate::query::planner::outer_row_scope(vars_in_scope, &schema);
         let logical_plan = match planner.plan_with_typed_scope(self.query.clone(), typed_scope) {
             Ok(plan) => plan,
@@ -4182,7 +4179,7 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
         let correlated_vars: HashSet<String> = entity_vars.clone();
 
         // Planned once; each row's execution binds the imports to that row.
-        let planner = QueryPlanner::new(self.uni_schema.clone());
+        let planner = self.graph_ctx.subquery_planner(&self.uni_schema);
         let logical_plan = planner
             .plan_with_typed_scope(
                 self.query.clone(),
@@ -4355,60 +4352,15 @@ impl PartialEq<dyn Any> for PatternComprehensionSubqueryExpr {
 // EXISTS subquery helpers
 // ---------------------------------------------------------------------------
 
-/// Check if a Query contains any mutation clauses (CREATE, SET, DELETE, REMOVE, MERGE).
-/// EXISTS subqueries must be read-only per OpenCypher spec.
+/// Whether `query` contains an updating clause at any depth.
+///
+/// EXISTS / COUNT / COLLECT subqueries must be read-only per openCypher. The
+/// check is [`Query::contains_write`], an exhaustive AST walk: it reaches a
+/// `FOREACH` body, a `CALL { … }` body and nested expression subqueries in any
+/// clause, where the hand-written walk it replaced looked only at the
+/// top-level clauses and at `EXISTS` in MATCH / WITH / RETURN.
 fn has_mutation_clause(query: &Query) -> bool {
-    match query {
-        Query::Single(stmt) => stmt.clauses.iter().any(|c| {
-            matches!(
-                c,
-                Clause::Create(_)
-                    | Clause::Delete(_)
-                    | Clause::Set(_)
-                    | Clause::Remove(_)
-                    | Clause::Merge(_)
-            ) || has_mutation_in_clause_exprs(c)
-        }),
-        Query::Union { left, right, .. } => has_mutation_clause(left) || has_mutation_clause(right),
-        _ => false,
-    }
-}
-
-/// Check if a clause contains nested EXISTS with mutations (recursive).
-fn has_mutation_in_clause_exprs(clause: &Clause) -> bool {
-    let check_expr = |e: &Expr| -> bool { has_mutation_in_expr(e) };
-
-    match clause {
-        Clause::Match(m) => m.where_clause.as_ref().is_some_and(check_expr),
-        Clause::With(w) => {
-            w.where_clause.as_ref().is_some_and(check_expr)
-                || w.items.iter().any(|item| match item {
-                    ReturnItem::Expr { expr, .. } => has_mutation_in_expr(expr),
-                    ReturnItem::All => false,
-                })
-        }
-        Clause::Return(r) => r.items.iter().any(|item| match item {
-            ReturnItem::Expr { expr, .. } => has_mutation_in_expr(expr),
-            ReturnItem::All => false,
-        }),
-        _ => false,
-    }
-}
-
-/// Check if an expression tree contains an EXISTS with mutation clauses.
-fn has_mutation_in_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Exists { query, .. } => has_mutation_clause(query),
-        _ => {
-            let mut found = false;
-            expr.for_each_child(&mut |child| {
-                if has_mutation_in_expr(child) {
-                    found = true;
-                }
-            });
-            found
-        }
-    }
+    query.contains_write()
 }
 
 /// Rewrite a Query AST to replace correlated property accesses with parameter references.

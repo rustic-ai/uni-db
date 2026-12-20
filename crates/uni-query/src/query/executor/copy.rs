@@ -44,7 +44,6 @@ use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::storage::arrow_convert::{self, PropertyExtractor};
 
 use super::core::Executor;
-use crate::query::planner::QueryPlanner;
 use crate::types::Value;
 
 /// Column holding a vertex's id in a COPY file.
@@ -317,7 +316,7 @@ impl Executor {
                 &["i0", "i1", "i2"],
             ),
         };
-        let planner = QueryPlanner::new(self.storage.schema_manager().schema());
+        let planner = self.subquery_planner();
         let plan = planner.plan(uni_cypher::parse(&cypher)?)?;
         let batches = self.execute_datafusion(plan, prop_manager, params).await?;
         let raw = self.record_batches_to_rows(batches)?;

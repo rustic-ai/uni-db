@@ -10,7 +10,6 @@ use uni_common::core::schema::{DataType, SchemaManager};
 use uni_common::{Value, unival};
 use uni_query::query::executor::Executor;
 
-use uni_query::query::planner::QueryPlanner;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
@@ -58,7 +57,7 @@ async fn setup_executor(
         schema_manager.clone(),
         100,
     ));
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
 
     (executor, prop_manager, schema_manager, storage)
 }
@@ -68,7 +67,7 @@ async fn test_execute_match_no_results() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Query for Person (no data inserted)
     let sql = "MATCH (n:Person) RETURN n";
@@ -151,7 +150,7 @@ async fn test_execute_match_with_null_properties() {
         .await
         .unwrap();
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Query 1: Filter by age IS NULL
     let sql = "MATCH (n:Person) WHERE n.age IS NULL RETURN n.name";
@@ -184,7 +183,7 @@ async fn test_aggregation_empty_group() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Aggregation with no matches
     let sql = "MATCH (n:Person) RETURN count(n), sum(n.age)";

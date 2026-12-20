@@ -25,7 +25,7 @@ async fn test_inline_property_pushdown_logic() -> anyhow::Result<()> {
     schema_manager.save().await?;
     let schema_manager = Arc::new(schema_manager);
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Case 1: Simple inline property
     let sql = "MATCH (n:Person {name: 'Alice'}) RETURN n";
@@ -126,8 +126,8 @@ async fn test_pushdown_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -185,8 +185,8 @@ async fn test_or_pushdown_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -253,8 +253,8 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -334,8 +334,8 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data: v1 (source) -> v2 (age 25), v1 -> v3 (age 35)
@@ -467,8 +467,8 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data: active and inactive people with scores
@@ -591,8 +591,8 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data

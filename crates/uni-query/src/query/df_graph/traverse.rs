@@ -7948,7 +7948,14 @@ mod tests {
         ));
         // Fresh empty L0 chain => the label is reachable only via the index.
         let empty_l0 = Arc::new(parking_lot::RwLock::new(L0Buffer::new(0, None)));
-        let graph_ctx = GraphExecutionContext::new(storage.clone(), empty_l0, property_manager);
+        let graph_ctx = GraphExecutionContext::new(
+            storage.clone(),
+            empty_l0,
+            property_manager,
+            Arc::new(crate::query::planner::PlannerEnv::detached(
+                storage.schema_manager().schema(),
+            )),
+        );
 
         let input_schema = Arc::new(Schema::new(vec![Field::new(
             "a._vid",
@@ -8054,7 +8061,14 @@ mod tests {
         // A live L0 carrying the vertex's tombstone (committed-but-unflushed DELETE).
         let l0 = Arc::new(parking_lot::RwLock::new(L0Buffer::new(0, None)));
         l0.write().vertex_tombstones.insert(deleted_vid);
-        let graph_ctx = GraphExecutionContext::new(storage.clone(), l0, property_manager);
+        let graph_ctx = GraphExecutionContext::new(
+            storage.clone(),
+            l0,
+            property_manager,
+            Arc::new(crate::query::planner::PlannerEnv::detached(
+                storage.schema_manager().schema(),
+            )),
+        );
         let query_ctx = graph_ctx.query_context();
 
         let got = graph_ctx.resolve_vertex_labels(deleted_vid, &query_ctx);

@@ -335,6 +335,16 @@ pub struct GraphExecutionContext {
     /// `K` for a `~=` vector search no `LIMIT` sized
     /// (`UniConfig::vector_knn_default_k`).
     vector_knn_default_k: usize,
+
+    /// The statement's planning environment. A subquery, sub-plan or
+    /// procedure body planned during execution plans under it.
+    planner_env: Arc<crate::query::planner::PlannerEnv>,
+
+    /// The executor running the statement, when it was built by one: a
+    /// procedure host derives the executor for its inner query from it
+    /// ([`crate::Executor::child`]), so the inner query inherits the
+    /// database's configuration and functions.
+    parent_executor: Option<Arc<crate::Executor>>,
 }
 
 impl std::fmt::Debug for GraphExecutionContext {
@@ -378,8 +388,11 @@ impl GraphExecutionContext {
         property_manager: Arc<PropertyManager>,
         deadline: Option<Instant>,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         Self {
+            planner_env,
+            parent_executor: None,
             storage,
             l0_context,
             property_manager,
@@ -412,10 +425,12 @@ impl GraphExecutionContext {
     /// * `storage` - Storage manager for schema and dataset access
     /// * `l0` - Current L0 buffer for MVCC visibility
     /// * `property_manager` - Manager for lazy property loading
+    /// * `planner_env` - The statement's planning environment
     pub fn new(
         storage: Arc<StorageManager>,
         l0: Arc<RwLock<L0Buffer>>,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         Self::with_parts(
             storage,
@@ -423,6 +438,7 @@ impl GraphExecutionContext {
             property_manager,
             None,
             None,
+            planner_env,
         )
     }
 
@@ -433,12 +449,21 @@ impl GraphExecutionContext {
     /// * `storage` - Storage manager for schema and dataset access
     /// * `l0_context` - L0 visibility context with all buffers
     /// * `property_manager` - Manager for lazy property loading
+    /// * `planner_env` - The statement's planning environment
     pub fn with_l0_context(
         storage: Arc<StorageManager>,
         l0_context: L0Context,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
-        Self::with_parts(storage, l0_context, property_manager, None, None)
+        Self::with_parts(
+            storage,
+            l0_context,
+            property_manager,
+            None,
+            None,
+            planner_env,
+        )
     }
 
     /// Create context from a query context.
@@ -446,6 +471,7 @@ impl GraphExecutionContext {
         storage: Arc<StorageManager>,
         query_ctx: &QueryContext,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         let mut ctx = Self::with_parts(
             storage,
@@ -453,6 +479,7 @@ impl GraphExecutionContext {
             property_manager,
             query_ctx.deadline,
             query_ctx.cancellation_token.clone(),
+            planner_env,
         );
         ctx.counters = query_ctx.counters.clone();
         ctx
@@ -616,6 +643,35 @@ impl GraphExecutionContext {
     /// Reference to the plugin registry (if set).
     pub fn plugin_registry(&self) -> Option<&Arc<uni_plugin::PluginRegistry>> {
         self.plugin_registry.as_ref()
+    }
+
+    /// The statement's planning environment.
+    pub fn planner_env(&self) -> &Arc<crate::query::planner::PlannerEnv> {
+        &self.planner_env
+    }
+
+    /// A planner for a plan nested in the statement (a subquery body planned
+    /// during execution), over `schema` and inheriting every other setting
+    /// of the statement's environment.
+    pub(crate) fn subquery_planner(
+        &self,
+        schema: &Arc<uni_common::core::schema::Schema>,
+    ) -> crate::query::planner::QueryPlanner {
+        self.planner_env.with_schema(Arc::clone(schema)).planner()
+    }
+
+    /// Record the executor running the statement; see
+    /// [`Self::parent_executor`].
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Option<Arc<crate::Executor>>) -> Self {
+        self.parent_executor = parent;
+        self
+    }
+
+    /// The executor running the statement, from which a procedure host
+    /// derives its inner query's executor.
+    pub fn parent_executor(&self) -> Option<&Arc<crate::Executor>> {
+        self.parent_executor.as_ref()
     }
 
     pub fn xervo_runtime(&self) -> Option<&Arc<ModelRuntime>> {

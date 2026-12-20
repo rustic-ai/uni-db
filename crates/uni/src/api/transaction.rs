@@ -1799,7 +1799,8 @@ impl Transaction {
                         l0_ctx,
                         0,
                     )
-                    .with_writer(Arc::clone(writer_arc)),
+                    .with_writer(Arc::clone(writer_arc))
+                    .with_parent_executor(self.db.background_executor()),
                 );
                 ctx = ctx.with_host(host);
             }

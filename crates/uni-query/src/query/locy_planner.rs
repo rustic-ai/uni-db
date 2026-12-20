@@ -4772,7 +4772,7 @@ mod tests {
     }
 
     fn test_planner() -> QueryPlanner {
-        QueryPlanner::new(test_schema())
+        crate::query::planner::PlannerEnv::detached(test_schema()).planner()
     }
 
     fn test_classifier_ctx() -> ClassifierContext {

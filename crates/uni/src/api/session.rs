@@ -492,6 +492,7 @@ impl Session {
                 params.clone(),
                 self.db.config.clone(),
                 self.cancel_scope(None),
+                self.replacement_scans_enabled(),
             ),
         )
         .await;
@@ -633,9 +634,19 @@ impl Session {
 
     /// Enable or disable `ReplacementScanProvider` dispatch for this
     /// session. The flag is shared across session clones (Arc-backed).
+    ///
+    /// Changing the setting drops this session's cached plans: they were
+    /// planned under the other setting, which decides how an unknown label,
+    /// function or procedure resolves.
     pub fn set_replacement_scans(&self, enabled: bool) {
-        self.replacement_scans_enabled
-            .store(enabled, Ordering::Relaxed);
+        let was = self
+            .replacement_scans_enabled
+            .swap(enabled, Ordering::Relaxed);
+        if was != enabled
+            && let Ok(mut cache) = self.plan_cache.lock()
+        {
+            cache.clear();
+        }
     }
 
     // ── Scoped Parameters ─────────────────────────────────────────────
@@ -1277,6 +1288,7 @@ impl Session {
             guards,
             self.cancel_scope(None),
             &|name| self.procedure_is_write(name),
+            self.replacement_scans_enabled(),
         )
         .await
     }
@@ -1489,6 +1501,14 @@ impl Session {
         let session_pr = Arc::clone(&self.session_plugin_registry);
         let session_principal = self.principal.clone();
 
+        // The statement's planning environment: the session's replacement-scan
+        // setting and these parameters. A cache hit executes under it too, so
+        // the statement-level rewrites see the live fork state.
+        let env = Arc::new(self.db.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            self.replacement_scans_enabled(),
+        ));
+
         if let Some((plan, parameters)) = cached {
             // Cache hit — skip parse and plan, execute the cached plan directly.
             //
@@ -1504,6 +1524,7 @@ impl Session {
                 session_principal,
                 self.db.execute_plan_internal(
                     plan,
+                    &env,
                     cypher,
                     params,
                     self.db.config.clone(),
@@ -1543,6 +1564,7 @@ impl Session {
                     params,
                     self.db.config.clone(),
                     self.cancel_scope(None),
+                    self.replacement_scans_enabled(),
                 ),
             )
             .await;
@@ -1550,10 +1572,7 @@ impl Session {
 
         // Plan
         let plan_start = std::time::Instant::now();
-        let planner = uni_query::QueryPlanner::new(self.db.schema.schema().clone())
-            .with_params(params.clone())
-            .with_plugin_registry(Arc::clone(&self.db.plugin_registry))
-            .with_replacement_scans(self.replacement_scans_enabled());
+        let planner = env.planner();
         let plan = Arc::new(
             planner
                 .plan(ast)
@@ -1589,6 +1608,7 @@ impl Session {
             session_principal,
             self.db.execute_plan_internal(
                 Arc::unwrap_or_clone(plan),
+                &env,
                 cypher,
                 params,
                 self.db.config.clone(),
@@ -1759,6 +1779,7 @@ impl<'a> QueryBuilder<'a> {
                     params,
                     db_config,
                     self.session.cancel_scope(self.cancellation_token),
+                    self.session.replacement_scans_enabled(),
                 ),
             )
             .await
@@ -1799,6 +1820,7 @@ impl<'a> QueryBuilder<'a> {
                 params,
                 db_config,
                 self.session.cancel_scope(self.cancellation_token),
+                self.session.replacement_scans_enabled(),
             ),
         )
         .await
@@ -1816,7 +1838,14 @@ impl<'a> QueryBuilder<'a> {
         self.session.authorize(&self.cypher, "read")?;
         self.session
             .run_before_query_hooks(&self.cypher, QueryType::Cypher, &params)?;
-        self.session.db.explain_internal(&self.cypher, params).await
+        self.session
+            .db
+            .explain_internal(
+                &self.cypher,
+                params,
+                self.session.replacement_scans_enabled(),
+            )
+            .await
     }
 
     /// Profile the query execution, returning results with profiling output.
@@ -1837,6 +1866,7 @@ impl<'a> QueryBuilder<'a> {
                 params,
                 self.session.cancel_scope(self.cancellation_token),
                 crate::api::impl_query::QueryOverrides::new(self.timeout, self.max_memory),
+                self.session.replacement_scans_enabled(),
             ),
         )
         .await
@@ -2079,6 +2109,12 @@ impl PlanCache {
         self.entries.insert(key, entry);
     }
 
+    /// Drop every cached plan.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.folded_params.clear();
+    }
+
     /// Number of cached plans.
     fn len(&self) -> usize {
         self.entries.len()
@@ -2145,8 +2181,14 @@ fn collect_pattern_element(
     }
 }
 
-/// Recurse the [`Query`](uni_cypher::ast::Query) enum (Single / Union / Explain /
-/// TimeTravel / Schema), accumulating authz fields from each statement's clauses.
+/// Accumulates the authorization fields of `query` at any depth.
+///
+/// Built on [`uni_cypher::visit`], so it reaches every clause and pattern: a
+/// `FOREACH` body, a `CALL { … }` body, a `UNION` arm, the body of an
+/// `EXISTS` / `COUNT` / `COLLECT` subquery and the pattern of a pattern
+/// comprehension. The walk it replaced matched the top-level clauses of each
+/// statement, so a `CALL { CREATE (:Secret) }` reported only `"call"` and
+/// none of the labels its body names.
 fn walk_authz_query(
     query: &uni_cypher::ast::Query,
     labels: &mut std::collections::BTreeSet<String>,
@@ -2154,86 +2196,67 @@ fn walk_authz_query(
     properties: &mut std::collections::BTreeSet<String>,
     operations: &mut std::collections::BTreeSet<String>,
 ) {
-    use uni_cypher::ast::{Clause, Query};
+    use std::collections::BTreeSet;
+    use uni_cypher::ast::{Clause, NodePattern, RelationshipPattern, SchemaCommand};
+    use uni_cypher::visit::{Visitor, walk_clause, walk_node_pattern, walk_relationship_pattern};
 
-    let walk_pattern =
-        |pat: &uni_cypher::ast::Pattern,
-         labels: &mut std::collections::BTreeSet<String>,
-         rel_types: &mut std::collections::BTreeSet<String>,
-         properties: &mut std::collections::BTreeSet<String>| {
-            for path in &pat.paths {
-                for el in &path.elements {
-                    collect_pattern_element(el, labels, rel_types, properties);
-                }
-            }
-        };
+    struct Authz<'a> {
+        labels: &'a mut BTreeSet<String>,
+        rel_types: &'a mut BTreeSet<String>,
+        properties: &'a mut BTreeSet<String>,
+        operations: &'a mut BTreeSet<String>,
+    }
 
-    match query {
-        Query::Single(stmt) => {
-            for clause in &stmt.clauses {
-                match clause {
-                    Clause::Match(m) => {
-                        operations.insert("read".to_owned());
-                        walk_pattern(&m.pattern, labels, rel_types, properties);
-                    }
-                    Clause::Create(c) => {
-                        operations.insert("write".to_owned());
-                        walk_pattern(&c.pattern, labels, rel_types, properties);
-                    }
-                    Clause::Merge(m) => {
-                        operations.insert("write".to_owned());
-                        walk_pattern(&m.pattern, labels, rel_types, properties);
-                    }
-                    Clause::Delete(_) => {
-                        operations.insert("delete".to_owned());
-                        operations.insert("write".to_owned());
-                    }
-                    Clause::Set(_) | Clause::Remove(_) => {
-                        operations.insert("write".to_owned());
-                    }
-                    Clause::With(_)
-                    | Clause::WithRecursive(_)
-                    | Clause::Unwind(_)
-                    | Clause::Return(_) => {
-                        operations.insert("read".to_owned());
-                    }
-                    Clause::Call(_) => {
-                        operations.insert("call".to_owned());
-                    }
-                    // A FOREACH body is update clauses only, so the clause is
-                    // always a write — and the operations and resources it
-                    // touches are the body's, not the FOREACH's. Classifying it
-                    // on the outer clause alone would let `FOREACH (x IN l |
-                    // DELETE x)` be authorized as a plain write, and would
-                    // report none of the labels the body names.
-                    Clause::Foreach(f) => {
-                        operations.insert("write".to_owned());
-                        walk_authz_query(
-                            &Query::Single(uni_cypher::ast::Statement {
-                                clauses: f.body.clone(),
-                            }),
-                            labels,
-                            rel_types,
-                            properties,
-                            operations,
-                        );
-                    }
+    impl Visitor for Authz<'_> {
+        #[deny(clippy::wildcard_enum_match_arm)]
+        fn visit_clause(&mut self, clause: &Clause) {
+            let ops: &[&str] = match clause {
+                Clause::Match(_)
+                | Clause::With(_)
+                | Clause::WithRecursive(_)
+                | Clause::Unwind(_)
+                | Clause::Return(_) => &["read"],
+                Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Remove(_) => {
+                    &["write"]
                 }
-            }
+                Clause::Delete(_) => &["delete", "write"],
+                Clause::Call(_) => &["call"],
+                // A FOREACH body is update clauses only, so the clause is
+                // always a write; the walk below adds the operations and
+                // resources of the body itself (`DELETE` adds `"delete"`).
+                Clause::Foreach(_) => &["write"],
+            };
+            self.operations
+                .extend(ops.iter().map(|op| (*op).to_owned()));
+            walk_clause(self, clause);
         }
-        Query::Union { left, right, .. } => {
-            walk_authz_query(left, labels, rel_types, properties, operations);
-            walk_authz_query(right, labels, rel_types, properties, operations);
+
+        fn visit_node_pattern(&mut self, node: &NodePattern) {
+            self.labels.extend(node.labels.names().iter().cloned());
+            collect_map_keys(node.properties.as_ref(), self.properties);
+            walk_node_pattern(self, node);
         }
-        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => {
-            walk_authz_query(inner, labels, rel_types, properties, operations);
+
+        fn visit_relationship_pattern(&mut self, rel: &RelationshipPattern) {
+            self.rel_types.extend(rel.types.names().iter().cloned());
+            collect_map_keys(rel.properties.as_ref(), self.properties);
+            walk_relationship_pattern(self, rel);
         }
-        Query::Schema(_) => {
+
+        fn visit_schema_command(&mut self, _command: &SchemaCommand) {
             // DDL / schema commands — surfaced as a coarse "schema" operation.
             // Per-command label extraction is a follow-up.
-            operations.insert("schema".to_owned());
+            self.operations.insert("schema".to_owned());
         }
     }
+
+    Authz {
+        labels,
+        rel_types,
+        properties,
+        operations,
+    }
+    .visit_query(query);
 }
 
 /// Mode of `name` in `registry`, or `None` when it does not hold `name`.

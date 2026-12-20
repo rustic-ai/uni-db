@@ -6,7 +6,7 @@ use crate::query::datetime::{classify_temporal, eval_datetime_function, parse_da
 use crate::query::expr_eval::{
     eval_binary_op, eval_in_op, eval_scalar_function, eval_vector_similarity,
 };
-use crate::query::planner::{LogicalPlan, QueryPlanner};
+use crate::query::planner::LogicalPlan;
 use crate::types::Value;
 use anyhow::{Result, anyhow};
 
@@ -495,15 +495,26 @@ impl Executor {
         };
         let session_ctx = Arc::new(SyncRwLock::new(session));
 
+        // The statement's planning environment, over the schema of the
+        // storage this plan reads and with this execution's parameters bound:
+        // every subquery the physical plan builds plans under it.
+        let planner_env = Arc::new(crate::query::planner::PlannerEnv {
+            schema: effective_storage.schema_manager().schema(),
+            params: crate::query::planner::ParamBinding::bound(params.clone()),
+            ..(*self.planner_env).clone()
+        });
         let mut planner = HybridPhysicalPlanner::with_l0_context(
             session_ctx.clone(),
             effective_storage.clone(),
             l0_context,
             prop_manager_arc.clone(),
-            effective_storage.schema_manager().schema(),
+            planner_env,
             params.clone(),
             HashMap::new(),
         );
+        // A procedure host derives its inner query's executor from this one,
+        // inheriting the database's configuration and functions.
+        planner = planner.with_parent_executor(Some(Arc::new(self.child())));
 
         // Thread this execution's counters into the graph context every physical
         // operator receives. Must come before the other `with_*` calls only in
@@ -911,7 +922,7 @@ impl Executor {
             self.create_datafusion_planner(prop_manager, params).await?;
 
         // Build MutationContext when the plan contains write operations
-        if Self::contains_write_operations(plan) {
+        if plan.contains_writes() {
             let writer = self
                 .writer
                 .as_ref()
@@ -1409,141 +1420,6 @@ impl Executor {
         }
     }
 
-    /// Return all direct child plan references from a `LogicalPlan`.
-    ///
-    /// This centralizes the variant→children mapping so that recursive walkers
-    /// (e.g., `contains_write_operations`) can delegate the
-    /// "recurse into children" logic instead of duplicating the match arms.
-    ///
-    /// Note: `Foreach` returns only its `input`; the `body: Vec<LogicalPlan>`
-    /// is not included because it requires special iteration. Callers that
-    /// need to inspect the body should handle `Foreach` before falling through.
-    ///
-    /// The match is intentionally exhaustive — do NOT add a `_ => vec![]` arm;
-    /// a new `LogicalPlan` variant should fail to compile here until it is
-    /// classified as child-bearing or leaf. This walker previously ended in
-    /// such a wildcard, which silently made `FusedIndexScanWrapped` and the
-    /// five `Locy*` operators look like leaves. That matters because
-    /// `plan_children` drives `is_ddl_or_admin` (which routes a plan to the
-    /// DataFusion engine or the row-fallback executor) and
-    /// `contains_write_operations` (which decides whether a `MutationContext`
-    /// is built) — the same failure mode as issue #131, where a variant missing
-    /// from a plan walker silently degraded an equi-join to a quadratic
-    /// `CrossJoinExec`. The five sibling walkers in `df_planner.rs` carry this
-    /// guarantee already; this one was the exception.
-    fn plan_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-        match plan {
-            // Single-input wrappers
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input }
-            | LogicalPlan::MultiplicityInsensitive { input }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Window { input, .. }
-            | LogicalPlan::Unwind { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Create { input, .. }
-            | LogicalPlan::CreateBatch { input, .. }
-            | LogicalPlan::Set { input, .. }
-            | LogicalPlan::Remove { input, .. }
-            | LogicalPlan::Delete { input, .. }
-            | LogicalPlan::Merge { input, .. }
-            | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::Traverse { input, .. }
-            | LogicalPlan::TraverseMainByType { input, .. }
-            | LogicalPlan::BindZeroLengthPath { input, .. }
-            | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::ShortestPath { input, .. }
-            | LogicalPlan::AllShortestPaths { input, .. }
-            | LogicalPlan::Explain { plan: input, .. } => vec![input.as_ref()],
-
-            // Two-input wrappers
-            LogicalPlan::Apply {
-                input, subquery, ..
-            }
-            | LogicalPlan::SubqueryCall { input, subquery } => {
-                vec![input.as_ref(), subquery.as_ref()]
-            }
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                vec![left.as_ref(), right.as_ref()]
-            }
-            LogicalPlan::RecursiveCTE {
-                initial, recursive, ..
-            } => vec![initial.as_ref(), recursive.as_ref()],
-            LogicalPlan::QuantifiedPattern {
-                input,
-                pattern_plan,
-                ..
-            } => vec![input.as_ref(), pattern_plan.as_ref()],
-
-            // Observability wrapper around a fusion-eligible operator
-            // (`VectorKnn`, or a `ProcedureCall` to
-            // `uni.search` / `uni.vector.query` / `uni.fts.query` /
-            // `uni.sparse.query`). Runtime behaviour is identical to the
-            // unwrapped node, so `inner` is a genuine child: treating it as a
-            // leaf hid the wrapped operator from every consumer of this walker.
-            LogicalPlan::FusedIndexScanWrapped { inner, .. } => vec![inner.as_ref()],
-
-            // Locy post-fixpoint operators. Reachable only as a
-            // `LocyClausePlan.body` beneath `LocyProgram`, never from a root
-            // plan — so these arms are inert today and exist to keep the match
-            // honest rather than to change any current answer.
-            LogicalPlan::LocyFold { input, .. }
-            | LogicalPlan::LocyBestBy { input, .. }
-            | LogicalPlan::LocyPriority { input, .. }
-            | LogicalPlan::LocyProject { input, .. }
-            | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. } => vec![input.as_ref()],
-
-            // ── Leaves ───────────────────────────────────────────────────
-            //
-            // `LocyProgram` belongs here deliberately. Its clause bodies hang
-            // off `strata → rules → clauses → body`, not a direct field, so
-            // yielding them would *change* what callers see rather than harden
-            // it: `contains_write_operations` and `is_ddl_or_admin` would begin
-            // descending into Locy rule bodies, and `is_ddl_or_admin` is the
-            // sole gate routing a plan to the row-fallback executor, whose Locy
-            // arms are `unreachable!()`. Do not "complete" this arm.
-            LogicalPlan::Scan { .. }
-            | LogicalPlan::ScanAll { .. }
-            | LogicalPlan::ScanMainByLabels { .. }
-            | LogicalPlan::ExtIdLookup { .. }
-            | LogicalPlan::FusedIndexScan { .. }
-            | LogicalPlan::VectorKnn { .. }
-            | LogicalPlan::ProcedureCall { .. }
-            | LogicalPlan::LocyProgram { .. }
-            | LogicalPlan::LocyDerivedScan { .. }
-            | LogicalPlan::Empty
-            | LogicalPlan::OuterRow { .. }
-            | LogicalPlan::CreateVectorIndex { .. }
-            | LogicalPlan::CreateSparseIndex { .. }
-            | LogicalPlan::CreateInvertedIndex { .. }
-            | LogicalPlan::CreateFullTextIndex { .. }
-            | LogicalPlan::CreateScalarIndex { .. }
-            | LogicalPlan::CreateJsonFtsIndex { .. }
-            | LogicalPlan::DropIndex { .. }
-            | LogicalPlan::ShowIndexes { .. }
-            | LogicalPlan::Backup { .. }
-            | LogicalPlan::CopyTo { .. }
-            | LogicalPlan::CopyFrom { .. }
-            | LogicalPlan::ShowDatabase
-            | LogicalPlan::ShowConfig
-            | LogicalPlan::ShowStatistics
-            | LogicalPlan::Vacuum
-            | LogicalPlan::Checkpoint
-            | LogicalPlan::CreateLabel(_)
-            | LogicalPlan::CreateEdgeType(_)
-            | LogicalPlan::AlterLabel(_)
-            | LogicalPlan::AlterEdgeType(_)
-            | LogicalPlan::DropLabel(_)
-            | LogicalPlan::DropEdgeType(_)
-            | LogicalPlan::CreateConstraint(_)
-            | LogicalPlan::DropConstraint(_)
-            | LogicalPlan::ShowConstraints(_) => vec![],
-        }
-    }
-
     /// Check if a plan is a DDL or admin operation that should skip DataFusion.
     ///
     /// These operations don't produce data streams and aren't supported by the
@@ -1609,9 +1485,15 @@ impl Executor {
                     }
             }
 
-            // Recurse through children using plan_children
-            _ => Self::plan_children(plan)
-                .iter()
+            // Intentional stop: Locy runs on the DataFusion engine, and the
+            // fallback executor's Locy arms are `unreachable!()`. A procedure
+            // call in a rule body must not route the whole program there.
+            LogicalPlan::LocyProgram { .. } => false,
+
+            // Every other node is DDL or admin when a child is.
+            other => other
+                .children()
+                .into_iter()
                 .any(|child| self.is_ddl_or_admin(child)),
         }
     }
@@ -1701,27 +1583,6 @@ impl Executor {
         })
     }
 
-    /// Check if a plan contains write/mutation operations anywhere in the tree.
-    ///
-    /// Write operations (`CREATE`, `MERGE`, `DELETE`, `SET`, `REMOVE`, `FOREACH`)
-    /// are used to determine when a MutationContext needs to be built for DataFusion.
-    /// This recurses through read-only wrapper nodes to detect writes nested inside
-    /// projections (e.g. `CREATE (n:Person) RETURN n` produces `Project { Create { ... } }`).
-    fn contains_write_operations(plan: &LogicalPlan) -> bool {
-        match plan {
-            LogicalPlan::Create { .. }
-            | LogicalPlan::CreateBatch { .. }
-            | LogicalPlan::Merge { .. }
-            | LogicalPlan::Delete { .. }
-            | LogicalPlan::Set { .. }
-            | LogicalPlan::Remove { .. }
-            | LogicalPlan::Foreach { .. } => true,
-            _ => Self::plan_children(plan)
-                .iter()
-                .any(|child| Self::contains_write_operations(child)),
-        }
-    }
-
     /// Executes a query as a stream of result batches.
     ///
     /// Routes DDL/Admin through the fallback executor and everything else
@@ -1805,7 +1666,7 @@ impl Executor {
                     // current row's variables in scope so a correlated
                     // reference resolves, run it, and gather the single column
                     // it returns.
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
+                    let planner = this.subquery_planner();
                     let vars_in_scope: Vec<String> = row.keys().cloned().collect();
                     let plan = planner
                         .plan_with_scope(*query.clone(), vars_in_scope)
@@ -2226,7 +2087,7 @@ impl Executor {
                 }
                 Expr::Exists { query, .. } => {
                     // Plan and execute subquery; failures return false (pattern doesn't match)
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
+                    let planner = this.subquery_planner();
                     let vars_in_scope: Vec<String> = row.keys().cloned().collect();
 
                     match planner.plan_with_scope(*query.clone(), vars_in_scope) {
@@ -2250,7 +2111,7 @@ impl Executor {
                 }
                 Expr::CountSubquery(query) => {
                     // Similar to Exists but returns count
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
+                    let planner = this.subquery_planner();
 
                     let vars_in_scope: Vec<String> = row.keys().cloned().collect();
 
@@ -3391,8 +3252,11 @@ impl Executor {
                     let rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
-                    let skip = skip.unwrap_or(0);
-                    let take = fetch.unwrap_or(usize::MAX);
+                    let skip = crate::query::planner::resolve_count(skip.as_ref(), "SKIP", params)?
+                        .unwrap_or(0);
+                    let take =
+                        crate::query::planner::resolve_count(fetch.as_ref(), "LIMIT", params)?
+                            .unwrap_or(usize::MAX);
                     Ok(rows.into_iter().skip(skip).take(take).collect())
                 }
                 LogicalPlan::Aggregate {
@@ -3566,6 +3430,100 @@ impl Executor {
         })
     }
 
+    /// Execute a FOREACH body, once, for the current item bound in `scope`.
+    ///
+    /// The body is a pipeline of update clauses. Most keep one row, but a
+    /// MERGE that matches several nodes yields one row per match, and the
+    /// clauses after it run once per row, as they would after a top-level
+    /// MERGE. Variables the body binds (a MERGE or CREATE pattern variable)
+    /// end with the body: they are not carried into the next item, where a
+    /// stale binding would make the next MERGE see its variable as already
+    /// bound. Updates to the variables `scope` already held (a SET on an
+    /// imported node) are carried, so a later item observes an earlier
+    /// item's writes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first failure of any body clause.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn execute_foreach_body(
+        &self,
+        body: &[LogicalPlan],
+        scope: &mut HashMap<String, Value>,
+        writer: &uni_store::runtime::writer::Writer,
+        prop_manager: &PropertyManager,
+        params: &HashMap<String, Value>,
+        ctx: Option<&QueryContext>,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    ) -> Result<()> {
+        let mut rows = vec![scope.clone()];
+        for plan in body {
+            let mut next = Vec::with_capacity(rows.len());
+            for mut row in rows {
+                match plan {
+                    LogicalPlan::Merge {
+                        pattern,
+                        on_match,
+                        on_create,
+                        ..
+                    } => {
+                        next.extend(
+                            self.execute_merge(
+                                vec![row],
+                                pattern,
+                                on_match.as_ref(),
+                                on_create.as_ref(),
+                                prop_manager,
+                                params,
+                                ctx,
+                                tx_l0,
+                            )
+                            .await?,
+                        );
+                    }
+                    other => {
+                        self.execute_foreach_body_plan(
+                            other.clone(),
+                            &mut row,
+                            writer,
+                            prop_manager,
+                            params,
+                            ctx,
+                            tx_l0,
+                        )
+                        .await?;
+                        next.push(row);
+                    }
+                }
+            }
+            // The next clause, and the next item, read what this one wrote:
+            // a write updates the entity binding, while `n.p` is read from
+            // the flat column first.
+            for row in &mut next {
+                let entities: Vec<String> = row
+                    .iter()
+                    .filter(|(name, value)| {
+                        !name.contains('.')
+                            && crate::query::df_graph::mutation_common::entity_id(value).is_some()
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for var in &entities {
+                    crate::query::df_graph::mutation_common::sync_flat_properties(row, var);
+                }
+            }
+            rows = next;
+        }
+        if let Some(last) = rows.into_iter().next() {
+            for (name, value) in scope.iter_mut() {
+                if let Some(updated) = last.get(name) {
+                    value.clone_from(updated);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a single plan from a FOREACH body with the given scope.
     ///
     /// Used by the DataFusion ForeachExec operator to delegate body clause
@@ -3648,40 +3606,33 @@ impl Executor {
             }
             LogicalPlan::Merge {
                 pattern,
-                on_match: _,
+                on_match,
                 on_create,
                 ..
             } => {
-                // Fold ON CREATE SET so a NOT-NULL property set only by
-                // ON CREATE SET passes create-time validation (RC4); the
-                // post-create SET below settles the final values.
-                let seed_props = self
-                    .on_create_seed_props(on_create.as_ref(), scope, prop_manager, params, ctx)
-                    .await?;
-                self.execute_create_pattern(
-                    &pattern,
-                    scope,
-                    writer,
-                    prop_manager,
-                    params,
-                    ctx,
-                    tx_l0,
-                    Some(&seed_props),
-                )
-                .await?;
-                if let Some(on_create_clause) = on_create {
-                    self.execute_set_items_locked(
-                        &on_create_clause.items,
-                        scope,
-                        writer,
+                // The real MERGE executor, as a top-level MERGE runs: it
+                // matches against L0 (so an earlier iteration's create is
+                // found), applies ON MATCH / ON CREATE, and binds the pattern
+                // variables. This arm used to create unconditionally and drop
+                // `on_match`, so `FOREACH (x IN [1,1] | MERGE (:N {k:x}))`
+                // created two nodes. `execute_merge` uses the executor's own
+                // writer, which is the one the FOREACH operator hands in.
+                let rows = self
+                    .execute_merge(
+                        vec![std::mem::take(scope)],
+                        &pattern,
+                        on_match.as_ref(),
+                        on_create.as_ref(),
                         prop_manager,
                         params,
                         ctx,
                         tx_l0,
-                        &crate::query::df_graph::mutation_common::Prefetch::default(),
                     )
                     .await?;
-                }
+                // A MERGE that matched several nodes yields one row per
+                // match; `execute_foreach_body` runs the rest of the body once
+                // per row. A single plan run on its own keeps the first.
+                *scope = rows.into_iter().next().unwrap_or_default();
             }
             LogicalPlan::Foreach {
                 variable,
@@ -3705,18 +3656,16 @@ impl Executor {
                 let mut nested_scope = scope.clone();
                 for item in items {
                     nested_scope.insert(variable.clone(), item);
-                    for nested_plan in &body {
-                        Box::pin(self.execute_foreach_body_plan(
-                            nested_plan.clone(),
-                            &mut nested_scope,
-                            writer,
-                            prop_manager,
-                            params,
-                            ctx,
-                            tx_l0,
-                        ))
-                        .await?;
-                    }
+                    Box::pin(self.execute_foreach_body(
+                        &body,
+                        &mut nested_scope,
+                        writer,
+                        prop_manager,
+                        params,
+                        ctx,
+                        tx_l0,
+                    ))
+                    .await?;
                 }
             }
             _ => {
@@ -5164,26 +5113,23 @@ mod plan_children_tests {
     use crate::query::planner::FusionKind;
     use parking_lot::RwLock;
 
-    /// `FusedIndexScanWrapped` carries a real child plan.
-    ///
-    /// Before the wildcard was removed this returned `vec![]`, so every
-    /// consumer of `plan_children` — `is_ddl_or_admin` (engine routing) and
-    /// `contains_write_operations` (`MutationContext` construction) — saw a
-    /// fusion-wrapped operator as a leaf and never inspected what it wrapped.
+    /// `FusedIndexScanWrapped` carries a real child plan, so engine routing
+    /// (`is_ddl_or_admin`) and `MutationContext` construction
+    /// (`LogicalPlan::contains_writes`) inspect what it wraps.
     #[test]
-    fn plan_children_descends_into_fused_index_scan_wrapped() {
+    fn children_descend_into_fused_index_scan_wrapped() {
         let plan = LogicalPlan::FusedIndexScanWrapped {
             inner: Box::new(LogicalPlan::Empty),
             kind: FusionKind::BtreeUnion,
         };
-        let children = Executor::plan_children(&plan);
+        let children = plan.children();
         assert_eq!(children.len(), 1, "the wrapped operator must be a child");
         assert!(matches!(children[0], LogicalPlan::Empty));
     }
 
-    /// The five Locy post-fixpoint operators likewise carry an `input`.
+    /// The Locy post-fixpoint operators likewise carry an `input`.
     #[test]
-    fn plan_children_descends_into_locy_operators() {
+    fn children_descend_into_locy_operators() {
         let plan = LogicalPlan::LocyFold {
             input: Box::new(LogicalPlan::Empty),
             key_columns: vec![],
@@ -5191,35 +5137,81 @@ mod plan_children_tests {
             strict_probability_domain: false,
             probability_epsilon: 0.0,
         };
-        let children = Executor::plan_children(&plan);
+        let children = plan.children();
         assert_eq!(children.len(), 1);
         assert!(matches!(children[0], LogicalPlan::Empty));
     }
 
-    /// Inverse guard: a Locy *scan* is a leaf and must stay one.
-    ///
-    /// `LocyProgram` is the load-bearing case of this rule — its clause bodies
-    /// hang off `strata → rules → clauses → body` rather than a direct field,
-    /// so yielding them would make `is_ddl_or_admin` recurse into Locy rule
-    /// bodies, and that predicate is the sole gate sending a plan to the
-    /// row-fallback executor, whose Locy arms are `unreachable!()`. A wrong
-    /// `true` there is a panic, not a wrong answer.
-    ///
-    /// It is not constructed here: it carries sixteen fields including three
-    /// `Arc`-wrapped registries, and building one would test the constructor
-    /// rather than the walker. `LocyDerivedScan` shares the arm and the
-    /// property, and the arm's comment carries the reasoning for both.
+    /// A Locy *scan* is a leaf.
     #[test]
-    fn plan_children_treats_a_locy_scan_as_a_leaf() {
+    fn children_treat_a_locy_scan_as_a_leaf() {
         let plan = LogicalPlan::LocyDerivedScan {
             scan_index: 0,
             rule_name: "r".to_string(),
             data: Arc::new(RwLock::new(Vec::new())),
             schema: Arc::new(arrow_schema::Schema::empty()),
         };
-        assert!(
-            Executor::plan_children(&plan).is_empty(),
-            "Locy scans must remain leaves — see the arm's comment"
-        );
+        assert!(plan.children().is_empty());
+    }
+
+    /// A FOREACH body is a child, after the input.
+    #[test]
+    fn children_include_the_foreach_body() {
+        let plan = LogicalPlan::Foreach {
+            input: Box::new(LogicalPlan::Empty),
+            variable: "x".to_string(),
+            list: Expr::List(vec![]),
+            body: vec![LogicalPlan::Set {
+                input: Box::new(LogicalPlan::Empty),
+                items: vec![],
+            }],
+        };
+        let children = plan.children();
+        assert_eq!(children.len(), 2);
+        assert!(matches!(children[1], LogicalPlan::Set { .. }));
+    }
+
+    /// A write below a UNION or a traversal is a write (RFC 2026-12-19, K2):
+    /// the `CALL {}` read cache's own walker stopped at both, so it served a
+    /// writing subquery from the cache.
+    #[test]
+    fn contains_writes_reaches_below_union_and_traverse() {
+        let create = || LogicalPlan::Create {
+            input: Box::new(LogicalPlan::Empty),
+            pattern: uni_cypher::ast::Pattern { paths: vec![] },
+        };
+        let union = LogicalPlan::Union {
+            left: Box::new(LogicalPlan::Empty),
+            right: Box::new(LogicalPlan::Project {
+                input: Box::new(create()),
+                projections: vec![],
+            }),
+            all: true,
+        };
+        assert!(union.contains_writes());
+        let traverse = LogicalPlan::Traverse {
+            input: Box::new(create()),
+            edge_type_ids: vec![],
+            direction: uni_cypher::ast::Direction::Outgoing,
+            source_variable: "a".to_string(),
+            target_variable: "b".to_string(),
+            target_label_id: 0,
+            step_variable: None,
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            target_filter: None,
+            path_variable: None,
+            edge_properties: Default::default(),
+            is_variable_length: false,
+            optional_pattern_vars: Default::default(),
+            scope_match_variables: Default::default(),
+            edge_filter_expr: None,
+            path_mode: crate::query::df_graph::nfa::PathMode::Trail,
+            qpp_steps: None,
+            qpp_inner_source: None,
+        };
+        assert!(traverse.contains_writes());
+        assert!(!LogicalPlan::Empty.contains_writes());
     }
 }

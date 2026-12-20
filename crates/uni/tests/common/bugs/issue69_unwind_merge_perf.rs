@@ -104,9 +104,12 @@ async fn merge_intrabatch_duplicate_key_accumulates_two() -> Result<()> {
         .await?;
     tx.commit().await?;
 
-    // Per-row RETURN reflects post-SET state: row 0 created (3), row 1 matched (8).
+    // Row 0 created the node (3), row 1 matched it (8). The RETURN after the
+    // MERGE sees the writes of every row, so both rows read 8: measured on
+    // Neo4j 5.26.26 and 2025.12.1 with this exact statement ("e1", 8 twice).
+    // This asserted 3 then 8 -- each row's own snapshot.
     assert_eq!(res.rows().len(), 2);
-    assert_eq!(res.rows()[0].get::<i64>("freq")?, 3);
+    assert_eq!(res.rows()[0].get::<i64>("freq")?, 8);
     assert_eq!(res.rows()[1].get::<i64>("freq")?, 8);
 
     assert_eq!(count_by_id(&db, "e1").await?, 1, "must not double-create");

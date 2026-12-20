@@ -50,9 +50,9 @@ async fn test_csv_import() -> anyhow::Result<()> {
             .unwrap(),
     );
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // 2. Prepare CSV files
     let person_csv = path.join("people.csv");
@@ -231,9 +231,9 @@ async fn test_parquet_import() -> anyhow::Result<()> {
             .unwrap(),
     );
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // 2. Create Parquet file with test data
     let person_parquet = path.join("people.parquet");

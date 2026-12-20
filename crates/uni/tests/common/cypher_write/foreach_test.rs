@@ -77,11 +77,8 @@ async fn count_n(db: &Uni) -> Result<i64> {
 
 /// The clause parses and its body runs once per item.
 ///
-/// Counted with `CREATE` rather than an accumulating `SET n.seen = n.seen + 1`
-/// deliberately: the latter cannot count iterations here, because a body's RHS
-/// read does not observe the previous iteration's write. See
-/// `a_read_modify_write_body_does_not_accumulate` below, which pins that
-/// separately instead of letting it silently weaken this assertion.
+/// Counted with `CREATE`; the accumulating form is
+/// `a_read_modify_write_body_accumulates` below.
 #[tokio::test]
 async fn foreach_runs_its_body_once_per_list_item() -> Result<()> {
     let db = fixture().await?;
@@ -110,42 +107,26 @@ async fn foreach_runs_its_body_once_per_list_item() -> Result<()> {
     Ok(())
 }
 
-/// A read-modify-write body does not observe earlier iterations' writes.
+/// A read-modify-write body observes earlier iterations' writes.
 ///
-/// `FOREACH (i IN [1,2,3] | SET n.seen = n.seen + 1)` leaves `seen = 1`, not 3.
-/// openCypher requires 3.
-///
-/// # Where the gap is
-///
-/// Not in `FOREACH`. `ForeachExec` keeps one scope per input row and rebinds
-/// only the iteration variable, and `execute_set_items_locked` does write the
-/// new value back into that scope (`binding.set_entity_property`) — instrumented
-/// and confirmed: the scope reads `seen = 1` going into the second item. But
-/// the RHS is evaluated by `evaluate_expr(value, row, prop_manager, params,
-/// ctx)`, which resolves `n.seen` through the property manager rather than the
-/// scope binding, and `tx_l0` — the transaction's L0 overlay holding the
-/// pending write — is threaded into the *write* path only. So every iteration
-/// reads the committed `seen = 0` and computes 1.
-///
-/// `FOREACH` is simply the first clause that re-executes a `SET` against the
-/// same row inside one statement, which is why nothing surfaced this before.
-///
-/// Asserted at the value actually produced, so the day the read path learns
-/// about `tx_l0` this test fails and says so, rather than passing quietly at
-/// either value.
+/// `FOREACH (i IN [1,2,3] | SET n.seen = n.seen + 1)` leaves `seen = 3`, as
+/// openCypher requires. It left 1: the RHS read `n.seen` from the row's flat
+/// `n.seen` column, which the SET did not update (it updated the binding
+/// only). `Executor::execute_foreach_body` now re-syncs the flat columns from
+/// the binding after every body clause. This replaces the known-gap test that
+/// pinned 1, as that test asked.
 #[tokio::test]
-async fn a_read_modify_write_body_does_not_accumulate() -> Result<()> {
+async fn a_read_modify_write_body_accumulates() -> Result<()> {
     let db = fixture().await?;
     let session = db.session();
     let tx = session.tx().await?;
     tx.execute("MATCH (n:N {name: 'a'}) FOREACH (i IN [1, 2, 3] | SET n.seen = n.seen + 1)")
         .await?;
     tx.commit().await?;
-
-    let got = seen(&db, "a").await?;
     assert_eq!(
-        got, 1,
-        "known gap: a FOREACH body's RHS reads through the property manager          without the transaction's L0 overlay, so all three iterations read          seen = 0. openCypher requires 3. If this now reports 3 the read path          has been fixed — delete this test and restore the accumulating          assertion in foreach_runs_its_body_once_per_list_item."
+        seen(&db, "a").await?,
+        3,
+        "each iteration sees the previous one's write"
     );
     Ok(())
 }
@@ -259,17 +240,18 @@ async fn a_read_clause_in_the_body_is_rejected() -> Result<()> {
 /// operator, not merely the logical plan.
 ///
 /// `profile()` executes, so this runs the mutation too — hence the throwaway
-/// in-memory database, per the note in `plan_shape/mod.rs`.
+/// in-memory database, per the note in `plan_shape/mod.rs`. Profiled through a
+/// transaction: `Session::query` is read-only and refuses the FOREACH write
+/// (it used to run it, RFC 2026-12-19 class K2).
 #[tokio::test]
 async fn the_foreach_clause_plans_the_foreach_operator() -> Result<()> {
     let db = fixture().await?;
     let session = db.session();
-    crate::plan_shape::assert_plan_uses(
-        &session,
-        "MATCH (n:N {name: 'a'}) FOREACH (i IN [1] | SET n.seen = 1)",
-        "ForeachExec",
-    )
-    .await;
+    let tx = session.tx().await?;
+    let query = "MATCH (n:N {name: 'a'}) FOREACH (i IN [1] | SET n.seen = 1)";
+    let ops = crate::plan_shape::tx_plan_ops(&tx, query).await;
+    tx.rollback();
+    uni_query::plan_shape::assert_uses(&ops, "ForeachExec", query);
     Ok(())
 }
 

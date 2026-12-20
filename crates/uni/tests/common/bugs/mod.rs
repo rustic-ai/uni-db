@@ -20,6 +20,7 @@ pub mod bytes_maps_projection;
 pub mod bytes_pipeline;
 pub mod collect_plan_vars_join_recovery;
 pub mod deleted_vertex_label_resurrection;
+pub mod distinct_order_by_spill;
 pub mod graph_projection_tx_visibility;
 pub mod issue115_storage_path_contract;
 pub mod issue116_composite_key_flush;
@@ -53,6 +54,7 @@ pub mod issue_68_type_mismatch;
 pub mod issue_93_bytes_round_trip;
 pub mod locy_is_not_complement_recursion;
 pub mod multivector_search_filter;
+pub mod order_by_memory_limit;
 pub mod pattern_exists_unbound_param;
 pub mod relationship_uniqueness_invariant;
 pub mod repro_233_periodic_cancel_durability;
@@ -260,3 +262,17 @@ pub mod issue_366_catalog_draft;
 pub mod issue_366_rejected_commit_resurrected;
 // #366 class probes: fork WAL ghost and L0 merge after the WAL commit point.
 pub mod issue_366_class_probes;
+// K3 (#362-#365 class): planners and executors built from scratch lose configuration.
+pub mod issue_362_365_k3_probes;
+// #365: PROFILE's embedded EXPLAIN reads the same cardinality cache as EXPLAIN.
+pub mod issue_365_profile_cardinality;
+// K2 (#362-#365 class): read-only FOREACH, FOREACH-body MERGE, CALL {} write cache.
+pub mod issue_362_365_k2_probes;
+// #362: EXPLAIN index usage through DISTINCT / mutations / UNWIND.
+pub mod issue_362_explain_index_usage;
+// #367: keyed MERGE without ON MATCH reads unflushed props twice.
+pub mod issue_367_keyed_merge_double_read;
+// SET item visibility within and across clauses, pinned to Neo4j 5.26 / 2025.12.
+pub mod set_item_visibility_neo4j;
+// Writes across a per-row (apply) boundary: correlated CALL and its class.
+pub mod apply_write_visibility;

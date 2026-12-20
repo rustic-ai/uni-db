@@ -14,8 +14,8 @@
 //! # Quick Start
 //!
 //! ```rust,ignore
-//! let executor = Executor::new(storage);
-//! let planner = QueryPlanner::new(schema);
+//! let executor = Executor::root(storage);
+//! let planner = PlannerEnv::detached(schema).planner();
 //! let plan = planner.plan(cypher_ast)?;
 //! let result = executor.execute_plan(plan, &params).await?;
 //! ```
@@ -50,8 +50,9 @@ pub use query::df_udfs_plugin::{
     scoped_with_session_plugin_registry,
 };
 pub use query::planner::{
-    CostEstimates, ExplainOutput, ForkIndexLookup, FusionKind, IndexUsage, LogicalPlan,
-    QueryPlanner, fuse_create_set, resolve_traversal_endpoints, rewrite_for_fork_fusion,
+    CostEstimates, CountExpr, ExplainOutput, ForkIndexLookup, FusionKind, IndexUsage, LogicalPlan,
+    ParamBinding, PlannerEnv, QueryPlanner, fuse_create_set, resolve_traversal_endpoints,
+    rewrite_for_fork_fusion,
 };
 pub use types::{
     Edge, ExecuteResult, FromValue, Node, Path, QueryCursor, QueryMetrics, QueryResult,
@@ -169,103 +170,88 @@ pub fn is_admin_statement(
     .is_ok()
 }
 
-/// Calls `f` with the name of every procedure `query` calls, at the depths
-/// [`check_read_only`] visits.
+/// Calls `f` with the name of every procedure `query` calls, at any depth:
+/// `CALL { … }` bodies, `UNION` arms, `EXPLAIN`, time travel, `FOREACH`
+/// bodies and expression subqueries (`EXISTS`, `COUNT`, `COLLECT`).
 fn for_each_procedure(query: &CypherQuery, f: &mut dyn FnMut(&str)) {
-    use uni_cypher::ast::{CallKind, Clause, Query};
-    match query {
-        Query::Single(stmt) => {
-            for clause in &stmt.clauses {
-                if let Clause::Call(call) = clause {
-                    match &call.kind {
-                        CallKind::Subquery(inner) => for_each_procedure(inner, f),
-                        CallKind::Procedure { procedure, .. } => f(procedure),
-                    }
-                }
-            }
-        }
-        Query::Union { left, right, .. } => {
-            for_each_procedure(left, f);
-            for_each_procedure(right, f);
-        }
-        Query::Explain(inner) => for_each_procedure(inner, f),
-        Query::TimeTravel { query, .. } => for_each_procedure(query, f),
-        Query::Schema(_) => {}
+    use uni_cypher::ast::{CallKind, Clause};
+    use uni_cypher::visit::{Visitor, walk_clause};
+
+    struct Procedures<'a> {
+        f: &'a mut dyn FnMut(&str),
     }
+    impl Visitor for Procedures<'_> {
+        fn visit_clause(&mut self, clause: &Clause) {
+            if let Clause::Call(call) = clause
+                && let CallKind::Procedure { procedure, .. } = &call.kind
+            {
+                (self.f)(procedure);
+            }
+            walk_clause(self, clause);
+        }
+    }
+    Procedures { f }.visit_query(query);
 }
 
 /// The read-only walk behind [`validate_read_only_with`], classifying each
 /// procedure by `is_write_procedure` alone.
+///
+/// Built on [`uni_cypher::visit`], so it reaches every clause at any depth: a
+/// `FOREACH` body, a `CALL { … }` body, a `UNION` arm and the body of an
+/// expression subquery. It used to match the top-level clauses and end in
+/// `_ => {}`, which let `FOREACH (… | SET …)` through `Session::query` and
+/// authorized it under `"read"`.
 fn check_read_only(
     query: &CypherQuery,
     is_write_procedure: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
-    use uni_cypher::ast::{CallKind, Clause, Query, Statement};
+    use uni_cypher::ast::{CallKind, Clause, SchemaCommand};
+    use uni_cypher::visit::{Visitor, walk_clause};
 
-    fn check_statement(
-        stmt: &Statement,
-        is_write_procedure: &dyn Fn(&str) -> bool,
-    ) -> Result<(), String> {
-        for clause in &stmt.clauses {
-            match clause {
-                Clause::Create(_)
-                | Clause::Merge(_)
-                | Clause::Delete(_)
-                | Clause::Set(_)
-                | Clause::Remove(_) => {
-                    return Err(
-                        "Write clauses (CREATE, MERGE, DELETE, SET, REMOVE) are not allowed \
-                         in a read-only context"
-                            .to_string(),
-                    );
-                }
-                Clause::Call(call) => match &call.kind {
-                    // A subquery can itself contain writes; the planner fully
-                    // supports them, so the validator must recurse to match.
-                    CallKind::Subquery(inner) => check_query(inner, is_write_procedure)?,
-                    CallKind::Procedure { procedure, .. } => {
-                        if is_write_procedure(procedure) {
-                            return Err(format!(
-                                "Write procedure CALL {procedure}(...) is not allowed \
-                                 in a read-only context"
-                            ));
-                        }
-                    }
-                },
-                _ => {}
-            }
-        }
-        Ok(())
+    struct ReadOnly<'a> {
+        is_write_procedure: &'a dyn Fn(&str) -> bool,
+        error: Option<String>,
     }
-
-    fn check_query(q: &Query, is_write_procedure: &dyn Fn(&str) -> bool) -> Result<(), String> {
-        match q {
-            Query::Single(stmt) => check_statement(stmt, is_write_procedure),
-            Query::Union { left, right, .. } => {
-                check_query(left, is_write_procedure)?;
-                check_query(right, is_write_procedure)
+    impl Visitor for ReadOnly<'_> {
+        fn visit_clause(&mut self, clause: &Clause) {
+            if self.error.is_some() {
+                return;
             }
-            Query::Explain(inner) => check_query(inner, is_write_procedure),
-            Query::TimeTravel { query, .. } => check_query(query, is_write_procedure),
-            Query::Schema(cmd) => {
-                use uni_cypher::ast::SchemaCommand;
-                match cmd.as_ref() {
-                    // Read-only schema commands are allowed
-                    SchemaCommand::ShowConstraints(_)
-                    | SchemaCommand::ShowIndexes(_)
-                    | SchemaCommand::ShowDatabase
-                    | SchemaCommand::ShowConfig
-                    | SchemaCommand::ShowStatistics => Ok(()),
-                    // All other schema commands mutate state
-                    _ => Err(
-                        "Mutating schema commands are not allowed in read-only context".to_string(),
-                    ),
-                }
+            if clause.is_write() {
+                self.error = Some(
+                    "Write clauses (CREATE, MERGE, DELETE, SET, REMOVE, FOREACH) are not \
+                     allowed in a read-only context"
+                        .to_string(),
+                );
+                return;
+            }
+            if let Clause::Call(call) = clause
+                && let CallKind::Procedure { procedure, .. } = &call.kind
+                && (self.is_write_procedure)(procedure)
+            {
+                self.error = Some(format!(
+                    "Write procedure CALL {procedure}(...) is not allowed in a read-only context"
+                ));
+                return;
+            }
+            walk_clause(self, clause);
+        }
+
+        fn visit_schema_command(&mut self, command: &SchemaCommand) {
+            if self.error.is_none() && !command.is_read_only() {
+                self.error = Some(
+                    "Mutating schema commands are not allowed in read-only context".to_string(),
+                );
             }
         }
     }
 
-    check_query(query, is_write_procedure)
+    let mut check = ReadOnly {
+        is_write_procedure,
+        error: None,
+    };
+    check.visit_query(query);
+    check.error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -326,5 +312,33 @@ mod read_only_oracle_tests {
         // A registered DBMS procedure is administrative too.
         let reg = |n: &str| (n == "my.admin").then_some(ProcedureMode::Dbms);
         assert!(is_admin_statement(&parse("CALL my.admin()"), &reg));
+    }
+
+    /// A write reached through any context is a write (RFC 2026-12-19, K2):
+    /// the walk used to look at top-level clauses only, so a `FOREACH` body
+    /// passed as a read.
+    #[test]
+    fn writes_in_every_context_are_not_read_only() {
+        for cypher in [
+            "MATCH (n) FOREACH (x IN [1] | SET n.p = x)",
+            "FOREACH (x IN [1, 1] | MERGE (:N {k: x}))",
+            "MATCH (n) FOREACH (x IN [1] | FOREACH (y IN [2] | REMOVE n.p))",
+            "MATCH (n) WHERE EXISTS { MATCH (n) CALL { CREATE (:X) } } RETURN n",
+            "CALL { MATCH (n) FOREACH (x IN [1] | DETACH DELETE n) } RETURN 1",
+        ] {
+            assert!(validate_read_only(&parse(cypher)).is_err(), "{cypher}");
+        }
+    }
+
+    /// A write procedure is found inside an expression subquery too, and its
+    /// mode is counted by `strongest_procedure_mode`.
+    #[test]
+    fn procedures_inside_expression_subqueries_are_classified() {
+        let q = parse("MATCH (n) WHERE EXISTS { CALL uni.admin.snapshot.restore('s') } RETURN n");
+        assert!(validate_read_only(&q).is_err());
+        assert_eq!(
+            strongest_procedure_mode(&q, &|_| None),
+            Some(ProcedureMode::Dbms)
+        );
     }
 }

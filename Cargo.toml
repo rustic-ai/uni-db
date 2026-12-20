@@ -100,6 +100,17 @@ documentation = "https://rustic-ai.github.io/uni-db"
 keywords = ["graph", "database", "cypher", "vector", "embedded"]
 categories = ["database", "data-structures"]
 
+# Workspace lint defaults. Crates opt in with `[lints] workspace = true`.
+#
+# `wildcard_enum_match_arm` is allowed here, as clippy allows it by default,
+# so that the per-function `#[deny(clippy::wildcard_enum_match_arm)]` on the
+# matches that must stay exhaustive stands out (RFC 2026-12-19 section 5.1):
+# `LogicalPlan::children` / `children_mut`, `uni_cypher::visit::walk_*`,
+# `Clause::is_write` and the like. A new `LogicalPlan` or `Clause` variant then
+# fails to compile until each of those decides how to handle it.
+[workspace.lints.clippy]
+wildcard_enum_match_arm = "allow"
+
 [workspace.dependencies]
 uni-common = { path = "crates/uni-common", version = "6.0.0" }
 uni-store = { path = "crates/uni-store", version = "6.0.0" }

@@ -47,8 +47,8 @@ async fn test_cypher_remove() -> anyhow::Result<()> {
     );
 
     let prop_manager = PropertyManager::new(storage.clone(), storage.schema_manager_arc(), 1024);
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema);
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
     let params = HashMap::new();
 
     // 2. Create data

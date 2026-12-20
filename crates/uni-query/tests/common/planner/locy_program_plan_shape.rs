@@ -61,7 +61,7 @@ async fn planner(path: &std::path::Path) -> (HybridPhysicalPlanner, u16) {
             storage,
             l0,
             property_manager,
-            schema,
+            Arc::new(uni_query::PlannerEnv::detached(schema)),
             HashMap::new(),
         ),
         label_id,

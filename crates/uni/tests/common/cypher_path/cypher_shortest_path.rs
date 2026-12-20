@@ -96,9 +96,9 @@ async fn test_shortest_path_match() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // 3. Test shortestPath((a)-[*]->(b))
     let cypher = "MATCH (a:Node {name: 'A'}), (b:Node {name: 'D'}) MATCH p = shortestPath((a)-[:LINK*]->(b)) RETURN length(p) as len";
@@ -208,9 +208,9 @@ async fn test_all_shortest_paths_diamond() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // allShortestPaths should return 2 paths (A->B->D and A->C->D)
     let cypher = "MATCH (a:Node {name: 'A'}), (d:Node {name: 'D'}) \
@@ -316,9 +316,9 @@ async fn test_all_shortest_paths_only_shortest() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // allShortestPaths should return only the direct A->C path (length 1)
     let cypher = "MATCH (a:Node {name: 'A'}), (c:Node {name: 'C'}) \
@@ -380,9 +380,9 @@ async fn test_all_shortest_paths_no_path() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     let cypher = "MATCH (a:Node {name: 'A'}), (b:Node {name: 'B'}) \
                   MATCH p = allShortestPaths((a)-[:LINK*]->(b)) \
@@ -455,9 +455,9 @@ async fn test_all_shortest_paths_same_node() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     let cypher = "MATCH (a:Node {name: 'A'}) \
                   MATCH p = allShortestPaths((a)-[:LINK*0..]->(a)) \

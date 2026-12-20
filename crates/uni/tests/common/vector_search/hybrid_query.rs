@@ -242,10 +242,10 @@ async fn test_hybrid_vector_graph_query() -> anyhow::Result<()> {
 
     let query = uni_cypher::parse(query_sql)?;
 
-    let planner = QueryPlanner::new(schema_manager.schema_arc());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema_arc()).planner();
     let plan = planner.plan(query)?;
 
-    let executor = Executor::new(storage.clone());
+    let executor = Executor::root(storage.clone());
     let results = executor
         .execute(plan, &prop_manager, &std::collections::HashMap::new())
         .await?;

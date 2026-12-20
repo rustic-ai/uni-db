@@ -133,11 +133,19 @@ fn add_properties(
 
 /// The `(entity, property)` pairs `prepare_declaration` widened for
 /// `properties`, for [`uni_common::core::schema::SchemaChangeSet::ensure_widened`].
+///
+/// Collected, not a lazy iterator: the pairs are moved into the `transact`
+/// future, and an iterator adapter's closure there makes the future's type
+/// depend on a closure over borrowed lifetimes, which fails the higher-ranked
+/// `Send` check where it is spawned ("FnOnce is not general enough").
 fn widened_pairs<'a>(
     name: &'a str,
     properties: &'a HashMap<String, PropertyConfig>,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
-    properties.keys().map(move |prop| (name, prop.as_str()))
+) -> Vec<(&'a str, &'a str)> {
+    properties
+        .keys()
+        .map(move |prop| (name, prop.as_str()))
+        .collect()
 }
 
 /// The storage half of declaring `properties` on `name`, before the catalog

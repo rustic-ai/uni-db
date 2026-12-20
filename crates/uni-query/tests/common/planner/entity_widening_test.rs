@@ -55,7 +55,7 @@ async fn planner() -> QueryPlanner {
     sm.add_edge_type("WORKS_AT", vec!["Person".into()], vec!["Company".into()])
         .unwrap();
 
-    QueryPlanner::new(sm.schema())
+    uni_query::PlannerEnv::detached(sm.schema()).planner()
 }
 
 /// Mirrors `WITH_PASSTHROUGH_SENTINEL`, which is `pub(crate)` and so cannot be

@@ -392,6 +392,7 @@ pub(crate) fn trigger_host(
             l0_ctx,
             0,
         )
-        .with_writer(Arc::clone(writer)),
+        .with_writer(Arc::clone(writer))
+        .with_parent_executor(inner.background_executor()),
     )
 }
