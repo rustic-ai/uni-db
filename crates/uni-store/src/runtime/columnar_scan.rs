@@ -489,15 +489,7 @@ pub fn build_property_column_static(
             for vid in vids {
                 let bytes = get_property_value(vid, props_map, prop_name)
                     .filter(|v| !v.is_null())
-                    .and_then(|v| {
-                        if let Some(s) = v.as_str() {
-                            serde_json::from_str::<uni_crdt::Crdt>(s).ok()
-                        } else {
-                            let json_val: serde_json::Value = v.into();
-                            serde_json::from_value::<uni_crdt::Crdt>(json_val).ok()
-                        }
-                    })
-                    .and_then(|crdt| crdt.to_msgpack().ok());
+                    .and_then(|v| crate::storage::arrow_convert::crdt_value_to_msgpack(&v));
                 match bytes {
                     Some(b) => builder.append_value(&b),
                     None => builder.append_null(),

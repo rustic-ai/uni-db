@@ -14,7 +14,7 @@ use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::scalar::ScalarValue;
 use futures::Stream;
@@ -25,6 +25,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use uni_locy::SemiringKind;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::locy::{FoldContext, FoldSemiring, LocyAggregate};
 
 /// Plugin-aware resolution of an aggregate name to a [`uni_plugin::traits::locy::LocyAggregate`].
@@ -369,8 +370,8 @@ impl ExecutionPlan for FoldExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let fold_bindings = self.fold_bindings.clone();
         let strict = self.strict_probability_domain;
@@ -514,11 +515,10 @@ impl ExecutionPlan for FoldExec {
             RecordBatch::try_new(output_schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(FoldStream {
+        Ok(meter.output(Box::pin(FoldStream {
             state: FoldStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -625,19 +625,15 @@ enum FoldStreamState {
 struct FoldStream {
     state: FoldStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for FoldStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             FoldStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = FoldStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

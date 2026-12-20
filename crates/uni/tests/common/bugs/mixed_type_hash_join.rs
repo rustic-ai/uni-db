@@ -465,7 +465,7 @@ async fn unwind_match_by_string_uid_load_stays_linear() -> Result<()> {
             ("loader", &profile.runtime_stats),
             ("string list", &list_profile.runtime_stats),
         ] {
-            let ops: Vec<(String, usize)> = stats
+            let ops: Vec<(String, Option<usize>)> = stats
                 .iter()
                 .map(|o| (o.operator.clone(), o.actual_rows))
                 .collect();
@@ -473,7 +473,8 @@ async fn unwind_match_by_string_uid_load_stays_linear() -> Result<()> {
                 !ops.iter().any(|(o, _)| o.contains("CrossJoinExec")),
                 "{what} N={n}: cross join planned: {ops:?}"
             );
-            let max = ops.iter().map(|(_, r)| *r).max().unwrap_or(0);
+            // An operator that never ran (or has no row metric) held nothing.
+            let max = ops.iter().filter_map(|(_, r)| *r).max().unwrap_or(0);
             assert!(
                 max <= 2 * n,
                 "{what} N={n}: an operator held {max} rows (> 2N): {ops:?}"

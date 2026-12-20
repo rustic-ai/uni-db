@@ -23,13 +23,14 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 /// Execution plan that binds a zero-length path for single-node patterns.
 ///
 /// For patterns like `p = (a)`, this creates a Path struct with one node
@@ -146,17 +147,16 @@ impl ExecutionPlan for BindZeroLengthPathExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
-        Ok(Box::pin(BindZeroLengthPathStream {
+        Ok(meter.output(Box::pin(BindZeroLengthPathStream {
             input: input_stream,
             node_variable: self.node_variable.clone(),
             schema: self.schema.clone(),
             graph_ctx: self.graph_ctx.clone(),
-            metrics,
             pending: None,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -183,9 +183,6 @@ struct BindZeroLengthPathStream {
 
     /// Graph context for lookups.
     graph_ctx: Arc<GraphExecutionContext>,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// In-flight property pre-fetch for the batch being materialized.
     ///
@@ -289,11 +286,7 @@ impl Stream for BindZeroLengthPathStream {
             if let Some((mut fut, batch)) = self.pending.take() {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(cache)) => {
-                        let _timer = self.metrics.elapsed_compute().timer();
                         let result = self.process_batch(batch, Some(&cache));
-                        if let Ok(ref b) = result {
-                            self.metrics.record_output(b.num_rows());
-                        }
                         return Poll::Ready(Some(result));
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),

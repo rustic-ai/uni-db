@@ -269,6 +269,7 @@ fields as Rust (including `None`) and reject unknown provider-specific keys.
 | `ssi_enabled` | `bool` |
 | `ec_flush_interval` | seconds or `timedelta` |
 | `ec_flush_threshold` | non-negative `int` |
+| `crdt_decode_mode` | `"strict"` (default) or `"lenient"`: how reads treat a stored CRDT that fails validation (typed error, or quarantine: logged and returned unchanged) |
 
 Nested dictionaries accept only the following fields, merging fields individually:
 
@@ -1588,11 +1589,13 @@ if result:
 | `.vector_index_scans` | `int` | Vector searches that consulted a vector index |
 | `.fts_index_scans` | `int` | Full-text searches that consulted an inverted index |
 | `.searches_reported` | `int` | Vector/FTS searches that reported stats (denominator for the two above) |
-| `.subquery_executions` | `int` | Sub-plan executions by per-row fallbacks (a correlated pattern comprehension runs once per outer row) |
+| `.subquery_executions` | `int` | Sub-plan executions per outer row: a correlated `EXISTS {}` / `COUNT {}` / `COLLECT {}` / `CALL {}` evaluated per row, or a correlated pattern comprehension; 0 for a subquery planned as a join |
 | `.physical_plans` | `int` | Physical plans built: one for the query plus one per execution-time sub-plan |
 | `.physical_plan_time_ms` | `float` | Time building those plans; part of `exec_time_ms`, distinct from `plan_time_ms` |
 | `.shortest_path_searches` | `int` | BFS searches started by `shortestPath`/`allShortestPaths`, one per distinct source |
 | `.shortest_path_adjacency_reads` | `int` | Per-vertex adjacency lookups by `shortestPath`/`allShortestPaths`; bounded by the vertices searched, not the paths emitted |
+| `.rewrites_declined` | `int` | Optimizer rewrites the planner tried and declined (EXPLAIN lists the reasons) |
+| `.rewrites_declined_by_reason` | `dict[str, int]` | `rewrites_declined` by reason code, e.g. `decorrelate.correlated_predicate` |
 
 A counter that grows with the data where it should not is the signal these
 exist for: `physical_plans` growing with the row count is a re-plan per row,
@@ -1711,7 +1714,7 @@ Analyze query execution plans without (or with) running the query.
 explain = session.query_with("MATCH (n:Person) RETURN n").explain()
 
 print(explain.plan_text)       # Human-readable plan
-print(explain.warnings)        # Planner warnings
+print(explain.warnings)        # Declined rewrites, filters no index serves, unavailable indexes
 print(explain.cost_estimates)  # Estimated rows and cost
 print(explain.index_usage)     # Index usage details
 print(explain.suggestions)     # Index suggestions
@@ -1731,6 +1734,7 @@ print(profile.operators)   # Per-operator statistics
 # total_time_ms; physical planning (including execution-time sub-plans) is.
 print(profile.logical_planning_ms, profile.physical_planning_ms)
 print(profile.physical_plans)  # 1 + one per execution-time sub-plan
+print(profile.warnings)  # EXPLAIN's warnings plus rewrites declined at physical planning
 ```
 
 ### Locy EXPLAIN

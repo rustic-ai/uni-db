@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 # dependency direction is uni-crdt → uni-plugin so the framework
 # remains the lowest layer; uni-plugin-builtin sits above both.
 uni-plugin = { workspace = true }
+# `CrdtDecodeMode` lives in uni-common so `UniConfig` can carry it.
+uni-common = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.11"

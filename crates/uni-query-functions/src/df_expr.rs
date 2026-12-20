@@ -2460,6 +2460,9 @@ fn translate_btic_function(
         .strip_prefix("BTIC.")
         .map(|rest| format!("BTIC_{rest}"));
     let lookup_upper = canonical_upper.as_deref().unwrap_or(name_upper);
+    if lookup_upper == "CRDT_VALUES" {
+        return Some(Ok(dummy_udf_expr("crdt_values", df_args.to_vec())));
+    }
     if crate::expr_eval::is_btic_function(lookup_upper) {
         // The registered UDF names are lowercase underscore (`btic_contains`).
         let canonical_name = name

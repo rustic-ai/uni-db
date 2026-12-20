@@ -112,6 +112,23 @@ class TestAsyncExplainProfile:
             assert "actual_rows" in op
             assert "time_ms" in op
 
+    @pytest.mark.asyncio
+    async def test_profile_unmeasured_is_none(self, db_with_data):
+        """An unmeasured figure is None, never a zero (#363/#364)."""
+        db, session = db_with_data
+        results, profile = await session.query_with(
+            "MATCH (n:Person) RETURN n.name AS name ORDER BY name"
+        ).profile()
+        assert len(results) == 3
+        operators = list(profile.operators)
+        for op in operators:
+            assert isinstance(op["actual_rows"], int), op
+            assert op["time_ms"] is None or isinstance(op["time_ms"], float), op
+        sorts = [op for op in operators if op["operator"] == "SortExec"]
+        assert sorts, operators
+        assert sorts[0]["actual_rows"] == 3
+        assert sorts[0]["time_ms"] is None
+
 
 class TestAsyncQueryWithParameters:
     """Tests for async parameterized queries."""

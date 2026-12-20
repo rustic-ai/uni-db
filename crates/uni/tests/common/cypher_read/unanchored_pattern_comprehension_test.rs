@@ -429,9 +429,13 @@ async fn a_subquery_in_the_body_still_takes_the_per_row_path() {
         )
         .await
         .unwrap();
+    // `subquery_executions` counts every per-row execution: the comprehension
+    // once per outer row, and the uncorrelated `EXISTS` in its body once per
+    // execution of that body (one `(a, b)` pair each). Hoisting the
+    // comprehension would make both counts 1.
     assert_eq!(
         r.metrics().subquery_executions,
-        r.rows().len() as u64,
+        2 * r.rows().len() as u64,
         "a body containing a subquery must not be hoisted on a guess"
     );
     // The `EXISTS` holds, so the one matching pair contributes `a.name`. An

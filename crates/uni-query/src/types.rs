@@ -115,7 +115,12 @@ pub struct QueryMetrics {
     /// wired — and this field is what separates those. Check it is nonzero
     /// whenever you rely on `index_scans` being zero.
     pub scans_reported: u64,
-    /// Sub-plan executions performed by per-row expression fallbacks.
+    /// Sub-plan executions performed per outer row.
+    ///
+    /// Every per-row subquery execution counts: an `EXISTS {}`, `COUNT {}` or
+    /// `COLLECT {}` evaluated per row, a correlated `CALL {}` per row it does
+    /// not serve from its cache, and the pattern-comprehension fallback. A
+    /// subquery planned as a join reads zero here.
     ///
     /// An unanchored pattern comprehension plans once and then executes per
     /// outer row. When its value does not depend on the outer row, every
@@ -173,6 +178,16 @@ pub struct QueryMetrics {
     /// the search records each hop's edge, so building the output reads no
     /// adjacency. Reported by the shortest-path operator only.
     pub shortest_path_adjacency_reads: u64,
+    /// Optimizer rewrites the planner tried and declined for this query.
+    ///
+    /// Each decline left a slower plan in place: a subquery evaluated per
+    /// outer row instead of joined, a filter over a cross join instead of a
+    /// hash join. Zero means no rewrite that was tried fell back.
+    pub rewrites_declined: u64,
+    /// [`Self::rewrites_declined`] by reason code (`rewrite.reason`, for
+    /// example `decorrelate.correlated_predicate`), the same codes
+    /// `EXPLAIN` lists among its warnings.
+    pub rewrites_declined_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 /// Single result row from a query.
@@ -446,6 +461,14 @@ impl QueryResult {
     pub fn set_counters(&mut self, counters: uni_store::CounterSnapshot) {
         self.metrics.apply_counters(&counters);
     }
+
+    /// Attach the per-reason breakdown of declined rewrites.
+    ///
+    /// Takes the shape `Executor::take_declined_reasons` returns.
+    #[doc(hidden)]
+    pub fn set_declined_reasons(&mut self, reasons: std::collections::BTreeMap<String, u64>) {
+        self.metrics.rewrites_declined_by_reason = reasons;
+    }
 }
 
 impl IntoIterator for QueryResult {
@@ -483,6 +506,7 @@ impl QueryMetrics {
         self.searches_reported = c.searches_reported;
         self.physical_plans = c.physical_plans;
         self.physical_plan_time = Duration::from_nanos(c.planning_nanos);
+        self.rewrites_declined = c.rewrites_declined;
         self.shortest_path_searches = c.shortest_path_searches;
         self.shortest_path_adjacency_reads = c.shortest_path_adjacency_reads;
     }

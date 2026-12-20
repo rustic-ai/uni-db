@@ -208,8 +208,9 @@ struct Run<'a> {
 }
 
 /// The error of the one seam that fails a commit already durable
-/// (`commit::abandon-after-commit-point`): its outcome is unknown.
-const AMBIGUOUS_ERR: &str = "after its commit point";
+/// (`commit::abandon-after-commit-point`): its outcome is unknown to the
+/// caller, but the child reads the state right after it (see `epoch`).
+const AMBIGUOUS_ERR: &str = super::child::AMBIGUOUS_COMMIT_ERR;
 
 /// Most outcome-unknown operations tracked at once before the set is capped.
 const MAX_MODELS: usize = 64;
@@ -589,8 +590,20 @@ impl Run<'_> {
                         // This seam fails a commit that is already durable: it
                         // stands for a caller that lost the outcome, so the
                         // outcome is unknown, not "no effect".
+                        //
+                        // The child read the state right after it, so the
+                        // candidates collapse to the one the engine shows
+                        // (or the step diverges). Keeping both outcomes of
+                        // every such step instead doubled the candidate set
+                        // per step; past `MAX_MODELS` the truncation dropped
+                        // the true state, and seed 0x6b277b9c (14 abandoned
+                        // commits in one epoch) reported an UNEXPLAINED
+                        // divergence the engine did not have.
                         if err.contains(AMBIGUOUS_ERR) {
                             self.ambiguous(other);
+                            if e.dump.is_some() || e.dump_err.is_some() {
+                                self.check(*step, e);
+                            }
                         }
                         if err.contains("injected")
                             && let Some(fp) = &self.return_armed

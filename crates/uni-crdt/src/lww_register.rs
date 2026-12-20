@@ -2,11 +2,20 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::CrdtMerge;
+use crate::validate::{CrdtInvariant, Validate};
 use serde::{Deserialize, Serialize};
 
 /// A Last-Writer-Wins (LWW) Register.
 ///
-/// Conflicts are resolved by keeping the value with the highest timestamp.
+/// States are ordered by `(timestamp, canonical bytes of the value)`; merge
+/// keeps the larger. A local [`set`](Self::set) always moves the register up
+/// that order: a write whose timestamp is not above the current one is
+/// stamped `current + 1` (a hybrid-logical-clock bump). Without the bump, a
+/// write at an equal timestamp could lose the byte tie-break to the state it
+/// replaced, so merging the replica with its own earlier snapshot undid the
+/// write.
+///
+/// A remote state still merges by `(timestamp, bytes)` with no bump.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LWWRegister<T: Clone> {
     value: T,
@@ -19,12 +28,21 @@ impl<T: Clone> LWWRegister<T> {
         Self { value, timestamp }
     }
 
-    /// Set a new value with a timestamp.
+    /// Writes `value` at `timestamp`, or at `current + 1` if that is later.
+    ///
+    /// A local write always wins over the state it replaces. When `timestamp`
+    /// is at or below the current timestamp the write is stamped
+    /// `current + 1`, so [`timestamp`](Self::timestamp) may read back larger
+    /// than the value passed. At `i64::MAX` the timestamp cannot advance; the
+    /// write keeps `i64::MAX` and an equal-timestamp concurrent write is
+    /// ordered by value bytes.
     pub fn set(&mut self, value: T, timestamp: i64) {
-        if timestamp >= self.timestamp {
-            self.value = value;
-            self.timestamp = timestamp;
-        }
+        self.value = value;
+        self.timestamp = if timestamp > self.timestamp {
+            timestamp
+        } else {
+            self.timestamp.saturating_add(1)
+        };
     }
 
     /// Get the current value.
@@ -35,6 +53,13 @@ impl<T: Clone> LWWRegister<T> {
     /// Get the current timestamp.
     pub fn timestamp(&self) -> i64 {
         self.timestamp
+    }
+}
+
+impl<T: Clone> Validate for LWWRegister<T> {
+    /// Every `(value, timestamp)` pair is a valid state.
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        Ok(())
     }
 }
 
@@ -92,8 +117,10 @@ mod tests {
         assert_eq!(reg.get(), "newer");
         assert_eq!(reg.timestamp(), 110);
 
+        // A local write at an older timestamp still wins, stamped current + 1.
         reg.set("older".to_string(), 105);
-        assert_eq!(reg.get(), "newer"); // remains "newer"
+        assert_eq!(reg.get(), "older");
+        assert_eq!(reg.timestamp(), 111);
     }
 
     #[test]

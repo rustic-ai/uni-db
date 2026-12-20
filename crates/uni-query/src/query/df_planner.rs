@@ -963,7 +963,8 @@ impl HybridPhysicalPlanner {
             | LogicalPlan::Remove { input, .. }
             | LogicalPlan::Delete { input, .. }
             | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::SubqueryCall { input, .. } => {
+            | LogicalPlan::SubqueryCall { input, .. }
+            | LogicalPlan::SubqueryJoin { input, .. } => {
                 self.collect_variable_labels(input, labels);
             }
             LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
@@ -1086,24 +1087,46 @@ impl HybridPhysicalPlanner {
         // (HashJoin, VidLookupJoin, etc.) so the scan-side filters
         // survive any downstream optimization bailout. See
         // `merge_unwind_in_filters` for the rationale.
-        let logical_rewritten = merge_unwind_in_filters(logical, &self.params);
+        let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
 
-        // Collect all properties needed anywhere in the plan tree
-        let mut all_properties = collect_properties_from_plan(&logical_rewritten);
-        // Resolve WITH-passthrough markers: narrow forwarded entities to the
-        // properties actually accessed downstream (issue #134 family).
-        apply_passthrough_reconciliation(&logical_rewritten, &mut all_properties);
-        // Record which UNWIND sources are dead so `plan_unwind` can stop
-        // carrying them past the operator that consumed them (#184).
-        crate::query::planner::mark_dead_unwind_sources(&logical_rewritten, &mut all_properties);
-        // `count(n)` needs to know a row exists, not what is in it (#184 family).
-        crate::query::planner::relax_count_only_entities(&logical_rewritten, &mut all_properties);
+        // Collect all properties needed anywhere in the plan tree. Resolves
+        // WITH-passthrough markers (issue #134 family), records which UNWIND
+        // sources are dead (#184), and relaxes count-only entities.
+        let all_properties = Self::properties_for(&logical_rewritten);
 
         // Delegate to internal planning with properties context
         let plan = self.plan_internal(&logical_rewritten, &all_properties)?;
-        let guarded = self.guard_deadlines(plan);
+        let finished = self.finish_physical(plan);
         self.count_physical_plan(started);
-        guarded
+        finished
+    }
+
+    /// The logical pre-pass that plans correlated subqueries as joins; see
+    /// [`crate::query::decorrelate`]. Its declines are recorded here.
+    fn decorrelate(&self, logical: &LogicalPlan) -> LogicalPlan {
+        crate::query::decorrelate::decorrelate(logical.clone(), &mut |d| self.record_decline(&d))
+    }
+
+    /// The passes over a finished physical plan: deadline checkpoints, then
+    /// fetch pushdown ([`crate::query::df_graph::fetch_pushdown`]), which must
+    /// see the guards so it can walk through them.
+    fn finish_physical(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let guarded = self.guard_deadlines(plan)?;
+        Ok(crate::query::df_graph::fetch_pushdown::push_fetch_down(
+            guarded,
+            self.sort_fetch_bound(),
+        ))
+    }
+
+    /// How large a fetch a sort may take under this query's memory pool and
+    /// batch size; see [`crate::query::df_graph::fetch_pushdown`].
+    fn sort_fetch_bound(&self) -> crate::query::df_graph::fetch_pushdown::SortFetchBound {
+        let ctx = self.session_ctx.read();
+        let batch_size = ctx.state_ref().read().config().batch_size();
+        crate::query::df_graph::fetch_pushdown::SortFetchBound::for_pool(
+            &ctx.runtime_env().memory_pool.memory_limit(),
+            batch_size,
+        )
     }
 
     /// Records one physical plan, and the time since `started`, in the query's
@@ -1144,7 +1167,7 @@ impl HybridPhysicalPlanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // Same pre-pass as `plan()` — see commentary there.
-        let logical_rewritten = merge_unwind_in_filters(logical, &self.params);
+        let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
         let mut all_properties = collect_properties_from_plan(&logical_rewritten);
         for (var, props) in extra_properties {
             all_properties.entry(var).or_default().extend(props);
@@ -1154,9 +1177,9 @@ impl HybridPhysicalPlanner {
         // `count(n)` needs to know a row exists, not what is in it (#184 family).
         crate::query::planner::relax_count_only_entities(&logical_rewritten, &mut all_properties);
         let plan = self.plan_internal(&logical_rewritten, &all_properties)?;
-        let guarded = self.guard_deadlines(plan);
+        let finished = self.finish_physical(plan);
         self.count_physical_plan(started);
-        guarded
+        finished
     }
 
     /// Wrap a plan with optional semantics.
@@ -1764,8 +1787,12 @@ impl HybridPhysicalPlanner {
                 yield_items,
             } => self.plan_procedure_call(procedure_name, arguments, yield_items, all_properties),
 
-            LogicalPlan::SubqueryCall { input, subquery } => {
-                self.plan_apply(input, subquery, None, all_properties)
+            LogicalPlan::SubqueryCall {
+                input, subquery, ..
+            } => self.plan_apply(input, subquery, None, all_properties),
+
+            LogicalPlan::SubqueryJoin { input, spec } => {
+                self.plan_subquery_join(input, spec, all_properties)
             }
 
             LogicalPlan::ExtIdLookup {
@@ -2023,15 +2050,7 @@ impl HybridPhysicalPlanner {
                 // Propagate aliases through Limit to reach Sort
                 let input_plan =
                     self.plan_internal_with_aliases(&input, all_properties, alias_map)?;
-                if let Some(offset) = skip.filter(|&s| s > 0) {
-                    use datafusion::physical_plan::limit::GlobalLimitExec;
-                    Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)))
-                } else {
-                    Ok(Arc::new(LocalLimitExec::new(
-                        input_plan,
-                        fetch.unwrap_or(usize::MAX),
-                    )))
-                }
+                Ok(Self::limit_exec(input_plan, skip, fetch))
             }
             // For all other nodes, fall through to normal planning
             _ => self.plan_internal(logical, all_properties),
@@ -2735,6 +2754,206 @@ impl HybridPhysicalPlanner {
             self.params.clone(),
             self.mutation_ctx.clone(),
         )))
+    }
+
+    /// Records a declined rewrite in the query's counters and the
+    /// process-wide metric.
+    fn record_decline(&self, decline: &crate::query::diagnostics::Decline) {
+        tracing::debug!(
+            target: "uni_query::rewrites",
+            code = decline.code,
+            detail = ?decline.detail,
+            "rewrite declined"
+        );
+        crate::query::diagnostics::emit_global_metric(decline);
+        if let Some(counters) = self.graph_ctx.counters() {
+            counters.add_rewrite_declined(decline.code);
+        }
+    }
+
+    /// Unwraps a rewrite: the applied plan, or `None` after recording the
+    /// decline.
+    fn accept<T>(&self, rewrite: crate::query::diagnostics::Rewrite<T>) -> Option<T> {
+        match rewrite {
+            crate::query::diagnostics::Rewrite::Applied(t) => Some(t),
+            crate::query::diagnostics::Rewrite::Declined(d) => {
+                self.record_decline(&d);
+                None
+            }
+        }
+    }
+
+    /// Plan a decorrelated subquery (`LogicalPlan::SubqueryJoin`).
+    ///
+    /// Builds `SubqueryJoinExec` over the planned input and the once-planned
+    /// body. When that cannot be built exactly — a key whose sides differ in
+    /// type, or a body the planner refuses — the decline is recorded and the
+    /// subquery is answered per row, as it was before the pass rewrote it.
+    fn plan_subquery_join(
+        &self,
+        input: &LogicalPlan,
+        spec: &crate::query::decorrelate::SubqueryJoinSpec,
+        all_properties: &HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use crate::query::decorrelate::SubqueryFallback;
+        let outer_plan = self.plan_internal(input, all_properties)?;
+        let rewrite = self.build_subquery_join(Arc::clone(&outer_plan), input, spec)?;
+        if let Some(plan) = self.accept(rewrite) {
+            return Ok(plan);
+        }
+        match &spec.fallback {
+            SubqueryFallback::Call(body) => self.plan_apply(input, body, None, all_properties),
+            SubqueryFallback::Expressions(exprs) => {
+                let schema = outer_plan.schema();
+                let ctx = self.translation_context_for_plan(input);
+                let session = self.session_ctx.read();
+                let state = session.state();
+                let compiler = self.expr_compiler(&state, Some(&ctx));
+                let mut projections: Vec<(
+                    Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                    String,
+                )> = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        (
+                            Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                f.name(),
+                                i,
+                            ))
+                                as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                            f.name().clone(),
+                        )
+                    })
+                    .collect();
+                for (column, expr) in exprs {
+                    projections.push((compiler.compile(expr, &schema)?, column.clone()));
+                }
+                Ok(Arc::new(ProjectionExec::try_new(projections, outer_plan)?))
+            }
+        }
+    }
+
+    /// The join half of [`Self::plan_subquery_join`].
+    fn build_subquery_join(
+        &self,
+        outer_plan: Arc<dyn ExecutionPlan>,
+        input: &LogicalPlan,
+        spec: &crate::query::decorrelate::SubqueryJoinSpec,
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
+        use crate::query::decorrelate::SubqueryForm;
+        use crate::query::df_graph::subquery_join::{JoinOutput, SubqueryJoinExec, exact_key_type};
+        use crate::query::diagnostics::{Decline, Rewrite};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+        let single = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            if plan.properties().output_partitioning().partition_count() > 1 {
+                Arc::new(CoalescePartitionsExec::new(plan))
+            } else {
+                plan
+            }
+        };
+
+        // The body, planned once, with no outer reference left in it.
+        let planner = self.graph_ctx.subquery_planner(&self.schema);
+        let body_logical = match planner.plan(spec.body.clone()) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return Ok(Rewrite::Declined(Decline::with_detail(
+                    "decorrelate.body_unplannable",
+                    e.to_string(),
+                )));
+            }
+        };
+        let body_logical = merge_unwind_in_filters(&body_logical, &self.params);
+        let body_properties = Self::properties_for(&body_logical);
+        let body_plan = match self.plan_internal(&body_logical, &body_properties) {
+            Ok(plan) => single(plan),
+            Err(e) => {
+                return Ok(Rewrite::Declined(Decline::with_detail(
+                    "decorrelate.body_unplannable",
+                    e.to_string(),
+                )));
+            }
+        };
+        let body_schema = body_plan.schema();
+        let outer_plan = single(outer_plan);
+        let outer_schema = outer_plan.schema();
+
+        let column = |name: &str| body_schema.index_of(name).ok();
+        let mut body_keys = Vec::with_capacity(spec.keys.len());
+        let mut outer_keys = Vec::with_capacity(spec.keys.len());
+        {
+            let ctx = self.translation_context_for_plan(input);
+            let session = self.session_ctx.read();
+            let state = session.state();
+            let compiler = self.expr_compiler(&state, Some(&ctx));
+            for key in &spec.keys {
+                let Some(b) = column(&key.body_column) else {
+                    return Ok(Rewrite::Declined(Decline::new(
+                        "decorrelate.body_unplannable",
+                    )));
+                };
+                let outer = match compiler.compile(&key.outer, &outer_schema) {
+                    Ok(expr) => expr,
+                    Err(e) => {
+                        return Ok(Rewrite::Declined(Decline::with_detail(
+                            "decorrelate.key_type",
+                            e.to_string(),
+                        )));
+                    }
+                };
+                let outer_type = outer.data_type(&outer_schema)?;
+                let body_type = body_schema.field(b).data_type();
+                if &outer_type != body_type || !exact_key_type(body_type) {
+                    return Ok(Rewrite::Declined(Decline::with_detail(
+                        "decorrelate.key_type",
+                        format!("{outer_type} = {body_type}"),
+                    )));
+                }
+                body_keys.push(b);
+                outer_keys.push(outer);
+            }
+        }
+        let mut outputs = Vec::with_capacity(spec.outputs.len());
+        for out in &spec.outputs {
+            let value = match &out.value_column {
+                Some(name) => match column(name) {
+                    Some(i) => Some(i),
+                    None => {
+                        return Ok(Rewrite::Declined(Decline::new(
+                            "decorrelate.body_unplannable",
+                        )));
+                    }
+                },
+                None => None,
+            };
+            outputs.push(JoinOutput {
+                column: out.column.clone(),
+                aggregate: out.aggregate,
+                value,
+            });
+        }
+        let form = match spec.form {
+            SubqueryForm::Exists => "EXISTS",
+            SubqueryForm::Count => "COUNT",
+            SubqueryForm::Collect => "COLLECT",
+            SubqueryForm::Call => "CALL",
+        };
+        Ok(Rewrite::Applied(Arc::new(SubqueryJoinExec::try_new(
+            outer_plan, body_plan, outer_keys, body_keys, outputs, form,
+        )?)))
+    }
+
+    /// Every property a logical plan reads, prepared the way [`Self::plan`]
+    /// prepares them.
+    fn properties_for(logical: &LogicalPlan) -> HashMap<String, HashSet<String>> {
+        let mut all_properties = collect_properties_from_plan(logical);
+        apply_passthrough_reconciliation(logical, &mut all_properties);
+        crate::query::planner::mark_dead_unwind_sources(logical, &mut all_properties);
+        crate::query::planner::relax_count_only_entities(logical, &mut all_properties);
+        all_properties
     }
 
     /// Plan an Apply (correlated subquery) or SubqueryCall.
@@ -4243,7 +4462,9 @@ impl HybridPhysicalPlanner {
 
     /// The traversal's source planned as an all-vertex scan restricted to the
     /// vertices with an edge of `edge_type_ids` along `direction`, when that
-    /// cannot change the traversal's rows; `None` when it can.
+    /// cannot change the traversal's rows; declined (`edge_source.*`) when it
+    /// can, and `None` when the input is not the traversal's own unfiltered
+    /// `ScanAll` (not a candidate).
     ///
     /// Restricting is sound exactly when the source is an unfiltered,
     /// non-optional `ScanAll` of `source_variable` and the traversal drops a
@@ -4264,7 +4485,7 @@ impl HybridPhysicalPlanner {
         is_variable_length: bool,
         optional: bool,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<Option<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>>> {
         let LogicalPlan::ScanAll {
             variable,
             filter: None,
@@ -4281,7 +4502,13 @@ impl HybridPhysicalPlanner {
                 .iter()
                 .any(|&t| uni_common::core::edge_type::is_virtual_edge_type(t))
         {
-            return Ok(None);
+            // Not the traversal's own source scan: not a candidate.
+            if variable != source_variable {
+                return Ok(None);
+            }
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("edge_source.traversal_shape"),
+            )));
         }
         self.plan_scan_all_restricted(
             variable,
@@ -4290,7 +4517,7 @@ impl HybridPhysicalPlanner {
             all_properties,
             Some((edge_type_ids, direction)),
         )
-        .map(Some)
+        .map(|plan| Some(crate::query::diagnostics::Rewrite::Applied(plan)))
     }
 
     /// Plan a graph traversal.
@@ -4322,15 +4549,18 @@ impl HybridPhysicalPlanner {
         qpp_inner_source: Option<&str>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let adj_direction = convert_direction(direction.clone());
-        let input_plan = match self.plan_edge_driven_source(
-            input,
-            source_variable,
-            edge_type_ids,
-            adj_direction,
-            is_variable_length,
-            optional,
-            all_properties,
-        )? {
+        let input_plan = match self
+            .plan_edge_driven_source(
+                input,
+                source_variable,
+                edge_type_ids,
+                adj_direction,
+                is_variable_length,
+                optional,
+                all_properties,
+            )?
+            .and_then(|rewrite| self.accept(rewrite))
+        {
             Some(plan) => plan,
             None => self.plan_internal(input, all_properties)?,
         };
@@ -5318,21 +5548,23 @@ impl HybridPhysicalPlanner {
         // OPTIONAL MATCH (LeftOuter/RightOuter HashJoin) when the predicate is
         // a pure equi-join — see try_plan_cross_join_as_hash_join for the
         // safety conditions.
-        if let Some(plan) =
+        if let Some(rewrite) =
             self.try_plan_exists_as_join(input, predicate, optional_variables, all_properties)?
+            && let Some(plan) = self.accept(rewrite)
         {
             return Ok(plan);
         }
-        if let LogicalPlan::CrossJoin { left, right } = input
-            && let Some(plan) = self.try_plan_cross_join_as_hash_join(
+        if let LogicalPlan::CrossJoin { left, right } = input {
+            let rewrite = self.try_plan_cross_join_as_hash_join(
                 left,
                 right,
                 predicate,
                 optional_variables,
                 all_properties,
-            )?
-        {
-            return Ok(plan);
+            )?;
+            if let Some(plan) = self.accept(rewrite) {
+                return Ok(plan);
+            }
         }
 
         // `ANY(x IN n.p WHERE x IN …)` and a `CONTAINS` on a JSON path stay
@@ -5428,8 +5660,9 @@ impl HybridPhysicalPlanner {
 
     /// Issue #53 optimization: try to convert Filter(CrossJoin(L, R), pred) into
     /// HashJoinExec when `pred` contains an equi-join condition across the two
-    /// sides. Returns `Ok(None)` (fall through to FilterExec) when the pattern
-    /// doesn't apply or when join key types can't be unified.
+    /// sides. Declines (and the caller falls through to `FilterExec`) when
+    /// the pattern doesn't apply or when join key types can't be unified; the
+    /// decline carries the reason (`hash_join.*`).
     ///
     /// Left/right-only conjuncts are pushed into a wrapper `Filter` over each
     /// subtree before planning, so nested CrossJoins re-trigger the same
@@ -5441,7 +5674,7 @@ impl HybridPhysicalPlanner {
         predicate: &Expr,
         optional_variables: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 
@@ -5450,7 +5683,9 @@ impl HybridPhysicalPlanner {
         let cls = classify_join_predicate(predicate, &left_vars, &right_vars);
 
         if cls.equi_pairs.is_empty() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("hash_join.no_equi_predicate"),
+            ));
         }
 
         // Determine join type from optional_variables.
@@ -5477,7 +5712,11 @@ impl HybridPhysicalPlanner {
             (true, true) => JoinType::Inner,
             (true, false) => JoinType::Left,
             (false, true) => JoinType::Right,
-            (false, false) => return Ok(None), // optional vars on both sides — bail
+            (false, false) => {
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("hash_join.optional_both_sides"),
+                ));
+            } // optional vars on both sides — bail
         };
 
         // For outer joins: only safe when the predicate is purely equi-joins
@@ -5485,7 +5724,9 @@ impl HybridPhysicalPlanner {
         if !matches!(join_type, JoinType::Inner)
             && (!cls.left_only.is_empty() || !cls.right_only.is_empty() || cls.residual.is_some())
         {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("hash_join.outer_non_equi"),
+            ));
         }
 
         // UNWIND IN-list scan pushdown (issue #54 part 3) is now handled
@@ -5584,7 +5825,9 @@ impl HybridPhysicalPlanner {
                 let r_phys = right_compiler.compile(r_expr, &right_schema)?;
                 let Some(key) = unify_join_key_types(l_phys, r_phys, &left_schema, &right_schema)
                 else {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("hash_join.key_types"),
+                    ));
                 };
                 if key.needs_recheck {
                     rechecks.push(Expr::BinaryOp {
@@ -5611,16 +5854,18 @@ impl HybridPhysicalPlanner {
         if matches!(join_type, JoinType::Inner | JoinType::Left)
             && cls.residual.is_none()
             && rechecks.is_empty()
-            && let Some(plan) = self.try_emit_vid_lookup_join(
+        {
+            let rewrite = self.try_emit_vid_lookup_join(
                 &cls.equi_pairs,
                 join_type,
                 &left_plan,
                 &right_plan,
                 &left_with_filter,
                 &right_with_filter,
-            )?
-        {
-            return Ok(Some(plan));
+            )?;
+            if let Some(plan) = self.accept(rewrite) {
+                return Ok(crate::query::diagnostics::Rewrite::Applied(plan));
+            }
         }
 
         // A7: sideways information passing. When one side is a scan joined on
@@ -5631,14 +5876,15 @@ impl HybridPhysicalPlanner {
         // INNER join can carry one (outer joins bailed earlier).
         let lookup = if matches!(join_type, JoinType::Inner | JoinType::Left) && rechecks.is_empty()
         {
-            self.try_emit_property_lookup_join(
+            let rewrite = self.try_emit_property_lookup_join(
                 &cls.equi_pairs,
                 join_type,
                 &left_plan,
                 &right_plan,
                 &left_with_filter,
                 &right_with_filter,
-            )?
+            )?;
+            self.accept(rewrite)
         } else {
             None
         };
@@ -5684,13 +5930,12 @@ impl HybridPhysicalPlanner {
             let state = session.state();
             let compiler = self.expr_compiler(&state, Some(&merged_ctx));
             let physical_residual = compiler.compile_predicate(&residual, &join_schema)?;
-            return Ok(Some(Arc::new(FilterExec::try_new(
-                physical_residual,
-                join,
-            )?)));
+            return Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+                FilterExec::try_new(physical_residual, join)?,
+            )));
         }
 
-        Ok(Some(join))
+        Ok(crate::query::diagnostics::Rewrite::Applied(join))
     }
 
     /// Plans a filter holding `[NOT] EXISTS { MATCH pattern WHERE p }` as a
@@ -5711,7 +5956,8 @@ impl HybridPhysicalPlanner {
     /// conjunct reading no body variable, are declined: the first needs the
     /// per-row machinery, the second would be evaluated per pair where it
     /// must decide the row once. Everything declined keeps the per-row path,
-    /// so `Ok(None)` is never an error.
+    /// so a decline (`exists_join.*`) is never an error. `None` means the
+    /// filter has no `[NOT] EXISTS` conjunct and so is not a candidate.
     ///
     /// Semantics held: `EXISTS` is never NULL. A NULL join key matches
     /// nothing (`NullEqualsNothing`) and a join condition that is not `true`
@@ -5731,13 +5977,27 @@ impl HybridPhysicalPlanner {
         predicate: &Expr,
         optional_variables: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<Option<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>>> {
         use crate::query::planner::WhereScope;
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 
-        if !optional_variables.is_empty() || !exists_join_enabled() {
+        // Not a candidate at all without a `[NOT] EXISTS { … }` conjunct.
+        if !split_and_conjuncts(predicate)
+            .iter()
+            .any(is_exists_subquery_conjunct)
+        {
             return Ok(None);
+        }
+        if !exists_join_enabled() {
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.disabled"),
+            )));
+        }
+        if !optional_variables.is_empty() {
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.optional_filter"),
+            )));
         }
         let conjuncts = split_and_conjuncts(predicate);
         let outer_vars = collect_plan_variables(input);
@@ -5746,7 +6006,9 @@ impl HybridPhysicalPlanner {
             .enumerate()
             .find_map(|(i, c)| exists_join_shape(c, &outer_vars).map(|s| (i, s)))
         else {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.shape"),
+            )));
         };
 
         // The body: its pattern, filtered by the conjuncts that read it alone.
@@ -5755,20 +6017,28 @@ impl HybridPhysicalPlanner {
         let Ok(body) =
             planner.plan_pattern_scoped(shape.pattern, &[], &mut body_scope, &HashMap::new())
         else {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.body_unplannable"),
+            )));
         };
         let body = match and_combine(shape.body_only.clone()) {
             Some(own) => {
                 match planner.plan_where_clause(&own, body, &body_scope, WhereScope::Mandatory) {
                     Ok(filtered) => filtered,
-                    Err(_) => return Ok(None),
+                    Err(_) => {
+                        return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                            crate::query::diagnostics::Decline::new("exists_join.body_unplannable"),
+                        )));
+                    }
                 }
             }
             None => body,
         };
         let body_vars = collect_plan_variables(&body);
         if !body_vars.is_disjoint(&outer_vars) {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.name_clash"),
+            )));
         }
         let condition = and_combine(shape.condition.clone()).expect("a join condition");
 
@@ -5810,7 +6080,9 @@ impl HybridPhysicalPlanner {
             .iter()
             .any(|f| outer_schema.field_with_name(f.name()).is_ok())
         {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.name_clash"),
+            )));
         }
 
         // Hash keys from the cross-side equalities; the rest of the condition,
@@ -5892,7 +6164,7 @@ impl HybridPhysicalPlanner {
                 false,
             )?)
         };
-        Ok(Some(join))
+        Ok(Some(crate::query::diagnostics::Rewrite::Applied(join)))
     }
 
     /// Build the join filter that re-checks equi-pairs keyed by a bucket key.
@@ -5956,7 +6228,7 @@ impl HybridPhysicalPlanner {
 
     /// Issue #55 PR #5+#6: detect the cross-MATCH dynamic VID-filter pushdown
     /// pattern and emit `VidLookupJoinExec` instead of `HashJoinExec`.
-    /// Returns `Ok(None)` for any pattern that doesn't match — the caller
+    /// Declines (`vid_lookup.*`) any pattern that doesn't match — the caller
     /// falls through to the standard HashJoin emission.
     ///
     /// Pattern recognised:
@@ -5977,14 +6249,16 @@ impl HybridPhysicalPlanner {
         right_plan: &Arc<dyn ExecutionPlan>,
         left_logical: &LogicalPlan,
         right_logical: &LogicalPlan,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::df_graph::vid_lookup_join::{
             EquiPair, ProbeSide, VidJoinKind, VidLookupJoinExec,
         };
         use datafusion::physical_expr::expressions::Column;
 
         if equi_pairs.is_empty() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.no_equi_pairs"),
+            ));
         }
 
         // 1. Find the anchor pair: the one where the probe side is
@@ -6004,7 +6278,9 @@ impl HybridPhysicalPlanner {
             }
         }
         let Some((anchor_pair_idx, probe_side)) = anchor_idx else {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.no_vid_anchor"),
+            ));
         };
 
         let probe_plan = match probe_side {
@@ -6053,7 +6329,9 @@ impl HybridPhysicalPlanner {
         // introduced it.
         let probe_plan = Self::unwrap_optional_scan(probe_plan);
         if crate::query::df_graph::vid_lookup_join::probe_scan(&probe_plan).is_none() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.probe_not_scan"),
+            ));
         }
 
         // 3. Compile every equi-pair's expressions against their respective
@@ -6079,7 +6357,9 @@ impl HybridPhysicalPlanner {
                 r_phys.downcast_ref::<Column>(),
             ) else {
                 // Computed expression on either side → bail to HashJoinExec.
-                return Ok(None);
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("vid_lookup.computed_key"),
+                ));
             };
             compiled.push(EquiPair {
                 left_col_idx: l_col.index(),
@@ -6105,7 +6385,9 @@ impl HybridPhysicalPlanner {
             datafusion::arrow::datatypes::DataType::UInt64
                 | datafusion::arrow::datatypes::DataType::Int64
         ) {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.anchor_type"),
+            ));
         }
 
         // 5. Reorder so the anchor pair is at index 0 (operator's invariant).
@@ -6124,7 +6406,11 @@ impl HybridPhysicalPlanner {
         let join_kind = match (join_type, probe_side) {
             (JoinType::Inner, _) => VidJoinKind::Inner,
             (JoinType::Left, ProbeSide::Right) => VidJoinKind::Left,
-            _ => return Ok(None),
+            _ => {
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("vid_lookup.join_type"),
+                ));
+            }
         };
 
         drop(session);
@@ -6137,18 +6423,14 @@ impl HybridPhysicalPlanner {
             ProbeSide::Right => (left_plan.clone(), probe_plan.clone()),
         };
 
-        Ok(Some(Arc::new(VidLookupJoinExec::try_new(
-            final_left,
-            final_right,
-            probe_side,
-            compiled,
-            join_kind,
-        )?)))
+        Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+            VidLookupJoinExec::try_new(final_left, final_right, probe_side, compiled, join_kind)?,
+        )))
     }
 
     /// A7: emit `PropertyLookupJoinExec` for an equi-join whose probe side is
-    /// a scan keyed on an indexed property. Returns `Ok(None)` for any shape it
-    /// does not take; the caller then emits the hash join.
+    /// a scan keyed on an indexed property. Declines (`property_lookup.*`) any
+    /// shape it does not take; the caller then emits the hash join.
     ///
     /// Conditions, each of which keeps the rewrite exact (see the module docs
     /// of `property_lookup_join`):
@@ -6176,7 +6458,7 @@ impl HybridPhysicalPlanner {
         right_plan: &Arc<dyn ExecutionPlan>,
         left_logical: &LogicalPlan,
         right_logical: &LogicalPlan,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::df_graph::property_lookup_join::{
             LookupKeyType, ProbeKey, PropertyLookupJoinExec, probe_scan,
         };
@@ -6192,7 +6474,9 @@ impl HybridPhysicalPlanner {
             .iter()
             .any(|(l, r)| is_property_key(l) || is_property_key(r))
         {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("property_lookup.no_property_key"),
+            ));
         }
 
         // Compile every pair to (left column, right column); any computed key
@@ -6222,12 +6506,16 @@ impl HybridPhysicalPlanner {
                     l_phys.downcast_ref::<Column>(),
                     r_phys.downcast_ref::<Column>(),
                 ) else {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("property_lookup.computed_key"),
+                    ));
                 };
                 if left_schema.field(l_col.index()).data_type()
                     != right_schema.field(r_col.index()).data_type()
                 {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("property_lookup.key_types"),
+                    ));
                 }
                 compiled.push(EquiPair {
                     left_col_idx: l_col.index(),
@@ -6323,7 +6611,9 @@ impl HybridPhysicalPlanner {
         let Some((anchor_idx, probe_side, probe_plan, join_kind, probe_key, _)) =
             candidates.into_iter().next()
         else {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("property_lookup.no_probe_scan"),
+            ));
         };
 
         let mut pairs = compiled;
@@ -6332,9 +6622,9 @@ impl HybridPhysicalPlanner {
             ProbeSide::Left => (probe_plan, right_plan.clone()),
             ProbeSide::Right => (left_plan.clone(), probe_plan),
         };
-        Ok(Some(Arc::new(PropertyLookupJoinExec::try_new(
-            left, right, probe_side, pairs, join_kind, probe_key,
-        )?)))
+        Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+            PropertyLookupJoinExec::try_new(left, right, probe_side, pairs, join_kind, probe_key)?,
+        )))
     }
 
     /// Peels the `wrap_optional` wrapper off a probe plan, if that is exactly what
@@ -7611,134 +7901,32 @@ impl HybridPhysicalPlanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (input, skip, fetch) = self.resolve_limit_counts(input, skip, fetch)?;
         let input_plan = self.plan_internal(&input, all_properties)?;
-
-        // Handle SKIP via GlobalLimitExec (LocalLimitExec doesn't support offset)
-        if let Some(offset) = skip.filter(|&s| s > 0) {
-            use datafusion::physical_plan::limit::GlobalLimitExec;
-            return Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)));
-        }
-
-        if let Some(limit) = fetch {
-            // Push the fetch into a sort directly beneath the limit, so
-            // `ORDER BY … LIMIT n` keeps n rows rather than sorting the whole
-            // input and discarding the rest (#213).
-            //
-            // This was tried during the #202 work and **measured as a
-            // regression**: setting the fetch swaps `ExternalSorter`, which
-            // spills, for `TopK`, which does not, and LDBC IC2 failed at
-            // `TopK[0]` with 977.4 MB already allocated.
-            //
-            // Re-measured at SF1 after the scan and both traversals were made
-            // to emit bounded batches (#202, #214, #241). That failure does not
-            // reproduce: 977 MB was a single giant input batch, not `k` rows —
-            // `TopK` holds `k`. IC2 and IC9 complete with the fetch set at a
-            // 1 GiB budget and at 256 MB, ~10% faster warm (min-of-4:
-            // IC2 5046 -> 4535 ms, IC9 41631 -> 37306 ms).
-            //
-            // `TopK` still cannot spill, and that is the standing risk. What is
-            // measured: a large `k` over a large input — 400 000 rows out of
-            // 3M at 512 MB — passes with the fetch and at the same speed
-            // without it, so the gain is a small-`k` effect and the large-`k`
-            // case is no worse. Below ~64 MB the binding constraint on these
-            // queries is the traversal, not the sort.
-            //
-            // Restricted to a `SortExec` immediately below the limit: a fetch
-            // pushed past an operator that changes cardinality would be wrong,
-            // and this is the one shape where it provably is not.
-            let input_plan = Self::push_fetch_into_sort(input_plan, limit);
-            // Offered after the sort pusher, never instead of it: if a
-            // `SortExec` took the fetch, the scan beneath it must still produce
-            // every row for the sort to be correct — and the scan pusher stops
-            // at the sort rather than descending past it, so both can be tried.
-            let input_plan = Self::push_fetch_into_scan(input_plan, limit);
-            Ok(Arc::new(LocalLimitExec::new(input_plan, limit)))
-        } else {
-            // No limit, return input as-is
-            Ok(input_plan)
-        }
+        Ok(Self::limit_exec(input_plan, skip, fetch))
     }
 
-    /// Push `limit` into a `SortExec` beneath `plan`, descending through
-    /// projections.
+    /// The limit operator for resolved counts.
     ///
-    /// The sort is rarely the limit's direct child: `RETURN … ORDER BY … LIMIT`
-    /// plans as `Limit -> Projection -> Sort`, so a downcast on the immediate
-    /// input matches nothing. That is not a hypothetical — an earlier version
-    /// of this checked only the direct child, silently pushed no fetch, and the
-    /// SF1 measurements taken to justify it were measuring unmodified code.
+    /// The fetch is pushed into the sort or scan beneath it afterwards, by
+    /// [`crate::query::df_graph::fetch_pushdown`], over the finished plan: a
+    /// push done here, while planning the limit, missed `SKIP` (#361) and the
+    /// alias-propagating copy of this function.
     ///
-    /// Descends only through `ProjectionExec`, which preserves both row count
-    /// and ordering. Anything that changes cardinality would make the pushed
-    /// fetch wrong.
-    /// Offer a `LIMIT` to a bare labelled scan underneath it (#239).
-    ///
-    /// The mirror of [`Self::push_fetch_into_sort`], and guarded the same way:
-    /// it descends through `ProjectionExec` and nothing else, so anything that
-    /// changes how many input rows are needed to produce one output row —
-    /// a filter, a sort, a traversal, a join, an aggregate, a `DISTINCT` — sits
-    /// between the limit and the scan and stops the push. Reaching a
-    /// `GraphScanExec` through projections alone is exactly the case #239 calls
-    /// "a bare labelled scan with a limit and no ordering".
-    ///
-    /// Note this is *not* a `ScanRequest::limit` pushdown, which is unsound:
-    /// that truncates raw rows below MVCC dedup and can return a superseded
-    /// value (see `ScanRequest::with_limit`). `GraphScanExec::with_fetch`
-    /// narrows the `_vid` range walk instead, above the dedup and the L0 merge.
-    fn push_fetch_into_scan(plan: Arc<dyn ExecutionPlan>, limit: usize) -> Arc<dyn ExecutionPlan> {
-        use datafusion::physical_plan::projection::ProjectionExec;
-
-        // Same reasoning as the sort pusher: a zero limit yields nothing above,
-        // so there is no read to save.
-        if limit == 0 {
-            return plan;
+    /// `TopK` cannot spill, which was measured as the standing risk of the
+    /// push when it landed (#213): a large `k` over a large input — 400 000
+    /// rows out of 3M at 512 MB — passed and at the same speed, and LDBC IC2
+    /// and IC9 completed with the fetch set at a 1 GiB budget and at 256 MB.
+    fn limit_exec(
+        input_plan: Arc<dyn ExecutionPlan>,
+        skip: Option<usize>,
+        fetch: Option<usize>,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        match (skip.filter(|&s| s > 0), fetch) {
+            // `LocalLimitExec` does not take an offset.
+            (Some(offset), fetch) => Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)),
+            (None, Some(limit)) => Arc::new(LocalLimitExec::new(input_plan, limit)),
+            (None, None) => input_plan,
         }
-
-        if plan
-            .downcast_ref::<crate::query::df_graph::scan::GraphScanExec>()
-            .is_some()
-        {
-            return plan.with_fetch(Some(limit)).unwrap_or(plan);
-        }
-        if plan.downcast_ref::<ProjectionExec>().is_some()
-            && let [child] = plan.children().as_slice()
-        {
-            let pushed = Self::push_fetch_into_scan(Arc::clone(child), limit);
-            if let Ok(rebuilt) = Arc::clone(&plan).with_new_children(vec![pushed]) {
-                return rebuilt;
-            }
-        }
-        plan
-    }
-
-    fn push_fetch_into_sort(plan: Arc<dyn ExecutionPlan>, limit: usize) -> Arc<dyn ExecutionPlan> {
-        use datafusion::physical_plan::projection::ProjectionExec;
-        use datafusion::physical_plan::sorts::sort::SortExec;
-
-        // `LIMIT 0` must not be pushed. A `SortExec` with `fetch = Some(0)`
-        // builds a `TopK` with `k = 0`, and DataFusion asserts `k > 0`
-        // (`datafusion-physical-plan-53.1.0/src/topk/mod.rs:678`) -- so the
-        // query panics instead of returning an empty result. The
-        // `LocalLimitExec` above already yields nothing for a zero limit, so
-        // there is no work to save by pushing it.
-        //
-        // Caught by the openCypher TCK: `ReturnSkipLimit2[5] ORDER BY with
-        // LIMIT 0 should not generate errors`.
-        if limit == 0 {
-            return plan;
-        }
-
-        if plan.downcast_ref::<SortExec>().is_some() {
-            return plan.with_fetch(Some(limit)).unwrap_or(plan);
-        }
-        if plan.downcast_ref::<ProjectionExec>().is_some()
-            && let [child] = plan.children().as_slice()
-        {
-            let pushed = Self::push_fetch_into_sort(Arc::clone(child), limit);
-            if let Ok(rebuilt) = Arc::clone(&plan).with_new_children(vec![pushed]) {
-                return rebuilt;
-            }
-        }
-        plan
     }
 
     /// Project `plan` down to `cols`, in that order.
@@ -9754,6 +9942,13 @@ pub(crate) fn collect_variable_kinds(
         | LogicalPlan::SubqueryCall { input, .. } => {
             collect_variable_kinds(input, kinds);
         }
+        // The appended columns are scalars: a flag, a count or a list.
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            collect_variable_kinds(input, kinds);
+            for out in &spec.outputs {
+                kinds.insert(out.column.clone(), VariableKind::Opaque);
+            }
+        }
         // UNWIND *rebinds* its variable; it is not a pass-through for that name.
         // The element it binds is a single CypherValue column, with none of the
         // `{var}._vid` / `{var}.{prop}` columns a scan produces — so when the
@@ -9885,6 +10080,7 @@ fn collect_mutation_node_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         | LogicalPlan::Delete { input, .. }
         | LogicalPlan::Foreach { input, .. }
         | LogicalPlan::SubqueryCall { input, .. }
+        | LogicalPlan::SubqueryJoin { input, .. }
         | LogicalPlan::ShortestPath { input, .. }
         | LogicalPlan::AllShortestPaths { input, .. }
         | LogicalPlan::QuantifiedPattern { input, .. }
@@ -10016,6 +10212,7 @@ fn collect_mutation_edge_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         | LogicalPlan::Delete { input, .. }
         | LogicalPlan::Foreach { input, .. }
         | LogicalPlan::SubqueryCall { input, .. }
+        | LogicalPlan::SubqueryJoin { input, .. }
         | LogicalPlan::ShortestPath { input, .. }
         | LogicalPlan::AllShortestPaths { input, .. }
         | LogicalPlan::QuantifiedPattern { input, .. }
@@ -10351,6 +10548,12 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         | LogicalPlan::SubqueryCall { input, .. } => {
             collect_plan_variables_into(input, out);
         }
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            collect_plan_variables_into(input, out);
+            for output in &spec.outputs {
+                out.insert(output.column.clone());
+            }
+        }
         LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
             collect_plan_variables_into(left, out);
             collect_plan_variables_into(right, out);
@@ -10548,6 +10751,26 @@ fn conjunct_variables(conjunct: &Expr) -> Option<HashSet<String>> {
     let mut out = HashSet::new();
     walk(conjunct, &mut out)?;
     Some(out)
+}
+
+/// Whether `conjunct` is `[NOT] EXISTS { … }` written as a subquery (not a
+/// bare pattern predicate): the only conjunct `try_plan_exists_as_join` can
+/// rewrite, so a filter without one is not a candidate.
+fn is_exists_subquery_conjunct(conjunct: &Expr) -> bool {
+    let inner = match conjunct {
+        Expr::UnaryOp {
+            op: uni_cypher::ast::UnaryOp::Not,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(
+        inner,
+        Expr::Exists {
+            from_pattern_predicate: false,
+            ..
+        }
+    )
 }
 
 /// Whether `[NOT] EXISTS` may be planned as a join
@@ -11487,9 +11710,18 @@ fn merge_unwind_in_filters(
             input: Box::new(merge_unwind_in_filters(input, params)),
             window_exprs: window_exprs.clone(),
         },
-        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
+        LogicalPlan::SubqueryCall {
+            input,
+            subquery,
+            source,
+        } => LogicalPlan::SubqueryCall {
             input: Box::new(merge_unwind_in_filters(input, params)),
             subquery: Box::new(merge_unwind_in_filters(subquery, params)),
+            source: source.clone(),
+        },
+        LogicalPlan::SubqueryJoin { input, spec } => LogicalPlan::SubqueryJoin {
+            input: Box::new(merge_unwind_in_filters(input, params)),
+            spec: spec.clone(),
         },
         // Two-input nodes: recurse on both.
         LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {

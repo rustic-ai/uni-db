@@ -233,8 +233,8 @@ impl PlanningMark {
 pub fn synthetic_operator(name: &str, rows: usize, elapsed: std::time::Duration) -> OperatorStats {
     OperatorStats {
         operator: name.to_string(),
-        actual_rows: rows,
-        time_ms: elapsed.as_secs_f64() * 1000.0,
+        actual_rows: Some(rows),
+        time_ms: Some(elapsed.as_secs_f64() * 1000.0),
         memory_bytes: 0,
         index_hits: None,
         index_misses: None,

@@ -213,7 +213,7 @@ jobs:
         # job's comment: without it a musl-built cargo-fuzz statically links
         # libc, which AddressSanitizer rejects outright.
         run: |
-          for target in cypher_parse locy_parse wal_decode btic_decode; do
+          for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
             echo "::group::fuzz $target"
             # Corpus-dir order is load-bearing. libFuzzer writes newly-discovered
             # inputs into the FIRST directory listed and treats the rest as

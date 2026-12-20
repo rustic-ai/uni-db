@@ -272,7 +272,21 @@ pub mod issue_362_365_k2_probes;
 pub mod issue_362_explain_index_usage;
 // #367: keyed MERGE without ON MATCH reads unflushed props twice.
 pub mod issue_367_keyed_merge_double_read;
-// SET item visibility within and across clauses, pinned to Neo4j 5.26 / 2025.12.
-pub mod set_item_visibility_neo4j;
+// SET item visibility within and across clauses, pinned to the reference openCypher behaviour.
+pub mod set_item_visibility;
 // Writes across a per-row (apply) boundary: correlated CALL and its class.
 pub mod apply_write_visibility;
+// #369 class: a CRDT wire payload written from Cypher must be validated.
+pub mod crdt_wire_payload_from_cypher;
+// Catalog id integrity: fork overlay ids, load_schema, schemaless registry, lost pointer.
+pub mod catalog_id_integrity;
+// P3 probe: CRDT actor identity on real write paths.
+pub mod crdt_actor_identity;
+// UniConfig::crdt_decode_mode on a Cypher read of a flushed invalid CRDT.
+pub mod crdt_decode_mode_cypher;
+// #363/#364: PROFILE metrics honesty (unmeasured operators report None).
+pub mod issue_363_364_profile_metrics;
+// K4: #360 subqueries planned per outer row, #361 no TopK under SKIP, F1 probes.
+pub mod issues_360_361_optimizer;
+// K4: decorrelated subqueries against per-row evaluation on random graphs.
+pub mod decorrelation_differential;

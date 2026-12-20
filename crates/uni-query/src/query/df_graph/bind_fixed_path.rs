@@ -20,7 +20,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::fmt;
@@ -28,6 +28,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::core::id::{Eid, Vid};
+use uni_plugin::metered::OperatorMeter;
 
 /// Execution plan that binds a fixed-length path from existing node/edge columns.
 ///
@@ -155,19 +156,18 @@ impl ExecutionPlan for BindFixedPathExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
-        Ok(Box::pin(BindFixedPathStream {
+        Ok(meter.output(Box::pin(BindFixedPathStream {
             input: input_stream,
             node_variables: self.node_variables.clone(),
             edge_variables: self.edge_variables.clone(),
             edge_type_names: self.edge_type_names.clone(),
             schema: self.schema.clone(),
             graph_ctx: self.graph_ctx.clone(),
-            metrics,
             pending: None,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -190,7 +190,6 @@ struct BindFixedPathStream {
     edge_type_names: Vec<Vec<String>>,
     schema: SchemaRef,
     graph_ctx: Arc<GraphExecutionContext>,
-    metrics: BaselineMetrics,
 
     /// In-flight property pre-fetch for the batch being materialized. Path
     /// element structs carry user properties in a `properties` blob whose only
@@ -518,11 +517,7 @@ impl Stream for BindFixedPathStream {
             if let Some((mut fut, batch)) = self.pending.take() {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(cache)) => {
-                        let _timer = self.metrics.elapsed_compute().timer();
                         let result = self.process_batch(batch, Some(&cache));
-                        if let Ok(ref b) = result {
-                            self.metrics.record_output(b.num_rows());
-                        }
                         return Poll::Ready(Some(result));
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),

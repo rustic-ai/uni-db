@@ -32,11 +32,13 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use futures::Stream;
+use uni_plugin::metered::OperatorMeter;
 
 /// Prefix of the row-id columns [`OptionalSourceRowIdExec`] appends.
 pub(crate) const OPTIONAL_SOURCE_ROW_PREFIX: &str = "__optional_source_row_";
@@ -50,6 +52,7 @@ pub(crate) struct OptionalSourceRowIdExec {
     input: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl OptionalSourceRowIdExec {
@@ -83,6 +86,7 @@ impl OptionalSourceRowIdExec {
             input,
             schema,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -173,11 +177,16 @@ impl ExecutionPlan for OptionalSourceRowIdExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        Ok(Box::pin(RowIdStream {
-            input: self.input.execute(partition, context)?,
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        Ok(meter.output(Box::pin(RowIdStream {
+            input: meter.input(self.input.execute(partition, context)?),
             schema: Arc::clone(&self.schema),
             next: (partition as u64) << 48,
-        }))
+        })))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 

@@ -6947,6 +6947,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+ "uni-common",
  "uni-plugin",
  "uuid",
 ]
@@ -6968,7 +6969,10 @@ name = "uni-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "serde_json",
  "uni-btic",
+ "uni-common",
+ "uni-crdt",
  "uni-cypher",
  "uni-store",
 ]
@@ -7042,6 +7046,7 @@ dependencies = [
  "object_store 0.13.2",
  "object_store 0.14.2",
  "parking_lot",
+ "rmp-serde",
  "serde",
  "serde_json",
  "sha3",

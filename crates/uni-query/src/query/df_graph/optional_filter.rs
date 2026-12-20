@@ -38,7 +38,7 @@ use datafusion::common::Result as DFResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 
 /// Describes how to extract a grouping value from a column.
 #[derive(Debug, Clone)]
@@ -310,10 +311,10 @@ impl ExecutionPlan for OptionalFilterExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Pre-compute which column indices are optional vs source.
         let source_key_columns = self.compute_source_key_columns();
@@ -343,7 +344,7 @@ impl ExecutionPlan for OptionalFilterExec {
             optional_col_indices
         );
 
-        Ok(Box::pin(OptionalFilterStream {
+        Ok(meter.output(Box::pin(OptionalFilterStream {
             input: input_stream,
             predicate: Arc::clone(&self.predicate),
             schema: Arc::clone(&self.schema),
@@ -354,14 +355,13 @@ impl ExecutionPlan for OptionalFilterExec {
             pending_null: HashMap::new(),
             pending_order: Vec::new(),
             flushed: false,
-            metrics,
             // #261. This operator's buffers are unbounded in the number of
             // distinct source groups, and nothing counted them. It appears six
             // times across the LDBC SNB corpus -- four of them in IC1 alone.
             reservation: MemoryConsumer::new(format!("OptionalFilterExec[{partition}]"))
                 .register(&pool),
             held: 0,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -404,9 +404,6 @@ struct OptionalFilterStream {
     /// Set once the input is exhausted and the pending NULL rows have been
     /// flushed, so `poll_next` returns `None` afterward.
     flushed: bool,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Pool reservation for the cross-batch buffers (#261).
     ///
@@ -532,8 +529,6 @@ impl OptionalFilterStream {
             columns.push(take_indices(col, &passed_indices)?);
         }
 
-        self.metrics.record_output(passed_indices.len());
-
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
     }
 
@@ -580,7 +575,6 @@ impl OptionalFilterStream {
         // belongs to the consumer from here, or dropped.
         self.reservation.shrink(self.held);
         self.held = 0;
-        self.metrics.record_output(combined.num_rows());
         Ok(Some(combined))
     }
 
@@ -713,8 +707,6 @@ impl Stream for OptionalFilterStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             match self.input.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => match self.process_batch(batch) {

@@ -1297,6 +1297,11 @@ pub fn query_metrics_to_py(py: Python, m: &::uni_db::QueryMetrics) -> PyResult<P
         "shortest_path_adjacency_reads",
         m.shortest_path_adjacency_reads,
     )?;
+    dict.set_item("rewrites_declined", m.rewrites_declined)?;
+    dict.set_item(
+        "rewrites_declined_by_reason",
+        m.rewrites_declined_by_reason.clone(),
+    )?;
     Ok(dict.into())
 }
 
@@ -1528,6 +1533,7 @@ pub fn profile_output_to_py(
     profile_dict.set_item("logical_planning_ms", profile.logical_planning_ms)?;
     profile_dict.set_item("physical_planning_ms", profile.physical_planning_ms)?;
     profile_dict.set_item("physical_plans", profile.physical_plans)?;
+    profile_dict.set_item("warnings", &profile.explain.warnings)?;
 
     let ops = PyList::empty(py);
     for op in &profile.runtime_stats {
@@ -1584,6 +1590,8 @@ pub fn query_metrics_to_py_class(
         physical_plan_time_ms: m.physical_plan_time.as_secs_f64() * 1000.0,
         shortest_path_searches: m.shortest_path_searches,
         shortest_path_adjacency_reads: m.shortest_path_adjacency_reads,
+        rewrites_declined: m.rewrites_declined,
+        rewrites_declined_by_reason: m.rewrites_declined_by_reason.clone(),
     };
     Py::new(py, metrics)
 }
@@ -1708,6 +1716,7 @@ pub fn profile_output_to_py_class(
         logical_planning_ms: profile.logical_planning_ms,
         physical_planning_ms: profile.physical_planning_ms,
         physical_plans: profile.physical_plans,
+        warnings: profile.explain.warnings,
     })
 }
 
@@ -1955,6 +1964,7 @@ pub const UNI_CONFIG_KEYS: &[&str] = &[
     "ssi_enabled",
     "ec_flush_interval",
     "ec_flush_threshold",
+    "crdt_decode_mode",
 ];
 
 pub const COMPACTION_CONFIG_KEYS: &[&str] = &[
@@ -2294,6 +2304,18 @@ pub fn apply_uni_config(
     }
     if let Some(v) = config.get("ec_flush_threshold") {
         uni_config.ec_flush_threshold = v.bind(py).extract::<usize>()?;
+    }
+    if let Some(v) = config.get("crdt_decode_mode") {
+        let mode = v.bind(py).extract::<String>()?;
+        uni_config.crdt_decode_mode = match mode.as_str() {
+            "strict" => uni_common::CrdtDecodeMode::Strict,
+            "lenient" => uni_common::CrdtDecodeMode::Lenient,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "crdt_decode_mode must be \"strict\" or \"lenient\", got {other:?}"
+                )));
+            }
+        };
     }
     Ok(())
 }
@@ -2663,6 +2685,13 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
     dict.set_item("ssi_enabled", config.ssi_enabled)?;
     dict.set_item("ec_flush_interval", config.ec_flush_interval.as_secs_f64())?;
     dict.set_item("ec_flush_threshold", config.ec_flush_threshold)?;
+    dict.set_item(
+        "crdt_decode_mode",
+        match config.crdt_decode_mode {
+            uni_common::CrdtDecodeMode::Strict => "strict",
+            uni_common::CrdtDecodeMode::Lenient => "lenient",
+        },
+    )?;
     Ok(dict.into())
 }
 

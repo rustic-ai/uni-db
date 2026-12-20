@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Which writes a `SET` item sees, pinned to Neo4j's answers.
+//! Which writes a `SET` item sees, pinned to the reference openCypher behaviour.
 //!
-//! Each expectation below was measured on Neo4j 5.26.26 and 2025.12.1, under
-//! both Cypher 5 and Cypher 25 (all four agree):
+//! Each expectation below matches the reference openCypher behaviour
+//! (measured; Cypher 5 and Cypher 25 agree):
 //!
 //! - (a) Plain `n.p = expr` items of one `SET` clause all read the entity as it
 //!   was before the clause.
@@ -15,7 +15,7 @@
 //! with a fresh query.
 //!
 //! Run with:
-//!   cargo nextest run -p uni-db --test integration -E 'test(set_item_visibility_neo4j)'
+//!   cargo nextest run -p uni-db --test integration -E 'test(set_item_visibility)'
 
 // Rust guideline compliant
 
@@ -60,25 +60,25 @@ async fn run(create_props: &str, set: &str, read: &[&str]) -> Result<Vec<Value>>
 
 // ── (a) plain items read the state from before the clause ───────────────────
 
-/// Neo4j: `SET n.x = 100, n.y = n.x + 1` on `{x: 10}` gives `y = 11`.
+/// Reference behaviour: `SET n.x = 100, n.y = n.x + 1` on `{x: 10}` gives `y = 11`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_a_plain_item_reads_pre_clause_value() -> Result<()> {
+async fn set_item_visibility_a_plain_item_reads_pre_clause_value() -> Result<()> {
     let got = run(", x: 10", "SET n.x = 100, n.y = n.x + 1", &["x", "y"]).await?;
     assert_eq!(got, vec![Value::Int(100), Value::Int(11)]);
     Ok(())
 }
 
-/// Neo4j: `SET n.x = n.x + 1, n.x = n.x + 1` on `{x: 10}` gives `x = 11`.
+/// Reference behaviour: `SET n.x = n.x + 1, n.x = n.x + 1` on `{x: 10}` gives `x = 11`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_a_repeated_item_reads_pre_clause_value() -> Result<()> {
+async fn set_item_visibility_a_repeated_item_reads_pre_clause_value() -> Result<()> {
     let got = run(", x: 10", "SET n.x = n.x + 1, n.x = n.x + 1", &["x"]).await?;
     assert_eq!(got, vec![Value::Int(11)]);
     Ok(())
 }
 
-/// Neo4j: `SET n.a = 1, n.b = n.a` on a node without `a` gives `b = NULL`.
+/// Reference behaviour: `SET n.a = 1, n.b = n.a` on a node without `a` gives `b = NULL`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_a_new_property_unseen_by_later_item() -> Result<()> {
+async fn set_item_visibility_a_new_property_unseen_by_later_item() -> Result<()> {
     let got = run("", "SET n.a = 1, n.b = n.a", &["a", "b"]).await?;
     assert_eq!(got, vec![Value::Int(1), Value::Null]);
     Ok(())
@@ -86,37 +86,36 @@ async fn set_item_visibility_neo4j_a_new_property_unseen_by_later_item() -> Resu
 
 // ── (b) a `+=` item is seen by later items of the same clause ───────────────
 
-/// Neo4j: `SET n += {x: 100}, n.y = n.x + 1` on `{x: 10}` gives `y = 101`.
+/// Reference behaviour: `SET n += {x: 100}, n.y = n.x + 1` on `{x: 10}` gives `y = 101`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_merge_map_seen_by_later_item() -> Result<()> {
+async fn set_item_visibility_b_merge_map_seen_by_later_item() -> Result<()> {
     let got = run(", x: 10", "SET n += {x: 100}, n.y = n.x + 1", &["x", "y"]).await?;
     assert_eq!(got, vec![Value::Int(100), Value::Int(101)]);
     Ok(())
 }
 
-/// Neo4j: `SET n += {a: 1}, n.b = n.a` on a node without `a` gives `b = 1`.
+/// Reference behaviour: `SET n += {a: 1}, n.b = n.a` on a node without `a` gives `b = 1`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_merge_map_new_property_seen() -> Result<()> {
+async fn set_item_visibility_b_merge_map_new_property_seen() -> Result<()> {
     let got = run("", "SET n += {a: 1}, n.b = n.a", &["a", "b"]).await?;
     assert_eq!(got, vec![Value::Int(1), Value::Int(1)]);
     Ok(())
 }
 
-/// Neo4j: `SET n.a = 1, n += {b: n.a}` gives `b = 1`: a map item's right-hand
+/// Reference behaviour: `SET n.a = 1, n += {b: n.a}` gives `b = 1`: a map item's right-hand
 /// side sees the plain items before it.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_merge_map_rhs_sees_earlier_plain_item() -> Result<()> {
+async fn set_item_visibility_b_merge_map_rhs_sees_earlier_plain_item() -> Result<()> {
     let got = run("", "SET n.a = 1, n += {b: n.a}", &["a", "b"]).await?;
     assert_eq!(got, vec![Value::Int(1), Value::Int(1)]);
     Ok(())
 }
 
-/// Neo4j: `SET n += {x: 100}, n.y = n.x + 1, n.z = n.y` on `{x: 10}` gives
+/// Reference behaviour: `SET n += {x: 100}, n.y = n.x + 1, n.z = n.y` on `{x: 10}` gives
 /// `100, 101, NULL`: plain items after a `+=` read the post-`+=` state, but
 /// still not each other.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_plain_items_after_merge_map_unseen_by_each_other() -> Result<()>
-{
+async fn set_item_visibility_b_plain_items_after_merge_map_unseen_by_each_other() -> Result<()> {
     let got = run(
         ", x: 10",
         "SET n += {x: 100}, n.y = n.x + 1, n.z = n.y",
@@ -127,12 +126,17 @@ async fn set_item_visibility_neo4j_b_plain_items_after_merge_map_unseen_by_each_
     Ok(())
 }
 
-/// Neo4j: `SET n = {x: 100}, n.y = n.x + 1` on `{x: 10}` gives `y = 101`: a
+/// Reference behaviour: `SET n = {x: 100}, n.y = n.x + 1` on `{x: 10}` gives `y = 101`: a
 /// replacing map item is seen by later items, as `+=` is. The map keeps `k`
 /// so the read-back can still find the node.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_replace_map_seen_by_later_item() -> Result<()> {
-    let got = run(", x: 10", "SET n = {k: 1, x: 100}, n.y = n.x + 1", &["x", "y"]).await?;
+async fn set_item_visibility_b_replace_map_seen_by_later_item() -> Result<()> {
+    let got = run(
+        ", x: 10",
+        "SET n = {k: 1, x: 100}, n.y = n.x + 1",
+        &["x", "y"],
+    )
+    .await?;
     assert_eq!(got, vec![Value::Int(100), Value::Int(101)]);
     Ok(())
 }
@@ -141,7 +145,7 @@ async fn set_item_visibility_neo4j_b_replace_map_seen_by_later_item() -> Result<
 /// `SET r += {x: 100}, r.y = r.x + 1` on `{x: 10}` gives `y = 101`. Inferred
 /// from the measured node case; not measured on a relationship.
 #[tokio::test]
-async fn set_item_visibility_neo4j_b_relationship_merge_map_seen() -> Result<()> {
+async fn set_item_visibility_b_relationship_merge_map_seen() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     let tx = db.session().tx().await?;
     tx.execute("CREATE (:A)-[:R {x: 10}]->(:B)").await?;
@@ -164,9 +168,9 @@ async fn set_item_visibility_neo4j_b_relationship_merge_map_seen() -> Result<()>
 
 // ── (c) a later SET clause sees an earlier clause's writes ──────────────────
 
-/// Neo4j: `SET n.x = 100 SET n.y = n.x + 1` on `{x: 10}` gives `y = 101`.
+/// Reference behaviour: `SET n.x = 100 SET n.y = n.x + 1` on `{x: 10}` gives `y = 101`.
 #[tokio::test]
-async fn set_item_visibility_neo4j_c_later_clause_sees_earlier_clause() -> Result<()> {
+async fn set_item_visibility_c_later_clause_sees_earlier_clause() -> Result<()> {
     let got = run(", x: 10", "SET n.x = 100 SET n.y = n.x + 1", &["x", "y"]).await?;
     assert_eq!(got, vec![Value::Int(100), Value::Int(101)]);
     Ok(())

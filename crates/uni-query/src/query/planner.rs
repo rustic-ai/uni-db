@@ -16,8 +16,8 @@ use std::sync::{Arc, LazyLock};
 use uni_common::Value;
 use uni_common::core::schema::{
     AnalyzerConfig, BaseTokenizer, EdgeTypeMeta, EmbeddingConfig, FtsLanguage, FullTextIndexConfig,
-    IndexDefinition, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig, ScalarIndexType,
-    Schema, SparseVectorIndexConfig, TokenizerConfig, VectorIndexConfig,
+    IndexDefinition, IndexStatus, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig,
+    ScalarIndexType, Schema, SparseVectorIndexConfig, TokenizerConfig, VectorIndexConfig,
 };
 use uni_cypher::ast::{
     AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
@@ -2416,6 +2416,18 @@ pub enum LogicalPlan {
     SubqueryCall {
         input: Box<LogicalPlan>,
         subquery: Box<LogicalPlan>,
+        /// The body as written, for the decorrelation pass
+        /// (`crate::query::decorrelate`), which plans an accepted body once
+        /// as a [`Self::SubqueryJoin`]. `None` where no AST is at hand.
+        source: Option<Box<Query>>,
+    },
+    /// A correlated subquery planned once and joined to its outer rows on
+    /// equality keys, appending one column per output to every outer row.
+    /// Produced by the decorrelation pass, never by the planner directly; see
+    /// [`crate::query::decorrelate`].
+    SubqueryJoin {
+        input: Box<LogicalPlan>,
+        spec: Box<crate::query::decorrelate::SubqueryJoinSpec>,
     },
     /// Top-K nearest neighbours of `query` on `label.property`, from the
     /// vector index. Produced only for `n.property ~= query`.
@@ -2757,7 +2769,16 @@ macro_rules! logical_plan_children {
             LogicalPlan::Apply {
                 input, subquery, ..
             }
-            | LogicalPlan::SubqueryCall { input, subquery } => vec![& $($mutkw)? **input, & $($mutkw)? **subquery],
+            | LogicalPlan::SubqueryCall { input, subquery, .. } => vec![& $($mutkw)? **input, & $($mutkw)? **subquery],
+            // The per-row fallback of a decorrelated `CALL {}` is a child:
+            // physical planning runs it when the join is declined.
+            LogicalPlan::SubqueryJoin { input, spec } => {
+                let mut kids = vec![& $($mutkw)? **input];
+                if let crate::query::decorrelate::SubqueryFallback::Call(body) = & $($mutkw)? spec.fallback {
+                    kids.push(& $($mutkw)? **body);
+                }
+                kids
+            }
             LogicalPlan::RecursiveCTE {
                 initial, recursive, ..
             } => vec![& $($mutkw)? **initial, & $($mutkw)? **recursive],
@@ -4784,6 +4805,7 @@ impl QueryPlanner {
                             plan = LogicalPlan::SubqueryCall {
                                 input: Box::new(plan),
                                 subquery: Box::new(subquery_plan),
+                                source: Some(query.clone()),
                             };
                         }
                     }
@@ -11138,6 +11160,7 @@ impl QueryPlanner {
             | LogicalPlan::Union { .. }
             | LogicalPlan::RecursiveCTE { .. }
             | LogicalPlan::SubqueryCall { .. }
+            | LogicalPlan::SubqueryJoin { .. }
             | LogicalPlan::Create { .. }
             | LogicalPlan::CreateBatch { .. }
             | LogicalPlan::Merge { .. }
@@ -11655,6 +11678,12 @@ impl QueryPlanner {
                 Self::collect_plan_variables_impl(input, vars);
                 Self::collect_plan_variables_impl(subquery, vars);
             }
+            LogicalPlan::SubqueryJoin { input, spec } => {
+                Self::collect_plan_variables_impl(input, vars);
+                for out in &spec.outputs {
+                    vars.insert(out.column.clone());
+                }
+            }
             // Remaining scan leaves bind a single node variable (parity with the
             // `Scan`/`VectorKnn` arms above; see `collect_variable_kinds`). The
             // match is intentionally exhaustive — no `_ => {}` — so a new
@@ -12037,6 +12066,7 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         | LogicalPlan::RecursiveCTE { .. }
         | LogicalPlan::ProcedureCall { .. }
         | LogicalPlan::SubqueryCall { .. }
+        | LogicalPlan::SubqueryJoin { .. }
         | LogicalPlan::VectorKnn { .. }
         | LogicalPlan::ShortestPath { .. }
         | LogicalPlan::AllShortestPaths { .. }
@@ -12132,6 +12162,73 @@ pub struct IndexUsage {
     pub reason: Option<String>,
 }
 
+/// Properties of `variable` that `filter` compares in a way a scalar index
+/// could serve: `=`, `<`, `<=`, `>`, `>=` against a value not naming
+/// `variable`, and `IN`. Internal (`_`-prefixed) columns are skipped.
+fn indexable_filter_properties(filter: &Expr, variable: &str) -> Vec<String> {
+    fn property_of<'e>(expr: &'e Expr, variable: &str) -> Option<&'e str> {
+        match expr {
+            Expr::Property(base, prop)
+                if matches!(base.as_ref(), Expr::Variable(v) if v == variable)
+                    && !prop.starts_with('_') =>
+            {
+                Some(prop.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn names_variable(expr: &Expr, variable: &str) -> bool {
+        match expr {
+            Expr::Variable(v) => v == variable,
+            other => {
+                let mut found = false;
+                other.for_each_child(&mut |c| found = found || names_variable(c, variable));
+                found
+            }
+        }
+    }
+    fn walk(expr: &Expr, variable: &str, out: &mut Vec<String>) {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                walk(left, variable, out);
+                walk(right, variable, out);
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                right,
+            } => {
+                let found = match (property_of(left, variable), property_of(right, variable)) {
+                    (Some(p), None) if !names_variable(right, variable) => Some(p),
+                    (None, Some(p)) if !names_variable(left, variable) => Some(p),
+                    _ => None,
+                };
+                if let Some(p) = found
+                    && !out.iter().any(|o| o == p)
+                {
+                    out.push(p.to_string());
+                }
+            }
+            Expr::In { expr, list } => {
+                if let Some(p) = property_of(expr, variable)
+                    && !names_variable(list, variable)
+                    && !out.iter().any(|o| o == p)
+                {
+                    out.push(p.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(filter, variable, &mut out);
+    out
+}
+
 /// Rough cost and row count estimates for a complete logical plan.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CostEstimates {
@@ -12153,8 +12250,27 @@ impl QueryPlanner {
         let index_usage = self.analyze_index_usage(plan)?;
         let cost_estimates = self.estimate_costs(plan)?;
         let suggestions = self.collect_index_suggestions(plan);
-        let warnings = Vec::new();
-        let plan_text = format!("{:#?}", plan);
+        // The plan as it will run: physical planning applies the
+        // decorrelation pass first, so EXPLAIN shows its joins and reports
+        // every subquery it left per row, with the reason.
+        let diagnostics = crate::query::diagnostics::PlanDiagnostics::new();
+        let executed = crate::query::decorrelate::decorrelate(plan.clone(), &mut |d| {
+            diagnostics.record(d);
+        });
+        let mut warnings: Vec<String> = diagnostics
+            .declines()
+            .iter()
+            .map(crate::query::diagnostics::Decline::warning_text)
+            .collect();
+        let mut index_warnings = Vec::new();
+        self.collect_index_warnings(plan, &mut index_warnings);
+        for w in index_warnings {
+            let text = w.to_string();
+            if !warnings.contains(&text) {
+                warnings.push(text);
+            }
+        }
+        let plan_text = format!("{:#?}", executed);
 
         Ok(ExplainOutput {
             plan_text,
@@ -12163,6 +12279,97 @@ impl QueryPlanner {
             warnings,
             suggestions,
         })
+    }
+
+    /// `NoIndexForFilter` / `IndexUnavailable` for the property predicates
+    /// of every label scan in `plan`.
+    ///
+    /// A predicate on a declared property of the scanned label that no scalar
+    /// index covers is `NoIndexForFilter`: the scan reads the label whole and
+    /// filters. One that an index covers but cannot serve yet (building,
+    /// stale or failed) is `IndexUnavailable`, with the status as the reason.
+    fn collect_index_warnings(&self, plan: &LogicalPlan, out: &mut Vec<crate::QueryWarning>) {
+        let scan_filter = |label_id: u16, variable: &str, filter: &Expr, out: &mut Vec<_>| {
+            if let Some(label) = self.env.schema.label_name_by_id(label_id) {
+                self.index_warnings_for(label, variable, filter, out);
+            }
+        };
+        match plan {
+            LogicalPlan::Scan {
+                label_id,
+                variable,
+                filter: Some(filter),
+                ..
+            } => scan_filter(*label_id, variable, filter, out),
+            LogicalPlan::Filter {
+                input, predicate, ..
+            } => {
+                if let LogicalPlan::Scan {
+                    label_id, variable, ..
+                } = input.as_ref()
+                {
+                    scan_filter(*label_id, variable, predicate, out);
+                }
+                self.collect_index_warnings(input, out);
+            }
+            other => {
+                for child in other.children() {
+                    self.collect_index_warnings(child, out);
+                }
+            }
+        }
+    }
+
+    fn index_warnings_for(
+        &self,
+        label: &str,
+        variable: &str,
+        filter: &Expr,
+        out: &mut Vec<crate::QueryWarning>,
+    ) {
+        let declared = self.env.schema.properties.get(label);
+        for property in indexable_filter_properties(filter, variable) {
+            if !declared.is_some_and(|p| p.contains_key(&property)) {
+                continue;
+            }
+            let covering: Vec<&IndexDefinition> = self
+                .env
+                .schema
+                .indexes
+                .iter()
+                .filter(|idx| match idx {
+                    IndexDefinition::Scalar(c) => {
+                        c.label == label && c.properties.first() == Some(&property)
+                    }
+                    _ => false,
+                })
+                .collect();
+            let warning = if covering.is_empty() {
+                crate::QueryWarning::NoIndexForFilter {
+                    label: label.to_string(),
+                    property,
+                }
+            } else if let Some(idx) = covering
+                .iter()
+                .find(|idx| idx.metadata().status != IndexStatus::Online)
+                .filter(|_| {
+                    !covering
+                        .iter()
+                        .any(|idx| idx.metadata().status == IndexStatus::Online)
+                })
+            {
+                crate::QueryWarning::IndexUnavailable {
+                    label: label.to_string(),
+                    index_name: idx.name().to_string(),
+                    reason: format!("index status is {}", idx.metadata().status.as_str()),
+                }
+            } else {
+                continue;
+            };
+            if !out.contains(&warning) {
+                out.push(warning);
+            }
+        }
     }
 
     fn analyze_index_usage(&self, plan: &LogicalPlan) -> Result<Vec<IndexUsage>> {
@@ -13855,9 +14062,30 @@ fn collect_properties_recursive(
         LogicalPlan::BindPath { input, .. } => {
             collect_properties_recursive(input, properties, kinds);
         }
-        LogicalPlan::SubqueryCall { input, subquery } => {
+        LogicalPlan::SubqueryCall {
+            input, subquery, ..
+        } => {
             collect_properties_recursive(input, properties, kinds);
             collect_properties_recursive(subquery, properties, kinds);
+        }
+        // The outer keys read the outer row. The per-row fallback is read as
+        // the subquery it replaced would have been, so a join declined at
+        // physical planning finds the outer columns its fallback needs.
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            for key in &spec.keys {
+                collect_properties_from_expr_into(&key.outer, properties, kinds);
+            }
+            match &spec.fallback {
+                crate::query::decorrelate::SubqueryFallback::Expressions(exprs) => {
+                    for (_, expr) in exprs {
+                        collect_properties_from_expr_into(expr, properties, kinds);
+                    }
+                }
+                crate::query::decorrelate::SubqueryFallback::Call(body) => {
+                    collect_properties_recursive(body, properties, kinds);
+                }
+            }
+            collect_properties_recursive(input, properties, kinds);
         }
         LogicalPlan::LocyProject {
             input, projections, ..
@@ -15707,11 +15935,19 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
                 input_filter,
             }
         }
-        LogicalPlan::SubqueryCall { input, subquery } => {
+        LogicalPlan::SubqueryCall {
+            input,
+            subquery,
+            source,
+        } => {
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
             let mut inner = endpoints.clone();
             let subquery = Box::new(resolve_endpoints_node(*subquery, &mut inner));
-            LogicalPlan::SubqueryCall { input, subquery }
+            LogicalPlan::SubqueryCall {
+                input,
+                subquery,
+                source,
+            }
         }
         LogicalPlan::Explain { plan } => LogicalPlan::Explain {
             plan: Box::new(resolve_endpoints_node(*plan, endpoints)),
@@ -15948,9 +16184,14 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
             subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
             input_filter,
         },
-        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
+        LogicalPlan::SubqueryCall {
+            input,
+            subquery,
+            source,
+        } => LogicalPlan::SubqueryCall {
             input: Box::new(rewrite_node(*input, lookup)),
             subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
+            source,
         },
         // Every other node: rewrite each child. The walk used to recurse
         // through Filter, Project, Limit, Sort and Union only, so a scan under

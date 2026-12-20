@@ -15,13 +15,14 @@ use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 
 /// `column` in a form whose Arrow order is Cypher's `ORDER BY` order.
 ///
@@ -175,8 +176,8 @@ impl ExecutionPlan for BestByExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let sort_criteria = self.sort_criteria.clone();
         let schema = Arc::clone(&self.schema);
@@ -290,11 +291,10 @@ impl ExecutionPlan for BestByExec {
             RecordBatch::try_new(schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(BestByStream {
+        Ok(meter.output(Box::pin(BestByStream {
             state: BestByStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -314,19 +314,15 @@ enum BestByStreamState {
 struct BestByStream {
     state: BestByStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for BestByStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             BestByStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = BestByStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

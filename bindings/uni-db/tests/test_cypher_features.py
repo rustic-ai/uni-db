@@ -95,6 +95,26 @@ class TestExplainProfile:
             assert "actual_rows" in op
             assert "time_ms" in op
 
+    def test_profile_unmeasured_is_none(self, db_with_data):
+        """An unmeasured figure is None, never a zero (#363/#364).
+
+        Every operator of this plan records its rows, so each count is an
+        int. A full sort's time is unmeasured on DataFusion 54 (its metric
+        misses the deferred sort), so it reads None rather than ~0 ms.
+        """
+        db, session = db_with_data
+        results, profile = session.query_with(
+            "MATCH (n:Person) RETURN n.name AS name ORDER BY name"
+        ).profile()
+        assert len(results) == 3
+        for op in profile.operators:
+            assert isinstance(op["actual_rows"], int), op
+            assert op["time_ms"] is None or isinstance(op["time_ms"], float), op
+        sorts = [op for op in profile.operators if op["operator"] == "SortExec"]
+        assert sorts, profile.operators
+        assert sorts[0]["actual_rows"] == 3
+        assert sorts[0]["time_ms"] is None
+
 
 class TestQueryWithParameters:
     """Tests for parameterized queries."""

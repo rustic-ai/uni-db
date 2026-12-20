@@ -26,7 +26,7 @@ use arrow_array::builder::{Int64Builder, LargeListBuilder};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::SessionContext;
 use futures::Stream;
@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
 /// Maximum number of CTE iterations before forced termination.
@@ -177,7 +178,7 @@ impl ExecutionPlan for RecursiveCTEExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         // Clone all fields needed for the async computation
         let cte_name = self.cte_name.clone();
@@ -207,11 +208,10 @@ impl ExecutionPlan for RecursiveCTEExec {
             .await
         };
 
-        Ok(Box::pin(RecursiveCTEStream {
+        Ok(meter.output(Box::pin(RecursiveCTEStream {
             state: RecursiveCTEStreamState::Running(Box::pin(fut)),
             schema: self.output_schema.clone(),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -404,19 +404,15 @@ enum RecursiveCTEStreamState {
 struct RecursiveCTEStream {
     state: RecursiveCTEStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for RecursiveCTEStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             RecursiveCTEStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = RecursiveCTEStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

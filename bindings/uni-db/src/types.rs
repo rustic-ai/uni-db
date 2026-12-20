@@ -73,7 +73,9 @@ pub struct PyQueryMetrics {
     /// fragments, fewer reads) and is sensitive to caching. Do not read it as
     /// "did this query touch storage".
     pub lance_iops: u64,
-    /// Sub-plan executions performed by per-row expression fallbacks.
+    /// Sub-plan executions performed per outer row: correlated subqueries
+    /// evaluated per row (`EXISTS {}`, `COUNT {}`, `COLLECT {}`, `CALL {}`) and
+    /// expression fallbacks. A subquery planned as a join reads zero.
     ///
     /// An unanchored pattern comprehension plans once and executes per outer
     /// row; a count that grows with the row count while the answer does not
@@ -102,6 +104,13 @@ pub struct PyQueryMetrics {
     ///
     /// Bounded by the vertices searched, not by the paths emitted.
     pub shortest_path_adjacency_reads: u64,
+    /// Optimizer rewrites tried and declined for this query (a subquery left
+    /// per row, a join left a filtered cross product). Zero means no rewrite
+    /// that was tried fell back.
+    pub rewrites_declined: u64,
+    /// `rewrites_declined` by reason code (`rewrite.reason`), the codes
+    /// EXPLAIN lists among its warnings.
+    pub rewrites_declined_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 #[pymethods]
@@ -699,6 +708,10 @@ pub struct PyProfileOutput {
     /// Physical plans built: one for the query plus one per execution-time
     /// sub-plan.
     pub physical_plans: u64,
+    /// Planner warnings: the EXPLAIN warnings (index advice, every optimizer
+    /// rewrite declined with its reason code) plus the rewrites physical
+    /// planning declined while the query ran.
+    pub warnings: Vec<String>,
 }
 
 #[pymethods]
@@ -775,8 +788,9 @@ impl PyLocyProfile {
 
     /// The per-stratum / per-rule / per-iteration profile as nested Python
     /// dicts and lists (snake_case keys; operators carry `operator`,
-    /// `actual_rows`, `time_ms`). Each iteration also carries `planning_ms`
-    /// and `plans`, the physical planning done for that rule in that pass.
+    /// `actual_rows` and `time_ms`, each `None` when unmeasured). Each
+    /// iteration also carries `planning_ms` and `plans`, the physical
+    /// planning done for that rule in that pass.
     #[getter]
     fn strata(&self, py: Python) -> PyResult<Py<PyAny>> {
         let json = serde_json::to_value(&self.inner.profile.strata)

@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::CrdtMerge;
+use crate::validate::{CrdtInvariant, Validate};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
@@ -52,6 +53,13 @@ impl<T: Hash + Eq + Clone> GSet<T> {
     /// Returns true if the set is empty.
     pub fn is_empty(&self) -> bool {
         self.elements.is_empty()
+    }
+}
+
+impl<T: Hash + Eq + Clone> Validate for GSet<T> {
+    /// Every set is a valid state.
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        Ok(())
     }
 }
 

@@ -211,7 +211,7 @@ assert!(a.contains(&"apple".to_string()));
 
 ## LWWRegister (Last-Writer-Wins Register)
 
-A single-value register where conflicts are resolved by timestamp. The value with the highest timestamp wins.
+A single-value register where conflicts are resolved by timestamp. The value with the highest timestamp wins; equal timestamps are ordered by the value's bytes, identically on every replica.
 
 ### Use Cases
 - User profile fields
@@ -230,13 +230,22 @@ let mut reg = LWWRegister::new("initial".to_string(), 100);
 reg.set("newer".to_string(), 110);
 assert_eq!(reg.get(), "newer");
 
-// Older timestamp is ignored
+// A local write always wins over the state it replaces: a timestamp at or
+// below the current one is stamped current + 1.
 reg.set("older".to_string(), 105);
-assert_eq!(reg.get(), "newer");  // Still "newer"
-
-// Get current timestamp
-assert_eq!(reg.timestamp(), 110);
+assert_eq!(reg.get(), "older");
+assert_eq!(reg.timestamp(), 111);
 ```
+
+!!! note "Timestamp bump on local writes"
+    `set` (and `LWWMap::put` / `remove`) stamps a write whose timestamp is not
+    above the current one with `current + 1`, like a hybrid logical clock. So
+    `timestamp()` can read back larger than the value you passed, and a local
+    write at an older timestamp is no longer ignored: it wins. Without the
+    bump, a write at an equal timestamp could lose the byte tie-break to the
+    state it replaced, and merging the replica with its own earlier snapshot
+    undid the write. The bump is not configurable. Merging a *remote* state
+    still compares `(timestamp, bytes)` with no bump.
 
 ### Merge Behavior
 
@@ -325,11 +334,12 @@ use uni_crdt::Rga;
 let mut rga: Rga<char> = Rga::new();
 
 // Insert elements (returns ID for future reference)
-let id1 = rga.insert(None, 'H', 1);           // Insert at beginning
-let id2 = rga.insert(Some(id1), 'e', 2);      // Insert after id1
-let id3 = rga.insert(Some(id2), 'l', 3);
-let id4 = rga.insert(Some(id3), 'l', 4);
-rga.insert(Some(id4), 'o', 5);
+// `insert` returns Err(CrdtError::UnknownNode) for a prev_id it does not hold.
+let id1 = rga.insert(None, 'H', 1)?;           // Insert at beginning
+let id2 = rga.insert(Some(id1), 'e', 2)?;      // Insert after id1
+let id3 = rga.insert(Some(id2), 'l', 3)?;
+let id4 = rga.insert(Some(id3), 'l', 4)?;
+rga.insert(Some(id4), 'o', 5)?;
 
 // Convert to vector
 let text: String = rga.to_vec().into_iter().collect();
@@ -431,7 +441,7 @@ assert_eq!(a.get("node2"), 1);
 
 ## VCRegister (Vector-Clock Register)
 
-A register using vector clocks for causal ordering instead of timestamps. Provides better conflict detection than LWWRegister when nodes have clock skew.
+A multi-value register ordered by vector clocks instead of timestamps. Concurrent writes are all kept until a later write observes them, so no write is silently discarded, and the register works when node clocks are skewed.
 
 ### Use Cases
 - Causally-consistent single values
@@ -461,6 +471,11 @@ assert_eq!(clock.get("node_a"), 2);  // Incremented twice (new + set)
 
 ### Merge Behavior
 
+The state is a set of `(value, clock)` entries in which no clock happened
+before another. `set` replaces every entry the replica holds with one entry
+whose clock is the join of theirs, advanced at the actor. `merge` takes the
+union of both sides and drops every entry another entry dominates.
+
 ```rust
 use uni_crdt::{VCRegister, vc_register::MergeResult};
 
@@ -470,16 +485,14 @@ let r2 = r1.clone();
 // r1 advances causally
 r1.set("B".to_string(), "node1");
 
-// Merging: r1 is causally newer, keeps its value
+// Merging: r1 already observed r2's write, so nothing changes
 let mut r1_copy = r1.clone();
-let result = r1_copy.merge_register(&r2);
-assert_eq!(result, MergeResult::KeptSelf);
+assert_eq!(r1_copy.merge_register(&r2), MergeResult::KeptSelf);
 assert_eq!(r1_copy.get(), "B");
 
-// Merging other direction: r2 takes r1's value
+// Merging the other direction: the result is r1's state
 let mut r2_copy = r2.clone();
-let result = r2_copy.merge_register(&r1);
-assert_eq!(result, MergeResult::TookOther);
+assert_eq!(r2_copy.merge_register(&r1), MergeResult::TookOther);
 assert_eq!(r2_copy.get(), "B");
 ```
 
@@ -494,23 +507,52 @@ r1.set("A".to_string(), "node1");  // {node1: 2}
 let mut r2 = base.clone();
 r2.set("B".to_string(), "node2");  // {node1: 1, node2: 1}
 
-// These are concurrent (neither causally happened before the other)
-let result = r1.merge_register(&r2);
-assert_eq!(result, MergeResult::Concurrent);
+// Concurrent: both writes are kept
+assert_eq!(r1.merge_register(&r2), MergeResult::Concurrent);
+let mut all: Vec<&String> = r1.values().collect();
+all.sort();
+assert_eq!(all, ["A", "B"]);
 
-// On conflict: the larger serialized value wins on both sides, clocks merge
+// get() reads one value deterministically: the value with the largest
+// canonical JSON encoding, the same on every replica.
 assert_eq!(r1.get(), "B");
-assert_eq!(r1.clock().get("node1"), 2);
-assert_eq!(r1.clock().get("node2"), 1);
+
+// A later write observes both and supersedes them.
+r1.set("C".to_string(), "node1");
+assert_eq!(r1.values().count(), 1);
 ```
+
+### Reading from Cypher
+
+A stored `VCRegister` reads as `{t: "vr", d: {...}}`. `d.value` is always the
+deterministic read above, so existing queries keep returning one value of the
+same type. `crdt_values(...)` returns every concurrent value as a list (one
+element when the register is not conflicted; it also accepts an
+`LWWRegister`):
+
+```cypher
+MATCH (n:Doc) RETURN n.status.d.value AS status, crdt_values(n.status) AS all_statuses
+```
+
+### Wire Format and Upgrades
+
+An unconflicted register is stored in the original `{value, clock}` shape, so
+earlier releases read it. A conflicted register is stored as
+`{v: 2, value, entries: [{value, clock}, ...]}`; earlier releases refuse it with
+a decode error rather than reading one of the values as the only one.
+
+Registers written by earlier releases decode as a single entry. Their merge
+kept one value of a concurrent write under the joined clock and discarded the
+other; that value is not in the stored payload, and the upgrade cannot recover
+it.
 
 ### MergeResult Enum
 
 | Result | Meaning |
 |--------|---------|
-| `KeptSelf` | Self was causally newer or equal |
-| `TookOther` | Other was causally newer |
-| `Concurrent` | Updates were concurrent; the value with the larger serialized form wins (so every replica converges on the same value) and the clocks merge |
+| `KeptSelf` | `other` held nothing `self` had not observed; `self` is unchanged |
+| `TookOther` | `other` had observed everything `self` held; the result is `other` |
+| `Concurrent` | Each side held a write the other had not observed; both are kept |
 
 ---
 
@@ -529,8 +571,8 @@ let crdt = Crdt::GCounter(gc);
 // Serialize to MessagePack
 let bytes = crdt.to_msgpack().unwrap();
 
-// Deserialize
-let decoded = Crdt::from_msgpack(&bytes).unwrap();
+// Decode and validate (the one decoder; see "Validation" below)
+let decoded = uni_crdt::decode(bytes.as_slice()).unwrap().into_inner();
 
 // Merge works on wrapped types
 let mut a = Crdt::GCounter(GCounter::new());
@@ -550,6 +592,24 @@ a.merge(&b);
 | `Crdt::Rga` | `Rga<String>` | Replicated growable array |
 | `Crdt::VectorClock` | `VectorClock` | Causal-ordering clock |
 | `Crdt::VCRegister` | `VCRegister<serde_json::Value>` | Vector-clock register |
+
+### Validation
+
+Every decode checks the CRDT's invariants, not only its syntax. A payload that
+parses but describes a state no sequence of operations can reach (an ORSet dot
+beyond its version vector or shared by two elements, an Rga node with an
+unknown or cyclic `origin_left`, a GCounter total above `u64::MAX`, ...) is
+refused with `CrdtError::Invalid`.
+
+- **Writes** of an invalid payload to a CRDT property (Cypher `CREATE` / `SET`
+  with a JSON string, or a map through the API) fail with a constraint error.
+- **Reads** of a stored value that fails validation follow
+  `UniConfig::crdt_decode_mode` (`config({"crdt_decode_mode": ...})` in Python):
+  `Strict` (default) returns an error; `Lenient` logs a warning and returns the
+  stored value unchanged. This covers a Cypher `MATCH … RETURN` of a flushed
+  value. A decode that runs in a parallel partition DataFusion moved to
+  another task does not see the setting and stays `Strict`, so it errors
+  rather than returning a value you did not ask to accept.
 
 In Cypher DDL the CRDT property types are `GCOUNTER` and `LWWREGISTER`
 (`CREATE LABEL Page (views GCOUNTER)`); declare other kinds through the schema builder.
@@ -606,7 +666,8 @@ register.set(value, hlc_timestamp);
 
 ```rust
 // Need "add wins"? Use ORSet
-// Need "remove wins"? Use LWWMap, where a later remove timestamp wins
+// Need "remove wins"? Use LWWMap: on merge, the later remove timestamp wins (a local
+// put after a local remove is stamped above it, so the replica's own last write wins)
 // Need both? Consider custom CRDT composition
 ```
 

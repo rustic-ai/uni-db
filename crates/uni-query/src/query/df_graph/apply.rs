@@ -20,7 +20,7 @@
 //! An input with no rows yields no rows; the subquery does not run.
 
 use crate::query::df_graph::common::{
-    arrow_err, collect_all_partitions, compute_plan_properties, execute_subplan,
+    arrow_err, collect_input_partitions, compute_plan_properties, execute_subplan,
     execute_subplan_with_outer_row, execute_subplan_with_properties, extract_row_params,
     operator_reservation,
 };
@@ -34,7 +34,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::SessionContext;
 use futures::Stream;
@@ -47,6 +47,7 @@ use std::task::{Context, Poll};
 use uni_common::core::schema::Schema as UniSchema;
 use uni_common::{Edge, Node, Value};
 use uni_cypher::ast::{Expr, UnaryOp};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
 /// Apply (correlated subquery) execution plan.
@@ -204,20 +205,40 @@ impl ExecutionPlan for GraphApplyExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        // No physical children — sub-plans are re-planned at execution time
-        vec![]
+        // The input is pre-planned and executed as is, so it is a physical
+        // child: PROFILE reports its rows and time under it, and this
+        // operator's own time excludes them. The per-row sub-plans are
+        // re-planned at execution time and are not children; their work is
+        // this operator's own.
+        vec![&self.input_exec]
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(datafusion::error::DataFusionError::Plan(
-                "GraphApplyExec has no children".to_string(),
-            ));
-        }
-        Ok(self)
+        let [input_exec] = <[_; 1]>::try_from(children).map_err(|c| {
+            datafusion::error::DataFusionError::Plan(format!(
+                "GraphApplyExec expects exactly 1 child, got {}",
+                c.len()
+            ))
+        })?;
+        let mut new = Self::new(
+            input_exec,
+            self.subquery_plan.clone(),
+            self.input_filter.clone(),
+            self.graph_ctx.clone(),
+            self.session_ctx.clone(),
+            self.storage.clone(),
+            self.schema_info.clone(),
+            self.params.clone(),
+            self.output_schema.clone(),
+            self.kept_input_indices.to_vec(),
+            self.kept_input_overrides.to_vec(),
+            self.mutation_ctx.clone(),
+        );
+        new.subplan_properties = self.subplan_properties.clone();
+        Ok(Arc::new(new))
     }
 
     fn execute(
@@ -225,7 +246,8 @@ impl ExecutionPlan for GraphApplyExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_meter = meter.clone();
 
         let input_exec = self.input_exec.clone();
         let subquery_plan = self.subquery_plan.clone();
@@ -256,15 +278,15 @@ impl ExecutionPlan for GraphApplyExec {
                 &kept_input_overrides,
                 mutation_ctx.as_ref(),
                 subplan_properties.as_deref(),
+                &input_meter,
             )
             .await
         };
 
-        Ok(Box::pin(ApplyStream {
+        Ok(meter.output(Box::pin(ApplyStream {
             state: ApplyStreamState::Running(Box::pin(fut)),
             schema: self.output_schema.clone(),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -500,6 +522,7 @@ fn is_procedure_call(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Apply { .. }
         | LogicalPlan::RecursiveCTE { .. }
         | LogicalPlan::SubqueryCall { .. }
+        | LogicalPlan::SubqueryJoin { .. }
         | LogicalPlan::VectorKnn { .. }
         | LogicalPlan::ShortestPath { .. }
         | LogicalPlan::AllShortestPaths { .. }
@@ -573,6 +596,7 @@ async fn run_apply(
     kept_input_overrides: &[Option<(String, String)>],
     mutation_ctx: Option<&Arc<MutationContext>>,
     subplan_properties: Option<&HashMap<String, std::collections::HashSet<String>>>,
+    meter: &OperatorMeter,
 ) -> DFResult<RecordBatch> {
     let apply_start = std::time::Instant::now();
     let is_proc_call = is_procedure_call(subquery_plan);
@@ -584,7 +608,8 @@ async fn run_apply(
     // indexes into it per row while every sub-plan runs -- so the reservation
     // lives here rather than inside the collect.
     let mut reservation = operator_reservation("GraphApplyExec", 0, &task_ctx);
-    let input_batches = collect_all_partitions(&input_exec, task_ctx, &mut reservation).await?;
+    let input_batches =
+        collect_input_partitions(&input_exec, task_ctx, &mut reservation, meter).await?;
 
     // 2. Collect (batch_ref, row_idx) for rows that pass the input filter,
     //    along with their Value-based params for subquery injection.
@@ -747,6 +772,9 @@ async fn run_apply(
             let subplan_elapsed = subplan_start.elapsed();
             total_subplan_time += subplan_elapsed;
             subplan_executions += 1;
+            if let Some(counters) = graph_ctx.counters() {
+                counters.add_subquery_execution();
+            }
 
             tracing::debug!(
                 "run_apply: execute_subplan #{} took {:?}",
@@ -1128,19 +1156,15 @@ enum ApplyStreamState {
 struct ApplyStream {
     state: ApplyStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for ApplyStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             ApplyStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = ApplyStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

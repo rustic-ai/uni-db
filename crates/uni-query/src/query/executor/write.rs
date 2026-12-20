@@ -3939,7 +3939,8 @@ impl Executor {
         // state and ordering semantics are preserved.
         let mut pending_v: HashMap<String, PendingVertexSet> = HashMap::new();
         let mut pending_e: HashMap<String, PendingEdgeSet> = HashMap::new();
-        // Which writes an item sees (Neo4j 5 and 25 agree): a plain
+        // Which writes an item sees (matches the reference openCypher
+        // behaviour, measured): a plain
         // `n.p = expr` reads the row as the items before it left the row's
         // flat `var.prop` columns, which a plain item does not update -- so
         // the plain items of one run all read the same state. A map item

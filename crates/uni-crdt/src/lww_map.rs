@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::validate::{CrdtInvariant, Validate};
 use crate::{CrdtMerge, LWWRegister};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,10 @@ impl<K: Hash + Eq + Clone, V: Clone> LWWMap<K, V> {
 
     /// Put a key-value pair into the map with a timestamp.
     ///
+    /// On a key already present this is [`LWWRegister::set`]: a timestamp at
+    /// or below the key's current one is stamped `current + 1`, so a local
+    /// write always wins over the state it replaces.
+    ///
     /// A first write to a key that is not yet present always wins: instead of
     /// seeding a sentinel-timestamped register (which would reserve part of the
     /// `i64` range and silently drop writes with sufficiently negative
@@ -45,6 +50,8 @@ impl<K: Hash + Eq + Clone, V: Clone> LWWMap<K, V> {
     }
 
     /// Remove a key from the map with a timestamp (using a tombstone).
+    ///
+    /// Timestamps are bumped as for [`put`](Self::put).
     ///
     /// As with [`put`](Self::put), a first observation of a key is recorded
     /// directly from this write, so no sentinel timestamp is reserved and every
@@ -80,6 +87,13 @@ impl<K: Hash + Eq + Clone, V: Clone> LWWMap<K, V> {
     /// Returns true if the map has no non-tombstoned entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> Validate for LWWMap<K, V> {
+    /// Every map of registers is a valid state.
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        Ok(())
     }
 }
 
@@ -119,8 +133,9 @@ mod tests {
         map.remove(&"a".to_string(), 110);
         assert_eq!(map.get(&"a".to_string()), None);
 
+        // A local put at an older timestamp still wins (stamped 111).
         map.put("a".to_string(), 2, 105);
-        assert_eq!(map.get(&"a".to_string()), None); // 105 < 110
+        assert_eq!(map.get(&"a".to_string()), Some(&2));
     }
 
     #[test]

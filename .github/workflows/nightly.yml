@@ -294,7 +294,10 @@ jobs:
     if: github.repository == 'rustic-ai/uni-db'
     name: Fuzz (parsers & codecs)
     runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
-    timeout-minutes: 60
+    # 8 targets x 5 min = 40 min of fuzzing, plus the build. 60 fit the
+    # original 4 targets; the CRDT and catalog decoders (RFC 2026-12-19 §6.5)
+    # doubled the fuzzing time.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -341,7 +344,7 @@ jobs:
         # core"). Pin the runner's native gnu target (dynamic libc + prebuilt
         # instrumentable std) so the default never leaks in.
         run: |
-          for target in cypher_parse locy_parse wal_decode btic_decode; do
+          for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
             echo "::group::fuzz $target"
             # Keep discovered inputs in the writable corpus and replay the
             # curated regressions too (including parser timeout artifacts).

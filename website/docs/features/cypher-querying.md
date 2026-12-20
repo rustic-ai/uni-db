@@ -82,7 +82,8 @@ returned to the caller; `elementId(entity)` is its string representation.
   `MATCH (m) WHERE id(m) = id(n) SET m.p = …`, a `FOREACH` body's `MERGE`).
   The clauses after a write see the writes of *every* row, the later rows'
   included: `MATCH (n:P) UNWIND [1, 2] AS x CALL { WITH n, x SET n.p = n.p + x }
-  RETURN n.p` on `{p: 0}` returns 3 twice, as Neo4j does, and so does
+  RETURN n.p` on `{p: 0}` returns 3 twice, matching the reference openCypher
+  behaviour, and so does
   `RETURN n.p` after a plain `SET`, a `FOREACH`, or a `CALL` that returns
   something else. A `CALL` body's own `RETURN` is evaluated in its run (1, then
   3 above). Earlier releases read each row's copy of `n` as of the `MATCH`:
@@ -102,7 +103,7 @@ returned to the caller; `elementId(entity)` is its string representation.
   `RETURN DISTINCT`, an `ORDER BY` after `WITH DISTINCT` may name only what
   the `WITH` projects (or an expression over it):
   `MATCH (n) WITH DISTINCT n.name AS name ORDER BY n.age RETURN name` fails
-  with `SyntaxError: UndefinedVariable` (Neo4j: error 42N44), because the
+  with `SyntaxError: UndefinedVariable` (GQLSTATUS 42N44), because the
   deduplicated rows no longer carry `n`. Earlier releases accepted it.
 - **Recursive queries report budget exhaustion.** `WITH RECURSIVE` has a
   1,000-round iteration budget. If convergence has not been established within

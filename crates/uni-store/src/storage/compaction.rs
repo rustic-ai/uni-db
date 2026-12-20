@@ -16,7 +16,6 @@ use tracing::{error, info, instrument};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::DataType;
 use uni_common::{Properties, Value};
-use uni_crdt::Crdt;
 
 pub struct Compactor {
     storage: Arc<StorageManager>,
@@ -532,8 +531,10 @@ impl Compactor {
         if b.is_null() {
             return Ok(a.clone());
         }
-        let mut crdt_a: Crdt = serde_json::from_value(a.clone().into())?;
-        let crdt_b: Crdt = serde_json::from_value(b.clone().into())?;
+        let a_json: serde_json::Value = a.clone().into();
+        let b_json: serde_json::Value = b.clone().into();
+        let mut crdt_a = uni_crdt::decode(&a_json)?.into_inner();
+        let crdt_b = uni_crdt::decode(&b_json)?.into_inner();
         // Operand order: self=existing (a), other=new (b). Preserve — a custom
         // provider's merge may be non-commutative.
         match registry {

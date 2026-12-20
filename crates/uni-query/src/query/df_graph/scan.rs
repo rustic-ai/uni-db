@@ -38,7 +38,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
@@ -51,6 +51,7 @@ use uni_common::Properties;
 use uni_common::Value;
 use uni_common::core::id::Vid;
 use uni_common::core::schema::Schema as UniSchema;
+use uni_plugin::metered::OperatorMeter;
 use uni_store::backend::types::{CmpOp, FilterExpr, Scalar};
 use uni_store::runtime::columnar_scan::{
     L0PropertyPrefilter, build_overflow_property_column, drop_superseded_pushdown_rows,
@@ -696,7 +697,7 @@ impl ExecutionPlan for GraphScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Named so `collect_plan_metrics` can find it; a scan that consults no
         // index still registers the metric at zero, which is what lets
         // `index_hits: Some(0)` mean "asked and did not" rather than "unknown".
@@ -741,7 +742,7 @@ impl ExecutionPlan for GraphScanExec {
             ),
         };
 
-        Ok(Box::pin(GraphScanStream::new(
+        Ok(meter.output(Box::pin(GraphScanStream::new(
             self.graph_ctx.clone(),
             self.label.clone(),
             self.variable.clone(),
@@ -752,14 +753,13 @@ impl ExecutionPlan for GraphScanExec {
             extra_lance_filter,
             extra_runtime_filter,
             self.schema.clone(),
-            metrics,
             index_consulted,
             context.session_config().batch_size(),
             context.memory_pool(),
             self.fetch,
             self.planner_l0_prefilter.clone(),
             self.candidate_prefilter.clone(),
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -781,7 +781,7 @@ impl ExecutionPlan for GraphScanExec {
     /// less, never answer differently.
     ///
     /// The planner only offers this for a bare labelled scan under a limit with
-    /// no ordering; see `df_planner::push_fetch_into_scan` for the guard.
+    /// no ordering; see `df_graph::fetch_pushdown` for the guard.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         Some(Arc::new(Self {
             graph_ctx: self.graph_ctx.clone(),
@@ -1164,9 +1164,6 @@ struct GraphScanStream {
     /// Stream state.
     state: GraphScanState,
 
-    /// Metrics.
-    metrics: BaselineMetrics,
-
     /// Per-node count of scans that consulted a scalar index, surfaced as
     /// `OperatorStats::index_hits`.
     index_consulted: Count,
@@ -1203,7 +1200,6 @@ impl GraphScanStream {
         extra_lance_filter: Option<String>,
         extra_runtime_filter: Option<Arc<dyn PhysicalExpr>>,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
         index_consulted: Count,
         slice_size: usize,
         pool: &Arc<dyn MemoryPool>,
@@ -1232,7 +1228,6 @@ impl GraphScanStream {
             candidate_prefilter,
             schema,
             state,
-            metrics,
             index_consulted,
             slice_size: slice_size.max(1),
             reservation: MemoryConsumer::new("GraphScanExec").register(pool),
@@ -3008,8 +3003,6 @@ impl Stream for GraphScanStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             // Use a temporary to avoid borrow issues
             let state = std::mem::replace(&mut self.state, GraphScanState::Done);
@@ -3219,8 +3212,6 @@ impl Stream for GraphScanStream {
                 }
                 GraphScanState::Executing { mut fut, resume } => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         match batch {
                             // Hand the result out in `batch_size` slices rather
                             // than as one batch — see `GraphScanState::Slicing`.

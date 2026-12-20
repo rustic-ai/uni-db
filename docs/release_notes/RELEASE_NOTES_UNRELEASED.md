@@ -4,6 +4,10 @@ Changes since [5.3.0](RELEASE_NOTES_5.3.0.md).
 
 Add new changes here.
 
+## Breaking changes
+
+- **PROFILE:** `OperatorStats::actual_rows` is `Option<usize>` and `OperatorStats::time_ms` is `Option<f64>` (Python: the `actual_rows` / `time_ms` operator keys may be `None`), in Cypher and Locy profiles. `None` means unmeasured; an operator without metrics used to read as 0 rows and 0 ms. `time_ms` is the operator's own compute time: a parent no longer counts its children's time, so the times of a single-partition plan sum to at most the wall time. A full `SortExec` (no `LIMIT`) reports `time_ms = None` on DataFusion 54, whose metric misses the sort (#364), and so do `HashJoinExec`, `CrossJoinExec` and `NestedLoopJoinExec`, whose metric includes their build side's time. `OperatorStats` implements `Display`, writing `unmeasured` for a `None`.
+
 ## Features
 
 - **Indexes:** a BTree, Hash or Bitmap index on a `DATETIME` property builds and is used. It is built on a hidden key column holding each value's instant; `=`, `<`, `<=`, `>`, `>=`, `IN` and pattern-map equality against a constant DATETIME (a literal, a `datetime(...)` call, `datetime()`, or a parameter) read only matching rows from storage, with the predicate still applied, so answers are those of an unindexed scan. `<>`, comparisons with other types and `datetime.realtime()` are answered without it. An index on a `DATETIME` property recorded `Failed` by an earlier release (or declared before its property was typed `DATETIME`) is built at the next writable open, never inside a flush or on a fork. A store with such an index opened by an older release sees it as a BTree it cannot build, as before.
@@ -14,6 +18,8 @@ Add new changes here.
 - **Indexes:** a BTree, Hash or Bitmap index that no predicate could use is refused with the index kind that fits: a `LIST<STRING>` points to `CREATE INVERTED INDEX`, a `VECTOR` or list of vectors to `CREATE VECTOR INDEX`, a whole `JSON` column to `CREATE JSON FULLTEXT INDEX` or a typed-MAP key path, a whole `MAP` to an index on `n.m.<key>`; other lists and `DURATION` (durations are not ordered) take no scalar index. A `DURATION` or `JSON` BTree already in a catalog keeps building and opening as before.
 
 ## Fixes
+
+- **PROFILE:** `DeadlineGuardExec`, `ReadSetRecordingExec`, `OptionalSourceRowIdExec`, `LocyGenerateExec`, `LocyModelInvokeExec`, `PowerStepExec`, `GraphGatherStepExec` and the plugin `StorageScanExec` report their rows and time; they read as 0 (#363). `OptionalFilterExec`, `BestByExec`, `FoldExec`, `PriorityExec`, `VidLookupJoinExec`, `PropertyLookupJoinExec`, the mutation operators, `ForeachExec` and the other custom operators no longer count their children's time (or, for the mutation operators, the time spent waiting) as their own. `GraphApplyExec` reports its input as a child, so the input's rows and time appear under it.
 
 - **Indexes:** an index on a `DATETIME`, `BTIC` or `TIME` property declared through `uni.schema.createIndex` before the label has rows is built at the first flush; it was left unbuilt until the next writable open.
 - **Indexes:** `CREATE INDEX i …` whose name `i` is already an index on another label or property is refused; it replaced that index in the catalog, and a refused type (`DURATION`, `JSON`) slipped through as "already recorded".

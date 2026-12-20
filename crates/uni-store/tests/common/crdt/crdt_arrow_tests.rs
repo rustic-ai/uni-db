@@ -262,9 +262,9 @@ mod encoding {
     #[test]
     fn test_encode_rga_from_json() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, "H".to_string(), 1);
-        let id2 = rga.insert(Some(id1), "i".to_string(), 2);
-        rga.insert(Some(id2), "!".to_string(), 3);
+        let id1 = rga.insert(None, "H".to_string(), 1).unwrap();
+        let id2 = rga.insert(Some(id1), "i".to_string(), 2).unwrap();
+        rga.insert(Some(id2), "!".to_string(), 3).unwrap();
 
         let crdt = Crdt::Rga(rga);
         let val: Value = serde_json::to_value(&crdt)
@@ -697,9 +697,9 @@ mod roundtrip {
     #[test]
     fn test_roundtrip_rga() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, "A".to_string(), 1);
-        let id2 = rga.insert(Some(id1), "B".to_string(), 2);
-        let id3 = rga.insert(Some(id2), "C".to_string(), 3);
+        let id1 = rga.insert(None, "A".to_string(), 1).unwrap();
+        let id2 = rga.insert(Some(id1), "B".to_string(), 2).unwrap();
+        let id3 = rga.insert(Some(id2), "C".to_string(), 3).unwrap();
         rga.delete(id2); // Delete "B"
 
         test_roundtrip_for_type(Crdt::Rga(rga), DataType::Crdt(CrdtType::Rga), |decoded| {

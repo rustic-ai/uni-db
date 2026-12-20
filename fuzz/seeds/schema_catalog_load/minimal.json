@@ -1,0 +1,1 @@
+{"schema_version":2,"labels":{"Person":{"id":1,"created_at":"2026-12-19T00:00:00Z","state":"Active","description":null}},"edge_types":{"KNOWS":{"id":1,"src_labels":["Person"],"dst_labels":["Person"],"state":"Active","description":null}},"properties":{"Person":{}},"indexes":[],"constraints":[]}

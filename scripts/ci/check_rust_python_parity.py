@@ -194,6 +194,7 @@ BUILDER_NOT_BOUND = {
     # mutators and iterator adaptors have no counterpart by design.
     "QueryResult.new": "constructor",
     "QueryResult.set_counters": "internal; populated inside the executor",
+    "QueryResult.set_declined_reasons": "internal; populated inside the executor",
     "QueryResult.set_frontend_timing": "internal; populated inside the executor",
     "QueryResult.update_parse_timing": "internal; populated inside the executor",
     "QueryResult.into_rows": "by-value Rust accessor; Python `rows` already owns its list",

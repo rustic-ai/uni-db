@@ -51,12 +51,14 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, RecordBatchStream,
 };
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use uni_plugin::adapters::catalog_from_storage::STORAGE_FILTER_UNENCODABLE;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::pushdown::{FilterApplication, SupportsFilterPushdown};
 use uni_plugin::traits::storage::Storage;
 
@@ -224,6 +226,7 @@ pub struct StorageScanExec {
     filters: Vec<Expr>,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl fmt::Debug for StorageScanExec {
@@ -265,6 +268,7 @@ impl StorageScanExec {
             filters,
             limit,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -327,6 +331,7 @@ impl ExecutionPlan for StorageScanExec {
         let limit = self.limit;
         let projected_schema = Arc::clone(&self.projected_schema);
         let full_schema_for_stream = Arc::clone(&self.full_schema);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         let inner = stream::once(async move {
             let _ = full_schema_for_stream;
@@ -369,10 +374,14 @@ impl ExecutionPlan for StorageScanExec {
             limit,
         );
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
             projected_schema,
             adapted,
-        )))
+        ))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 
     fn partition_statistics(&self, _partition: Option<usize>) -> DfResult<Arc<Statistics>> {

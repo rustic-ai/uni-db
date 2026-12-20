@@ -1706,6 +1706,7 @@ Typed output from ``session.query_with(cypher).profile()``.
 | `logical_planning_ms` | `float` |
 | `physical_planning_ms` | `float` |
 | `physical_plans` | `int` |
+| `warnings` | `list[str]` |
 
 ---
 
@@ -1856,6 +1857,8 @@ Query performance metrics returned with every query result.
 | `physical_plan_time_ms` | `float` |
 | `shortest_path_searches` | `int` |
 | `shortest_path_adjacency_reads` | `int` |
+| `rewrites_declined` | `int` |
+| `rewrites_declined_by_reason` | `dict[str, int]` |
 
 ---
 

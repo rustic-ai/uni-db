@@ -2,14 +2,22 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::CrdtMerge;
+use crate::validate::{CrdtInvariant, Validate};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 /// Vector clock for causal ordering in distributed systems.
 ///
-/// Maps actor IDs to logical counters.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+/// Maps actor IDs to logical counters. A missing actor and an actor at `0`
+/// mean the same thing; comparisons treat them alike, and decoding drops
+/// zero entries so stored clocks are canonical.
+///
+/// # Invariants ([`Validate`])
+///
+/// - No actor maps to `0`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(from = "VectorClockWire")]
 pub struct VectorClock {
     pub clocks: FxHashMap<String, u64>,
 }
@@ -20,8 +28,15 @@ impl VectorClock {
     }
 
     /// Increment the clock for an actor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor's counter is already `u64::MAX`.
     pub fn increment(&mut self, actor: &str) {
-        *self.clocks.entry(actor.to_string()).or_insert(0) += 1;
+        let slot = self.clocks.entry(actor.to_string()).or_insert(0);
+        *slot = slot
+            .checked_add(1)
+            .expect("vector clock counter overflowed u64");
     }
 
     /// Get the clock value for an actor.
@@ -32,6 +47,9 @@ impl VectorClock {
     /// Merge another vector clock into this one (point-wise maximum).
     pub fn merge_clock(&mut self, other: &VectorClock) {
         for (actor, &count) in &other.clocks {
+            if count == 0 {
+                continue;
+            }
             let entry = self.clocks.entry(actor.clone()).or_insert(0);
             *entry = (*entry).max(count);
         }
@@ -90,9 +108,49 @@ impl VectorClock {
     }
 }
 
+/// Equality up to zero entries: `{a: 0}` equals `{}`.
+impl PartialEq for VectorClock {
+    fn eq(&self, other: &Self) -> bool {
+        self.clocks
+            .iter()
+            .all(|(actor, &count)| other.get(actor) == count)
+            && other
+                .clocks
+                .iter()
+                .all(|(actor, &count)| self.get(actor) == count)
+    }
+}
+
 impl CrdtMerge for VectorClock {
     fn merge(&mut self, other: &Self) {
         self.merge_clock(other);
+    }
+}
+
+impl Validate for VectorClock {
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        match self.clocks.iter().find(|(_, c)| **c == 0) {
+            Some((actor, _)) => Err(CrdtInvariant::new(
+                "VectorClock",
+                format!("actor {actor:?} has a zero counter (zero entries must be absent)"),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Wire shape; zero entries are dropped on decode.
+#[derive(Deserialize)]
+struct VectorClockWire {
+    clocks: FxHashMap<String, u64>,
+}
+
+impl From<VectorClockWire> for VectorClock {
+    fn from(mut wire: VectorClockWire) -> Self {
+        wire.clocks.retain(|_, c| *c != 0);
+        VectorClock {
+            clocks: wire.clocks,
+        }
     }
 }
 

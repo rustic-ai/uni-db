@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::CrdtMerge;
+use crate::validate::{CrdtInvariant, Validate};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
@@ -33,14 +34,28 @@ fn new_actor() -> String {
 ///
 /// Serialized (v2) shape is `{ dots, vv }`. Legacy v1 payloads
 /// (`{ elements, tombstones }`, opaque `Uuid` tags) are still accepted on
-/// decode and upgraded in place: every element with at least one non-tombstoned
-/// tag is preserved (its dead tags discarded). The per-replica `actor` is
-/// runtime-only and never serialized — it is minted fresh on construction and on
-/// decode, so two processes loading the same persisted blob can never collide on
-/// a shared actor id.
+/// decode and upgraded deterministically (see `upgrade_v1`). A payload mixing
+/// both shapes is refused. The per-replica `actor` is runtime-only and never
+/// serialized: it is minted fresh on construction and on decode, so two
+/// processes loading the same persisted blob never add under a shared actor id.
+///
+/// # Invariants ([`Validate`], checked on every decode)
+///
+/// - Every dot's counter is at least 1 and at most `vv[actor]` (so its actor is
+///   in the version vector). A dot beyond the version vector would survive a
+///   later remove followed by a merge with the pre-remove state (#369).
+/// - Each dot belongs to one element.
+/// - No element has an empty dot set and no version-vector entry is 0
+///   (decoders normalize both away; they carry no meaning).
+///
+/// # Actor identity
+///
+/// `clone()` copies the actor id. Two copies that both `add` mint the same
+/// dots, and merging them breaks the one-element-per-dot invariant. Use
+/// [`fork`](Self::fork) for a replica that will be mutated independently.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
-    from = "ORSetWire<T>",
+    try_from = "ORSetWire<T>",
     into = "ORSetWireV2<T>",
     bound(
         serialize = "T: Serialize + Hash + Eq + Clone",
@@ -87,7 +102,9 @@ impl<T: Hash + Eq + Clone> ORSet<T> {
     /// supersedes any earlier dots for the element, and returns it.
     pub fn add(&mut self, element: T) -> Dot {
         let counter = self.vv.entry(self.actor.clone()).or_insert(0);
-        *counter += 1;
+        *counter = counter
+            .checked_add(1)
+            .expect("ORSet actor counter overflowed u64");
         let dot: Dot = (self.actor.clone(), *counter);
         let mut set = FxHashSet::default();
         set.insert(dot.clone());
@@ -201,9 +218,10 @@ impl<T: Hash + Eq + Clone> From<ORSet<T>> for ORSetWireV2<T> {
     }
 }
 
-/// Permissive decode shape accepting both v2 (`dots`/`vv`) and legacy v1
+/// Decode shape accepting v2 (`dots`/`vv`) and legacy v1
 /// (`elements`/`tombstones`) payloads. All fields are optional so a payload
-/// carrying only one shape's fields deserializes cleanly.
+/// carrying only one shape's fields deserializes; carrying fields of both
+/// shapes is refused.
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "T: Deserialize<'de> + Hash + Eq + Clone"))]
 struct ORSetWire<T: Hash + Eq + Clone> {
@@ -218,8 +236,19 @@ struct ORSetWire<T: Hash + Eq + Clone> {
     tombstones: Option<FxHashSet<Uuid>>,
 }
 
-impl<T: Hash + Eq + Clone> From<ORSetWire<T>> for ORSet<T> {
-    fn from(wire: ORSetWire<T>) -> Self {
+/// Actor of the synthetic dot that stands for a legacy v1 tag.
+///
+/// Derived from the tag itself, so every decode of the same v1 payload, on any
+/// replica, mints the same dots, and two v1 replicas that share a tag agree on
+/// its dot. A tag is a random `Uuid`, so two unrelated payloads never collide.
+fn v1_tag_actor(tag: &Uuid) -> String {
+    format!("v1:{tag}")
+}
+
+impl<T: Hash + Eq + Clone> TryFrom<ORSetWire<T>> for ORSet<T> {
+    type Error = CrdtInvariant;
+
+    fn try_from(wire: ORSetWire<T>) -> Result<Self, CrdtInvariant> {
         let ORSetWire {
             dots,
             vv,
@@ -227,31 +256,29 @@ impl<T: Hash + Eq + Clone> From<ORSetWire<T>> for ORSet<T> {
             tombstones,
         } = wire;
 
-        // v2: use as-is, mint a fresh local actor.
-        //
-        // #233 Tier 1: this was a permissive `if let`, so a v2 payload
-        // carrying `dots` but no `vv` fell through to the v1 upgrade branch —
-        // where `elements` is `None` — and decoded to an EMPTY ORSet. Total
-        // silent element loss where the payload plainly identified itself as
-        // v2. This crate's own writer always emits both, so the shape is not
-        // producible here, but the decoder accepts foreign bytes.
-        match (dots, vv) {
-            (Some(dots), Some(vv)) => {
-                return ORSet {
-                    dots,
-                    vv,
-                    actor: new_actor(),
-                };
-            }
+        if (dots.is_some() || vv.is_some()) && (elements.is_some() || tombstones.is_some()) {
+            return Err(CrdtInvariant::new(
+                "ORSet",
+                "payload mixes v2 fields (dots/vv) with v1 fields (elements/tombstones)",
+            ));
+        }
+
+        let (mut dots, mut vv) = match (dots, vv) {
+            (Some(dots), Some(vv)) => (dots, vv),
             (Some(dots), None) => {
-                // The version vector is derivable from the dots: every dot an
-                // element carries has been observed by definition. This is a
-                // lower bound (a `vv` entry can legitimately outlive the dots
-                // it dominates), but it keeps every element, where falling
-                // through to the v1 branch dropped all of them.
+                // #233 compatibility: a v2 payload carrying `dots` but no `vv`.
+                // The version vector is derived from the dots: every dot an
+                // element carries has been observed. This is a LOWER bound and
+                // therefore lossy: an actor whose every dot was removed has no
+                // dot left to vouch for it, so its removals are forgotten, and
+                // merging this state with an older snapshot that still holds
+                // such a dot resurrects that element. The payload does not say
+                // what was removed, so nothing better is recoverable; keeping
+                // the surviving elements beats decoding an empty set.
                 tracing::warn!(
                     "ORSet decode: v2 payload carries `dots` but no `vv`; deriving the version \
-                     vector from the observed dots rather than decoding an empty set",
+                     vector from the observed dots. Removals by actors with no surviving dot \
+                     are forgotten and a stale replica can resurrect those elements",
                 );
                 let mut vv: FxHashMap<String, u64> = FxHashMap::default();
                 for tags in dots.values() {
@@ -260,59 +287,116 @@ impl<T: Hash + Eq + Clone> From<ORSetWire<T>> for ORSet<T> {
                         *slot = (*slot).max(*counter);
                     }
                 }
-                return ORSet {
-                    dots,
-                    vv,
-                    actor: new_actor(),
-                };
+                (dots, vv)
             }
-            (None, Some(vv)) => {
-                // No dots is a legitimate state (everything removed), so the
-                // version vector alone decodes faithfully to an empty set.
-                return ORSet {
-                    dots: FxHashMap::default(),
-                    vv,
-                    actor: new_actor(),
-                };
-            }
-            (None, None) => {}
-        }
+            // No dots is a legitimate state (everything removed): the version
+            // vector alone decodes faithfully to an empty set.
+            (None, Some(vv)) => (FxHashMap::default(), vv),
+            (None, None) => upgrade_v1(elements, tombstones),
+        };
 
-        // v1 → v2 upgrade: keep elements with at least one live tag, assigning
-        // each a synthetic dot under a freshly-minted actor unique to this
-        // decode; discard tombstones.
-        //
-        // The upgrade actor MUST be per-decode and globally unique (never a
-        // shared constant). Two replicas that independently upgrade v1 payloads
-        // would otherwise mint colliding dots such as `(shared, 1)`, and each
-        // replica's version vector would falsely claim to have "observed" the
-        // other's synthetic dots. On merge those self-only dots fail the strict
-        // `> other.vv` survival test and the elements are silently dropped.
-        // A distinct actor per decode makes every upgraded dot genuinely
-        // unobserved by any other replica, preserving add-wins semantics.
-        let tombstones = tombstones.unwrap_or_default();
-        let actor = new_actor();
-        let mut new_dots: FxHashMap<T, FxHashSet<Dot>> = FxHashMap::default();
-        let mut counter: u64 = 0;
-        if let Some(elements) = elements {
-            for (elem, tags) in elements {
-                if tags.iter().any(|tag| !tombstones.contains(tag)) {
-                    counter += 1;
-                    let mut set = FxHashSet::default();
-                    set.insert((actor.clone(), counter));
-                    new_dots.insert(elem, set);
+        // Normalize what carries no meaning: an element with no dots is
+        // absent, and a version-vector entry at 0 observed nothing.
+        dots.retain(|_, d| !d.is_empty());
+        vv.retain(|_, c| *c != 0);
+
+        let set = ORSet {
+            dots,
+            vv,
+            actor: new_actor(),
+        };
+        set.validate()?;
+        Ok(set)
+    }
+}
+
+/// v1 to v2 upgrade.
+///
+/// Each live v1 tag becomes the dot `(v1:<tag>, 1)`, and every tag the payload
+/// mentions (live or tombstoned) is recorded as observed in the version
+/// vector. Dots are a pure function of the payload: two decodes of the same
+/// bytes agree, so a remove on one copy is honored when merged with the other.
+/// (Minting a fresh actor per decode, as earlier releases did, made the two
+/// copies disagree on dot identity and the removed element came back.)
+/// Recording tombstoned tags keeps a removal on one v1 replica effective
+/// against another v1 replica that still holds the tag live.
+fn upgrade_v1<T: Hash + Eq + Clone>(
+    elements: Option<FxHashMap<T, FxHashSet<Uuid>>>,
+    tombstones: Option<FxHashSet<Uuid>>,
+) -> (FxHashMap<T, FxHashSet<Dot>>, FxHashMap<String, u64>) {
+    let tombstones = tombstones.unwrap_or_default();
+    let mut dots: FxHashMap<T, FxHashSet<Dot>> = FxHashMap::default();
+    let mut vv: FxHashMap<String, u64> = FxHashMap::default();
+    for tag in &tombstones {
+        vv.insert(v1_tag_actor(tag), 1);
+    }
+    for (elem, tags) in elements.unwrap_or_default() {
+        let mut live: FxHashSet<Dot> = FxHashSet::default();
+        for tag in &tags {
+            let actor = v1_tag_actor(tag);
+            vv.insert(actor.clone(), 1);
+            if !tombstones.contains(tag) {
+                live.insert((actor, 1));
+            }
+        }
+        if !live.is_empty() {
+            dots.insert(elem, live);
+        }
+    }
+    (dots, vv)
+}
+
+impl<T: Hash + Eq + Clone> Validate for ORSet<T> {
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        const NAME: &str = "ORSet";
+        let mut seen: FxHashSet<&Dot> = FxHashSet::default();
+        for dots in self.dots.values() {
+            if dots.is_empty() {
+                return Err(CrdtInvariant::new(NAME, "an element has an empty dot set"));
+            }
+            for dot in dots {
+                let (actor, counter) = dot;
+                if *counter == 0 {
+                    return Err(CrdtInvariant::new(
+                        NAME,
+                        format!("dot ({actor:?}, 0): counters start at 1"),
+                    ));
+                }
+                match self.vv.get(actor) {
+                    None => {
+                        return Err(CrdtInvariant::new(
+                            NAME,
+                            format!(
+                                "dot ({actor:?}, {counter}): actor missing from the version vector"
+                            ),
+                        ));
+                    }
+                    Some(seen_up_to) if counter > seen_up_to => {
+                        return Err(CrdtInvariant::new(
+                            NAME,
+                            format!(
+                                "dot ({actor:?}, {counter}) is beyond the version vector \
+                                 ({seen_up_to}): a later remove could not suppress it"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if !seen.insert(dot) {
+                    return Err(CrdtInvariant::new(
+                        NAME,
+                        format!("dot ({actor:?}, {counter}) belongs to more than one element"),
+                    ));
                 }
             }
         }
-        let mut new_vv = FxHashMap::default();
-        if counter > 0 {
-            new_vv.insert(actor.clone(), counter);
+        if let Some((actor, _)) = self.vv.iter().find(|(_, c)| **c == 0) {
+            return Err(CrdtInvariant::new(
+                NAME,
+                format!("version vector entry for {actor:?} is 0"),
+            ));
         }
-        ORSet {
-            dots: new_dots,
-            vv: new_vv,
-            actor,
-        }
+        Ok(())
     }
 }
 
@@ -497,5 +581,169 @@ mod tests {
         assert!(decoded.contains(&"a".to_string()));
         assert!(!decoded.contains(&"b".to_string()));
         assert_eq!(os, decoded, "v2 round-trip is state-preserving");
+    }
+
+    // ---- #369 verification -------------------------------------------------
+
+    fn decode(v: serde_json::Value) -> Result<ORSet<String>, serde_json::Error> {
+        serde_json::from_value::<ORSet<String>>(v)
+    }
+
+    /// Control (vv covers the dot) vs. inconsistent (live dot (a,2) beyond vv
+    /// a:1). Remove x, merge back the unchanged pre-remove snapshot: x must stay
+    /// removed — the snapshot holds no add the remover did not observe.
+    #[test]
+    fn issue_369_inconsistent_vv_resurrects_removed_element() {
+        let x = "x".to_string();
+        let mut present_after = Vec::new();
+        for counter in [2u64, 1] {
+            let wire = serde_json::json!({"dots": {"x": [["a", 2]]}, "vv": {"a": counter}});
+            // P3: the inconsistent payload (vv a:1) is refused at decode, so
+            // there is no state for a stale merge to resurrect `x` in; a
+            // refusal therefore counts as "x not present".
+            let Ok(mut set) = decode(wire) else {
+                present_after.push((counter, false));
+                continue;
+            };
+            let stale = set.clone();
+            assert!(set.contains(&x));
+            set.remove(&x);
+            set.merge(&stale);
+            present_after.push((counter, set.contains(&x)));
+        }
+        assert_eq!(
+            present_after,
+            vec![(2, false), (1, false)],
+            "(vv counter, x present after remove + stale merge)"
+        );
+    }
+
+    /// Same shape through the `Crdt` enum tag the storage layer decodes.
+    #[test]
+    fn issue_369_inconsistent_vv_accepted_via_crdt_enum() {
+        let wire = serde_json::json!({"t": "os", "d": {"dots": {"x": [["a", 2]]}, "vv": {"a": 1}}});
+        let decoded = serde_json::from_value::<crate::Crdt>(wire);
+        assert!(
+            decoded.is_err(),
+            "Crdt decode accepted a live dot beyond its vv"
+        );
+    }
+
+    /// One live dot attached to two elements.
+    #[test]
+    fn issue_369_duplicate_live_dot_accepted() {
+        let wire = serde_json::json!({"dots": {"x": [["a", 1]], "y": [["a", 1]]}, "vv": {"a": 1}});
+        assert!(
+            decode(wire).is_err(),
+            "decoder accepted one dot on two elements"
+        );
+    }
+
+    /// Zero-counter dot: present after decode, but merging with an EMPTY set
+    /// (which should be a no-op) drops it, since `0 > other.vv (0)` is false.
+    #[test]
+    fn issue_369_zero_counter_dot_dropped_by_merge_with_empty() {
+        let wire = serde_json::json!({"dots": {"x": [["a", 0]]}, "vv": {"a": 0}});
+        // P3: a zero-counter dot is refused at decode (counters start at 1),
+        // which is the fix; a decoder that accepted it would have to keep it
+        // through a merge with an empty set, as asserted below.
+        let Ok(mut set) = decode(wire) else {
+            return;
+        };
+        let x = "x".to_string();
+        let before = set.contains(&x);
+        set.merge(&ORSet::new());
+        assert_eq!(
+            (before, set.contains(&x)),
+            (true, true),
+            "merge with empty changed the set"
+        );
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// dots <= vv and dot uniqueness across elements.
+    fn consistent(s: &ORSet<String>) -> bool {
+        let mut seen = FxHashSet::default();
+        s.dots.values().flatten().all(|d| {
+            d.1 > 0 && d.1 <= s.vv.get(&d.0).copied().unwrap_or(0) && seen.insert(d.clone())
+        })
+    }
+
+    /// Randomized shared-history check: replicas forked from a common base,
+    /// random add/remove/deliver. Checks the merge laws, convergence over all 6
+    /// delivery orders, and that every API-produced state satisfies the
+    /// invariant the decoder does not check (reachability of #369's input).
+    #[test]
+    fn issue_369_randomized_merge_laws_and_invariant() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let (mut comm, mut assoc, mut idem, mut order, mut inconsistent) = (0, 0, 0, 0, 0);
+        let trials = 2000;
+        for _ in 0..trials {
+            let mut base: ORSet<String> = ORSet::new();
+            base.add("p".into());
+            let mut reps = [base.fork(), base.fork(), base.fork()];
+            for _ in 0..12 {
+                let i = (xorshift(&mut seed) % 3) as usize;
+                let e = ["p", "q", "r"][(xorshift(&mut seed) % 3) as usize].to_string();
+                match xorshift(&mut seed) % 3 {
+                    0 => {
+                        reps[i].add(e);
+                    }
+                    1 => reps[i].remove(&e),
+                    _ => {
+                        let j = (xorshift(&mut seed) % 3) as usize;
+                        let o = reps[j].clone();
+                        reps[i].merge(&o);
+                    }
+                }
+                if reps.iter().any(|r| !consistent(r)) {
+                    inconsistent += 1;
+                }
+            }
+            let m = |x: &ORSet<String>, y: &ORSet<String>| {
+                let mut r = x.clone();
+                r.merge(y);
+                r
+            };
+            let (a, b, c) = (&reps[0], &reps[1], &reps[2]);
+            if m(a, b) != m(b, a) {
+                comm += 1;
+            }
+            if m(&m(a, b), c) != m(a, &m(b, c)) {
+                assoc += 1;
+            }
+            if m(a, a) != *a {
+                idem += 1;
+            }
+            let perms = [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ];
+            let res: Vec<ORSet<String>> = perms
+                .iter()
+                .map(|p| m(&m(&reps[p[0]], &reps[p[1]]), &reps[p[2]]))
+                .collect();
+            if res.iter().any(|r| *r != res[0]) {
+                order += 1;
+            }
+        }
+        assert!(
+            comm + assoc + idem + order + inconsistent == 0,
+            "of {trials} trials: commutativity={comm} associativity={assoc} \
+             idempotence={idem} delivery-order-divergence={order} \
+             api-produced-inconsistent-states={inconsistent}"
+        );
     }
 }

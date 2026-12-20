@@ -86,7 +86,7 @@ async fn profile(iters: usize) -> (usize, usize) {
         .flat_map(|r| r.iterations.iter())
         .flat_map(|it| it.operators.iter())
         .filter(|op| op.operator == "CrossJoinExec")
-        .map(|op| op.actual_rows)
+        .map(|op| op.actual_rows.expect("CrossJoinExec rows measured"))
         .sum();
 
     // `LocyResult` derefs to `uni_locy::LocyResult`, whose `derived_facts`

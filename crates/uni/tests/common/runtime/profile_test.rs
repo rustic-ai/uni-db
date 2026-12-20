@@ -75,8 +75,8 @@ async fn test_profile_basic() -> anyhow::Result<()> {
         .find(|s| s.operator.contains("GraphScanExec"))
         .unwrap();
     assert!(
-        scan.actual_rows > 0,
-        "GraphScanExec should report rows, got {}",
+        scan.actual_rows.is_some_and(|r| r > 0),
+        "GraphScanExec should report rows, got {:?}",
         scan.actual_rows
     );
 
@@ -229,7 +229,10 @@ async fn test_profile_metrics_populated_for_mutation_scan_unwind() -> anyhow::Re
     for s in stats {
         println!(
             "  {:<24} rows={:>4} time={:>8.3} ms",
-            s.operator, s.actual_rows, s.time_ms
+            s.operator,
+            s.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            s.time_ms.unwrap_or(f64::NAN)
         );
     }
 
@@ -239,13 +242,13 @@ async fn test_profile_metrics_populated_for_mutation_scan_unwind() -> anyhow::Re
         .find(|s| s.operator.contains("MutationSetExec"))
         .unwrap_or_else(|| panic!("MutationSetExec not found in: {op_names:?}"));
     assert!(
-        mutation.actual_rows > 0,
-        "MutationSetExec.actual_rows should be > 0, got {}",
+        mutation.actual_rows.is_some_and(|r| r > 0),
+        "MutationSetExec.actual_rows should be > 0, got {:?}",
         mutation.actual_rows
     );
     assert!(
-        mutation.time_ms > 0.0,
-        "MutationSetExec.time_ms should be > 0 (was {}); metrics wiring regressed",
+        mutation.time_ms.is_some_and(|t| t > 0.0),
+        "MutationSetExec.time_ms should be > 0 (was {:?}); metrics wiring regressed",
         mutation.time_ms
     );
 
@@ -255,8 +258,8 @@ async fn test_profile_metrics_populated_for_mutation_scan_unwind() -> anyhow::Re
         .find(|s| s.operator.contains("GraphScanExec"))
         .unwrap_or_else(|| panic!("GraphScanExec not found in: {op_names:?}"));
     assert!(
-        scan.time_ms > 0.0,
-        "GraphScanExec.time_ms should be > 0 (was {}); Timer wiring regressed",
+        scan.time_ms.is_some_and(|t| t > 0.0),
+        "GraphScanExec.time_ms should be > 0 (was {:?}); Timer wiring regressed",
         scan.time_ms
     );
 
@@ -266,8 +269,8 @@ async fn test_profile_metrics_populated_for_mutation_scan_unwind() -> anyhow::Re
         .find(|s| s.operator.contains("UnwindExec"))
         .unwrap_or_else(|| panic!("UnwindExec not found in: {op_names:?}"));
     assert!(
-        unwind.time_ms > 0.0,
-        "UnwindExec.time_ms should be > 0 (was {}); Timer wiring regressed",
+        unwind.time_ms.is_some_and(|t| t > 0.0),
+        "UnwindExec.time_ms should be > 0 (was {:?}); Timer wiring regressed",
         unwind.time_ms
     );
 
@@ -338,7 +341,10 @@ async fn test_72_item1_unwind_id_eq_l0_in_pushdown() -> anyhow::Result<()> {
     for s in &prof.runtime_stats {
         println!(
             "  {:<25} rows={:>5} time={:>8.3} ms",
-            s.operator, s.actual_rows, s.time_ms
+            s.operator,
+            s.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            s.time_ms.unwrap_or(f64::NAN)
         );
     }
     let scan = prof
@@ -347,8 +353,9 @@ async fn test_72_item1_unwind_id_eq_l0_in_pushdown() -> anyhow::Result<()> {
         .find(|s| s.operator.contains("GraphScanExec"))
         .unwrap();
     assert_eq!(
-        scan.actual_rows, 3,
-        "GraphScanExec should emit only the 3 target vertices, got {} \
+        scan.actual_rows,
+        Some(3),
+        "GraphScanExec should emit only the 3 target vertices, got {:?} \
          (means IN-list pushdown isn't reaching the L0 path — issue #72 item 1 regressed)",
         scan.actual_rows
     );
@@ -489,11 +496,11 @@ async fn diag_72_set_scales_with_property_count() -> anyhow::Result<()> {
                 .find(|s| s.operator.contains("GraphScanExec"))
                 .expect("GraphScanExec must be present in profile");
 
-            mutation_samples.push(mutation.time_ms);
-            scan_samples.push(scan.time_ms);
+            mutation_samples.push(mutation.time_ms.expect("MutationSetExec time measured"));
+            scan_samples.push(scan.time_ms.expect("GraphScanExec time measured"));
             totals.push(prof.total_time_ms);
-            last_scan_rows = scan.actual_rows;
-            last_mut_rows = mutation.actual_rows;
+            last_scan_rows = scan.actual_rows.expect("GraphScanExec rows measured");
+            last_mut_rows = mutation.actual_rows.expect("MutationSetExec rows measured");
 
             // Read-back assertion: SET must actually apply. Catches
             // silent-no-op regressions (e.g. structural projection missing
@@ -881,8 +888,8 @@ async fn diag_72_set_data_scale_with_hnsw_impl(
             .find(|s| s.operator.contains("GraphScanExec"))
             .expect("GraphScanExec must be present");
 
-        mutation_samples.push(mutation.time_ms);
-        scan_samples.push(scan.time_ms);
+        mutation_samples.push(mutation.time_ms.expect("MutationSetExec time measured"));
+        scan_samples.push(scan.time_ms.expect("GraphScanExec time measured"));
         totals.push(prof.total_time_ms);
 
         // Read-back assertion. Catches silent-no-op regressions (e.g.

@@ -36,7 +36,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_cypher::ast::{CypherLiteral, Expr};
+use uni_plugin::metered::OperatorMeter;
 
 /// Result of UNWIND element type inference.
 struct ElementTypeInfo {
@@ -330,15 +331,15 @@ impl ExecutionPlan for GraphUnwindExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Read the configured batch size before the context is handed to the
         // input: it is what bounds the output chunks below.
         let chunk_size = context.session_config().batch_size().max(1);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
-        Ok(Box::pin(GraphUnwindStream {
+        Ok(meter.output(Box::pin(GraphUnwindStream {
             input: input_stream,
             expr: self.expr.clone(),
             params: self.params.clone(),
@@ -347,7 +348,6 @@ impl ExecutionPlan for GraphUnwindExec {
             chunk_size,
             pending: None,
             budget: self.budget.clone(),
-            metrics,
             // #261. Unlike the other operators on that list this one is already
             // bounded -- #241 chunked the output to `chunk_size x columns` -- so
             // there is no producer left to bound and accounting is the whole of
@@ -356,7 +356,7 @@ impl ExecutionPlan for GraphUnwindExec {
             reservation: MemoryConsumer::new(format!("GraphUnwindExec[{partition}]"))
                 .register(&pool),
             held: 0,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -391,9 +391,6 @@ struct GraphUnwindStream {
 
     /// Checked before each chunk; see `GraphUnwindExec::budget`.
     budget: Option<QueryBudget>,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Pool reservation for the input batch being expanded and the one list
     /// currently mid-expansion (#261).
@@ -891,8 +888,6 @@ impl GraphUnwindStream {
         };
         columns.push(unwind_col);
 
-        self.metrics.record_output(num_rows);
-
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
     }
 }
@@ -909,8 +904,6 @@ impl Stream for GraphUnwindStream {
                 return Poll::Ready(Some(Err(exec_err(e))));
             }
             if let Some(mut pending) = self.pending.take() {
-                let metrics = self.metrics.clone();
-                let _timer = metrics.elapsed_compute().timer();
                 let (expansions, exhausted) = match self.fill_chunk(&mut pending) {
                     Ok(v) => v,
                     Err(e) => return Poll::Ready(Some(Err(e))),
@@ -1322,7 +1315,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1389,7 +1381,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1458,7 +1449,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1551,7 +1541,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1671,7 +1660,6 @@ mod tests {
             chunk_size,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(

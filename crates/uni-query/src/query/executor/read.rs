@@ -715,34 +715,43 @@ impl Executor {
         execution_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         graph_ctx: Option<&'a Arc<crate::query::df_graph::GraphExecutionContext>>,
     ) -> BoxFuture<'a, Result<Vec<RecordBatch>>> {
-        Box::pin(async move {
-            use futures::StreamExt;
+        // Every poll of the plan decodes stored CRDTs under the database's
+        // mode; see `crdt_read_scope`.
+        let crdt_mode = graph_ctx
+            .map(|ctx| ctx.storage().config.crdt_decode_mode)
+            .unwrap_or_default();
+        Box::pin(super::crdt_read_scope::ReadModeScoped::new(
+            async move {
+                use futures::StreamExt;
 
-            let task_ctx = session_ctx.read().task_ctx();
-            if *DUMP_PHYSICAL_PLAN {
-                eprintln!(
-                    "{}",
-                    datafusion::physical_plan::displayable(execution_plan.as_ref()).indent(true)
-                );
-            }
-            let partition_count = execution_plan.output_partitioning().partition_count();
-            let mut all_batches = Vec::new();
-            for partition in 0..partition_count {
-                let mut stream = execution_plan.execute(partition, task_ctx.clone())?;
-                loop {
-                    // Before awaiting the next batch, so a query already over
-                    // budget does not start more work.
-                    if let Some(ctx) = graph_ctx {
-                        ctx.check_timeout()?;
-                    }
-                    match stream.next().await {
-                        Some(batch) => all_batches.push(batch?),
-                        None => break,
+                let task_ctx = session_ctx.read().task_ctx();
+                if *DUMP_PHYSICAL_PLAN {
+                    eprintln!(
+                        "{}",
+                        datafusion::physical_plan::displayable(execution_plan.as_ref())
+                            .indent(true)
+                    );
+                }
+                let partition_count = execution_plan.output_partitioning().partition_count();
+                let mut all_batches = Vec::new();
+                for partition in 0..partition_count {
+                    let mut stream = execution_plan.execute(partition, task_ctx.clone())?;
+                    loop {
+                        // Before awaiting the next batch, so a query already over
+                        // budget does not start more work.
+                        if let Some(ctx) = graph_ctx {
+                            ctx.check_timeout()?;
+                        }
+                        match stream.next().await {
+                            Some(batch) => all_batches.push(batch?),
+                            None => break,
+                        }
                     }
                 }
-            }
-            Ok(all_batches)
-        })
+                Ok(all_batches)
+            },
+            crdt_mode,
+        ))
     }
 
     /// Drive a physical plan as a stream, yielding each batch as it is produced.
@@ -779,6 +788,7 @@ impl Executor {
             );
         }
         let partition_count = execution_plan.output_partitioning().partition_count();
+        let crdt_mode = graph_ctx.storage().config.crdt_decode_mode;
 
         struct DrainState {
             plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -813,7 +823,7 @@ impl Executor {
             yielded_at: None,
         };
 
-        stream::unfold(state, |mut state| async move {
+        let batches = stream::unfold(state, |mut state| async move {
             // Everything since the previous batch left this loop was the
             // consumer's time. Credit it before any deadline is consulted.
             //
@@ -874,8 +884,10 @@ impl Executor {
                     None => state.current = None,
                 }
             }
-        })
-        .boxed()
+        });
+        // Every poll of the plan decodes stored CRDTs under the database's
+        // mode; see `crdt_read_scope`.
+        super::crdt_read_scope::ReadModeScoped::new(batches, crdt_mode).boxed()
     }
 
     /// Executes a query using the DataFusion-based engine.
@@ -1139,6 +1151,16 @@ impl Executor {
     ///
     /// Also normalizes path structures to user-facing format (converts _vid to _id).
     pub(crate) fn record_batches_to_rows(
+        &self,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Vec<HashMap<String, Value>>> {
+        // A stored CRDT column decodes under the database's mode.
+        uni_crdt::with_read_mode(self.config.crdt_decode_mode, || {
+            self.record_batches_to_rows_scoped(batches)
+        })
+    }
+
+    fn record_batches_to_rows_scoped(
         &self,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<HashMap<String, Value>>> {
@@ -3335,7 +3357,9 @@ impl Executor {
                     )
                     .await
                 }
-                LogicalPlan::SubqueryCall { input, subquery } => {
+                LogicalPlan::SubqueryCall {
+                    input, subquery, ..
+                } => {
                     let input_rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
@@ -3344,6 +3368,12 @@ impl Executor {
                     self.execute_apply(input_rows, &subquery, None, prop_manager, params, ctx)
                         .await
                 }
+                // Created only inside physical planning (the decorrelation
+                // pre-pass of `HybridPhysicalPlanner::plan`), so no plan this
+                // executor routes can hold one.
+                LogicalPlan::SubqueryJoin { .. } => Err(anyhow!(
+                    "internal error: a decorrelated subquery reached the fallback executor"
+                )),
                 LogicalPlan::RecursiveCTE {
                     cte_name,
                     initial,

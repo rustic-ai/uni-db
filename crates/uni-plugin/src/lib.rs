@@ -66,6 +66,7 @@ pub mod host;
 pub mod host_services;
 pub mod lifecycle;
 pub mod manifest;
+pub mod metered;
 pub mod observability;
 pub mod plugin;
 pub mod qname;

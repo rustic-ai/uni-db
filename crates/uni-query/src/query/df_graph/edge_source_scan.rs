@@ -53,11 +53,12 @@ use datafusion::common::Result as DFResult;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{StreamExt, TryStreamExt};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::direction::Direction;
 
 use super::GraphExecutionContext;
@@ -218,7 +219,8 @@ impl ExecutionPlan for EdgeSourceScanExec {
         let graph_ctx = Arc::clone(&self.graph_ctx);
         let edge_type_ids = self.edge_type_ids.clone();
         let direction = self.direction;
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_meter = meter.clone();
         let candidates_metric: Count =
             MetricBuilder::new(&self.metrics).counter("edge_source_candidates", partition);
         let full_scan_metric: Count =
@@ -272,7 +274,7 @@ impl ExecutionPlan for EdgeSourceScanExec {
                 let _publishing = exec_lock.lock();
                 for restriction in restrictions {
                     slot.set(restriction);
-                    parts.push(input.execute(partition, Arc::clone(&context))?);
+                    parts.push(input_meter.input(input.execute(partition, Arc::clone(&context))?));
                 }
                 slot.set(None);
             }
@@ -285,15 +287,8 @@ impl ExecutionPlan for EdgeSourceScanExec {
             ))
         };
 
-        let stream = futures::stream::once(streams)
-            .try_flatten()
-            .map(move |batch| {
-                if let Ok(b) = &batch {
-                    baseline.record_output(b.num_rows());
-                }
-                batch
-            });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        let stream = futures::stream::once(streams).try_flatten();
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(schema, stream))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

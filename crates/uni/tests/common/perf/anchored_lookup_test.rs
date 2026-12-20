@@ -24,7 +24,7 @@ use anyhow::Result;
 use uni_db::{Session, Uni, Value};
 use uni_query::plan_shape;
 
-use crate::plan_shape::plan_ops;
+use crate::plan_shape::{honest_profile, plan_ops};
 
 const SCALES: [usize; 2] = [400, 1600];
 
@@ -202,8 +202,9 @@ async fn a7_anchored_disjoint_pattern_reads_only_the_matching_rows() -> Result<(
                 index_scans >= 2,
                 "N={n}: both sides should use the index ({q})"
             );
-            let ops = plan_ops(&session, q).await;
-            plan_shape::assert_uses(&ops, "PropertyLookupJoinExec", q);
+            let profile = honest_profile(&session, q).await;
+            plan_shape::assert_uses(&plan_shape::op_names(&profile), "PropertyLookupJoinExec", q);
+            plan_shape::assert_measured(&profile.runtime_stats, "PropertyLookupJoinExec", q);
         }
     }
     Ok(())
@@ -368,7 +369,8 @@ async fn a7_lookup_join_inside_a_transaction() -> Result<()> {
         let want = bag_of(tx.query_with(reference).fetch_all().await?.rows());
         assert_eq!(got, want, "in tx: `{opt}`");
     }
-    let (_r, profile) = tx.query_with(q).profile().await?;
+    let (r, profile) = tx.query_with(q).profile().await?;
+    plan_shape::assert_metrics_honest(&profile, Some(r.rows().len()), q);
     plan_shape::assert_uses(&plan_shape::op_names(&profile), "PropertyLookupJoinExec", q);
     tx.rollback();
     Ok(())

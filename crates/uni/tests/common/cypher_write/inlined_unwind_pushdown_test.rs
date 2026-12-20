@@ -77,14 +77,15 @@ async fn inlined_unwind_map_literals_push_to_scan_filter() -> Result<()> {
         .iter()
         .find(|op| op.operator == "GraphScanExec")
         .expect("plan should contain a GraphScanExec");
+    let scan_rows = scan_op.actual_rows.expect("GraphScanExec rows measured");
 
     assert!(
-        scan_op.actual_rows <= 10,
+        scan_rows <= 10,
         "expected GraphScanExec to emit at most 10 rows after pushdown, \
          got {} rows out of {N} — the IN-list pushdown for inlined \
          UNWIND of map literals is broken (see df_planner.rs \
          `materialize_unwind_source_field`'s Expr::List branch)",
-        scan_op.actual_rows
+        scan_rows
     );
 
     // Sanity-check that the SET actually applied to the 3 targeted rows.

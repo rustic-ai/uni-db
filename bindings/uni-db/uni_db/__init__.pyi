@@ -637,7 +637,9 @@ class QueryMetrics:
     """Lance I/O operations issued by the query's scans (physical reads;
     moves across a compaction and is sensitive to caching)."""
     subquery_executions: int
-    """Sub-plan executions performed by per-row expression fallbacks."""
+    """Sub-plan executions performed per outer row: correlated subqueries
+    evaluated per row and expression fallbacks. A subquery planned as a join
+    reads zero."""
     physical_plans: int
     """Physical plans built: one for the query plus one per execution-time
     sub-plan (a correlated subquery body per outer row, a Locy clause body per
@@ -652,6 +654,12 @@ class QueryMetrics:
     """Per-vertex adjacency lookups made by ``shortestPath`` /
     ``allShortestPaths``: bounded by the vertices searched, not by the paths
     emitted."""
+    rewrites_declined: int
+    """Optimizer rewrites tried and declined for this query (for example a
+    correlated subquery left per row); their reasons are listed by EXPLAIN."""
+    rewrites_declined_by_reason: dict[str, int]
+    """``rewrites_declined`` by reason code (for example
+    ``decorrelate.correlated_predicate``)."""
 
 class QueryWarning:
     """A query warning emitted during execution (e.g., missing index)."""
@@ -780,6 +788,15 @@ class ProfileOutput:
     peak_memory_bytes: int
     plan_text: str
     operators: Any
+    """One dict per physical operator, children before parents: ``operator``
+    (str), ``actual_rows`` (``int | None``), ``time_ms`` (``float | None``),
+    ``memory_bytes`` (int) and, when reported, ``index_hits``.
+
+    ``None`` means unmeasured, never zero: an operator that ran and produced
+    nothing reports ``0``. ``time_ms`` is the operator's own compute time,
+    excluding its children; it reads ``None`` for a full sort (DataFusion 54's
+    metric misses the sort, #364) and for hash, cross and nested-loop joins
+    (their metric includes the build side's time)."""
     logical_planning_ms: float
     """Logical planning time (Cypher AST to logical plan), in milliseconds.
     Measured before execution, so not part of ``total_time_ms``."""
@@ -789,6 +806,10 @@ class ProfileOutput:
     physical_plans: int
     """Physical plans built: one for the query plus one per execution-time
     sub-plan."""
+    warnings: list[str]
+    """Planner warnings: EXPLAIN's (index advice, each optimizer rewrite
+    declined with its reason code in brackets) plus the rewrites physical
+    planning declined while the query ran."""
 
 class LocyExplainOutput:
     """Typed output from ``session.locy_with(program).explain()``."""
@@ -817,7 +838,8 @@ class LocyProfileOutput:
     """Compile-time plan text (identical to ``locy_with(...).explain()``)."""
     strata: list[dict[str, Any]]
     """Per-stratum / per-rule / per-iteration profile as nested dicts and lists
-    (snake_case keys; operators carry ``operator``, ``actual_rows``, ``time_ms``).
+    (snake_case keys; operators carry ``operator``, ``actual_rows`` and
+    ``time_ms``, each ``None`` when unmeasured).
     Each iteration dict also carries ``planning_ms`` (physical planning time for
     that rule in that iteration) and ``plans`` (physical plans built)."""
     phases: list[dict[str, Any]]

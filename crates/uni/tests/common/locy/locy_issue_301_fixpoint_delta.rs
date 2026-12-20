@@ -235,8 +235,9 @@ async fn run_one(db: &Uni, label: &str, program: &str, print_plan: bool) -> Resu
                     format!(
                         "{}={}r/{:.0}ms",
                         short_op(&o.operator),
-                        o.actual_rows,
-                        o.time_ms
+                        o.actual_rows
+                            .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                        o.time_ms.unwrap_or(f64::NAN)
                     )
                 })
                 .collect();
@@ -248,8 +249,8 @@ async fn run_one(db: &Uni, label: &str, program: &str, print_plan: bool) -> Resu
                 let mut agg: BTreeMap<String, (usize, f64, usize)> = BTreeMap::new();
                 for o in &it.operators {
                     let e = agg.entry(short_op(&o.operator)).or_default();
-                    e.0 += o.actual_rows;
-                    e.1 += o.time_ms;
+                    e.0 += o.actual_rows.unwrap_or_default();
+                    e.1 += o.time_ms.unwrap_or(0.0);
                     e.2 += 1;
                 }
                 let ops: Vec<String> = agg
@@ -376,7 +377,7 @@ async fn profile_rule(
             let mut ops: BTreeMap<String, (usize, usize)> = BTreeMap::new();
             for o in &it.operators {
                 let e = ops.entry(short_op(&o.operator)).or_default();
-                e.0 += o.actual_rows;
+                e.0 += o.actual_rows.unwrap_or_default();
                 e.1 += 1;
             }
             IterationOps {

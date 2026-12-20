@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod decode;
 pub mod gcounter;
 pub mod gset;
 pub mod lww_map;
@@ -11,8 +12,15 @@ pub mod lww_register;
 pub mod orset;
 pub mod registry_dispatch;
 pub mod rga;
+pub mod validate;
 pub mod vc_register;
 pub mod vector_clock;
+
+pub use decode::{
+    CrdtDecodeMode, CrdtInput, Decoded, Validated, decode, decode_stored, decode_with_mode,
+    read_mode, with_read_mode,
+};
+pub use validate::{CrdtInvariant, Validate};
 
 pub use gcounter::GCounter;
 pub use gset::GSet;
@@ -23,12 +31,23 @@ pub use rga::Rga;
 pub use vc_register::VCRegister;
 pub use vector_clock::VectorClock;
 
-#[derive(Error, Debug)]
+/// Errors from CRDT decoding, validation and merging.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CrdtError {
+    /// Two different CRDT variants cannot merge.
     #[error("Type mismatch: cannot merge {0} with {1}")]
     TypeMismatch(String, String),
+    /// The payload does not parse as a CRDT.
     #[error("Serialization error: {0}")]
     Serialization(String),
+    /// The payload parses but describes a state that breaks an invariant
+    /// (see [`Validate`]), or an operation would produce one.
+    #[error("Invalid CRDT state: {0}")]
+    Invalid(String),
+    /// An operation named a node the CRDT does not hold.
+    #[error("Unknown node: {0}")]
+    UnknownNode(uuid::Uuid),
 }
 
 /// Trait for state-based CRDTs (CvRDTs)
@@ -91,6 +110,19 @@ macro_rules! try_merge_body {
             /// Returns an error if the types don't match.
             /// This is the safe, non-panicking version of merge.
             pub fn try_merge(&mut self, other: &Self) -> Result<(), CrdtError> {
+                // A merged GCounter total that no longer fits in a `u64` is
+                // refused (and `self` left unchanged) rather than stored as a
+                // state no reader accepts.
+                if let (Crdt::GCounter(a), Crdt::GCounter(b)) = (&*self, other) {
+                    let total = a.counts().map(|(actor, c)| (*c).max(b.actor_count(actor)))
+                        .chain(b.counts().filter(|(actor, _)| a.actor_count(actor) == 0).map(|(_, c)| *c))
+                        .try_fold(0u64, |acc, c| acc.checked_add(c));
+                    if total.is_none() {
+                        return Err(CrdtError::Invalid(
+                            "GCounter: merged total overflows u64".to_owned(),
+                        ));
+                    }
+                }
                 match (self, other) {
                     $(
                         (Crdt::$variant(a), Crdt::$variant(b)) => a.merge(b),
@@ -103,6 +135,19 @@ macro_rules! try_merge_body {
                     }
                 }
                 Ok(())
+            }
+
+            /// Checks the invariants of the wrapped value.
+            ///
+            /// # Errors
+            ///
+            /// Returns the first violated [`CrdtInvariant`].
+            fn validate_variant(&self) -> Result<(), CrdtInvariant> {
+                match self {
+                    $(
+                        Crdt::$variant(v) => v.validate(),
+                    )*
+                }
             }
 
             /// Returns the type name of this CRDT variant for error messages.
@@ -128,15 +173,16 @@ impl CrdtMerge for Crdt {
     }
 }
 
+impl Validate for Crdt {
+    fn validate(&self) -> Result<(), CrdtInvariant> {
+        self.validate_variant()
+    }
+}
+
 impl Crdt {
     /// Serialize the CRDT to MessagePack bytes.
     pub fn to_msgpack(&self) -> Result<Vec<u8>, CrdtError> {
         rmp_serde::to_vec_named(self).map_err(|e| CrdtError::Serialization(e.to_string()))
-    }
-
-    /// Deserialize a CRDT from MessagePack bytes.
-    pub fn from_msgpack(bytes: &[u8]) -> Result<Self, CrdtError> {
-        rmp_serde::from_slice(bytes).map_err(|e| CrdtError::Serialization(e.to_string()))
     }
 }
 

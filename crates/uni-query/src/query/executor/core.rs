@@ -790,6 +790,13 @@ impl Executor {
         self.counters.snapshot()
     }
 
+    /// The declined optimizer rewrites behind
+    /// [`CounterSnapshot::rewrites_declined`](uni_store::CounterSnapshot), by
+    /// reason code.
+    pub fn take_declined_reasons(&self) -> std::collections::BTreeMap<String, u64> {
+        self.counters.declined_reasons()
+    }
+
     /// Take all collected warnings from the last execution, leaving the collector empty.
     pub fn take_warnings(&self) -> Vec<QueryWarning> {
         self.warnings
@@ -1324,10 +1331,24 @@ pub struct ProfileOutput {
 pub struct OperatorStats {
     /// Human-readable operator name (e.g., `"GraphScan"`, `"Filter"`).
     pub operator: String,
-    /// Number of rows produced by this operator.
-    pub actual_rows: usize,
-    /// Wall-clock time spent in this operator in milliseconds.
-    pub time_ms: f64,
+    /// Rows this operator produced, or `None` when it was not measured.
+    ///
+    /// `None` means the operator recorded no output-row metric (it has no
+    /// metrics, or it never executed). It never stands for zero: an operator
+    /// that ran and produced nothing reports `Some(0)`.
+    pub actual_rows: Option<usize>,
+    /// This operator's own compute time in milliseconds, or `None` when it
+    /// was not measured.
+    ///
+    /// Own time excludes the time spent in its children, so the times of a
+    /// single-partition plan sum to at most the query's wall time; a plan
+    /// running several partitions in parallel can exceed it. It is not wall
+    /// time: time an operator spends waiting for input is charged to the
+    /// input. `None` also marks a figure known to be wrong rather than
+    /// reporting it: a full DataFusion `SortExec` (#364), and DataFusion's
+    /// hash, cross and nested-loop joins, whose time includes their build
+    /// side's.
+    pub time_ms: Option<f64>,
     /// Memory reserved by this operator in bytes.
     ///
     /// Always `0` for now. Reservations are made by named consumers
@@ -1340,6 +1361,22 @@ pub struct OperatorStats {
     pub index_hits: Option<usize>,
     /// Number of index cache misses (if applicable).
     pub index_misses: Option<usize>,
+}
+
+/// Renders `"{operator}  {rows} rows  {time} ms"`, writing `unmeasured` for a
+/// figure that is `None` rather than a zero.
+impl std::fmt::Display for OperatorStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}  ", self.operator)?;
+        match self.actual_rows {
+            Some(rows) => write!(f, "{rows} rows  ")?,
+            None => write!(f, "rows unmeasured  ")?,
+        }
+        match self.time_ms {
+            Some(ms) => write!(f, "{ms:.3} ms"),
+            None => write!(f, "time unmeasured"),
+        }
+    }
 }
 
 /// Walk a DataFusion physical plan tree (post-order DFS) and collect
@@ -1368,10 +1405,14 @@ fn collect_plan_metrics_inner(
 
     let (actual_rows, time_ms, index_hits) = match plan.metrics() {
         Some(metrics) => {
-            let rows = metrics.output_rows().unwrap_or(0);
-            // elapsed_compute() returns nanoseconds
-            let nanos = metrics.elapsed_compute().unwrap_or(0);
-            let ms = nanos as f64 / 1_000_000.0;
+            // A metric the operator never registered reads `None`, and stays
+            // `None`: an unmeasured count is not a zero count.
+            let rows = metrics.output_rows();
+            // elapsed_compute() returns nanoseconds.
+            let ms = metrics
+                .elapsed_compute()
+                .map(|nanos| nanos as f64 / 1_000_000.0)
+                .filter(|_| !datafusion_time_is_wrong(plan));
             // Read by name, so only the operator that registered it reports a
             // value. Every other node keeps `None`, which is the honest answer:
             // a projection has no index opinion, and copying a query-level total
@@ -1379,7 +1420,7 @@ fn collect_plan_metrics_inner(
             let hits = metrics.sum_by_name("index_consulted").map(|v| v.as_usize());
             (rows, ms, hits)
         }
-        None => (0, 0.0, None),
+        None => (None, None, None),
     };
 
     out.push(OperatorStats {
@@ -1395,6 +1436,38 @@ fn collect_plan_metrics_inner(
         // that reads plausible and means nothing is what retired `cache_hits`.
         index_misses: None,
     });
+}
+
+/// Whether `plan` is a DataFusion operator whose `elapsed_compute` is known
+/// to be wrong in DataFusion 54.1, so PROFILE reports its time as unmeasured.
+///
+/// - **A full `SortExec`** (no `fetch`) misses its sort (#364). The sorted
+///   stream is built lazily: on the single-batch and concatenate-in-place
+///   paths the timer guarding `in_mem_sort_stream` is dropped before the
+///   deferred sort runs, so the metric reads microseconds for a sort of tens
+///   of milliseconds. The metrics do not say which path ran, and only the
+///   streaming-merge path is timed, so no full sort's figure can be trusted.
+///   A `TopK` sort (`fetch` set) times its work and is reported. Fixed in
+///   DataFusion 56.0.0 (apache/datafusion#26242).
+/// - **`HashJoinExec`, `CrossJoinExec` and `NestedLoopJoinExec`** charge their
+///   build child's work to themselves: each holds its `build_time` timer
+///   (part of `elapsed_compute`) across the poll of the future that drains
+///   the build-side child. A join over an expensive build side reports that
+///   side's time twice, once under the child and once under the join. 56.0.0
+///   fixes `CrossJoinExec`; `HashJoinExec` is unchanged there.
+///
+/// The repros are `issue_364_datafusion_sortexec_elapsed_compute` and
+/// `datafusion_join_build_time_includes_the_build_child`, which pin this
+/// behaviour and fail once a DataFusion upgrade changes it; the matching
+/// exception here goes then.
+fn datafusion_time_is_wrong(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
+    if let Some(sort) = plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>() {
+        return sort.fetch().is_none();
+    }
+    plan.downcast_ref::<HashJoinExec>().is_some()
+        || plan.downcast_ref::<CrossJoinExec>().is_some()
+        || plan.downcast_ref::<NestedLoopJoinExec>().is_some()
 }
 
 impl Executor {
@@ -1429,8 +1502,8 @@ impl Executor {
             let elapsed = start.elapsed();
             let stats = vec![OperatorStats {
                 operator: "DDL/Admin Execution".to_string(),
-                actual_rows: results.len(),
-                time_ms: elapsed.as_secs_f64() * 1000.0,
+                actual_rows: Some(results.len()),
+                time_ms: Some(elapsed.as_secs_f64() * 1000.0),
                 memory_bytes: 0,
                 index_hits: None,
                 index_misses: None,
@@ -1446,6 +1519,18 @@ impl Executor {
         };
 
         let total_time = start.elapsed();
+
+        // Physical planning declines rewrites EXPLAIN cannot see (join
+        // shapes, key types). PROFILE planned physically, so it reports them.
+        let mut explain_output = explain_output;
+        for (code, n) in self.counters.declined_reasons() {
+            let tag = format!("[{code}]");
+            if !explain_output.warnings.iter().any(|w| w.contains(&tag)) {
+                explain_output.warnings.push(format!(
+                    "rewrite declined {tag} (x{n} at physical planning)"
+                ));
+            }
+        }
 
         Ok((
             results,

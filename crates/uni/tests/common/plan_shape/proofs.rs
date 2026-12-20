@@ -54,11 +54,11 @@
 use anyhow::Result;
 use uni_db::{DataType, IndexType, Uni, Value, VectorAlgo, VectorIndexCfg, VectorMetric};
 
-use uni_query::plan_shape::{assert_avoids, assert_uses};
+use uni_query::plan_shape::{assert_avoids, assert_measured, assert_uses, op_names};
 
 use super::{
-    assert_locy_plan_avoids, assert_locy_plan_uses, assert_plan_avoids, assert_plan_uses,
-    locy_plan_ops, tx_plan_ops,
+    assert_locy_metrics_honest, assert_locy_plan_avoids, assert_locy_plan_uses, assert_plan_avoids,
+    assert_plan_uses, tx_honest_profile,
 };
 
 /// Rows per label. Small: these assert plan shape, not throughput.
@@ -265,8 +265,10 @@ async fn a_create_runs_the_create_mutation() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     const Q: &str = "CREATE (n:Src {k: 99})";
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "MutationCreateExec", Q);
+    assert_measured(&profile.runtime_stats, "MutationCreateExec", Q);
     tx.commit().await?;
     Ok(())
 }
@@ -278,8 +280,10 @@ async fn a_set_runs_the_set_mutation_and_not_its_siblings() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     const Q: &str = "MATCH (n:Src {k: 0}) SET n.k = 1000";
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "MutationSetExec", Q);
+    assert_measured(&profile.runtime_stats, "MutationSetExec", Q);
     for sibling in [
         "MutationCreateExec",
         "MutationDeleteExec",
@@ -299,8 +303,10 @@ async fn a_delete_runs_the_delete_mutation() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     const Q: &str = "MATCH (n:Dst {k: 999}) DELETE n";
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "MutationDeleteExec", Q);
+    assert_measured(&profile.runtime_stats, "MutationDeleteExec", Q);
     tx.commit().await?;
     Ok(())
 }
@@ -312,8 +318,10 @@ async fn a_remove_runs_the_remove_mutation() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     const Q: &str = "MATCH (n:Src {k: 0}) REMOVE n.k";
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "MutationRemoveExec", Q);
+    assert_measured(&profile.runtime_stats, "MutationRemoveExec", Q);
     tx.commit().await?;
     Ok(())
 }
@@ -325,8 +333,10 @@ async fn a_merge_runs_the_merge_mutation() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     const Q: &str = "MERGE (n:Src {k: 12345})";
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "MutationMergeExec", Q);
+    assert_measured(&profile.runtime_stats, "MutationMergeExec", Q);
     tx.commit().await?;
     Ok(())
 }
@@ -470,8 +480,10 @@ async fn a_transactional_read_runs_the_read_set_recording() -> Result<()> {
     const Q: &str = "MATCH (n:Src) RETURN n.k";
 
     let tx = session.tx().await?;
-    let ops = tx_plan_ops(&tx, Q).await;
+    let profile = tx_honest_profile(&tx, Q).await;
+    let ops = op_names(&profile);
     assert_uses(&ops, "ReadSetRecordingExec", Q);
+    assert_measured(&profile.runtime_stats, "ReadSetRecordingExec", Q);
     tx.commit().await?;
 
     // Outside a transaction there is no read set to record.
@@ -699,8 +711,12 @@ async fn a_model_call_runs_the_model_invoke() -> Result<()> {
         .await?;
     tx.commit().await?;
 
-    let ops = locy_plan_ops_with_classifier(&db).await?;
+    let stats = locy_operators_with_classifier(&db).await?;
+    let mut ops: Vec<String> = stats.iter().map(|op| op.operator.clone()).collect();
+    ops.sort();
+    ops.dedup();
     assert_uses(&ops, "LocyModelInvokeExec", "model-call rule");
+    assert_measured(&stats, "LocyModelInvokeExec", "model-call rule");
     Ok(())
 }
 
@@ -708,7 +724,7 @@ async fn a_model_call_runs_the_model_invoke() -> Result<()> {
 ///
 /// Separate from [`super::locy_plan_ops`] because it needs a non-default
 /// `LocyConfig`: the classifier registry, and `neural_predicates_preview`.
-async fn locy_plan_ops_with_classifier(db: &Uni) -> Result<Vec<String>> {
+async fn locy_operators_with_classifier(db: &Uni) -> Result<Vec<uni_query::OperatorStats>> {
     let classifier: std::sync::Arc<dyn uni_locy::NeuralClassifier> =
         std::sync::Arc::new(uni_locy::MockClassifier::constant("classify/scorer", 0.5));
     let mut config = uni_locy::LocyConfig::default();
@@ -725,18 +741,16 @@ async fn locy_plan_ops_with_classifier(db: &Uni) -> Result<Vec<String>> {
         .with_config(config)
         .profile()
         .await?;
-    let mut names: Vec<String> = profile
+    assert_locy_metrics_honest(&profile.profile, program);
+    Ok(profile
         .profile
         .strata
         .iter()
         .flat_map(|stratum| stratum.rules.iter())
         .flat_map(|rule| rule.iterations.iter())
         .flat_map(|iteration| iteration.operators.iter())
-        .map(|op| op.operator.clone())
-        .collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
+        .cloned()
+        .collect())
 }
 
 /// The negative twin: a rule with no model call emits no `LocyModelInvokeExec`.

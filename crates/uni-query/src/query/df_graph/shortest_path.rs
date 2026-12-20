@@ -62,7 +62,7 @@ use datafusion::common::Result as DFResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use rustc_hash::FxHashMap;
@@ -73,6 +73,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value as UniValue;
 use uni_common::core::id::{Eid, Vid};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::arrow_convert;
 use uni_store::storage::direction::Direction;
 
@@ -346,11 +347,10 @@ impl ExecutionPlan for GraphShortestPathExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Warm the CSR and precompute the edge filter in one future. The two
         // are independent scans — `build_edge_property_filter` reads edge
@@ -392,7 +392,7 @@ impl ExecutionPlan for GraphShortestPathExec {
                 .map(WarmedEdgeFilter::Whole)
         });
 
-        Ok(Box::pin(GraphShortestPathStream {
+        Ok(meter.output(Box::pin(GraphShortestPathStream {
             input: input_stream,
             // #261. The paths this operator enumerates are combinatorial in the
             // graph, not linear in it: `allShortestPaths` between two vertices
@@ -428,8 +428,7 @@ impl ExecutionPlan for GraphShortestPathExec {
             graph_ctx: Arc::clone(&self.graph_ctx),
             schema: Arc::clone(&self.schema),
             state: ShortestPathStreamState::Warming(warm_fut),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -570,9 +569,6 @@ struct GraphShortestPathStream {
 
     /// Stream state.
     state: ShortestPathStreamState,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Bytes of `reservation` currently charged to the paths of the batch in
     /// flight, released when the next batch arrives.
@@ -1636,8 +1632,6 @@ impl GraphShortestPathStream {
             columns.push(step_array);
         }
 
-        self.metrics.record_output(num_rows);
-
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
     }
 }
@@ -1676,8 +1670,6 @@ impl Stream for GraphShortestPathStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, ShortestPathStreamState::Done);
 

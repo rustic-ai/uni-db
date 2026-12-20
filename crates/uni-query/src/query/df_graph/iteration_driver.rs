@@ -28,10 +28,12 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use parking_lot::RwLock;
 use uni_algo::algo::GraphProjection;
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::common::{
     collect_all_partitions, compute_plan_properties, exec_err, operator_reservation,
@@ -64,6 +66,7 @@ pub struct PowerStepExec {
     state: SharedRank,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl fmt::Debug for PowerStepExec {
@@ -125,6 +128,7 @@ impl PowerStepExec {
             state: Arc::clone(&state),
             schema,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         });
         (plan, state)
     }
@@ -192,9 +196,13 @@ impl ExecutionPlan for PowerStepExec {
     }
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        // The step runs here, in `execute`, so it is timed here: the output
+        // stream only hands over the finished batch.
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let started = std::time::Instant::now();
         // Read the current rank from the shared handle and emit the next rank as
         // a slot-ordered (nodeId, score) batch. Reading fresh state on every
         // execute() is what makes caching this plan across rounds sound.
@@ -215,11 +223,16 @@ impl ExecutionPlan for PowerStepExec {
             ],
         )
         .map_err(exec_err)?;
+        meter.baseline().elapsed_compute().add_elapsed(started);
         let schema = self.schema.clone();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::once(async move { Ok(batch) }),
-        )))
+        ))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 
@@ -280,6 +293,7 @@ pub struct GraphGatherStepExec {
     state: SharedRank,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl fmt::Debug for GraphGatherStepExec {
@@ -350,6 +364,7 @@ impl GraphGatherStepExec {
             state: Arc::clone(&state),
             schema,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         });
         (plan, state)
     }
@@ -404,9 +419,13 @@ impl ExecutionPlan for GraphGatherStepExec {
     }
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        // The step runs here, in `execute`, so it is timed here: the output
+        // stream only hands over the finished batch.
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let started = std::time::Instant::now();
         let rank = self.state.read().clone();
         let next = self.step(&rank);
         let batch = RecordBatch::try_new(
@@ -417,11 +436,16 @@ impl ExecutionPlan for GraphGatherStepExec {
             ],
         )
         .map_err(exec_err)?;
+        meter.baseline().elapsed_compute().add_elapsed(started);
         let schema = self.schema.clone();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::once(async move { Ok(batch) }),
-        )))
+        ))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 

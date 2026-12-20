@@ -64,6 +64,9 @@ pub struct QueryCounters {
     subquery_executions: AtomicU64,
     physical_plans: AtomicU64,
     planning_nanos: AtomicU64,
+    rewrites_declined: AtomicU64,
+    /// The reasons behind `rewrites_declined`, one count per reason code.
+    declined_reasons: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>>,
     shortest_path_searches: AtomicU64,
     shortest_path_adjacency_reads: AtomicU64,
     /// Bytes currently reserved from the query's DataFusion memory pools.
@@ -257,8 +260,12 @@ impl QueryCounters {
 
     /// Records one execution of a correlated sub-plan.
     ///
-    /// Raised by the per-row pattern-comprehension fallback, which plans once
-    /// and then executes per outer row. The count is the shape of that cost:
+    /// Raised by every per-row subquery path: `EXISTS {}` / `COUNT {}` /
+    /// `COLLECT {}` evaluated per outer row (per-source executions included),
+    /// a correlated `CALL {}` per outer row it does not answer from its read
+    /// cache, and the per-row pattern-comprehension fallback. A subquery
+    /// planned as a join executes once and raises nothing here. The count is
+    /// the shape of that cost:
     /// for a comprehension whose value does not depend on the outer row, every
     /// execution after the first recomputes an identical answer, so a count
     /// that grows with the row count *is* the defect (#206).
@@ -282,6 +289,32 @@ impl QueryCounters {
         self.physical_plans.fetch_add(1, Ordering::Relaxed);
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         self.planning_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// Records one optimizer rewrite that was tried and declined, and why.
+    ///
+    /// `reason` is a stable code (`rewrite.reason`), the same one EXPLAIN
+    /// reports. A rewrite that falls back to a slower plan used to do so with
+    /// no trace at all, so a shape that should have been a join and ran per
+    /// row was indistinguishable from one that never had a rewrite (K4).
+    pub fn add_rewrite_declined(&self, reason: &'static str) {
+        self.rewrites_declined.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut by_reason) = self.declined_reasons.lock() {
+            *by_reason.entry(reason).or_default() += 1;
+        }
+    }
+
+    /// Optimizer rewrites declined while answering this query.
+    pub fn rewrites_declined(&self) -> u64 {
+        self.rewrites_declined.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::rewrites_declined`] broken down by reason code.
+    pub fn declined_reasons(&self) -> std::collections::BTreeMap<String, u64> {
+        self.declined_reasons
+            .lock()
+            .map(|m| m.iter().map(|(k, v)| ((*k).to_string(), *v)).collect())
+            .unwrap_or_default()
     }
 
     /// Physical plans built, including execution-time sub-plans.
@@ -398,6 +431,15 @@ impl QueryCounters {
             .fetch_add(other.physical_plans(), Ordering::Relaxed);
         self.planning_nanos
             .fetch_add(other.planning_nanos(), Ordering::Relaxed);
+        self.rewrites_declined
+            .fetch_add(other.rewrites_declined(), Ordering::Relaxed);
+        if let (Ok(mut mine), Ok(theirs)) =
+            (self.declined_reasons.lock(), other.declined_reasons.lock())
+        {
+            for (reason, n) in theirs.iter() {
+                *mine.entry(reason).or_default() += n;
+            }
+        }
         self.shortest_path_searches
             .fetch_add(other.shortest_path_searches(), Ordering::Relaxed);
         self.add_shortest_path_adjacency_reads(other.shortest_path_adjacency_reads());
@@ -427,6 +469,10 @@ impl QueryCounters {
         self.subquery_executions.store(0, Ordering::Relaxed);
         self.physical_plans.store(0, Ordering::Relaxed);
         self.planning_nanos.store(0, Ordering::Relaxed);
+        self.rewrites_declined.store(0, Ordering::Relaxed);
+        if let Ok(mut by_reason) = self.declined_reasons.lock() {
+            by_reason.clear();
+        }
         self.shortest_path_searches.store(0, Ordering::Relaxed);
         self.shortest_path_adjacency_reads
             .store(0, Ordering::Relaxed);
@@ -459,6 +505,7 @@ impl QueryCounters {
             subquery_executions: self.subquery_executions(),
             physical_plans: self.physical_plans(),
             planning_nanos: self.planning_nanos(),
+            rewrites_declined: self.rewrites_declined(),
             shortest_path_searches: self.shortest_path_searches(),
             shortest_path_adjacency_reads: self.shortest_path_adjacency_reads(),
         }
@@ -493,12 +540,16 @@ pub struct CounterSnapshot {
     pub fts_index_scans: u64,
     /// Vector and full-text searches that reported at all.
     pub searches_reported: u64,
-    /// Sub-plan executions performed by per-row expression fallbacks (#206).
+    /// Sub-plan executions performed per outer row by subqueries and
+    /// expression fallbacks (#206).
     pub subquery_executions: u64,
     /// Physical plans built, including execution-time sub-plans.
     pub physical_plans: u64,
     /// Wall time spent building those plans, in nanoseconds.
     pub planning_nanos: u64,
+    /// Optimizer rewrites tried and declined (see
+    /// [`QueryCounters::add_rewrite_declined`]).
+    pub rewrites_declined: u64,
     /// Searches started by shortest-path operators.
     pub shortest_path_searches: u64,
     /// Adjacency lookups made by shortest-path operators.
@@ -597,6 +648,7 @@ mod tests {
         b.add_physical_plan(std::time::Duration::from_nanos(7));
         b.add_shortest_path_search();
         b.add_shortest_path_adjacency_reads(5);
+        b.add_rewrite_declined("decorrelate.key_type");
         a.merge_from(&b);
 
         let m = a.snapshot();
@@ -618,13 +670,20 @@ mod tests {
                 subquery_executions: 1,
                 physical_plans: 1,
                 planning_nanos: 7,
+                rewrites_declined: 1,
                 shortest_path_searches: 1,
                 shortest_path_adjacency_reads: 5,
             },
             "a counter is missing from merge_from"
         );
+        assert_eq!(
+            a.declined_reasons().get("decorrelate.key_type"),
+            Some(&1),
+            "the per-reason breakdown is missing from merge_from"
+        );
 
         a.reset();
+        assert!(a.declined_reasons().is_empty(), "reasons survive reset");
         assert_eq!(
             a.snapshot(),
             crate::runtime::counters::CounterSnapshot::default(),

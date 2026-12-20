@@ -16,7 +16,7 @@ use arrow_array::{BooleanArray, Int64Array, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -24,6 +24,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 
 /// DataFusion `ExecutionPlan` that applies PRIORITY filtering.
 ///
@@ -123,8 +124,8 @@ impl ExecutionPlan for PriorityExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let priority_col_index = self.priority_col_index;
         let output_schema = Arc::clone(&self.schema);
@@ -199,11 +200,10 @@ impl ExecutionPlan for PriorityExec {
             RecordBatch::try_new(output_schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(PriorityStream {
+        Ok(meter.output(Box::pin(PriorityStream {
             state: PriorityStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -223,19 +223,15 @@ enum PriorityStreamState {
 struct PriorityStream {
     state: PriorityStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for PriorityStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             PriorityStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = PriorityStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

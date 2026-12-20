@@ -1,6 +1,7 @@
 # Fuzz targets for the byte- and text-level attack surfaces:
 # the Cypher/Locy pest grammars, the WAL segment decoder, and the BTIC
-# binary codec. Build/run with `cargo +nightly fuzz run <target>`.
+# binary codec, the CRDT decoder, and the catalog decoders (schema, snapshot
+# manifest, fork registry). Build/run with `cargo +nightly fuzz run <target>`.
 #
 # Standalone workspace: the parent workspace stays nightly-free and
 # `cargo nextest run --workspace` never builds libfuzzer.
@@ -18,6 +19,9 @@ libfuzzer-sys = "0.4"
 uni-cypher = { path = "../crates/uni-cypher" }
 uni-store = { path = "../crates/uni-store" }
 uni-btic = { path = "../crates/uni-btic" }
+uni-crdt = { path = "../crates/uni-crdt" }
+uni-common = { path = "../crates/uni-common" }
+serde_json = "1"
 
 [workspace]
 
@@ -45,6 +49,34 @@ bench = false
 [[bin]]
 name = "btic_decode"
 path = "fuzz_targets/btic_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crdt_decode_merge"
+path = "fuzz_targets/crdt_decode_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_catalog_load"
+path = "fuzz_targets/schema_catalog_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_manifest_decode"
+path = "fuzz_targets/snapshot_manifest_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fork_registry_decode"
+path = "fuzz_targets/fork_registry_decode.rs"
 test = false
 doc = false
 bench = false

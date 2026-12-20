@@ -342,7 +342,7 @@ async fn distinct_order_by_limit_sorts_above_the_aggregate_with_a_fetch() -> Res
             ints(desc(1000, LIMIT)),
             "wrong answer for `{q}`"
         );
-        let ops: Vec<(&str, usize)> = profile
+        let ops: Vec<(&str, Option<usize>)> = profile
             .runtime_stats
             .iter()
             .map(|st| (st.operator.as_str(), st.actual_rows))
@@ -360,8 +360,8 @@ async fn distinct_order_by_limit_sorts_above_the_aggregate_with_a_fetch() -> Res
             "the sort runs below the DISTINCT aggregate in `{q}`: {ops:?}"
         );
         assert!(
-            !takes_fetch || ops[sort].1 <= LIMIT,
-            "the sort emitted {} rows for LIMIT {LIMIT}, so the fetch was not pushed \
+            !takes_fetch || ops[sort].1.is_some_and(|r| r <= LIMIT),
+            "the sort emitted {:?} rows for LIMIT {LIMIT}, so the fetch was not pushed \
              into it in `{q}`: {ops:?}",
             ops[sort].1
         );

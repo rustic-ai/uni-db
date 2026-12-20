@@ -439,20 +439,26 @@ mod lww_register {
     }
 
     #[test]
-    fn test_set_older_ignored() {
+    fn test_set_older_is_bumped_and_wins() {
+        // P3 (HLC bump): a local write at an older timestamp is stamped
+        // current + 1 and wins, so it ranks above the state it replaced and a
+        // merge with the replica's own earlier snapshot cannot undo it.
         let mut reg = LWWRegister::new("current".to_string(), 200);
+        let past = reg.clone();
         reg.set("older".to_string(), 100);
-        // Older timestamp is ignored
-        assert_eq!(reg.get(), "current");
-        assert_eq!(reg.timestamp(), 200);
+        assert_eq!(reg.get(), "older");
+        assert_eq!(reg.timestamp(), 201);
+        reg.merge(&past);
+        assert_eq!(reg.get(), "older");
     }
 
     #[test]
     fn test_set_equal_timestamp_accepted() {
         let mut reg = LWWRegister::new("first".to_string(), 100);
         reg.set("second".to_string(), 100);
-        // Equal timestamp: set is accepted (>= semantics)
+        // Equal timestamp: set is accepted, stamped 101 (HLC bump).
         assert_eq!(reg.get(), "second");
+        assert_eq!(reg.timestamp(), 101);
     }
 
     #[test]
@@ -530,12 +536,15 @@ mod lww_map {
     }
 
     #[test]
-    fn test_put_older_ignored() {
+    fn test_put_older_is_bumped_and_wins() {
+        // P3 (HLC bump): a local put at an older timestamp wins (stamped 201).
         let mut map = LWWMap::new();
         map.put("key".to_string(), 2, 200);
+        let past = map.clone();
         map.put("key".to_string(), 1, 100);
-        // Older timestamp ignored
-        assert_eq!(map.get(&"key".to_string()), Some(&2));
+        assert_eq!(map.get(&"key".to_string()), Some(&1));
+        map.merge(&past);
+        assert_eq!(map.get(&"key".to_string()), Some(&1));
     }
 
     #[test]
@@ -557,13 +566,14 @@ mod lww_map {
     }
 
     #[test]
-    fn test_put_after_remove_older_loses() {
+    fn test_put_after_remove_older_is_bumped_and_wins() {
+        // P3 (HLC bump): a local put after a local remove wins even with an
+        // older timestamp; it is stamped 201, above the remove.
         let mut map = LWWMap::new();
         map.put("key".to_string(), 1, 100);
         map.remove(&"key".to_string(), 200);
         map.put("key".to_string(), 2, 150);
-        // Put at 150 < remove at 200, so still removed
-        assert_eq!(map.get(&"key".to_string()), None);
+        assert_eq!(map.get(&"key".to_string()), Some(&2));
     }
 
     #[test]
@@ -625,7 +635,7 @@ mod rga {
     #[test]
     fn test_insert_at_beginning() {
         let mut rga = Rga::new();
-        rga.insert(None, 'A', 1);
+        rga.insert(None, 'A', 1).unwrap();
         let vec = rga.to_vec();
         assert_eq!(vec, vec!['A']);
     }
@@ -633,11 +643,11 @@ mod rga {
     #[test]
     fn test_insert_after_node() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, 'H', 1);
-        let id2 = rga.insert(Some(id1), 'e', 2);
-        let id3 = rga.insert(Some(id2), 'l', 3);
-        let id4 = rga.insert(Some(id3), 'l', 4);
-        rga.insert(Some(id4), 'o', 5);
+        let id1 = rga.insert(None, 'H', 1).unwrap();
+        let id2 = rga.insert(Some(id1), 'e', 2).unwrap();
+        let id3 = rga.insert(Some(id2), 'l', 3).unwrap();
+        let id4 = rga.insert(Some(id3), 'l', 4).unwrap();
+        rga.insert(Some(id4), 'o', 5).unwrap();
 
         let result: String = rga.to_vec().into_iter().collect();
         assert_eq!(result, "Hello");
@@ -646,8 +656,8 @@ mod rga {
     #[test]
     fn test_delete_tombstones() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, 'H', 1);
-        let id2 = rga.insert(Some(id1), 'i', 2);
+        let id1 = rga.insert(None, 'H', 1).unwrap();
+        let id2 = rga.insert(Some(id1), 'i', 2).unwrap();
 
         assert_eq!(rga.len(), 2);
         assert_eq!(rga.to_vec(), vec!['H', 'i']);
@@ -660,9 +670,9 @@ mod rga {
     #[test]
     fn test_to_vec_ordering_deterministic() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, 'A', 1);
-        rga.insert(Some(id1), 'B', 2);
-        rga.insert(Some(id1), 'C', 3);
+        let id1 = rga.insert(None, 'A', 1).unwrap();
+        rga.insert(Some(id1), 'B', 2).unwrap();
+        rga.insert(Some(id1), 'C', 3).unwrap();
 
         // With two concurrent inserts after id1:
         // - C (timestamp 3) should come before B (timestamp 2) due to desc timestamp ordering
@@ -673,13 +683,13 @@ mod rga {
     #[test]
     fn test_merge_concurrent_inserts() {
         let mut a = Rga::new();
-        let id0 = a.insert(None, 'A', 1);
+        let id0 = a.insert(None, 'A', 1).unwrap();
 
         let mut b = a.clone();
 
         // Concurrent inserts after id0
-        a.insert(Some(id0), 'B', 2);
-        b.insert(Some(id0), 'C', 3);
+        a.insert(Some(id0), 'B', 2).unwrap();
+        b.insert(Some(id0), 'C', 3).unwrap();
 
         a.merge(&b);
 
@@ -691,8 +701,8 @@ mod rga {
     #[test]
     fn test_merge_propagates_tombstones() {
         let mut a = Rga::new();
-        let id1 = a.insert(None, 'A', 1);
-        let id2 = a.insert(Some(id1), 'B', 2);
+        let id1 = a.insert(None, 'A', 1).unwrap();
+        let id2 = a.insert(Some(id1), 'B', 2).unwrap();
 
         let mut b = a.clone();
         b.delete(id2);
@@ -705,8 +715,8 @@ mod rga {
     #[test]
     fn test_merge_idempotent() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, 'A', 1);
-        rga.insert(Some(id1), 'B', 2);
+        let id1 = rga.insert(None, 'A', 1).unwrap();
+        rga.insert(Some(id1), 'B', 2).unwrap();
         rga.delete(id1);
 
         let before_vec = rga.to_vec();
@@ -719,9 +729,9 @@ mod rga {
     #[test]
     fn test_len_excludes_tombstones() {
         let mut rga = Rga::new();
-        let id1 = rga.insert(None, 'A', 1);
-        let id2 = rga.insert(Some(id1), 'B', 2);
-        rga.insert(Some(id2), 'C', 3);
+        let id1 = rga.insert(None, 'A', 1).unwrap();
+        let id2 = rga.insert(Some(id1), 'B', 2).unwrap();
+        rga.insert(Some(id2), 'C', 3).unwrap();
         rga.delete(id2);
 
         assert_eq!(rga.len(), 2);

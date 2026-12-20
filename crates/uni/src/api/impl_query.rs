@@ -995,6 +995,7 @@ impl crate::api::UniInner {
         };
         let mut result = QueryResult::new(columns, rows, Vec::new(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok((result, profile_output))
     }
 
@@ -1455,6 +1456,7 @@ impl crate::api::UniInner {
 
         let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
     }
 
@@ -1525,6 +1527,7 @@ impl crate::api::UniInner {
         };
         let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok((result, profile_output))
     }
 
@@ -1724,6 +1727,7 @@ impl crate::api::UniInner {
 
         let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
     }
 
@@ -1795,6 +1799,7 @@ impl crate::api::UniInner {
 
         let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
     }
 
@@ -1899,6 +1904,7 @@ impl crate::api::UniInner {
 
         let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
+        result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
     }
 }

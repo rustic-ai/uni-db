@@ -205,7 +205,8 @@ fn ops_of(operators: &[uni_db::query_crate::OperatorStats]) -> Ops {
     let mut ops = Ops::default();
     for o in operators {
         let e = ops.0.entry(short_op(&o.operator)).or_default();
-        e.0 += o.actual_rows;
+        // An operator that never ran reports no rows and reads nothing.
+        e.0 += o.actual_rows.unwrap_or_default();
         e.1 += 1;
     }
     ops

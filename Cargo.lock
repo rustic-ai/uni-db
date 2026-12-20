@@ -10626,6 +10626,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "uni-common",
  "uni-plugin",
  "uuid",
 ]
@@ -11299,6 +11300,7 @@ dependencies = [
  "tracing",
  "uni-btic",
  "uni-common",
+ "uni-crdt",
  "uni-cypher",
  "uni-sparse-vector",
  "uni-store",
@@ -11356,6 +11358,7 @@ dependencies = [
  "object_store 0.14.2",
  "parking_lot",
  "proptest",
+ "rmp-serde",
  "serde",
  "serde_json",
  "sha3",

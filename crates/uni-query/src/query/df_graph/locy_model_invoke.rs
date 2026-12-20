@@ -25,6 +25,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -33,6 +34,7 @@ use futures::TryStreamExt;
 use parking_lot::RwLock;
 use uni_algo::algo::AlgorithmRegistry;
 use uni_locy::{ClassifierRegistry, ModelInvocation, ModelInvocationCache};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::runtime::L0Manager;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::storage::manager::StorageManager;
@@ -157,6 +159,7 @@ pub struct LocyModelInvokeExec {
     /// each invocation's `output_column` retyped to `Float64`.
     schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl LocyModelInvokeExec {
@@ -187,6 +190,7 @@ impl LocyModelInvokeExec {
             graph_algo,
             schema,
             plan_properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -293,7 +297,8 @@ impl ExecutionPlan for LocyModelInvokeExec {
         // #261. An eager barrier: the whole input is resident before the model
         // is invoked, and the model's own output is built beside it.
         let mut reservation = operator_reservation("LocyModelInvokeExec", partition, &context);
-        let input_stream = self.input.execute(partition, context)?;
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
         let invocations = self.invocations.clone();
         let registry = Arc::clone(&self.registry);
         let cache = self.cache.as_ref().map(Arc::clone);
@@ -324,6 +329,10 @@ impl ExecutionPlan for LocyModelInvokeExec {
         };
         let stream = futures::stream::once(fut).try_flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(schema, stream))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }

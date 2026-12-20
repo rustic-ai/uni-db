@@ -187,7 +187,7 @@ The `context_matrix` generator (`crates/uni/tests/common/querygen/context.rs`) i
 
 **FOREACH runs its body as a pipeline.** `Executor::execute_foreach_body` runs the body clauses in order over the item's scope. A `MERGE` goes through `execute_merge`, the top-level MERGE executor: it matches L0, so an iteration sees the nodes earlier iterations created, applies `ON MATCH` / `ON CREATE`, and a multi-node match runs the rest of the body once per matched row. Variables the body binds end with the iteration; updates to the variables the scope already held carry to the next item. The planner emits `None` for an empty `ON MATCH` / `ON CREATE` list (`merge_set_clause`), and the keyed MERGE fast path reads a matched node's properties before `ON MATCH SET` only when that list has items (#367).
 
-**Findings of the context matrix, fixed with it.** A `CALL { }` body may be a `UNION` (`call_subquery_body` in `cypher.pest`); before, a union body was a parse error, so the read cache's `Union` arm was unreachable. A statement ending in a unit subquery is wrapped in `LIMIT 0` like one ending in a write clause (the end of `plan_single_typed`), instead of failing in the result namer on the MATCH's internal columns. The apply operator counts its output rows apart from its column accumulators, so a standalone unit subquery (an output with no columns) no longer panics. A `SET` over many rows runs them in order and each sees the earlier rows' writes: `apply_mutations` keeps the latest post-`SET` binding of every entity and copies it, with its flat `var.prop` columns, into a later row that binds the same entity (`refresh_entity_bindings`). A FOREACH body re-syncs each entity's flat columns from its binding after every clause (`sync_flat_properties`), since the evaluator reads `n.p` from the flat column first; so a later item, and a later clause of the body, see the earlier writes (`FOREACH (i IN [1,2,3] | SET n.seen = n.seen + 1)` leaves 3). The plain items of one SET clause still read the row as the items before them left its flat columns, which a plain item does not touch (`set_projection_test::f2_*`); a map item (`n += map`, `n = map`) syncs the flat columns of every variable written so far before it evaluates and its own after it applies, so it sees the items before it and the items after it see it (`execute_set_items_locked`, `bugs::set_item_visibility_neo4j`).
+**Findings of the context matrix, fixed with it.** A `CALL { }` body may be a `UNION` (`call_subquery_body` in `cypher.pest`); before, a union body was a parse error, so the read cache's `Union` arm was unreachable. A statement ending in a unit subquery is wrapped in `LIMIT 0` like one ending in a write clause (the end of `plan_single_typed`), instead of failing in the result namer on the MATCH's internal columns. The apply operator counts its output rows apart from its column accumulators, so a standalone unit subquery (an output with no columns) no longer panics. A `SET` over many rows runs them in order and each sees the earlier rows' writes: `apply_mutations` keeps the latest post-`SET` binding of every entity and copies it, with its flat `var.prop` columns, into a later row that binds the same entity (`refresh_entity_bindings`). A FOREACH body re-syncs each entity's flat columns from its binding after every clause (`sync_flat_properties`), since the evaluator reads `n.p` from the flat column first; so a later item, and a later clause of the body, see the earlier writes (`FOREACH (i IN [1,2,3] | SET n.seen = n.seen + 1)` leaves 3). The plain items of one SET clause still read the row as the items before them left its flat columns, which a plain item does not touch (`set_projection_test::f2_*`); a map item (`n += map`, `n = map`) syncs the flat columns of every variable written so far before it evaluates and its own after it applies, so it sees the items before it and the items after it see it (`execute_set_items_locked`, `bugs::set_item_visibility`).
 
 **Refreshing imported entities across a per-row boundary (`WriteMark`).** The in-operator refresh above sees only writes made *through* a row's binding. A write inside a sub-plan (a correlated `CALL { }` body, a `FOREACH` body's `MERGE`) or through another variable bound to the same entity is invisible to it, and the clauses after a writing operator read each row's own copy, made before the later rows wrote. `mutation_common::WriteMark` covers both: taken when an operator starts, it records the buffer every write of the statement lands in (the transaction's L0, else the writer's current main L0) and its `current_version`. An entity whose L0 write version (`vertex_write_version`, `edge_versions`) is past the mark was written since; `fresh_bindings` reads those back whole (`get_all_*_props_with_ctx`, plus the L0 labels) and `refresh_entity_bindings` puts them into the rows, flat columns included. A rotated main L0 makes every entity a candidate. `GraphApplyExec` refreshes each outer row before its run (rebuilding the one-row batch the body imports from, via `value_to_single_row_array`) and its whole output after the last run; `ForeachExec` refreshes each row, each iteration after the first, and its output batches; `execute_merge` refreshes each row before it runs, and a MERGE whose key reads a bound entity while it carries `ON MATCH` / `ON CREATE` items leaves the batched key fast path (the keys would be evaluated before the earlier rows' writes); `MutationExec` refreshes SET / REMOVE / MERGE output for entities bound at least twice (a binding the write went through is already current; CREATE and DELETE need none). Arrow cells are re-encoded only where the value changed, and entities compare by properties and labels there, since `Value`'s equality is identity. Pinned by `bugs::apply_write_visibility` and `issue_362_365_class_p5_correlated_call_rows_see_earlier_rows`.
 
@@ -197,7 +197,11 @@ A correlated pattern (`UNWIND $rows AS r MATCH (a:E {uid: r.a})`, two MATCH patt
 
 A pattern predicate is a single-side conjunct when its pattern names variables of one side only: `NOT (m)-[:REFERS_TO]->()` reads `m`. `conjunct_variables` lists a conjunct's variables with those of any pattern predicate in it (through `NOT`, `AND` and `OR`); before it, the classification did not look inside a pattern predicate, took the conjunct for a constant and left it in the residual, one adjacency lookup per joined pair. A pattern with a property map or an inline `WHERE` is not classified and stays in the residual, since those hold expressions that could read the other side. A single-side conjunct holding a subquery cannot be merged into the scan's own filter, which goes through the DataFusion expression translator; `filter_join_side` keeps it as a `Filter` over the side, compiled by the physical expression compiler. Without an equi-pair nothing is pushed: the plan stays `FilterExec` over `CrossJoinExec` with every conjunct above the join.
 
-**`[NOT] EXISTS` tied to the outer row by its `WHERE` is a join.** `EXISTS { MATCH (o:L) WHERE p }` runs once per outer row (`ExistsExecExpr`: a physical plan and a scan of `L` each time), so "no other row like this one" over N rows was N scans of N rows. `HybridPhysicalPlanner::try_plan_exists_as_join`, tried first in `plan_filter`, plans a top-level `AND` conjunct of that shape, or its `NOT`, as a `RightSemi` / `RightAnti` join with the body as the build side: the input streams through in order and the body is scanned once. Accepted (`exists_join_shape`): a body of one `MATCH` of plain nodes binding only new variables (no relationship, property map or inline `WHERE`), each `WHERE` conjunct reading a body variable. Conjuncts reading only body variables filter the body through `QueryPlanner::plan_where_clause`, pushdown included; the others, at least one, are the join condition, classified by `classify_join_predicate`: cross-side equalities become hash keys (`HashJoinExec`), with none it is a `NestedLoopJoinExec`, and everything else, plus an equality only bucketed by its key, is the `JoinFilter` (`build_recheck_join_filter`, compiled over both sides' columns). Declined, and left to the per-row path: an `EXISTS` under `OR` or in a projection, `COUNT { }` / `COLLECT { }`, an uncorrelated body, a body naming an outer variable (the per-source path serves that), a conjunct reading only outer variables (it must decide the row once, not per pair), a join-condition conjunct holding a subquery, and any column name both sides share. `EXISTS` is never NULL: keys compare `NullEqualsNothing` and a condition that is not `true` is no match, for both kinds; the anti-join is not null-aware. The body's scans record the read set once, with the rows they recorded per execution. `UNI_EXISTS_JOIN=0` keeps every subquery on the per-row path, for comparing the two. Measured on the entity-resolution program's new-entity `MERGE` at 1,000 mentions (debug): 4.5 s to 0.14 s. Guards: `bugs::exists_join` (answers against the `COUNT { }` form, which is never rewritten, and against hand-computed sets; NULL keys and filters; uncommitted rows; plan shape with its negative twin).
+**`[NOT] EXISTS` tied to the outer row by its `WHERE` is a join.** `EXISTS { MATCH (o:L) WHERE p }` runs once per outer row (`ExistsExecExpr`: a physical plan and a scan of `L` each time), so "no other row like this one" over N rows was N scans of N rows. `HybridPhysicalPlanner::try_plan_exists_as_join`, tried first in `plan_filter`, plans a top-level `AND` conjunct of that shape, or its `NOT`, as a `RightSemi` / `RightAnti` join with the body as the build side: the input streams through in order and the body is scanned once. Accepted (`exists_join_shape`): a body of one `MATCH` of plain nodes binding only new variables (no relationship, property map or inline `WHERE`), each `WHERE` conjunct reading a body variable. Conjuncts reading only body variables filter the body through `QueryPlanner::plan_where_clause`, pushdown included; the others, at least one, are the join condition, classified by `classify_join_predicate`: cross-side equalities become hash keys (`HashJoinExec`), with none it is a `NestedLoopJoinExec`, and everything else, plus an equality only bucketed by its key, is the `JoinFilter` (`build_recheck_join_filter`, compiled over both sides' columns). Declined here: an `EXISTS` under `OR` or in a projection, `COUNT { }` / `COLLECT { }`, and a body naming an outer variable in its pattern (all of which the decorrelation pass below plans as a join when their correlation is equality, and the per-row path serves otherwise), an uncorrelated body, a conjunct reading only outer variables (it must decide the row once, not per pair), a join-condition conjunct holding a subquery, and any column name both sides share. `EXISTS` is never NULL: keys compare `NullEqualsNothing` and a condition that is not `true` is no match, for both kinds; the anti-join is not null-aware. The body's scans record the read set once, with the rows they recorded per execution. `UNI_EXISTS_JOIN=0` keeps every subquery on the per-row path, for comparing the two. Measured on the entity-resolution program's new-entity `MERGE` at 1,000 mentions (debug): 4.5 s to 0.14 s. Guards: `bugs::exists_join` (answers against the `COUNT { }` form, which is never rewritten, and against hand-computed sets; NULL keys and filters; uncommitted rows; plan shape with its negative twin).
+
+**Correlated subqueries are planned once when their correlation is equality (decorrelation, K4/#360).** A correlated `EXISTS { }`, `COUNT { }`, `COLLECT { }` or `CALL { WITH … }` otherwise runs its body once per outer row (`ExistsExecExpr`, `GraphApplyExec`): N outer rows build N + 1 physical plans. `crate::query::decorrelate` is a logical pass that `HybridPhysicalPlanner::plan` runs first (and EXPLAIN runs too, so its `plan_text` is the plan that executes). It rewrites a subquery in a `Filter` or `Project` (a `Project` over a `Limit`/`Sort` chain gets the join beneath the chain, so an `ORDER BY` alias still resolves) into `LogicalPlan::SubqueryJoin` plus a column reference (`__sq{n}`). The body is re-planned once with its correlation removed: every outer node it names bare, `(i)`, becomes a fresh variable `__sqa{n}` and a join key on identity (`_vid`), and every `WHERE` conjunct that equates an expression of body variables with one of outer variables (`o.seq = i.seq + 1`) becomes a key too; the body returns the key columns (`__k{n}`) and any folded value (`__v{n}`). `SubqueryJoinExec` (`df_graph/subquery_join.rs`) drains the body once into a hash table keyed by those values, folding per key (row count, non-null count, or a CypherValue list exactly as the per-row `COLLECT` builds it), then streams the outer rows in order and appends `false` / `0` / `[]` where nothing matched. Filtered on, it is a semi- or anti-join; projected, a left join plus a per-key aggregate; outer duplicates keep their multiplicity either way. Accepted: one non-optional `MATCH` (plus, for `COLLECT`, a plain `RETURN` of one property-reading value; for `CALL`, `WITH` of bare imports and a `RETURN` of `count(…)` / `collect(…)` items with aliases), with no variable-length relationship, path variable, shortest path, quantified pattern, inline `WHERE`, outer relationship, labelled or property-constrained anchor, and no write in the outer input (storage and the outer row must agree on what `i` is). The body keeps every edge filter, endpoint label and property map and runs in the statement's own context, so it reads the same L0 buffers and transaction-local writes the per-row body read. Keys must have one Arrow type on both sides among those whose row encoding is Cypher equality (integers, strings, booleans; no floats, since the row encoding separates `-0.0` from `0.0` and matches NaN); a NULL key part matches nothing. A plain-node `EXISTS` tied by its `WHERE` alone is left to `try_plan_exists_as_join` (below the reach of this pass's report). Anything else is declined with a reason and keeps the per-row path; a decline found only at physical planning (`decorrelate.key_type`, `decorrelate.body_unplannable`) falls back to `SubqueryJoinSpec::fallback`, the original per-row evaluation (the `CALL` body is a child of the node for that reason). `uni_query::query::decorrelate::set_subquery_decorrelation(false)` or `UNI_DECORRELATE=0` turns the pass off, for differentials only. Guards: `bugs::decorrelation_differential` (every shape with the pass on and off over seeded random graphs with NULLs, self-loops, parallel edges, duplicate outer rows, NULL anchors and empty answers, unflushed, L1+L0 and inside a transaction with uncommitted writes; plus the `SubqueryJoinExec` plan-shape proof and its twin), `bugs::issues_360_361_optimizer` (#360, `audit_f1_*`), `plan_shape::scaling`.
+
+**Every declined rewrite is reported (`PlanDiagnostics`).** A narrow-shape rewrite answers with `diagnostics::Rewrite::{Applied(plan), Declined(Decline)}` instead of `Ok(None)`: the hash join over a cross join (`hash_join.*`), the `[NOT] EXISTS` join (`exists_join.*`), the vid and property lookup joins (`vid_lookup.*`, `property_lookup.*`), the edge-driven source scan (`edge_source.*`) and decorrelation (`decorrelate.*`). A `Decline` carries a stable `rewrite.reason` code and an optional detail. `HybridPhysicalPlanner::accept` records each into the query's `QueryCounters::add_rewrite_declined` (surfaced as `QueryMetrics::rewrites_declined` and `rewrites_declined_by_reason`) and the process-wide `uni_query_rewrites_declined_total{reason}` counter. EXPLAIN's `warnings` (empty, hard-coded, until this) list the decorrelation declines with `QueryWarning::NoIndexForFilter` (a filtered declared property no scalar index covers) and `QueryWarning::IndexUnavailable` (one whose only covering index is not `ONLINE`); PROFILE adds the physical-planning declines EXPLAIN cannot see. Only a shape that is a candidate is reported: a filter with no `EXISTS` conjunct, or a traversal whose input is not its own unfiltered `ScanAll`, declines nothing. `subquery_executions` counts every per-row execution: each `ExistsExecExpr` body execution (per-source ones included) and each `GraphApplyExec` execution not served from its cache, besides the pattern-comprehension fallback it counted before (it read 0 for every per-row subquery).
 
 **Subquery conjuncts are evaluated last.** `plan_where_clause` emits a `WHERE`'s `EXISTS { }` / `COUNT { }` / `COLLECT { }` conjuncts as a second `Filter` above the rest (`holds_row_subquery`; not under OPTIONAL MATCH, and not pattern predicates, which are vectorised and may move beneath a join). In one `AND` the expression evaluator runs the right side on the rows the left kept only when those are a fifth or fewer, so `cheap AND EXISTS { }` ran the subquery for every row whenever the cheap conjunct kept more than 20%.
 
@@ -768,11 +772,19 @@ Since 2.2.0 the ORSet is **tombstone-free** — it uses an ORSWOT (Observed-Remo
 ### LWWRegister (Last-Write-Wins Register)
 
 ```
-Structure: (value: T, timestamp: u64)
-Merge: highest timestamp wins
+Structure: (value: T, timestamp: i64)
+Order: (timestamp, canonical bytes of value)
+Merge: the larger state under that order wins
+Local set: a timestamp <= current is stamped current + 1 (HLC bump)
 ```
 
 Use case: Simple mutable values where "latest write wins" is acceptable.
+
+A local `set` (and `LWWMap::put` / `remove`) always moves the register up the
+merge order: without the bump, a write at an equal timestamp could lose the byte
+tie-break to the state it replaced, so merging the replica with its own earlier
+snapshot undid the write (an ancestor-absorption violation, K6a). The bump is
+not configurable. A remote state merges by `(timestamp, bytes)` with no bump.
 
 ### LWWMap (Last-Write-Wins Map)
 
@@ -806,11 +818,84 @@ Use case: Tracking causal ordering between events from different actors.
 ### VCRegister (Vector-Clock Register)
 
 ```
-Structure: (value: T, vector_clock: VectorClock)
-Merge: causally dominant value wins; concurrent → LWW fallback
+Structure: antichain of (value: T, clock: VectorClock) entries
+set(v, actor): one entry, clock = join(all held clocks) advanced at actor
+Merge: union of both antichains, keeping entries no other entry dominates
+Read: get() = the entry whose value has the largest canonical JSON; values() = all
 ```
 
 Use case: Values that need causal consistency rather than simple timestamp ordering.
+
+VCRegister is a multi-value register (#368). The earlier single-value design
+merged concurrent writes by keeping one value under the joined clock, which is
+not associative (60 violations and 88 delivery-order disagreements in 2000
+shared-history trials). Union-and-prune is commutative, associative and
+idempotent by construction, and a replica merged with its own past is unchanged.
+
+Wire format: a single-entry register writes the v1 shape `{value, clock}`, which
+earlier readers decode. A conflicted register writes v2
+`{v: 2, value, entries: [{value, clock}, ...]}`, where `value` is the
+deterministic read; v2 has no top-level `clock`, so an earlier reader refuses it
+("missing field `clock`") instead of reading one value as the only one. A v1
+payload written by the earlier merge decodes as one entry: that merge had already
+discarded the losing value and kept the joined clock, and the upgrade cannot
+recover the discarded value. Two entries can share a clock only when two replicas
+wrote under the same actor id; both are kept, so merge stays commutative.
+
+A Cypher read of `n.reg.d.value` returns the deterministic read; the
+`crdt_values(n.reg)` function returns every concurrent value as a list.
+
+### Decoding and validation
+
+Every CRDT decode goes through `uni_crdt::decode` (`&serde_json::Value`, JSON
+text or MessagePack bytes → `Validated<Crdt>`). Each type deserializes through a
+private wire struct whose `try_from` checks the type's invariants (`Validate`), so
+a payload that parses but describes an unreachable state is refused with
+`CrdtError::Invalid`; one that does not parse is `CrdtError::Serialization`.
+`scripts/ci/check_source_patterns.py` (rule `crdt-decode`) refuses any other
+`serde_json::from_*::<Crdt>`, `rmp_serde::from_*::<Crdt>` or `Crdt::from_msgpack`
+in non-test code. The invariants:
+
+| Type | Invariant |
+|---|---|
+| ORSet | every dot has counter >= 1 and <= `vv[actor]`; each dot belongs to one element; empty dot sets and zero `vv` entries are normalized away; a payload mixing v1 and v2 fields is refused |
+| VectorClock / VCRegister | zero entries are normalized away; VCRegister entries form a non-empty antichain |
+| Rga | every node is keyed under its own id; every `origin_left` resolves; no origin cycles; `insert(Some(unknown))` returns `CrdtError::UnknownNode` |
+| GCounter | zero counts normalized away; the total fits in a `u64` (checked sums; a merge that would overflow is refused) |
+| Registry dispatch | a provider's merged output must decode and be the input variant |
+
+Where each path stands:
+
+- **Write paths** (Cypher `CREATE`/`SET`, the Rust and Python insert APIs,
+  merge-on-write) refuse an invalid payload for a declared CRDT property with
+  `UniError::Constraint`, in both the JSON-text and the map form. #369: an ORSet
+  payload with a live dot beyond its version vector, stored, defeated a later
+  remove.
+- **Read paths** honour `UniConfig::crdt_decode_mode`: `Strict` (default)
+  returns a typed error; `Lenient` quarantines (logs, returns the stored value
+  unchanged, `NULL` only if the bytes do not parse). Property-manager reads
+  follow the config; delta reads stay `Lenient` so one unreadable row does not
+  fail a scan. The generic decoders below any configuration — `arrow_to_value`
+  (the Cypher result path for flushed CRDT columns) and the UDF argument
+  decoder (`df_udfs::scalar_to_value`) — read the mode from
+  `uni_crdt::read_mode`, a thread-local the executor installs with
+  `uni_crdt::with_read_mode` around each poll of a query's plan
+  (`executor::crdt_read_scope`, in `drain_plan` / `stream_plan`) and around
+  `record_batches_to_rows`. Outside a scope it is `Strict`, so work DataFusion
+  moves to another task (a repartitioned partition) fails closed: an invalid
+  CRDT there is an error even under `Lenient`, never a quarantined value the
+  configuration did not ask for (`bugs::crdt_decode_mode_cypher`).
+- **Flush** stores a value that fails validation unchanged (quarantined, logged)
+  rather than as `NULL`, so a read reports it.
+
+ORSet v1 payloads upgrade deterministically: each live v1 tag becomes the dot
+`(v1:<tag>, 1)` and every tag the payload mentions is recorded in the version
+vector. Earlier releases minted a fresh actor per decode, so two decodes of the
+same stored v1 bytes disagreed on dot identity and a remove on one copy was
+undone by merging the other. The missing-`vv` compatibility path (#233) derives
+the version vector from the surviving dots; it is lossy by construction (an actor
+whose every dot was removed is forgotten, and a stale snapshot can resurrect that
+element), and logs a warning.
 
 ### Serialization
 
@@ -912,6 +997,22 @@ type and constraint executors) calls `SchemaManager::transact(build, widen)`:
    the catalog with no column; changes that add none use `no_widening`.
 3. The draft is saved, compare-and-swap, under `save_order`.
 4. Still under `save_order`, the draft replaces the live `Arc`.
+
+`load_schema` replaces the whole draft (`SchemaDraft::replace`), which
+validates first: `Schema::validate_ids` refuses two labels or two declared
+edge types under one id, and a declared edge type id in the schemaless id
+space (bit 31). The file's schemaless registry is not adopted: schemaless types
+are identified by name and their ids are held by committed edges, so the live
+registry is kept and names it lacks are interned with fresh ids. A registry
+decoded from storage is validated too (its two maps must agree; a counter that
+does not exceed every held id is repaired), and `get_or_assign_id` never hands
+out a held id. Taking the file's registry let a stale counter, or a file
+without one, give a live type's id to a new name, and `type(r)` then answered
+the new name for the old edges. A fork's merged view
+(`SchemaManager::with_overlay`) re-assigns an overlay label or edge type id
+that primary has since given to another name, on every open, in name order:
+restoring it verbatim put two names under one id and made the reopened fork's
+reads ambiguous.
 
 An `Err` before step 4 leaves the live catalog and `schema_version` as they
 were. Before this, `uni.schema.createLabel` added the label to the live
@@ -4797,8 +4898,9 @@ by a `FilterExec` above this operator.)
 
 ### How a LIMIT actually binds
 
-**Not by fetch pushdown.** `push_fetch_into_scan` descends only through
-`ProjectionExec`, and a variable-length pattern with a labelled endpoint always
+**Not by fetch pushdown.** The fetch pass (`df_graph::fetch_pushdown`) offers
+a scan the fetch only through `ProjectionExec`, and a variable-length pattern
+with a labelled endpoint always
 plans as
 
 ```
@@ -6314,6 +6416,72 @@ each `ScanRequest`.
   the accepting-filter's fetch of candidate vertices' properties; adjacency
   CSR walks. `OperatorStats` has no per-operator rows-scanned field; a
   pre-scan's cost shows in its operator's `time_ms`.
+
+### Operator metrics: own time, and "unmeasured" is explicit
+
+`OperatorStats::actual_rows` is `Option<usize>` and `OperatorStats::time_ms` is
+`Option<f64>`. `collect_plan_metrics_inner` (`executor/core.rs`) copies
+`output_rows()` and `elapsed_compute()` as they are: an operator that registered
+no metric reads `None`, never 0, and one that ran and produced nothing reads
+`Some(0)`. `Display` for `OperatorStats` writes `unmeasured` for a `None`.
+
+**`MeteredStream` contract** (`uni_plugin::metered`, class K5). Every custom
+`ExecutionPlan`, `StorageScanExec` included:
+
+1. builds one `OperatorMeter::new(&self.metrics, partition)` per `execute`, and
+   returns that set from `fn metrics()`;
+2. passes every child stream through `meter.input(..)` before reading it,
+   including a child executed lazily inside an async block
+   (`collect_input_partitions` does this for an eager barrier);
+3. returns `meter.output(stream)` (the `MeteredStream`), which records output
+   rows on every batch and the operator's own time on every poll;
+4. charges work it drives on another task through `meter.future(..)`.
+
+The operator starts no timer and records no rows itself. Own time is measured
+by a thread-local frame stack: each metered poll opens a frame and, on return,
+adds its elapsed time to the enclosing frame. An input probe is a frame, so the
+output's frame learns how long its inputs took within the same poll and
+subtracts it; a probe reports only its total, so a subtree (DataFusion
+operators inside it included) is subtracted exactly once. Polls on another
+thread never meet the operator's frame and are not subtracted, because they did
+not run inside its poll. `time_ms` is therefore compute time, not wall time:
+time spent `Pending` is nobody's, and time spent waiting on a child is the
+child's. Sub-plans an operator plans and runs itself (a correlated `CALL`'s body
+per row in `GraphApplyExec`, a fixpoint's clause bodies in `FixpointExec`) are
+not its children and count as its own time.
+
+The measured offenders: `OptionalFilterExec` held its timer across its child's
+`poll_next`, and `GraphApplyExec` hid its input from `children()`; together
+their times summed to 107 ms against 85 ms of wall time. The eager barriers
+(`FoldExec`, `BestByExec`, `PriorityExec`, `VidLookupJoinExec`,
+`PropertyLookupJoinExec`, the mutation operators, `ForeachExec`) held a timer
+across `collect_accounted` of their input, and the mutation operators across
+every `await`, charging waits as well. Eight operators had no `metrics()` at all
+(#363 and the K5 audit) and read as 0 rows.
+
+**DataFusion figures known to be wrong** (`datafusion_time_is_wrong`).
+DataFusion 54.1's full `SortExec` (no `fetch`) drops its `elapsed_compute`
+timer before the deferred sort of the single-batch and concatenate paths runs,
+so it reports microseconds for a sort of tens of milliseconds (#364). Its
+metrics do not say which path ran, so every full sort's time is `None`; `TopK`
+sorts are timed and reported. 56.0.0 measures the sort where it runs
+(apache/datafusion#26242). `HashJoinExec`, `CrossJoinExec` and
+`NestedLoopJoinExec` hold their `build_time` timer across the poll that drains
+the build-side child, so their time contains the child's; their time is `None`
+too (56.0.0 fixes `CrossJoinExec`; `HashJoinExec` is unchanged there). The DataFusion-only repros
+`issue_364_datafusion_sortexec_elapsed_compute` and
+`datafusion_join_build_time_includes_the_build_child` pin the 54.x behaviour and
+fail once an upgrade changes it, which is when the matching exception goes.
+
+**Enforcement.** `check_source_patterns.py`'s `metered-operator` rule fails a
+non-test `impl ExecutionPlan for` whose impl block lacks `fn metrics(` or whose
+file builds no `OperatorMeter::new(`. The plan-shape helpers (`plan_ops`,
+`tx_plan_ops`, `locy_plan_ops`) run `plan_shape::assert_metrics_honest` on
+every profile they take (every row count measured, a pass-through operator's
+rows equal to its child's, the root's rows equal to the result's, operator
+times summed within the wall time), and
+`gate::proven_operator_proofs_check_metrics_honesty` requires every `Proven`
+operator's proof to go through one of them.
 
 ---
 
@@ -9337,12 +9505,10 @@ TCK `ReturnOrderBy2` [13]); `WITH DISTINCT` used to accept `ORDER BY` on a
 variable the projection dropped (`WITH DISTINCT a.name AS name ORDER BY
 a.age`), sorting rows that DISTINCT then collapsed, and now refuses it the same
 way, as openCypher does. A side effect: the sort now sits directly under the
-`Limit`, so `plan_limit` pushes the fetch into it and `RETURN DISTINCT … ORDER
-BY … LIMIT n` keeps `n` rows in a `TopK` instead of sorting every group. Two
-shapes still sort everything: one with `SKIP` (#361), and `WITH DISTINCT …
-ORDER BY … LIMIT`, whose limit is planned by the pushdown-free copy in
-`plan_internal_with_aliases` (both are left to the fetch-pushdown pass, RFC
-§4.4).
+`Limit`, so the fetch pass pushes the fetch into it and `RETURN DISTINCT … ORDER
+BY … LIMIT n` keeps `n` rows in a `TopK` instead of sorting every group. With
+`SKIP` (#361) and through `WITH DISTINCT … ORDER BY … LIMIT` the same pass now
+applies; see "Fetch pushdown is one pass over the finished plan".
 
 Grouped aggregation was already planned the right way round (`Aggregate →
 Sort → Project`), and an order consumed by `collect` or `UNWIND` after a
@@ -9357,6 +9523,37 @@ default) refuses any sort that would have to spill, so a sort-spill shape is
 only exercised when its peak is well above that; and since the result itself
 counts against `max_query_memory`, the corpus keeps answers small (`SKIP` to the
 last rows, which also keeps the sort from becoming a `TopK`).
+
+### Fetch pushdown is one pass over the finished plan
+
+`df_graph::fetch_pushdown::push_fetch_down` runs once over every finished
+physical plan, after `insert_deadline_guards` (`HybridPhysicalPlanner::finish_physical`).
+From each `GlobalLimitExec { skip, fetch }` or `LocalLimitExec { fetch }` it
+walks down through operators that keep every row in order (`ProjectionExec`,
+`DeadlineGuardExec`, `ReadSetRecordingExec`, `CoalesceBatchesExec`) and sets
+`fetch = skip + fetch` (the smaller, if the sort had one) on the first
+`SortExec`; a bare `GraphScanExec` reached through projections alone gets the
+same fetch (#239). The limit stays on top for the offset and the final cut. A
+total of zero (DataFusion's `TopK` asserts `k > 0`) or one that overflows
+`usize` is not pushed. It replaced a push inside `plan_limit`, which returned
+early for `SKIP` (#361: `ORDER BY k SKIP 64 LIMIT 65` sorted 4,096 rows, peak
+11.0 MB against 0.61 MB for `LIMIT 129`) and had a pushdown-free copy in
+`plan_internal_with_aliases` (`WITH … ORDER BY … LIMIT`). Running over the
+physical plan also means a `$param` count deferred by `prepare` is already
+resolved. A `TopK` cannot spill (#213's standing risk), so under a bounded
+memory pool a sort takes the fetch only when `skip + fetch` is at most the
+session's `batch_size` (`SortFetchBound`); a larger total keeps the external
+sort, which spills. DataFusion 54's `TopK` keeps whole input batches holding a
+candidate and compacts only past `2k` rows, and emitting copies the `k` rows
+once more, so it holds about `3k` rows plus the batch being inserted: within
+`batch_size`, about four batches, the order a full sort holds before it can
+spill. #213 measured the `TopK` gain as a small-`k` effect (a `k` of 400,000
+ran at the same speed without the fetch). Before the bound, `ORDER BY k SKIP
+90000 LIMIT 10` over 100,000 rows of ~250 bytes failed with
+`ResourcesExhausted` at `TopK[0]` under a 24 MiB pool, where the spilling sort
+answers (`bugs::issues_360_361_optimizer::a_large_skip_under_low_memory_keeps_the_spilling_sort`).
+With an unbounded pool (`max_query_memory = 0`) every fetch is pushed. A scan
+fetch is never bounded: it reads fewer rows and holds nothing.
 
 ### Traversal budgets: which limit actually stops a runaway path query
 

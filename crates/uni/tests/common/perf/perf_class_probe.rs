@@ -131,12 +131,13 @@ async fn cy(db: &Uni, tag: &str, n: usize, q: &str, params: &[(&str, Value)]) ->
         .runtime_stats
         .iter()
         .map(|o| {
-            if o.actual_rows > max_op.1 {
-                max_op = (short_op(&o.operator), o.actual_rows);
+            let rows = o.actual_rows.unwrap_or(0);
+            if rows > max_op.1 {
+                max_op = (short_op(&o.operator), rows);
             }
             match o.index_hits {
-                Some(h) => format!("{}={}r(ih{h})", short_op(&o.operator), o.actual_rows),
-                None => format!("{}={}r", short_op(&o.operator), o.actual_rows),
+                Some(h) => format!("{}={:?}r(ih{h})", short_op(&o.operator), o.actual_rows),
+                None => format!("{}={:?}r", short_op(&o.operator), o.actual_rows),
             }
         })
         .collect();
@@ -436,7 +437,7 @@ async fn lc(
         let ops: Vec<String> = st
             .operators
             .iter()
-            .map(|o| format!("{}={}r", short_op(&o.operator), o.actual_rows))
+            .map(|o| format!("{}={:?}r", short_op(&o.operator), o.actual_rows))
             .collect();
         let mut rule_tot: Vec<String> = Vec::new();
         for r in &st.rules {
@@ -445,7 +446,7 @@ async fn lc(
             for it in &r.iterations {
                 deltas.push(it.delta_facts);
                 for o in &it.operators {
-                    *agg.entry(short_op(&o.operator)).or_default() += o.actual_rows;
+                    *agg.entry(short_op(&o.operator)).or_default() += o.actual_rows.unwrap_or(0);
                 }
             }
             let a: Vec<String> = agg.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -460,7 +461,8 @@ async fn lc(
                 for it in &r.iterations {
                     let mut agg: BTreeMap<String, usize> = BTreeMap::new();
                     for o in &it.operators {
-                        *agg.entry(short_op(&o.operator)).or_default() += o.actual_rows;
+                        *agg.entry(short_op(&o.operator)).or_default() +=
+                            o.actual_rows.unwrap_or(0);
                     }
                     let a: Vec<String> = agg.iter().map(|(k, v)| format!("{k}={v}")).collect();
                     eprintln!(
@@ -1026,7 +1028,9 @@ fn op_totals(profile: &uni_db::locy::LocyProfileOutput, op: &str) -> (f64, usize
         .flat_map(|r| r.iterations.iter())
         .flat_map(|it| it.operators.iter())
         .filter(|o| o.operator == op)
-        .fold((0.0, 0), |(t, n), o| (t + o.time_ms, n + o.actual_rows))
+        .fold((0.0, 0), |(t, n), o| {
+            (t + o.time_ms.unwrap_or(0.0), n + o.actual_rows.unwrap_or(0))
+        })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1162,12 +1166,16 @@ async fn perf_class_probe_nonlinear_full_scan() -> Result<()> {
                 .iter()
                 .flat_map(|it| it.operators.iter())
                 .filter(|o| o.operator.starts_with("HashJoinExec"))
-                .fold((0.0, 0), |(t, n), o| (t + o.time_ms, n + o.actual_rows));
+                .fold((0.0, 0), |(t, n), o| {
+                    (t + o.time_ms.unwrap_or(0.0), n + o.actual_rows.unwrap_or(0))
+                });
             let scan: (f64, usize) = its
                 .iter()
                 .flat_map(|it| it.operators.iter())
                 .filter(|o| o.operator.starts_with("DerivedScanExec"))
-                .fold((0.0, 0), |(t, n), o| (t + o.time_ms, n + o.actual_rows));
+                .fold((0.0, 0), |(t, n), o| {
+                    (t + o.time_ms.unwrap_or(0.0), n + o.actual_rows.unwrap_or(0))
+                });
             eprintln!(
                 "NL|len={len}|noise_facts={}|round={round}|facts={}|iterations={}|recursive_iters_ms={rec_ms:.1}|hashjoin_ms={:.1}|hashjoin_rows={}|derivedscan_rows={}|total_ms={:.1}",
                 noise * noise,

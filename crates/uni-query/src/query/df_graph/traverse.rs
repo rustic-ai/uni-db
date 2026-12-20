@@ -53,7 +53,7 @@ use std::ops::ControlFlow;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use rustc_hash::FxHashSet;
@@ -64,6 +64,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value as UniValue;
 use uni_common::core::id::{Eid, Vid};
+use uni_plugin::metered::OperatorMeter;
 use uni_query_functions::expr_eval::cypher_eq;
 use uni_store::storage::direction::Direction;
 
@@ -660,19 +661,18 @@ impl ExecutionPlan for GraphTraverseExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let slice_size = context.session_config().batch_size().max(1);
         // Captured before `context` moves into the input's `execute`.
         let reservation = MemoryConsumer::new(format!("GraphTraverseExec[{partition}]"))
             .register(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         let warm_fut = self
             .graph_ctx
             .warming_future(self.edge_type_ids.clone(), self.direction);
 
-        Ok(Box::pin(GraphTraverseStream {
+        Ok(meter.output(Box::pin(GraphTraverseStream {
             held_base: 0,
             prefetch_charged: false,
             target_props: None,
@@ -697,8 +697,7 @@ impl ExecutionPlan for GraphTraverseExec {
             used_edge_columns: self.used_edge_columns.clone(),
             schema: self.schema.clone(),
             state: TraverseStreamState::Warming(warm_fut),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -811,9 +810,6 @@ struct GraphTraverseStream {
 
     /// Stream state.
     state: TraverseStreamState,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Target properties for the current expansion set, read once in key order.
     ///
@@ -1864,8 +1860,6 @@ impl Stream for GraphTraverseStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, TraverseStreamState::Done);
 
@@ -1914,9 +1908,6 @@ impl Stream for GraphTraverseStream {
                                     self.optional,
                                     &self.optional_pattern_vars,
                                 );
-                                if let Ok(ref r) = result {
-                                    self.metrics.record_output(r.num_rows());
-                                }
                                 // Same slicing as the async arm below. This
                                 // synchronous fast path — taken when the
                                 // traversal materialises no target or edge
@@ -2032,7 +2023,6 @@ impl Stream for GraphTraverseStream {
                 }
                 TraverseStreamState::Materializing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
-                        self.metrics.record_output(batch.num_rows());
                         if batch.num_rows() > self.slice_size {
                             // `try_resize` rather than `try_grow`: the
                             // reservation tracks what this stream *retains* at
@@ -2104,7 +2094,6 @@ impl Stream for GraphTraverseStream {
                         self.state = TraverseStreamState::Reading;
                         match unmatched {
                             Ok(Some(nulls)) => {
-                                self.metrics.record_output(nulls.num_rows());
                                 return Poll::Ready(Some(Ok(nulls)));
                             }
                             Ok(None) => continue,
@@ -2150,7 +2139,6 @@ impl Stream for GraphTraverseStream {
                     next_offset,
                 } => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
-                        self.metrics.record_output(batch.num_rows());
                         // The first chunk fills the shared target read, which
                         // then stays resident for the whole chunking loop -- so
                         // it is charged here, once, on top of the expansion set
@@ -2666,12 +2654,12 @@ impl ExecutionPlan for GraphTraverseMainExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let reservation = MemoryConsumer::new(format!("GraphTraverseMainExec[{partition}]"))
             .register(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
-        Ok(Box::pin(GraphTraverseMainStream::new(
+        Ok(meter.output(Box::pin(GraphTraverseMainStream::new(
             reservation,
             input_stream,
             self.source_column.clone(),
@@ -2687,8 +2675,7 @@ impl ExecutionPlan for GraphTraverseMainExec {
             self.bound_target_column.clone(),
             self.used_edge_columns.clone(),
             self.schema.clone(),
-            metrics,
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -2787,9 +2774,6 @@ struct GraphTraverseMainStream {
     /// Stream state.
     state: GraphTraverseMainState,
 
-    /// Metrics.
-    metrics: BaselineMetrics,
-
     /// The query pool's accounting for the buffered input and the adjacency.
     ///
     /// This operator is a full pipelining break — it drains its entire input
@@ -2819,7 +2803,6 @@ impl GraphTraverseMainStream {
         bound_target_column: Option<String>,
         used_edge_columns: Vec<String>,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
     ) -> Self {
         // The input is drained first (CollectingInput) so the edge load can
         // push the bounded source-vid set into the scan.
@@ -2843,7 +2826,6 @@ impl GraphTraverseMainStream {
                 input_stream,
                 buffered: Vec::new(),
             },
-            metrics,
         }
     }
 
@@ -4359,8 +4341,6 @@ impl Stream for GraphTraverseMainStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, GraphTraverseMainState::Done);
 
@@ -4504,10 +4484,6 @@ impl Stream for GraphTraverseMainStream {
                                 target_props,
                                 buffered,
                             };
-
-                            if let Ok(ref r) = result {
-                                self.metrics.record_output(r.num_rows());
-                            }
                             return Poll::Ready(Some(result));
                         }
                         None => {
@@ -4902,15 +4878,14 @@ impl ExecutionPlan for GraphVariableLengthTraverseExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let pool_for_budget = Arc::clone(context.memory_pool());
         let reservation =
             MemoryConsumer::new(format!("GraphVariableLengthTraverseExec[{partition}]"))
                 .register(context.memory_pool());
         // Read before `context` is moved into the input's `execute`.
         let slice_size = context.session_config().batch_size().max(1);
-        let input_stream = self.input.execute(partition, context)?;
-
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Warm the adjacency CSRs, then (when the pattern carries inline
         // edge-property conditions) build the real `EidFilter` from a property
@@ -5023,7 +4998,7 @@ impl ExecutionPlan for GraphVariableLengthTraverseExec {
                 })
             });
 
-        Ok(Box::pin(GraphVariableLengthTraverseStream {
+        Ok(meter.output(Box::pin(GraphVariableLengthTraverseStream {
             memory_pool: pool_for_budget,
             reservation,
             input: input_stream,
@@ -5035,7 +5010,6 @@ impl ExecutionPlan for GraphVariableLengthTraverseExec {
             vertex_property_filters: vec![VidFilter::AllAllowed],
             accepting_vid_filter: VidFilter::AllAllowed,
             reachable: None,
-            metrics,
             slice_size,
             // Starts at one row, not at `slice_size`, and the difference is the
             // whole fix. Retuning only reacts to a pass that has already
@@ -5053,7 +5027,7 @@ impl ExecutionPlan for GraphVariableLengthTraverseExec {
             rows_per_chunk: 1,
             paused_row: None,
             pending_rows: None,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -5770,7 +5744,6 @@ struct GraphVariableLengthTraverseStream {
     /// evaluated that way; supersedes the edge and accepting filters above.
     /// Taken out while a batch's sources are being covered.
     reachable: Option<ReachableMapFilter>,
-    metrics: BaselineMetrics,
 
     /// Target rows per output batch, and the expansion budget per pass.
     slice_size: usize,
@@ -5820,8 +5793,6 @@ impl Stream for GraphVariableLengthTraverseStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, VarLengthStreamState::Done);
 
@@ -6075,7 +6046,6 @@ impl Stream for GraphVariableLengthTraverseStream {
                 VarLengthStreamState::Materializing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
                         self.state = self.resume_state();
-                        self.metrics.record_output(batch.num_rows());
                         return Poll::Ready(Some(Ok(batch)));
                     }
                     Poll::Ready(Err(e)) => {
@@ -6567,8 +6537,6 @@ impl GraphVariableLengthTraverseStream {
             columns.push(self.build_group_column(binding, expansions, prop_cache)?);
         }
         debug_assert_eq!(columns.len(), self.schema.fields().len());
-
-        self.metrics.record_output(num_rows);
 
         RecordBatch::try_new(self.schema.clone(), columns).map_err(arrow_err)
     }
@@ -7092,13 +7060,13 @@ impl ExecutionPlan for GraphVariableLengthTraverseMainExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let reservation =
             MemoryConsumer::new(format!("GraphVariableLengthTraverseMainExec[{partition}]"))
                 .register(context.memory_pool());
         // Read before `context` is moved into the input's `execute`.
         let slice_size = context.session_config().batch_size().max(1);
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Build adjacency map from main edges table (async)
         let graph_ctx = self.graph_ctx.clone();
@@ -7109,35 +7077,36 @@ impl ExecutionPlan for GraphVariableLengthTraverseMainExec {
             build_edge_adjacency_map(&graph_ctx, &type_names, direction, None).await
         };
 
-        Ok(Box::pin(GraphVariableLengthTraverseMainStream {
-            slice_size,
-            // One row, for the reason given on the schema'd twin: retuning only
-            // reacts to a pass that already happened, so a wide first chunk is
-            // unbounded by construction.
-            rows_per_chunk: 1,
-            pending_rows: None,
-            reservation,
-            input: input_stream,
-            source_column: self.source_column.clone(),
-            type_names: self.type_names.clone(),
-            direction: self.direction,
-            min_hops: self.min_hops,
-            max_hops: self.max_hops,
-            target_variable: self.target_variable.clone(),
-            step_variable: self.step_variable.clone(),
-            path_variable: self.path_variable.clone(),
-            target_properties: self.target_properties.clone(),
-            graph_ctx: self.graph_ctx.clone(),
-            is_optional: self.is_optional,
-            bound_target_column: self.bound_target_column.clone(),
-            edge_property_conditions: self.edge_property_conditions.clone(),
-            used_edge_columns: self.used_edge_columns.clone(),
-            path_mode: self.path_mode.clone(),
-            output_mode: self.output_mode.clone(),
-            schema: self.schema.clone(),
-            state: VarLengthMainStreamState::Loading(Box::pin(load_fut)),
-            metrics,
-        }))
+        Ok(
+            meter.output(Box::pin(GraphVariableLengthTraverseMainStream {
+                slice_size,
+                // One row, for the reason given on the schema'd twin: retuning only
+                // reacts to a pass that already happened, so a wide first chunk is
+                // unbounded by construction.
+                rows_per_chunk: 1,
+                pending_rows: None,
+                reservation,
+                input: input_stream,
+                source_column: self.source_column.clone(),
+                type_names: self.type_names.clone(),
+                direction: self.direction,
+                min_hops: self.min_hops,
+                max_hops: self.max_hops,
+                target_variable: self.target_variable.clone(),
+                step_variable: self.step_variable.clone(),
+                path_variable: self.path_variable.clone(),
+                target_properties: self.target_properties.clone(),
+                graph_ctx: self.graph_ctx.clone(),
+                is_optional: self.is_optional,
+                bound_target_column: self.bound_target_column.clone(),
+                edge_property_conditions: self.edge_property_conditions.clone(),
+                used_edge_columns: self.used_edge_columns.clone(),
+                path_mode: self.path_mode.clone(),
+                output_mode: self.output_mode.clone(),
+                schema: self.schema.clone(),
+                state: VarLengthMainStreamState::Loading(Box::pin(load_fut)),
+            })),
+        )
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -7208,7 +7177,6 @@ struct GraphVariableLengthTraverseMainStream {
     output_mode: super::nfa::VlpOutputMode,
     schema: SchemaRef,
     state: VarLengthMainStreamState,
-    metrics: BaselineMetrics,
 
     /// The query pool's accounting for the whole-type adjacency map.
     ///
@@ -7502,7 +7470,6 @@ impl GraphVariableLengthTraverseMainStream {
         }
 
         let num_rows = expansions.len();
-        self.metrics.record_output(num_rows);
 
         // Build output columns
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
@@ -7671,8 +7638,6 @@ impl Stream for GraphVariableLengthTraverseMainStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, VarLengthMainStreamState::Done);
 

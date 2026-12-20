@@ -101,6 +101,15 @@ pub const OPERATORS: &[Operator] = &[
             in_file: "crates/uni/tests/common/cypher_read/edge_source_scan_test.rs",
         },
     },
+    // ── Added 2026-12-19 (K4 / #360) ──────────────────────────────────────
+    Operator {
+        ty: "SubqueryJoinExec",
+        runtime_name: "SubqueryJoinExec",
+        status: Status::Proven {
+            by: "a_one_hop_exists_runs_the_subquery_join",
+            in_file: "crates/uni/tests/common/bugs/decorrelation_differential.rs",
+        },
+    },
     Operator {
         ty: "VidLookupJoinExec",
         runtime_name: "VidLookupJoinExec",

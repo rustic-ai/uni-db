@@ -1738,6 +1738,24 @@ pub async fn collect_all_partitions(
     Ok(all_batches)
 }
 
+/// [`collect_all_partitions`] for an operator's own child: every partition's
+/// stream goes through `meter`'s input probe, so the time spent producing the
+/// child's rows is charged to the child, not to the operator collecting them.
+pub(crate) async fn collect_input_partitions(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+    reservation: &mut datafusion::execution::memory_pool::MemoryReservation,
+    meter: &uni_plugin::metered::OperatorMeter,
+) -> DFResult<Vec<RecordBatch>> {
+    let partition_count = plan.properties().output_partitioning().partition_count();
+    let mut all_batches = Vec::new();
+    for partition in 0..partition_count {
+        let stream = meter.input(plan.execute(partition, task_ctx.clone())?);
+        all_batches.extend(collect_accounted(stream, reservation).await?);
+    }
+    Ok(all_batches)
+}
+
 /// Execute a logical plan using a fresh HybridPhysicalPlanner with the given params.
 ///
 /// Shared by `RecursiveCTEExec`, `GraphApplyExec`, and `ExistsExecExpr`.

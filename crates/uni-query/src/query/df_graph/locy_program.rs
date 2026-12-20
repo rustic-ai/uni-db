@@ -31,7 +31,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use parking_lot::RwLock;
@@ -49,6 +49,7 @@ use uni_locy::{
     ClassifierRegistry, CommandResult, FactRow, ModelInvocationCache, RuntimeWarning, SemiringKind,
 };
 use uni_plugin::PluginRegistry;
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
 // ---------------------------------------------------------------------------
@@ -683,7 +684,7 @@ impl ExecutionPlan for LocyProgramExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         let strata = self.strata.clone();
         let registry = Arc::clone(&self.derived_scan_registry);
@@ -768,11 +769,10 @@ impl ExecutionPlan for LocyProgramExec {
             .await
         };
 
-        Ok(Box::pin(ProgramStream {
+        Ok(meter.output(Box::pin(ProgramStream {
             state: ProgramStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.output_schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -793,7 +793,6 @@ enum ProgramStreamState {
 struct ProgramStream {
     state: ProgramStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for ProgramStream {
@@ -801,8 +800,6 @@ impl Stream for ProgramStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let metrics = this.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             match &mut this.state {
                 ProgramStreamState::Running(fut) => match fut.as_mut().poll(cx) {
@@ -826,7 +823,6 @@ impl Stream for ProgramStream {
                     }
                     let batch = batches[*idx].clone();
                     *idx += 1;
-                    this.metrics.record_output(batch.num_rows());
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 ProgramStreamState::Done => return Poll::Ready(None),

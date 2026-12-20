@@ -4,7 +4,8 @@
 //! Writes across a per-row boundary: a row sees the writes of the rows before
 //! it, and a clause sees the writes of every row of the clauses before it.
 //!
-//! Measured on Neo4j 5.26.26 and 2025.12.1 (Cypher 5 and 25 agree):
+//! Matches the reference openCypher behaviour (measured; Cypher 5 and 25
+//! agree):
 //! `CREATE (:P {p: 0})`, then `MATCH (n:P) UNWIND [1, 2] AS x CALL { WITH n,
 //! x SET n.p = n.p + x } RETURN n.p` leaves `p = 3` and returns 3 twice. The
 //! other expectations follow from that one rule -- each row, and each

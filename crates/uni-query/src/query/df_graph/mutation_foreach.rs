@@ -13,7 +13,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -23,6 +23,7 @@ use std::fmt;
 use std::sync::Arc;
 use uni_common::Value;
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
 use crate::query::planner::LogicalPlan;
@@ -138,7 +139,7 @@ impl ExecutionPlan for ForeachExec {
         let list_expr = self.list_expr.clone();
         let body = self.body.clone();
         let mutation_ctx = self.mutation_ctx.clone();
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         let stream = futures::stream::once(execute_foreach_inner(
             input,
@@ -148,11 +149,11 @@ impl ExecutionPlan for ForeachExec {
             mutation_ctx,
             partition,
             context,
-            baseline,
+            meter.clone(),
         ))
         .try_flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(schema, stream))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -170,15 +171,13 @@ async fn execute_foreach_inner(
     mutation_ctx: Arc<MutationContext>,
     partition: usize,
     task_ctx: Arc<TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<futures::stream::Iter<std::vec::IntoIter<DFResult<RecordBatch>>>> {
-    // Time the whole eager-barrier body. Timer records on Drop.
-    let _timer = baseline.elapsed_compute().timer();
     // 1. Collect all input batches (eager barrier)
     // #261. An eager barrier, and one whose row-oriented copy downstream is
     // larger than the Arrow original it is built from.
     let mut reservation = operator_reservation("ForeachExec", partition, &task_ctx);
-    let input_stream = input.execute(partition, task_ctx)?;
+    let input_stream = meter.input(input.execute(partition, task_ctx)?);
     let input_batches = collect_accounted(input_stream, &mut reservation).await?;
 
     let input_row_count: usize = input_batches.iter().map(|b| b.num_rows()).sum();
@@ -301,8 +300,6 @@ async fn execute_foreach_inner(
     for batch in &input_batches {
         result_batches.push(mark.refresh_batch(batch, writer, pm, ctx).await?);
     }
-    let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-    baseline.record_output(output_rows);
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
 }

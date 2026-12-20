@@ -375,3 +375,100 @@ fn runtime_names_match_the_operator_impls() {
         unknown.join("\n")
     );
 }
+
+/// Calls that check a profile's metrics (see `plan_shape::stats_violations`):
+/// the helpers in `plan_shape/mod.rs` run `assert_metrics_honest` /
+/// `assert_locy_metrics_honest` on every profile they take.
+///
+/// Only helpers that also check the proven operator reported its rows
+/// (`assert_measured`) count: a profile can be self-consistent while the very
+/// operator under test reads unmeasured.
+const HONESTY_CALLS: &[&str] = &[
+    "assert_plan_uses(",
+    "assert_locy_plan_uses(",
+    "assert_measured(",
+];
+
+/// `Proven` operators whose proof cannot check PROFILE metrics, with why.
+const HONESTY_EXEMPT: &[(&str, &str)] = &[
+    (
+        "StorageScanExec",
+        "proved through a bare DataFusion SessionContext (SQL over the plugin \
+         TableProvider), which has no uni PROFILE; its metrics are checked by \
+         the metered-operator source rule and OperatorMeter's own tests",
+    ),
+    (
+        "LocyProgramExec",
+        "in neither profile surface: impl_locy.rs executes it directly, so no \
+         ProfileOutput exists, and its proof plans the logical node without \
+         executing it (see its registry row)",
+    ),
+];
+
+/// The body of `fn {name}` in `src`, braces balanced; empty when absent.
+fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let Some(at) = src.find(&format!("fn {name}(")) else {
+        return "";
+    };
+    let Some(open) = src[at..].find('{').map(|o| at + o) else {
+        return "";
+    };
+    let mut depth = 0usize;
+    for (i, c) in src[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=open + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    &src[open..]
+}
+
+/// **The metrics-honesty gate** (RFC 2026-12-19 section 6.4, class K5).
+///
+/// A `Proven` operator's proof test runs a real query; it must also check
+/// that the PROFILE it read is honest — every row count measured, pass-through
+/// operators reporting their child's rows, the root reporting the result's
+/// rows, operator times within the wall time. The check itself lives in the
+/// `plan_shape/mod.rs` helpers; this test makes sure each proof goes through
+/// one. Before the fix, #363's wrappers reported 0 rows for 24, and
+/// `OptionalFilterExec` timed its child: both passed the activation gate.
+#[test]
+fn proven_operator_proofs_check_metrics_honesty() {
+    let root = repo_root();
+    let mut unchecked = Vec::new();
+    for op in OPERATORS {
+        let Status::Proven { by, in_file } = op.status else {
+            continue;
+        };
+        if HONESTY_EXEMPT.iter().any(|(ty, _)| *ty == op.ty) {
+            continue;
+        }
+        let src = std::fs::read_to_string(root.join(in_file))
+            .unwrap_or_else(|e| panic!("{in_file} (proof of {}): {e}", op.ty));
+        let body = fn_body(&src, by);
+        if !HONESTY_CALLS.iter().any(|c| body.contains(c)) {
+            unchecked.push(format!("  {} — `{by}` in {in_file}", op.ty));
+        }
+    }
+    assert!(
+        unchecked.is_empty(),
+        "these Proven operators' proof tests never check the PROFILE's metrics:\n{}\n\n\
+         Prove it with `assert_plan_uses` / `assert_locy_plan_uses`, or take the \
+         profile from `honest_profile` / `tx_honest_profile` and call \
+         `plan_shape::assert_measured(&profile.runtime_stats, op, q)`. An operator \
+         that runs but misreports what it did is how #363 shipped.",
+        unchecked.join("\n")
+    );
+    for (ty, reason) in HONESTY_EXEMPT {
+        assert!(
+            reason.len() >= 40 && OPERATORS.iter().any(|o| o.ty == *ty),
+            "HONESTY_EXEMPT entry {ty} needs a real reason and a registry row"
+        );
+    }
+}

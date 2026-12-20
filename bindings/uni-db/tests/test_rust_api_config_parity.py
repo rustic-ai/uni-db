@@ -62,6 +62,7 @@ def config_values(tmp_path):
         "ssi_enabled": False,
         "ec_flush_interval": 1.5,
         "ec_flush_threshold": 100,
+        "crdt_decode_mode": "lenient",
     }
 
 

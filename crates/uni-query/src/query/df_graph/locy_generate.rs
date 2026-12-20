@@ -26,11 +26,13 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use futures::StreamExt;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::locy::LocyGenerator;
 
 use crate::query::df_graph::common::operator_reservation;
@@ -43,6 +45,7 @@ pub struct LocyGenerateExec {
     args: Vec<Arc<dyn PhysicalExpr>>,
     schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl std::fmt::Debug for LocyGenerateExec {
@@ -82,6 +85,7 @@ impl LocyGenerateExec {
             args,
             schema,
             plan_properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -210,7 +214,8 @@ impl ExecutionPlan for LocyGenerateExec {
     ) -> DFResult<SendableRecordBatchStream> {
         // #261: one output batch in flight; a generator can multiply its input.
         let reservation = operator_reservation("LocyGenerateExec", partition, &context);
-        let input = self.input.execute(partition, context)?;
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input = meter.input(self.input.execute(partition, context)?);
         let name = self.name.clone();
         let generator = Arc::clone(&self.generator);
         let args = self.args.clone();
@@ -221,9 +226,13 @@ impl ExecutionPlan for LocyGenerateExec {
             reservation.try_resize(out.get_array_memory_size())?;
             Ok(out)
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
             stream_schema,
             stream,
-        )))
+        ))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }

@@ -2279,6 +2279,8 @@ pub fn eval_scalar_function(
         // BTIC functions — dispatch via is_btic_function check
         _ if is_btic_function(&name_upper) => eval_btic_function(&name_upper, args),
 
+        "CRDT_VALUES" => eval_crdt_values(args),
+
         _ => {
             // Fall back to custom function registry before reporting an error.
             if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
@@ -2628,6 +2630,52 @@ pub fn is_scalar_function(name: &str) -> bool {
             | "NONE"
             | "SINGLE"
     ) || is_btic_function(&name_upper)
+        || name_upper == "CRDT_VALUES"
+}
+
+/// `crdt_values(register)`: every concurrent value a register CRDT holds.
+///
+/// A plain read of a `VCRegister` property (`n.reg.d.value`) returns one
+/// deterministic value (the head with the largest canonical JSON encoding),
+/// so existing queries keep their type. `crdt_values` exposes all heads, in
+/// canonical order: one for an unconflicted register, several after
+/// concurrent writes. An `LWWRegister` always has one value. `NULL` in,
+/// `NULL` out.
+///
+/// # Errors
+///
+/// When the argument is not a valid register CRDT (it is decoded through
+/// `uni_crdt::decode`, so an invalid payload is an error, not a guess).
+pub fn eval_crdt_values(args: &[Value]) -> Result<Value> {
+    let [arg] = args else {
+        return Err(anyhow!("crdt_values takes 1 argument, got {}", args.len()));
+    };
+    let decoded = match arg {
+        Value::Null => return Ok(Value::Null),
+        Value::String(s) => uni_crdt::decode(s.as_str()),
+        Value::Map(_) => {
+            let json: serde_json::Value = arg.clone().into();
+            uni_crdt::decode(&json)
+        }
+        other => {
+            return Err(anyhow!(
+                "crdt_values expects a register CRDT, got {}",
+                other.type_name()
+            ));
+        }
+    }
+    .map_err(|e| anyhow!("crdt_values: {e}"))?;
+    let values: Vec<serde_json::Value> = match decoded.into_inner() {
+        uni_crdt::Crdt::VCRegister(r) => r.values().cloned().collect(),
+        uni_crdt::Crdt::LWWRegister(r) => vec![r.get().clone()],
+        other => {
+            return Err(anyhow!(
+                "crdt_values expects a VCRegister or LWWRegister, got {}",
+                other.type_name()
+            ));
+        }
+    };
+    Ok(Value::List(values.into_iter().map(Value::from).collect()))
 }
 
 /// Check if an uppercase function name is a known BTIC scalar function.

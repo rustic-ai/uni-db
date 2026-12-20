@@ -54,11 +54,18 @@ fn now_nanos() -> i64 {
 /// write-set carve-out ([`crate::runtime::occ::WriteSet::from_l0`]) consult it,
 /// so the carve-out can never exclude an item the merge would actually overwrite
 /// (which would silently lose an update).
+///
+/// Decodes through [`uni_crdt::decode`], so an invalid CRDT-shaped map is
+/// "not a CRDT" here: it is never merged, and the write path has already
+/// refused it for a declared CRDT property.
 pub(crate) fn try_as_crdt(v: &Value) -> Option<Crdt> {
     if !matches!(v, Value::Map(_)) {
         return None;
     }
-    serde_json::from_value::<Crdt>(v.clone().into()).ok()
+    let json: serde_json::Value = v.clone().into();
+    uni_crdt::decode(&json)
+        .ok()
+        .map(uni_crdt::Validated::into_inner)
 }
 
 /// Serialize a constraint key for O(1) uniqueness checks.
@@ -625,7 +632,7 @@ impl L0Buffer {
             // OCC carve-out consistent with this merge-versus-overwrite decision.
             if let Some(mut new_crdt) = try_as_crdt(&v)
                 && let Some(existing_v) = entry.get(&k)
-                && let Ok(existing_crdt) = serde_json::from_value::<Crdt>(existing_v.clone().into())
+                && let Some(existing_crdt) = try_as_crdt(existing_v)
             {
                 // Use a fallible merge to avoid panic on type mismatch.
                 // Operand order: self=new (new_crdt), other=existing

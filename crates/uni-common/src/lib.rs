@@ -35,7 +35,7 @@ pub use api::error::{
     GraphComputeIncompleteReason, LocyIncomplete, LocyIncompleteReason, PARAMETER_MISSING_TAG,
     RESERVED_PROPERTY_TAG, Result, UNCOMMITTED_WRITES_TAG, UniError,
 };
-pub use config::{CloudStorageConfig, UniConfig};
+pub use config::{CloudStorageConfig, CrdtDecodeMode, UniConfig};
 pub use core::edge_type::EdgeTypeId;
 pub use core::fork::{ForkId, ForkInfo, ForkRegistryFile, ForkStatus, SchemaDelta};
 pub use core::id::{Eid, UniId, Vid};

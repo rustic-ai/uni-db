@@ -38,32 +38,52 @@
 pub mod gate;
 pub mod proofs;
 pub mod registry;
+pub mod scaling;
 
 use uni_db::{Session, Transaction};
 use uni_query::plan_shape;
 
-/// Physical operator names from profiling `query`.
+/// Profiles `query` and checks the profile's numbers (the metrics-honesty
+/// gate, RFC 2026-12-19 section 6.4): a pass-through operator reports its
+/// child's rows, the root reports the result's rows, and operator times stay
+/// within the wall time. Proving an operator runs is worth little if PROFILE
+/// then misreports what it did.
 ///
 /// # Panics
 ///
-/// Panics if the query fails to execute — `profile()` runs it.
-pub async fn plan_ops(session: &Session, query: &str) -> Vec<String> {
-    let (_result, profile) = session
+/// Panics if the query fails to execute — `profile()` runs it — or if its
+/// profile's metrics are not honest.
+pub async fn honest_profile(session: &Session, query: &str) -> uni_db::ProfileOutput {
+    let (result, profile) = session
         .query_with(query)
         .profile()
         .await
         .unwrap_or_else(|e| panic!("profile failed for `{query}`: {e}"));
-    plan_shape::op_names(&profile)
+    plan_shape::assert_metrics_honest(&profile, Some(result.rows().len()), query);
+    profile
 }
 
-/// Asserts `query` runs physical operator `op`.
+/// Physical operator names from profiling `query`, after
+/// [`honest_profile`]'s checks.
 ///
 /// # Panics
 ///
-/// Panics if the query fails, or if `op` is absent from the executed plan.
+/// Panics if the query fails to execute or its metrics are not honest.
+pub async fn plan_ops(session: &Session, query: &str) -> Vec<String> {
+    plan_shape::op_names(&honest_profile(session, query).await)
+}
+
+/// Asserts `query` runs physical operator `op`, and that `op` reported its
+/// rows.
+///
+/// # Panics
+///
+/// Panics if the query fails, if `op` is absent from the executed plan or
+/// reported no row count, or if the profile's metrics are not honest.
 pub async fn assert_plan_uses(session: &Session, query: &str, op: &str) {
-    let ops = plan_ops(session, query).await;
-    plan_shape::assert_uses(&ops, op, query);
+    let profile = honest_profile(session, query).await;
+    plan_shape::assert_uses(&plan_shape::op_names(&profile), op, query);
+    plan_shape::assert_measured(&profile.runtime_stats, op, query);
 }
 
 /// Asserts `query` does **not** run physical operator `op`.
@@ -99,21 +119,8 @@ pub async fn locy_plan_ops(session: &Session, program: &str) -> Vec<String> {
         .profile()
         .await
         .unwrap_or_else(|e| panic!("locy profile failed for `{program}`: {e}"));
-    let mut names: Vec<String> = profile
-        .profile
-        .strata
-        .iter()
-        .flat_map(|stratum| {
-            // Stratum-level operators first — the fixpoint driver belongs to the
-            // stratum, not to any one of its rules.
-            stratum.operators.iter().chain(
-                stratum
-                    .rules
-                    .iter()
-                    .flat_map(|rule| rule.iterations.iter())
-                    .flat_map(|iteration| iteration.operators.iter()),
-            )
-        })
+    assert_locy_metrics_honest(&profile.profile, program);
+    let mut names: Vec<String> = locy_operators(&profile.profile)
         .map(|op| op.operator.clone())
         .collect();
     names.sort();
@@ -121,14 +128,76 @@ pub async fn locy_plan_ops(session: &Session, program: &str) -> Vec<String> {
     names
 }
 
-/// Asserts a Locy `program` runs physical operator `op` in some clause body.
+/// Every operator entry of a Locy profile: stratum-level first, then each
+/// rule's iterations.
+fn locy_operators(
+    profile: &uni_db::locy::LocyExecProfile,
+) -> impl Iterator<Item = &uni_query::OperatorStats> {
+    profile.strata.iter().flat_map(|stratum| {
+        // Stratum-level operators first — the fixpoint driver belongs to the
+        // stratum, not to any one of its rules.
+        stratum.operators.iter().chain(
+            stratum
+                .rules
+                .iter()
+                .flat_map(|rule| rule.iterations.iter())
+                .flat_map(|iteration| iteration.operators.iter()),
+        )
+    })
+}
+
+/// The metrics-honesty gate over a Locy profile.
+///
+/// Each iteration's operators are checked against that iteration's wall time;
+/// a stratum's own operators (the fixpoint driver) are checked for measured
+/// rows only, since the driver's time includes the clause bodies it runs,
+/// which are not its physical children and are reported under the rules.
 ///
 /// # Panics
 ///
-/// Panics if the program fails, or if `op` is absent from every clause body.
+/// Panics listing every violation, if there is any.
+pub fn assert_locy_metrics_honest(profile: &uni_db::locy::LocyExecProfile, ctx: &str) {
+    let mut problems = Vec::new();
+    for stratum in &profile.strata {
+        for v in plan_shape::stats_violations(&stratum.operators, None, None) {
+            problems.push(format!("stratum {}: {v}", stratum.index));
+        }
+        for rule in &stratum.rules {
+            for it in &rule.iterations {
+                for v in plan_shape::stats_violations(&it.operators, None, Some(it.elapsed_ms)) {
+                    problems.push(format!(
+                        "rule {} iteration {}: {v}",
+                        rule.name, it.iteration
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{ctx}: Locy PROFILE metrics are not honest:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// Asserts a Locy `program` runs physical operator `op` in some clause body,
+/// and that `op` reported its rows.
+///
+/// # Panics
+///
+/// Panics if the program fails, if `op` is absent from every clause body or
+/// reported no row count, or if the profile's metrics are not honest.
 pub async fn assert_locy_plan_uses(session: &Session, program: &str, op: &str) {
-    let ops = locy_plan_ops(session, program).await;
-    plan_shape::assert_uses(&ops, op, program);
+    let (_result, profile) = session
+        .locy_with(program)
+        .profile()
+        .await
+        .unwrap_or_else(|e| panic!("locy profile failed for `{program}`: {e}"));
+    assert_locy_metrics_honest(&profile.profile, program);
+    let stats: Vec<_> = locy_operators(&profile.profile).cloned().collect();
+    let names: Vec<String> = stats.iter().map(|op| op.operator.clone()).collect();
+    plan_shape::assert_uses(&names, op, program);
+    plan_shape::assert_measured(&stats, op, program);
 }
 
 /// Asserts a Locy `program` does **not** run physical operator `op`.
@@ -157,14 +226,30 @@ pub async fn assert_locy_plan_avoids(session: &Session, program: &str, op: &str)
 /// argument to a recognised assertion helper — which is what
 /// `gate::has_proof_call` accepts as evidence.
 ///
+/// Checks the profile's metrics as [`plan_ops`] does, without the root-rows
+/// comparison (a write statement returns no rows).
+///
 /// # Panics
 ///
-/// Panics if the query fails — `profile()` runs it.
+/// Panics if the query fails — `profile()` runs it — or if its profile's
+/// metrics are not honest.
 pub async fn tx_plan_ops(tx: &Transaction, query: &str) -> Vec<String> {
+    plan_shape::op_names(&tx_honest_profile(tx, query).await)
+}
+
+/// The profile of `query` run through `Transaction::execute_with`, after the
+/// checks [`honest_profile`] makes except the root-rows comparison (a write
+/// statement returns no rows).
+///
+/// # Panics
+///
+/// Panics if the query fails or its profile's metrics are not honest.
+pub async fn tx_honest_profile(tx: &Transaction, query: &str) -> uni_db::ProfileOutput {
     let (_result, profile) = tx
         .execute_with(query)
         .profile()
         .await
         .unwrap_or_else(|e| panic!("tx profile failed for `{query}`: {e}"));
-    plan_shape::op_names(&profile)
+    plan_shape::assert_metrics_honest(&profile, None, query);
+    profile
 }

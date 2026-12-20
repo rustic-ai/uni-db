@@ -203,7 +203,11 @@ async fn run_one(label: &str, query: &str) {
     for op in &profile.runtime_stats {
         eprintln!(
             "  {:<32} {:>10} {:>10.3} {:>14}",
-            op.operator, op.actual_rows, op.time_ms, op.memory_bytes
+            op.operator,
+            op.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            op.time_ms.unwrap_or(f64::NAN),
+            op.memory_bytes
         );
     }
 

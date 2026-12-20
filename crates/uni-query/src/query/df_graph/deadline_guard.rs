@@ -30,12 +30,14 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream,
 };
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
+use uni_plugin::metered::OperatorMeter;
 
 use super::DeadlineClock;
 use super::common::check_deadline;
@@ -50,6 +52,7 @@ pub(crate) struct DeadlineGuardExec {
     deadline: DeadlineClock,
     token: Option<CancellationToken>,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl DeadlineGuardExec {
@@ -73,6 +76,7 @@ impl DeadlineGuardExec {
             deadline,
             token,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -115,11 +119,17 @@ impl ExecutionPlan for DeadlineGuardExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        Ok(Box::pin(DeadlineGuardStream {
-            input: self.input.execute(partition, context)?,
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let stream = Box::pin(DeadlineGuardStream {
+            input: meter.input(self.input.execute(partition, context)?),
             deadline: self.deadline.clone(),
             token: self.token.clone(),
-        }))
+        });
+        Ok(meter.output(stream))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 

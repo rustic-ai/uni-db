@@ -35,6 +35,26 @@ allowlist entry carrying its reason. The rules:
                       fails to compile until these matches classify it
                       (RFC 2026-12-19, section 5.1, class K2).
 
+  crdt-decode         a `Crdt` is decoded (`serde_json::from_*::<Crdt>`,
+                      `rmp_serde::from_*::<Crdt>`, `Crdt::from_msgpack(`, or a
+                      `let x: Crdt = serde_json::from_*` / `rmp_serde::from_*`)
+                      in non-test code only inside `uni_crdt::decode`
+                      (crates/uni-crdt/src/decode.rs). That function validates
+                      every invariant and applies `CrdtDecodeMode`; any other
+                      decode site checks syntax only (the #369 class K6b: 13
+                      decode sites, 6 of which bypassed the documented entry
+                      point, accepted a CRDT a client could craft to defeat
+                      later removes).
+  metered-operator    every `impl ExecutionPlan for T` in non-test code has a
+                      `fn metrics(` inside its impl block, and its file
+                      builds an `OperatorMeter::new(` (the shared
+                      `uni_plugin::metered` wrapper that produces the
+                      `MeteredStream`). An operator without metrics reads as
+                      unmeasured in PROFILE (#363), and one that times itself
+                      with a hand-held `BaselineMetrics` timer charges its
+                      children's time to itself (class K5, RFC section 4.5).
+                      Exceptions go in METERED_ALLOWLIST with a reason.
+
 For failpoint-registry, the Rust test
 `fault_model::registry::failpoint_registry_is_complete` checks the same thing
 from inside the test binary; this guard runs without a build,
@@ -100,6 +120,27 @@ CONSTRUCTION_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
 }
 
 
+# Every spelling of "decode a `Crdt`" that bypasses `uni_crdt::decode`.
+CRDT_DECODE = re.compile(
+    r"(serde_json::from_(?:value|str|slice|reader)::<\s*(?:uni_crdt::|crate::)?Crdt\s*>"
+    r"|rmp_serde::from_(?:slice|read)::<\s*(?:uni_crdt::|crate::)?Crdt\s*>"
+    r"|\bCrdt::from_msgpack\s*\("
+    r"|:\s*(?:uni_crdt::|crate::)?Crdt\s*=\s*(?:serde_json|rmp_serde)::from_)"
+)
+
+# path -> reason. Every other non-test CRDT_DECODE match is a violation.
+CRDT_DECODE_ALLOWLIST: dict[str, str] = {
+    "crates/uni-crdt/src/decode.rs": "uni_crdt::decode, the one validating CRDT decoder",
+}
+
+# `impl ExecutionPlan for Name` (generic parameters allowed).
+EXEC_IMPL = re.compile(r"\bimpl(?:<[^>]*>)?\s+ExecutionPlan\s+for\s+([A-Za-z_][A-Za-z0-9_]*)")
+METER_CTOR = "OperatorMeter::new("
+
+# (path, type) -> reason. An `ExecutionPlan` listed here may skip the meter.
+METERED_ALLOWLIST: dict[tuple[str, str], str] = {}
+
+
 def source_files(root: Path):
     for scan in SCAN_ROOTS:
         base = root / scan
@@ -161,6 +202,73 @@ def check_fresh_construction(root: Path) -> list[str]:
                 f"fresh-construction: `{ctor}(` appears {len(lines)} times in {rel} "
                 f"({where}); the allowlist permits {allowed}"
             )
+    return problems
+
+
+def check_crdt_decode(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel in CRDT_DECODE_ALLOWLIST:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for spelling, line in production_matches(text, CRDT_DECODE):
+            spelling = " ".join(spelling.split())
+            problems.append(
+                f"crdt-decode: `{spelling}` at {rel}:{line} decodes a CRDT outside "
+                "uni_crdt::decode"
+            )
+    return problems
+
+
+def impl_block(text: str, start: int) -> str:
+    """The text of the `{ .. }` block that follows `start`, braces balanced.
+
+    Character and string literals holding braces would confuse the count; an
+    `ExecutionPlan` impl holds none in practice, and a miscount can only make
+    the block longer (a false pass is then caught by the meter check)."""
+    open_at = text.find("{", start)
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(text)):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at : i + 1]
+    return text[open_at:]
+
+
+def check_metered_operators(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(root).as_posix()
+        cut = TEST_MOD.search(text)
+        prod = text[: cut.start()] if cut else text
+        impls = []
+        for m in EXEC_IMPL.finditer(prod):
+            line_start = prod.rfind("\n", 0, m.start()) + 1
+            if "//" in prod[line_start : m.start()]:
+                continue
+            impls.append((m.group(1), prod.count("\n", 0, m.start()) + 1, m.end()))
+        uses_meter = any(METER_CTOR in line.split("//")[0] for line in prod.splitlines())
+        for name, line, end in impls:
+            if (rel, name) in METERED_ALLOWLIST:
+                continue
+            if "fn metrics(" not in impl_block(prod, end):
+                problems.append(
+                    f"metered-operator: `{name}` ({rel}:{line}) implements ExecutionPlan "
+                    "without `fn metrics(`"
+                )
+            if not uses_meter:
+                problems.append(
+                    f"metered-operator: `{name}` ({rel}:{line}) is in a file that builds no "
+                    f"`{METER_CTOR}`"
+                )
     return problems
 
 
@@ -255,7 +363,15 @@ def main() -> int:
     failpoint_problems = check_failpoint_registry(root, registry)
     construction_problems = check_fresh_construction(root)
     exhaustive_problems = check_exhaustive_match(root, exhaustive)
-    problems = failpoint_problems + construction_problems + exhaustive_problems
+    crdt_problems = check_crdt_decode(root)
+    metered_problems = check_metered_operators(root)
+    problems = (
+        failpoint_problems
+        + construction_problems
+        + exhaustive_problems
+        + crdt_problems
+        + metered_problems
+    )
     if problems:
         print("source-pattern violations:\n")
         print("\n".join(f"  - {p}" for p in problems))
@@ -276,12 +392,26 @@ def main() -> int:
                 "\nfix: keep #[deny(clippy::wildcard_enum_match_arm)] on every function in "
                 "scripts/ci/exhaustive_fns.txt (or update the listing with a reason)"
             )
+        if crdt_problems:
+            print(
+                "\nfix: decode through `uni_crdt::decode` / `uni_crdt::decode_with_mode` "
+                "(it validates and applies CrdtDecodeMode)"
+            )
+        if metered_problems:
+            print(
+                "\nfix: build a `uni_plugin::metered::OperatorMeter` in `execute`, pass every "
+                "child stream through `meter.input(..)`, return `meter.output(..)`, and return "
+                "the operator's metrics set from `fn metrics()`; an operator that cannot goes "
+                "in METERED_ALLOWLIST with its reason"
+            )
         return 1
     print(
         f"OK: {len(read_registry(registry))} failpoints, registry matches source; "
         f"no planner/executor built from scratch outside {len(CONSTRUCTION_ALLOWLIST)} "
         f"allowlisted factory sites; "
-        f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint"
+        f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint; "
+        f"CRDTs decoded only in uni_crdt::decode; "
+        f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted)"
     )
     return 0
 

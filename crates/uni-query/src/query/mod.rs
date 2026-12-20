@@ -12,11 +12,13 @@
 //! re-exported below so downstream callers can keep using
 //! `uni_query::query::<name>::*`.
 
+pub mod decorrelate;
 pub mod df_graph;
 pub mod df_planner;
 pub mod df_udaf_plugin;
 pub mod df_udfs_plugin;
 pub mod df_udwf_plugin;
+pub mod diagnostics;
 pub mod executor;
 pub mod locy_planner;
 pub mod planner;

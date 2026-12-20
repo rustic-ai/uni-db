@@ -32,6 +32,13 @@ MUST_REPORT = [
     "exhaustive-match: `lost_lint` (crates/demo/src/walk.rs:15) lacks",
     "exhaustive-match: `renamed_away` is no longer defined in crates/demo/src/walk.rs",
     "exhaustive-match: crates/demo/src/gone.rs (listed for `anything`) does not exist",
+    "crdt-decode: `serde_json::from_value::<Crdt>` at crates/demo/src/crdt.rs:6",
+    "crdt-decode: `serde_json::from_str::<uni_crdt::Crdt>` at crates/demo/src/crdt.rs:10",
+    "crdt-decode: `rmp_serde::from_slice::<Crdt>` at crates/demo/src/crdt.rs:14",
+    "crdt-decode: `Crdt::from_msgpack(` at crates/demo/src/crdt.rs:18",
+    "crdt-decode: `: Crdt = serde_json::from_` at crates/demo/src/crdt.rs:22",
+    "metered-operator: `NoMetrics` (crates/demo/src/exec.rs:5) implements ExecutionPlan without",
+    "metered-operator: `HandTimed` (crates/demo/src/unmetered.rs:6) is in a file that builds no",
 ]
 MUST_NOT_REPORT = [
     "demo::registered",
@@ -45,6 +52,17 @@ MUST_NOT_REPORT = [
     "crates/demo/src/lib.rs:53",
     "crates/demo/tests/it.rs",
     "`keeps_lint`",
+    # CRDT decode in a comment, in a unit-test module, in `tests/`, and inside
+    # uni_crdt::decode itself is exempt.
+    "crates/demo/src/crdt.rs:25",
+    "crates/demo/src/crdt.rs:30",
+    "crates/uni-crdt/src/decode.rs",
+    "crates/demo/tests/crdt_it.rs",
+    # A metered operator, one in prose and one in a unit-test module pass.
+    "`Metered`",
+    "`InComment`",
+    "`InUnitTest`",
+    "`NoMetrics` (crates/demo/src/exec.rs:5) is in a file that builds no",
 ]
 
 

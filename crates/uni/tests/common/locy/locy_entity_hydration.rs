@@ -1354,8 +1354,9 @@ async fn locy_entity_hydration_probe() -> Result<()> {
                     format!(
                         "{}={}r/{:.1}ms",
                         o.operator.split(['(', ':', ' ']).next().unwrap_or(""),
-                        o.actual_rows,
-                        o.time_ms
+                        o.actual_rows
+                            .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                        o.time_ms.unwrap_or(f64::NAN)
                     )
                 })
                 .collect();

@@ -18,8 +18,10 @@ use arrow::datatypes::SchemaRef;
 use arrow_array::RecordBatch;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::GraphExecutionContext;
 
@@ -37,6 +39,7 @@ pub struct ReadSetRecordingExec {
     vertex_cols: Vec<usize>,
     /// Input-schema column indices holding edge ids (`{var}._eid`).
     edge_cols: Vec<usize>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl ReadSetRecordingExec {
@@ -65,6 +68,7 @@ impl ReadSetRecordingExec {
             graph_ctx,
             vertex_cols,
             edge_cols,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -110,6 +114,7 @@ impl ExecutionPlan for ReadSetRecordingExec {
             graph_ctx: self.graph_ctx.clone(),
             vertex_cols: self.vertex_cols.clone(),
             edge_cols: self.edge_cols.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
         }))
     }
 
@@ -118,14 +123,19 @@ impl ExecutionPlan for ReadSetRecordingExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let inner = self.input.execute(partition, context)?;
-        Ok(Box::pin(ReadSetRecordingStream {
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let inner = meter.input(self.input.execute(partition, context)?);
+        Ok(meter.output(Box::pin(ReadSetRecordingStream {
             schema: self.input.schema(),
             inner,
             graph_ctx: self.graph_ctx.clone(),
             vertex_cols: self.vertex_cols.clone(),
             edge_cols: self.edge_cols.clone(),
-        }))
+        })))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 

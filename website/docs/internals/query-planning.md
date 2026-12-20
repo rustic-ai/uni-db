@@ -498,8 +498,42 @@ for usage in &explain.index_usage {       // label_or_type, property, index_type
     println!("{usage:?}");
 }
 println!("{:?}", explain.cost_estimates); // estimated_rows, estimated_cost
-// explain.warnings, explain.suggestions: planner warnings and suggested indexes
+for warning in &explain.warnings {        // see "EXPLAIN warnings" below
+    println!("{warning}");
+}
+// explain.suggestions: suggested indexes
 ```
+
+### EXPLAIN warnings
+
+`explain.warnings` lists what the planner could not do for this query:
+
+- `rewrite declined [code]: …` — an optimizer rewrite that was tried and
+  declined, with a stable reason code. The common one is a correlated subquery
+  the planner could not turn into a join (`decorrelate.correlated_predicate`,
+  `decorrelate.variable_length`, …): it still runs, once per outer row.
+- `No index available for filter on Label.prop, using full scan` — a filtered,
+  declared property that no scalar index covers.
+- `Index 'name' on label 'Label' is unavailable: index status is BUILDING` —
+  the only index covering a filtered property is not online yet.
+
+`plan_text` shows the plan as it will run, including the `SubqueryJoin` a
+correlated subquery became. PROFILE's embedded `explain.warnings` also lists
+rewrites declined during physical planning (`hash_join.*`, `vid_lookup.*`,
+`property_lookup.*`, `exists_join.*`, `edge_source.*`), which EXPLAIN alone
+does not plan far enough to see. Every query reports the same declines, counted
+per reason, in `metrics().rewrites_declined` and
+`metrics().rewrites_declined_by_reason`.
+
+## Correlated subqueries
+
+A correlated `EXISTS { }`, `COUNT { }`, `COLLECT { }` or `CALL { WITH … }`
+whose body is one `MATCH` tied to the outer row only through a bare outer node
+(`(i)-[r:R]->(t)`) or through `body_expr = outer_expr` conditions is planned
+once and joined to the outer rows (`SubqueryJoinExec`), instead of being
+planned and executed once per outer row. `metrics().subquery_executions` reads
+0 for such a query; a subquery that still runs per row counts one execution
+per outer row there, and EXPLAIN says why it was not joined.
 
 ---
 

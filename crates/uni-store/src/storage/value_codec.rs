@@ -14,22 +14,14 @@ use arrow_array::{
 };
 use serde_json::Value;
 use uni_common::{DataType, TemporalValue};
-use uni_crdt::Crdt;
-
-/// Controls how CRDT decode errors are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CrdtDecodeMode {
-    /// Return an error on CRDT decode failure (strict validation).
-    #[default]
-    Strict,
-    /// Log a warning and read the value as `Null` on failure (lenient).
-    ///
-    /// Lenient exists so that one unreadable row does not fail an entire
-    /// scan. It does not fabricate a value: substituting a default
-    /// `GCounter` made an unreadable CRDT indistinguishable from a counter
-    /// standing at 0 (#233).
-    Lenient,
-}
+/// Controls how CRDT decode errors are handled; defined in `uni_crdt`.
+///
+/// `Strict` returns a typed error. `Lenient` quarantines: it logs and returns
+/// the stored value unchanged (as generic JSON), or `Null` when the bytes do
+/// not parse at all. It never fabricates a value: substituting a default
+/// `GCounter` made an unreadable CRDT indistinguishable from a counter
+/// standing at 0 (#233).
+pub use uni_crdt::CrdtDecodeMode;
 
 /// Maximum recursion depth for nested List/Map decoding to prevent stack overflow.
 /// Issue #62: Added to prevent stack overflow from deeply nested structures.
@@ -207,28 +199,16 @@ fn value_from_column_inner(
                 .ok_or_else(|| anyhow!("Invalid binary col for CRDT"))?
                 .value(row);
 
-            match crdt_mode {
-                CrdtDecodeMode::Strict => {
-                    let crdt = Crdt::from_msgpack(bytes)
-                        .map_err(|e| anyhow!("CRDT decode error: {}", e))?;
-                    Ok(serde_json::to_value(crdt)?)
-                }
-                CrdtDecodeMode::Lenient => match Crdt::from_msgpack(bytes) {
-                    Ok(crdt) => Ok(serde_json::to_value(crdt)?),
-                    Err(e) => {
-                        // #233 Tier 1: this used to substitute
-                        // `Crdt::GCounter(GCounter::new())`, so an unreadable
-                        // CRDT of *any* variant silently read as a zero-valued
-                        // GCounter — the wrong value and the wrong type, with
-                        // nothing downstream able to tell it apart from a
-                        // counter that genuinely stands at 0. Null is the
-                        // honest answer: the value could not be read. The
-                        // `to_value` failure was swallowed the same way, by
-                        // `unwrap_or(Value::Null)`, and now propagates.
-                        log::warn!("Failed to deserialize CRDT, reading as null: {e}");
-                        Ok(Value::Null)
-                    }
-                },
+            // #233 Tier 1: Lenient used to substitute
+            // `Crdt::GCounter(GCounter::new())`, so an unreadable CRDT of *any*
+            // variant read as a zero-valued GCounter. A quarantined value is
+            // returned unchanged instead, and `Null` only when the bytes do not
+            // parse at all.
+            match uni_crdt::decode_with_mode(bytes, crdt_mode)
+                .map_err(|e| anyhow!("CRDT decode error: {}", e))?
+            {
+                uni_crdt::Decoded::Valid(crdt) => Ok(serde_json::to_value(&*crdt)?),
+                uni_crdt::Decoded::Quarantined { raw, .. } => Ok(raw.unwrap_or(Value::Null)),
             }
         }
         DataType::List(inner) => {

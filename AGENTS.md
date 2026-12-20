@@ -99,6 +99,23 @@
   from scratch dropped the plugin registry, parameters, statistics, the L0
   manager or the config at ~19 sites (#362-#365 class K3).
 
+## PROFILE metrics — invariant
+- **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
+  builds a `uni_plugin::metered::OperatorMeter`, passes every child stream through
+  `meter.input(..)` (a child executed inside an async block too), returns
+  `meter.output(..)` and `fn metrics()` returns its set; the operator itself starts
+  no timer and records no rows. `OperatorStats::{actual_rows, time_ms}` are
+  `Option`, `time_ms` is own compute time, and `collect_plan_metrics_inner` never
+  turns a missing metric into 0; a DataFusion figure known to be wrong (full
+  `SortExec`, #364; hash/cross/nested-loop join build time) is `None` too. `check_source_patterns.py` (metered-operator)
+  and the plan-shape honesty gate enforce it.
+
+## Fetch pushdown — invariant
+- **Limits push a fetch into a sort only within `SortFetchBound`.** A `TopK`
+  cannot spill: under a bounded pool `skip + fetch` must be at most the
+  session's `batch_size` (`df_graph::fetch_pushdown`), or the full spilling
+  sort stays.
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`
@@ -177,6 +194,19 @@
   `Writer::write_vertex_row` carries it into the L0 row (batched for SET/REMOVE
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
   buffer knows the vertex.
+
+## CRDTs — invariants
+- **Decode CRDTs only via `uni_crdt::decode`** (or `decode_with_mode`). It
+  validates every type invariant (`Validate`) and applies `CrdtDecodeMode`; a
+  bare `serde_json::from_*::<Crdt>` / `rmp_serde::from_*::<Crdt>` /
+  `Crdt::from_msgpack` elsewhere checks syntax only, and
+  `check_source_patterns.py` (rule `crdt-decode`) refuses it in non-test code.
+  Writes refuse an invalid payload; reads follow `UniConfig::crdt_decode_mode`.
+  A read with no configuration in reach decodes stored bytes with
+  `uni_crdt::decode_stored`, which follows `uni_crdt::read_mode()`: the
+  executor installs the mode around each poll of a plan and around result
+  conversion. Outside a scope it is `Strict` (fail closed); never default a
+  read to `Lenient`.
 
 ## Fork system — current invariants (post Phase 7)
 

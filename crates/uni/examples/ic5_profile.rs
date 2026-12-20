@@ -49,14 +49,17 @@ async fn main() -> anyhow::Result<()> {
     let mut stats = profile.runtime_stats.clone();
     stats.sort_by(|a, b| {
         b.time_ms
-            .partial_cmp(&a.time_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .unwrap_or(0.0)
+            .total_cmp(&a.time_ms.unwrap_or(0.0))
     });
     println!("\n{:<40} {:>12} {:>14}", "operator", "ms", "rows");
     for s in stats.iter().take(6) {
         println!(
             "{:<40} {:>12.1} {:>14}",
-            s.operator, s.time_ms, s.actual_rows
+            s.operator,
+            s.time_ms.unwrap_or(f64::NAN),
+            s.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string())
         );
     }
     Ok(())

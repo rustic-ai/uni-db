@@ -18,7 +18,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::common::{
@@ -546,7 +547,7 @@ impl ExecutionPlan for GraphProcedureCallExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         // Evaluate arguments upfront (outer_values provides MATCH-bound variables)
         let mut evaluated_args = Vec::with_capacity(self.arguments.len());
@@ -554,20 +555,19 @@ impl ExecutionPlan for GraphProcedureCallExec {
             evaluated_args.push(evaluate_simple_expr(arg, &self.params, &self.outer_values)?);
         }
 
-        Ok(Box::pin(ProcedureCallStream::new(
+        Ok(meter.output(Box::pin(ProcedureCallStream::new(
             self.graph_ctx.clone(),
             self.procedure_name.clone(),
             evaluated_args,
             self.yield_items.clone(),
             self.target_properties.clone(),
             self.schema.clone(),
-            metrics,
             // #261. The buffered path holds every batch a plugin yields and
             // then concatenates them, so the parts and the whole are live at
             // once -- and a procedure's output size is the plugin's business,
             // not this operator's, which is exactly the case for counting it.
             Arc::clone(context.memory_pool()),
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -611,7 +611,6 @@ struct ProcedureCallStream {
     target_properties: HashMap<String, Vec<String>>,
     schema: SchemaRef,
     state: ProcedureCallState,
-    metrics: BaselineMetrics,
     /// Pool the per-dispatch reservation is registered against (#261). Held as
     /// the pool rather than a reservation because the dispatch future is
     /// `'static` and cannot borrow one from the stream.
@@ -619,7 +618,6 @@ struct ProcedureCallStream {
 }
 
 impl ProcedureCallStream {
-    #[expect(clippy::too_many_arguments, reason = "threading the pool for #261")]
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
         procedure_name: String,
@@ -627,7 +625,6 @@ impl ProcedureCallStream {
         yield_items: Vec<(String, Option<String>)>,
         target_properties: HashMap<String, Vec<String>>,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Self {
         Self {
@@ -638,7 +635,6 @@ impl ProcedureCallStream {
             target_properties,
             schema,
             state: ProcedureCallState::Init,
-            metrics,
             pool,
         }
     }
@@ -648,8 +644,6 @@ impl Stream for ProcedureCallStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, ProcedureCallState::Done);
 
@@ -705,8 +699,6 @@ impl Stream for ProcedureCallStream {
                 ProcedureCallState::Executing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(ProcStep::Single(batch))) => {
                         self.state = ProcedureCallState::Done;
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         return Poll::Ready(batch.map(Ok));
                     }
                     Poll::Ready(Ok(ProcStep::Stream(stream))) => {
@@ -723,7 +715,6 @@ impl Stream for ProcedureCallStream {
                 },
                 ProcedureCallState::Draining(mut stream) => match stream.as_mut().poll_next(cx) {
                     Poll::Ready(Some(Ok(batch))) => {
-                        self.metrics.record_output(batch.num_rows());
                         self.state = ProcedureCallState::Draining(stream);
                         return Poll::Ready(Some(Ok(batch)));
                     }

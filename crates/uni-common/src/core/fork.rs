@@ -208,9 +208,12 @@ pub enum PropertyOwnerKind {
 ///
 /// A label/edge-type id minted in this delta can collide with a primary id
 /// allocated after the fork point (both use `max(existing)+1` over their own
-/// view). This is benign: promote and storage resolve by NAME, never by a
-/// fork-origin numeric id. Do not trust these ids across the fork↔primary
-/// boundary.
+/// view). Promote and storage resolve by NAME, never by a fork-origin numeric
+/// id, but the fork's merged view resolves ids too (`label_name_by_id`,
+/// adjacency keyed by edge type id), so a collision restored verbatim made a
+/// reopened fork's reads ambiguous. `with_overlay` therefore re-assigns a
+/// colliding overlay id on every open; these ids are never trusted across the
+/// fork↔primary boundary, nor across opens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SchemaDelta {
     /// Vertex labels new to this fork's schema.

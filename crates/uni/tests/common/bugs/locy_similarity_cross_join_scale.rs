@@ -185,10 +185,10 @@ async fn pairing(db: &Uni, predicate: &str) -> Result<Pairing> {
         .flat_map(|i| &i.operators);
     for o in operators {
         if o.operator.starts_with("CrossJoinExec") {
-            out.cross_join_rows += o.actual_rows;
-            out.cross_join_ms += o.time_ms;
+            out.cross_join_rows += o.actual_rows.expect("CrossJoinExec rows measured");
+            out.cross_join_ms += o.time_ms.expect("CrossJoinExec time measured");
         } else if o.operator.starts_with("FilterExec") {
-            out.filter_ms += o.time_ms;
+            out.filter_ms += o.time_ms.expect("FilterExec time measured");
         }
     }
     Ok(out)
@@ -303,7 +303,10 @@ async fn resolution_similarity_clause_operator_times() -> Result<()> {
             for o in operators {
                 println!(
                     "{:>9} rows {:>9.1} ms  {}",
-                    o.actual_rows, o.time_ms, o.operator
+                    o.actual_rows
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                    o.time_ms.unwrap_or(f64::NAN),
+                    o.operator
                 );
             }
         }

@@ -1503,10 +1503,7 @@ impl Uni {
         self.inner
             .schema
             .transact(
-                |draft| {
-                    draft.replace(schema.clone());
-                    Ok(())
-                },
+                |draft| draft.replace(schema.clone()),
                 |mut changes| async move {
                     // A property of an entity the file declares neither as a
                     // label nor as an edge type has no table to widen, as

@@ -1673,6 +1673,12 @@ with `plan_text` (the same tree), `index_usage` (for each scan: label or type, p
 index type, whether the index is used and why), `cost_estimates` (`estimated_rows`,
 `estimated_cost`), `warnings`, and `suggestions` (indexes that would help).
 
+`warnings` lists what the planner could not do: a correlated subquery it could not
+plan as a join (`rewrite declined [decorrelate.…]`, which then runs once per outer
+row), a filtered property no index covers (`No index available for filter on
+Paper.year, using full scan`), and an index that exists but is not online yet. An
+empty list means none of those apply.
+
 ```python
 explain = session.query_with(
     "MATCH (p:Paper) WHERE p.year > 2020 RETURN p.title"
@@ -1681,6 +1687,7 @@ explain = session.query_with(
 for usage in explain.index_usage:
     print(usage["property"], usage["index_type"], usage["used"], usage["reason"])
 print(explain.cost_estimates["estimated_rows"])
+print(explain.warnings)  # e.g. ['No index available for filter on Paper.year, using full scan']
 ```
 
 ---
@@ -1707,9 +1714,12 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
         profile.logical_planning_ms, profile.physical_planning_ms, profile.physical_plans
     );
 
-    // Per-operator statistics
+    // Per-operator statistics; `None` means unmeasured, never zero
     for op in &profile.runtime_stats {
-        println!("{}: {:.3}ms, {} rows", op.operator, op.time_ms, op.actual_rows);
+        println!("{op}"); // "SortExec  8192 rows  time unmeasured"
+        if let (Some(ms), Some(rows)) = (op.time_ms, op.actual_rows) {
+            println!("  {:.3} ms for {rows} rows", ms);
+        }
     }
     ```
 
@@ -1724,6 +1734,7 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
     print(f"Total time: {profile.total_time_ms}ms")
     print(f"Peak memory: {profile.peak_memory_bytes} bytes")
     for op in profile.operators:
+        # time_ms / actual_rows are None when unmeasured
         print(op["operator"], op["time_ms"], op["actual_rows"])
     ```
 
@@ -1731,7 +1742,19 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
 
 The profile includes:
 - **total_time_ms**: Total query execution time
-- **runtime_stats** (Python: `operators`): Per-operator breakdown with timing and row counts
+- **runtime_stats** (Python: `operators`): Per-operator breakdown, children before
+  parents. `actual_rows` is the rows the operator produced and `time_ms` its **own compute
+  time**: the time spent in its children is charged to them, not to it, so on a
+  single-partition plan the operator times sum to at most `total_time_ms` (a plan that runs
+  several partitions in parallel can exceed it). Time an operator spends waiting for input
+  is its input's. Both fields are optional (`Option` in Rust, `None` in Python) and `None`
+  means *unmeasured*, never zero: an operator that ran and produced nothing reports `0`.
+  Two DataFusion figures known to be wrong are reported as `None`: a full `ORDER BY` sort
+  (no `LIMIT`), whose metric misses the sort, and hash, cross and nested-loop joins,
+  whose metric includes their build side's time. A bounded `ORDER BY … LIMIT` sort is
+  timed.
+  An operator that runs sub-plans per row (a correlated `CALL { … }`, a Locy fixpoint)
+  counts that work as its own, since those plans are not its children.
 - **logical_planning_ms** / **physical_planning_ms** / **physical_plans** (Rust): planning cost.
   `physical_plans` is one for the query plus one per sub-plan built while it runs, so a
   correlated `CALL { ... }` body planned once per outer row shows up as a count that grows
@@ -2425,7 +2448,7 @@ The built-in kinds (`crates/uni-plugin-builtin/src/crdts.rs`) are:
 
 | Kind id | Semantics |
 |---|---|
-| `lww-register` | Last-writer-wins single value |
+| `lww-register` | Last-writer-wins single value (equal timestamps keep the larger value, so merge order does not matter) |
 | `or-set` | Observed-remove set (add wins over concurrent remove) |
 | `g-counter` | Grow-only counter |
 | `mv-register` | Multi-value register (keeps concurrent siblings) |

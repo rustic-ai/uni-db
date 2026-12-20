@@ -473,18 +473,33 @@ async fn run_epoch(plan: EpochPlan, path: PathBuf) {
             Op::Reopen(_) => panic!("Reopen inside an epoch at step {step}"),
             other => {
                 let err = ep.exec(&other).await.err();
+                // A commit failed after its commit point: it is already
+                // visible here, so the state read now tells the parent
+                // whether it applied (see `driver::Run::epoch`).
+                let (dump, dump_err) = if err
+                    .as_deref()
+                    .is_some_and(|e| e.contains(AMBIGUOUS_COMMIT_ERR))
+                {
+                    split(ep.dump().await)
+                } else {
+                    (None, None)
+                };
                 log.write(&Entry {
                     step,
                     end: true,
                     err,
-                    dump: None,
-                    dump_err: None,
+                    dump,
+                    dump_err,
                 });
             }
         }
     }
     panic!("epoch ended without Crash or Shutdown");
 }
+
+/// The error text of `commit::abandon-after-commit-point`, the seam that fails
+/// a commit already durable and visible.
+pub const AMBIGUOUS_COMMIT_ERR: &str = "after its commit point";
 
 fn split(r: Result<State, String>) -> (Option<State>, Option<String>) {
     match r {

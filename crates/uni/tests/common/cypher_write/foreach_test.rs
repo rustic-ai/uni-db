@@ -249,9 +249,11 @@ async fn the_foreach_clause_plans_the_foreach_operator() -> Result<()> {
     let session = db.session();
     let tx = session.tx().await?;
     let query = "MATCH (n:N {name: 'a'}) FOREACH (i IN [1] | SET n.seen = 1)";
-    let ops = crate::plan_shape::tx_plan_ops(&tx, query).await;
+    let profile = crate::plan_shape::tx_honest_profile(&tx, query).await;
     tx.rollback();
+    let ops = uni_query::plan_shape::op_names(&profile);
     uni_query::plan_shape::assert_uses(&ops, "ForeachExec", query);
+    uni_query::plan_shape::assert_measured(&profile.runtime_stats, "ForeachExec", query);
     Ok(())
 }
 

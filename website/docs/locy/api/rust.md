@@ -108,7 +108,11 @@ println!("{profile}");
 `profile.profile.strata[i].rules[j].iterations[k]` is one rule's evaluation in one
 fixpoint pass: `delta_facts`, `elapsed_ms`, `planning_ms` / `plans` (clause bodies are
 re-planned every pass), and `operators`. Besides the physical-plan operators of the clause
-bodies, `operators` lists the steps that run outside a plan, with `actual_rows` = rows kept:
+bodies, `operators` lists the steps that run outside a plan, with `actual_rows` = rows kept.
+`actual_rows` and `time_ms` are `Option`s, as in Cypher's profile: `None` means unmeasured,
+and `time_ms` is the operator's own compute time. A stratum's `FixpointExec` counts the
+clause bodies it runs as its own time, since they are reported under the rules rather
+than as its children.
 
 - `LocyIsNotAntiJoin` (or `LocyIsNotComplement` under PROB) — one per `IS NOT` reference applied
 - `LocyFactDedup`, `LocyBestByMerge` or `LocyFoldMerge` — the fact merge, once per pass

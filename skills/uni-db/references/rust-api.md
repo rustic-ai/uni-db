@@ -632,6 +632,7 @@ pub struct UniConfig {
     pub ssi_enabled: bool,
     pub ec_flush_interval: Duration,
     pub ec_flush_threshold: usize,
+    pub crdt_decode_mode: CrdtDecodeMode, // Strict (default): invalid stored CRDT errors; Lenient: logged, returned unchanged
 }
 ```
 

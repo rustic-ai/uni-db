@@ -33,7 +33,6 @@ use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema;
 use uni_common::core::schema::PointType;
-use uni_crdt::Crdt;
 
 /// Build a timestamp column from a map of ID -> timestamp (nanoseconds).
 ///
@@ -796,10 +795,17 @@ pub fn arrow_to_value(
         // (#233 class). Unlike the untyped `LargeBinary` arm below — where only
         // the field's `uni_raw_bytes` marker separates a CypherValue from raw
         // bytes, so the arm can merely sniff — a `BinaryArray` reaching here is
-        // unambiguously CRDT MessagePack, so the failure is a real error.
-        let crdt = Crdt::from_msgpack(bytes)
-            .map_err(|e| anyhow::anyhow!("CRDT MessagePack decode failed: {e}"))?;
-        return Ok(Value::from(serde_json::to_value(&crdt)?));
+        // unambiguously CRDT MessagePack, so the failure is a real error —
+        // unless the database's `crdt_decode_mode`, installed for this read by
+        // the query executor (`uni_crdt::with_read_mode`), quarantines it: the
+        // stored value is then returned unchanged, or `Null` when the bytes do
+        // not parse at all. Outside every scope the mode is `Strict`.
+        return match uni_crdt::decode_stored(bytes)
+            .map_err(|e| anyhow::anyhow!("CRDT MessagePack decode failed: {e}"))?
+        {
+            uni_crdt::Decoded::Valid(crdt) => Ok(Value::from(serde_json::to_value(&*crdt)?)),
+            uni_crdt::Decoded::Quarantined { raw, .. } => Ok(raw.map_or(Value::Null, Value::from)),
+        };
     }
 
     // Arrow's Null type carries no values by construction, so `Value::Null` is
@@ -2516,24 +2522,9 @@ impl<'a> PropertyExtractor<'a> {
                 continue;
             }
             if let Some(val) = get_props(i) {
-                // Try to parse CRDT from the value
-                // If it's a string, first parse it as JSON, then as CRDT
-                let crdt_result = if let Some(s) = val.as_str() {
-                    serde_json::from_str::<Crdt>(s)
-                } else {
-                    // Convert uni_common::Value to serde_json::Value at the CRDT boundary
-                    let json_val: serde_json::Value = val.clone().into();
-                    serde_json::from_value::<Crdt>(json_val)
-                };
-
-                if let Ok(crdt) = crdt_result {
-                    if let Ok(bytes) = crdt.to_msgpack() {
-                        builder.append_value(&bytes);
-                    } else {
-                        builder.append_null();
-                    }
-                } else {
-                    builder.append_null();
+                match crdt_value_to_msgpack(val) {
+                    Some(bytes) => builder.append_value(&bytes),
+                    None => builder.append_null(),
                 }
             } else {
                 builder.append_null();
@@ -2544,6 +2535,45 @@ impl<'a> PropertyExtractor<'a> {
 }
 
 /// Build a column for edge entries (no deleted flag handling needed).
+/// Encodes an in-memory CRDT property value (a JSON-text string from Cypher,
+/// or a parsed map) as the MessagePack bytes a CRDT column stores.
+///
+/// The value goes through [`uni_crdt::decode`]. Write paths refuse an invalid
+/// payload, so a failure here means state written before validation existed
+/// (an older WAL or buffer). Such a value is quarantined, not dropped: its
+/// JSON is stored unchanged, so a read reports it under the configured
+/// [`uni_crdt::CrdtDecodeMode`] (a typed error under `Strict`) instead of
+/// reading as `NULL`. Only text that is not JSON at all stores `NULL`, logged.
+pub(crate) fn crdt_value_to_msgpack(val: &Value) -> Option<Vec<u8>> {
+    let json: serde_json::Value = match val {
+        Value::Null => return None,
+        Value::String(s) => match serde_json::from_str(s) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::error!(error = %e, "CRDT property is not JSON; storing NULL");
+                return None;
+            }
+        },
+        other => other.clone().into(),
+    };
+    match uni_crdt::decode(&json) {
+        Ok(crdt) => match crdt.to_msgpack() {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::error!(error = %e, "validated CRDT failed to encode; storing NULL");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "quarantining an invalid CRDT property: stored unchanged, reads report it"
+            );
+            rmp_serde::to_vec_named(&json).ok()
+        }
+    }
+}
+
 pub fn build_edge_column<'a>(
     name: &'a str,
     data_type: &'a DataType,

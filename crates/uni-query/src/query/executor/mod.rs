@@ -9,6 +9,7 @@
 
 mod copy;
 pub mod core;
+mod crdt_read_scope;
 pub mod ddl_procedures;
 pub mod path_builder;
 mod peak_pool;

@@ -956,7 +956,13 @@ async fn profile_path_op(db: &Uni, q: &str, op: &str) -> Result<(i64, usize, f64
         .iter()
         .find(|o| o.operator == op)
         .ok_or_else(|| anyhow::anyhow!("{q}: no {op} in {:?}", prof.runtime_stats))?;
-    Ok((first, stats.actual_rows, stats.time_ms))
+    let rows = stats
+        .actual_rows
+        .ok_or_else(|| anyhow::anyhow!("{q}: {op} rows unmeasured"))?;
+    let ms = stats
+        .time_ms
+        .ok_or_else(|| anyhow::anyhow!("{q}: {op} time unmeasured"))?;
+    Ok((first, rows, ms))
 }
 
 /// The target filter reaches the target scan, so the path operator sees only
@@ -1045,7 +1051,8 @@ async fn many_targets_share_one_search() -> Result<()> {
                     .runtime_stats
                     .iter()
                     .find(|o| o.operator == "GraphShortestPathExec")
-                    .map_or(f64::NAN, |o| o.time_ms);
+                    .and_then(|o| o.time_ms)
+                    .unwrap_or(f64::NAN);
                 eprintln!(
                     "A8 guard n={n} {fname} sources={sources}: {searches} searches, \
                      path operator {ms:.1} ms"
@@ -1306,7 +1313,8 @@ async fn path_output_timing_probe() -> Result<()> {
                 .runtime_stats
                 .iter()
                 .find(|o| o.operator == "GraphShortestPathExec")
-                .map_or(f64::NAN, |o| o.time_ms);
+                .and_then(|o| o.time_ms)
+                .unwrap_or(f64::NAN);
             let row = &res.rows()[0];
             eprintln!(
                 "P2 probe n={n} {fname} {arrow}: paths={:?} hops={:?} \

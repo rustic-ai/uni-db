@@ -62,9 +62,10 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::common::{Result as DFResult, ScalarValue};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
+use uni_plugin::metered::OperatorMeter;
 
 use super::ReadSetRecordingExec;
 use super::common::compute_plan_properties;
@@ -331,7 +332,7 @@ impl ExecutionPlan for VidLookupJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let probe_filter = self.probe_filter.clone();
         let build = self.build_child().clone();
         let probe = self.probe_child().clone();
@@ -341,6 +342,7 @@ impl ExecutionPlan for VidLookupJoinExec {
         let output_schema = self.output_schema.clone();
         let left_schema = self.left.schema();
         let right_schema = self.right.schema();
+        let input_meter = meter.clone();
 
         let fut = async move {
             run_join(
@@ -355,15 +357,15 @@ impl ExecutionPlan for VidLookupJoinExec {
                 output_schema.clone(),
                 partition,
                 context,
+                &input_meter,
             )
             .await
         };
 
-        Ok(Box::pin(VidLookupJoinStream {
+        Ok(meter.output(Box::pin(VidLookupJoinStream {
             state: VidLookupJoinStreamState::Running(Box::pin(fut)),
             schema: self.output_schema.clone(),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -383,19 +385,15 @@ enum VidLookupJoinStreamState {
 struct VidLookupJoinStream {
     state: VidLookupJoinStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for VidLookupJoinStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             VidLookupJoinStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = VidLookupJoinStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }
@@ -433,6 +431,7 @@ async fn run_join(
     output_schema: SchemaRef,
     partition: usize,
     context: Arc<TaskContext>,
+    meter: &OperatorMeter,
 ) -> DFResult<RecordBatch> {
     // Everything this operator materializes is reserved from the query's memory
     // pool. It replaced a `HashJoinExec`, which is pool-accounted and spillable,
@@ -457,7 +456,7 @@ async fn run_join(
     // Accumulated batch by batch rather than through `try_collect`, so the
     // budget is checked as the build side grows instead of after all of it is
     // already resident.
-    let mut build_stream = build.execute(partition, Arc::clone(&context))?;
+    let mut build_stream = meter.input(build.execute(partition, Arc::clone(&context))?);
     let mut build_batches: Vec<RecordBatch> = Vec::new();
     // One footprint across the accumulation, not `get_array_memory_size` per
     // batch. That function reports the full capacity of every buffer an array
@@ -538,7 +537,7 @@ async fn run_join(
 
         for restriction in publish {
             probe_filter.set(restriction);
-            let mut stream = probe.execute(partition, context.clone())?;
+            let mut stream = meter.input(probe.execute(partition, context.clone())?);
             let mut parts: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = futures::StreamExt::next(&mut stream).await {
                 let batch = batch?;

@@ -173,6 +173,11 @@ pub struct UniConfig {
     /// Rows triggering early coalesced fire (default: 10_000).
     pub ec_flush_threshold: usize,
 
+    /// How property reads treat a stored CRDT that fails to decode or
+    /// validate (default: Strict, a typed error). Lenient quarantines it:
+    /// logged and returned unchanged. Writes always reject an invalid CRDT.
+    pub crdt_decode_mode: CrdtDecodeMode,
+
     /// Maximum time `drop_fork` waits for pending async flushes on that fork
     /// before failing with `PendingFlushTimeout` (default: 10s).
     pub drop_fork_drain_timeout: Duration,

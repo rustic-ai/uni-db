@@ -1061,6 +1061,7 @@ pub struct Constraint {
 /// catalog. They are not deleted: another open transaction may hold the same
 /// id, and deleting the name would orphan its edges (#366 K1).
 #[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "SavedSchemalessEdgeTypeRegistryOwned")]
 pub struct SchemalessEdgeTypeRegistry {
     name_to_id: HashMap<String, u32>,
     id_to_name: HashMap<u32, String>,
@@ -1070,6 +1071,61 @@ pub struct SchemalessEdgeTypeRegistry {
     /// only: a loaded catalog holds published names alone.
     #[serde(skip)]
     provisional: std::collections::HashSet<u32>,
+}
+
+/// The decoded form of a saved registry, validated into a
+/// [`SchemalessEdgeTypeRegistry`] (decode, validate, then publish).
+#[derive(Deserialize)]
+struct SavedSchemalessEdgeTypeRegistryOwned {
+    name_to_id: HashMap<String, u32>,
+    id_to_name: HashMap<u32, String>,
+    next_local_id: u32,
+}
+
+impl TryFrom<SavedSchemalessEdgeTypeRegistryOwned> for SchemalessEdgeTypeRegistry {
+    type Error = String;
+
+    /// Refuses a registry whose two maps disagree or that holds an id
+    /// outside the schemaless id space; repairs a counter that does not
+    /// exceed every held id. A stale counter handed a held id to a second
+    /// name, so both types resolved to one name (P3 catalog probe 3).
+    fn try_from(saved: SavedSchemalessEdgeTypeRegistryOwned) -> Result<Self, String> {
+        if saved.name_to_id.len() != saved.id_to_name.len() {
+            return Err(format!(
+                "schemaless registry maps disagree: {} names, {} ids",
+                saved.name_to_id.len(),
+                saved.id_to_name.len()
+            ));
+        }
+        let mut max_local = 0u32;
+        for (name, id) in &saved.name_to_id {
+            if saved.id_to_name.get(id) != Some(name) {
+                return Err(format!(
+                    "schemaless registry maps disagree on {name:?} (id {id:#x})"
+                ));
+            }
+            if !is_schemaless_edge_type(*id) || id & MAX_SCHEMA_TYPE_ID == 0 {
+                return Err(format!(
+                    "schemaless type {name:?} has id {id:#x}, outside the schemaless id space"
+                ));
+            }
+            max_local = max_local.max(id & MAX_SCHEMA_TYPE_ID);
+        }
+        let next_local_id = saved.next_local_id.max(max_local.saturating_add(1)).max(1);
+        if next_local_id != saved.next_local_id {
+            tracing::warn!(
+                saved = saved.next_local_id,
+                repaired = next_local_id,
+                "schemaless registry counter did not exceed every held id; repaired"
+            );
+        }
+        Ok(Self {
+            name_to_id: saved.name_to_id,
+            id_to_name: saved.id_to_name,
+            next_local_id,
+            provisional: std::collections::HashSet::new(),
+        })
+    }
 }
 
 /// The saved form of a [`SchemalessEdgeTypeRegistry`]: its published names.
@@ -1123,8 +1179,13 @@ impl SchemalessEdgeTypeRegistry {
             return id;
         }
 
-        let id = make_schemaless_id(self.next_local_id);
+        // Never hand out a held id, whatever the counter says.
+        let mut id = make_schemaless_id(self.next_local_id);
         self.next_local_id += 1;
+        while self.id_to_name.contains_key(&id) {
+            id = make_schemaless_id(self.next_local_id);
+            self.next_local_id += 1;
+        }
 
         self.name_to_id.insert(type_name.to_string(), id);
         self.id_to_name.insert(id, type_name.to_string());
@@ -1260,6 +1321,42 @@ pub struct Schema {
     /// flushed after it (see [`SchemaManager::distrust_all_conformance`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_unmarked_manifest: Option<String>,
+}
+
+impl Schema {
+    /// Checks that every label and declared edge type id is held by one name,
+    /// and that declared edge type ids stay out of the schemaless id space.
+    ///
+    /// # Errors
+    ///
+    /// Describes the first violation.
+    pub fn validate_ids(&self) -> Result<()> {
+        let mut labels: HashMap<u16, &str> = HashMap::new();
+        for (name, meta) in &self.labels {
+            if let Some(other) = labels.insert(meta.id, name) {
+                return Err(anyhow!(
+                    "labels {other:?} and {name:?} share id {}",
+                    meta.id
+                ));
+            }
+        }
+        let mut types: HashMap<u32, &str> = HashMap::new();
+        for (name, meta) in &self.edge_types {
+            if is_schemaless_edge_type(meta.id) {
+                return Err(anyhow!(
+                    "declared edge type {name:?} has id {:#x}, in the schemaless id space",
+                    meta.id
+                ));
+            }
+            if let Some(other) = types.insert(meta.id, name) {
+                return Err(anyhow!(
+                    "edge types {other:?} and {name:?} share id {}",
+                    meta.id
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Schema {
@@ -2240,11 +2337,42 @@ impl SchemaManager {
             (*primary).clone()
         } else {
             let mut merged = (*primary).clone();
-            for (name, label) in &overlay.added_labels {
-                merged.labels.insert(name.clone(), label.clone());
+            // A fork-local label or edge type took `max + 1` over the fork's
+            // view; primary's later DDL can give that id to another name.
+            // Restoring it verbatim put two names under one id, and reads
+            // resolved the id to either (P3 catalog probe 1). Data is keyed by
+            // name (tables, WAL records), so the name is authoritative: a name
+            // primary also declares keeps primary's id, and an overlay id held
+            // by another name is replaced with a fresh one. Overlay entries are
+            // visited in name order so every open assigns the same ids.
+            let mut labels: Vec<&(String, LabelMeta)> = overlay.added_labels.iter().collect();
+            labels.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, label) in labels {
+                let mut label = label.clone();
+                if let Some(primary_meta) = merged.labels.get(name) {
+                    label.id = primary_meta.id;
+                } else if merged.labels.values().any(|l| l.id == label.id) {
+                    label.id = merged.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
+                }
+                merged.labels.insert(name.clone(), label);
             }
-            for (name, edge_type) in &overlay.added_edge_types {
-                merged.edge_types.insert(name.clone(), edge_type.clone());
+            let mut types: Vec<&(String, EdgeTypeMeta)> = overlay.added_edge_types.iter().collect();
+            types.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, edge_type) in types {
+                let mut edge_type = edge_type.clone();
+                if let Some(primary_meta) = merged.edge_types.get(name) {
+                    edge_type.id = primary_meta.id;
+                } else if merged.edge_types.values().any(|t| t.id == edge_type.id) {
+                    edge_type.id = merged
+                        .edge_types
+                        .values()
+                        .map(|t| t.id)
+                        .filter(|id| !is_schemaless_edge_type(*id))
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                }
+                merged.edge_types.insert(name.clone(), edge_type);
             }
             for addition in &overlay.added_properties {
                 let props = merged.properties.entry(addition.owner.clone()).or_default();
@@ -3015,8 +3143,32 @@ impl<'a> SchemaDraft<'a> {
     }
 
     /// Replaces the whole draft with `schema` (loading a schema file).
-    pub fn replace(&mut self, schema: Schema) {
+    ///
+    /// Decode, validate, then publish: the schema's ids are checked
+    /// ([`Schema::validate_ids`]). The schemaless registry is not taken from
+    /// the file: schemaless types are identified by name, and their ids are
+    /// in use by committed edges, so the draft's live registry is kept and
+    /// any name the file lists that it lacks is interned (with a fresh id).
+    /// Taking the file's registry let a stale counter, or a file without the
+    /// registry, hand a live type's id to a new name.
+    ///
+    /// # Errors
+    ///
+    /// When the schema's ids are inconsistent; the draft is unchanged.
+    pub fn replace(&mut self, mut schema: Schema) -> Result<()> {
+        schema.validate_ids()?;
+        let mut registry = self.schema.schemaless_registry.clone();
+        let mut file_names: Vec<&str> = schema.schemaless_registry.names().collect();
+        file_names.sort_unstable();
+        for name in file_names {
+            if !registry.contains(name) {
+                let id = registry.get_or_assign_id(name);
+                registry.publish(id);
+            }
+        }
+        schema.schemaless_registry = registry;
         *self.schema = schema;
+        Ok(())
     }
 
     pub fn add_label(&mut self, name: &str) -> Result<u16> {

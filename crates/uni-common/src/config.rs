@@ -453,6 +453,24 @@ impl FileSandboxConfig {
     }
 }
 
+/// How a read path treats a stored CRDT that fails to decode or validate.
+///
+/// Write paths always reject an invalid CRDT payload; this mode applies only
+/// to values already in storage (written before validation existed, or
+/// corrupted). See [`UniConfig::crdt_decode_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrdtDecodeMode {
+    /// Return a typed error (`Invalid` for a broken invariant,
+    /// `Serialization` for a payload that does not parse).
+    #[default]
+    Strict,
+    /// Quarantine: log a warning and return the stored value unchanged (as
+    /// generic JSON), or `NULL` when the bytes do not parse at all. Never
+    /// fabricates a value.
+    Lenient,
+}
+
 /// Default of [`UniConfig::vector_knn_default_k`].
 ///
 /// The `K` an unsized `~=` search used before it was configurable, kept so
@@ -838,6 +856,12 @@ pub struct UniConfig {
     /// `4 ×` this cap is force-drained inline at enqueue time (back-pressure)
     /// so an in-flight commit's coalescing buffer can never grow unbounded.
     pub ec_flush_threshold: usize,
+
+    /// How property reads treat a stored CRDT that fails to decode or
+    /// validate (default: [`CrdtDecodeMode::Strict`], a typed error).
+    /// [`CrdtDecodeMode::Lenient`] quarantines it: logged, returned unchanged.
+    /// Writes always reject an invalid CRDT payload regardless of this.
+    pub crdt_decode_mode: CrdtDecodeMode,
 }
 
 impl Default for UniConfig {
@@ -924,6 +948,7 @@ impl Default for UniConfig {
             // auto-flush knobs so operators reason about them together.
             ec_flush_interval: Duration::from_secs(1),
             ec_flush_threshold: 10_000,
+            crdt_decode_mode: CrdtDecodeMode::Strict,
         }
     }
 }

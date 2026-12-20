@@ -38,7 +38,8 @@
 //!    `tx.query`. A read-only control statement must be accepted and
 //!    authorized as `"read"`.
 //!
-//! The Neo4j differential (oracle 3 in the RFC) is not part of this module.
+//! The differential against the reference implementation (oracle 3 in the
+//! RFC) is not part of this module.
 //!
 //! # Tiers
 //!

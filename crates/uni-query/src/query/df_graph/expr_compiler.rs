@@ -3635,6 +3635,12 @@ impl PhysicalExpr for ExistsExecExpr {
                            source: &arrow_array::RecordBatch,
                            row_idx: usize|
                  -> datafusion::error::Result<Vec<arrow_array::RecordBatch>> {
+                    // Every execution of the body counts, the per-source
+                    // free executions included: a count that grows with the
+                    // outer rows is the per-row cost made visible (K4).
+                    if let Some(counters) = graph_ctx.counters() {
+                        counters.add_subquery_execution();
+                    }
                     let row_params = extract_row_params(source, row_idx)?;
                     let mut sub_params = base_params.clone();
                     sub_params.extend(row_params);

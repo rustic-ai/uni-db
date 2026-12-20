@@ -293,9 +293,10 @@ async fn issue_312_profile() -> Result<()> {
                 println!(
                     "  {:<40} rows={:>6} mem={:>10.2}MB t={:.1}ms",
                     s.operator,
-                    s.actual_rows,
+                    s.actual_rows
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string()),
                     mb(s.memory_bytes),
-                    s.time_ms
+                    s.time_ms.unwrap_or(f64::NAN)
                 );
             }
             if prop_kb == 200 {

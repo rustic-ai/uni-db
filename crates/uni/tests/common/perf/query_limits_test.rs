@@ -2081,11 +2081,12 @@ async fn an_ordered_limit_keeps_only_n_rows_in_the_sort() -> Result<()> {
     );
     for s in &sorts {
         assert!(
-            s.actual_rows <= LIMIT,
+            s.actual_rows.is_some_and(|r| r <= LIMIT),
             "`{}` produced {} rows for a LIMIT {LIMIT}: the fetch was not pushed \
              into the sort, so the whole input is being sorted and discarded",
             s.operator,
             s.actual_rows
+                .map_or_else(|| "unmeasured".to_owned(), |r| r.to_string())
         );
     }
     Ok(())

@@ -21,7 +21,7 @@ use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::core::id::Vid;
+use uni_plugin::metered::OperatorMeter;
 
 /// Execution plan for looking up a vertex by external ID.
 ///
@@ -168,17 +169,16 @@ impl ExecutionPlan for GraphExtIdLookupExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
-        Ok(Box::pin(ExtIdLookupStream::new(
+        Ok(meter.output(Box::pin(ExtIdLookupStream::new(
             self.graph_ctx.clone(),
             self.variable.clone(),
             self.ext_id.clone(),
             self.projected_properties.clone(),
             self.optional,
             self.schema.clone(),
-            metrics,
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -218,9 +218,6 @@ struct ExtIdLookupStream {
 
     /// Stream state.
     state: ExtIdLookupState,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 }
 
 impl ExtIdLookupStream {
@@ -231,7 +228,6 @@ impl ExtIdLookupStream {
         properties: Vec<String>,
         optional: bool,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
     ) -> Self {
         Self {
             graph_ctx,
@@ -241,7 +237,6 @@ impl ExtIdLookupStream {
             optional,
             schema,
             state: ExtIdLookupState::Init,
-            metrics,
         }
     }
 }
@@ -250,8 +245,6 @@ impl Stream for ExtIdLookupStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, ExtIdLookupState::Done);
 
@@ -286,8 +279,6 @@ impl Stream for ExtIdLookupStream {
                 ExtIdLookupState::Executing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
                         self.state = ExtIdLookupState::Done;
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         return Poll::Ready(batch.map(Ok));
                     }
                     Poll::Ready(Err(e)) => {

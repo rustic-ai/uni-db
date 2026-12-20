@@ -327,6 +327,7 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
 
     // BTIC scalar UDFs
     register_btic_scalar_udfs(ctx)?;
+    ctx.register_udf(ScalarUDF::new_from_impl(CrdtValuesUdf::new()));
 
     // BTIC aggregation UDAFs
     ctx.register_udaf(create_btic_min_udaf());
@@ -2592,6 +2593,29 @@ pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
             }
             Ok(Value::String(s.clone()))
         }
+        ScalarValue::Binary(Some(b)) => {
+            // A `Binary` value is a CRDT column cell (MessagePack), the same
+            // reading `arrow_convert::arrow_to_value` gives it. Decoded through
+            // the one validating decoder; a failure is an error, not `NULL`,
+            // unless the query's `crdt_decode_mode` (`uni_crdt::read_mode`)
+            // quarantines it, as `arrow_to_value` does.
+            let decoded = uni_crdt::decode_stored(b.as_slice()).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "CRDT MessagePack decode failed: {e}"
+                ))
+            })?;
+            match decoded {
+                uni_crdt::Decoded::Valid(crdt) => {
+                    let json = serde_json::to_value(&*crdt).map_err(|e| {
+                        datafusion::error::DataFusionError::Execution(e.to_string())
+                    })?;
+                    Ok(Value::from(json))
+                }
+                uni_crdt::Decoded::Quarantined { raw, .. } => {
+                    Ok(raw.map_or(Value::Null, Value::from))
+                }
+            }
+        }
         ScalarValue::LargeBinary(Some(b)) => {
             // LargeBinary contains CypherValue (MessagePack-tagged) binary encoding.
             // Try CypherValue decode first; UNWIND may produce JSON-encoded binary.
@@ -2696,6 +2720,7 @@ pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
         | ScalarValue::Utf8(None)
         | ScalarValue::LargeUtf8(None)
         | ScalarValue::LargeBinary(None)
+        | ScalarValue::Binary(None)
         | ScalarValue::Int64(None)
         | ScalarValue::Int32(None)
         | ScalarValue::Int16(None)
@@ -3098,6 +3123,41 @@ impl ScalarUDFImpl for BticScalarUdf {
         let rt = self.return_type.clone();
         invoke_cypher_udf(args, &rt, |val_args| {
             crate::expr_eval::eval_btic_function(&fname, val_args)
+                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+        })
+    }
+}
+
+/// `crdt_values(register)`: every concurrent value of a register CRDT, as a
+/// list (see `expr_eval::eval_crdt_values`).
+#[derive(Debug)]
+struct CrdtValuesUdf {
+    signature: Signature,
+}
+
+impl CrdtValuesUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
+        }
+    }
+}
+
+impl_udf_eq_hash!(CrdtValuesUdf);
+
+impl ScalarUDFImpl for CrdtValuesUdf {
+    fn name(&self) -> &str {
+        "crdt_values"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::LargeBinary)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        invoke_cypher_udf(args, &DataType::LargeBinary, |val_args| {
+            crate::expr_eval::eval_crdt_values(val_args)
                 .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
         })
     }

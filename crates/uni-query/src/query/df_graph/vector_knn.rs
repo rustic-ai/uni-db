@@ -18,7 +18,7 @@ use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array,
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ use uni_common::Value;
 use uni_common::core::id::Vid;
 use uni_common::core::schema::{DistanceMetric, PropertyMeta};
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::index::{IndexHandle, IndexKind};
 
 use crate::query::df_graph::GraphExecutionContext;
@@ -416,7 +417,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         // Evaluate the query upfront: a multi-vector (ColBERT) property takes a
         // list of token vectors and routes to MaxSim retrieval; a dense property
@@ -427,7 +428,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
             (self.evaluate_query_vector()?, None)
         };
 
-        Ok(Box::pin(VectorKnnStream::new(
+        Ok(meter.output(Box::pin(VectorKnnStream::new(
             self.graph_ctx.clone(),
             self.label_name.clone(),
             self.variable.clone(),
@@ -442,8 +443,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
             self.target_properties.clone(),
             self.schema.clone(),
             self.source.clone(),
-            metrics,
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -507,9 +507,6 @@ struct VectorKnnStream {
 
     /// Stream state.
     state: VectorKnnState,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 }
 
 impl VectorKnnStream {
@@ -525,7 +522,6 @@ impl VectorKnnStream {
         target_properties: Vec<String>,
         schema: SchemaRef,
         source: VectorSource,
-        metrics: BaselineMetrics,
     ) -> Self {
         Self {
             graph_ctx,
@@ -539,7 +535,6 @@ impl VectorKnnStream {
             schema,
             source,
             state: VectorKnnState::Init,
-            metrics,
         }
     }
 }
@@ -548,8 +543,6 @@ impl Stream for VectorKnnStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, VectorKnnState::Done);
 
@@ -592,8 +585,6 @@ impl Stream for VectorKnnStream {
                 VectorKnnState::Executing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
                         self.state = VectorKnnState::Done;
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         return Poll::Ready(batch.map(Ok));
                     }
                     Poll::Ready(Err(e)) => {

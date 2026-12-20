@@ -96,8 +96,8 @@ const fn case(query: &'static str, spills: bool) -> Case {
 const SORTS: &[Case] = &[
     // ReturnOrderBy1/2: one key, both directions, aliases, projected exprs.
     // `SKIP $tail` keeps the answer small (the result itself counts against
-    // the cap) while the sort still orders every row: a fetch is not pushed
-    // past a SKIP.
+    // the cap) while the sort still orders every row: with no `LIMIT` there is
+    // no fetch to push, so the sort stays a full (spilling) sort.
     case(
         "MATCH (r:Row) RETURN r.id AS id ORDER BY id SKIP $tail",
         true,
@@ -140,14 +140,16 @@ const SORTS: &[Case] = &[
         "MATCH (r:Row) RETURN r.s AS s ORDER BY r.id DESC SKIP $tail",
         true,
     ),
-    // ReturnSkipLimit / WithSkipLimit.
+    // ReturnSkipLimit / WithSkipLimit. `skip + fetch` is pushed into the sort
+    // (#361), so each is a `TopK` of 1,050 / 107 rows that keeps little and
+    // cannot spill, like `ORDER BY -id LIMIT 25` above.
     case(
         "MATCH (r:Row) RETURN r.id AS id ORDER BY id SKIP 1000 LIMIT 50",
-        true,
+        false,
     ),
     case(
         "MATCH (r:Row) WITH r ORDER BY r.id DESC SKIP 7 LIMIT 100 RETURN r.id AS id",
-        true,
+        false,
     ),
 ];
 

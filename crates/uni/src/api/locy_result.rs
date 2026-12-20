@@ -222,11 +222,7 @@ impl std::fmt::Display for LocyProfileOutput {
                         if it.plans == 1 { "" } else { "s" },
                     )?;
                     for op in &it.operators {
-                        writeln!(
-                            f,
-                            "        {}  {} rows  {:.3} ms",
-                            op.operator, op.actual_rows, op.time_ms,
-                        )?;
+                        writeln!(f, "        {op}")?;
                     }
                 }
             }

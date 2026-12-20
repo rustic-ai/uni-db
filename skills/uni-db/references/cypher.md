@@ -638,7 +638,7 @@ Output: one `plan` column holding the logical plan dump. For structured output (
 result, prof = session.query_with("MATCH (n:Person)-[:KNOWS]->(m:Person) RETURN n, m").profile()
 ```
 
-`ProfileOutput`: `total_time_ms`, `peak_memory_bytes`, the plan (Python `plan_text`, Rust `explain`), and per-operator stats `operator`, `actual_rows`, `time_ms` (Python `operators`, Rust `runtime_stats`).
+`ProfileOutput`: `total_time_ms`, `peak_memory_bytes`, the plan (Python `plan_text`, Rust `explain`), and per-operator stats `operator`, `actual_rows`, `time_ms` (Python `operators`, Rust `runtime_stats`). `actual_rows` / `time_ms` are optional (`None` = unmeasured, never 0); `time_ms` is the operator's own compute time, excluding its children; a full `ORDER BY` sort's and a hash/cross/nested-loop join's time are `None` (DataFusion 54 misreports them).
 
 ---
 

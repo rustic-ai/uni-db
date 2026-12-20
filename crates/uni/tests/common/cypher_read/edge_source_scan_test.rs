@@ -49,6 +49,7 @@ impl Reader<'_> {
             Reader::Tx(t) => t.query_with(cypher).profile().await,
         }
         .with_context(|| cypher.to_string())?;
+        uni_query::plan_shape::assert_metrics_honest(&profile, Some(result.rows().len()), cypher);
         let mut rows: Vec<String> = result
             .rows()
             .iter()
@@ -59,7 +60,7 @@ impl Reader<'_> {
             .runtime_stats
             .iter()
             .filter(|st| st.operator == EDGE_SOURCE)
-            .map(|st| st.actual_rows)
+            .map(|st| st.actual_rows.expect("EdgeSourceScanExec rows measured"))
             .reduce(|a, b| a + b);
         Ok((rows, uni_query::plan_shape::op_names(&profile), sources))
     }

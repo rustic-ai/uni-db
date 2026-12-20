@@ -16,7 +16,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -28,6 +28,7 @@ use std::sync::Arc;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::{Path, Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -684,7 +685,7 @@ pub fn execute_mutation_stream(
     mutation_kind: MutationKind,
     partition: usize,
     task_ctx: Arc<datafusion::execution::TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<SendableRecordBatchStream> {
     if mutation_ctx.query_ctx.is_none() {
         tracing::warn!(
@@ -699,14 +700,14 @@ pub fn execute_mutation_stream(
         mutation_kind,
         partition,
         task_ctx,
-        baseline,
+        meter.clone(),
     ))
     .try_flatten();
 
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
+    Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,
         stream,
-    )))
+    ))))
 }
 
 /// Inner async function for mutation execution.
@@ -725,11 +726,8 @@ async fn execute_mutation_inner(
     mutation_kind: MutationKind,
     partition: usize,
     task_ctx: Arc<datafusion::execution::TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<futures::stream::Iter<std::vec::IntoIter<DFResult<RecordBatch>>>> {
-    // Time the whole eager-barrier body: input collection, mutation writes,
-    // and output batch reconstruction. Timer records on Drop.
-    let _timer = baseline.elapsed_compute().timer();
     let mutation_label = mutation_kind_label(&mutation_kind);
 
     // 1. Collect all input batches (eager barrier)
@@ -739,7 +737,7 @@ async fn execute_mutation_inner(
     // it below -- which is *larger* than the Arrow original, because a columnar
     // batch amortises what a per-row map repeats.
     let mut reservation = operator_reservation("MutationExec", partition, &task_ctx);
-    let input_stream = input.execute(partition, task_ctx)?;
+    let input_stream = meter.input(input.execute(partition, task_ctx)?);
     let input_batches = collect_accounted(input_stream, &mut reservation).await?;
 
     let input_row_count: usize = input_batches.iter().map(|b| b.num_rows()).sum();
@@ -815,8 +813,6 @@ async fn execute_mutation_inner(
                 "Failed to reconstruct MERGE batches: {e}"
             ))
         })?;
-        let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-        baseline.record_output(output_rows);
         let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
         return Ok(futures::stream::iter(results));
     }
@@ -857,8 +853,6 @@ async fn execute_mutation_inner(
     let result_batches = rows_to_batches(&rows, &output_schema).map_err(|e| {
         datafusion::error::DataFusionError::Execution(format!("Failed to reconstruct batches: {e}"))
     })?;
-    let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-    baseline.record_output(output_rows);
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
 }
@@ -1812,7 +1806,7 @@ impl ExecutionPlan for MutationExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         execute_mutation_stream(
             self.input.clone(),
             self.schema.clone(),
@@ -1820,7 +1814,7 @@ impl ExecutionPlan for MutationExec {
             self.kind.clone(),
             partition,
             context,
-            baseline,
+            meter,
         )
     }
 

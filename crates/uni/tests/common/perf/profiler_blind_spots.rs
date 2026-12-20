@@ -385,7 +385,9 @@ fn op_rows(rule: &uni_db::locy::LocyRuleProfile, op: &str) -> (usize, usize) {
         .iter()
         .flat_map(|it| it.operators.iter())
         .filter(|o| o.operator == op)
-        .fold((0, 0), |(rows, n), o| (rows + o.actual_rows, n + 1))
+        .fold((0, 0), |(rows, n), o| {
+            (rows + o.actual_rows.expect("operator rows measured"), n + 1)
+        })
 }
 
 /// IS NOT and the fact dedup appear as operators in the Locy profile tree.
@@ -498,11 +500,15 @@ async fn cypher_profile_reports_planning() -> Result<()> {
             "profile() left QueryMetrics::plan_time at zero"
         );
 
+        // The `m.x >= n.x` comparison reads the outer row beyond identity,
+        // so decorrelation declines it and the body stays per row: this
+        // measures the per-row counting, not the join (which plans once; see
+        // `bugs::decorrelation_differential`).
         let (result, profile) = db
             .session()
             .query_with(
-                "MATCH (n:N) CALL { WITH n MATCH (n)-[:R]->(m:M) RETURN count(m) AS k } \
-                 RETURN sum(k) AS c",
+                "MATCH (n:N) CALL { WITH n MATCH (n)-[:R]->(m:M) WHERE m.x >= n.x \
+                 RETURN count(m) AS k } RETURN sum(k) AS c",
             )
             .profile()
             .await?;

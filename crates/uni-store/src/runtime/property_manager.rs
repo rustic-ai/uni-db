@@ -23,7 +23,6 @@ use uni_common::Properties;
 use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::{DataType, SchemaManager};
-use uni_crdt::Crdt;
 
 /// The query's counters, if this read belongs to a query.
 ///
@@ -365,7 +364,12 @@ impl PropertyManager {
                     let props = if op == 1 {
                         Properties::new()
                     } else {
-                        Self::edge_delta_row_props(&batch, row, type_props)?
+                        Self::edge_delta_row_props(
+                            &batch,
+                            row,
+                            type_props,
+                            self.crdt_decode_mode(),
+                        )?
                     };
                     rows.push((ver, op, props));
                 }
@@ -679,8 +683,13 @@ impl PropertyManager {
                     // A newer live row un-tombstones the vid.
                     tombstoned.remove(&vid);
                     let label_props = schema.properties.get(label_name);
-                    let mut props =
-                        Self::extract_row_properties(&batch, row, &valid_props, label_props)?;
+                    let mut props = Self::extract_row_properties(
+                        &batch,
+                        row,
+                        &valid_props,
+                        label_props,
+                        self.crdt_decode_mode(),
+                    )?;
                     Self::merge_overflow_into_props(&batch, row, properties, &mut props)?;
                     result.insert(vid, props);
                 }
@@ -1038,8 +1047,13 @@ impl PropertyManager {
                     // A newer live row un-deletes the edge.
                     tombstoned.remove(&eid);
 
-                    let mut props =
-                        Self::extract_row_properties(&batch, row, &valid_props, type_props)?;
+                    let mut props = Self::extract_row_properties(
+                        &batch,
+                        row,
+                        &valid_props,
+                        type_props,
+                        self.crdt_decode_mode(),
+                    )?;
                     Self::merge_overflow_into_props(&batch, row, properties, &mut props)?;
                     // Reuse Vid as key for compatibility with materialized_property
                     result.insert(Vid::from(eid.as_u64()), props);
@@ -1512,8 +1526,13 @@ impl PropertyManager {
                     continue;
                 }
 
-                let mut current_props =
-                    Self::extract_row_properties(&batch, row, &prop_name_refs, label_props)?;
+                let mut current_props = Self::extract_row_properties(
+                    &batch,
+                    row,
+                    &prop_name_refs,
+                    label_props,
+                    self.crdt_decode_mode(),
+                )?;
 
                 if let Some(overflow_props) = Self::extract_overflow_properties(&batch, row)? {
                     for (k, v) in overflow_props {
@@ -1711,7 +1730,7 @@ impl PropertyManager {
                 let props = if op == 1 {
                     Properties::new()
                 } else {
-                    Self::edge_delta_row_props(&batch, row, type_props)?
+                    Self::edge_delta_row_props(&batch, row, type_props, self.crdt_decode_mode())?
                 };
                 per_eid_rows.entry(eid).or_default().push((ver, op, props));
             }
@@ -1817,6 +1836,7 @@ impl PropertyManager {
         row: usize,
         prop_names: &[&str],
         label_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
+        crdt_mode: CrdtDecodeMode,
     ) -> Result<Properties> {
         let mut props = Properties::new();
         for name in prop_names {
@@ -1828,7 +1848,12 @@ impl PropertyManager {
                 continue;
             }
             if let Some(prop_meta) = label_props.and_then(|p| p.get(*name)) {
-                let val = Self::value_from_column(col.as_ref(), &prop_meta.r#type, row)?;
+                let val = crate::storage::value_codec::decode_column_value(
+                    col.as_ref(),
+                    &prop_meta.r#type,
+                    row,
+                    crdt_mode,
+                )?;
                 props.insert((*name).to_string(), val);
             }
         }
@@ -1899,6 +1924,7 @@ impl PropertyManager {
         batch: &RecordBatch,
         row: usize,
         type_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
+        crdt_mode: CrdtDecodeMode,
     ) -> Result<Properties> {
         let mut props = Properties::new();
         if let Some(tp) = type_props {
@@ -1906,7 +1932,12 @@ impl PropertyManager {
                 if let Some(col) = batch.column_by_name(p_name)
                     && !col.is_null(row)
                 {
-                    let val = Self::value_from_column(col.as_ref(), &p_meta.r#type, row)?;
+                    let val = crate::storage::value_codec::decode_column_value(
+                        col.as_ref(),
+                        &p_meta.r#type,
+                        row,
+                        crdt_mode,
+                    )?;
                     props.insert(p_name.clone(), val);
                 }
             }
@@ -2156,8 +2187,13 @@ impl PropertyManager {
                         continue;
                     }
 
-                    let mut current_props =
-                        Self::extract_row_properties(&batch, row, &prop_name_refs, label_props)?;
+                    let mut current_props = Self::extract_row_properties(
+                        &batch,
+                        row,
+                        &prop_name_refs,
+                        label_props,
+                        self.crdt_decode_mode(),
+                    )?;
 
                     // Also extract overflow properties from overflow_json column
                     if let Some(overflow_props) = Self::extract_overflow_properties(&batch, row)? {
@@ -2514,7 +2550,7 @@ impl PropertyManager {
                         val = Some(if col.is_null(row) {
                             Value::Null
                         } else {
-                            Self::value_from_column(col, &meta.r#type, row)?
+                            self.value_from_column_configured(col, &meta.r#type, row)?
                         });
                     }
 
@@ -2581,6 +2617,27 @@ impl PropertyManager {
         )
     }
 
+    /// The store's configured [`CrdtDecodeMode`] for property reads.
+    fn crdt_decode_mode(&self) -> CrdtDecodeMode {
+        self.storage.config.crdt_decode_mode
+    }
+
+    /// Decode an Arrow column value under the store's configured
+    /// [`CrdtDecodeMode`] (`UniConfig::crdt_decode_mode`).
+    pub fn value_from_column_configured(
+        &self,
+        col: &dyn Array,
+        data_type: &DataType,
+        row: usize,
+    ) -> Result<Value> {
+        crate::storage::value_codec::decode_column_value(
+            col,
+            data_type,
+            row,
+            self.storage.config.crdt_decode_mode,
+        )
+    }
+
     /// Merge two `Value`-wrapped CRDT operands.
     ///
     /// Routes through [`uni_crdt::Crdt::merge_via_registry`] using the
@@ -2597,18 +2654,27 @@ impl PropertyManager {
         // Handle the case where values are JSON strings containing CRDT JSON
         // (this happens when values come from Cypher CREATE statements)
         // Parse before checking for null to ensure proper format conversion
+        if a.is_null() && b.is_null() {
+            return Ok(Value::Null);
+        }
         if a.is_null() {
-            return Self::parse_crdt_value(b).map(Value::from);
+            return Self::parse_validated_crdt_value(b);
         }
         if b.is_null() {
-            return Self::parse_crdt_value(a).map(Value::from);
+            return Self::parse_validated_crdt_value(a);
         }
 
         let a_parsed = Self::parse_crdt_value(a)?;
         let b_parsed = Self::parse_crdt_value(b)?;
 
-        let mut crdt_a: Crdt = serde_json::from_value(a_parsed)?;
-        let crdt_b: Crdt = serde_json::from_value(b_parsed)?;
+        // Both operands go through the one validating decoder: this is the
+        // merge-on-write path, so an invalid payload is refused, not merged.
+        let mut crdt_a = uni_crdt::decode(&a_parsed)
+            .map_err(|e| anyhow!("CRDT decode error: {e}"))?
+            .into_inner();
+        let crdt_b = uni_crdt::decode(&b_parsed)
+            .map_err(|e| anyhow!("CRDT decode error: {e}"))?
+            .into_inner();
         // M10 follow-up: route through `merge_via_registry` so a
         // hot-reloaded `CrdtKindProvider` plugin can intercept the
         // merge. With an empty registry (the 3-arg `new()` default)
@@ -2618,6 +2684,17 @@ impl PropertyManager {
             .merge_via_registry(&crdt_b, &self.plugin_registry)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Value::from(serde_json::to_value(crdt_a)?))
+    }
+
+    /// Parse and validate a single CRDT operand, returning it as a `Value`.
+    fn parse_validated_crdt_value(val: &Value) -> Result<Value> {
+        let parsed = Self::parse_crdt_value(val)?;
+        uni_crdt::decode(&parsed).map_err(|e| {
+            let mut shown = parsed.to_string();
+            shown.truncate(120);
+            anyhow!("CRDT decode error: {e} (value: {shown})")
+        })?;
+        Ok(Value::from(parsed))
     }
 
     /// Parse a CRDT value that may be either a JSON object or a JSON string containing JSON.

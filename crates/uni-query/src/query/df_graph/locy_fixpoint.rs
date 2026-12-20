@@ -33,7 +33,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::memory::MemoryStream;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use parking_lot::RwLock;
@@ -50,6 +50,7 @@ use uni_locy::{
     ClassifierRegistry, ModelInvocation, ModelInvocationCache, RuntimeWarning, RuntimeWarningCode,
     SemiringKind,
 };
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
 /// IS-NOT (negation) semantics live in [`super::locy_complement`]; re-exported
@@ -5601,16 +5602,14 @@ impl ExecutionPlan for DerivedScanExec {
                     .collect::<DFResult<Vec<_>>>()?
             }
         };
-        // The batches are already resident, so the rows served are known up
-        // front; nothing is computed, so no elapsed time is recorded.
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
-        baseline.record_output(batches.iter().map(RecordBatch::num_rows).sum());
-        baseline.done();
-        Ok(Box::pin(MemoryStream::try_new(
+        // The batches are already resident; the meter counts the rows as
+        // they are served and the (small) time spent handing them over.
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        Ok(meter.output(Box::pin(MemoryStream::try_new(
             batches,
             Arc::clone(&self.schema),
             None,
-        )?))
+        )?)))
     }
 }
 
@@ -6527,7 +6526,7 @@ impl ExecutionPlan for FixpointExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         // Clone all fields for the async closure
         let rules = self
@@ -6629,11 +6628,10 @@ impl ExecutionPlan for FixpointExec {
             .await
         };
 
-        Ok(Box::pin(FixpointStream {
+        Ok(meter.output(Box::pin(FixpointStream {
             state: FixpointStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.output_schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -6657,7 +6655,6 @@ enum FixpointStreamState {
 struct FixpointStream {
     state: FixpointStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for FixpointStream {
@@ -6665,8 +6662,6 @@ impl Stream for FixpointStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let metrics = this.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             match &mut this.state {
                 FixpointStreamState::Running(fut) => match fut.as_mut().poll(cx) {
@@ -6691,7 +6686,6 @@ impl Stream for FixpointStream {
                     }
                     let batch = batches[*idx].clone();
                     *idx += 1;
-                    this.metrics.record_output(batch.num_rows());
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 FixpointStreamState::Done => return Poll::Ready(None),
@@ -7162,13 +7156,9 @@ mod tests {
         let batch1 = make_batch(&["a"], &[1]);
         let batch2 = make_batch(&["b"], &[2]);
 
-        let metrics = ExecutionPlanMetricsSet::new();
-        let baseline = BaselineMetrics::new(&metrics, 0);
-
         let mut stream = FixpointStream {
             state: FixpointStreamState::Emitting(vec![batch1, batch2], 0),
             schema,
-            metrics: baseline,
         };
 
         let stream = Pin::new(&mut stream);

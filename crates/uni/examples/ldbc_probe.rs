@@ -59,15 +59,20 @@ async fn main() -> anyhow::Result<()> {
                         p.peak_memory_bytes / 1_048_576
                     );
                     let mut sorted = p.runtime_stats.clone();
-                    sorted.sort_by(|a, b| b.time_ms.partial_cmp(&a.time_ms).unwrap());
-                    let sum: f64 = p.runtime_stats.iter().map(|o| o.time_ms).sum();
+                    sorted.sort_by(|a, b| {
+                        b.time_ms
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.time_ms.unwrap_or(0.0))
+                    });
+                    let sum: f64 = p.runtime_stats.iter().filter_map(|o| o.time_ms).sum();
                     println!("  accounted={sum:.1}ms of wall={ms:.1}ms");
                     for o in sorted.iter().take(12) {
                         println!(
                             "    {:<34} {:>9.1}ms rows={:<10} mem={}MB",
                             o.operator,
-                            o.time_ms,
-                            o.actual_rows,
+                            o.time_ms.unwrap_or(f64::NAN),
+                            o.actual_rows
+                                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
                             o.memory_bytes / 1_048_576
                         );
                     }
