@@ -466,6 +466,54 @@ fn check_property_names(
         .map_err(anyhow::Error::new)
 }
 
+/// A value written to a property declared `expected`, in its declared form.
+///
+/// The declared form is the map a flushed CRDT column reads back as: the
+/// validated CRDT serialized through `serde_json`. A CRDT arrives as JSON
+/// text (Cypher writes one as a string literal) or as a map (the Rust and
+/// Python APIs, a value read back); both go through [`uni_crdt::decode`],
+/// which validates the type's invariants. `Null` stays `Null`.
+///
+/// # Errors
+/// [`uni_common::UniError::Constraint`] when `value` is not a CRDT, does not
+/// decode, breaks its type's invariants, or is another CRDT variant.
+pub fn crdt_declared_form(
+    key: &str,
+    expected: &uni_common::core::schema::CrdtType,
+    value: Value,
+) -> Result<Value> {
+    let refuse = |message: String| anyhow::Error::new(uni_common::UniError::Constraint { message });
+    let decoded = match &value {
+        Value::Null => return Ok(Value::Null),
+        Value::String(s) => uni_crdt::decode(s.as_str()),
+        Value::Map(_) => {
+            let json: serde_json::Value = value.clone().into();
+            uni_crdt::decode(&json)
+        }
+        other => {
+            return Err(refuse(format!(
+                "CRDT property '{key}' must be written as a {} value, got {}",
+                expected.type_name(),
+                other.type_name()
+            )));
+        }
+    };
+    let crdt = decoded.map_err(|e| {
+        refuse(format!(
+            "CRDT property '{key}' holds an invalid {} payload: {e}",
+            expected.type_name()
+        ))
+    })?;
+    if crdt.type_name() != expected.type_name() {
+        return Err(refuse(format!(
+            "CRDT property '{key}' must be written as a {} value, got a {}",
+            expected.type_name(),
+            crdt.type_name()
+        )));
+    }
+    Ok(Value::from(serde_json::to_value(&*crdt)?))
+}
+
 /// Output of [`Writer::flush_stream_l1`]: the built (but not yet
 /// published) snapshot manifest and its id. Finalize is responsible
 /// for `save_snapshot` + `set_latest_snapshot` + `cached_manifest`
@@ -1283,6 +1331,9 @@ impl Writer {
         // on `commit_transaction_l0`). Nulling preserves exactly the pre-fix
         // flush outcome for these values, with a loud signal.
         self.sanitize_replayed_vector_dims(&mut l0_guard);
+        // A WAL written before the write path stored CRDTs in their declared
+        // form holds Cypher-written CRDTs as JSON text.
+        self.canonicalize_replayed_crdts(&mut l0_guard);
         // Mirror the recovered edges into the AdjacencyManager overlay
         // (issues #281, #282). `replay_mutations` restores them into
         // the L0 buffer only, and the traversal read path does not read
@@ -1528,6 +1579,59 @@ impl Writer {
     /// version without write-time dimension enforcement and can no longer be
     /// rejected. Live writes never reach this — they fail in the validation and
     /// coercion guards.
+    /// Rewrites each replayed declared CRDT property into its declared form.
+    ///
+    /// The write path stores a CRDT as its validated map
+    /// ([`crdt_declared_form`]); a WAL written before it did holds
+    /// Cypher-written CRDTs as JSON text, which would read back as a string
+    /// until the next flush and hash into a content UID the flushed row never
+    /// matches. A value that does not validate is left as it is: the flush
+    /// quarantines it (`crdt_value_to_msgpack`) and reads report it under the
+    /// configured decode mode. Refusing it here would make the WAL unopenable.
+    fn canonicalize_replayed_crdts(&self, l0_guard: &mut L0Buffer) {
+        let schema = self.schema_manager.schema();
+        let declared_crdts = |owner: &str| {
+            schema.properties.get(owner).into_iter().flat_map(|props| {
+                props.iter().filter_map(|(name, meta)| match &meta.r#type {
+                    uni_common::core::schema::DataType::Crdt(ct) => Some((name.as_str(), ct)),
+                    _ => None,
+                })
+            })
+        };
+        let rewrite = |props: &mut Properties,
+                       name: &str,
+                       ct: &uni_common::core::schema::CrdtType| {
+            let Some(value) = props.get_mut(name) else {
+                return;
+            };
+            match crdt_declared_form(name, ct, value.clone()) {
+                Ok(declared) => *value = declared,
+                Err(e) => log::warn!("WAL replay: leaving CRDT property '{name}' as written: {e}"),
+            }
+        };
+        let L0Buffer {
+            vertex_properties,
+            vertex_labels,
+            edge_properties,
+            edge_types,
+            ..
+        } = l0_guard;
+        for (vid, props) in vertex_properties.iter_mut() {
+            for label in vertex_labels.get(vid).into_iter().flatten() {
+                for (name, ct) in declared_crdts(label) {
+                    rewrite(props, name, ct);
+                }
+            }
+        }
+        for (eid, props) in edge_properties.iter_mut() {
+            if let Some(type_name) = edge_types.get(eid) {
+                for (name, ct) in declared_crdts(type_name) {
+                    rewrite(props, name, ct);
+                }
+            }
+        }
+    }
+
     fn sanitize_replayed_vector_dims(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
 
@@ -3978,37 +4082,41 @@ impl Writer {
         ))
     }
 
-    /// Layer-1 CRDT variant enforcement, shared by the single-vertex and batch
-    /// write paths.
+    /// Rewrites every declared CRDT property of `owners` in `properties` into
+    /// its declared form, refusing an invalid one.
     ///
-    /// Rejects a declared CRDT property written as a parsed CRDT value
-    /// (`Value::Map`) whose variant differs from the schema's declared variant.
-    /// A mismatch would make the commit-time merge silently overwrite instead of
-    /// merge, and the OCC CRDT carve-out (`occ::crdt_carveout_overwrite` /
-    /// `WriteSet::from_l0`) would hide it as a lost update — so it must be caught
-    /// at write time, on *every* write path. `try_as_crdt` is `Map`-gated, so the
-    /// JSON-string (Cypher) form and non-CRDT values pass through untouched: they
-    /// are never carved out and stay conflictable.
-    fn enforce_crdt_variants(
-        props_meta: &std::collections::HashMap<String, uni_common::core::schema::PropertyMeta>,
-        properties: &Properties,
+    /// Shared by every vertex and edge write path; see [`crdt_declared_form`].
+    /// A CRDT written as JSON text (the Cypher form) used to be stored as the
+    /// text, so an unflushed row held a `String` where a flushed one holds
+    /// the CRDT map: a whole-node read changed type across a flush, and the
+    /// content UID the flush hashed from the buffered row never matched the
+    /// row read back.
+    ///
+    /// The variant check matters for the merge: a mismatched variant makes the
+    /// commit-time merge overwrite instead of merge, and the OCC CRDT
+    /// carve-out (`occ::crdt_carveout_overwrite` / `WriteSet::from_l0`) would
+    /// hide that as a lost update.
+    ///
+    /// # Errors
+    /// A declared CRDT property holds an invalid payload, another variant, or
+    /// a value that is not a CRDT.
+    fn canonicalize_crdt_properties<'a>(
+        schema: &uni_common::core::schema::Schema,
+        owners: impl IntoIterator<Item = &'a str>,
+        properties: &mut Properties,
     ) -> Result<()> {
-        for (key, value) in properties {
-            let Some(meta) = props_meta.get(key) else {
+        for owner in owners {
+            let Some(props_meta) = schema.properties.get(owner) else {
                 continue;
             };
-            let uni_common::core::schema::DataType::Crdt(expected) = &meta.r#type else {
-                continue;
-            };
-            if let Some(crdt) = crate::runtime::l0::try_as_crdt(value)
-                && crdt.type_name() != expected.type_name()
-            {
-                return Err(anyhow::Error::new(uni_common::UniError::Constraint {
-                    message: format!(
-                        "CRDT property '{key}' must be written as a {} value",
-                        expected.type_name()
-                    ),
-                }));
+            for (key, meta) in props_meta {
+                let uni_common::core::schema::DataType::Crdt(expected) = &meta.r#type else {
+                    continue;
+                };
+                if let Some(value) = properties.get_mut(key) {
+                    *value =
+                        crdt_declared_form(key, expected, std::mem::replace(value, Value::Null))?;
+                }
             }
         }
         Ok(())
@@ -4068,19 +4176,9 @@ impl Writer {
             return Ok(());
         }
 
-        // Enforce that each declared CRDT property written as a parsed CRDT value
-        // (`Value::Map`) carries its declared variant. A mismatched variant makes
-        // `merge_crdt_properties` overwrite rather than merge at commit, and the
-        // OCC carve-out (`occ::crdt_carveout_overwrite` / `WriteSet::from_l0`)
-        // would hide that as a silent lost update — reject it at the source.
-        //
-        // Only the `Map` form is checked: it is exactly the form the carve-out
-        // applies to (`try_as_crdt` is `Map`-gated). A CRDT written as a JSON
-        // string (the Cypher form) or a non-CRDT value is never carved out — it
-        // stays conflictable — so it poses no carve-out soundness risk and is left
-        // to the existing merge/parse path. This is the declared-property half of
-        // the layered fix; the commit-time check covers undeclared CRDT-shaped values.
-        Self::enforce_crdt_variants(props_meta, properties)?;
+        // The write path put every declared CRDT in its declared form before
+        // this (`canonicalize_crdt_properties`), so `merge_crdt_values` merges
+        // validated values.
 
         let ctx = self.get_query_context(tx_l0).await;
         for key in crdt_keys {
@@ -4242,6 +4340,12 @@ impl Writer {
                 .schema()
                 .apply_property_defaults(labels.iter().map(String::as_str), &mut properties);
         }
+
+        Self::canonicalize_crdt_properties(
+            &self.schema_manager.schema(),
+            labels.iter().map(String::as_str),
+            &mut properties,
+        )?;
 
         if !self.try_defer_embedding(labels, &properties, vid, tx_l0) {
             self.process_embeddings_for_labels(labels, &mut properties)
@@ -4583,6 +4687,18 @@ impl Writer {
                 }
             }
 
+            // Every declared CRDT in its declared form, before anything reads it.
+            {
+                let schema = self.schema_manager.schema();
+                for props in properties_batch.iter_mut() {
+                    Self::canonicalize_crdt_properties(
+                        &schema,
+                        labels.iter().map(String::as_str),
+                        props,
+                    )?;
+                }
+            }
+
             // Batch embedding generation (1 API call per config)
             self.process_embeddings_for_batch(&labels, &mut properties_batch)
                 .await?;
@@ -4611,19 +4727,8 @@ impl Writer {
             };
 
             if has_crdt_fields {
-                // Layer-1 variant enforcement (G3): the batch path must reject a
-                // declared-CRDT variant mismatch exactly as the single-vertex
-                // `prepare_vertex_upsert` does. Without this, a wrong-variant CRDT
-                // written via batch import slips past write-time validation and
-                // the OCC carve-out then masks the overwrite as a lost update.
-                {
-                    let schema = self.schema_manager.schema();
-                    if let Some(props_meta) = schema.properties.get(label.as_str()) {
-                        for props in &properties_batch {
-                            Self::enforce_crdt_variants(props_meta, props)?;
-                        }
-                    }
-                }
+                // Variant enforcement (G3) ran above, with the declared-form
+                // rewrite, on every row (`canonicalize_crdt_properties`).
 
                 // Batch fetch existing CRDT values: collect VIDs that need merging,
                 // then query once via PropertyManager instead of per-vertex lookups.
@@ -5331,6 +5436,15 @@ impl Writer {
             self.schema_manager
                 .schema()
                 .apply_property_defaults([type_name], &mut properties);
+        }
+        {
+            let schema = self.schema_manager.schema();
+            let type_name = edge_type_name
+                .clone()
+                .or_else(|| schema.edge_type_name_by_id(edge_type).map(str::to_string));
+            if let Some(type_name) = type_name.as_deref() {
+                Self::canonicalize_crdt_properties(&schema, [type_name], &mut properties)?;
+            }
         }
         self.prepare_edge_upsert(eid, &mut properties, tx_l0)
             .await?;

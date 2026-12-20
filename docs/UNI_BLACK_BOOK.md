@@ -870,7 +870,20 @@ Where each path stands:
   merge-on-write) refuse an invalid payload for a declared CRDT property with
   `UniError::Constraint`, in both the JSON-text and the map form. #369: an ORSet
   payload with a live dot beyond its version vector, stored, defeated a later
-  remove.
+  remove. They also refuse another CRDT variant (in either form) and a value
+  that is not a CRDT at all, and store the accepted value in its **declared
+  form**: the validated CRDT's map (`writer::crdt_declared_form`, applied by
+  `Writer::canonicalize_crdt_properties` on every vertex and edge write and by
+  the Cypher executor's declared-type coercion). Stored as the JSON text it
+  was written as, an unflushed node read back as a string where a flushed one
+  read as a map (`RETURN n`, `collect`), and the flush hashed the text into the
+  content UID while fork diff/promote hashed the map read back, so promote
+  duplicated CRDT-bearing vertices (`bugs::crdt_declared_form_in_l0`). WAL
+  replay rewrites legacy JSON-text CRDTs the same way
+  (`Writer::canonicalize_replayed_crdts`), leaving an invalid one for the
+  flush to quarantine. Content UIDs (`compute_vertex_uid`, `compute_edge_uid`)
+  render a map's entries in key order (`storage::vertex::uid_value_rendering`);
+  `HashMap` iteration order made two equal maps hash differently.
 - **Read paths** honour `UniConfig::crdt_decode_mode`: `Strict` (default)
   returns a typed error; `Lenient` quarantines (logs, returns the stored value
   unchanged, `NULL` only if the bytes do not parse). Property-manager reads

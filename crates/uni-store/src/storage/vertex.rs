@@ -17,6 +17,54 @@ use uni_common::Properties;
 use uni_common::core::id::{UniId, Vid};
 use uni_common::core::schema::{Schema, is_derived_property_name};
 
+/// The rendering of a property value that content UIDs hash.
+///
+/// `Value`'s `Display`, except that a map's entries come in key order. The
+/// `Display` of a map follows `HashMap` iteration order, which differs between
+/// two equal maps, so a map-valued property (a CRDT, a declared map) hashed
+/// into a different UID each time it was rebuilt: the UID a flush registered
+/// never matched the one fork diff and promote computed from the row read back.
+/// Every value without a map renders exactly as `Display` does, so existing
+/// UIDs of such rows are unchanged.
+pub fn uid_value_rendering(value: &uni_common::Value) -> String {
+    fn render(value: &uni_common::Value, out: &mut String) {
+        use std::fmt::Write as _;
+        match value {
+            uni_common::Value::Map(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_unstable();
+                out.push('{');
+                for (i, key) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(key);
+                    out.push_str(": ");
+                    render(&map[key], out);
+                }
+                out.push('}');
+            }
+            uni_common::Value::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    render(item, out);
+                }
+                out.push(']');
+            }
+            other => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "{other}");
+            }
+        }
+    }
+    let mut out = String::new();
+    render(value, &mut out);
+    out
+}
+
 /// A per-label vertex dataset handle.
 ///
 /// Builds the Arrow record batches for a label's vertex table and derives
@@ -71,7 +119,7 @@ impl VertexDataset {
         for (key, value) in sorted_props {
             hasher.update(key.as_bytes());
             hasher.update(b"=");
-            hasher.update(value.to_string().as_bytes());
+            hasher.update(uid_value_rendering(value).as_bytes());
             hasher.update(b"\x00");
         }
 

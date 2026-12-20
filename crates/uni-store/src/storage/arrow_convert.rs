@@ -2544,7 +2544,7 @@ impl<'a> PropertyExtractor<'a> {
 /// JSON is stored unchanged, so a read reports it under the configured
 /// [`uni_crdt::CrdtDecodeMode`] (a typed error under `Strict`) instead of
 /// reading as `NULL`. Only text that is not JSON at all stores `NULL`, logged.
-pub(crate) fn crdt_value_to_msgpack(val: &Value) -> Option<Vec<u8>> {
+pub fn crdt_value_to_msgpack(val: &Value) -> Option<Vec<u8>> {
     let json: serde_json::Value = match val {
         Value::Null => return None,
         Value::String(s) => match serde_json::from_str(s) {

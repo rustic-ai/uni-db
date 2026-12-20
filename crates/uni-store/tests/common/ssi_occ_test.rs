@@ -538,10 +538,10 @@ async fn write_time_rejects_wrong_crdt_variant() -> Result<()> {
     }
 }
 
-/// Regression guard: a CRDT written in the *string* form (the Cypher
-/// `'{"t":"gc",...}'` representation) is accepted — write-time enforcement only
-/// polices the parsed `Map` form (the carve-out's domain), never the string form
-/// (which is not carved out and stays conflictable).
+/// Regression guard: a CRDT of the declared variant written in the *string*
+/// form (the Cypher `'{"t":"gc",...}'` representation) is accepted. The write
+/// path stores it as its validated map, the same form as a parsed write, and
+/// polices its variant the same way.
 #[tokio::test]
 async fn write_time_accepts_string_form_crdt() -> Result<()> {
     let (writer, _dir) = make_writer_crdt().await?;

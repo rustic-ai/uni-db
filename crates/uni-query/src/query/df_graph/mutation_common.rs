@@ -632,8 +632,11 @@ fn value_column_to_arrow(
     if *arrow_type == DataType::LargeBinary || is_cv_encoded {
         Ok(encode_as_large_binary(values))
     } else if *arrow_type == DataType::Binary {
-        // Binary columns (e.g., CRDT payloads): encode as Binary, not LargeBinary
-        Ok(encode_as_binary(values))
+        // A `Binary` column is a CRDT column (the only declared type stored as
+        // `Binary`), which every reader decodes as CRDT MessagePack. Encoded
+        // with the CypherValue codec instead, a mutation that returned a node
+        // with a CRDT property failed: "CRDT MessagePack decode failed".
+        Ok(encode_as_crdt_binary(values))
     } else {
         // Use arrow_convert for scalar types, falling back to CypherValue encoding
         arrow_convert::values_to_array(values, arrow_type)
@@ -658,9 +661,21 @@ macro_rules! encode_as_cv {
     }};
 }
 
-/// Encode values as CypherValue Binary blobs.
-fn encode_as_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    encode_as_cv!(arrow_array::builder::BinaryBuilder, values)
+/// Encode CRDT values as the MessagePack a CRDT column stores.
+///
+/// Shares the flush's encoder, so a value that fails validation is
+/// quarantined the same way and a read reports it under the configured
+/// decode mode.
+fn encode_as_crdt_binary(values: &[Value]) -> arrow_array::ArrayRef {
+    let mut builder =
+        arrow_array::builder::BinaryBuilder::with_capacity(values.len(), values.len() * 64);
+    for v in values {
+        match uni_store::storage::arrow_convert::crdt_value_to_msgpack(v) {
+            Some(bytes) => builder.append_value(&bytes),
+            None => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
 }
 
 /// Encode values as CypherValue LargeBinary blobs.

@@ -164,7 +164,7 @@ impl MainVertexDataset {
             if let Some(val) = props.get(key) {
                 hasher.update(key.as_bytes());
                 hasher.update(b":");
-                hasher.update(val.to_string().as_bytes());
+                hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
                 hasher.update(b"\0");
             }
         }

@@ -3722,6 +3722,14 @@ impl Executor {
             );
         }
 
+        // A CRDT is stored as its validated map, the form a flushed row reads
+        // back as. Cypher writes one as JSON text; stored as the text, an
+        // unflushed node's whole-node read gave a string a flushed one gave as
+        // a map. An invalid payload or another variant is refused here.
+        if let DataType::Crdt(expected) = dt {
+            return uni_store::runtime::writer::crdt_declared_form(prop_name, expected, val);
+        }
+
         // Dense and multi-vector columns: enforce the declared dimensions here so a
         // wrong-length vector is a clean `TypeError` at write time, rather than being
         // silently nulled by the Arrow converters at flush and detonating as an

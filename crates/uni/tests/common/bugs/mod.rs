@@ -292,3 +292,5 @@ pub mod issues_360_361_optimizer;
 pub mod decorrelation_differential;
 // Expressions that unify a CRDT property with another value (coalesce, CASE, lists, UNION).
 pub mod crdt_type_unification;
+// A declared CRDT property holds its declared form before a flush.
+pub mod crdt_declared_form_in_l0;

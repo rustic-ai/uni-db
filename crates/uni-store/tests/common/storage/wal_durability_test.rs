@@ -1256,6 +1256,88 @@ async fn unique_constraint_survives_wal_recovery() {
     );
 }
 
+/// A WAL that holds a declared CRDT as JSON text replays it in its declared
+/// form, and leaves a payload that fails validation as written.
+///
+/// The write path used to store a Cypher-written CRDT as its JSON text, so
+/// WALs written then hold strings. Replayed unchanged, the recovered vertex
+/// read back as a string until the next flush and hashed into a content UID
+/// its flushed row never matched. An invalid payload is not refused at
+/// replay, which would make the WAL unopenable: the flush quarantines it.
+#[tokio::test]
+async fn replayed_crdt_text_is_restored_in_declared_form() -> Result<()> {
+    use object_store::local::LocalFileSystem;
+    use uni_common::Value;
+    use uni_common::config::UniConfig;
+    use uni_common::core::schema::{CrdtType, DataType, SchemaManager};
+    use uni_store::runtime::writer::Writer;
+    use uni_store::storage::manager::StorageManager;
+
+    const ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",1]]},"vv":{"a":1}}}"#;
+    const INVALID_ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",2]]},"vv":{"a":1}}}"#;
+
+    let config = UniConfig {
+        auto_flush_threshold: usize::MAX,
+        auto_flush_interval: None,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let storage_path = dir.path().join("storage");
+    std::fs::create_dir_all(&storage_path)?;
+    let storage_path = storage_path.to_string_lossy().into_owned();
+    let schema_store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let schema =
+        Arc::new(SchemaManager::load_from_store(schema_store, &Path::from("schema.json")).await?);
+    schema.add_label("Doc")?;
+    schema.add_property("Doc", "tags", DataType::Crdt(CrdtType::ORSet), true)?;
+    schema.save().await?;
+    let storage = Arc::new(
+        StorageManager::new_with_config(&storage_path, schema.clone(), config.clone()).await?,
+    );
+
+    // The records a WAL written before the declared-form rewrite holds.
+    let wal = Arc::new(
+        WriteAheadLog::new(storage.store(), Path::from("wal"))
+            .with_local_root(storage.local_fs_root()),
+    );
+    wal.initialize().await?;
+    for (vid, tags) in [(1, ORSET), (2, INVALID_ORSET)] {
+        wal.append(Mutation::InsertVertex {
+            vid: Vid::new(vid),
+            properties: HashMap::from([("tags".to_string(), Value::String(tags.to_string()))]),
+            labels: vec!["Doc".to_string()],
+            created_at: None,
+            updated_at: None,
+        })?;
+    }
+    wal.flush().await?;
+
+    let writer = Writer::new_with_config(storage, schema, 1, config, Some(wal), None, None).await?;
+    assert_eq!(writer.replay_wal(0).await?, 2);
+    let l0 = writer.l0_manager.get_current();
+    let guard = l0.read();
+    let tags = |vid: u64| {
+        guard
+            .vertex_properties
+            .get(&Vid::new(vid))
+            .and_then(|p| p.get("tags"))
+            .cloned()
+    };
+    let declared = Value::from(serde_json::to_value(uni_crdt::decode(ORSET)?.into_inner())?);
+    assert_eq!(
+        tags(1),
+        Some(declared),
+        "a valid CRDT is replayed as its map"
+    );
+    assert_eq!(
+        tags(2),
+        Some(Value::String(INVALID_ORSET.to_string())),
+        "an invalid CRDT is left for the flush to quarantine"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // Transaction Commit Atomicity Tests (Issue #137)
 // ============================================================================

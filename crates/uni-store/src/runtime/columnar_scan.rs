@@ -475,13 +475,12 @@ pub fn build_property_column_static(
         DataType::Binary => {
             // CRDT binary properties: JSON-decoded CRDTs re-encoded to MessagePack.
             //
-            // The string form has to be parsed as JSON text first. Cypher stores
-            // a CRDT literal verbatim -- `DataType::accepts` passes a
-            // `Value::String` through untouched, and the writer only parses when
-            // a prior value exists to merge with -- so a freshly created,
-            // unflushed CRDT sits in L0 as a string. Handing that to
-            // `from_value` yields `Err` and the column came back null, so the
-            // property was readable after a flush and null before one.
+            // The string form has to be parsed as JSON text first. The write
+            // path stores a CRDT as its validated map (`crdt_declared_form`),
+            // but an invalid one replayed from an older WAL is left as its
+            // JSON text for the flush to quarantine. Handing that to `from_value`
+            // yields `Err` and the column came back null, so the property was
+            // readable after a flush and null before one.
             //
             // The flush-side builder in `storage::arrow_convert` already splits
             // these two cases; this is the same split, kept in step with it.
