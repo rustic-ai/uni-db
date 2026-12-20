@@ -1555,9 +1555,9 @@ already has counts nothing. A `SET`, `REMOVE` or `MERGE` action on an
 existing node is not a node creation. An entity created and changed in one
 statement reports only its final state. `properties_removed` counts explicit
 `REMOVE` / `SET ... = null` (and overwrites) only: the properties of a deleted
-node or relationship are not counted, as in Neo4j. `labels_added` /
-`labels_removed` count per node whose label set actually changes (Neo4j's
-`labelsAdded`). The TCK's side effects are a graph diff taken by its harness,
+node or relationship are not counted. `labels_added` /
+`labels_removed` count per node whose label set actually changes
+(`labelsAdded`). The TCK's side effects are a graph diff taken by its harness,
 not these counters. See [Write Counters](../guides/cypher-querying.md#write-counters).
 
 ### Row

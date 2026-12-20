@@ -419,13 +419,13 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
 **Note:** The `CONTAINS` operator is automatically routed to JSON FTS indexes when the column has an FTS index, enabling BM25-based full-text search with relevance ranking.
 
 **Regex Notes:**
-- `=~` matches the **whole** string, as in Neo4j (Java's `Pattern.matches`):
+- `=~` matches the **whole** string (Java's `Pattern.matches` semantics):
   `'abc' =~ 'b'` is `false` and `'abc' =~ '.*b.*'` is `true`. Write `.*` on
   either side to search inside a string.
 - The end of the pattern is the absolute end of the string: `'abc\n' =~ 'abc'`
   and `'abc\n' =~ 'abc$'` are `false`, also under `(?m)`. Alternation is
   decided over the whole string, so `'ab' =~ 'a|ab'` is `true`.
-- Patterns use Java's `java.util.regex` syntax and defaults, as Neo4j does
+- Patterns use Java's `java.util.regex` syntax and defaults
   (`Pattern.compile(p)` with no flags):
   - `\w`, `\d`, `\s`, `\b` and the POSIX classes (`\p{Lower}`, `\p{Alpha}`, …)
     are ASCII: `'é' =~ '\\w'` is `false`. `(?U)` makes them Unicode.
@@ -467,7 +467,7 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
   - Where Java's matcher itself throws on an input (it can read past the end
     of the string, as `\b{g}` does after a look-ahead that reached the end:
     `'ab' =~ '(?=ab)a\b{g}b'`), the query fails with an error naming the
-    exception, as it does in Neo4j.
+    exception, as a Java matcher would.
 - **Backtrack limit.** The backtracking matcher stops after
   `regex_backtrack_limit` backtracking steps per match (default 10,000,000,
   about 0.1–0.3 s for a refused match) and the query fails with `UniError::RegexBacktrackLimit`
@@ -487,10 +487,8 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
   recursion (`a*`, `(?:ab)*`) and patterns the automaton answers have no
   such limit. A pattern nested more than 2,000 groups deep is rejected with
   Java's "Stack overflow during pattern compilation".
-- **Reference JVM and Unicode version.** The semantics are pinned to Java 21,
-  the minimum JVM the current Neo4j release (2026.09) supports ("Java SE 21
-  and Java SE 25 Platform Specification", [Neo4j Operations Manual, system
-  requirements](https://neo4j.com/docs/operations-manual/current/installation/requirements/)).
+- **Reference JVM and Unicode version.** The semantics are pinned to Java 21
+  and Unicode 15.0.
   Character classes, properties, scripts, blocks, character names, case
   folding, grapheme clusters and canonical equivalence use Java 21's
   Unicode 15.0 data, generated from that JDK, whatever the Rust toolchain:
@@ -632,7 +630,7 @@ sums to `9007199254740993`, not to a rounded float. If the total leaves the
 64-bit integer range, the sum continues as a float rather than wrapping or
 failing — `sum` over `[9223372036854775807, 1]` is `9.223372036854776e18` —
 and stays a float from there. A float among the inputs makes the sum a float.
-This is Neo4j's behaviour; the `+` operator, unlike `sum`, raises an error on
+Sum overflow widens to a float; the `+` operator, unlike `sum`, raises an error on
 integer overflow. The same holds for a window `sum`, and for Locy's FOLD
 `SUM` / `MSUM` and `QUERY ... RETURN sum(...)`.
 
@@ -964,7 +962,7 @@ RETURN p.title, p.year
 
 `tx.execute(...)` returns an `ExecuteResult` whose counters describe what the
 statement changed. openCypher does not specify execution counters; these
-follow Neo4j's query statistics, with the TCK's (entity, key, value) rule for
+match the reference openCypher behaviour (measured), with the TCK's (entity, key, value) rule for
 properties:
 
 | Counter | Counts |
@@ -972,8 +970,8 @@ properties:
 | `nodes_created` / `nodes_deleted` | Nodes created or deleted. A `SET`, `REMOVE` or `MERGE ... ON MATCH` on an existing node creates nothing. |
 | `relationships_created` / `relationships_deleted` | The same for relationships, including those `DETACH DELETE` removes. |
 | `properties_set` | Properties added, or overwritten with a different value. Assigning the value a property already has counts nothing. |
-| `properties_removed` | Properties removed by an explicit `REMOVE` or `SET ... = null`, or overwritten with a different value. The properties of a deleted node or relationship are not counted, as in Neo4j. |
-| `labels_added` / `labels_removed` | Per node whose label set changes, like Neo4j's `labelsAdded` / `labelsRemoved`. Deleting a node does not count its labels. |
+| `properties_removed` | Properties removed by an explicit `REMOVE` or `SET ... = null`, or overwritten with a different value. The properties of a deleted node or relationship are not counted. |
+| `labels_added` / `labels_removed` | Per node whose label set changes (`labelsAdded` / `labelsRemoved`). Deleting a node does not count its labels. |
 
 An entity created and changed in one statement reports only its final state,
 and an entity named twice in one `DELETE` is counted once.
@@ -1824,7 +1822,7 @@ RETURN path
   different search.
 
 **When there is no path.** A mandatory `MATCH` drops a pair that has no path
-between its endpoints, as in openCypher and Neo4j; `OPTIONAL MATCH` keeps the
+between its endpoints, as openCypher specifies; `OPTIONAL MATCH` keeps the
 row with the path `NULL`. This applies to `shortestPath`, `allShortestPaths`
 and the unnamed form `MATCH shortestPath(...)`. A node is its own target only
 through the zero-length path, so `(a)-[*]->(a)` finds nothing and `*0..` finds

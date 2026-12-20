@@ -1615,7 +1615,7 @@ Returned by `tx.execute()`.
 | `.relationships_created` | `int` | Relationships created |
 | `.relationships_deleted` | `int` | Relationships deleted |
 | `.properties_set` | `int` | Properties added, or overwritten with a different value (`+properties`) |
-| `.properties_removed` | `int` | Properties removed by `REMOVE`, set to null, or overwritten; not the properties of a deleted node or relationship (as in Neo4j) |
+| `.properties_removed` | `int` | Properties removed by `REMOVE`, set to null, or overwritten; not the properties of a deleted node or relationship |
 | `.labels_added` | `int` | Labels added, counted per node (see [Write Counters](../guides/cypher-querying.md#write-counters)) |
 | `.labels_removed` | `int` | Labels removed, counted per node |
 | `.metrics` | `dict` | Execution metrics, with the same keys as `QueryMetrics` |

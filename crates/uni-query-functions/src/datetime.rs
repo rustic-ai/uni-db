@@ -2154,7 +2154,7 @@ fn datetime_value_from_local_and_offset(
 /// untouched — a map with no epoch field and no `year` must still be the error it
 /// was.
 ///
-/// `epochSeconds` may be refined by a `nanosecond` field, as Neo4j allows;
+/// `epochSeconds` may be refined by a `nanosecond` field;
 /// `epochMillis` already carries sub-second precision and ignores it. Both are
 /// UTC by definition. Negative values are handled by `chrono`, which floors
 /// rather than truncating toward zero, so `-1` is 1969-12-31T23:59:59.999 rather
@@ -3003,7 +3003,7 @@ impl CypherDuration {
         }
 
         // Time part: use truncating division (towards zero) so each component
-        // independently carries its sign, matching Neo4j's format.
+        // independently carries its sign (`PT-1M-30S`, not `PT-1M30S`).
         let nanos = self.nanos;
         let total_secs = nanos / NANOS_PER_SECOND; // truncates towards zero
         let remaining_nanos = nanos % NANOS_PER_SECOND; // same sign as nanos
@@ -3321,7 +3321,7 @@ fn eval_duration_from_map(map: &HashMap<String, Value>) -> Result<Value> {
     }
 
     // Cascade fractional months to days + remaining nanos.
-    // Neo4j uses average Gregorian month: 2629746 seconds (= 365.2425 * 86400 / 12).
+    // Uses the average Gregorian month: 2629746 seconds (= 365.2425 * 86400 / 12).
     let whole_months = months_f.trunc() as i64;
     let frac_months = months_f.fract();
     let frac_month_seconds = frac_months * 2_629_746.0;

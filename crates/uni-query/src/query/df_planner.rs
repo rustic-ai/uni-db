@@ -307,7 +307,7 @@ fn is_sum_aggregate(expr: &Expr) -> bool {
 
 /// `sum_column`, with NULL replaced by a zero of its type.
 ///
-/// Cypher's `sum` over no non-null value is 0 (Neo4j), like `count`;
+/// Cypher's `sum` over no non-null value is 0, like `count`;
 /// DataFusion's, following SQL, is NULL. A NULL there also spread: `sum(x) +
 /// 1` was NULL and `WHERE sum(x) < 10` dropped the group. The Cypher-value sum
 /// (`CypherSumUdaf`) and the row executor's accumulator already return 0.
@@ -7403,7 +7403,7 @@ impl HybridPhysicalPlanner {
                 // reject the rest. A string column used to be cast to Int64,
                 // so `sum` over '12' answered 12. An integer column went to
                 // DataFusion's `sum`, which wraps: `i64::MAX + 1` summed to
-                // `i64::MIN`. Cypher's (Neo4j's) stays an exact integer and
+                // `i64::MIN`. Cypher's stays an exact integer and
                 // continues as a float past the 64-bit range.
                 "sum" => {
                     let arg = get_arg()?;
@@ -7430,7 +7430,7 @@ impl HybridPhysicalPlanner {
                     }
                 }
                 // Numerically-stable standard-deviation / variance aggregates
-                // (Neo4j naming `stDev`/`stDevP`; openCypher `stdev`/`stdevp`).
+                // (`stDev`/`stDevP` spelling; openCypher `stdev`/`stdevp`).
                 // DataFusion's implementations use Welford's online algorithm,
                 // so they avoid the catastrophic cancellation of the
                 // `sqrt(avg(x*x) - avg(x)^2)` identity for large means. Inputs
@@ -11893,7 +11893,7 @@ type EquivalenceGroupKey = (
 /// group, as openCypher equality requires, but emitting it would replace the
 /// value the query produced. Such a key is returned with a
 /// `_cypher_first_seen` aggregate over `expr`, named `name`, which emits the
-/// first value of the group, as Neo4j does.
+/// first value of the group.
 ///
 /// # Errors
 ///

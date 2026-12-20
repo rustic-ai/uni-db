@@ -41,7 +41,7 @@ pub enum UniError {
     ///
     /// Once any statement returns an error, the transaction is poisoned: it has
     /// possibly half-applied rows in its private buffer, so it is no longer
-    /// committable (Neo4j-style rollback-only semantics). All further statements
+    /// committable (rollback-only semantics). All further statements
     /// and `commit()` are rejected with this error; only `rollback()` (or drop)
     /// succeeds, discarding the partial writes. Start a fresh transaction to
     /// retry.
@@ -134,7 +134,7 @@ pub enum UniError {
     /// run on a backtracking matcher, which can take exponential
     /// time on some inputs. It stops after `limit` steps
     /// (`UniConfig::regex_backtrack_limit`) instead of running away; Java has
-    /// no such limit, so the query fails where Neo4j would keep searching.
+    /// no such limit, so the query fails where a Java matcher would keep searching.
     #[error(
         "Regex backtrack limit of {limit} steps exceeded by pattern '{pattern}'; \
          simplify the pattern or raise UniConfig::regex_backtrack_limit"
@@ -464,8 +464,7 @@ pub enum UniError {
     ///
     /// Raised for reads and writes alike, before any row is written, so a
     /// missing `$x` can no longer be stored as `NULL`. `names` lists the
-    /// parameters by name, without the `$`. openCypher's `ParameterMissing`;
-    /// Neo4j's `Neo.ClientError.Statement.ParameterMissing`.
+    /// parameters by name, without the `$`. openCypher's `ParameterMissing`.
     #[error("{PARAMETER_MISSING_TAG}{}", names.join(", "))]
     ParameterMissing { names: Vec<String> },
 

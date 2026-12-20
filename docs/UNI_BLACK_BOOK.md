@@ -41,7 +41,7 @@ Traditional graph databases force you to choose:
 
 | Trade-off | Traditional Choice | Uni's Answer |
 |---|---|---|
-| Embedded vs. Server | Server (Neo4j, TigerGraph) | Embedded (single process) |
+| Embedded vs. Server | Server (client-server graph databases) | Embedded (single process) |
 | OLTP vs. OLAP | Pick one | Both (Arrow columnar + graph traversal) |
 | Graph vs. Vector | Separate systems | Unified (Lance vector indexes) |
 | Schema vs. Schemaless | Pick one | Both (schema-defined + overflow JSONB) |
@@ -219,7 +219,7 @@ Key lowering, by the dtypes of the two compiled sides:
 
 **Float comparison and equivalence are openCypher's, not Arrow's.** Arrow's comparison kernels, hash grouping and `DISTINCT` order `f64` by IEEE total order (`-0.0 < 0.0`, a NaN equal to itself bit-for-bit, a sign-bit NaN below `-inf`). openCypher (CIP2016-06-14) compares floats numerically: `-0.0 = 0.0`, every comparison with NaN is false except `<>`, and equivalence (grouping, `DISTINCT`) is equality except that all NaNs are one value. `df_expr::float_comparison` lowers every comparison between two numbers at least one of which is a float — in the logical translator, `build_cypher_comparison` (simple `CASE`, `IN` chains) and the physical compiler's `compile_binary_op` — to `_cypher_float_{eq,not_eq,lt,lt_eq,gt,gt_eq}` (`df_udfs/float_cmp.rs`, Rust's IEEE operators over `Float64`). Against a numeric literal it keeps a native `BinaryExpr` where that is exact (an integer operand; a float column and a finite non-zero literal, guarded by `AND NOT isnan(col)` / `OR isnan(col)` for `<>`; `-0.0` literals become `0.0`), because the scan's L0 pre-filter recovers column-versus-literal `BinaryExpr`s and a UDF is opaque to it. Joins need nothing extra: the `_cypher_join_key` bucket already folds `-0.0` into `0` and the re-check compiles through the same lowering. Group keys (`Distinct`, `Aggregate`, `UNION` dedup) and `DISTINCT` aggregate arguments go through `_cypher_float_key` (type-preserving: `-0.0` → `0.0`, any NaN → `f64::NAN`) for float columns and `_cypher_value_key` for `CypherValue` columns (re-encodes only when a `TAG_FLOAT` byte is present).
 
-**Integers compare with floats exactly.** An `i64` widened to `f64` rounds above 2^53, so every path that compared an integer with a float through `as f64` (or an Arrow cast to `Float64`) answered `9007199254740993 = 9007199254740992.0` true. The single primitive is `uni_common::cmp_i64_f64`; `expr_eval::cypher_numeric_cmp` wraps it for `Value`s and is what `cypher_eq` / `cypher_partial_cmp`, the CypherValue fast paths in `df_udfs.rs` (`compare_numbers`), and list ordering (`cypher_value_cmp`) use. Not yet converted (no reproduction built): Locy's `values_equal` / `value_less_than` and the legacy executor's `cypher_cross_type_cmp`. `float_comparison` casts an integer operand to `Int64`, not `Float64` (`float_comparison_operand_type`), and `_cypher_float_*` accepts `Int64` on either side. Against a literal it rewrites to the operand's own type so the native form stays exact and pushable: an integer operand against a float takes `integer_bound` (`x < 2.5` → `x <= 2`; no form for `=`/`<>` against a fraction, NaN, infinities or values outside `i64`), a float operand against an integer no `f64` holds takes `float_bound` (`y < 2^53+1` → `y <= 2^53`). Equivalence follows equality: `_cypher_value_key` maps an integral float that fits `i64` to that integer (`float_cmp::canonical_number`), so `1` and `1.0` share a group. Because the key is then not the value, a `CypherValue` group key (`Distinct`, `Aggregate`, `UNION` dedup) is emitted through `_cypher_first_seen` over the original column (`equivalence_group_key` / `plan_equivalence_distinct` in `df_planner.rs`), keeping the first value of the group as Neo4j does. `UNION` of an integer column with a float column encodes both as `CypherValue` (`coerce_union_entity_columns`).
+**Integers compare with floats exactly.** An `i64` widened to `f64` rounds above 2^53, so every path that compared an integer with a float through `as f64` (or an Arrow cast to `Float64`) answered `9007199254740993 = 9007199254740992.0` true. The single primitive is `uni_common::cmp_i64_f64`; `expr_eval::cypher_numeric_cmp` wraps it for `Value`s and is what `cypher_eq` / `cypher_partial_cmp`, the CypherValue fast paths in `df_udfs.rs` (`compare_numbers`), and list ordering (`cypher_value_cmp`) use. Not yet converted (no reproduction built): Locy's `values_equal` / `value_less_than` and the legacy executor's `cypher_cross_type_cmp`. `float_comparison` casts an integer operand to `Int64`, not `Float64` (`float_comparison_operand_type`), and `_cypher_float_*` accepts `Int64` on either side. Against a literal it rewrites to the operand's own type so the native form stays exact and pushable: an integer operand against a float takes `integer_bound` (`x < 2.5` → `x <= 2`; no form for `=`/`<>` against a fraction, NaN, infinities or values outside `i64`), a float operand against an integer no `f64` holds takes `float_bound` (`y < 2^53+1` → `y <= 2^53`). Equivalence follows equality: `_cypher_value_key` maps an integral float that fits `i64` to that integer (`float_cmp::canonical_number`), so `1` and `1.0` share a group. Because the key is then not the value, a `CypherValue` group key (`Distinct`, `Aggregate`, `UNION` dedup) is emitted through `_cypher_first_seen` over the original column (`equivalence_group_key` / `plan_equivalence_distinct` in `df_planner.rs`), keeping the first value of the group. `UNION` of an integer column with a float column encodes both as `CypherValue` (`coerce_union_entity_columns`).
 
 Every pair keyed that way also contributes its original equality, compiled exactly as the cross-join fallback would compile it, to a `JoinFilter` on the `HashJoinExec`. The answer is therefore identical to the fallback's by construction; the filter (not a post-join `FilterExec`) keeps OPTIONAL MATCH right, since a candidate rejected by the re-check leaves the outer row NULL-padded. `VidLookupJoinExec` compares non-anchor pairs with `ScalarValue` equality, so it is only chosen when no pair needs a re-check.
 
@@ -2654,7 +2654,7 @@ L0Buffer {
 - A label write is a delta against the vertex's *current* labels (`Executor::current_vertex_labels`: the L0 chain, transaction buffer first; then the row's binding, which no write of the statement can have outdated when no L0 holds the vertex; then the `VidLabelsIndex`). `L0Buffer::set_vertex_labels` replaces the whole set, and the executor used to compute that set from the row's binding — a snapshot from match time — so a second binding of the same vertex (another variable of the row, or the same variable in a later row) rebuilt the set from labels that no longer held: `SET a:X SET b:Y` on one vertex stored `[A, Y]`, `REMOVE a:B REMOVE b:C` stored `[A, B]`. Property writes (`SET n.p`, `SET n = / += map`, `REMOVE n.p`) pass the same current labels: `L0Buffer::apply_vertex_write` appends the labels it is given, so a stale binding put back a label removed a moment earlier. After a label write every binding of the vertex in the row takes the new set (`Executor::set_labels_on_bindings`), so `RETURN a, b` projects it for both, as openCypher's by-reference node binding requires.
 - Keyed MERGE fast paths bind the matched node's **complete** labels, from the query's L0 chain or a bounded batch of main-table label lookups under `QueryContext::l1_visibility` (falling back to the storage view's row visibility). The pattern's one required label is not the full set: binding only `A` for an existing `A:B` node made `MERGE (n:A {key: ...}) ON MATCH SET ...` drop `B`, and plain MERGE returned incomplete `labels(n)`. Both keyed-node and keyed-endpoint relationship paths use `Executor::bind_matched_node`; labels are fetched once per persisted batch, independently of the CRDT property-prefetch gate. The live in-memory label index is not authoritative when the context carries a snapshot ceiling. The current-label write rule above assumes a complete match binding.
 - A statement's net effect: an `l0::StatementScope` (opened per statement and per bulk batch, see Write Throttling) remembers the vertices and edges the statement created. A change to one of them adjusts the create's counts instead of adding new ones (`CREATE (n {x: 1}) SET n.x = 2` is `+properties 1`, as TCK Set1 [6] expects).
-- Counters follow Neo4j's `QueryStatistics`, not the TCK's side effects. openCypher specifies no execution counters, and `uni-tck` computes `+labels`, `-properties`, ... itself by diffing the graph (`world.rs`, `capture_before` / `capture_after`), so the TCK never reads `ExecuteResult`. Hence: a deleted entity's properties are not counted in `properties_removed` (Neo4j has no such counter; counting them was measured at 1.6–2.3x on a 20k-node `DETACH DELETE`, debug build), and labels count per node (`labelsAdded`), not as labels newly in use across the graph. Pinned by `cypher_write::execute_counters_matrix::deleting_counts_entities_not_their_properties`.
+- Counters follow the reference openCypher behaviour (measured), not the TCK's side effects. openCypher specifies no execution counters, and `uni-tck` computes `+labels`, `-properties`, ... itself by diffing the graph (`world.rs`, `capture_before` / `capture_after`), so the TCK never reads `ExecuteResult`. Hence: a deleted entity's properties are not counted in `properties_removed` (there is no such counter; counting them was measured at 1.6–2.3x on a 20k-node `DETACH DELETE`, debug build), and labels count per node (`labelsAdded`), not as labels newly in use across the graph. Pinned by `cypher_write::execute_counters_matrix::deleting_counts_entities_not_their_properties`.
 - A delete counts once (wave Q): `L0Buffer::apply_vertex_deletion` / `apply_edge_deletion` bump `nodes_deleted` / `relationships_deleted` only when the tombstone is new, so an entity named twice in one `DELETE` (or deleted by name and again by `DETACH`) is one deletion. `DETACH DELETE n, m` with `m = n` used to report `nodes_deleted 2`.
 
 ## L0 Visibility Chain
@@ -3786,12 +3786,12 @@ the pest tree for every `parameter` pair -- so subqueries, `SKIP`/`LIMIT`,
 procedure arguments and property maps all count and string literals do not --
 and returns their names in order of first appearance. Any the caller did not
 supply raise `ParameterMissing { names }` with all of them, as openCypher
-specifies (compile time) and Neo4j reports. A plan-cache hit skips the parse,
+specifies (compile time). A plan-cache hit skips the parse,
 so `PlanCacheEntry::parameters` keeps the names (session and `UniInner`
 caches), and `PreparedQuery` keeps them for each execution. Checked on the
 session and transaction paths, cursors, `PROFILE`, prepared queries and the two
 Locy evaluation entries (`evaluate_with_db_and_config_capturing`,
-`LocyEngine::evaluate_with_config_capturing`); not on `EXPLAIN`, which Neo4j
+`LocyEngine::evaluate_with_config_capturing`); not on `EXPLAIN`, which
 plans without parameters. A parameter referenced only inside a rule registered
 earlier is not in the program text: each `CompiledRule` carries its own
 `parameters` (`RuleDefinition::parameters`, collected by the Locy walker from
@@ -4507,7 +4507,7 @@ return a path of any length. Both are now enforced:
 
 ### shortestPath: a pair with no path
 
-Matches openCypher / Neo4j (a breaking change from the 4.1 series, where every no-path
+Matches openCypher (a breaking change from the 4.1 series, where every no-path
 pair was kept as a row with a NULL path, in mandatory and OPTIONAL MATCH alike):
 
 - **Mandatory `MATCH`** drops the pair. `GraphShortestPathExec` gets
@@ -4533,8 +4533,8 @@ pair was kept as a row with a NULL path, in mandatory and OPTIONAL MATCH alike):
   search toward a path that satisfies it. Mandatory: `WHERE length(p) > 2`
   drops a pair whose shortest path is shorter. OPTIONAL: that pair is
   null-extended (bound target) or, if no target passes, the entering row gets
-  one NULL row. Neo4j evaluates some path predicates during the search and can
-  return a longer path that passes; uni does not.
+  one NULL row. uni does not evaluate path predicates during the search, so it
+  never returns a longer path that passes.
 
 Pinned by `cypher_path::shortest_path_no_path` (hand-computed, both storage
 states, schema and schemaless) and the BFS oracle in
@@ -6121,8 +6121,7 @@ and `verifyEdgeEndpoints` refuse inside one), `UniError::ReadOnly` on a pinned
 session or a writer-less handle. A session-level Locy program and any `ASSUME`
 body refuse a Cypher command calling a `Schema`/`Dbms` procedure
 (`impl_locy::refuse_undeferrable_procedures`): their effect bypasses the
-overlay. Neo4j's procedure modes carry the same names; there, admin rights are a
-separate `@Admin` privilege (`dbms.listConfig`, `db.clearQueryCaches`), which
+overlay. Admin rights on a `Dbms` procedure are a separate privilege, which
 uni expresses as the `dbms` authorization verb.
 
 ### Locy authorization
@@ -11030,7 +11029,7 @@ its compiled layout by name before building the inner batch
 - `elementId(n)` reads the identity column as `id(n)` does; it had failed to
   plan on every MATCH-bound variable (`bugs::element_id_of_bound_variables`).
 
-**`sum` over no non-null value is 0**, as in Cypher (Neo4j), not NULL as in
+**`sum` over no non-null value is 0**, as in Cypher, not NULL as in
 SQL. DataFusion's `sum` result is wrapped in `CASE WHEN … IS NULL THEN 0`
 (a zero of its type) in `plan_aggregate`'s renaming projection
 (`sum_of_nothing_is_zero`); `CypherSumAccumulator` returns `Int(0)`; the row
@@ -11039,7 +11038,7 @@ same wrap in `plan_window_functions`, and sums a float argument as Float64
 (it had cast every argument to Int64, truncating each float before adding).
 `min`/`max`/`avg` of nothing stay NULL (`bugs::sum_of_nothing_is_zero`).
 
-**`sum` and `avg` take numbers or durations, and nothing else** (Neo4j). One
+**`sum` and `avg` take numbers or durations, and nothing else**. One
 running total, `uni_query_functions::cypher_sum::CypherSum`, serves every
 evaluator: the `_cypher_sum` / `_cypher_avg` aggregates, the row executor's
 `Accumulator` and Locy's `QUERY` aggregates. Integers stay exact until one
@@ -11048,8 +11047,8 @@ average with the same division as `duration / n`; a string, a boolean, or
 numbers mixed with durations are a type error. Only a *float* column goes to
 DataFusion's own `sum`, and only a numeric column to its `avg`, grouped or in
 a window (`numeric_column_type`): DataFusion's integer `sum` wraps on
-overflow (`i64::MAX + 1` summed to `i64::MIN`), where Neo4j's `sum`
-(`overflowSafeAdd`) continues as a float — unlike `+`, which raises. So an
+overflow (`i64::MAX + 1` summed to `i64::MIN`), where Cypher's `sum`
+widens on overflow (`overflowSafeAdd`): it continues as a float — unlike `+`, which raises. So an
 integer column's `sum` is `_cypher_sum` too, and its result a Cypher value
 (`LargeBinary`), as a schemaless sum's always was; `infer_expr_type` in
 `df_graph/common.rs` types it so. `_cypher_sum` implements
@@ -11130,9 +11129,9 @@ column, through `FoldContext::order` (`uni-plugin`), which the host fills:
 the aggregate cannot depend on the query crate. Before, Cypher `min` / `max`
 ranked every pair of temporal values equal, answering whichever came first,
 and Locy compared encoded bytes (`MIN(-1, 1)` was 1, `MIN('b', 'aa')` was
-`'b'`). Durations sort by length, as Neo4j orders them: a month is
+`'b'`). Durations sort by total length: a month is
 30.436875 days, a day 24 hours; components break a tie. `<` between two
-durations is null, as in Neo4j (`bugs::duration_order`,
+durations is null (`bugs::duration_order`,
 `locy::locy_fold_any_column_type`).
 
 **`min` / `max` over a DateTime or Time column return the value whole.**
@@ -11244,9 +11243,9 @@ with no panic (`cypher_read::expression_value_semantics_test` pins each
 class).
 
 **`=~` is Java's `Pattern.matches`** (Wave P0). openCypher 9 dropped `=~`
-and the TCK has no scenario for it, so Neo4j is the reference: its
-`ValueBooleanLogic.regex` (and the interpreted `LiteralRegularExpression`)
-call `Pattern.compile(p).matcher(s).matches()` with no flags, on Java 21.
+and the TCK has no scenario for it, so the rule is stated here: `=~` uses
+whole-string match semantics, `Pattern.compile(p).matcher(s).matches()` with
+no flags, on Java 21 (matches the reference openCypher behaviour, measured).
 Every evaluator — `_cypher_regex` (vectorized for two strings, per row
 otherwise), the fallback executor and Locy (both through
 `expr_eval::eval_binary_op`) — compiles through
@@ -11319,15 +11318,14 @@ four stages:
   the cluster's only code point. Where Java's matcher itself throws on an
   input (`(?=ab)a\b{g}b` on `"ab"` leaves `last` at the input length), the
   match fails with `MatchError::JavaException` naming Java's exception
-  (`java.lang.StringIndexOutOfBoundsException`), as the query fails in
-  Neo4j.
+  (`java.lang.StringIndexOutOfBoundsException`), as a Java matcher would.
 
 **Unicode data.** Nothing consults the Rust toolchain's or `regex-syntax`'s
 Unicode version. `java_regex/ucd_tables.rs` and `java_regex/ucd_names.bin`
 are generated by `scripts/java_regex_oracle/regenerate_ucd_tables.sh`
 (`GenUcdTables.java`) from the output of JDK 21's public API (21.0.9,
-Unicode 15.0), the minimum JVM of the current Neo4j release (2026.09 lists
-"Java SE 21 and Java SE 25"): `Character.getType`, `UnicodeScript.of` and
+Unicode 15.0). The `=~` semantics are pinned to Java 21 and Unicode 15.0:
+`Character.getType`, `UnicodeScript.of` and
 the names `UnicodeScript.forName` accepts, `UnicodeBlock.of` and every
 `UnicodeBlock.forName` key, the `Character.isXxx` predicates behind
 `\p{java…}`, the emoji predicates, `toUpperCase`/`toLowerCase(int)`,

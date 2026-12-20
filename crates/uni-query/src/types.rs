@@ -523,9 +523,9 @@ impl QueryMetrics {
 /// different value in both, and assigning the value it already has in
 /// neither. An entity created and changed by the same statement reports
 /// only its final state. The properties of a deleted node or relationship
-/// are not counted as removed, as in Neo4j's query statistics. Labels count
+/// are not counted as removed. Labels count
 /// per node they are added to or removed from, and only when the node's
-/// label set changes (Neo4j's `labelsAdded` / `labelsRemoved`). The TCK's
+/// label set changes (`labelsAdded` / `labelsRemoved`). The TCK's
 /// side effects are a graph diff taken by its harness, not these counters.
 #[derive(Debug)]
 pub struct ExecuteResult {

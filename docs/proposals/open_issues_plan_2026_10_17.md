@@ -874,9 +874,9 @@ oracle, and run both Cypher TCK modes.
   go red.
 - **Suites.** uni-query + functions 1176/1176, uni-db filtered 2013/2013, TCK
   both modes 0 failed.
-- **Decided 2026-10-17: drop, as Neo4j does (breaking). BUILT, uncommitted.** Mandatory MATCH drops no-path / NULL-endpoint / `a=b` under `*1..` pairs; OPTIONAL null-extends per entering row (fixed: an entering row with no candidate target was silently dropped, and duplicate entering rows merged); unnamed `MATCH shortestPath(...)` now plans. Tests `cypher_path/shortest_path_no_path.rs` (26 queries × 4), 5 reverts red; release note `docs/release_notes/RELEASE_NOTES_UNRELEASED.md` (version TBD). Was: A mandatory `MATCH p = shortestPath(...)` keeps no-path
+- **Decided 2026-10-17: drop, as the reference implementation does (breaking). BUILT, uncommitted.** Mandatory MATCH drops no-path / NULL-endpoint / `a=b` under `*1..` pairs; OPTIONAL null-extends per entering row (fixed: an entering row with no candidate target was silently dropped, and duplicate entering rows merged); unnamed `MATCH shortestPath(...)` now plans. Tests `cypher_path/shortest_path_no_path.rs` (26 queries × 4), 5 reverts red; release note `docs/release_notes/RELEASE_NOTES_UNRELEASED.md` (version TBD). Was: A mandatory `MATCH p = shortestPath(...)` keeps no-path
   pairs as NULL rows. This is documented in the Black Book and pinned by tests;
-  Neo4j drops them.
+  the reference implementation drops them.
 - **Open.**
   - ~~The batched Apply path still uses parameter imports.~~ Done (wave B):
     the batched path was unreachable and is removed; empty input now yields
@@ -1293,7 +1293,7 @@ approval.
 - **Fixed loud errors.** A map naming a variable bound later in the same
   pattern, and a shortestPath target map.
 - **Refused with a clear error.** Non-constant shortestPath edge maps
-  (Neo4j accepts these) and non-constant multi-step QPP inner maps.
+  (the reference implementation accepts these) and non-constant multi-step QPP inner maps.
 - **Design.** One definition of a walk-constant value; other entries become an
   `all(e IN step WHERE …)` residual, which nulls rather than drops under
   OPTIONAL.
@@ -1650,8 +1650,8 @@ approval.
   - clippy `-D warnings` is clean on my code. uni-query is blocked only by
     another agent's doc-comment lint at `expr_compiler.rs:1593`.
 - **Open, not taken:**
-  - `=~` is a partial match (`'ab' =~ 'b'` is true). Neo4j matches the whole
-    string. Both Cypher paths and Locy agree on partial, so this is a
+  - `=~` is a partial match (`'ab' =~ 'b'` is true). The reference implementation matches the whole
+    string (Java `Pattern.matches` semantics). Both Cypher paths and Locy agree on partial, so this is a
     decision for the user.
   - `'2020-01-02' + duration('P1D')` still does date arithmetic on the row
     path for legacy string-encoded temporals; the literal path concatenates.
@@ -1907,7 +1907,7 @@ approval.
   planner dropped the clause (a declared WRITE procedure made 0 markers).
   - A void procedure now plans as `Apply` and runs once per row.
   - A procedure with results needs `YIELD` inside a query (openCypher and
-    Neo4j). This is a new `SyntaxError`; before, the call was silently
+    the reference implementation). This is a new `SyntaxError`; before, the call was silently
     skipped.
   - Found on the way:
     - Sub-plans were built without the transaction's writer, so a per-row
@@ -2112,7 +2112,7 @@ non-linear scans, provenance by name, positive ABDUCE): uncommitted.**
   - Storage pushdown was already type-exact (`index_operand_fits_column`,
     `indexed_range_filter`).
 - **Item 2: `1` and `1.0` as one value. Reproduced; fixed.**
-  - Neo4j keeps the first value seen (`Distinct` emits the original row, and
+  - The reference implementation keeps the first value seen (`Distinct` emits the original row, and
     `IntegralValue`/`FloatingPointValue` hash and compare numerically). The TCK
     does not pin it.
   - `_cypher_value_key` now folds an integral float that fits `i64` to that
@@ -2309,7 +2309,7 @@ non-linear scans, provenance by name, positive ABDUCE): uncommitted.**
   - The openCypher TCK (`List11`) has no null case. It requires
     `InvalidArgumentType` only for non-integer types and `NumberOutOfRange`
     for step 0.
-  - The Neo4j Cypher Manual's `range()` section says nothing about null.
+  - The reference Cypher manual's `range()` section says nothing about null.
     Its signature types every argument `INTEGER`.
   - The current error (`InvalidArgumentType … must be an integer`) deviates
     from neither. Returning null instead would follow the general
@@ -2787,10 +2787,10 @@ fallback executor, DISTINCT aggregates). Done, uncommitted.**
   so it is rounded once). A non-number percentile is now an error on both
   paths; it was read as `0`.
   - TCK `Aggregation6` expects only float inputs, so it did not see this. The
-    index rule is unchanged and both paths share it. Neo4j's implementation
+    index rule is unchanged and both paths share it. The reference implementation
     is believed to use nearest rank, which would give `2` for
     `percentileDisc([1,2,3,4], 0.5)` where this gives `3`. That was not checked
-    against Neo4j; it is a design question, left open.
+    against the reference implementation; it is a design question, left open.
   - `bugs::numeric_functions_take_numbers` expected `Float(4.0)` for
     `percentileDisc` over `[-2.5, 4]`. It now expects the input, `Int(4)`.
 - **Found while testing item 2: cross-label property type leak. Reproduced;
@@ -2874,7 +2874,7 @@ fallback executor, DISTINCT aggregates). Done, uncommitted.**
 - **Open.** An undirected unbounded range with `min >= 2` (`-[:R*2..]-`) keeps
   the exponential per-depth search wherever an endpoint is nearer than `min`.
   Other open items: `infer_expr_type` above; the percentile index rule
-  (unverified against Neo4j);
+  (unverified against the reference implementation);
   a named but unused relationship variable (`-[r:R*]-`) still forces
   `StepVariable` enumeration.
 
@@ -3382,8 +3382,9 @@ uncommitted.**
 
 ### regex — `=~` is a full match (Java `Pattern.matches`)
 
-- Decision: `=~` matches the whole string, as in Neo4j. openCypher 9 dropped
-  `=~` and the TCK has no scenario for it, so Neo4j is the reference.
+- Decision: `=~` matches the whole string (Java `Pattern.matches` semantics). openCypher 9 dropped
+  `=~` and the TCK has no scenario for it, so the reference implementation's
+  measured behaviour decides.
 - Before: every evaluator was a find-anywhere match (`'abc' =~ 'b'` was true):
   the per-row evaluator used `Regex::is_match`, and two string operands were
   lowered to DataFusion's `regexp_match` (logical) or `~` (physical).
@@ -3750,7 +3751,7 @@ uncommitted.**
   | `gen_cases.py`, `anchors` profile | 100,000 |
   | Prototype case files | 232,148 |
 
-  Every disagreement is a documented rejection. Neo4j runs Java 21
+  Every disagreement is a documented rejection. The reference implementation runs Java 21
   (Unicode 15.0), the oracle runs JDK 25 (Unicode 16.0), and case mappings
   use Unicode 17.0.
 - **Throughput.** 1M strings, release build, before and after:
@@ -3965,9 +3966,8 @@ uncommitted.**
 
 ### WP4: Java regex (R1–R4)
 
-- **R1, Unicode version.** Neo4j 2026.09 (current) requires "Java SE 21 and
-  Java SE 25 Platform Specification"
-  (https://neo4j.com/docs/operations-manual/current/installation/requirements/),
+- **R1, Unicode version.** The current reference implementation release requires
+  Java SE 21 or 25 (per its published installation requirements),
   so the minimum, Java 21 (Unicode 15.0), is the pin.
   - `java_regex/ucd_tables.rs` is generated from Temurin 21.0.9 by
     `scripts/java_regex_oracle/regenerate_ucd_tables.sh`
@@ -4173,7 +4173,7 @@ uncommitted.**
 
 ### WP2 — write path: counters, VEC, COPY in a transaction, vertex partial path, throttle, endpoints
 
-- **CNT — `ExecuteResult` counters.** Repro (df777cb3e, `cypher_write::execute_counters_matrix`, 25 statements × {schema, schemaless} × {`execute`, `execute_with`} and over stored rows): `SET n.v = 7` reported `+nodes 1 +labels 1 +properties 3`, `MERGE … ON CREATE SET` `+nodes 2`, `REMOVE n.k` `+nodes 1 +labels 2`, `SET n:L` / `REMOVE n:L` nothing. Root cause: every row rewrite went through the create path (`L0Buffer::insert_vertex_with_labels` / `insert_edge` count a create), and the label writes counted nothing. Fix: create vs update split (`Writer` / `L0Buffer::update_vertex_with_labels`, `update_edge`); the executor records property effects from the old row it already holds (`Writer::record_property_effects`) with the TCK triple rule (add `+1`, remove `-1`, different value both, same value nothing), label effects where it writes the label set, and an entity created in the same statement reports its net state (`StatementScope` remembers what the statement created). New `ExecuteResult::properties_removed` (Python too). Deliberate differences from the TCK's graph-diff metric: `labels` counts per node (Neo4j's `labelsAdded`), not distinct labels in the graph; properties of deleted entities are not counted. Files: `l0.rs`, `writer.rs`, `write.rs`, `types.rs`, `transaction.rs`, `impl_query.rs` (scope), bindings.
+- **CNT — `ExecuteResult` counters.** Repro (df777cb3e, `cypher_write::execute_counters_matrix`, 25 statements × {schema, schemaless} × {`execute`, `execute_with`} and over stored rows): `SET n.v = 7` reported `+nodes 1 +labels 1 +properties 3`, `MERGE … ON CREATE SET` `+nodes 2`, `REMOVE n.k` `+nodes 1 +labels 2`, `SET n:L` / `REMOVE n:L` nothing. Root cause: every row rewrite went through the create path (`L0Buffer::insert_vertex_with_labels` / `insert_edge` count a create), and the label writes counted nothing. Fix: create vs update split (`Writer` / `L0Buffer::update_vertex_with_labels`, `update_edge`); the executor records property effects from the old row it already holds (`Writer::record_property_effects`) with the TCK triple rule (add `+1`, remove `-1`, different value both, same value nothing), label effects where it writes the label set, and an entity created in the same statement reports its net state (`StatementScope` remembers what the statement created). New `ExecuteResult::properties_removed` (Python too). Deliberate differences from the TCK's graph-diff metric: `labels` counts per node (the reference implementation's `labelsAdded`), not distinct labels in the graph; properties of deleted entities are not counted. Files: `l0.rs`, `writer.rs`, `write.rs`, `types.rs`, `transaction.rs`, `impl_query.rs` (scope), bindings.
 - **VEC — declared values in L0.** Repro (`cypher_write::declared_value_coercion_l0`): before a flush `RETURN n` / `properties(n)` gave `e: List[Int]`, `f: Int(1)`; after, `Vector` / `Float`. `n.e[0]` failed "cannot index into Vector". Root cause: `coerce_and_validate_property_value` returned the value unchanged once `accepts()` held. Fix: `to_declared_form` (Int→Float for float columns, numeric List→Vector for `VECTOR` and per token for multi-vector columns); `index` UDF indexes `Value::Vector`. Files: `write.rs`, `df_udfs.rs`. Open: the row evaluator's `Expr::ArrayIndex` in `executor/read.rs` (WP1's file) has no `Vector` arm; `SET x.y = n.e[0]` there still fails. Slicing (`n.e[0..1]`) not covered.
 - **f — COPY FROM in a transaction.** Repro (`cypher_write::copy_from_transaction`): the tx saw 0 of 2 rows, another session saw 2 before commit, 2 rows on disk before commit, 2 after rollback. Fix: `execute_copy_from` writes through `transaction_l0_override`; `flush_to_l1` only without a transaction. Over-limit import fails with the transaction memory error (test with 4 KiB limit). File: `copy.rs`.
 - **VPK — vertex partial path.** Evidence first, on unmodified df777cb3e store code (`cypher_write::partial_lance_vertex_state`, the edge A–D scenarios against vertices): Cypher arms (flag off/on × primary/fork) 4/4 pass — the path is unreachable from a transaction. Writer arms with the flag on: A (full-row REMOVE then partial SET in one window) → `p`, `x` resurrected after the flush; B (partial SET over a flushed row that dropped `p`) → `p` resurrected after compaction; C (create + partial SET in one window) → vertex absent after the flush; shape guard → 1 row (MergeInsert). Removed: `vertex_partial_keys`, the L0 partial inserts, the flush's per-label partial batch, `VertexDataset::build_partial_record_batch` / `merge_insert_batch`, the partial validator, `touched_needs_full_read`, `has_partial_vertex_keys` and its storage-underneath read. `insert_vertex_partial[_full]` stay as full-row updates (`insert_vertex_partial` now merges over the row read with the transaction's context, not storage only). `uni_partial_writes_total` is no longer emitted; `partial_lance_writes` is inert. After: 8/8.
@@ -4233,7 +4233,7 @@ uncommitted.**
 
 - **Claim** (automated security review, unverified): `uni.admin.snapshot.restore` / `verifyEdgeEndpoints` (and possibly other `uni.admin.*`) pass the read-only oracle and are authorized as `read`. **Confirmed, and wider.** The executor built-ins (`uni.admin.*`, `uni.schema.create*`/`drop*`) are dispatched by name in `Executor::execute_procedure`, not registered; `validate_read_only_with`'s predicate asked only the plugin registry, so every built-in was a read.
 - **Measured before** (`bugs::admin_procedure_read_only`, 7 tests, all red; log `sec_admin_ro/repro_before_final.log`): `session.query`, `query_with().fetch_all()` and session `prepare()` ran `compact`, `snapshot.create`, `snapshot.restore` (rewound the store), `verifyEdgeEndpoints`, `createLabel`, `dropLabel`; a pinned session and a `.read_only()` handle ran `compact` and the DDL procedures and wrote the on-disk catalog (`Person` dropped, `Probe` created; `snapshot.*`/`verify` failed there only on the missing writer); `… VERSION AS OF` ran `compact`, `createLabel`, `dropLabel`; `session.locy` ran `compact`, `snapshot.create` and the DDL procedures for real; an `AuthzPolicy` saw `read` from `session.query`, `session.run`, `tx.query` (`write` from `tx.execute`). Separately, session `prepare()` used the registry-blind `validate_read_only`, so a declared `WRITE` procedure prepared and wrote a node.
-- **Fix.** One table, `uni_query::BUILTIN_PROCEDURE_MODES` (`Dbms`: compact, snapshot.create/restore, verifyEdgeEndpoints; `Schema`: the 8 DDL procedures; `Read`: compactionStatus, snapshot.list). `validate_read_only_with` consults it before the predicate (covers `validate_read_only`, time travel, prepared, pinned, read-only handle). Dispatch reaches built-in arms only for a classified name (unclassified = not callable); a unit test scans the dispatch `match` both ways. `strongest_procedure_mode` / `is_admin_statement` (uni-query) feed `transaction::statement_verb` (`dbms`/`schema`, else `classify_verb`) used by `tx.query`/`execute`/`prepare`/builders, and `Session::run`, which runs an admin statement outside any transaction (`run_admin_statement`, `dbms` verb, `ReadOnly` when pinned or writer-less) and DDL in an auto-commit tx (`schema`). Session prepared queries get `Session::procedure_is_write`. Session-level Locy programs and ASSUME bodies refuse `Schema`/`Dbms` procedures (`refuse_undeferrable_procedures`). Python `Session.run` / `AsyncSession.run` + stubs (no Cypher route to `restore`/`verify` remained otherwise). Neo4j check: its modes are `READ/WRITE/SCHEMA/DBMS` and `DBMS` procedures (`dbms.info`, `tx.getMetaData`) *do* run in read transactions there; admin rights are the separate `@Admin` privilege, and restore is not a procedure at all. uni's own contract already refused registered `Dbms` procedures in `Session::query` (`procedure_is_write` = mode ≠ `Read`), so the built-ins now follow uni's rule, with `dbms` as the privilege verb. Files: `uni-query` `lib.rs`, `query/executor/procedure.rs`; `uni` `api/{session,transaction,prepared,impl_locy}.rs`; `bindings/uni-db` `src/{builders,async_api}.rs`, `uni_db/__init__.pyi`. 29 existing test call sites moved from `session.query` to `session.run` (+2 via a variable); Python throttle test likewise.
+- **Fix.** One table, `uni_query::BUILTIN_PROCEDURE_MODES` (`Dbms`: compact, snapshot.create/restore, verifyEdgeEndpoints; `Schema`: the 8 DDL procedures; `Read`: compactionStatus, snapshot.list). `validate_read_only_with` consults it before the predicate (covers `validate_read_only`, time travel, prepared, pinned, read-only handle). Dispatch reaches built-in arms only for a classified name (unclassified = not callable); a unit test scans the dispatch `match` both ways. `strongest_procedure_mode` / `is_admin_statement` (uni-query) feed `transaction::statement_verb` (`dbms`/`schema`, else `classify_verb`) used by `tx.query`/`execute`/`prepare`/builders, and `Session::run`, which runs an admin statement outside any transaction (`run_admin_statement`, `dbms` verb, `ReadOnly` when pinned or writer-less) and DDL in an auto-commit tx (`schema`). Session prepared queries get `Session::procedure_is_write`. Session-level Locy programs and ASSUME bodies refuse `Schema`/`Dbms` procedures (`refuse_undeferrable_procedures`). Python `Session.run` / `AsyncSession.run` + stubs (no Cypher route to `restore`/`verify` remained otherwise). Reference-implementation check: its modes are `READ/WRITE/SCHEMA/DBMS` and `DBMS` procedures (`dbms.info`, `tx.getMetaData`) *do* run in read transactions there; admin rights are the separate `@Admin` privilege, and restore is not a procedure at all. uni's own contract already refused registered `Dbms` procedures in `Session::query` (`procedure_is_write` = mode ≠ `Read`), so the built-ins now follow uni's rule, with `dbms` as the privilege verb. Files: `uni-query` `lib.rs`, `query/executor/procedure.rs`; `uni` `api/{session,transaction,prepared,impl_locy}.rs`; `bindings/uni-db` `src/{builders,async_api}.rs`, `uni_db/__init__.pyi`. 29 existing test call sites moved from `session.query` to `session.run` (+2 via a variable); Python throttle test likewise.
 - **Revert check.** Five components reverted at once (oracle ignores table, prepared registry-blind, Locy refusal off, verbs back to `classify_verb`, no admin routing): 7/7 tests fail, each on its own surface; restored, `cmp` identical.
 - **Suites.** uni-query 909/909; uni-db `--test integration` full 3682/3682 (109 skipped), `--lib` 18/18; TCK schemaless 3925/3925, sidecar 3925/3925 (1 skipped each); Locy TCK 553/553 both modes; pytest 1077 passed, 15 skipped (2 new); stubtest, ruff, `check_rust_python_parity` clean; clippy `-D warnings` clean on uni-query, uni-db (`--lib --tests`), uni-python.
 - **Open.** `uni.create.vNode`/`vEdge` and `graph.rs` procedures are registered `Read` with in-memory store mutation (unchanged, by design per their comments). `Session::run`'s admin path does not use the plan cache. A `tx.locy` program (not session-level) may still call a `Dbms` procedure at top level, as `tx.query` may; `restore`/`verify` refuse inside a transaction themselves, `compact`/`snapshot.create` run.
@@ -4318,7 +4318,7 @@ uncommitted.**
 - **proctx on forks.** New `bugs::procedure_reads_in_transaction_on_fork` (3 tests; {primary, fork} × 4 flush combinations; fork with committed fork data, later primary commits, own uncommitted write). Declared READ/WRITE procedures, wcc, reachability, vector and FTS all matched the transaction's `MATCH` oracle before any change; `uni.graph.project` projected the fork's committed graph and refused after a write; `uni.schema.labels` listed the fork's merged labels. One violation: `uni.schema.labels` `nodeCount` was the storage table's row count (fork: 2 or 3 vs 4; primary: 2 vs 5 unflushed) — no L0, no transaction writes, every stored version. Now an inner `MATCH (n:L) RETURN count(n)` per label through the caller's view (cost: one count query per label per call, was metadata).
 - **Triggers/CDC page** `website/docs/features/triggers-cdc.md`, in the nav under Features. `reference/rust-api.md`'s CDC paragraph no longer claims host redelivery (the host delivers only commits after `start`; replay is the provider's).
 - **`partial_lance_writes`.** `#[deprecated]` on `UniConfig` and `WriterConfig`; `UniConfig::warn_deprecated_options` (one warning per process, called from `UniBuilder::build`); config reference and parity allowlist say no-op; never Python-bound (`config()` rejects the key), so no stub change. `uni_partial_writes_total` appears in no doc or dashboard.
-- **Counters vs TCK — rule: Neo4j's `QueryStatistics`.** The TCK feature files do expect `-properties` for deleted entities (`Delete2` [3], `Delete6`, `Merge1` [14]) and graph-level `+labels` (`Create1` [4], `Merge1` [5]), but `uni-tck` computes those side effects by diffing graph state (`crates/uni-tck/src/world.rs`, `capture_before` / `capture_after`), never from `ExecuteResult` — which is why the TCK passed before. openCypher specifies no execution counters, so they follow Neo4j: `properties_removed` counts explicit `REMOVE` / `SET ... = null` (and overwrites) only, a deleted entity's properties are not counted, `labels_added` is per node. A deleted-property count was implemented and measured (debug, 20k flushed nodes with 3 properties and an edge: `DETACH DELETE` 1.7–2.5 s vs 1.0–1.1 s), then reverted by decision. Kept: `L0Buffer` counts a tombstone once (`DETACH DELETE n, m` with `m = n` reported `nodes_deleted 2`). Documented in the Cypher guide (*Write Counters*), Rust/Python API pages, rustdoc, Black Book.
+- **Counters vs TCK — rule: the reference openCypher implementation's query statistics.** The TCK feature files do expect `-properties` for deleted entities (`Delete2` [3], `Delete6`, `Merge1` [14]) and graph-level `+labels` (`Create1` [4], `Merge1` [5]), but `uni-tck` computes those side effects by diffing graph state (`crates/uni-tck/src/world.rs`, `capture_before` / `capture_after`), never from `ExecuteResult` — which is why the TCK passed before. openCypher specifies no execution counters, so they follow the reference openCypher implementation: `properties_removed` counts explicit `REMOVE` / `SET ... = null` (and overwrites) only, a deleted entity's properties are not counted, `labels_added` is per node. A deleted-property count was implemented and measured (debug, 20k flushed nodes with 3 properties and an edge: `DETACH DELETE` 1.7–2.5 s vs 1.0–1.1 s), then reverted by decision. Kept: `L0Buffer` counts a tombstone once (`DETACH DELETE n, m` with `m = n` reported `nodes_deleted 2`). Documented in the Cypher guide (*Write Counters*), Rust/Python API pages, rustdoc, Black Book.
 - **Docs build:** 20 → 0 warnings (`zensical build --strict` after `convert_notebooks.py --no-execute`; CI `docs` job and runbook run the same).
 - **Tests.** `bugs::entity_field_name_collision::{flattened_entity_with_a_map_valued_properties_property, unit_subquery_reemits_the_entity_with_its_identity}`, `value::tests::property_container` (3), `bugs::procedure_reads_in_transaction_on_fork` (3), `cypher_write::execute_counters_matrix::deleting_counts_entities_not_their_properties` (incl. the counted-once case); `union_entity_test::a_non_entity_type_conflict_keeps_each_rows_value` now checks the ints are the P ids and the nodes the P nodes. Revert check (all fixes undone together, before the counter decision): every new test failed, including the unit test for flattened maps; restored, md5-identical.
 - **Suites.** uni-db integration `/bugs|fork|cypher_read|cypher_write|procedure|vector|search/` 1941/1942; the failure, `constant_in_list_cost_is_linear`, asserts a wall-clock ratio and its own linear control grew 0.7x for 4x input in that run (machine load); it passed 3/3 alone. Item tests after the union change 13/13. uni-common `property_container` 3/3. openCypher TCK schemaless 3925/3925 and sidecar 3925/3925 (1 skipped each). pytest 1080 passed, 15 skipped. Docs `zensical build --strict`: no issues. Clippy `-D warnings` clean on uni-common, uni-store, uni-query-functions; uni-query's only finding is `type_complexity` in `locy_lineage.rs` (Q1's); uni-db `--lib --test integration` clean with that one lint allowed.

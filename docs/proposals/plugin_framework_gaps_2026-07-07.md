@@ -330,7 +330,7 @@ The §2 tables audit surfaces the framework *has a trait for*. But a rubric buil
 
 ## 8c. Demand calibration (adversarial pass)
 
-The §2/§8b tables say what is *technically* missing. They do **not** say what *should* be built — a completeness checklist is not a roadmap. So every Missing/closed/dead surface was pressure-tested by adversarial reviewers: steelman the AGAINST (why a serious engine keeps it closed) *first*, then FOR with a concrete blocked use case and **real-world precedent** (does Neo4j / Postgres / DuckDB / Lucene / LanceDB / Datomic / XTDB actually open this to third parties?). Two disciplines drove the verdicts: **precedent** (if no comparable engine opens X, that's strong evidence it's legitimately closed) and the **embedded model** (server-DB extension points often collapse in value when the host app owns the process, the file, and the data).
+The §2/§8b tables say what is *technically* missing. They do **not** say what *should* be built — a completeness checklist is not a roadmap. So every Missing/closed/dead surface was pressure-tested by adversarial reviewers: steelman the AGAINST (why a serious engine keeps it closed) *first*, then FOR with a concrete blocked use case and **real-world precedent** (do server graph databases / Postgres / DuckDB / Lucene / LanceDB / Datomic / XTDB actually open this to third parties?). Two disciplines drove the verdicts: **precedent** (if no comparable engine opens X, that's strong evidence it's legitimately closed) and the **embedded model** (server-DB extension points often collapse in value when the host app owns the process, the file, and the data).
 
 Two structural findings cut across everything:
 - **The padding is the "arbitrary-code plugin" framing.** Most real needs are a *config knob, an enum member, or a built-in addition* — not a plugin trait. No vector DB ships a pluggable distance metric or quantizer; no production DB opens its parser at runtime; nobody exposes a pluggable temporal codec.
@@ -345,20 +345,20 @@ Two structural findings cut across everything:
 
 | Extension point | Current state | Demand verdict | Precedent / rationale |
 |---|---|---|---|
-| **`GraphView` — real topology access for `AlgorithmProvider`** | Trait exists, GraphView unbuilt | **MUST-OPEN** | Neo4j GDS, TigerGraph, Oracle PGX, Souffle all open it. Unblocks the reachability flagship "through the front door." |
+| **`GraphView` — real topology access for `AlgorithmProvider`** | Trait exists, GraphView unbuilt | **MUST-OPEN** | Graph-data-science libraries, TigerGraph, Oracle PGX, Souffle all open it. Unblocks the reachability flagship "through the front door." |
 | **FTS analyzers / tokenizers / stemmers (config)** | Enum arm dead-dropped | **MUST-OPEN** (as config, not code plugin) | Lucene/ES/Postgres/**Tantivy** overwhelming; CJK/multilingual entirely blocked today |
-| Pregel vertex-centric | Stub trait, no `compute` | **Should-open** (downstream of GraphView) | Neo4j GDS flagship "write-your-own-algo"; don't stabilize before GraphView |
+| Pregel vertex-centric | Stub trait, no `compute` | **Should-open** (downstream of GraphView) | Graph-data-science library flagship "write-your-own-algo"; don't stabilize before GraphView |
 | Locy *generator* predicates (bind vars) | Filter predicates shipped | **Should-open** | Datomic/Souffle functors; filter half already done |
-| Custom logical types (**geospatial**) | Closed `DataType` enum | **Should-open** (first-party geo > generic registry) | PostGIS canonical; DuckDB ext types. Tempered: Neo4j ships zero UDTs |
-| Declarative cardinality / relationship constraints | Closed `ConstraintType` | **Should-open** (built-in DDL, **not** code hook) | Neo4j node-key/rel-uniqueness; arbitrary validator code stays closed |
+| Custom logical types (**geospatial**) | Closed `DataType` enum | **Should-open** (first-party geo > generic registry) | PostGIS canonical; DuckDB ext types. Tempered: server graph databases ship zero UDTs |
+| Declarative cardinality / relationship constraints | Closed `ConstraintType` | **Should-open** (built-in DDL, **not** code hook) | Server graph DB node-key/rel-uniqueness; arbitrary validator code stays closed |
 | Storage: read/attach remote object store | Plugin path dead; `label_storage` **is** wired (`scan.rs:2214`) | **Should-open** (read side only) | DuckDB httpfs/S3 — strongest embedded precedent |
 | Storage: **swap the durable backend** (replace LanceDB) | Internal trait live but Lance-hardwired; `new_with_backend` injection seam exists, unused | **Should-open (cheap)** — expose backend selection via config into existing `new_with_backend`; distinct from durable-write *plugin* (which stays closed) | Real `pub` seam already ~90% built; not a correctness rewrite, just a selection knob |
-| Authz `Resource` depth | Wired but `resource` = raw Cypher string | **Should-open** (near-bug) | Neo4j sub-graph/property security; real for multi-tenant embedded |
+| Authz `Resource` depth | Wired but `resource` = raw Cypher string | **Should-open** (near-bug) | Server graph DB sub-graph/property security; real for multi-tenant embedded |
 | BM25 `k1`/`b` params | Not exposed | **Should-open** (params, not scorer plugin) | Lucene `BM25Similarity(k1,b)`, ES per-field |
 | Vector metric menu: L1 / Hamming / Jaccard | Closed enum | **Should-open** (enum growth, not plugin) | Qdrant added Manhattan; Milvus binary metrics |
 | Fusion: DBSF / relative-score | Closed 2-variant enum | **Should-open** (built-in add) | Qdrant DBSF, Weaviate relativeScore; partly absorbed by reranker |
 | Window functions | Trait dead (§2 #16) | **Should-open** (moderate) | Postgres/DuckDB window UDFs exist; modeled-but-unwired |
-| APOC-style config-driven path expander | — | **Nice-to-have** (ship as **built-in**, not plugin) | Neo4j APOC `expandConfig`; Locy recursion + shortestPath cover most |
+| APOC-style config-driven path expander | — | **Nice-to-have** (ship as **built-in**, not plugin) | APOC `expandConfig`; Locy recursion + shortestPath cover most |
 | Collations / COLLATE | Trait dead, no grammar | **Nice-to-have** | Postgres real; thin in embedded graph/vector niche; FTS covers most |
 | Computed / derived properties | No trait | **Nice-to-have** | Largely covered by Locy `DERIVE` + system timestamps |
 | Custom index kinds | Build lifecycle dead | **Nice-to-have** | pgvector lesson: *build in*, don't open up |

@@ -68,8 +68,8 @@ DOCUMENTS = [
         "content": (
             "Graph databases store data as nodes and edges, making them ideal for "
             "connected data. They excel at traversal queries, relationship-heavy "
-            "workloads, and social network analysis. Popular engines include Neo4j "
-            "and uni-db."
+            "workloads, and social network analysis. Popular engines include "
+            "server graph databases and uni-db."
         ),
         "category": "Databases",
         "year": 2024,

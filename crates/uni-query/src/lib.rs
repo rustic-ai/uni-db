@@ -148,8 +148,8 @@ pub fn strongest_procedure_mode(
 /// mutating schema command, no `Write`/`Schema` procedure).
 ///
 /// Such a statement acts on the database as a whole and cannot be undone by
-/// a rollback, so `Session::run` executes it outside a transaction, as
-/// Neo4j runs its administration commands in auto-commit only.
+/// a rollback, so `Session::run` executes it outside a transaction: an
+/// administration command runs in auto-commit only.
 #[must_use]
 pub fn is_admin_statement(
     query: &CypherQuery,

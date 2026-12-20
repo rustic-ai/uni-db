@@ -4,7 +4,7 @@
 //! A `shortestPath` / `allShortestPaths` pair with no path, in mandatory and
 //! OPTIONAL MATCH.
 //!
-//! openCypher (and Neo4j): a mandatory `MATCH p = shortestPath((a)-[*]->(b))`
+//! openCypher: a mandatory `MATCH p = shortestPath((a)-[*]->(b))`
 //! drops a pair that has no path; `OPTIONAL MATCH` null-extends an entering row
 //! only when the optional pattern as a whole matched nothing for it. uni used
 //! to keep every no-path pair as a row with a NULL path, in both. The mandatory

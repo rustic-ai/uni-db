@@ -380,7 +380,7 @@ fn scalar_from_array(col: &dyn Array, i: usize) -> Result<ScalarValue, FnError> 
 /// `SUM` aggregate — Cypher's `sum`.
 ///
 /// Integers sum to an exact integer, continuing as a float only if the total
-/// leaves the 64-bit range (Neo4j's rule); floats sum to a float; a Cypher
+/// leaves the 64-bit range (sum overflow widens); floats sum to a float; a Cypher
 /// value column takes numbers or durations. Not monotone in general
 /// (negative inputs can decrease totals). The compiler should reject
 /// recursive use unless inputs are constrained non-negative; the

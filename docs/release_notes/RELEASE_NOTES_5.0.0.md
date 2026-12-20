@@ -574,8 +574,8 @@ assigning the value a property already has in neither. Labels count per node
 whose label set changes. A node or edge created and changed in the same
 statement reports only its final state. `properties_removed` counts explicit
 `REMOVE` / `SET ... = null` (and overwrites) only; a deleted entity's
-properties are not counted, and labels count per node, as in Neo4j's query
-statistics. (The openCypher TCK's side effects are a graph diff its harness
+properties are not counted, and labels count per node, matching the
+reference openCypher behaviour (measured). (The openCypher TCK's side effects are a graph diff its harness
 takes, not execution counters.) A node or relationship named twice in one
 `DELETE` is now counted once: `DETACH DELETE n, m` with `m = n` reported
 `nodes_deleted = 2`. Python: `ExecuteResult.properties_removed`.
@@ -709,7 +709,7 @@ it with a struct literal needs `..Default::default()`. A schema installed with
 `load_schema` (in memory only) is now saved before the commit point rather than
 after the publish, so a load's labels cannot be lost while its rows are kept.
 
-**`=~` matches the whole string, as in Neo4j.** The regex operator was a
+**`=~` matches the whole string.** The regex operator was a
 partial ("find anywhere") match, so `'abc' =~ 'b'` was true. It now follows
 Java's `Pattern.matches`: the pattern must match the entire string, so
 `'abc' =~ 'b'` is false and `'abc' =~ '.*b.*'` is true. Anchors `^`/`$` are now
@@ -722,7 +722,7 @@ bodies and `QUERY … RETURN`. NULL handling is unchanged. To keep a substring
 search, put `.*` on both sides of the pattern (`'.*b.*'`). The `uni-pydantic`
 `PropertyProxy.like()` filter is `=~` and changes the same way.
 
-**`=~` patterns are Java regular expressions, as in Neo4j.** Patterns were
+**`=~` patterns are Java regular expressions.** Patterns were
 read with the Rust `regex` crate's syntax and defaults. They now follow
 `java.util.regex` with no flags, so these answers change:
 
@@ -766,7 +766,7 @@ Unicode blocks (`\p{InGreek}`), `\p{java…}`, `\N{…}`, `\X` (grapheme
 clusters), `\b{g}` and `(?c)` (canonical equivalence) are supported. Where
 Java's matcher itself throws on an input (`'ab' =~ '(?=ab)a\b{g}b'` reads past
 the end of the string), the query fails with an error naming that exception,
-as it does in Neo4j. Java throws `StackOverflowError` on a backtracking loop
+as a Java matcher would. Java throws `StackOverflowError` on a backtracking loop
 over a long string (`(?:a|b)*` past about 1,500 characters on a default
 thread stack); uni-db answers such inputs and fails with "Regex recursion
 limit exceeded" only when its backtrack stack outgrows a 64 MB budget (a
@@ -774,8 +774,7 @@ limit exceeded" only when its backtrack stack outgrows a 64 MB budget (a
 more than 2,000 groups deep is rejected with Java's "Stack overflow during
 pattern compilation". See the Cypher querying guide.
 
-The regex semantics are pinned to Java 21 (Unicode 15.0), the minimum JVM the
-current Neo4j release supports: character classes, properties, scripts and
+The regex semantics are pinned to Java 21 (Unicode 15.0): character classes, properties, scripts and
 `(?iu)` case folding use tables generated from JDK 21, no longer the Rust
 toolchain's (Unicode 17.0) or `regex-syntax`'s (Unicode 16.0). Characters
 assigned in Unicode 16.0 or later are unassigned (`'\u{1C8A}' =~ '\p{L}'` is
@@ -872,7 +871,7 @@ them was often wrong:
 **A `shortestPath` pair with no path is dropped by a mandatory `MATCH`, as in
 openCypher.** `MATCH p = shortestPath((a)-[:R*]->(b))` (and `allShortestPaths`)
 used to return a pair whose endpoints are not connected as a row with `p` NULL.
-It now returns no row for that pair, as openCypher and Neo4j do; `OPTIONAL MATCH`
+It now returns no row for that pair, as openCypher specifies; `OPTIONAL MATCH`
 keeps the row with `p` NULL. The same applies to a NULL endpoint and to a source
 equal to its target under `*1..` (a node reaches itself only through the
 zero-length path of `*0..`). A query that counted rows to count candidate pairs,
@@ -1144,7 +1143,7 @@ once its deferral is on disk.
 - `MATCH … CALL p(x) RETURN …` without `YIELD` was dropped from the plan: the
   procedure never ran. A procedure without results now runs once per row and
   keeps each row once. A procedure with results must name them with `YIELD`
-  inside a query, as openCypher and Neo4j require; this is now a
+  inside a query, as openCypher requires; this is now a
   `SyntaxError` (it used to be silently skipped). A standalone `CALL p()` is
   unchanged.
 - A per-row `YIELD` of a plugin procedure was always a string, so
@@ -1507,7 +1506,7 @@ ones 3.9-7.1 s, now 0 s; a required edge pre-image read is unchanged.
 `SET n.v = $x`, `MERGE`, `ON CREATE`/`ON MATCH SET`, `UNWIND .. CREATE` and
 `FOREACH` stored `NULL` when `x` was not supplied -- `SET` erased an existing
 value. They now fail with the new `UniError::ParameterMissing { names }`
-(openCypher `ParameterMissing`, Neo4j `Statement.ParameterMissing`) before
+(openCypher `ParameterMissing`) before
 writing anything. Reads, which failed with an untyped "Unresolved parameter",
 and Locy rules raise the same error. A NOT NULL key fed from a missing
 parameter names the parameter instead of reporting "cannot be null". A
@@ -1518,13 +1517,13 @@ parameters reported `names == ["a"]`: the check ran when an expression was
 first evaluated, so it named whichever parameter it reached first, and none at
 all for one in a branch no row reached (`MATCH (n:T) WHERE n.k = -1 AND n.v =
 $x` returned no rows). A statement is now checked against its parameters before
-it runs, as openCypher specifies (`ParameterMissing` at compile time) and Neo4j
-reports (`Expected parameter(s): a, b`): `names` lists every parameter the
+it runs, as openCypher specifies (`ParameterMissing` at compile time), and the
+message lists them (`Expected parameter(s): a, b`): `names` lists every parameter the
 statement references and the caller did not supply, once each, in order of first
 appearance (Python: `UniParameterMissingError.names`). This covers session and
 transaction statements, plan-cache hits, cursors, `PROFILE`, prepared queries
 and Locy programs (`session.locy`, `tx.locy`); `EXPLAIN` still plans without
-parameters, as in Neo4j. Text that only looks like a parameter, inside a string
+parameters. Text that only looks like a parameter, inside a string
 literal or a comment, is not one. A parameter referenced only by a rule
 registered earlier is still reported when the rule is evaluated.
 
@@ -1590,8 +1589,7 @@ still opens.
 
 **`uni.graph.project` inside a transaction with uncommitted writes is
 refused** with the new `UniError::UncommittedWritesInTransaction`. The
-projection catalog is shared by every session and not undone by a rollback (as
-in Neo4j GDS), so such a projection published the transaction's writes before
+projection catalog is shared by every session and not undone by a rollback, so such a projection published the transaction's writes before
 commit and kept them after a rollback. A transaction without writes builds the
 projection from its own snapshot.
 
@@ -2166,8 +2164,7 @@ the per-row evaluation, as do `COLLECT` and `OPTIONAL MATCH` bodies.
 **`shortestPath` / `allShortestPaths` accept a relationship map computed per
 row.** `MATCH (a), (b) MATCH p = shortestPath((a)-[:R* {w: a.x}]-(b))` was
 refused; it now returns, for each row, the shortest path whose every
-relationship satisfies the map with that row's values (Neo4j accepts these
-too). Rows are searched per distinct value set; a `NULL` value matches no
+relationship satisfies the map with that row's values. Rows are searched per distinct value set; a `NULL` value matches no
 relationship. A value naming the path or its relationship variable is refused.
 
 **Quantified path pattern maps read only what the walk can reach.** A per-hop

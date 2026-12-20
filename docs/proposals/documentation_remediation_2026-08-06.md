@@ -190,7 +190,7 @@ Third-party plugin authors have no compiler between them and this page.
 | `DERIVE (a:FlaggedAccount)` — `derive_pattern` admits only edge forms + `DERIVE MERGE`. The prose describes a feature that does not exist | `locy/language-guide.md:118` |
 | `CALIBRATE r USING platt_scaling` / `VALIDATE r USING brier` — real form is `… ON MATCH <pat> TARGET <expr> METHOD <m>` / `METRICS <m>,…` (`locy.pest:578-586,602-609`); metric is `brier_score` | `features/neural-predicates.md:119-120` |
 | `PROFILE <query>` as executable Cypher — no PROFILE token; only `explain_query` (`cypher.pest:800`) | `guides/performance-tuning.md:383-390`, `skills/uni-db/references/cypher.md:565-589` |
-| `CREATE CONSTRAINT … FOR … REQUIRE` — Neo4j 5 syntax; grammar is `ON (p:L) ASSERT` (`cypher.pest:701-716`) | `guides/cypher-querying.md:1608-1617` |
+| `CREATE CONSTRAINT … FOR … REQUIRE` — the newer `REQUIRE` constraint syntax; grammar is `ON (p:L) ASSERT` (`cypher.pest:701-716`) | `guides/cypher-querying.md:1608-1617` |
 | `DataType::Json` — not among the 21 real variants (`schema.rs:168-200`); DDL `JSON` maps to `CypherValue` | `use-cases/supply-chain.md:33`, `concepts/data-model.md:241,295,375` |
 | `CREATE LABEL Document;` — parens + ≥1 property mandatory (`cypher.pest:725-728,770`) | `concepts/data-model.md:94` |
 | `CALL uni.algo.pageRank() YIELD nodeId, score` — parses, **fails at execution**; 2 args required (`procedure_template.rs:216-219,305`) | `features/graph-algorithms.md:26,41` |
@@ -264,7 +264,7 @@ commit SHAs — and was rated exemplary.
 
 **S5 — Unattributed performance numbers.** No date/version/hardware/dataset on
 `internals/benchmarks.md` (stamped 2026-04-01, 4 months stale, every table),
-`demos/demo01/spec.md:605-627` (p50/p95/p99 plus a cost table vs Pinecone + Neo4j + Mongo,
+`demos/demo01/spec.md:605-627` (p50/p95/p99 plus a cost table vs Pinecone + a server graph DB + Mongo,
 citing a 2.3M-paper/28M-edge corpus when `generate_data.py:64` sets `NUM_PAPERS = 5000`),
 `storage-engine.md:1145-1167`, `concurrency.md:381-385`, and both
 `crates/uni/examples/locomo_*_results.md`. `benchmarks.md:319` also lists a

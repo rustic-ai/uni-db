@@ -6699,7 +6699,7 @@ impl DfAccumulator for CypherSumAccumulator {
         Ok(())
     }
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        // `sum` over nothing is 0, as in Cypher (Neo4j), not NULL; `avg` over
+        // `sum` over nothing is 0, as in Cypher, not NULL; `avg` over
         // nothing is NULL.
         let val = if self.avg {
             self.total.avg(self.count)
@@ -6754,7 +6754,7 @@ impl DfAccumulator for CypherSumAccumulator {
 ///
 /// A typed integer column comes here, not to DataFusion's `sum`, which wraps
 /// on overflow: each group stays an exact integer and continues as a float
-/// once it leaves the 64-bit range, as Cypher's (Neo4j's) `sum` does.
+/// once it leaves the 64-bit range, as Cypher's `sum` does.
 ///
 /// [`CypherSum`]: crate::cypher_sum::CypherSum
 #[derive(Debug)]

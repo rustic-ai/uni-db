@@ -179,10 +179,10 @@ identifier_or_keyword = @{
     | escaped_name
 }
 
-// Function names - allow function keywords and common Neo4j function names
+// Function names - allow function keywords and commonly used function names
 function_name = @{
     COLLECT | TYPE | COUNT | EXISTS | ANY_KW | ALL | NONE | SINGLE | REDUCE
-    // Common Neo4j functions that may be keywords or reserved words
+    // Common functions that may be keywords or reserved words
     | ^"head" ~ !ident_char
     | ^"tail" ~ !ident_char
     | ^"last" ~ !ident_char

@@ -45,8 +45,8 @@ Built-in algorithms run over a projection of declared labels and edge types: dec
 ## Named Projections and Transactions
 
 `uni.graph.project(name, graphRef, config)` registers a named projection in a
-catalog shared by every session of the database. Like Neo4j GDS's graph
-catalog, it is not transactional: a projection is visible to all sessions once
+catalog shared by every session of the database. The catalog is not
+transactional: a projection is visible to all sessions once
 built and is not removed by a rollback. Inside a transaction it is built from
 the transaction's snapshot -- but a transaction that holds uncommitted writes
 cannot build one (`UniError::UncommittedWritesInTransaction`), since the

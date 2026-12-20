@@ -244,7 +244,7 @@ async fn p1_convert_tostring_renders_list_and_map() {
     assert_eq!(
         got.as_deref(),
         Some("[1, 2, 3]"),
-        "codec-encoded list must render like Neo4j, not NULL"
+        "codec-encoded list must render like APOC, not NULL"
     );
 
     let json_bytes = serde_json::to_vec(&list).expect("json encode");
@@ -258,7 +258,7 @@ async fn p1_convert_tostring_renders_list_and_map() {
     assert_eq!(
         got.as_deref(),
         Some("[1, 2, 3]"),
-        "json-encoded list must render like Neo4j, not NULL"
+        "json-encoded list must render like APOC, not NULL"
     );
 
     // A map renders `{k: v}`.
@@ -328,7 +328,7 @@ async fn p2_create_uuids_over_cap_errors() {
     assert_eq!(batch.num_rows(), 3, "in-budget request must yield 3 rows");
 }
 
-/// P4 — `apoc.text.indexOf` must return a CHARACTER index, matching Neo4j
+/// P4 — `apoc.text.indexOf` must return a CHARACTER index, matching APOC
 /// and this module's own `text.length`.
 #[tokio::test]
 async fn p4_text_indexof_is_a_character_index() {
@@ -343,7 +343,7 @@ async fn p4_text_indexof_is_a_character_index() {
     assert_eq!(
         got,
         Some(4),
-        "indexOf('cafés','s') is 4 in Neo4j (chars), not 5 (bytes)"
+        "indexOf('cafés','s') is 4 in APOC (chars), not 5 (bytes)"
     );
 
     // The unit now agrees with `text.length`, which counts chars.

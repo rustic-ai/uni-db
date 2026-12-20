@@ -11,8 +11,8 @@
 //! marker before building the procedure's column list, and the yield was a
 //! VID string rather than a node struct inside the query.
 //!
-//! openCypher gives a yielded node ordinary entity semantics; Neo4j's
-//! `db.index.fulltext.queryNodes` yields full nodes.
+//! openCypher gives a yielded node ordinary entity semantics: a full-text
+//! search procedure yields full nodes.
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(search_yield_node_is_full_entity)'

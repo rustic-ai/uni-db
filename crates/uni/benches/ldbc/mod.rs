@@ -3,8 +3,8 @@
 
 //! LDBC SNB Interactive loader: CSV -> uni-db.
 //!
-//! The fixture is LDBC datagen SF1 output renamed to **Neo4j admin-import**
-//! convention: pipe-delimited, typed headers (`id:ID(Person)`,
+//! The fixture is LDBC datagen SF1 output renamed to the **admin-import CSV
+//! header** convention: pipe-delimited, typed headers (`id:ID(Person)`,
 //! `:START_ID(Person)`, `creationDate:LONG`), and dates as epoch milliseconds.
 //! The schema is read from those headers rather than hardcoded, so a scale
 //! factor with different columns loads without code changes.
@@ -110,7 +110,7 @@ impl LdbcType {
     }
 }
 
-/// What a column means in the Neo4j-import header convention.
+/// What a column means in the admin-import CSV header convention.
 #[derive(Debug, Clone)]
 pub enum ColRole {
     /// `id:ID(Person)` — the node's external id.
@@ -118,7 +118,7 @@ pub enum ColRole {
     /// `:START_ID(X)` / `:END_ID(X)` — edge endpoints, by external id.
     StartId(String),
     EndId(String),
-    /// `:LABEL` — Neo4j multi-label discriminator. Place carries
+    /// `:LABEL` — multi-label discriminator. Place carries
     /// City/Country/Continent here and Organisation carries University/Company.
     Label,
     Prop(String, LdbcType),
@@ -245,7 +245,7 @@ pub async fn load_nodes(
                     props.insert("id".to_string(), Value::Int(ext_id));
                 }
                 ColRole::Label => {
-                    // Neo4j's `:LABEL` column carries *all* of a node's labels,
+                    // The `:LABEL` column carries *all* of a node's labels,
                     // semicolon-separated — Place rows read `Place;City`. Keep
                     // every one of them: LDBC's Cypher matches on the subtype
                     // (`:City`, `:University`) while the supertype (`:Place`)

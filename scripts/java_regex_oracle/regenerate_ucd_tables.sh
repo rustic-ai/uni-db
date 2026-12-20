@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates crates/uni-query-functions/src/java_regex/ucd_tables.rs from
-# the JDK the `=~` semantics are pinned to: Java 21, the minimum JVM the
-# current Neo4j release supports (Unicode 15.0).
+# the JDK the `=~` semantics are pinned to: Java 21 (Unicode 15.0).
 #
 #   JAVA=/path/to/jdk-21/bin/java [JAVAC=/path/to/any/javac] regenerate_ucd_tables.sh
 #

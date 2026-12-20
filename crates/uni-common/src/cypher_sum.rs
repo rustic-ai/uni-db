@@ -3,7 +3,7 @@
 
 //! Cypher's `sum` and `avg`: one running total, used by every evaluator.
 //!
-//! Both take numbers or durations (Neo4j). NULL is skipped, a sum over
+//! Both take numbers or durations, nothing else. NULL is skipped, a sum over
 //! nothing is 0, and an average over nothing is NULL. Integers stay integers
 //! until one overflows, when the total continues as a float. Mixing numbers
 //! and durations, or anything else (a string, a list, a node), is an error:

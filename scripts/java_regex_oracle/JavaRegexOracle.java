@@ -9,9 +9,9 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * Answers Cypher's {@code subject =~ pattern} the way Neo4j does:
- * {@code Pattern.compile(pattern).matcher(subject).matches()} with no flags
- * (see Neo4j's {@code ValueBooleanLogic.regex}).
+ * Answers Cypher's {@code subject =~ pattern} with whole-string match
+ * semantics: {@code Pattern.compile(pattern).matcher(subject).matches()} with
+ * no flags.
  *
  * <p>Reads tab-separated lines from stdin. Fields 1 and 2 are the pattern and
  * the subject, escaped as {@code \\}, {@code \t}, {@code \n}, {@code \r} and

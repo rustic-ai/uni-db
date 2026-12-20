@@ -3,7 +3,7 @@
 
 //! `sum` over no non-null value is 0.
 //!
-//! Cypher's `sum`, like `count`, is 0 when there is nothing to add (Neo4j);
+//! Cypher's `sum`, like `count`, is 0 when there is nothing to add;
 //! SQL's, and so DataFusion's, is NULL. uni-db returned NULL from DataFusion's
 //! `sum` and from its own Cypher-value `sum`, while its row executor's
 //! accumulator returned 0 — so the answer also depended on the execution

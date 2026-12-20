@@ -72,8 +72,8 @@ WHERE   agg >= 50.0      -- unchanged: filters the converged answer
 filter — the exact meaning being inverted. `QUALIFY` reads well but
 Snowflake/Teradata/BigQuery use it as a post-window presentation filter, the
 same trap. `CONSTRAIN`/`ASSERT` collide with `CREATE CONSTRAINT … ASSERT …`
-(`cypher.pest:723`). Accepted risk on `REQUIRE`: Neo4j 5 uses it in constraint
-DDL while uni-db still uses Neo4j 4's `ASSERT`; both readings mean "this must
+(`cypher.pest:723`). Accepted risk on `REQUIRE`: the newer constraint syntax uses it in constraint
+DDL while uni-db still uses the older `ASSERT` form; both readings mean "this must
 hold", so neither inverts timing.
 
 ### Termination — the load-bearing argument

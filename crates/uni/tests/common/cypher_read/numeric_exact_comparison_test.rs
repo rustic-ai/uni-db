@@ -8,8 +8,7 @@
 //! `9007199254740993 = 9007199254740992.0` came out true and orderings across
 //! the boundary came out wrong. Equality between an integer and a float that
 //! has the same value is true, so `1` and `1.0` are also one value for
-//! `DISTINCT`, grouping and `UNION`; the first value seen is the one kept, as
-//! Neo4j does.
+//! `DISTINCT`, grouping and `UNION`; the first value seen is the one kept.
 //!
 //! The oracle compares an `i64` with an `f64` exactly (through the float's
 //! integral part and its fraction), so every expectation is computed. Each

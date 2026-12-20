@@ -169,7 +169,7 @@ const REPORTED: &[(&str, &[&str])] = &[
         &["[Int(4)]"],
     ),
     // `n6` reaches nothing, so a mandatory MATCH drops its pair, as openCypher
-    // and Neo4j do. Intended semantics change (user decision, 2026-10-17): this
+    // specifies. Intended semantics change (user decision, 2026-10-17): this
     // row used to pin the opposite contract, `[Int(6), Null]`, under which a
     // no-path pair kept its row with a NULL path.
     (

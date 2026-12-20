@@ -8,7 +8,7 @@
 //! * `MATCH … CALL p(x)` without `YIELD` was dropped from the plan: the
 //!   procedure never ran, so its effect and its argument errors were lost.
 //!   A void procedure now runs once per row; a procedure with results must
-//!   name them with `YIELD`, as openCypher and Neo4j require.
+//!   name them with `YIELD`, as openCypher requires.
 //! * A yield's type came from a built-in table that knew a handful of
 //!   `uni.schema.*` procedures, so every other plugin yield was `Utf8`:
 //!   `parseInt(s) YIELD result` gave the string `"1"`, and `result + 1` was

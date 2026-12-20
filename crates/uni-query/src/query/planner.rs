@@ -4708,7 +4708,7 @@ impl QueryPlanner {
                             } else if yields.is_empty() {
                                 // In-query CALL with no YIELD. Only a procedure
                                 // without results may be called this way
-                                // (openCypher; Neo4j rejects it too): naming
+                                // (openCypher): naming
                                 // none of its results would leave the row
                                 // count to the procedure. A void procedure
                                 // still runs once per input row — its effect
@@ -6218,7 +6218,7 @@ impl QueryPlanner {
         // planner reads elements[0..3] and ignores any further hops. Reject a
         // multi-hop shortestPath rather than SILENTLY dropping the extra
         // relationship/node constraints (which would return wrong matches). This
-        // mirrors Neo4j, which rejects a multi-relationship shortestPath pattern.
+        // a multi-relationship shortestPath pattern is rejected.
         if elements.len() > 3 {
             return Err(anyhow!(
                 "shortestPath supports a single relationship pattern \

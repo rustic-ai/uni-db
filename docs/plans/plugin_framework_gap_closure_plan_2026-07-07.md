@@ -13,7 +13,7 @@ Risk: **Lo / Med / Hi** (blast radius on correctness/durability/planner).
 
 1. **No registrable-but-dead traits.** A trait + registrar with no runtime dispatch advertises a contract you can't honor. Either wire it or delete it.
 2. **Built-in/config before plugin trait.** Most real needs (BM25 params, distance metrics, fusion, constraints) are config knobs / enum members / first-party features — not extension points. Only open a *plugin* surface where there is third-party precedent.
-3. **Earn every open surface with precedent.** If no comparable engine (Neo4j/Postgres/DuckDB/Lucene/LanceDB/Datomic/XTDB) opens X to third parties, default to closed and document why.
+3. **Earn every open surface with precedent.** If no comparable engine (server graph databases/Postgres/DuckDB/Lucene/LanceDB/Datomic/XTDB) opens X to third parties, default to closed and document why.
 4. **Embedded model changes the math.** The host app owns the process, file, and data — so wire-protocol connectors, network RBAC depth, result formats, and guest-owned durable storage are low-value here.
 5. **Honesty first.** Ship truth-in-advertising (Phase 0) before new capability — it's the cheapest trust win and prevents the "looks done" trap that produced this audit.
 
@@ -59,7 +59,7 @@ Risk: **Lo / Med / Hi** (blast radius on correctness/durability/planner).
 
 ## Phase 1 — `GraphView` (flagship must-open)
 
-**Goal:** give a third-party `AlgorithmProvider` a stable, read-only way to read graph topology, and actually invoke it. This is the single highest-value item — it unblocks *every* topology-touching algorithm and resolves the reachability thread "through the front door." Precedent: Neo4j GDS, TigerGraph, Oracle PGX, Souffle all open this.
+**Goal:** give a third-party `AlgorithmProvider` a stable, read-only way to read graph topology, and actually invoke it. This is the single highest-value item — it unblocks *every* topology-touching algorithm and resolves the reachability thread "through the front door." Precedent: graph-data-science libraries, TigerGraph, Oracle PGX, Souffle all open this.
 
 | ID | Task | Touchpoints | Acceptance | Effort | Risk |
 |---|---|---|---|---|---|
@@ -126,7 +126,7 @@ Risk: **Lo / Med / Hi** (blast radius on correctness/durability/planner).
 
 ## Phase 5 — Pregel (advanced graph tier) — **depends on P1**
 
-**Goal:** vertex-centric programs for iterative message-passing algorithms. Downstream of `GraphView`; do not stabilize the trait before P1 lands. Precedent: Neo4j GDS Pregel API.
+**Goal:** vertex-centric programs for iterative message-passing algorithms. Downstream of `GraphView`; do not stabilize the trait before P1 lands. Precedent: graph-data-science library Pregel APIs.
 
 | ID | Task | Touchpoints | Acceptance | Effort | Risk |
 |---|---|---|---|---|---|

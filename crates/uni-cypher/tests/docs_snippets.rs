@@ -3,7 +3,7 @@
 //! Extracts every fenced ```cypher / ```locy block from the documentation tree
 //! and asserts it parses against the real pest grammar. This is the compiler
 //! that the documentation surface previously lacked: prose review cannot catch
-//! `--` used as a comment, Neo4j-5 `CREATE CONSTRAINT ... REQUIRE` syntax, or a
+//! `--` used as a comment, the `CREATE CONSTRAINT ... REQUIRE` syntax, or a
 //! `PROFILE` token that the grammar has never had.
 //!
 //! Three escape hatches, all deliberate and all visible in the source of the

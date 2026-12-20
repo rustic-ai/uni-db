@@ -48,7 +48,7 @@ The second `WHERE` (after `FOLD`) filters on aggregated values — equivalent to
 `SUM` and `MSUM` over integers keep the total an exact integer, as Cypher's
 `sum` does: two ledger amounts of `9007199254740992` and `1` fold to
 `9007199254740993`. Should the total leave the 64-bit integer range it
-continues as a float (Neo4j's rule) rather than wrapping or failing, and a
+continues as a float (sum overflow widens) rather than wrapping or failing, and a
 float among the inputs makes the total a float. Over floats the result is a
 float, as before. A group with no non-null input sums to `0` (an integer over
 an integer column, `0.0` over a float column).

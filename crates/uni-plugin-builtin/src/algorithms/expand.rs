@@ -1,6 +1,6 @@
 //! First-party `uni.path.expand` — APOC-style config-driven path expansion.
 //!
-//! A pragmatic subset of Neo4j APOC `apoc.path.expandConfig`: bounded BFS from a
+//! A pragmatic subset of APOC's `apoc.path.expandConfig`: bounded BFS from a
 //! source vertex over a projected subgraph, filtered by node label / edge type /
 //! direction and depth, with `NODE_GLOBAL` uniqueness. Authored purely against
 //! the public [`AlgorithmProvider`] + [`GraphView`] surface (like

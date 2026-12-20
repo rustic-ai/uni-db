@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.math.*` analogue — numeric helpers beyond core Cypher built-ins.
 //!
-//! Mirrors Neo4j's `apoc.math.*` namespace. Lives in `uni-plugin-apoc-core`
+//! Mirrors APOC's `apoc.math.*` namespace. Lives in `uni-plugin-apoc-core`
 //! because these are perf-critical (called per row in numeric workloads)
 //! and operate on primitive f64 values with no host integration needed.
 //!

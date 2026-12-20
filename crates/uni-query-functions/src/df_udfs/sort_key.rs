@@ -541,7 +541,7 @@ fn encode_temporal_payload(tv: &uni_common::TemporalValue, buf: &mut Vec<u8>) {
             nanos,
         } => {
             buf.push(0x05); // variant rank: Duration
-            // By total length first, as Neo4j orders durations: a month is
+            // By total length first, the duration order: a month is
             // 30.436875 days (2 629 746 s) and a day 24 hours. Months, days and
             // nanoseconds compared in turn put `PT48H` before `P1D`. The
             // components break a tie (`P1D` and `PT24H`), so the order is total.

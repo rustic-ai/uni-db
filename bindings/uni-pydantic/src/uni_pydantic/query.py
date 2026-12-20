@@ -224,7 +224,7 @@ class PropertyProxy(Generic[T]):
     def like(self, pattern: str) -> FilterExpr:
         """Match a regex pattern against the whole value (Cypher ``=~``).
 
-        The pattern must match the entire string, as in Neo4j: use
+        The pattern must match the entire string (whole-string match): use
         ``".*foo.*"`` to find ``foo`` anywhere.
         """
         return FilterExpr(self._property_name, FilterOp.LIKE, pattern)

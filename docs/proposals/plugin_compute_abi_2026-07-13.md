@@ -25,7 +25,7 @@ Two forcing counterexamples make the gap concrete:
   edge subset*, weighted reduce, ×N, distributional output. Its heart — reachability under a
   stochastic edge mask — cannot be expressed today.
 - **The broader uniscape roadmap** — MCTS, agent-based models (ABM), system-dynamics (SD)
-  simulation — plus "implement all of Neo4j APOC," third-party geo algorithms, GNN inference, and so
+  simulation — plus "implement all of APOC," third-party geo algorithms, GNN inference, and so
   on. These stress *different* parts of the design, and most fall in quadrants v1 excluded by
   construction.
 

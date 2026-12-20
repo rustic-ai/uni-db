@@ -94,7 +94,7 @@ for agents, with **structured memory** as its first pillar. Today the engine
 cannot *produce* structure from text: the RAG use-case page assumes `Entity`
 nodes and `MENTIONS` edges already exist, and auto-embedding gets text into
 vectors but not into nodes and edges. Every competitor that extracts
-(Graphiti, Mem0, Neo4j's KG builder, Cognee, Microsoft GraphRAG) does it with
+(Graphiti, Mem0, server-graph-DB KG builders, Cognee, Microsoft GraphRAG) does it with
 an LLM call outside the database.
 
 So uni-db currently has reasoning without extraction, while `why-uni.md`
@@ -374,8 +374,8 @@ Implemented (rev. 5) as a Locy program. Rev. 6 adds claims, speakers,
 forks and scale to it, and fixes three engine bugs that testing them found
 (below). Entities and
 coreference links hold **within one window**: "Ada Lovelace" in two
-documents comes back as two unrelated entities. Graphiti and Neo4j's
-pipeline resolve them with LLM-based deduplication; here the policy is rules
+documents comes back as two unrelated entities. Graphiti and server-graph-DB
+pipelines resolve them with LLM-based deduplication; here the policy is rules
 the user can read, version and explain, and `EXPLAIN RULE` shows why two
 mentions were merged.
 

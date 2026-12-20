@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.text.*` analogue — text manipulation procedures.
 //!
-//! Mirrors Neo4j's `apoc.text.*` namespace. These are perf-critical
+//! Mirrors APOC's `apoc.text.*` namespace. These are perf-critical
 //! enough to live in `uni-plugin-apoc-core` (Rust) rather than the Lua
 //! `uni-plugin-apoc-ext` companion — string transformations called per
 //! row in large scans would be throughput-fatal across a Lua-host
@@ -12,10 +12,10 @@
 //! `text.distance`, `text.fuzzyMatch`, etc.) land as user demand surfaces.
 //!
 //! Index units are uniform across this module: every position and length is
-//! counted in Unicode scalar values (chars), matching Neo4j/Java. `text.length`
+//! counted in Unicode scalar values (chars), matching APOC/Java. `text.length`
 //! and `text.indexOf` are therefore interchangeable units — `indexOf` used to
 //! return a UTF-8 **byte** offset (Rust's `str::find`), which disagreed with
-//! both `text.length` and Neo4j (`indexOf('cafés','s')` gave 5, not 4).
+//! both `text.length` and APOC (`indexOf('cafés','s')` gave 5, not 4).
 
 use std::sync::OnceLock;
 
@@ -351,7 +351,7 @@ impl ProcedurePlugin for TextProc {
             Self::IndexOf => {
                 let haystack = str_arg(0)?;
                 let needle = str_arg(1)?;
-                // Neo4j's `apoc.text.indexOf` returns a CHARACTER index, and
+                // APOC's `apoc.text.indexOf` returns a CHARACTER index, and
                 // `text.length` here already counts characters. `str::find`
                 // reports a UTF-8 byte offset, so convert: count the chars in
                 // the prefix that precedes the match.

@@ -196,8 +196,8 @@ const EDGE_FILES: &[(&str, &str, &str, &str)] = &[
 
 /// Labels every row of a file carries, independent of any `:LABEL` column.
 ///
-/// Taken from LDBC's own import command
-/// (`cypher/scripts/import-to-neo4j.sh`: `--nodes=Post:Message=...`,
+/// Taken from LDBC's reference import script
+/// (under `cypher/scripts/`: `--nodes=Post:Message=...`,
 /// `--nodes=Comment:Message=...`), which is the authoritative source — the CSVs
 /// do not encode the `Message` supertype anywhere. Without it, the
 /// `(message:Message)` patterns in IC2/IC5/IC8 match nothing.
@@ -248,7 +248,7 @@ async fn declare_label(db: &Uni, label: &str, props: &[(String, DataType)]) -> a
     for (name, ty) in props {
         b = b.property_nullable(name, ty.clone());
     }
-    // LDBC's own Neo4j setup creates id/name indexes before the driver runs, so a
+    // LDBC's reference setup (`cypher/scripts/`) creates id/name indexes before the driver runs, so a
     // run without them is not measuring the same workload. Every complex read
     // starts from an equality lookup — `Person {id: $personId}`,
     // `Tag {name: $tagName}` — and the first instrumented run reported

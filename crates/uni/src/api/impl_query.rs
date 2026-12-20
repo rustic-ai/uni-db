@@ -79,7 +79,7 @@ pub(crate) fn into_parse_error(e: impl std::fmt::Display) -> UniError {
 /// naming every one of them.
 ///
 /// openCypher raises `ParameterMissing` at compile time, before any row is
-/// read, and Neo4j reports the whole set (`Expected parameter(s): a, b`).
+/// read; the error reports the whole set (`Expected parameter(s): a, b`).
 /// Checked from the statement text rather than at first evaluation, which
 /// would name only the first parameter it happened to reach, and none at all
 /// for one in a branch no row evaluated.

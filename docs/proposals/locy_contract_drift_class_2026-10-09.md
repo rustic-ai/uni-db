@@ -345,7 +345,7 @@ what they exist to show.)
     (`clause_column_types`).
 - *Found, not fixed:* Cypher's `sum` over a dynamically typed column skips a value it cannot add
   (`// skip non-numeric` in `CypherSumAccumulator`), so `sum(x.name)` is 0 and a sum of durations
-  is 0. A literal `sum('a')` fails loudly; Neo4j raises a type error for strings and sums
+  is 0. A literal `sum('a')` fails loudly; the reference implementation raises a type error for strings and sums
   durations. The fix is to implement duration sums and error on other types.
   *Fixed after L6:* wider than stated. `avg` dropped the same values (NULL); a typed string column
   was cast to an integer (`sum` of `'12'` and `'3'` was 15, grouped and in a window); a window

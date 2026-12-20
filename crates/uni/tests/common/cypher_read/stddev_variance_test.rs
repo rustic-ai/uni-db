@@ -120,8 +120,8 @@ async fn population_stdev_of_single_value_is_zero() -> Result<()> {
     Ok(())
 }
 
-/// REQ-3 robustness: a non-numeric value in the column is a type error, as in
-/// Neo4j and as `sum` / `avg` answer, not a crash. Mixed [2,4,'x',6] used to
+/// REQ-3 robustness: a non-numeric value in the column is a type error, as
+/// `sum` / `avg` answer, not a crash. Mixed [2,4,'x',6] used to
 /// skip `'x'` (coerced to NULL) and answer the stddev of {2,4,6}, 2.0, matching
 /// the `avg` of the day, which skipped it too.
 #[tokio::test]

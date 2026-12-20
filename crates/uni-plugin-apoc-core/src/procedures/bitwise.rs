@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.bitwise.*` analogue — `uni.bitwise.*` procedures.
 //!
-//! Mirrors Neo4j's `apoc.bitwise.*` namespace. Lives in
+//! Mirrors APOC's `apoc.bitwise.*` namespace. Lives in
 //! `uni-plugin-apoc-core` because it is APOC-equivalent content, not a
 //! replacement for a closed enum in the core engine.
 //!

@@ -30,8 +30,7 @@ fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
 /// a name listed here, so a built-in added without a mode is not callable
 /// rather than silently read-only.
 ///
-/// Modes follow uni's `ProcedureMode` contract, which Neo4j's procedure modes
-/// inspired: `Schema` issues DDL, `Dbms` acts on the database as a whole
+/// Modes follow uni's `ProcedureMode` contract: `Schema` issues DDL, `Dbms` acts on the database as a whole
 /// (storage files, snapshots, the catalog's conformance records) rather than
 /// on graph rows. Any mode but `Read` is refused in a read-only context.
 pub const BUILTIN_PROCEDURE_MODES: &[(&str, ProcedureMode)] = &[

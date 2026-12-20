@@ -4,7 +4,7 @@
 //! Durations sort by length, `min` / `max` follow `ORDER BY`, and `<` between
 //! two durations is null.
 //!
-//! Neo4j orders durations in `ORDER BY` (and so `min` / `max`) by total
+//! Cypher orders durations in `ORDER BY` (and so `min` / `max`) by total
 //! length, a month being 30.436875 days and a day 24 hours, and leaves `<`
 //! between two undefined (null). uni-db sorted months, days and nanoseconds in
 //! turn (`PT48H` before `P1D`); `min` / `max` ranked every pair of temporal

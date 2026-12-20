@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.create.*` analogue — synthesis helpers.
 //!
-//! Mirrors a subset of Neo4j's `apoc.create.*` namespace. The
+//! Mirrors a subset of APOC's `apoc.create.*` namespace. The
 //! virtual-node procedures (`apoc.create.vNode` / `vRelationship`) need
 //! the ephemeral-entity Value-model extension from proposal §4.13.1
 //! and are deferred to that milestone. This file ships the trivial

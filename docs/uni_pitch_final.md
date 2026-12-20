@@ -171,7 +171,7 @@ This is a **cognitive architecture for structured domains** — the working memo
 
 ## 6. Competitive Landscape
 
-|  | Uni | CozoDB | TypeDB | Neo4j |
+|  | Uni | CozoDB | TypeDB | Server graph DB |
 |---|:---:|:---:|:---:|:---:|
 | Embedded (in-process) | ✅ | ✅ | ✗ | ✗ |
 | Property graph + OpenCypher | ✅ | ✗ | ✗ | ✅ |
@@ -267,7 +267,7 @@ Apache 2.0 embedded library drives adoption. Commercial value captured via: mana
 |---|---|---|
 | **Embedded/Serverless** | `Uni::open("./my-graph").build()` | No Docker, no ports, no ops. In-process like SQLite. |
 | **Object-Store-First** | S3/GCS/Azure native backends | Cloud durability without managing infrastructure. |
-| **OpenCypher (100% TCK)** | Standard graph query language | Existing Cypher knowledge transfers. Migration path from Neo4j. |
+| **OpenCypher (100% TCK)** | Standard graph query language | Existing Cypher knowledge transfers. Migration path from other Cypher databases. |
 | **Columnar Analytics** | Arrow/DataFusion engine | Analytical performance without a separate warehouse. |
 | **42 Graph Algorithms** | `CALL algo.pageRank(...)` | Centrality, community, pathfinding, flow — built in. |
 | **Hybrid Search** | Vector + FTS with RRF fusion | Semantic and lexical retrieval unified in `uni.search`. |

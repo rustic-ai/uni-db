@@ -1974,7 +1974,7 @@ where
     // PLAN time and — because Locy plans all rules together — poisons every
     // co-registered rule (issue #111). `cypher_number_expr` decodes a numeric
     // CypherValue and fails on a value that is not a number (`exp(duration)`),
-    // as Neo4j and the row evaluator do: it answered NULL for one, so
+    // as the row evaluator does: it answered NULL for one, so
     // `ceil('x')` was NULL while `abs('x')` was an error.
     Ok(math_fn(crate::df_udfs::cypher_number_expr(first_arg(
         df_args,
@@ -2231,7 +2231,7 @@ fn translate_math_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Resul
         "SIGN" => {
             check_args!(1, df_args, "sign");
             let coerced = crate::df_udfs::cypher_number_expr(first_arg(df_args));
-            // An integer, as in Neo4j and the row evaluator; `signum` is a float.
+            // An integer, as in the row evaluator; `signum` is a float.
             Some(Ok(datafusion::logical_expr::cast(
                 expr_fn::signum(coerced),
                 datafusion::arrow::datatypes::DataType::Int64,
@@ -3414,7 +3414,7 @@ fn coerce_temporal_comparisons(
     }
 
     // Durations have no order (a month has no fixed length): `<` between two
-    // is null, as in Neo4j and the row evaluator. Two duration literals were
+    // is null, as in the row evaluator. Two duration literals were
     // compared natively, field by field (`duration('P1D') < duration('P2D')`
     // was true while the same comparison over properties was null).
     if matches!(left_type, DataType::Interval(_))

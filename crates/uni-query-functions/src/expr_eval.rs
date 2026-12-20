@@ -227,8 +227,8 @@ pub fn current_regex_runtime() -> std::sync::Arc<RegexRuntime> {
 }
 
 /// Compiles `pattern` for Cypher's `=~`: Java (`java.util.regex`) syntax and
-/// defaults, matching the **whole** input, as `Pattern.matches` does in
-/// Neo4j. See [`crate::java_regex`] for the semantics and the limits.
+/// defaults, matching the **whole** input, as Java's `Pattern.matches`
+/// does. See [`crate::java_regex`] for the semantics and the limits.
 ///
 /// # Errors
 ///

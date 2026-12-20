@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.convert.*` analogue — type conversions over Cypher primitives.
 //!
-//! Mirrors Neo4j's `apoc.convert.*` namespace. These overlap somewhat
+//! Mirrors APOC's `apoc.convert.*` namespace. These overlap somewhat
 //! with Cypher's built-in `toString`/`toInteger`/`toFloat`/`toBoolean`
 //! functions but are exposed as procedures (`CALL ... YIELD`) for
 //! parity and for the cases where users want explicit conversion
@@ -14,7 +14,7 @@
 //! Every argument is declared [`ArgType::CypherValue`], so a non-primitive
 //! (list, map, node, …) arrives as an opaque `LargeBinary` envelope rather
 //! than a typed `ScalarValue`. `convert.toString` decodes that envelope and
-//! renders the value the way Neo4j does (`[1, 2, 3]`, `{k: v}`); it used to
+//! renders the value the way APOC does (`[1, 2, 3]`, `{k: v}`); it used to
 //! fall through a catch-all and return NULL, turning real data into nulls in
 //! any ported query that stringified a collection.
 //!
@@ -73,7 +73,7 @@ fn decode_cypher_envelope(bytes: &[u8]) -> Result<Value, FnError> {
         })
 }
 
-/// Render a decoded Cypher value the way Neo4j's `apoc.convert.toString` does.
+/// Render a decoded Cypher value the way APOC's `apoc.convert.toString` does.
 ///
 /// [`Value`]'s `Display` is already Cypher-shaped — a list renders as
 /// `[1, 2, 3]` and a map as `{k: v}`, matching Java's `Collection::toString` —

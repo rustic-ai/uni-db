@@ -127,7 +127,7 @@ pub struct Transaction {
     /// Session's metrics counters (for commit/rollback tracking)
     session_metrics: Arc<crate::api::session::SessionMetricsInner>,
     completed: bool,
-    /// Rollback-only poison flag (bug #15 / Neo4j-style atomicity).
+    /// Rollback-only poison flag (bug #15 / statement atomicity).
     ///
     /// Set to `true` the first time any statement execution returns an `Err`.
     /// Because statements run through `&self` entry points (`execute`, `query`,
@@ -1977,7 +1977,7 @@ impl Transaction {
         // A statement that previously failed poisoned the transaction: reject
         // all further statements AND commit() so half-applied rows in `tx_l0`
         // can never be persisted. `rollback()` does not route through here, so
-        // it still succeeds and discards the private L0 (Neo4j-style).
+        // it still succeeds and discards the private L0 (rollback-only semantics).
         if self.rollback_only.load(Ordering::SeqCst) {
             return Err(UniError::TransactionRollbackOnly);
         }

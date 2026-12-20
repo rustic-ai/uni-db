@@ -8,8 +8,7 @@
 //! `SET n.v = $x` *erased* an existing value. MERGE, `ON CREATE SET` and
 //! `UNWIND .. CREATE` did the same. A NOT NULL key fed from a missing
 //! parameter reported "cannot be null", which blames the data for a mistake in
-//! the call. openCypher raises `ParameterMissing` (TCK `Call1.feature` [11]);
-//! Neo4j raises `Neo.ClientError.Statement.ParameterMissing`.
+//! the call. openCypher raises `ParameterMissing` (TCK `Call1.feature` [11]).
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(unbound_parameter_in_write)'
@@ -202,7 +201,7 @@ fn missing_names(err: UniError, ctx: &str) -> Vec<String> {
 /// Every missing parameter of the statement is named, in order of first
 /// appearance and once each, before anything runs: on a plan-cache miss and
 /// hit, through a transaction, a prepared query and Locy, and for parameters
-/// no row would ever evaluate. Neo4j: `Expected parameter(s): a, b`.
+/// no row would ever evaluate. The message: `Expected parameter(s): a, b`.
 #[tokio::test]
 async fn unbound_parameter_in_write_names_every_missing_parameter() -> Result<()> {
     let db = open().await?;

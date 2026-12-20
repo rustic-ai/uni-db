@@ -150,7 +150,7 @@ fn compute_eccentricity(graph: &GraphProjection, start: u32) -> f64 {
 
     // Check if we visited all? If graph is disconnected, max_dist is max of connected component.
     // If we strictly define eccentricity as max distance to ANY node, it's infinity if disconnected.
-    // But for "Graph Metrics" in tools like Gephi/Neo4j, usually it's per component or largest component.
+    // But for "Graph Metrics" in graph analysis tools, usually it's per component or largest component.
     // Let's return max_dist (max reachable).
 
     max_dist

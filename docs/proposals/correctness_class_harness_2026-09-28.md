@@ -171,7 +171,7 @@ equality on a variable-length target making Lance reject a duplicate column;
 and `elementId` failing to plan on every MATCH-bound variable. Each has a
 regression test that fails with its fix reversed.
 
-Decided 2026-10-01: `sum` over no non-null value is 0, as in Neo4j, not
+Decided 2026-10-01: `sum` over no non-null value is 0, as the reference implementation does, not
 NULL as in SQL. It had been NULL from DataFusion's `sum` and the Cypher-value
 `sum`, but 0 from the row executor's accumulator; all three now agree on 0
 (`bugs::sum_of_nothing_is_zero`), and the `aggregate` relation folds from 0.
@@ -257,7 +257,7 @@ b` (the condition is the `AND` chain up to the reference; an `OR` before it is
 still refused rather than regrouped), `WHERE n:A|B`, Cypher `1 <= {k: 1}`
 (NULL, `=` false, `<>` true), and Locy `x / 0.0` / `toInteger('abc')` (checked
 expression by expression against Cypher). An inline `WHERE` on a
-variable-length relationship stays refused, as Neo4j refuses it.
+variable-length relationship stays refused, as the reference implementation refuses it.
 
 **W6 — fail loud by default.** Each class member found so far was silent.
 Debug-build invariant checks at merge/dedup sites (as `merge_fold_contributions`

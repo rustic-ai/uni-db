@@ -394,7 +394,7 @@ async fn test_all_shortest_paths_no_path() -> anyhow::Result<()> {
         .execute(plan, &prop_manager, &HashMap::new())
         .await?;
 
-    // A mandatory MATCH drops a pair with no path, as openCypher and Neo4j do.
+    // A mandatory MATCH drops a pair with no path, as openCypher specifies.
     // Intended semantics change (user decision, 2026-10-17): this assertion
     // used to pin one row with a NULL path, the old uni-only contract.
     assert!(

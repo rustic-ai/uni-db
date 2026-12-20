@@ -7,7 +7,7 @@ Uni is uniquely positioned for Retrieval-Augmented Generation (RAG) by combining
 | Challenge | Traditional Approach | Uni Approach |
 |-----------|----------------------|--------------|
 | **Latency** | Vector DB query + Graph DB query + App logic merge (~50-100ms) | Single execution plan, local memory access (~5ms) |
-| **Complexity** | Maintaining sync between Pinecone/Weaviate and Neo4j | One schema, one storage engine, one transaction log |
+| **Complexity** | Maintaining sync between Pinecone/Weaviate and a graph database | One schema, one storage engine, one transaction log |
 | **Context** | "Dumb" retrieval of chunks based only on similarity | **GraphRAG**: Retrieve chunks + related entities + relationships |
 
 ---

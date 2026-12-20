@@ -30,7 +30,7 @@ rm -rf storage
 ```
 
 **Talking Points**:
-- "Notice we didn't spin up Neo4j, then Pinecone, then MongoDB."
+- "Notice we didn't spin up a graph database, then Pinecone, then MongoDB."
 - "The import process builds:
     1.  **LSM Trees** for Adjacency (Graph)
     2.  **Lance Datasets** for Properties & Vectors

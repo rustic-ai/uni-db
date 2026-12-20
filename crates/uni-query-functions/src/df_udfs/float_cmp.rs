@@ -559,7 +559,7 @@ pub const CYPHER_FIRST_SEEN_UDAF: &str = "_cypher_first_seen";
 ///
 /// Grouping on [`canonical_cypher_value_key`] makes `1` and `1.0` one group,
 /// but the key itself is the canonical form (`1`), not a value the query
-/// produced. openCypher keeps one of the equal values; Neo4j keeps the first
+/// produced. openCypher keeps one of the equal values; uni keeps the first
 /// one seen, so `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is `1.0`. A
 /// `CypherValue` group key is grouped on its canonical key and emitted through
 /// this aggregate over the original column. The output field is the input

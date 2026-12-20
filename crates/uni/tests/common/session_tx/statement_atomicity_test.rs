@@ -6,7 +6,7 @@ use uni_db::Uni;
 use uni_db::UniError;
 
 /// Regression for bug #15: a failed statement must not leave half-applied rows
-/// in `tx_l0` that a later `commit()` can persist (Neo4j-style rollback-only
+/// in `tx_l0` that a later `commit()` can persist (rollback-only
 /// atomicity).
 ///
 /// A single multi-row `UNWIND ... CREATE` is fed three values where the last

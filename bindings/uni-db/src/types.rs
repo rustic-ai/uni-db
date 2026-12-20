@@ -251,7 +251,7 @@ impl PyNode {
         }
     }
 
-    /// Alias for `id` (Neo4j driver compatibility).
+    /// Alias for `id`.
     #[getter]
     fn element_id(&self) -> PyVid {
         PyVid {
@@ -393,7 +393,7 @@ impl PyEdge {
         }
     }
 
-    /// Alias for `id` (Neo4j driver compatibility).
+    /// Alias for `id`.
     #[getter]
     fn element_id(&self) -> PyEid {
         PyEid {

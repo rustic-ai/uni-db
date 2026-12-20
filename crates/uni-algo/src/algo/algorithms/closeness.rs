@@ -61,7 +61,7 @@ impl Algorithm for Closeness {
                     // Standard = reached / sum_dist (normalized by n-1 usually implies 1/(avg_dist))
                     // Standard def: 1 / avg_dist = 1 / (sum_dist / (n-1)) = (n-1) / sum_dist
                     // But if not connected, standard is 0 or only component.
-                    // Neo4j uses: (reached / (n-1)) / (sum_dist / reached) = reached^2 / ((n-1)sum)
+                    // A common normalization: (reached / (n-1)) / (sum_dist / reached) = reached^2 / ((n-1)sum)
                     // Which is effectively Wasserman-Faust for component?
 
                     // Let's stick to standard harmonic closeness or normalized closeness.

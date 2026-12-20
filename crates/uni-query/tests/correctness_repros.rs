@@ -701,7 +701,7 @@ async fn repro_34_shortestpath_multihop() {
     println!("[34] multi-hop shortestPath -> {res:?}");
     // FIXED (planner.rs): a multi-hop shortestPath is REJECTED rather than
     // silently dropping the second hop's constraint (which returned wrong matches).
-    // Matches Neo4j, which rejects a multi-relationship shortestPath.
+    // A multi-relationship shortestPath is rejected.
     assert!(
         res.is_err(),
         "multi-hop shortestPath must be rejected, not silently reduced to the first hop: {res:?}"

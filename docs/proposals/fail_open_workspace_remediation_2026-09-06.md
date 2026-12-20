@@ -14,7 +14,7 @@ verification and are listed in *Corrections found while implementing*.
 | 2 — corruption | C1-C5 | done — `fix(common,fork): stop manufacturing entity identity from absent data` |
 | 3 — functions | Q1-Q7 (+ D2) | done — `fix(common,query-functions): report a corrupt payload instead of guessing` |
 | 4 — algorithms | A1-A4 | done — `fix(algo): stop scoring a graph the caller did not ask for` |
-| 5 — APOC | P1-P5 | done — `feat(apoc)!: match Neo4j where a plausible answer was hiding a wrong one` |
+| 5 — APOC | P1-P5 | done — `feat(apoc)!: match the reference APOC behaviour where a plausible answer was hiding a wrong one` |
 | decisions | D1-D4 | D1 in `fix(common): make CHECK constraint enforcement independent of spacing`; D2 with Phase 3; D3 no code change; D4 with S1 |
 
 Seven commits, fast-forwarded onto `main`; 34 files, +3067/-262, 22 new test
@@ -189,11 +189,11 @@ risk that Phases 1–4 do not. Sequenced last for that reason.
 
 | id | site | consequence |
 |---|---|---|
-| P1 | `uni-plugin-apoc-core/src/convert.rs:158` | `apoc.convert.toString([1,2,3])` returns **NULL** where Neo4j returns `"[1, 2, 3]"`. Only Bool/Int64/Float64/Utf8 are handled; everything else arrives as `LargeBinary`(JSON) and hits the catch-all. Highest-impact APOC finding — an everyday ported query turns real data into NULL. |
+| P1 | `uni-plugin-apoc-core/src/convert.rs:158` | `apoc.convert.toString([1,2,3])` returns **NULL** where reference APOC returns `"[1, 2, 3]"`. Only Bool/Int64/Float64/Utf8 are handled; everything else arrives as `LargeBinary`(JSON) and hits the catch-all. Highest-impact APOC finding — an everyday ported query turns real data into NULL. |
 | P2 | `uni-plugin-apoc-core/src/create.rs:149` | `apoc.create.uuids(2_000_000)` silently returns 1,000,000 rows. The cap is deliberate; the silence is the defect. |
 | P3 | `uni-plugin-apoc-core/src/text.rs:335` | `apoc.text.repeat` silently truncates. Same shape as P2 — two siblings truncating identically, so neither corrects the other. |
-| P4 | `uni-plugin-apoc-core/src/text.rs:345` | `indexOf` returns a UTF-8 **byte** offset; Neo4j returns a character index (`indexOf('cafés','s')` → 5 vs 4). `text.length` counts scalar values, so the pair is not even self-consistent. **Fixing this changes results for existing users** — needs a note in the release notes at minimum. |
-| P5 | `uni-plugin-apoc-core/src/number.rs:144` | `parse().ok()` where APOC uses `DecimalFormat`: `"3.7"` → 3 and `"1,234"` → 1234 in Neo4j, both NULL here. NULL on genuine garbage is correct. Medium confidence; verify against APOC's documented behaviour before changing. |
+| P4 | `uni-plugin-apoc-core/src/text.rs:345` | `indexOf` returns a UTF-8 **byte** offset; reference APOC returns a character index (`indexOf('cafés','s')` → 5 vs 4). `text.length` counts scalar values, so the pair is not even self-consistent. **Fixing this changes results for existing users** — needs a note in the release notes at minimum. |
+| P5 | `uni-plugin-apoc-core/src/number.rs:144` | `parse().ok()` where APOC uses `DecimalFormat`: `"3.7"` → 3 and `"1,234"` → 1234 in reference APOC, both NULL here. NULL on genuine garbage is correct. Medium confidence; verify against APOC's documented behaviour before changing. |
 
 ## Decisions needed — not patches
 
@@ -212,7 +212,7 @@ risk that Phases 1–4 do not. Sequenced last for that reason.
 | **D2** | **Change the fast-decode quartet to `Result<Option<T>>`.** `Ok(None)` = wrong tag (a type mismatch the caller handles); `Err` = tag matched but payload corrupt. Matches the slow-path sibling `decode_msgpack`. | The 13 call sites split into three treatments, not one blanket `?`: fast-path comparison helpers bail to `None` (their caller re-decodes through the `Result`-returning slow path, so this defers to the layer that can report — a fallback, not a swallow); the arithmetic helpers use the existing `CvArithOutcome::Error`; the sites that produce a final answer propagate. |
 | **D3** | **Keep the `immutable` / `pure` default for an absent volatility field, on all four surfaces** (Rhai, Extism, Wasm, the Python binding). No code change. | It is documented, tested and shown in user docs on every surface; flipping it costs constant folding for every existing plugin that omits the field. Recorded here so the next audit does not re-open it. |
 | **D4** | **An absent `abi-extism` assumes `^1`**, mirroring what the Component Model loader does for a manifest omitting `abi` (`uni-plugin-wasm/src/loader.rs:1158`). | A plugin that never declared the field keeps loading; only a declared-and-unsupported range is refused. |
-| **P4 / P5** | **Fix both; ship as `feat!` with a release note.** | `apoc.text.indexOf` returning a byte offset is also self-inconsistent with `apoc.text.length` in the same file, so it is a correctness bug independent of Neo4j parity — and it is a silent numeric change to a function used in slicing arithmetic, which is why it warrants a breaking-change marker rather than a footnote. |
+| **P4 / P5** | **Fix both; ship as `feat!` with a release note.** | `apoc.text.indexOf` returning a byte offset is also self-inconsistent with `apoc.text.length` in the same file, so it is a correctness bug independent of reference-APOC parity — and it is a silent numeric change to a function used in slicing arithmetic, which is why it warrants a breaking-change marker rather than a footnote. |
 
 ## Corrections found while implementing
 

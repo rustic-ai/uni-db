@@ -3,7 +3,7 @@
 
 //! Numeric functions and statistics take numbers, and reject anything else.
 //!
-//! As in Neo4j, `ceil('x')` or `sqrt` of a duration is a type error, and so
+//! `ceil('x')` or `sqrt` of a duration is a type error, and so
 //! is `stDev` or `percentileCont` over strings. The DataFusion path converted
 //! its argument through `_cypher_to_float64`, which turns a non-number into
 //! NULL, so these answered NULL while `abs('x')` and the row evaluator's math
