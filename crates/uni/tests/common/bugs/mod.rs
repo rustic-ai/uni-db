@@ -290,3 +290,5 @@ pub mod issue_363_364_profile_metrics;
 pub mod issues_360_361_optimizer;
 // K4: decorrelated subqueries against per-row evaluation on random graphs.
 pub mod decorrelation_differential;
+// Expressions that unify a CRDT property with another value (coalesce, CASE, lists, UNION).
+pub mod crdt_type_unification;

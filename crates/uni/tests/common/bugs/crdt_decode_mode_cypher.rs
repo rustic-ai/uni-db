@@ -29,7 +29,7 @@ use uni_store::backend::types::{ScanRequest, WriteMode};
 
 /// An ORSet whose live dot `(a, 2)` lies beyond its version vector `a: 1`:
 /// it parses, and `uni_crdt::decode` refuses it (#369).
-const INVALID_ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",2]]},"vv":{"a":1}}}"#;
+pub(super) const INVALID_ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",2]]},"vv":{"a":1}}}"#;
 
 /// [`INVALID_ORSET`] as MessagePack, the form a flushed CRDT column stores.
 ///
@@ -65,7 +65,7 @@ fn invalid_orset_msgpack() -> Vec<u8> {
 
 /// A database in `mode` holding one flushed `:Doc` whose `tags` CRDT is
 /// [`INVALID_ORSET`] on disk.
-async fn db_with_invalid_flushed_crdt(mode: CrdtDecodeMode) -> Result<Uni> {
+pub(super) async fn db_with_invalid_flushed_crdt(mode: CrdtDecodeMode) -> Result<Uni> {
     let db = Uni::in_memory()
         .config(UniConfig {
             crdt_decode_mode: mode,

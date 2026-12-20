@@ -415,10 +415,17 @@ pub(crate) fn rewrite_simple_case_to_generic(
 /// Priority rules (design spec):
 /// 1. All same (excluding Null) → that type
 /// 2. All numeric → widest
-/// 3. Any string → Utf8
+/// 3. Strings, possibly with CypherValues → Utf8
 /// 4. All DateTime struct → DateTime struct type
 /// 5. All Time struct → Time struct type
-/// 6. Fallback → Utf8
+/// 6. Any LargeBinary → LargeBinary
+/// 7. All graph entities → LargeBinary
+/// 8. Fallback → LargeBinary
+///
+/// A Cypher `CASE` (and `coalesce`, which lowers to one) returns the chosen
+/// branch's value as it is: no branch is converted to another's type. The
+/// CypherValue encoding is the one Arrow type that holds every Cypher value,
+/// so it is the common type of any mix no narrower rule covers.
 pub(crate) fn find_common_result_type(
     types: &[DataType],
     _schema: &datafusion::common::DFSchema,
@@ -452,8 +459,19 @@ pub(crate) fn find_common_result_type(
         return widest;
     }
 
-    // Rule 3: Any string → Utf8
-    if non_null_types.iter().any(|t| is_string_type(t)) {
+    // Rule 3: Strings, possibly with CypherValues → Utf8. A CypherValue
+    // branch is decoded to a string by `coerce_branch_to`.
+    //
+    // Only those: a string mixed with any other type is not a string. Casting
+    // the other branch to Utf8 stringified it (`CASE … THEN true ELSE 'x' END`
+    // returned `'true'`) or failed outright: a CRDT (`Binary` MessagePack) cast
+    // to Utf8 is "Encountered non UTF-8 data", and a map struct has no Utf8
+    // cast. Such mixes take the CypherValue fallback below.
+    if non_null_types.iter().any(|t| is_string_type(t))
+        && non_null_types
+            .iter()
+            .all(|t| is_string_type(t) || matches!(t, DataType::LargeBinary))
+    {
         return DataType::Utf8;
     }
 
@@ -504,8 +522,16 @@ pub(crate) fn find_common_result_type(
         return DataType::LargeBinary;
     }
 
-    // Rule 8: Fallback → Utf8
-    DataType::Utf8
+    // Rule 8: Fallback → LargeBinary (CypherValue).
+    //
+    // Any other mix — a CRDT, a map, a list, a boolean or a temporal value
+    // beside a value of another type — has no Arrow type in common but the
+    // CypherValue encoding, and `coerce_branch_to` converts each branch to it
+    // through a UDF that reads the value as it is (a CRDT through
+    // `uni_crdt::decode_stored`). The old Utf8 fallback cast them instead,
+    // which stringified some (`[1]` → `'[1]'`, a null CRDT beside `0` →
+    // `'0'`) and failed on the rest.
+    DataType::LargeBinary
 }
 
 /// Is this Arrow type a graph entity struct — a node or a relationship?
@@ -918,12 +944,68 @@ mod tests {
         assert_eq!(common, DataType::Float64);
     }
 
+    /// Strings unify to Utf8, also beside a CypherValue (decoded to a string).
     #[test]
-    fn test_find_common_result_type_any_string() {
-        let types = vec![DataType::Int64, DataType::Utf8, DataType::Float64];
+    fn test_find_common_result_type_strings() {
         let schema = datafusion::common::DFSchema::empty();
-        let common = find_common_result_type(&types, &schema);
-        assert_eq!(common, DataType::Utf8);
+        for types in [
+            vec![DataType::Utf8, DataType::LargeUtf8, DataType::Null],
+            vec![DataType::LargeBinary, DataType::Utf8],
+        ] {
+            assert_eq!(
+                find_common_result_type(&types, &schema),
+                DataType::Utf8,
+                "{types:?}"
+            );
+        }
+    }
+
+    /// A string beside a value of another type is not a string: the mix keeps
+    /// each value as it is, in the CypherValue encoding.
+    ///
+    /// Utf8 here made `CASE … THEN 1 ELSE 'x' END` return `'1'`, and failed on
+    /// a CRDT (`Binary`), whose MessagePack bytes are not UTF-8.
+    #[test]
+    fn test_find_common_result_type_string_beside_another_type() {
+        let schema = datafusion::common::DFSchema::empty();
+        for types in [
+            vec![DataType::Int64, DataType::Utf8, DataType::Float64],
+            vec![DataType::Boolean, DataType::Utf8],
+            vec![DataType::Binary, DataType::Utf8],
+        ] {
+            assert_eq!(
+                find_common_result_type(&types, &schema),
+                DataType::LargeBinary,
+                "{types:?}"
+            );
+        }
+    }
+
+    /// A CRDT (`Binary`) beside any other type unifies to CypherValue, never
+    /// to Utf8, and two CRDTs stay `Binary`.
+    #[test]
+    fn test_find_common_result_type_crdt() {
+        let schema = datafusion::common::DFSchema::empty();
+        for other in [
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Boolean,
+            DataType::LargeBinary,
+            DataType::new_list(DataType::Int64, true),
+        ] {
+            assert_eq!(
+                find_common_result_type(&[DataType::Binary, other.clone()], &schema),
+                DataType::LargeBinary,
+                "Binary beside {other:?}"
+            );
+        }
+        assert_eq!(
+            find_common_result_type(
+                &[DataType::Binary, DataType::Null, DataType::Binary],
+                &schema
+            ),
+            DataType::Binary
+        );
     }
 
     /// Two node structs of differing shape unify to CypherValue, not Utf8.
@@ -976,18 +1058,27 @@ mod tests {
         assert_eq!(common, node);
     }
 
-    /// A non-entity struct is not an entity: it has no identity field, so it
-    /// keeps the old fallback rather than being encoded as an entity.
+    /// A non-entity struct is not an entity: it has no identity field. Two
+    /// map structs of differing shape take the fallback, the CypherValue
+    /// encoding (a struct has no Utf8 cast, so the old Utf8 fallback failed
+    /// at planning).
     #[test]
     fn test_find_common_result_type_plain_structs_are_not_entities() {
         use datafusion::arrow::datatypes::Field;
         let a = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
         let b = DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into());
+        assert!(
+            !is_entity_struct(&a) && !is_entity_struct(&b),
+            "only structs carrying `_vid`/`_eid` are entities"
+        );
         let schema = datafusion::common::DFSchema::empty();
         assert_eq!(
-            find_common_result_type(&[a, b], &schema),
-            DataType::Utf8,
-            "only structs carrying `_vid`/`_eid` are entities"
+            find_common_result_type(&[a.clone(), b], &schema),
+            DataType::LargeBinary
+        );
+        assert_eq!(
+            find_common_result_type(&[a, DataType::Int64], &schema),
+            DataType::LargeBinary
         );
     }
 

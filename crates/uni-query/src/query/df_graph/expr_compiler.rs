@@ -2470,11 +2470,17 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             Some(DataType::LargeBinary)
         } else {
             // One type among the non-null branches: cast the `Null` ones to it.
-            // Several: leave them (numeric mixes are not unified here).
+            // Several: the CASE returns whichever branch runs, as it is, so
+            // the branches meet in the CypherValue encoding. Leaving them as
+            // they were let `CaseExpr` refuse the mix ("multiple data types")
+            // or declare the first branch's type and then return another's
+            // (`coalesce(crdt, size(…))` on a null CRDT: "expected Binary but
+            // found Int64").
             let mut typed = branches.iter().flatten().filter(|t| **t != DataType::Null);
             match typed.next() {
                 Some(first) if typed.all(|t| t == first) => Some(first.clone()),
-                _ => None,
+                Some(_) => Some(DataType::LargeBinary),
+                None => None,
             }
         };
         if let Some(target) = target {

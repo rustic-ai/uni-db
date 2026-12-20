@@ -1068,29 +1068,47 @@ fn translate_case_expression(
     else_expr: &Option<Box<Expr>>,
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
-    let mut case_builder = if let Some(match_expr) = operand {
-        let match_df = cypher_expr_to_df(match_expr, context)?;
-        datafusion::logical_expr::case(match_df)
-    } else {
-        datafusion::logical_expr::when(
-            cypher_expr_to_df(&when_then[0].0, context)?,
-            cypher_expr_to_df(&when_then[0].1, context)?,
-        )
-    };
+    let operand = operand
+        .as_deref()
+        .map(|e| cypher_expr_to_df(e, context))
+        .transpose()?;
+    let when_then = when_then
+        .iter()
+        .map(|(w, t)| {
+            Ok((
+                cypher_expr_to_df(w, context)?,
+                cypher_expr_to_df(t, context)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let else_expr = else_expr
+        .as_deref()
+        .map(|e| cypher_expr_to_df(e, context))
+        .transpose()?;
+    Ok(case_expr(operand, when_then, else_expr))
+}
 
-    let start_idx = if operand.is_some() { 0 } else { 1 };
-    for (when_expr, then_expr) in when_then.iter().skip(start_idx) {
-        let when_df = cypher_expr_to_df(when_expr, context)?;
-        let then_df = cypher_expr_to_df(then_expr, context)?;
-        case_builder = case_builder.when(when_df, then_df);
-    }
-
-    if let Some(else_e) = else_expr {
-        let else_df = cypher_expr_to_df(else_e, context)?;
-        Ok(case_builder.otherwise(else_df)?)
-    } else {
-        Ok(case_builder.end()?)
-    }
+/// Build a `CASE` expression whose branches may differ in type.
+///
+/// Not DataFusion's `CaseBuilder`: it refuses, at build time, literal branches
+/// of different types ("CASE expression 'then' values had multiple data
+/// types"), so `CASE … THEN date('2020-01-01') ELSE 0 END` and
+/// `coalesce(date('2020-01-01'), 0)` failed while the same shapes over columns
+/// planned. Branch types are unified later, in `coerce_case_results`, which
+/// handles any mix.
+fn case_expr(
+    operand: Option<DfExpr>,
+    when_then: Vec<(DfExpr, DfExpr)>,
+    else_expr: Option<DfExpr>,
+) -> DfExpr {
+    DfExpr::Case(datafusion::logical_expr::Case::new(
+        operand.map(Box::new),
+        when_then
+            .into_iter()
+            .map(|(w, t)| (Box::new(w), Box::new(t)))
+            .collect(),
+        else_expr.map(Box::new),
+    ))
 }
 
 /// Translate a map projection expression to DataFusion.
@@ -2780,22 +2798,27 @@ fn translate_function_call(
             }
             let n = df_args.len();
             let (init, last) = df_args.split_at(n - 1);
-            let mut builder = datafusion::logical_expr::conditional_expressions::CaseBuilder::new(
-                None,
-                vec![],
-                vec![],
-                None,
-            );
-            for arg in init {
-                builder.when(arg.clone().is_not_null(), arg.clone());
-            }
-            return Ok(builder.otherwise(last[0].clone())?);
+            let when_then = init
+                .iter()
+                .map(|arg| (arg.clone().is_not_null(), arg.clone()))
+                .collect();
+            return Ok(case_expr(None, when_then, Some(last[0].clone())));
         }
         "NULLIF" => {
             require_args(&df_args, 2, "nullif")?;
-            return Ok(datafusion::functions::expr_fn::nullif(
-                df_args[0].clone(),
-                df_args[1].clone(),
+            // `nullIf(a, b)` is `a` unless `a = b`, under Cypher equality.
+            // DataFusion's `nullif` coerces both arguments to one type, so it
+            // refused a pair of different types at planning ("Binary and Int64
+            // is not comparable") or at run time (`Int64 == Utf8`), where
+            // Cypher equality is just false. As a CASE, the comparison and the
+            // result take the Cypher coercions every `=` and CASE get.
+            return Ok(case_expr(
+                None,
+                vec![(
+                    df_args[0].clone().eq(df_args[1].clone()),
+                    lit(ScalarValue::Null),
+                )],
+                Some(df_args[0].clone()),
             ));
         }
         _ => {}
