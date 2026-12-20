@@ -1,0 +1,15 @@
+# Functions whose match must classify every variant (RFC 2026-12-19, section
+# 5.1, class K2). check_source_patterns.py's `exhaustive-match` rule requires
+# `#[deny(clippy::wildcard_enum_match_arm)]` directly above each one.
+#
+# Format: <path> <fn name> -- <why it must be exhaustive>
+crates/uni-query/src/query/planner.rs children -- the child map every LogicalPlan walker recurses through
+crates/uni-query/src/query/planner.rs children_mut -- the mutable child map behind map_children
+crates/uni-query/src/query/df_graph/apply.rs is_procedure_call -- decides the CALL {} read cache and parameter routing
+crates/uni-cypher/src/visit.rs walk_clause -- the AST walk behind read-only, authorization and write checks
+crates/uni-cypher/src/visit.rs walk_expr -- reaches subquery bodies the read-only check must see
+crates/uni-cypher/src/visit.rs walk_schema_command -- reaches expressions inside DDL
+crates/uni-cypher/src/visit.rs walk_set_item -- reaches SET / ON MATCH / ON CREATE expressions
+crates/uni-cypher/src/visit.rs walk_remove_item -- reaches REMOVE expressions
+crates/uni-cypher/src/visit.rs is_write -- the write classification of a clause
+crates/uni-cypher/src/visit.rs is_read_only -- the read-only classification of a schema command

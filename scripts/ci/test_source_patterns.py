@@ -24,6 +24,14 @@ MUST_REPORT = [
     "`demo::wrong-kind` (crates/demo/src/lib.rs:17) is listed as 'error'",
     "`demo::stale` is listed but no longer in source",
     "`demo::eval-unregistered` (crates/demo/src/lib.rs:24) is not in",
+    "`QueryPlanner::new(` at crates/demo/src/lib.rs:31 builds a planner/executor from scratch",
+    "`Executor::root(` at crates/demo/src/lib.rs:35 builds a planner/executor from scratch",
+    "`Executor::root_with_writer(` at crates/demo/src/lib.rs:39 builds a planner/executor",
+    "`PlannerEnv::detached(` at crates/demo/src/lib.rs:43 builds a planner/executor",
+    "`Executor::root(` appears 2 times in crates/uni/src/api/mod.rs",
+    "exhaustive-match: `lost_lint` (crates/demo/src/walk.rs:15) lacks",
+    "exhaustive-match: `renamed_away` is no longer defined in crates/demo/src/walk.rs",
+    "exhaustive-match: crates/demo/src/gone.rs (listed for `anything`) does not exist",
 ]
 MUST_NOT_REPORT = [
     "demo::registered",
@@ -31,13 +39,20 @@ MUST_NOT_REPORT = [
     "demo::eval-in-comment",
     "demo::in-unit-test",
     "demo::in-tests-dir",
+    # Construction in prose, in a unit-test module and in `tests/` is exempt.
+    "crates/demo/src/lib.rs:46",
+    "crates/demo/src/lib.rs:52",
+    "crates/demo/src/lib.rs:53",
+    "crates/demo/tests/it.rs",
+    "`keeps_lint`",
 ]
 
 
 def main() -> int:
     done = subprocess.run(
         [sys.executable, str(HERE / "check_source_patterns.py"), "--root", str(FIXTURE),
-         "--registry", str(FIXTURE / "failpoints.txt")],
+         "--registry", str(FIXTURE / "failpoints.txt"),
+         "--exhaustive", str(FIXTURE / "exhaustive_fns.txt")],
         capture_output=True,
         text=True,
     )

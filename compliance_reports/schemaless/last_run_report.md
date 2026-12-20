@@ -1,19 +1,17 @@
 # TCK Compliance Report
 
-**Generated:** 2026-12-19 14:56:39
-**Results:** `results_20261219_145639.json`
-**Compared to:** `results_20261027_113104.json`
+**Generated:** 2026-12-19 15:38:12
+**Results:** `results_20261219_153812.json`
+**Compared to:** `results_20261219_145639.json`
 
 ## Summary
 
 | Metric | Current | Previous | Delta |
 |--------|---------|----------|-------|
-| Scenarios | 3929 | 3926 | +3 |
-| Passed | 3928 | 3925 | +3 |
+| Scenarios | 3929 | 3929 |  |
+| Passed | 3928 | 3928 |  |
 | Failed | 0 | 0 |  |
-| Pass Rate | 100.0% | 100.0% | 📈 +0.0pp |
-
-**🆕 New:** 3 scenarios added
+| Pass Rate | 100.0% | 100.0% | ➡️ +0.0pp |
 
 ## Feature Breakdown
 

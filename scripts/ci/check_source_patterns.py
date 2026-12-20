@@ -4,7 +4,7 @@
 """Source-pattern guard for Rust code (RFC 2026-12-19, section 5.3).
 
 Each rule names a pattern that may appear only where an allowlist says, every
-allowlist entry carrying its reason. Today there is one rule:
+allowlist entry carrying its reason. The rules:
 
   failpoint-registry  every `fail_point!("name")` and `fail::eval("name", ..)`
                       in non-test code is listed in
@@ -13,16 +13,40 @@ allowlist entry carrying its reason. Today there is one rule:
                       draws its `ArmFailpoint` targets from that list, so an
                       unlisted seam is one no fault-model run ever arms.
 
-The Rust test `fault_model::registry::failpoint_registry_is_complete` checks
-the same thing from inside the test binary; this guard runs without a build,
+  fresh-construction  a planner or executor built from scratch
+                      (`QueryPlanner::new(`, `PlannerEnv::detached(`,
+                      `Executor::root(`, `Executor::root_with_writer(`)
+                      appears in non-test code only in the factory files of
+                      CONSTRUCTION_ALLOWLIST, at most as often as listed.
+                      Anywhere else it builds a planner or executor that
+                      silently lacks the database's configuration (the
+                      #362-#365 class K3: a subquery planner without the
+                      plugin registry, PROFILE without parameters or
+                      statistics, Locy without the L0 manager). Derive from
+                      `PlannerEnv::planner()`, `QueryPlanner::child()` or
+                      `Executor::child()` instead.
+  exhaustive-match    every function listed in scripts/ci/exhaustive_fns.txt
+                      still exists and carries
+                      `#[deny(clippy::wildcard_enum_match_arm)]` among the
+                      attributes directly above it. Clippy enforces the lint
+                      only where the attribute is; deleting the attribute (or
+                      renaming the function) would silently drop the guarantee
+                      that a new `LogicalPlan` / `Clause` / `Expr` variant
+                      fails to compile until these matches classify it
+                      (RFC 2026-12-19, section 5.1, class K2).
+
+For failpoint-registry, the Rust test
+`fault_model::registry::failpoint_registry_is_complete` checks the same thing
+from inside the test binary; this guard runs without a build,
 in pr.yml's static-guards job. Both skip `tests/`, `benches/`, `examples/`,
 `fuzz/` and `target/` directories, the rest of a file after its first
-`#[cfg(test)] mod`, and a `fail_point!` that follows `//` on its line.
+`#[cfg(test)] mod`, and a match that follows `//` on its line.
 
     python3 scripts/ci/check_source_patterns.py
-    python3 scripts/ci/check_source_patterns.py --root DIR --registry FILE
+    python3 scripts/ci/check_source_patterns.py --root DIR --registry FILE \
+        --exhaustive FILE
 
-`--root` and `--registry` exist for the negative control
+`--root`, `--registry` and `--exhaustive` exist for the negative control
 (scripts/ci/test_source_patterns.py), which points the guard at a fixture
 tree that must trip every rule.
 
@@ -38,6 +62,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = Path("crates/uni/tests/common/fault_model/failpoints.txt")
+EXHAUSTIVE = Path("scripts/ci/exhaustive_fns.txt")
+DENY_WILDCARD = "#[deny(clippy::wildcard_enum_match_arm)]"
 SCAN_ROOTS = ("crates", "bindings")
 SKIP_DIRS = {"tests", "benches", "examples", "fuzz", "target"}
 
@@ -46,6 +72,32 @@ SKIP_DIRS = {"tests", "benches", "examples", "fuzz", "target"}
 # seam out of the registry, so the fault model never armed it.
 FAIL_POINT = re.compile(r'(?:fail_point!|fail::eval)\s*\(\s*"([^"]*)"\s*(,)?')
 TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\(crate\))?\s+)?mod\s")
+
+# Constructors that build a planner or executor without inheriting anything.
+CONSTRUCTION = re.compile(
+    r"\b(QueryPlanner::new|PlannerEnv::detached|Executor::root_with_writer|Executor::root)\s*\("
+)
+
+# (path, constructor) -> (allowed occurrences, reason). Every other non-test
+# occurrence of a CONSTRUCTION pattern is a violation, and so is an allowlisted
+# file holding more occurrences than listed.
+CONSTRUCTION_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni-query/src/query/planner.rs", "QueryPlanner::new"): (
+        1,
+        "PlannerEnv::planner, the one root-planner constructor (QueryPlanner::new is private)",
+    ),
+    ("crates/uni/src/api/mod.rs", "Executor::root"): (
+        1,
+        "build_executor_template: the database handle's one root executor; every statement "
+        "executor is a copy of it (UniInner::statement_executor)",
+    ),
+    ("crates/uni-query/src/query/executor/procedure_host.rs", "Executor::root"): (
+        1,
+        "execute_inner_query on a host built from components with no parent executor "
+        "(QueryProcedureHost::from_components in low-level tests); every database path "
+        "sets one with with_parent_executor",
+    ),
+}
 
 
 def source_files(root: Path):
@@ -71,6 +123,45 @@ def failpoints_in(text: str) -> list[tuple[str, bool, int]]:
             continue
         out.append((m.group(1), m.group(2) is not None, text.count("\n", 0, m.start()) + 1))
     return out
+
+
+def production_matches(text: str, pattern: re.Pattern[str]) -> list[tuple[str, int]]:
+    """(group 1, line) for every match of `pattern` in the production part of text."""
+    cut = TEST_MOD.search(text)
+    end = cut.start() if cut else len(text)
+    out = []
+    for m in pattern.finditer(text, 0, end):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if "//" in text[line_start : m.start()]:
+            continue
+        out.append((m.group(1), text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def check_fresh_construction(root: Path) -> list[str]:
+    counts: dict[tuple[str, str], list[int]] = {}
+    for path in source_files(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(root).as_posix()
+        for ctor, line in production_matches(text, CONSTRUCTION):
+            counts.setdefault((rel, ctor), []).append(line)
+    problems = []
+    for (rel, ctor), lines in sorted(counts.items()):
+        allowed, _reason = CONSTRUCTION_ALLOWLIST.get((rel, ctor), (0, ""))
+        if len(lines) <= allowed:
+            continue
+        where = ", ".join(f"{rel}:{n}" for n in lines)
+        if allowed == 0:
+            problems.append(
+                f"fresh-construction: `{ctor}(` at {where} builds a planner/executor from "
+                "scratch outside the factory files"
+            )
+        else:
+            problems.append(
+                f"fresh-construction: `{ctor}(` appears {len(lines)} times in {rel} "
+                f"({where}); the allowlist permits {allowed}"
+            )
+    return problems
 
 
 def read_registry(path: Path) -> dict[str, str]:
@@ -110,23 +201,88 @@ def check_failpoint_registry(root: Path, registry: Path) -> list[str]:
     return problems
 
 
+def read_exhaustive(path: Path) -> list[tuple[str, str, str]]:
+    """(file, function, reason) per line `file fn -- reason`."""
+    out = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        head, sep, reason = line.partition(" -- ")
+        parts = head.split()
+        if len(parts) != 2 or not sep or not reason.strip():
+            raise SystemExit(f"{path}: malformed line (want `file fn -- reason`): {raw!r}")
+        out.append((parts[0], parts[1], reason.strip()))
+    return out
+
+
+def check_exhaustive_match(root: Path, listing: Path) -> list[str]:
+    problems = []
+    for rel, name, _reason in read_exhaustive(listing):
+        path = root / rel
+        if not path.is_file():
+            problems.append(f"exhaustive-match: {rel} (listed for `{name}`) does not exist")
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        decl = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{re.escape(name)}\s*[<(]")
+        sites = [i for i, line in enumerate(lines) if decl.match(line)]
+        if not sites:
+            problems.append(f"exhaustive-match: `{name}` is no longer defined in {rel}")
+            continue
+        for i in sites:
+            # The attributes and doc comments directly above the function.
+            j = i - 1
+            attrs = []
+            while j >= 0 and lines[j].strip().startswith(("#[", "///", "//")):
+                attrs.append(lines[j].strip())
+                j -= 1
+            if DENY_WILDCARD not in attrs:
+                problems.append(
+                    f"exhaustive-match: `{name}` ({rel}:{i + 1}) lacks {DENY_WILDCARD}"
+                )
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--registry", type=Path, default=None)
+    parser.add_argument("--exhaustive", type=Path, default=None)
     args = parser.parse_args()
     root = args.root.resolve()
     registry = args.registry or (root / REGISTRY)
-    problems = check_failpoint_registry(root, registry)
+    exhaustive = args.exhaustive or (ROOT / EXHAUSTIVE)
+    failpoint_problems = check_failpoint_registry(root, registry)
+    construction_problems = check_fresh_construction(root)
+    exhaustive_problems = check_exhaustive_match(root, exhaustive)
+    problems = failpoint_problems + construction_problems + exhaustive_problems
     if problems:
         print("source-pattern violations:\n")
         print("\n".join(f"  - {p}" for p in problems))
-        print(
-            "\nfix: list the failpoint in "
-            "crates/uni/tests/common/fault_model/failpoints.txt (or remove a stale entry)"
-        )
+        if failpoint_problems:
+            print(
+                "\nfix: list the failpoint in "
+                "crates/uni/tests/common/fault_model/failpoints.txt (or remove a stale entry)"
+            )
+        if construction_problems:
+            print(
+                "\nfix: derive the planner from the statement's PlannerEnv "
+                "(`env.planner()`, `planner.child()`) and the executor from its parent "
+                "(`executor.child()`, `UniInner::statement_executor`); a new factory site "
+                "goes in CONSTRUCTION_ALLOWLIST with its reason"
+            )
+        if exhaustive_problems:
+            print(
+                "\nfix: keep #[deny(clippy::wildcard_enum_match_arm)] on every function in "
+                "scripts/ci/exhaustive_fns.txt (or update the listing with a reason)"
+            )
         return 1
-    print(f"OK: {len(read_registry(registry))} failpoints, registry matches source")
+    print(
+        f"OK: {len(read_registry(registry))} failpoints, registry matches source; "
+        f"no planner/executor built from scratch outside {len(CONSTRUCTION_ALLOWLIST)} "
+        f"allowlisted factory sites; "
+        f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint"
+    )
     return 0
 
 

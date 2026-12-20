@@ -602,11 +602,15 @@ jobs:
       # long randomized run, `fault_model::tests::soak_nightly`, is #[ignore]d
       # and deliberately not matched here: `--run-ignored all` would run it on
       # every PR. The nightly `fault-model` job runs it.
+      # `api_paths::tests::pr_` is the API-path differential's PR set (RFC
+      # section 6.2): its read-only-after-crash paths need the crash harness,
+      # which only this lane's `failpoints` build has. Its nightly set is
+      # #[ignore]d and run by the nightly ignored-test sweep.
       - name: Run the crash/reopen suite under failpoints
         run: |
           cargo nextest run -p uni-db -p uni-store \
             --features failpoints --run-ignored all \
-            -E 'test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_/)'
+            -E 'test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)'
 
       # The macros must stay inert without the feature, because that is the
       # configuration every other job builds. A `fail_point!` that changed

@@ -75,7 +75,7 @@ DEDICATED_LANES: list[tuple[str, str, str]] = [
     ),
     (
         ".github/workflows/pr.yml",  # failpoint crash suite, --run-ignored all
-        "test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_/)",
+        "test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)",
         "package(uni-db) | package(uni-store)",
     ),
     (

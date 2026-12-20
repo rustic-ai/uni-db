@@ -15,6 +15,9 @@
 
 #[path = "common/algo/mod.rs"]
 mod algo;
+// API-path differential (K3): every query through every API path.
+#[path = "common/api_paths/mod.rs"]
+mod api_paths;
 #[path = "common/bugs/mod.rs"]
 mod bugs;
 #[path = "common/crdt/mod.rs"]

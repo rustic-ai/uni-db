@@ -26,9 +26,30 @@ fn eval_unregistered() {
 
 // if fail::eval("demo::eval-in-comment", |_| ()).is_some() {}
 
+fn subquery_planner(schema: Schema) -> QueryPlanner {
+    // A planner built from the schema alone, as the K3 subquery sites did.
+    QueryPlanner::new(schema)
+}
+
+fn ad_hoc_executor(storage: Storage) -> Executor {
+    Executor::root(storage)
+}
+
+fn ad_hoc_writer_executor(storage: Storage, writer: Writer) -> Executor {
+    Executor::root_with_writer(storage, writer)
+}
+
+fn detached_env(schema: Schema) -> PlannerEnv {
+    PlannerEnv::detached(schema)
+}
+
+// Executor::root(storage) in prose must not count.
+
 #[cfg(test)]
 mod tests {
     fn unit() {
         fail::fail_point!("demo::in-unit-test");
+        let _ = PlannerEnv::detached(schema()).planner();
+        let _ = Executor::root(storage());
     }
 }
