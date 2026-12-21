@@ -2112,68 +2112,6 @@ impl IndexManager {
         Ok(())
     }
 
-    /// Create composite index for unique constraint
-    #[cfg(feature = "lance-backend")]
-    pub async fn create_composite_index(&self, label: &str, properties: &[String]) -> Result<()> {
-        let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
-        }
-
-        // Lance supports multi-column indexes.
-        let index_name = format!("{}_{}_composite", label, properties.join("_"));
-        let columns: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
-        let table = table_names::vertex_table_name(label);
-
-        if let Some(backend) = self.backend.as_ref() {
-            if backend.table_exists(&table).await? {
-                info!("Building composite index '{}' on '{}'", index_name, table);
-                let outcome = if let Err(e) = backend
-                    .create_scalar_index(
-                        &table,
-                        &columns,
-                        crate::backend::types::ScalarIndexType::BTree,
-                        Some(&index_name),
-                    )
-                    .await
-                {
-                    warn!(
-                        "Failed to build composite index '{}' on '{}': {}",
-                        index_name, table, e
-                    );
-                    BuildOutcome::Failed
-                } else {
-                    info!("Composite index '{}' created", index_name);
-                    BuildOutcome::Built
-                };
-
-                let row_count = self.built_row_count(label, outcome).await;
-                let config = ScalarIndexConfig {
-                    name: index_name,
-                    label: label.to_string(),
-                    properties: properties.to_vec(),
-                    index_type: uni_common::core::schema::ScalarIndexType::BTree,
-                    where_clause: None,
-                    metadata: outcome.into_metadata(row_count),
-                    key: None,
-                };
-                self.record_index(IndexDefinition::Scalar(config)).await?;
-            } else {
-                debug!(
-                    "Label '{}' not flushed yet; composite index for {:?} built on next flush",
-                    label, properties
-                );
-            }
-        } else {
-            warn!(
-                "No storage backend; composite index for {:?} deferred until a flush",
-                properties
-            );
-        }
-
-        Ok(())
-    }
-
     /// Applies incremental updates to an inverted index.
     ///
     /// Instead of rebuilding the entire index, this method updates only the

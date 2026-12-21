@@ -90,7 +90,11 @@ async fn test_merge_composite_key_coverage() -> Result<()> {
     // So explicit index creation might not be strictly required for correctness, but good for perf.
     // Let's create it to be sure.
     let tx = db.session().tx().await?;
-    tx.execute("CREATE INDEX idx_user_comp FOR (u:User) ON (u.org, u.username)")
+    // A scalar index covers one property (a composite one is refused), so
+    // the key is backed by one index per property.
+    tx.execute("CREATE INDEX idx_user_org FOR (u:User) ON (u.org)")
+        .await?;
+    tx.execute("CREATE INDEX idx_user_username FOR (u:User) ON (u.username)")
         .await?;
     tx.commit().await?;
 

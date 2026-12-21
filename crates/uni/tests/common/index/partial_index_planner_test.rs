@@ -103,17 +103,32 @@ async fn test_partial_index_with_different_variable_name() -> Result<()> {
     Ok(())
 }
 
-/// Test composite index with partial predicate.
+/// A composite partial index is refused like any composite scalar index; a
+/// partial index on one of the properties serves the same query.
 #[tokio::test]
 async fn test_partial_index_composite_with_partial() -> Result<()> {
     let db = Uni::in_memory().build().await?;
 
-    // Setup: composite partial index
     let tx = db.session().tx().await?;
     tx.execute("CREATE LABEL Order (status STRING, customer_id STRING, total FLOAT)")
         .await?;
+    tx.commit().await?;
+    // A failed statement leaves its transaction rollback-only.
+    let tx = db.session().tx().await?;
+    let err = tx
+        .execute(
+            "CREATE INDEX idx_pending FOR (o:Order) ON (o.customer_id, o.total) WHERE o.status = 'pending'",
+        )
+        .await
+        .expect_err("a composite scalar index is refused");
+    assert!(
+        format!("{err:#}").contains("exactly one property"),
+        "{err:#}"
+    );
+    tx.rollback();
+    let tx = db.session().tx().await?;
     tx.execute(
-        "CREATE INDEX idx_pending FOR (o:Order) ON (o.customer_id, o.total) WHERE o.status = 'pending'",
+        "CREATE INDEX idx_pending FOR (o:Order) ON (o.customer_id) WHERE o.status = 'pending'",
     )
     .await?;
     tx.execute("CREATE (:Order {status: 'pending', customer_id: 'C001', total: 100.0})")

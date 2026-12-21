@@ -1101,8 +1101,12 @@ impl Schema {
     /// An undeclared property is not judged: it has no column type yet, so
     /// the index is plain until the property is declared and the index next
     /// built (which is how an index recorded before its key existed is
-    /// upgraded). A key serves one property: a composite index over a keyed
-    /// type is refused.
+    /// upgraded).
+    ///
+    /// An index over more than one property is refused, whatever the types:
+    /// the storage engine builds a scalar index on exactly one column, so a
+    /// composite declaration was accepted and then failed at every build,
+    /// recorded `Stale`, and never served a query.
     ///
     /// # Errors
     ///
@@ -1111,64 +1115,52 @@ impl Schema {
         &self,
         config: &mut ScalarIndexConfig,
     ) -> std::result::Result<(), String> {
+        let [prop] = config.properties.as_slice() else {
+            return Err(format!(
+                "a {kind:?} index cannot index {label}({props}) together: a scalar index \
+                 covers exactly one property, and this names {n}. Declare one index per \
+                 property instead; a query filtering on several indexed properties \
+                 consults each index",
+                kind = config.index_type,
+                label = config.label,
+                props = config.properties.join(", "),
+                n = config.properties.len(),
+            ));
+        };
         if matches!(config.index_type, ScalarIndexType::LabelList) {
             config.key = None;
             return Ok(());
         }
+        let refuse = |why: &str| {
+            format!(
+                "a {kind:?} index cannot index {label}.{prop}: {why}",
+                kind = config.index_type,
+                label = config.label,
+            )
+        };
         let declared = self.properties.get(&config.label);
-        let mut key = None;
-        for prop in &config.properties {
-            let refuse = |why: &str| {
-                format!(
-                    "a {kind:?} index cannot index {label}.{prop}: {why}",
-                    kind = config.index_type,
-                    label = config.label,
-                )
-            };
-            let Some(meta) = declared.and_then(|d| d.get(prop)) else {
-                // `m.k` on a declared MAP property `m`: a key path. Any other
-                // undeclared name is not judged.
-                let Some((head, choice)) = self.map_path_choice(&config.label, prop) else {
-                    continue;
-                };
-                match choice {
-                    KeyChoice::Key(kind) if config.properties.len() == 1 => {
-                        key = Some(IndexKey::new(kind, head));
-                    }
-                    KeyChoice::Key(_) => {
-                        return Err(refuse(
-                            "a key path is indexed through a derived key, and a key serves \
-                             a single-property index only. Index it on its own",
-                        ));
-                    }
-                    // A key path never resolves to a kept-when-recorded refusal.
-                    KeyChoice::Refuse(why) | KeyChoice::RefuseNew(why) => {
-                        return Err(refuse(&why));
-                    }
-                    KeyChoice::Plain => {}
+        let key = match declared.and_then(|d| d.get(prop)) {
+            // `m.k` on a declared MAP property `m`: a key path. Any other
+            // undeclared name is not judged.
+            None => match self.map_path_choice(&config.label, prop) {
+                None | Some((_, KeyChoice::Plain)) => None,
+                Some((head, KeyChoice::Key(kind))) => Some(IndexKey::new(kind, head)),
+                // A key path never resolves to a kept-when-recorded refusal.
+                Some((_, KeyChoice::Refuse(why) | KeyChoice::RefuseNew(why))) => {
+                    return Err(refuse(&why));
                 }
-                continue;
-            };
-            match KeyKind::for_property(&meta.r#type) {
-                KeyChoice::Plain => {}
+            },
+            Some(meta) => match KeyKind::for_property(&meta.r#type) {
+                KeyChoice::Plain => None,
                 KeyChoice::Refuse(why) => return Err(refuse(&why)),
                 // Refused when new; kept, plain, when already recorded.
                 KeyChoice::RefuseNew(why) if !self.records_scalar_index(config) => {
                     return Err(refuse(&why));
                 }
-                KeyChoice::RefuseNew(_) => {}
-                KeyChoice::Key(kind) if config.properties.len() == 1 => {
-                    key = Some(IndexKey::new(kind, prop));
-                }
-                KeyChoice::Key(_) => {
-                    return Err(refuse(&format!(
-                        "the property is {ty}, which is indexed through a derived key, \
-                         and a key serves a single-property index only. Index it on its own",
-                        ty = meta.r#type.repr_name(),
-                    )));
-                }
-            }
-        }
+                KeyChoice::RefuseNew(_) => None,
+                KeyChoice::Key(kind) => Some(IndexKey::new(kind, prop)),
+            },
+        };
         config.key = key;
         Ok(())
     }
