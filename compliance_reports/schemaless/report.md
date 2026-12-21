@@ -1,8 +1,8 @@
 # TCK Compliance Report
 
-**Generated:** 2026-12-20 02:03:29
-**Results:** `results_20261220_020329.json`
-**Compared to:** `results_20261220_011520.json`
+**Generated:** 2026-12-20 11:39:47
+**Results:** `results_20261220_113947.json`
+**Compared to:** `results_20261220_020329.json`
 
 ## Summary
 

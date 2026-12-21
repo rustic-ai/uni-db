@@ -21136,6 +21136,48 @@
             }
           }
         ]
+      },
+      {
+        "type": "scenario",
+        "name": "[28] btic_lo on a bound before the datetime range should produce an error",
+        "line": 406,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "[28] btic_lo on a bound before the datetime range should produce an error",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "[29] btic_hi on a bound after the datetime range should produce an error",
+        "line": 415,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "[29] btic_hi on a bound after the datetime range should produce an error",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "[30] btic_lo and btic_hi near the edges of the datetime range still return datetimes",
+        "line": 424,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "[30] btic_lo and btic_hi near the edges of the datetime range still return datetimes",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
       }
     ]
   },
