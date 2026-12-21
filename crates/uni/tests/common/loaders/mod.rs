@@ -9,6 +9,7 @@ pub mod m8_pyo3_cross_loader_parity;
 pub mod m8_pyo3_load_e2e;
 pub mod m8_pyo3_session_scope;
 pub mod multi_version_abi;
+pub mod pyo3_artifact_pin;
 pub mod pyo3_graph_compute;
 pub mod req2_req4_rhai_cypher;
 pub mod rhai_graph_compute;

@@ -536,6 +536,12 @@ impl Session {
         module_name: &str,
         registrar_caps: &uni_plugin::CapabilitySet,
     ) -> Result<uni_plugin_pyo3::LoadOutcome> {
+        // The host artifact hash-pin allowlist binds every byte-carrying
+        // loader, session-scoped ones included; an empty allowlist is a no-op.
+        self.db
+            .plugin_trust
+            .enforce_artifact_pin(module_src.as_bytes())
+            .map_err(crate::api::plugins::plugin_err_to_uni)?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             "pyo3.session.loading",
