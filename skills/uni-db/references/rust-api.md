@@ -48,11 +48,11 @@ async fn main() -> uni_db::Result<()> {
 | Builder | Created By | Terminals |
 |---|---|---|
 | `QueryBuilder` | `session.query_with()` | `.fetch_all()`, `.fetch_one()`, `.cursor()`, `.explain()`, `.profile()` |
-| `LocyBuilder` | `session.locy_with()` | `.run()`, `.explain()` |
-| `TxQueryBuilder` | `tx.query_with()` | `.fetch_all()`, `.fetch_one()`, `.cursor()`, `.execute()` |
+| `LocyBuilder` | `session.locy_with()` | `.run()`, `.explain()`, `.profile()` |
+| `TxQueryBuilder` | `tx.query_with()` | `.fetch_all()`, `.fetch_one()`, `.cursor()`, `.execute()`, `.profile()` |
 | `ExecuteBuilder` | `tx.execute_with()` | `.run()`, `.profile()` |
 | `ApplyBuilder` | `tx.apply_with()` | `.run()` |
-| `TxLocyBuilder` | `tx.locy_with()` | `.run()` |
+| `TxLocyBuilder` | `tx.locy_with()` | `.run()`, `.profile()` |
 | `TransactionBuilder` | `session.tx_with()` | `.start()` |
 | `BulkWriterBuilder` | `tx.bulk_writer()` | `.build()` |
 | `AppenderBuilder` | `tx.appender()` | `.build()` |
@@ -84,7 +84,7 @@ impl UniBuilder {
     pub fn set_aside_stale_wal(mut self) -> Self; // hybrid: move an earlier writer's WAL aside instead of UniError::StaleWal
     pub fn write_lease(mut self, lease: WriteLease) -> Self;
     pub async fn build(self) -> Result<Uni>;
-    pub fn build_sync(self) -> Result<Uni>;       // blocking, creates own runtime
+    pub fn build_sync(self) -> Result<Uni>;       // blocks on the shared process-wide IO runtime; panics inside an async context
 }
 ```
 
@@ -97,6 +97,10 @@ impl Uni {
     // Session factories
     pub fn session(&self) -> Session;
     pub fn session_template(&self) -> SessionTemplateBuilder;
+    pub fn session_with_credentials(&self, creds: uni_plugin::traits::connector::Credentials) -> Result<Session>; // via registered auth providers
+
+    // Plugins
+    pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()>;
 
     // Schema DDL
     pub fn schema(&self) -> SchemaBuilder<'_>;
@@ -122,7 +126,11 @@ impl Uni {
     pub async fn flush(&self) -> Result<()>;
     pub async fn create_snapshot(&self, name: &str) -> Result<String>;
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>>;
-    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()>;
+    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()>; // RestoreBlockedByForks while forks exist
+    pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<()>;
+    pub async fn bulk_load_applied(&self, load_id: &str) -> Result<bool>;
+
+    // Forks: see "Fork API" below
 
     // Metrics & config
     pub fn metrics(&self) -> DatabaseMetrics;
@@ -142,8 +150,9 @@ impl Session {
     pub fn params(&self) -> Params<'_>;
 
     // Cypher reads
-    pub async fn query(&self, cypher: &str) -> Result<QueryResult>;
+    pub async fn query(&self, cypher: &str) -> Result<QueryResult>;   // refuses writes
     pub fn query_with(&self, cypher: &str) -> QueryBuilder<'_>;
+    pub async fn run(&self, cypher: impl Into<String>) -> Result<QueryResult>; // any statement; writes auto-commit
 
     // Locy
     pub async fn locy(&self, program: &str) -> Result<LocyResult>;
@@ -154,6 +163,11 @@ impl Session {
     // Transaction factories
     pub async fn tx(&self) -> Result<Transaction>;
     pub fn tx_with(&self) -> TransactionBuilder<'_>;
+    pub async fn scratch(&self) -> Result<Transaction>;   // write-isolated; commit() is refused
+    pub async fn transact_with_retry<F, T>(&self, opts: RetryOptions, f: F) -> Result<T>
+        where F: for<'a> FnMut(&'a Transaction) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>, T: Send;
+    pub async fn execute_with_retry(&self, cypher: &str) -> Result<ExecuteResult>;
+    pub async fn flush(&self) -> Result<()>;
 
     // Version pinning
     pub async fn pin_to_version(&mut self, snapshot_id: &str) -> Result<()>;
@@ -175,9 +189,47 @@ impl Session {
     // Observability & cancellation
     pub fn id(&self) -> &str;
     pub fn metrics(&self) -> SessionMetrics;
-    pub fn cancel(&self);
+    pub fn capabilities(&self) -> SessionCapabilities; // can_write, can_pin, isolation, ...
+    pub fn cancel(&self);                              // cancels the current token, installs a fresh one
+    pub fn cancellation_token(&self) -> CancellationToken;
+
+    // Forks: see "Fork API" below
 }
 ```
+
+### Fork API
+
+Full semantics in `forks.md`. Signatures from `crates/uni/src/api/{session,fork,fork_admin}.rs`:
+
+```rust
+impl Session {
+    pub fn fork(&self, name: impl Into<String>) -> ForkBuilder<'_>;  // .await opens or creates
+    pub fn is_forked(&self) -> bool;
+    pub fn fork_schema(&self) -> ForkSchemaBuilder<'_>;             // InvalidArgument on a non-forked session
+    pub async fn build_fork_local_index(&self, label: &str, column: &str,
+        kind: uni_db::store::fork::ForkLocalIndexKind) -> Result<()>;
+}
+impl ForkBuilder<'_> {          // implements IntoFuture<Output = Result<Session>>
+    pub fn new_(self) -> Self;  // must create: ForkAlreadyExists if the name is taken
+    pub fn ttl(self, ttl: Duration) -> Self;
+}
+impl Uni {
+    pub async fn list_forks(&self) -> Vec<ForkInfo>;   // active forks this handle knows
+    pub async fn fork_info(&self, name: &str) -> Result<ForkInfo>;
+    pub async fn drop_fork(&self, name: &str) -> Result<()>;
+    pub async fn drop_fork_cascade(&self, name: &str) -> Result<()>;
+    pub async fn diff_forks(&self, a: &str, b: &str) -> Result<ForkDiff>;
+    pub async fn diff_fork_primary(&self, fork_name: &str) -> Result<ForkDiff>;
+    pub async fn promote_from_fork(&self, fork_name: &str, patterns: &[PromotePattern]) -> Result<PromoteReport>;
+    pub async fn promote_from_fork_with_options(&self, fork_name: &str, patterns: &[PromotePattern],
+        options: &PromoteOptions) -> Result<PromoteReport>;
+    pub async fn tag_fork(&self, fork_name: &str, tag: &str) -> Result<()>;
+    pub async fn untag_fork(&self, fork_name: &str, tag: &str) -> Result<()>;
+    pub async fn list_fork_tags(&self, fork_name: &str) -> Result<Vec<String>>;
+}
+```
+
+`ForkDiff`, `PromotePattern`, `PromoteOptions`, `PromoteReport` are re-exported from `uni_db`; `ForkInfo` is `uni_db::common::core::fork::ForkInfo`.
 
 ---
 
@@ -249,10 +301,13 @@ impl<'a> LocyBuilder<'a> {
     pub fn params_map(self, params: HashMap<String, Value>) -> Self;
     pub fn timeout(self, duration: Duration) -> Self;
     pub fn max_iterations(self, n: usize) -> Self;
+    pub fn allow_partial(self, allow: bool) -> Self;   // over timeout/max_iterations: partial LocyResult (see .incomplete) instead of LocyIncomplete
+    pub fn max_memory(self, bytes: usize) -> Self;
     pub fn cancellation_token(self, token: CancellationToken) -> Self;
     pub fn with_config(self, config: LocyConfig) -> Self;
     pub async fn run(self) -> Result<LocyResult>;
     pub fn explain(self) -> Result<LocyExplainOutput>;  // synchronous
+    pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)>; // per stratum / rule / iteration
 }
 ```
 
@@ -260,10 +315,10 @@ impl<'a> LocyBuilder<'a> {
 
 ### Other builders (tx-level)
 
-- **`ExecuteBuilder`** (`tx.execute_with()`): `.param()`, `.params()`, `.timeout()` -> `.run()` -> `ExecuteResult` | `.profile()` -> `(ExecuteResult, ProfileOutput)`
-- **`TxQueryBuilder`** (`tx.query_with()`): `.param()`, `.timeout()`, `.cancellation_token()` -> `.execute()` / `.fetch_all()` / `.fetch_one()` / `.cursor()`
-- **`ApplyBuilder`** (`tx.apply_with()`): `.require_fresh()`, `.max_version_gap(n)` -> `.run()` -> `ApplyResult`
-- **`TxLocyBuilder`** (`tx.locy_with()`): same as `LocyBuilder`; `.run()` auto-applies DERIVE to tx's L0
+- **`ExecuteBuilder`** (`tx.execute_with()`): `.param()`, `.params()`, `.timeout()`, `.max_memory()`, `.cancellation_token()` -> `.run()` -> `ExecuteResult` | `.profile()` -> `(ExecuteResult, ProfileOutput)`
+- **`TxQueryBuilder`** (`tx.query_with()`): `.param()`, `.timeout()`, `.max_memory()`, `.cancellation_token()` -> `.execute()` / `.fetch_all()` / `.fetch_one()` / `.cursor()` / `.profile()`
+- **`ApplyBuilder`** (`tx.apply_with()`): fresh is the default (any commit since the DERIVE was evaluated -> `StaleDerivedFacts`); `.require_fresh()` (explicit default), `.max_version_gap(n)`, `.allow_stale()` -> `.run()` -> `ApplyResult`
+- **`TxLocyBuilder`** (`tx.locy_with()`): same as `LocyBuilder` except `.explain()`; `.run()` auto-applies DERIVE to tx's L0
 - **`TransactionBuilder`** (`session.tx_with()`): `.timeout(Duration)`, `.isolation(IsolationLevel)` -> `.start()` -> `Transaction`
 
 ---
@@ -510,6 +565,30 @@ pub struct ApplyResult { pub facts_applied: usize, pub version_gap: u64 }
 
 `QueryCursor`: `.columns()`, `.next_batch()` -> `Option<Result<Vec<Row>>>`, `.collect_remaining()` -> `Result<Vec<Row>>`.
 
+### ProfileOutput / OperatorStats (`.profile()`)
+
+```rust
+pub struct ProfileOutput {
+    pub explain: ExplainOutput,
+    pub runtime_stats: Vec<OperatorStats>,
+    pub total_time_ms: u64,
+    pub peak_memory_bytes: usize,        // memory reserved from the query's pools, not RSS
+    pub logical_planning_ms: f64,        // not part of total_time_ms
+    pub physical_planning_ms: f64,       // includes execution-time sub-plans
+    pub physical_plans: u64,
+}
+pub struct OperatorStats {
+    pub operator: String,
+    pub actual_rows: Option<usize>,      // None = not measured; never a stand-in for 0
+    pub time_ms: Option<f64>,            // own compute time, children excluded; None = unmeasured or known wrong
+    pub memory_bytes: usize,             // always 0 for now; use peak_memory_bytes
+    pub index_hits: Option<usize>,
+    pub index_misses: Option<usize>,
+}
+```
+
+Treat `None` as "unknown", not zero: an operator that ran and produced nothing reports `Some(0)`. `time_ms` is `None` for a full sort and for hash, cross and nested-loop joins, whose figures would include their build side.
+
 ---
 
 ## 12. Locy Types
@@ -537,6 +616,11 @@ impl LocyResult {
     pub fn warnings(&self) -> &[RuntimeWarning];
     pub fn has_warning(&self, code: &RuntimeWarningCode) -> bool;
 }
+// Inner public fields include:
+//   compile_warnings: Vec<CompilerWarning>        compiler warnings carried onto the result
+//   approximate_groups: HashMap<String, Vec<String>>  groups where BDD fell back to independence
+//   derived_fact_set: Option<DerivedFactSet>      session-level DERIVE, not yet applied
+//   incomplete: Option<LocyIncomplete>            Some only on the allow_partial path
 pub type FactRow = HashMap<String, Value>;
 ```
 
@@ -560,20 +644,25 @@ pub struct LocyStats {
     pub derived_nodes: usize, pub derived_edges: usize,
     pub evaluation_time: Duration, pub queries_executed: usize,
     pub mutations_executed: usize, pub peak_memory_bytes: usize,
+    // ASSUME / ABDUCE re-evaluations, summed
+    pub hypothetical_strata_evaluated: usize, pub hypothetical_strata_reused: usize,
+    pub hypothetical_facts_derived: usize,
+    // re-derivations after an earlier command in the program wrote
+    pub sequenced_strata_evaluated: usize, pub sequenced_strata_reused: usize,
 }
 ```
 
 ### CommandResult
 
-Variants: `Query(Vec<FactRow>)`, `Assume { results: Vec<CommandResult>, derived: HashMap<String, Vec<FactRow>> }`, `Explain(DerivationNode)`, `Abduce(AbductionResult)`, `Derive { affected }`, `Cypher(Vec<FactRow>)`. Accessors: `.as_explain()`, `.as_query()`, `.as_abduce()`, `.as_assume()`, `.rows()` (searches an `Assume` depth first).
+Variants: `Query(Vec<FactRow>)`, `Assume { results: Vec<CommandResult>, derived: HashMap<String, Vec<FactRow>> }`, `Explain(DerivationNode)`, `Abduce(AbductionResult)`, `Derive { affected }`, `Cypher(Vec<FactRow>)`, `Calibrate(CalibrationResult)`, `Validate(ValidationResult)`. Accessors: `.as_explain()`, `.as_query()`, `.as_abduce()`, `.as_assume()`, `.rows()` (searches an `Assume` depth first).
 
 ### DerivationNode
 
-Fields: `rule`, `clause_index`, `priority`, `bindings: HashMap<String, Value>`, `along_values`, `children: Vec<DerivationNode>`, `graph_fact`, `approximate`, `proof_probability`.
+Fields: `rule`, `clause_index`, `priority`, `bindings: HashMap<String, Value>`, `along_values`, `children: Vec<DerivationNode>`, `graph_fact`, `approximate`, `proof_probability`, `neural_calls: Vec<NeuralProvenance>`.
 
 ### RuntimeWarning
 
-Fields: `code: RuntimeWarningCode`, `message`, `rule_name`, `variable_count`, `key_group`. Codes: `SharedProbabilisticDependency`, `BddLimitExceeded`, `CrossGroupCorrelationNotExact`.
+Fields: `code: RuntimeWarningCode`, `message`, `rule_name`, `variable_count: Option<usize>`, `key_group: Option<String>`, `probability: Option<ProbabilityDiagnostic>` (shared-dependency codes only). Codes: `SharedProbabilisticDependency`, `SharedDependencyResolved` (informational), `BddLimitExceeded`, `CrossGroupCorrelationNotExact`, `FuzzyNotProbabilistic`, `EntityHydrationIncomplete`, `TopKPruningCrossedDependency`, `ProbabilityReadNotFactor`.
 
 ---
 
@@ -747,7 +836,7 @@ println!("Inserted {} vertices in {:?}", stats.vertices_inserted, stats.duration
 
 ### Locy with parameters
 
-Locy does not read session params; pass them on the builder.
+Bind parameters on the builder (`$threshold` below). Session parameters set with `session.params().set(..)` are also visible to Locy, as `$session.<key>`; a `session` map bound on the builder wins key by key.
 
 ```rust
 let result = session.locy_with(r#"

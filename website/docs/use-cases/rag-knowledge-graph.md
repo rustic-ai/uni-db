@@ -42,7 +42,7 @@ We model `Documents` (chunked text) and `Entities` (API endpoints, Error codes) 
   "properties": {
     "Chunk": {
       "text": { "type": "String", "nullable": false },
-      "embedding": { "type": "Vector", "dimensions": 768 }
+      "embedding": { "type": "Vector", "dimensions": 384 }
     },
     "Entity": {
       "name": { "type": "String", "nullable": false },
@@ -95,7 +95,9 @@ let db = Uni::open("./rag_data")
 
 ### 3. Data Ingestion
 
-With Uni-Xervo auto-embedding, you don't need to pre-compute embeddings externally. Configure an embedding alias in your vector index and Uni generates embeddings automatically on insert:
+With Uni-Xervo auto-embedding, you don't need to pre-compute embeddings externally. Configure an embedding alias in your vector index and Uni generates embeddings automatically on insert.
+
+This continues the section 1 schema, where `Chunk.embedding` is declared as a 384-dimensional vector, so the alias must produce 384-dimensional embeddings. Create this index **instead of** the `.index("embedding", ...)` call in section 1 (drop that call), not in addition to it:
 
 ```cypher
 // Create index with auto-embedding

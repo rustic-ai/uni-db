@@ -59,7 +59,7 @@ full node: `RETURN node`, `properties(node)`, `keys(node)`, `labels(node)` and
     let rows = session.query_with(
         "CALL uni.vector.query('Document', 'embedding', $q, 10) YIELD node, score RETURN node, score"
     )
-    .param("q", vec![0.1_f32, 0.2, 0.3])
+    .param("q", vec![0.1_f32; 384]) // must match the declared VECTOR(384)
     .fetch_all()
     .await?;
 
@@ -83,7 +83,7 @@ full node: `RETURN node`, `properties(node)`, `keys(node)`, `labels(node)` and
     session = db.session()
     rows = session.query(
         "CALL uni.vector.query('Document', 'embedding', $q, 10) YIELD node, score RETURN node, score",
-        {"q": [0.1, 0.2, 0.3]}
+        {"q": [0.1] * 384}  # must match the declared VECTOR(384)
     )
     print(rows)
     ```
@@ -92,7 +92,7 @@ Declared `VECTOR(dim)` dimensions are enforced (since 2.5.0): wrong-length write
 
 ## Auto-Embedding Queries
 
-With an embedding configuration on your index, you can query with text directly:
+With an embedding configuration on your index, you can query with text directly. The index needs `Document.embedding` declared as `VECTOR(N)`, as in the [Example](#example) above (`VECTOR(384)`); the embedding model's output width must match it:
 
 ```cypher
 // Create index with embedding config
@@ -265,7 +265,6 @@ The Pydantic OGM maps a `list[Vector[96]]` field to the same `list:vector:96` ty
 
 Retrieve candidates with a fast first stage (dense ANN, or a MUVERA index over the tokens), then re-rank them by exact MaxSim. Pass the per-token query via `maxsim_query`:
 
-<!-- doctest: skip -->
 ```cypher
 CALL uni.vector.query(
     'Document',
@@ -277,7 +276,7 @@ CALL uni.vector.query(
     {
         reranker: 'maxsim',
         reranker_property: 'tokens',            // the LIST<VECTOR> property
-        maxsim_query: [[0.1, 0.2], [0.3, 0.4]], -- per-token query embeddings
+        maxsim_query: $query_tokens,            // per-token query vectors, each 96-dim like `tokens`
         maxsim_metric: 'cosine'                 // optional; default 'cosine'
     }
 )
@@ -289,7 +288,8 @@ ORDER BY rerank_score DESC
 You can also query a multi-vector property **directly** (no separate dense stage) by passing a list of vectors as the query — `score` is then the exact MaxSim similarity:
 
 ```cypher
-CALL uni.vector.query('Document', 'tokens', [[0.1, 0.2], [0.3, 0.4]], 10)
+// $query_tokens: a list of 96-dim vectors, matching LIST<VECTOR(96)>
+CALL uni.vector.query('Document', 'tokens', $query_tokens, 10)
 YIELD node, score
 RETURN node.title, score
 ORDER BY score DESC
@@ -297,7 +297,7 @@ ORDER BY score DESC
 
 ### MUVERA first-stage index
 
-For large corpora, add a MUVERA index on the multi-vector column. It encodes each row's token set into a single fixed-dimensional vector (FDE), indexes that with a normal single-vector ANN for fast candidate generation, then re-ranks with exact MaxSim:
+For large corpora, add a MUVERA index on the multi-vector column (`tokens`, declared `LIST<VECTOR(96)>` in [Declaring a multi-vector property](#declaring-a-multi-vector-property)). It encodes each row's token set into a single fixed-dimensional vector (FDE), indexes that with a normal single-vector ANN for fast candidate generation, then re-ranks with exact MaxSim:
 
 ```cypher
 CREATE VECTOR INDEX doc_tokens FOR (d:Document) ON d.tokens

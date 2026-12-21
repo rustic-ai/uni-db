@@ -1,6 +1,6 @@
 # uni-pydantic OGM Reference
 
-**Package:** `uni-pydantic` v1.0.0 — Pydantic v2 Object-Graph Mapping for Uni.
+**Package:** `uni-pydantic` v6.0.0 — Pydantic v2 Object-Graph Mapping for Uni.
 
 ---
 
@@ -118,7 +118,7 @@ def Field(
 
 | Parameter | Type | Description |
 |---|---|---|
-| `index` | `"btree" \| "hash" \| "fulltext" \| "vector" \| "sparse"` | Index type to create |
+| `index` | `"btree" \| "hash" \| "fulltext" \| "vector" \| "sparse"` | Index type to create. `"vector"` needs a `Vector[N]` field (the only type that maps to `VECTOR(N)`), `"sparse"` a `SparseVector[N]` field; on any other type the engine refuses the index and `sync_schema()` swallows the error, so no index is created |
 | `unique` | `bool` | Unique constraint (recorded, not yet enforced) |
 | `tokenizer` | `str` | Tokenizer for fulltext index |
 | `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index |
@@ -191,7 +191,7 @@ class Document(UniNode):
     custom_vec: Vector[384] = Field(metric="cosine")   # Custom metric
 ```
 
-At runtime, `Vector[N]` stores `list[float]` and validates `len(values) == N`. Schema sync auto-creates a vector index.
+At runtime the field holds a `Vector` instance (a list is converted on validation), checked for `len == N`. It supports `len()`, iteration and `==` against a list, but not indexing: use `doc.embedding.values` (a `list[float]`) or `list(doc.embedding)`. Schema sync auto-creates a vector index.
 
 ---
 
@@ -256,7 +256,9 @@ class UniSession:
 
 ### AsyncUniSession
 
-Same API; `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**. Everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
+Same API as `UniSession` minus `begin()`, `update_edge()` and `get_edge()` (sync-only). `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**; everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
+
+`transaction()` is a plain `async def` that returns the transaction, so await it before entering the context: `async with await session.transaction() as tx:`. On `AsyncUniTransaction`, `add()` and `create_edge()` are sync; `commit()` / `rollback()` are awaited.
 
 ---
 
@@ -370,6 +372,13 @@ Builder methods are identical (sync). Terminal methods are `async`.
 **Example:**
 
 ```python
+# Assumes the Person model from §1, plus a Document model with
+# `embedding: Vector[4]`, `content: str` and `splade: SparseVector[30522]`.
+from uni_pydantic import SparseVector
+
+query_vec = [0.1, 0.2, 0.3, 0.4]
+sparse_vec = SparseVector.from_dict({1: 1.4, 7: 0.9})
+
 results = (
     session.query(Person)
     .filter(Person.age >= 18)
@@ -400,7 +409,8 @@ hits = (
 top = hits[0].search_scores.score  # fused score
 
 deleted = session.query(Person).filter(Person.age < 18).delete()
-updated = session.query(Person).filter(Person.age < 18).update(status="minor")
+updated = session.query(Person).filter(Person.age < 18).update(age=None)
+# update() keys must be fields declared on the model; any other name raises CypherInjectionError
 ```
 
 ---
@@ -462,7 +472,7 @@ Schema sync flow: `generate()` -> iterate labels/edges (skip existing, create ne
 
 ## 12. Lifecycle Hooks
 
-Decorators for model lifecycle events on `UniNode`/`UniEdge` subclasses:
+Decorators for model lifecycle events on `UniNode` subclasses. The session runs them on node paths only; hooks declared on a `UniEdge` are never called.
 
 | Decorator | When |
 |---|---|
@@ -472,7 +482,7 @@ Decorators for model lifecycle events on `UniNode`/`UniEdge` subclasses:
 | `@after_update` | After update committed |
 | `@before_delete` | Before delete |
 | `@after_delete` | After delete committed |
-| `@before_load` | Before hydration from DB result |
+| `@before_load` | Before hydration from DB result. A classmethod that receives the raw property dict and returns the (possibly modified) dict |
 | `@after_load` | After hydration from DB result |
 
 Utility: `get_hooks(model, hook_type) -> list[Callable]`, `run_hooks(entity, hook_type)`, `run_class_hooks(model, hook_type)`.
@@ -492,6 +502,13 @@ class User(UniNode):
     def guard_admin(self):
         if self.name == "admin":
             raise ValueError("Cannot delete admin user")
+
+    @classmethod
+    @before_load
+    def normalize(cls, props: dict) -> dict:
+        if "name" in props:
+            props["name"] = props["name"].strip()
+        return props
 ```
 
 ---
@@ -501,16 +518,20 @@ class User(UniNode):
 | Python Type | Uni DataType | Notes |
 |---|---|---|
 | `str` | `string` | UTF-8 |
-| `int` | `int` | 64-bit |
-| `float` | `float` | 64-bit |
+| `int` | `int64` | |
+| `float` | `float64` | |
 | `bool` | `bool` | |
 | `datetime` | `datetime` | |
 | `date` | `date` | |
 | `time` | `time` | |
 | `timedelta` | `duration` | |
 | `bytes` | `bytes` | |
-| `dict` | `json` | |
-| `list[T]` | `list:T` | Typed list |
+| `Btic` | `btic` | Banded temporal interval |
+| `dict` | `json` | Untyped dict |
+| `dict[str, V]` | `map:string:V` | When `V` maps to a Uni type; otherwise `json` |
+| `list[str\|int\|float\|bool]` | `list:string` / `list:int64` / `list:float64` / `list:bool` | Typed list |
+| `list[Vector[N]]` | `list:vector:N` | Multi-vector (ColBERT-style) column |
+| other `list[T]` | `json` | Stored as JSON |
 | `Vector[N]` | `vector:N` | N-dimensional vector |
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector; saved as `uni_db.SparseVector` |
 | `T \| None` | `T` + nullable | Optional field (`Vector[N] \| None` is a nullable vector column) |
@@ -586,7 +607,11 @@ with UniSession(db) as session:
 ### RAG with Hybrid Search
 
 ```python
+from uni_db import Uni
 from uni_pydantic import UniNode, UniSession, Field, Vector, SparseVector
+
+db = Uni.temporary()
+query_vec = [0.2] * 1536                              # precomputed dense query embedding
 
 class Document(UniNode):
     title: str = Field(index="btree")
@@ -625,10 +650,10 @@ All inherit from `UniPydanticError`.
 |---|---|
 | `SchemaError` | Model missing `__label__` or `__edge_type__` |
 | `TypeMappingError` | Unsupported Python type in model field |
-| `ValidationError` | Model validation failure |
-| `NotRegisteredError` | Model not registered with `session.register()` |
+| `ValidationError` | Defined and exported but not raised today; model validation failures surface as pydantic's own `pydantic.ValidationError` |
+| `NotRegisteredError` | Defined and exported but not raised today |
 | `NotPersisted` | `refresh()` or edge op on entity without VID (a node `add`-ed to the same transaction is accepted by `tx.create_edge`) |
-| `NotTrackedError` | Operating on entity not tracked by session |
+| `NotTrackedError` | Defined and exported but not raised today |
 | `TransactionError` | Transaction state violation (double commit, etc.) |
 | `QueryError` | Query failure or `one()` with != 1 result |
 | `CypherInjectionError` | Property name fails validation |

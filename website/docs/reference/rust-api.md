@@ -311,8 +311,10 @@ let rows = session.query("MATCH (n) WHERE n.tenant = $session.tenant RETURN n").
 ```rust
 let mut session = db.session();
 
-// Pin to a named snapshot (read-only after pinning)
-session.pin_to_version("snapshot_20240101").await?;
+// Pin to a snapshot by ID (read-only after pinning). `create_snapshot`
+// returns the ID; the snapshot's name is not accepted here.
+let snapshot_id = db.create_snapshot("before-import").await?;
+session.pin_to_version(&snapshot_id).await?;
 
 // Pin to a timestamp
 session.pin_to_timestamp(chrono::Utc::now() - chrono::Duration::hours(1)).await?;
@@ -323,7 +325,7 @@ session.refresh().await?;
 
 | Method | Description |
 |--------|-------------|
-| `pin_to_version(snapshot_id)` | Pin session to a specific snapshot. Writes rejected while pinned. |
+| `pin_to_version(snapshot_id)` | Pin session to the snapshot with this ID (as returned by `create_snapshot` / `list_snapshots`, not its name). Writes rejected while pinned. |
 | `pin_to_timestamp(ts)` | Pin to the closest snapshot at or before the given timestamp. |
 | `refresh()` | Unpin and return to the live database state. |
 | `is_pinned()` | Returns `true` if pinned. |
@@ -502,7 +504,13 @@ let result = session.locy("
     WHERE mid IS reachable TO b
     YIELD KEY a, KEY b
 
-    DERIVE reachable
+    // DERIVE writes only through a rule with a DERIVE head
+    CREATE RULE reach_edge AS
+    MATCH (a:Node)
+    WHERE a IS reachable TO b
+    DERIVE (a)-[:REACHABLE]->(b)
+
+    DERIVE reach_edge
 ").await?;
 
 // Apply the derived facts inside a transaction
@@ -682,6 +690,7 @@ db.schema()
 ### DataType Enum
 
 ```rust
+#[non_exhaustive]
 pub enum DataType {
     String,
     Int32,
@@ -720,6 +729,7 @@ pub enum IndexType {
     Sparse { dimensions: usize, quantize: bool, embedding: Option<EmbeddingCfg>, idf: bool },
 }
 
+#[non_exhaustive]
 pub enum ScalarType {
     BTree,
     Hash,
@@ -733,6 +743,7 @@ pub struct VectorIndexCfg {
     pub embedding: Option<EmbeddingCfg>,
 }
 
+#[non_exhaustive]
 pub enum VectorAlgo {
     Flat,
     IvfFlat { partitions: u32 },
@@ -748,6 +759,7 @@ pub enum VectorAlgo {
     Muvera { k_sim: u32, reps: u32, d_proj: u32, seed: u64, inner: Box<VectorAlgo> },
 }
 
+#[non_exhaustive]
 pub enum VectorMetric {
     Cosine,
     L2,
@@ -962,7 +974,7 @@ A cancelled evaluation returns `UniError::Cancelled`. The session's own token
 
 ### TxLocyBuilder (Transaction-level)
 
-Created by `tx.locy_with(program)`. Same API as `LocyBuilder` but sees the transaction's uncommitted writes. DERIVE commands and Cypher writes apply to the private L0, and later commands of the program read them.
+Created by `tx.locy_with(program)`. Same API as `LocyBuilder` except that it has no `explain()` (explain the program from the session with `session.locy_with(program).explain()`), and it sees the transaction's uncommitted writes. DERIVE commands and Cypher writes apply to the private L0, and later commands of the program read them.
 
 ### LocyResult
 
@@ -1601,6 +1613,7 @@ while let Some(batch) = cursor.next_batch().await {
 The `Value` enum represents all data types in Uni:
 
 ```rust
+#[non_exhaustive]
 pub enum Value {
     Null,
     Bool(bool),

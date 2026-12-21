@@ -159,7 +159,7 @@ assert_eq!(a.len(), 3);
 
 ## ORSet (Observed-Remove Set)
 
-A set that supports both add and remove operations. Uses unique tags to track element provenance. Concurrent add + remove results in the element being present (**add-wins** semantics).
+A set that supports both add and remove operations. It is an observed-remove set without tombstones: each add mints a causal *dot* `(actor, counter)`, and a version vector records the highest counter seen from each replica. `remove` drops the element's dots, and merge keeps a dot the other replica has not yet observed. Concurrent add + remove results in the element being present (**add-wins** semantics). State is bounded by the live elements and participating replicas, not by the number of operations.
 
 ### Use Cases
 - Collaborative editing (selected items)
@@ -174,8 +174,8 @@ use uni_crdt::ORSet;
 
 let mut set: ORSet<String> = ORSet::new();
 
-// Add elements (returns a unique tag)
-let tag = set.add("apple".to_string());
+// Add elements (returns the new dot)
+let dot = set.add("apple".to_string());
 set.add("banana".to_string());
 
 // Remove elements
@@ -195,15 +195,17 @@ let elements = set.elements();
 let mut a: ORSet<String> = ORSet::new();
 a.add("apple".to_string());
 
-let mut b = a.clone();
+// fork(), not clone(): clone() copies the replica's actor id, and two
+// replicas adding under one actor mint colliding dots.
+let mut b = a.fork();
 b.remove(&"apple".to_string());  // Remove on replica B
 
 // Concurrent add on replica A
-a.add("apple".to_string());  // New tag created
+a.add("apple".to_string());  // New dot minted
 
 a.merge(&b);
 
-// Add wins! The new tag in 'a' wasn't tombstoned in 'b'
+// Add wins! B never observed the new dot in 'a', so its remove cannot drop it
 assert!(a.contains(&"apple".to_string()));
 ```
 
@@ -355,13 +357,13 @@ assert_eq!(text, "Hllo");
 
 ```rust
 let mut a: Rga<char> = Rga::new();
-let id0 = a.insert(None, 'A', 1);
+let id0 = a.insert(None, 'A', 1)?;
 
 let mut b = a.clone();
 
 // Concurrent inserts after id0
-a.insert(Some(id0), 'B', 2);  // timestamp 2
-b.insert(Some(id0), 'C', 3);  // timestamp 3
+a.insert(Some(id0), 'B', 2)?;  // timestamp 2
+b.insert(Some(id0), 'C', 3)?;  // timestamp 3
 
 a.merge(&b);
 
@@ -604,9 +606,9 @@ refused with `CrdtError::Invalid`.
 - **Writes** of an invalid payload to a CRDT property (Cypher `CREATE` / `SET`
   with a JSON string, or a map through the API) fail with a constraint error.
 - **Reads** of a stored value that fails validation follow
-  `UniConfig::crdt_decode_mode` (`config({"crdt_decode_mode": ...})` in Python):
-  `Strict` (default) returns an error; `Lenient` logs a warning and returns the
-  stored value unchanged. This covers a Cypher `MATCH … RETURN` of a flushed
+  `UniConfig::crdt_decode_mode` (`config({"crdt_decode_mode": "strict"})` or
+  `"lenient"` in Python, lowercase only): `Strict` (default) returns an error;
+  `Lenient` logs a warning and returns the stored value unchanged. This covers a Cypher `MATCH … RETURN` of a flushed
   value. A decode that runs in a parallel partition DataFusion moved to
   another task does not see the setting and stays `Strict`, so it errors
   rather than returning a value you did not ask to accept.
@@ -657,7 +659,7 @@ register.set(value, hlc_timestamp);
 ### 3. Consider Tombstone Growth
 
 ```rust
-// ORSet and LWWMap accumulate tombstones
+// LWWMap keeps a tombstone per removed key (ORSet is tombstone-free)
 // Periodically compact if history not needed
 // Or use garbage collection with causal stability
 ```
@@ -676,5 +678,5 @@ register.set(value, hlc_timestamp);
 ## Next Steps
 
 - [Identity Model](identity.md) — UniId for content-addressed CRDT operations
-- [Architecture](architecture.md) — How CRDTs integrate with Uni storage
+- [Concurrency: CRDT Carve-Out](concurrency.md#crdt-carve-out) — How CRDT writes merge at commit instead of conflicting
 - [Data Model](data-model.md) — Property types and schema definition

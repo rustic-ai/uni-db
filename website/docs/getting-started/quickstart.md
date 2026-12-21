@@ -55,11 +55,17 @@ uni query "MATCH (a:Service)-[:DEPENDS_ON]->(b:Service) \
 ```
 
 ```
- service | depends_on
----------+-----------
- api     | worker
- worker  | db
++---------+------------+
+| service | depends_on |
++---------+------------+
+| api     | worker     |
++---------+------------+
+| worker  | db         |
++---------+------------+
+2 rows in 1.84ms
 ```
+
+The CLI prints results as an ASCII table followed by the row count and the elapsed time; the timing varies from run to run.
 
 Find what's directly exposed to the internet:
 
@@ -70,9 +76,12 @@ uni query "MATCH (i:Internet)-[:EXPOSES]->(s:Service) \
 ```
 
 ```
- source | exposed_service
---------+----------------
- public | api
++--------+-----------------+
+| source | exposed_service |
++--------+-----------------+
+| public | api             |
++--------+-----------------+
+1 row in 1.21ms
 ```
 
 These queries find **direct** relationships — one hop at a time. But `db` is also exposed, transitively, through `api → worker → db`. To reason about transitive exposure, you need formal rules.
@@ -138,7 +147,7 @@ api
 db
 ```
 
-Six rules, evaluated in a single pass:
+Four rules (six clauses), evaluated in a single pass:
 
 | Rule | What it encodes |
 |------|-----------------|
@@ -401,7 +410,7 @@ You've touched all five cognitive pillars:
 
 **"Property not found"** — Property names are case-sensitive. Use `cve_score`, not `CVE_Score`.
 
-**"Path does not exist"** — Pass `--path /tmp/security-quickstart` to every CLI command. Without it, Uni defaults to `./storage`.
+**Queries return "No results found"** — Pass `--path /tmp/security-quickstart` to every CLI command. Without it, the CLI opens `./storage`, creating an empty database there if none exists, so the query runs against a different, empty graph.
 
 **"No module named uni_db"** — Install the Python package: `pip install uni-db`.
 

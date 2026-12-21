@@ -60,9 +60,9 @@ crate-type = ["cdylib"]
 [dependencies]
 extism-pdk = "1"
 serde_json = "1"
-arrow = { version = "57", default-features = false, features = ["ipc"] }
-arrow-array = "57"
-arrow-schema = "57"
+arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+arrow-array = "58.4.1"
+arrow-schema = "58.4.1"
 
 [profile.release]
 opt-level = "s"
@@ -206,8 +206,12 @@ registry.
     The returned dict has the same shape as `load_wasm_component`:
     `plugin_id`, `version`, `scalars_registered`, `aggregates_registered`,
     `procedures_registered`, `algorithms_registered`, `effective_capabilities`,
-    and `denied_capabilities`. Pass `grants=["Network", ...]` to grant
-    capability-gated host functions; only grants that also appear in the
+    and `denied_capabilities`. Pass `grants=["ScalarFn", "Network"]` to grant
+    capability-gated host functions. A `grants` list *replaces* the default
+    `ScalarFn` / `AggregateFn` / `Procedure` set, and the same list gates which
+    surfaces may register, so list the surface grants your plugin needs
+    alongside the host-function grants: `grants=["Network"]` alone fails with
+    `CapabilityRequired` when the plugin registers its scalar. Only grants that also appear in the
     plugin's manifest end up in `effective_capabilities`, the rest of the
     manifest's requests land in `denied_capabilities`.
 

@@ -169,10 +169,10 @@ class Article(UniNode):
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `index` | `"btree" \| "hash" \| "fulltext" \| "vector"` | Index type to create |
+| `index` | `"btree" \| "hash" \| "fulltext" \| "vector" \| "sparse"` | Index type to create |
 | `unique` | `bool` | Create unique constraint |
 | `tokenizer` | `str` | Tokenizer for fulltext index |
-| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index |
+| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index (default `"l2"` when unset) |
 | `generated` | `str` | Expression for computed property |
 
 Plus all standard Pydantic Field options (`default`, `default_factory`, `alias`, `description`, etc.).
@@ -582,8 +582,8 @@ Automatic conversion between Python and Uni types:
 | Python Type | Uni DataType | Notes |
 |-------------|--------------|-------|
 | `str` | `string` | UTF-8 string |
-| `int` | `int` | 64-bit integer |
-| `float` | `float` | 64-bit float |
+| `int` | `int64` | 64-bit integer |
+| `float` | `float64` | 64-bit float |
 | `bool` | `bool` | Boolean |
 | `datetime` | `datetime` | Date and time |
 | `date` | `date` | Date only |
@@ -591,6 +591,7 @@ Automatic conversion between Python and Uni types:
 | `timedelta` | `duration` | Time duration |
 | `bytes` | `bytes` | Binary data |
 | `dict` | `json` | JSON object |
+| `uni_pydantic.Btic` | `btic` | Bounded temporal interval |
 | `list[T]` | `list:T` | Typed list |
 | `Vector[N]` | `vector:N` | N-dim vector |
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector, saved as `uni_db.SparseVector` |

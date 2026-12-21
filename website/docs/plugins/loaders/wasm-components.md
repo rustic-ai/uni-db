@@ -129,9 +129,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = "0.51"
-arrow = { version = "57", default-features = false, features = ["ipc"] }
-arrow-array = "57"
-arrow-schema = "57"
+arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+arrow-array = "58.4.1"
+arrow-schema = "58.4.1"
 ```
 
 ### Generate the bindings and implement the exports
@@ -246,10 +246,13 @@ self-describing Component Model binary ready to load.
 ## Loading
 
 Load the component bytes and pass the capability grants. Grants use the
-variant names `ScalarFn` / `AggregateFn` / `Procedure` (surface gates)
-and `Filesystem` / `Network` / `HostQuery` / `Kms` / `Secret` (host-fn
-gates); they drive **both** which surfaces the plugin may register and
-which host functions are linked into it.
+variant names: `ScalarFn` / `AggregateFn` / `Procedure` / `Algorithm` gate
+which surfaces the plugin may register, and `Network` (`host-net`) and
+`GraphCompute` (`host-graph` / `host-arena`) decide which capability-gated
+host interfaces are linked into it. The Component Model links no filesystem,
+host-query, KMS or secret interface, so `Filesystem` / `HostQuery` / `Kms` /
+`Secret` grants link nothing here (a guest algorithm still needs `HostQuery`
+to project the graph).
 
 === "Python"
 

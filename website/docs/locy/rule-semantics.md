@@ -159,6 +159,11 @@ binds depends on whether the rule aggregates:
   facts. It always has.
 
 ```
+// Parts that contain other parts; the rest are leaves
+CREATE RULE assembly AS
+  MATCH (p:Part)-[:CONTAINS]->(:Part)
+  YIELD KEY p
+
 CREATE RULE build AS
   MATCH (p:Part) WHERE p IS NOT assembly
   YIELD KEY p, 0.5 AS b

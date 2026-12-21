@@ -1,6 +1,6 @@
 # CLI Reference
 
-Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, and snapshot management.
+Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, and plugin installation.
 
 ## Synopsis
 
@@ -215,7 +215,11 @@ uni query "SHOW INDEXES" --path ./graph
 
 **Create indexes:**
 ```bash
-# Vector index (HNSW)
+# Vector index (HNSW). The property must be a declared VECTOR(N) first:
+# declare it on a new label with CREATE LABEL, or on an existing label with
+# ALTER LABEL Paper ADD PROPERTY embedding VECTOR(768). A store built by
+# `uni import semantic-scholar` already declares Paper.embedding VECTOR(768).
+uni query "CREATE LABEL Paper (embedding VECTOR(768))" --path ./graph
 uni query "CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding OPTIONS { type: 'hnsw' }" --path ./graph
 
 # Scalar index

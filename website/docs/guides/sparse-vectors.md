@@ -51,6 +51,8 @@ A sparse column has type `sparse_vector(N)`, where `N` is the **term-space cardi
 
 A sparse index uses the `sparse` index type. It stores an inverted layout (term id → posting list of `(vid, weight)`) and scores candidates by **dot product** of the query weights against the stored document weights.
 
+The index needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1; on an undeclared property `CREATE VECTOR INDEX` is refused.
+
 ```cypher
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc)
@@ -197,6 +199,8 @@ ORDER BY score DESC
 ## Auto-Embedding a Sparse Column
 
 Instead of supplying `{indices, values}` by hand, attach an embedding alias to the sparse index. On insert, Uni passes the source text through the aliased model's sparse head and stores the resulting sparse vector automatically.
+
+This also needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1, and it replaces the Step 2 index rather than adding to it: create it instead of Step 2's `doc_sparse`, or drop that one first (`DROP INDEX doc_sparse`), since the two share a name.
 
 ```cypher
 CREATE VECTOR INDEX doc_sparse

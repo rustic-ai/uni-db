@@ -20,15 +20,15 @@ Locy (Logic + Cypher) is a Datalog-inspired logic programming language extending
 ## 2. Program Structure
 
 ```
-MODULE namespace.path              -- Optional module namespace (at most one)
-USE other.module { rule1, rule2 }  -- Import a registered module's rules (see §13)
+MODULE namespace.path              // Optional module namespace (at most one)
+USE other.module { rule1, rule2 }  // Import a registered module's rules (see §13)
 
--- Statements: rules and commands (any order, any count)
+// Statements: rules and commands (any order, any count)
 CREATE RULE ... AS ...
 QUERY rule_name WHERE ... RETURN ...
 DERIVE rule_name
 ASSUME { ... } THEN { ... }
-MATCH (n) RETURN n                 -- Plain Cypher passthrough
+MATCH (n) RETURN n                 // Plain Cypher passthrough
 ```
 
 Rules are compiled first (grouped, stratified, typechecked). Commands execute second, in order. Cypher statements return `CommandResult::Cypher(Vec<FactRow>)`.
@@ -44,11 +44,11 @@ Plain Cypher queries in a program can be combined with `UNION` (dedup) or `UNION
 ```
 CREATE RULE name [PRIORITY n] AS
     MATCH pattern
-    [WHERE conditions]              -- pre-aggregation filter (+ IS / IS NOT refs)
+    [WHERE conditions]              // pre-aggregation filter (+ IS / IS NOT refs)
     [ALONG accumulations]
     [FOLD aggregations]
-    [REQUIRE conditions]            -- definitional threshold (constrains recursion)
-    [WHERE conditions]              -- post-FOLD filter (HAVING semantics)
+    [REQUIRE conditions]            // definitional threshold (constrains recursion)
+    [WHERE conditions]              // post-FOLD filter (HAVING semantics)
     [BEST BY selections]
     (YIELD items | DERIVE patterns)
 ```
@@ -67,9 +67,9 @@ the converged answer. See §7.
 ### Rule Names
 
 ```
-CREATE RULE reachable AS ...           -- Simple name
-CREATE RULE acme.risk_score AS ...     -- Qualified name
-CREATE RULE `my-rule` AS ...           -- Backtick-quoted for reserved words
+CREATE RULE reachable AS ...           // Simple name
+CREATE RULE acme.risk_score AS ...     // Qualified name
+CREATE RULE `my-rule` AS ...           // Backtick-quoted for reserved words
 ```
 
 Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`. Reserved keywords that must be backtick-quoted if used as identifiers: `RULE`, `ALONG`, `PREV`, `FOLD`, `BEST`, `DERIVE`, `ASSUME`, `ABDUCE`, `QUERY`, `MODEL`.
@@ -79,11 +79,11 @@ Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`. Reserved keywords that must be backtick-q
 Multiple `CREATE RULE` statements with the same name define different clauses of one rule. Results are the union of all clause evaluations. All clauses must have the same YIELD schema (same column count, KEY positions, PROB annotations). Violations produce `YieldSchemaMismatch`.
 
 ```
-CREATE RULE reachable AS                          -- Clause 1: base case
+CREATE RULE reachable AS                          // Clause 1: base case
     MATCH (a:Node)-[:EDGE]->(b:Node)
     YIELD KEY a, KEY b
 
-CREATE RULE reachable AS                          -- Clause 2: recursive case
+CREATE RULE reachable AS                          // Clause 2: recursive case
     MATCH (a:Node)-[:EDGE]->(mid:Node)
     WHERE mid IS reachable TO b
     YIELD KEY a, KEY b
@@ -91,14 +91,20 @@ CREATE RULE reachable AS                          -- Clause 2: recursive case
 
 ### WHERE Clause
 
-Comma-separated conditions (comma = AND). Three condition types can be mixed:
+Comma-separated conditions (comma = AND). Four condition types can be mixed:
 
 ```
-WHERE a IS reachable,                   -- IS reference (positive)
-      b IS NOT blocked,                 -- IS NOT reference (negation)
-      a.score > 0.5,                    -- Cypher expression
-      x IN [1, 2, 3]                    -- Cypher expression
+WHERE a IS reachable,                   // IS reference (positive)
+      b IS NOT blocked,                 // IS NOT reference (negation)
+      a.score > 0.5,                    // Cypher expression
+      x IN [1, 2, 3],                   // Cypher expression
+      split_words(a.text) -> (word)     // generator predicate (binds `word`)
 ```
+
+A **generator predicate** `name(args) -> (out1, out2)` is table-valued: for each row the
+generator (registered by a plugin, `uni_plugin::traits::locy::LocyGenerator`) emits zero or
+more tuples and binds the listed output variables. `split_words` above stands for whatever
+generator your plugin registers. A call without `-> (...)` is an ordinary 1:1 predicate.
 
 Full Cypher expression support: comparisons, arithmetic, function calls, `$param` references, `IS NULL`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, regex, `CASE`, list comprehensions, etc.
 
@@ -140,7 +146,7 @@ CREATE RULE pc_mapped AS
     FOLD n_mapped = COUNT(ce), infringement = MPROD(mapping_conf)
     YIELD KEY p, KEY c, n_mapped, infringement
 
-CREATE RULE claim_infringed AS                 -- all-elements guard
+CREATE RULE claim_infringed AS                 // all-elements guard
     MATCH (p:Product), (c:Claim)
     WHERE (p, c) IS pc_mapped, c IS claim_size TO n_total, n_mapped = n_total
     YIELD KEY p, KEY c, infringement
@@ -149,10 +155,10 @@ CREATE RULE claim_infringed AS                 -- all-elements guard
 ### IS NOT References (Negation)
 
 ```
-WHERE x IS NOT blocked            -- Postfix form
-WHERE NOT x IS blocked            -- Prefix form
-WHERE x IS NOT rule TO y          -- Binary with negation
-WHERE (x, y) IS NOT rule          -- Tuple with negation
+WHERE x IS NOT blocked            // Postfix form
+WHERE NOT x IS blocked            // Prefix form
+WHERE x IS NOT rule TO y          // Binary with negation
+WHERE (x, y) IS NOT rule          // Tuple with negation
 ```
 
 | Target rule has PROB? | Semantics |
@@ -232,7 +238,7 @@ Accumulates values along recursive traversal paths.
 
 ```
 ALONG cost = expr
-ALONG cost = expr, hops = expr          -- Multiple accumulators
+ALONG cost = expr, hops = expr          // Multiple accumulators
 ```
 
 ### prev.field References
@@ -248,12 +254,12 @@ ALONG cost = prev.cost + e.weight
 ### Base Case vs Recursive Case
 
 ```
-CREATE RULE path_cost AS                              -- Base: no prev
+CREATE RULE path_cost AS                              // Base: no prev
     MATCH (a:Node)-[e:EDGE]->(b:Node)
     ALONG cost = e.weight
     YIELD KEY a, KEY b, cost
 
-CREATE RULE path_cost AS                              -- Recursive: with prev
+CREATE RULE path_cost AS                              // Recursive: with prev
     MATCH (a:Node)-[e:EDGE]->(mid:Node)
     WHERE mid IS path_cost TO b
     ALONG cost = prev.cost + e.weight
@@ -337,7 +343,7 @@ with `AND` (or commas).
 CREATE RULE heavy_spender AS
     MATCH (c:Customer)-[o:ORDERED]->(:Product)
     FOLD total = SUM(o.amount)
-    WHERE total >= 1000        -- post-FOLD filter (HAVING)
+    WHERE total >= 1000        // post-FOLD filter (HAVING)
     YIELD KEY c, total
 ```
 
@@ -448,9 +454,9 @@ The check is syntactic over the six `M`-prefixed spellings -- `MSUM`, `MMAX`, `M
 Retains the single best derivation per KEY group, preserving the full witness row.
 
 ```
-BEST BY cost ASC                           -- Minimum cost (ASC is default)
-BEST BY reliability DESC                   -- Maximum reliability
-BEST BY cost ASC, priority DESC            -- Multiple criteria (tie-breakers)
+BEST BY cost ASC                           // Minimum cost (ASC is default)
+BEST BY reliability DESC                   // Maximum reliability
+BEST BY cost ASC, priority DESC            // Multiple criteria (tie-breakers)
 ```
 
 When `deterministic_best_by = true` (default), ties are broken by secondary sort on all remaining columns. Enables early pruning during semi-naive evaluation.
@@ -477,11 +483,11 @@ CREATE RULE shortest AS
 Enables defeasible reasoning: higher-priority rules override lower-priority rules for the same KEY group.
 
 ```
-CREATE RULE access PRIORITY 0 AS        -- Default
+CREATE RULE access PRIORITY 0 AS        // Default
     MATCH (u:User)-[:MEMBER_OF]->(g:Group {name: 'public'})
     YIELD KEY u, 'allow' AS decision
 
-CREATE RULE access PRIORITY 100 AS      -- Exception: admin override
+CREATE RULE access PRIORITY 100 AS      // Exception: admin override
     MATCH (u:User)-[:HAS_ROLE]->(r:Role {name: 'admin'})
     YIELD KEY u, 'allow' AS decision
 ```
@@ -559,7 +565,7 @@ Fallback: when a fact's formula needs more than `max_bdd_variables` (default 100
 
 ### Top-K Proofs
 
-`semiring = SemiringKind::TopKProofs { k }` (Python: `with_config({"semiring": {"top_k_proofs": k}})`): each MNOR fact is evaluated exactly over its `k` most probable rows (proofs), each row its own event AND the facts it references; with `k` at least a fact's row count it equals exact mode. A fact with at most `k` rows and no shared event keeps its default value.
+`semiring = SemiringKind::TopKProofs { k }` (Rust: `uni_locy::SemiringKind`, not re-exported from `uni_db::locy`, so add `uni-locy` as a dependency; Python: `with_config({"semiring": {"top_k_proofs": k}})`): each MNOR fact is evaluated exactly over its `k` most probable rows (proofs), each row its own event AND the facts it references; with `k` at least a fact's row count it equals exact mode. A fact with at most `k` rows and no shared event keeps its default value.
 
 `top_k_proofs` bounds the provenance annotations retained per derivation for EXPLAIN (0 = unlimited). `top_k_proofs_training` optionally overrides during training.
 
@@ -596,10 +602,10 @@ Triggers bottom-up evaluation and applies graph mutations. Returns `CommandResul
 Rules can use DERIVE as an alternative terminal to YIELD:
 
 ```
-DERIVE (a)-[:INFERRED_FRIEND]->(b)                          -- Edge derivation
-DERIVE (a)-[:RISK_LINK {score: risk}]->(b)                   -- With properties
-DERIVE (NEW cat:Category {name: a.type})<-[:BELONGS_TO]-(a)  -- NEW node (Skolem)
-DERIVE MERGE a, b                                             -- MERGED_WITH edge a->b
+DERIVE (a)-[:INFERRED_FRIEND]->(b)                          // Edge derivation
+DERIVE (a)-[:RISK_LINK {score: risk}]->(b)                   // With properties
+DERIVE (NEW cat:Category {name: a.type})<-[:BELONGS_TO]-(a)  // NEW node (Skolem)
+DERIVE MERGE a, b                                             // MERGED_WITH edge a->b
 ```
 
 `DERIVE MERGE a, b` creates a `MERGED_WITH` edge from `a` to `b`; it does not combine the two nodes. Properties on a `NEW` node are evaluated against the matched row and stored (with an internal `_skolem_id`), and one `NEW` node is created per matched row; edge properties are stored too.
@@ -675,8 +681,12 @@ result = session.locy_with("QUERY r WHERE x = $val") \
     .params({"a": 1, "b": 2}) \
     .timeout(60.0) \
     .max_iterations(500) \
-    .with_config({"exact_probability": True}) \
+    .max_memory(512 * 1024 * 1024) \
+    .with_config({"exact_probability": True, "allow_partial": True}) \
     .run()
+
+# Per-rule / per-iteration profile: returns (LocyResult, LocyProfileOutput)
+result, profile = session.locy_with("QUERY r").profile()
 
 # Session parameters are visible as $session.<key>, as in Cypher
 session.params().set("tenant", "acme")
@@ -712,16 +722,23 @@ session.rules().clear()
 let result = session.locy("CREATE RULE r AS ... YIELD ...").await?;
 
 // Builder pattern
+// `with_config` replaces the whole LocyConfig (params are kept), so call it
+// BEFORE `.timeout` / `.max_iterations` / `.allow_partial`, or they are lost.
 let result = session.locy_with("QUERY r WHERE x = $val")
+    .with_config(LocyConfig::default())
     .param("val", "Alice")
     .params([("a", Value::from(1)), ("b", Value::from(2))])
     .params_map(hashmap)
     .timeout(Duration::from_secs(60))
     .max_iterations(500)
+    .allow_partial(true)                 // partial result instead of LocyIncomplete
+    .max_memory(512 * 1024 * 1024)       // per-program memory cap, bytes
     .cancellation_token(token)
-    .with_config(LocyConfig::default())
     .run()
     .await?;
+
+// Profile (session and transaction builders): (LocyResult, LocyProfileOutput)
+let (result, profile) = session.locy_with("QUERY r").profile().await?;
 
 // Compilation-only introspection
 let explain = session.locy_with("CREATE RULE r AS ...").explain()?;
@@ -759,8 +776,10 @@ session.rules().clear().await?;
 | `stats` | `LocyStats` | Execution statistics |
 | `command_results` | `Vec<CommandResult>` | Ordered command outputs |
 | `warnings` | `Vec<RuntimeWarning>` | Runtime warnings |
+| `compile_warnings` | `Vec<CompilerWarning>` | Compile-time warnings carried onto the result (Python: list of dicts) |
 | `approximate_groups` | `HashMap<String, Vec<String>>` | Approximate BDD groups |
 | `derived_fact_set` | `Option<DerivedFactSet>` | Collected session-level writes, including DERIVE and Cypher, in program order |
+| `incomplete` | `Option<LocyIncomplete>` | Set only on the `allow_partial` path: `reason`, `incomplete_rules`, `skipped_rules`, ... (Python: `result.incomplete` is a `bool`) |
 
 Convenience: `result.warnings()`, `result.has_warning(code)`.
 
@@ -774,6 +793,8 @@ Convenience: `result.warnings()`, `result.has_warning(code)`.
 | `Abduce` | `AbductionResult` (contains `Vec<ValidatedModification>`) |
 | `Derive` | `{ affected: usize }` |
 | `Cypher` | `Vec<FactRow>` |
+| `Calibrate` | `CalibrationResult` (`model_name`, `method`, `n_samples`, `holdout_size`, raw/calibrated Brier and ECE, ...) |
+| `Validate` | `ValidationResult` (`rule_name`, `prob_column`, `n_samples`, `metrics`) |
 
 ### LocyStats Fields
 
@@ -783,10 +804,12 @@ Convenience: `result.warnings()`, `result.has_warning(code)`.
 | `total_iterations` | `usize` |
 | `derived_nodes` | `usize` |
 | `derived_edges` | `usize` |
-| `evaluation_time` | `Duration` |
+| `evaluation_time` | `Duration` (Python: `evaluation_time_secs`, a float) |
 | `queries_executed` | `usize` |
 | `mutations_executed` | `usize` |
 | `peak_memory_bytes` | `usize` |
+| `hypothetical_strata_evaluated` / `hypothetical_strata_reused` / `hypothetical_facts_derived` | `usize` (ASSUME / ABDUCE re-evaluations) |
+| `sequenced_strata_evaluated` / `sequenced_strata_reused` | `usize` (re-derivation after a command wrote) |
 
 - `total_iterations`: fixpoint iterations across strata. **Non-recursive programs report `>= 1`** (one evaluation pass); recursive programs report the count to convergence.
 - `queries_executed`: counts executed Cypher statements and EXPLAIN graph-pattern queries. `QUERY` reads converged facts and does not increment this counter.
@@ -806,14 +829,14 @@ Declares namespace for all rules in this program. Optional, at most one per prog
 ### USE Imports
 
 ```
-USE acme.common                       -- Glob import
-USE acme.common { control, reachable } -- Selective import
+USE acme.common                       // Glob import
+USE acme.common { control, reachable } // Selective import
 ```
 
 `USE` imports rules from a module registered with `rules().register` (a `MODULE a.b` program's rules are registered as `a.b.<rule>`): the glob form imports all of them under their short names, the selective form only the listed ones. An unregistered module fails with `ModuleNotFound`, a listed rule the module lacks with `ImportNotFound`. A program sees the database's registered modules plus its session's.
 
 ```
--- registered once: db.rules().register("MODULE acme.common CREATE RULE control AS MATCH (a)-[:OWNS]->(b) YIELD KEY a, KEY b")
+// registered once: db.rules().register("MODULE acme.common CREATE RULE control AS MATCH (a)-[:OWNS]->(b) YIELD KEY a, KEY b")
 USE acme.common { control }
 QUERY control RETURN a, b
 ```
@@ -821,9 +844,9 @@ QUERY control RETURN a, b
 ### Qualified Names
 
 ```
-reachable                    -- Simple name
-acme.compliance.control      -- Qualified name
-a.b.c.my_rule                -- Deep nesting
+reachable                    // Simple name
+acme.compliance.control      // Qualified name
+a.b.c.my_rule                // Deep nesting
 ```
 
 ---
@@ -849,6 +872,7 @@ a.b.c.my_rule                -- Deep nesting
 | `top_k_proofs_training` | `Option<usize>` | `None` | Override top_k_proofs during training |
 | `params` | `HashMap<String, Value>` | `{}` | Parameter bindings for `$name` references |
 | `goal_directed` | `GoalDirected` | `Auto` | Eligible bound goals use restricted evaluation with deferred full facts |
+| `returned_rules` | `ReturnedRules` | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(vec![names])` (Python: `"all"`, `"none"` or a list of names). Commands answer the same either way |
 | `semiring` | `SemiringKind` | `AddMultProb` | Probability algebra; exact mode requires a coherent semiring |
 | `neural_predicates_preview` | `bool` | `true` | Enables neural syntax during configured compilation/evaluation |
 | `classifier_cache_max` | `usize` | `100_000` | Maximum classifier cache entries |
@@ -993,4 +1017,4 @@ RETURN modifications
 | Recursive rollup disagrees with its own children | Pre-#162 releases: a node with ≥2 equal-valued children lost all but one, optimistically, and the error propagated to every ancestor | Upgrade. Invariant to check: an assembly's value must equal the fold of its children's values |
 | Ignoring `SharedProbabilisticDependency` warning | Silently wrong probabilities | Enable `exact_probability` or review rule logic |
 | ALONG without BEST BY in recursive rules | All path variants retained (exponential) | Add BEST BY to prune dominated paths |
-| Command WHERE using DataFusion-only functions | Silent eval failure or limited behavior | Move complex filters into rule MATCH/WHERE |
+| Command WHERE using a function the in-memory evaluator cannot run (e.g. storage-dependent `similar_to` forms) | `LocyError::EvaluationError` | Move complex filters into rule MATCH/WHERE |

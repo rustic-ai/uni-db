@@ -166,17 +166,16 @@ Edges connect vertices with typed, directed relationships.
 
 Edges are always directed (source → destination):
 
-<!-- doctest: skip -->
 ```cypher
 // Paper cites another Paper
-(paper1:Paper)-[:CITES]->(paper2:Paper)
+MATCH (paper1:Paper)-[:CITES]->(paper2:Paper) RETURN paper1, paper2
 
 // Paper is authored by Author
-(paper:Paper)-[:AUTHORED_BY]->(author:Author)
+MATCH (paper:Paper)-[:AUTHORED_BY]->(author:Author) RETURN paper, author
 
 // Query in either direction
-MATCH (a:Author)<-[:AUTHORED_BY]-(p:Paper)  // Incoming to Author
-MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author)  // Outgoing from Paper
+MATCH (a:Author)<-[:AUTHORED_BY]-(p:Paper) RETURN a, p  // Incoming to Author
+MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author) RETURN p, a  // Outgoing from Paper
 ```
 
 ### Edge Type Constraints
@@ -401,7 +400,7 @@ Declaring one gives typed columns for performance and storage efficiency. Define
       "name": "paper_embeddings",
       "label": "Paper",
       "property": "embedding",
-      "index_type": { "Hnsw": { "m": 16, "ef_construction": 200, "ef_search": 100 } },
+      "index_type": { "HnswSq": { "m": 16, "ef_construction": 200 } },
       "metric": "Cosine"
     },
     {
@@ -459,19 +458,18 @@ MATCH (p1:Paper)-[:CITES]->(p2:Paper)-[:CITES]->(p3:Paper)
 
 ### Filtering
 
-<!-- doctest: skip -->
 ```cypher
 // Property comparisons
-WHERE p.year > 2020 AND p.year < 2025
+MATCH (p:Paper) WHERE p.year > 2020 AND p.year < 2025 RETURN p
 
 // String operations
-WHERE p.title CONTAINS 'Transformer'
+MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
 
 // Null checks
-WHERE a.email IS NOT NULL
+MATCH (a:Author) WHERE a.email IS NOT NULL RETURN a
 
 // List membership
-WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR']
+MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 ```
 
 ### Projections

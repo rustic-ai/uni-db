@@ -27,8 +27,11 @@ Choose Rhai when you want to:
 The sandbox is a property of the language: Rhai has **no built-in I/O**. Every
 effectful operation comes from a host-registered function, and registering one
 is opt-in. The loader registers a capability-gated host function (for example
-`uni_fs_read`) on a plugin's engine **only when** the matching capability is in
-that plugin's effective grant set. A plugin without `Capability::Filesystem`
+`uni_fs_read`) on a plugin's engine **only when** the host granted the matching
+capability. Host-function registration follows the host's grant set, not the
+manifest: a Rhai manifest derives its declared capabilities from its entry
+kinds alone (scalar, aggregate, procedure, algorithm), and that intersection
+gates only which surfaces may register. A plugin without `Capability::Filesystem`
 cannot call the filesystem host fn — Rhai raises a "function not found" error at
 parse-resolution time. This *import-absence* posture makes Rhai the
 untrusted-script counterpart to the trusted, in-process [PyO3 loader](pyo3.md).

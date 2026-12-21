@@ -6,7 +6,7 @@ The skill works with **Claude Code, GitHub Copilot, Cursor, Cline**, and other a
 
 ## What the skill provides
 
-The skill uses progressive disclosure — a compact quick-reference is always loaded (~450 lines), and detailed references are loaded on demand only when relevant to the task:
+The skill uses progressive disclosure — a compact quick-reference is always loaded (`SKILL.md`, a few hundred lines), and detailed references are loaded on demand only when relevant to the task:
 
 | Reference | Covers |
 |-----------|--------|
@@ -17,7 +17,7 @@ The skill uses progressive disclosure — a compact quick-reference is always lo
 | Vector & hybrid search | `uni.vector.query`, `similar_to()`, `uni.fts.query`, `uni.search` (RRF/weighted fusion), index configuration (HNSW/IVF-PQ/Flat), auto-embedding |
 | Locy reference | CREATE RULE syntax, IS references, YIELD/KEY/PROB, ALONG, FOLD (MNOR/MPROD), BEST BY, PRIORITY, DERIVE, ASSUME, ABDUCE, EXPLAIN RULE |
 | Schema & indexing | Identity model (ext_id/VID/UniId), complete data type table, CRDT types, all index types, predicate pushdown, schema introspection |
-| Graph algorithms | 42 algorithms (path, centrality, community, similarity, structural, flow), execution modes, configuration |
+| Graph algorithms | Path, centrality, community, similarity, structural and flow algorithms, execution modes, configuration |
 
 ## Installation
 

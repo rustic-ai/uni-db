@@ -6,7 +6,7 @@ This guide covers all methods for installing Uni.
 
 | Component | Requirement |
 |-----------|-------------|
-| **OS** | Linux (x86_64, aarch64), macOS (x86_64, Apple Silicon) |
+| **OS** | Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64). Prebuilt wheels: CPU wheels for all four; CUDA wheels for Linux x86_64 only; Metal wheels for Apple Silicon only |
 | **Rust** (library and CLI) | 1.97 or newer (the workspace `rust-version`) |
 | **Python** (bindings) | 3.10 or newer |
 | **Memory** | 4 GB RAM minimum, 16 GB recommended for large graphs |
@@ -78,7 +78,7 @@ Uni ships **6 wheel variants** using uni-xervo's three-axis capability matrix (p
 | `uni-db-onnx-metal` | ONNX only | Apple GPU/ANE |
 
 ```bash
-pip install uni-db-cuda          # Linux/Windows + NVIDIA GPU
+pip install uni-db-cuda          # Linux x86_64 + NVIDIA GPU
 pip install uni-db-metal         # Apple Silicon Mac
 pip install uni-db-onnx          # smaller wheel — drops candle
 ```
@@ -173,7 +173,7 @@ Uni Graph Database
 Usage: uni [OPTIONS] [COMMAND]
 
 Commands:
-  import    Import data from JSONL
+  import    Import a dataset from JSONL with a built-in importer
   query     Run a query
   repl      Start the interactive REPL
   snapshot  Manage snapshots
@@ -193,13 +193,17 @@ mkdir -p /tmp/uni-test
 
 # Run a query (will create empty storage)
 uni query "RETURN 1 + 1 AS result" --path /tmp/uni-test
+```
 
-# Expected output:
-# ┌────────┐
-# │ result │
-# ├────────┤
-# │ 2      │
-# └────────┘
+Expected output (the elapsed time varies):
+
+```
++--------+
+| result |
++--------+
+| 2      |
++--------+
+1 row in 2.06ms
 ```
 
 ---
@@ -317,29 +321,24 @@ The previous nine `gpu-*` features (`gpu-tensorrt`, `gpu-rocm`, `gpu-coreml`, `g
 
 ### Custom build examples
 
+Pass `-p uni-db` with any feature flags. A workspace-root build also compiles the CLI and the Python bindings, which depend on `uni-db` with its default features; Cargo unifies features across the build, so `--no-default-features` would not take effect.
+
 ```bash
 # Default — Lance, built-in plugins, and all default model providers
 cargo build --release
 
 # Slim — no providers at all
-cargo build --release --no-default-features --features lance-backend
+cargo build --release -p uni-db --no-default-features --features lance-backend
 
-# Everything-CPU (matches the default `uni-db` wheel)
-cargo build --release \
-  --features "provider-candle,provider-onnx,\
-provider-openai,provider-gemini,provider-vertexai,provider-mistral,\
-provider-anthropic,provider-voyageai,provider-cohere,provider-azure-openai,\
-provider-llamacpp"
+# Everything-CPU (the default features; the `uni-db` wheel builds with these)
+cargo build --release -p uni-db
 
-# Everything + NVIDIA CUDA (matches the `uni-db-cuda` wheel)
-cargo build --release \
-  --features "provider-candle,gpu-cuda,\
-provider-openai,provider-gemini,provider-vertexai,provider-mistral,\
-provider-anthropic,provider-voyageai,provider-cohere,provider-azure-openai,\
-provider-llamacpp"
+# Everything + NVIDIA CUDA (the default features plus `gpu-cuda`, as the
+# `uni-db-cuda` wheel builds)
+cargo build --release -p uni-db --features gpu-cuda
 
 # BYO ORT (e.g. AMD ROCm, Intel OpenVINO, DirectML)
-cargo build --release \
+cargo build --release -p uni-db \
   --no-default-features \
   --features "lance-backend,provider-onnx-dynamic,provider-openai"
 # Then at runtime:

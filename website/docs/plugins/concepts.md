@@ -8,7 +8,7 @@ The whole model fits in two axes and one lifecycle:
 - **Loaders** — *how* you author and sandbox the code. The same surface can be authored in native Rust, in WebAssembly (Component Model or Extism), in Rhai, or in Python via PyO3. The loader decides the language, the boundary, and the sandbox — not what the extension does.
 - **Declare → register → resolve** — the lifecycle every plugin follows regardless of surface or loader. A manifest *declares* identity, surfaces, and capabilities; a registrar *registers* the surfaces (gated by trust); the planner and executor *resolve* them by name at query time.
 
-Built-in functionality is dogfooded through this exact path — the vector index is one index-kind provider among many, and Locy's `MNOR`/`MPROD` aggregates are ordinary `LocyAggregate` registrations. If the framework can't express a built-in, the framework is wrong.
+Built-in functionality is dogfooded through this exact path — the CRDTs, collations and logical types are ordinary registrations, and Locy's `MNOR`/`MPROD` aggregates are ordinary `LocyAggregate` registrations. If the framework can't express a built-in, the framework is wrong.
 
 This page is the mental model. For hands-on authoring see [Authoring](authoring.md); for loader specifics see [Loaders](loaders/index.md); for the security boundary see [Trust & Capabilities](trust-and-capabilities.md).
 
@@ -20,7 +20,7 @@ A **surface** is a single extension point — one trait in `crates/uni-plugin/sr
 
 | Layer | Surface | Trait | Built-ins shipped |
 |---|---|---|---|
-| **Query-time** | Scalar function | `ScalarPluginFn` | APOC-core + examples |
+| **Query-time** | Scalar function | `ScalarPluginFn` | 1 placeholder (`builtin.identity`); the built-in Cypher functions are native, not registrations |
 | | Aggregate function | `AggregatePluginFn` + `PluginAccumulator` | — |
 | | Window function | `WindowPluginFn` | — |
 | | Procedure (`CALL`) | `ProcedurePlugin` + `ProcedureHost` | 38 APOC + schema/algo/search |
@@ -28,18 +28,18 @@ A **surface** is a single extension point — one trait in `crates/uni-plugin/sr
 | | Locy predicate | `LocyPredicate` | — |
 | | Locy generator | `LocyGenerator` | — |
 | | Optimizer rule | `OptimizerRuleProvider` | pushdown negotiation |
-| | Index kind | `IndexKindProvider` | vector index |
+| | Index kind | `IndexKindProvider` | reference exact-KNN vector provider (a conformance fixture; the production vector index is native, not a registration) |
 | **Engine** | Label storage | `Storage` | — (`MemoryStorage` reference implementation for the conformance suite; Lance storage is native, not a registration) |
-| | Algorithm | `AlgorithmProvider` + `AlgorithmHost` | 42 graph algorithms (43 qnames — `algo.pageRank` and `algo.pagerank` both resolve to PageRank) |
+| | Algorithm | `AlgorithmProvider` + `AlgorithmHost` | 44 qnames: the 37 `uni-algo` algorithms plus 7 providers (`algo.reachability`, `algo.pagerank`, `algo.sssp`, `path.expand`, `algo.gcpagerank`, `algo.gcwalks`, `algo.gcoverlap`); `algo.pageRank` and `algo.pagerank` both compute PageRank |
 | | CRDT kind | `CrdtKindProvider` + `CrdtState` | 5 (LWW / OR-Set / G-Counter / MV-Register / RGA) |
 | | Logical type | `LogicalTypeProvider` | 5 (uri / geo.point / email / ipv4 / ipv6) |
 | | Collation | `CollationProvider` | 5 (ascii ×2, unicode ×2, natural) |
 | **Lifecycle / integration** | Session hook | `SessionHook` | phased + legacy bridge |
-| | Trigger | `TriggerPlugin` | — |
+| | Trigger | `TriggerPlugin` | 1 reference (`LabelAuditTrigger` on `_AuditMe`, async) |
 | | Background job | `BackgroundJobProvider` + `JobHost` | ttl_sweep / compaction / statistics_refresh |
 | | CDC output | `CdcOutputProvider` + `CdcStream` | — |
-| | Catalog | `CatalogProvider` + `CatalogTable` | — |
-| | Replacement scan | `ReplacementScanProvider` | — |
+| | Catalog | `CatalogProvider` + `CatalogTable` | 1 reference (`EmptyCatalog`) |
+| | Replacement scan | `ReplacementScanProvider` | 1 reference (`NeverReplacementScan`, never replaces) |
 | | Auth | `AuthProvider` | — |
 | | Authz | `AuthzPolicy` | — |
 
@@ -116,7 +116,7 @@ How that absence takes effect differs by loader:
 
 Either way, a registrar call that needs a capability outside the effective set fails the whole `register()` — partial registration is never observable, and the load outcome surfaces a `denied_capabilities` list.
 
-**Per-call resource limits.** `FuelPerCall` and `MemoryBytes` cap per-call fuel/operations and linear memory. The Rhai engine enforces them from the granted quota capabilities; the WASM Component Model and Extism loaders take the equivalent limits from their manifest fields.
+**Per-call resource limits.** `FuelPerCall` and `MemoryBytes` cap per-call fuel/operations and linear memory. The Rhai engine enforces them from the granted quota capabilities; the WASM Component Model and Extism loaders take the equivalent limits from their manifest fields. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call, and `WallClockMillisPerCall` sets the GraphCompute deadline and the ceiling on host HTTP timeouts. The other quota variants are recognized but not enforced.
 
 See [Trust & Capabilities](trust-and-capabilities.md) for the full capability taxonomy, signing, and trust policy.
 

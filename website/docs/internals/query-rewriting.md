@@ -32,20 +32,22 @@ The rewritten form enables:
 
 ### Components
 
-The framework consists of several key components located in `crates/uni-query/src/query/rewrite/`:
+The framework consists of several key components located in `crates/uni-query-functions/src/rewrite/` (re-exported to the planner as `uni_query::query::rewrite`):
 
 ```
-query/rewrite/
-├── mod.rs          # Public API (rewrite_query, rewrite_statement)
-├── rule.rs         # RewriteRule trait and constraint types
-├── registry.rs     # Global rule registry
-├── walker.rs       # Expression tree walker
-├── context.rs      # Rewrite context and configuration
-├── error.rs        # Error types
-└── rules/          # Built-in rule implementations
-    ├── mod.rs      # Rule registration
-    ├── temporal.rs # Temporal function rewrites
-    └── README.md   # Developer guide for adding rules
+rewrite/
+├── mod.rs              # Public API (rewrite_query)
+├── rule.rs             # RewriteRule trait and constraint types
+├── registry.rs         # Global rule registry
+├── walker.rs           # Expression tree walker
+├── function_rename.rs  # Function-name substitution walker (ReplacementScanProvider rewrites)
+├── context.rs          # Rewrite context and configuration
+├── error.rs            # Error types
+└── rules/              # Built-in rule implementations
+    ├── mod.rs          # Rule registration
+    ├── temporal.rs     # Temporal function rewrites
+    ├── btic.rs         # BTIC temporal rewrites
+    └── README.md       # Developer guide for adding rules
 ```
 
 ### RewriteRule Trait
@@ -270,7 +272,7 @@ pub struct RewriteStats {
 Enable verbose logging to see rewrite operations:
 
 ```bash
-RUST_LOG=uni_query::rewrite=debug cargo test
+RUST_LOG=uni_query_functions::rewrite=debug cargo nextest run
 ```
 
 ## Performance Impact
@@ -509,10 +511,9 @@ The framework is designed to be extensible. Future rewrite rules could include:
 
 ## References
 
-- Source code: `crates/uni-query/src/query/rewrite/`
-- Developer guide: `crates/uni-query/src/query/rewrite/rules/README.md`
-- Architecture document: `docs/ARCH_QUERY_REWRITE.md`
-- Temporal rules: `crates/uni-query/src/query/rewrite/rules/temporal.rs`
+- Source code: `crates/uni-query-functions/src/rewrite/`
+- Developer guide: `crates/uni-query-functions/src/rewrite/rules/README.md`
+- Temporal rules: `crates/uni-query-functions/src/rewrite/rules/temporal.rs`
 
 ## Summary
 

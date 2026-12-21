@@ -36,10 +36,12 @@ flowchart TB
 
 ### L0: Memory Buffer
 
-The L0 layer handles all incoming writes with maximum throughput.
+The L0 layer handles all incoming writes with maximum throughput. The listing
+below is abridged: the real struct (`crates/uni-store/src/runtime/l0.rs`) has
+about twenty more fields (fork, CRDT, index and bookkeeping state).
 
 ```rust
-pub struct L0Buffer {
+pub struct L0Buffer {  // abridged
     /// In-memory graph structure (SimpleGraph)
     pub graph: SimpleGraph,
 
@@ -118,7 +120,7 @@ Each `Transaction` owns a private L0 buffer. Writes accumulate in the transactio
 ```
 1. Write into transaction-private L0 buffer (lock-free)
 2. On commit: acquire serialization lock (commit-time, not write-time)
-3. Append to WAL (sync or async based on config)
+3. Append to WAL and flush it (when `wal_enabled`, the default); the commit is durable before it returns
 4. Merge into shared SimpleGraph (vertex/edge)
 5. Merge properties into shared HashMap
 6. Increment mutation counter, release lock
@@ -222,7 +224,7 @@ pub struct L0Manager {
 flowchart TB
     S1["1. SNAPSHOT L0<br/>Create consistent snapshot<br/>of graph + properties"]
     S2["2. CONVERT TO COLUMNAR<br/>• Sort vertices by VID<br/>• Build Arrow RecordBatches<br/>• Compute column statistics"]
-    S3["3. WRITE LANCE DATASET<br/>• Write vertex dataset (per label)<br/>• Write edge dataset (per type)<br/>• Write adjacency dataset"]
+    S3["3. WRITE LANCE DATASETS<br/>• Main edges and vertices tables<br/>• Delta runs deltas_{type}_fwd / _bwd<br/>• Per-label vertex tables<br/>(adjacency is written by compaction, not flush)"]
     S4["4. UPDATE MANIFEST<br/>Add new L1 run to manifest"]
     S5["5. CLEAR L0<br/>• Truncate WAL<br/>• Reset in-memory buffers"]
 
@@ -385,7 +387,7 @@ pub struct ColumnStats {
 
 ### Vertex Datasets
 
-One Lance dataset per vertex label, plus one main `vertices` table that holds every vertex (all labels, and schemaless ones) with its properties as JSONB in `props_json`:
+One Lance dataset per vertex label, plus one main `vertices` table that holds every vertex (all labels, and schemaless ones) with its properties as a CypherValue-encoded binary map in `props_json`:
 
 ```
 storage/
@@ -433,10 +435,10 @@ Table names come from `crates/uni-store/src/backend/table_names.rs` (`vertex_tab
 │                                                                             │
 │   Schemaless Properties:                                                    │
 │   ┌────────────────┬──────────────┬──────────────────────────────────────┐ │
-│   │ overflow_json  │ LargeBinary  │ JSONB binary for non-schema props   │ │
-│   │                │ (JSONB)      │ - Automatically queryable           │ │
-│   │                │              │ - Query rewriting to JSON functions │ │
-│   │                │              │ - PostgreSQL-compatible format      │ │
+│   │ overflow_json  │ LargeBinary  │ Non-schema props as one binary map  │ │
+│   │                │ (CypherValue │ - MessagePack, tagged by type       │ │
+│   │                │  codec)      │ - Automatically queryable           │ │
+│   │                │              │ - Extracted by the scan operator    │ │
 │   └────────────────┴──────────────┴──────────────────────────────────────┘ │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -444,7 +446,7 @@ Table names come from `crates/uni-store/src/backend/table_names.rs` (`vertex_tab
 
 ### Edge Datasets
 
-Edges are stored in one main `edges` table (every edge, its properties as JSONB in `props_json`) and, per edge type, two delta tables, one per direction:
+Edges are stored in one main `edges` table (every edge, its properties as a CypherValue-encoded binary map in `props_json`) and, per edge type, two delta tables, one per direction:
 
 ```
 storage/
@@ -471,7 +473,7 @@ storage/
 │   │ src_vid       │ UInt64       │ Source vertex VID                      ││
 │   │ dst_vid       │ UInt64       │ Destination vertex VID                 ││
 │   │ type          │ Utf8         │ Edge type name                         ││
-│   │ props_json    │ LargeBinary  │ All properties (JSONB)                 ││
+│   │ props_json    │ LargeBinary  │ All properties (CypherValue map)       ││
 │   │ _deleted      │ Bool         │ Tombstone marker                       ││
 │   │ _version      │ UInt64       │ Last modified version                  ││
 │   │ _created_at   │ Timestamp(ns)│ Creation timestamp                     ││
@@ -488,7 +490,7 @@ storage/
 │   │ _created_at   │ Timestamp(ns)│ Creation timestamp                     ││
 │   │ _updated_at   │ Timestamp(ns)│ Last update timestamp                  ││
 │   │ <properties>  │ (declared)   │ Schema-defined edge properties, sorted ││
-│   │ overflow_json │ LargeBinary  │ JSONB for non-schema properties        ││
+│   │ overflow_json │ LargeBinary  │ Non-schema props (CypherValue map)     ││
 │   └───────────────┴──────────────┴────────────────────────────────────────┘│
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -701,7 +703,7 @@ impl ScalarIndexStorage {
 
 ---
 
-## Schemaless Properties and Query Rewriting
+## Schemaless Properties
 
 ### Overview
 
@@ -714,63 +716,64 @@ Properties are stored differently based on whether they're in the schema:
 | Property Type | Storage Location | Format | Performance |
 |---------------|-----------------|---------|-------------|
 | **Schema-defined** | Typed Arrow columns | Native type (Int32, String, etc.) | ⚡ Fast (columnar) |
-| **Non-schema** | `overflow_json` column | JSONB binary | 🟡 Good (parsed) |
+| **Non-schema** | `overflow_json` column | CypherValue binary map | 🟡 Good (decoded per row) |
 
-### JSONB Binary Format
+### Overflow Encoding
 
-The `overflow_json` column uses JSONB binary format (PostgreSQL-compatible):
+Despite its name, `overflow_json` does not hold JSON. It is a `LargeBinary`
+column holding one blob per row, encoded with uni's CypherValue codec
+(`uni_common::cypher_value_codec`): a one-byte type tag followed by a
+MessagePack payload. The overflow blob is a tagged map from property name to
+recursively encoded values.
 
 ```rust
 // Schema definition
 overflow_json: LargeBinary  // Not Utf8!
 
-// Encoding (on write)
-let overflow_props = build_overflow_json_column(vertices, schema)?;
-// Returns JSONB binary, not JSON string
+// Encoding (on write, in build_overflow_json_column)
+let blob: Vec<u8> = uni_common::cypher_value_codec::encode(&Value::Map(overflow_props));
 
 // Decoding (on read)
-let raw_jsonb = jsonb::RawJsonb::new(bytes);
-let json_string = raw_jsonb.to_string();
-let props: HashMap<String, Value> = serde_json::from_str(&json_string)?;
+let value: Value = uni_common::cypher_value_codec::decode(&blob)?;
 ```
 
-**Benefits:**
-- 🚀 Faster than JSON strings (binary representation)
-- 🔗 PostgreSQL-compatible (same JSONB format)
-- ⚙️ Enables Lance's optimized built-in JSON UDFs
+**Why this codec:**
+- The tag byte identifies a value's type without decoding the payload.
+- MessagePack keeps the integer / float distinction that JSON loses.
+- Temporal, node, edge and path values round-trip with their type, rather
+  than coming back as maps or strings.
 
-### Automatic Query Rewriting
+The same codec encodes the main `vertices` / `edges` tables' `props_json`
+column, which holds every property of the row.
 
-When queries access overflow properties, the planner automatically rewrites them to use Lance's JSON functions:
+### Reading Overflow Properties
 
-**Original Cypher:**
+No query rewriting is involved. When a query reads a property that is not a
+typed column of the label, the scan operator (`df_graph/scan.rs`) reads the
+`overflow_json` column and extracts the key from each row's blob
+(`extract_from_overflow_blob` / `build_overflow_property_column` in
+`uni_store::runtime::columnar_scan`), producing an ordinary column for the
+operators above it.
+
 ```cypher
-MATCH (p:Person) WHERE p.city = 'NYC' RETURN p.name, p.age
+// Schema: Person has 'name'; 'city' is not declared
+MATCH (p:Person) WHERE p.city = 'NYC' RETURN p.name, p.city
 ```
 
-**If `city` and `age` are not in schema, rewritten to:**
-```sql
-WHERE json_get_string(p.overflow_json, 'city') = 'NYC'
-RETURN p.name, json_get_string(p.overflow_json, 'age')
-```
+Here `p.name` is read from its typed column, and `p.city` is extracted from
+`overflow_json` by the scan; the `WHERE` then runs on the extracted column.
 
-**Supported JSON Functions:**
-!!! warning "`json_get_*` are not real functions"
+!!! note "There is no JSON accessor function"
     No `json_get_string` / `json_get_int` / `json_get_float` / `json_get_bool`
-    function is registered anywhere. Overflow-property extraction is performed
-    **inline by the scan operator** (`df_graph/scan.rs`) when it sees a property
-    that is not a typed column — there is no user-callable JSON accessor to
-    write in a query. Write `p.city` and the scan resolves it.
-
-### Rewriting Algorithm
+    function is registered. Write `p.city` and the scan resolves it.
 
 ```mermaid
 flowchart TB
-    Q["Query: WHERE p.city = 'NYC'"]
-    C{"Is 'city' in<br/>Person schema?"}
-    S["Use typed column:<br/>WHERE p.city = 'NYC'"]
-    R["Rewrite to JSONB:<br/>WHERE json_get_string(<br/>p.overflow_json, 'city') = 'NYC'"]
-    E["Execute"]
+    Q["Query reads p.city"]
+    C{"Is 'city' a typed column<br/>of Person?"}
+    S["Read the typed column"]
+    R["Scan extracts 'city'<br/>from each row's overflow_json blob"]
+    E["Operators above the scan<br/>see an ordinary column"]
 
     Q --> C
     C -->|Yes| S
@@ -781,7 +784,7 @@ flowchart TB
 
 ### Mixed Schema + Overflow Queries
 
-Queries seamlessly mix both types:
+Queries mix both kinds freely:
 
 ```cypher
 // Schema: Person has 'name' property
@@ -789,22 +792,22 @@ Queries seamlessly mix both types:
 
 MATCH (p:Person)
 WHERE p.name = 'Alice'        // Typed column (fast)
-  AND p.city = 'NYC'          // overflow_json (rewritten)
-  AND p.verified = true       // overflow_json (rewritten)
+  AND p.city = 'NYC'          // extracted from overflow_json by the scan
+  AND p.verified = true       // extracted from overflow_json by the scan
 RETURN p.name, p.city, p.age  // Mixed access
 ```
 
-**Planner automatically:**
+The planner:
 1. Identifies schema vs overflow properties
 2. Uses typed columns for schema properties
-3. Rewrites overflow property access to JSON functions
-4. Ensures `overflow_json` column is materialized in scan
+3. Adds `overflow_json` to the scan projection when an overflow property is read
+4. Has the scan extract each overflow property into its own column
 
 ### Performance Characteristics
 
 | Metric | Schema Properties | Overflow Properties |
 |--------|------------------|---------------------|
-| **Filtering** | ⚡ Fast (columnar predicate pushdown) | 🟡 Good (JSONB parsing) |
+| **Filtering** | ⚡ Fast (columnar predicate pushdown) | 🟡 Good (blob decoding) |
 | **Sorting** | ⚡ Fast (native type sorting) | 🟡 Slower (extract then sort) |
 | **Compression** | ⚡ Type-specific (5-20x) | 🔴 Limited (binary blob) |
 | **Indexing** | ✅ Supported (BTree, Vector, etc.) | ❌ Not indexed |
@@ -845,7 +848,7 @@ tx.commit().await?;
 // All properties stored in overflow_json
 db.flush().await?;
 
-// Query works transparently (automatic rewriting)
+// Query works transparently (the scan extracts overflow properties)
 let results = session.query("
     MATCH (d:Document)
     WHERE d.author = 'Alice' AND d.year > 2020
@@ -881,7 +884,7 @@ db.flush().await?;
 let results = session.query("
     MATCH (p:Person)
     WHERE p.name = 'Bob'      // Fast: typed column
-      AND p.city = 'NYC'      // Rewritten: json_get_string(...)
+      AND p.city = 'NYC'      // extracted from overflow_json by the scan
     RETURN p.age, p.verified  // Mixed: typed + overflow
 ").await?;
 ```
@@ -891,15 +894,14 @@ let results = session.query("
 **Write Path:**
 1. Properties split into schema vs non-schema
 2. Schema properties → Typed Arrow columns
-3. Non-schema properties → Serialized to JSONB binary
+3. Non-schema properties → one CypherValue-encoded map per row
 4. `overflow_json` column written to Lance dataset
 
 **Read Path:**
 1. Query planner identifies overflow properties
-2. Rewrites expressions to `json_get_*` functions
-3. Ensures `overflow_json` in scan projection
-4. PropertyManager decodes JSONB binary
-5. Results merged with typed properties
+2. Ensures `overflow_json` is in the scan projection
+3. The scan extracts each requested key from the blob into its own column
+4. Unflushed rows are resolved from L0 and merged with the Lance rows
 
 **Flush Behavior:**
 - L0 buffer stores all properties equally (no distinction)

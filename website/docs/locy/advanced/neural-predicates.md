@@ -12,23 +12,22 @@ Most production scoring pipelines split into two layers: a model that scores row
 
 ```text
 CREATE MODEL model_name AS
-  INPUT (binding [: Label])
-  [FEATURES feature_expr (, feature_expr)*]
-  [FEATURES (subject, column) FROM source_rule]
+  INPUT (binding [: Label]) (, (binding [: Label]))*
+  [FEATURES feature_expr (, feature_expr)*  |  FEATURES (subject, column) FROM source_rule]
   OUTPUT output_type result_name
   USING xervo('provider_alias' [, embedder = 'embed_alias'])
   [CALIBRATION calibration_method]
   [VERSION 'version_string']
 ```
 
-- **`INPUT (binding [: Label])`** — declares the variable name the rest of the rule will use to invoke the model. Optional label hint constrains where invocations are legal. The classifier's input dict is keyed by this binding name.
-- **`FEATURES feature_expr (, feature_expr)*`** — zero or more feature expressions (see "Feature Sources" below). One model can also use **`FEATURES (subject, column) FROM source_rule`** to pull a path-context feature from a prior rule's derivation.
+- **`INPUT (binding [: Label]), ...`** — one or more input bindings, each in its own parentheses. The number of bindings is the model's arity: every call site passes exactly that many arguments. The classifier's input dict is keyed by these binding names. The optional label is a hint.
+- **`FEATURES feature_expr (, feature_expr)*`** — one expression per `INPUT` binding, by position. `CALIBRATE` evaluates them to build the classifier's inputs; inside a rule, the call site's arguments supply the inputs instead (see "Feature Sources" below). Alternatively, **`FEATURES (subject, column) FROM source_rule`** pulls a path-context feature from a prior rule's derivation.
 - **`OUTPUT output_type result_name`** — `output_type` is one of `PROB` (probability in `[0, 1]`), `SCORE` (real-valued), `LABEL` (categorical), `VECTOR` (embedding). `result_name` is the column name the rule's `YIELD` will see.
 - **`USING xervo('provider_alias' [, embedder = 'embed_alias'])`** — provider hint. The string is informational at runtime — the classifier-registry lookup happens by the `CREATE MODEL` name, not the alias. The optional `embedder=` selects which Xervo embedder embeds `semantic_match` query literals; defaults to `default`.
 - **`CALIBRATION method`** — the calibrator the classifier is wrapped in at load time. Optional; without it, the classifier ships raw probabilities and you can fit a calibrator later via the `CALIBRATE` command.
-- **`VERSION 'string'`** — informational; surfaces in `NeuralProvenance` for audit.
+- **`VERSION 'string'`** — informational; recorded on the compiled model. It does not appear in `NeuralProvenance`.
 
-The model name is the registry key. The `xervo('alias')` string is a provider hint surfaced to telemetry and EXPLAIN; the runtime registry lookup goes by model name.
+The model name is the registry key. The `xervo('alias')` string is a provider hint (it also drives the `UncalibratedLLMLogprobs` warning); the runtime registry lookup goes by model name.
 
 ## Invoking a Model in a Rule
 
@@ -43,6 +42,7 @@ CREATE RULE at_risk AS
 The invocation can appear:
 
 - In `YIELD` position — produces an output column.
+- Not in `WHERE`: a model call there is the compile error `WhereModelInvocationNotYetSupported`. Yield the score as a column and filter on it downstream.
 - In `ALONG` position — produces a path-carried scalar.
 - Inside `MNOR(...)` or `MPROD(...)` — feeds the classifier output through a probabilistic aggregate.
 
@@ -51,11 +51,18 @@ At invocation time the runtime:
 1. Builds one `ClassifyInput` per matching row, where the input dict is keyed by the model's `INPUT` binding name and the value is the evaluated argument expression at the call site (so `failure_likelihood(a.score)` produces `{"a": <a.score value>}`).
 2. Batches all input rows and calls `classifier.classify(&batch).await` once.
 3. Wires the returned probability into the rule's `YIELD` (or `ALONG`, or `FOLD`).
-4. Records a `NeuralProvenance` entry per row keyed by `(model_name, input_hash)` for `EXPLAIN` to look up later.
+4. When `LocyConfig.classifier_provenance_store` is set (a Python dict passed to `with_config` sets one), records the raw probability, calibrated probability and confidence band per `(model_name, input_hash)`, for `EXPLAIN` to look up later.
 
 ## Feature Sources
 
-`FEATURES` accepts any Cypher expression; the categories below summarise what's useful and how each kind reaches the classifier.
+Inside a rule, the classifier's inputs are the call site's arguments. Each argument must have one of these shapes, or compilation fails with `UnsupportedFeatureExpression`:
+
+- a variable (`scorer(s)`; a node arrives as its vid),
+- a property of a variable (`scorer(s.tier)`),
+- one of the ten graph-structural functions below,
+- `similar_to(a, b)` or `semantic_match(a, b)`, where each argument is a variable, a `var.prop`, a literal or a list literal.
+
+Arithmetic (`scorer(s.tier + 1)`), other function calls and parameters are refused at a call site; compute such a value in an earlier rule and pass it as a variable. A model's own `FEATURES` clause is parsed as ordinary expressions, and is what `CALIBRATE` evaluates. The categories below show how each kind reaches the classifier.
 
 ### Property features
 
@@ -63,27 +70,35 @@ Read a property off a graph entity. The compiler materialises the property throu
 
 ```text
 CREATE MODEL supplier_risk AS
-  INPUT (s)
+  INPUT (country), (revenue)
   FEATURES s.country, s.revenue
   OUTPUT PROB risk
   USING xervo('classify/supplier-risk')
+
+CREATE RULE risky_supplier AS
+  MATCH (s:Supplier)
+  YIELD KEY s, supplier_risk(s.country, s.revenue) AS risk
 ```
 
-Invocation site picks which property is actually passed: `supplier_risk(s.country, s.revenue)` passes both; `supplier_risk(s.country)` passes one. The model's `FEATURES` declares the shape the model expects; the rule's invocation is what actually populates the feature dict.
+The model has two inputs, so every call passes two arguments; the classifier receives `{"country": <s.country>, "revenue": <s.revenue>}` per row. A call with a different number of arguments is the compile error `ModelArityMismatch`. The `FEATURES` list must also have one expression per input: `CALIBRATE` refuses a model whose `FEATURES` and `INPUT` lengths differ.
 
 ### Embedding similarity — `similar_to` and `semantic_match`
 
-`similar_to(left, right)` evaluates to a cosine-similarity score in `[-1, 1]`. Either side can be a property holding a vector, a literal vector, or a parameter.
+`similar_to(left, right)` evaluates to a cosine-similarity score in `[-1, 1]`. At a model call site each side is a property holding a vector, a variable, or a literal vector; a `$parameter` is refused there (in a plain rule expression outside a model call, `similar_to` accepts parameters as usual).
 
 ```text
 CREATE MODEL anomalous AS
-  INPUT (s)
-  FEATURES similar_to(s.profile_embedding, $watchlist_centroid)
+  INPUT (sim)
+  FEATURES similar_to(s.profile_embedding, w.centroid)
   OUTPUT PROB risk
   USING xervo('classify/anomaly')
+
+CREATE RULE flagged AS
+  MATCH (s:Supplier), (w:Watchlist)
+  YIELD KEY s, anomalous(similar_to(s.profile_embedding, w.centroid)) AS risk
 ```
 
-`semantic_match(prop, 'text')` is sugar over `similar_to` for the common case of embedding a literal query string. The literal is embedded once at compile time via the Xervo embedder named in `USING xervo(..., embedder='alias')` (default: `default`). The resulting score is what the classifier sees.
+`semantic_match(prop, 'text')` is sugar over `similar_to` for the common case of embedding a literal query string. The literal is embedded at run time, once per evaluation, by the Xervo embedder named in `USING xervo(..., embedder='alias')` (default: `default`); without a configured Xervo runtime the call fails when the rule runs. The resulting score is what the classifier sees.
 
 ### Path-context features — `FEATURES (subject, column) FROM source_rule`
 
@@ -109,7 +124,7 @@ The compiler ensures the model's stratum follows `source_rule` so the source fac
 
 ### Graph-structural features
 
-Ten built-in functions wrap the underlying graph algorithm library so it can be used inside `FEATURES`:
+Ten built-in functions wrap the underlying graph algorithm library so a model call can take topology as an argument, for example `failure_likelihood(degree_centrality(a))`. The subject `n` must be a node variable:
 
 | Function | Returns |
 |---|---|
@@ -120,9 +135,11 @@ Ten built-in functions wrap the underlying graph algorithm library so it can be 
 | `eigenvector_centrality(n)` | Float64 |
 | `harmonic_centrality(n)` | Float64 |
 | `katz_centrality(n)` | Float64 |
-| `avg_neighbor(n, 'prop')` | Float64 — mean of `prop` over `n`'s neighbors |
-| `max_neighbor(n, 'prop')` | Float64 — max of `prop` over `n`'s neighbors |
-| `sum_neighbor(n, 'prop')` | Float64 — sum of `prop` over `n`'s neighbors |
+| `avg_neighbor(n, 'REL_TYPE', 'prop' [, direction])` | Float64 — mean of `prop` over `n`'s one-hop neighbors through `REL_TYPE` edges |
+| `max_neighbor(n, 'REL_TYPE', 'prop' [, direction])` | Float64 — max of `prop` over those neighbors |
+| `sum_neighbor(n, 'REL_TYPE', 'prop' [, direction])` | Float64 — sum of `prop` over those neighbors |
+
+The neighbor aggregates take three or four arguments: the node variable, then string literals for the relationship type, the property, and optionally the direction, `'OUTGOING'` (the default), `'INCOMING'` or `'BOTH'`. For example, `avg_neighbor(s, 'TRUSTS', 'score')` averages `score` over the nodes `s` trusts. Any other argument count is `UnsupportedFeatureExpression`.
 
 These let a classifier consume topology without a separate feature pipeline. They are computed against the live graph at invocation time, so the model picks up structural updates immediately.
 
@@ -244,20 +261,25 @@ ECE is more informative than `auc` for safety-critical applications: `auc` measu
 
 ## EXPLAIN with NeuralProvenance
 
-`EXPLAIN RULE rule_name [WHERE filter]` returns a derivation tree where every node carries the rule + clause + bound variables that produced it. Nodes that crossed a classifier additionally carry a `NeuralProvenance` record:
+`EXPLAIN RULE rule_name [WHERE filter]` returns a derivation tree where every node carries the rule + clause + bound variables that produced it. A node whose clause invoked a classifier lists one `NeuralProvenance` record per invocation in `neural_calls` (empty for purely symbolic derivations):
 
 | Field | Meaning |
 |---|---|
 | `model_name` | Which model produced this score |
-| `model_version` | The `VERSION 'string'` from `CREATE MODEL`, if set |
-| `xervo_alias` | The `USING xervo('alias')` provider hint |
-| `raw_probability` | Pre-calibration classifier output |
-| `calibrated_probability` | Post-calibration probability, or `None` if no calibrator is active |
-| `confidence_band` | A `ConfidenceBand` if conformal/Dirichlet calibration is active |
-| `confidence_source` | `ConfidenceSource::Frequentist`, `::Conformal`, `::Dirichlet`, … |
-| `feature_inputs` | The feature dict the classifier was called with (for reproduction) |
+| `raw_probability` | The classifier's direct output |
+| `calibrated_probability` | The probability after the classifier's calibrator, or `None` when the classifier carries none |
+| `confidence_band` | A `ConfidenceBand`, or `None` when the calibrator emits no band (conformal calibrators do) |
 
-EXPLAIN re-runs the classifier on the recorded feature dict to produce the same probability — the derivation is reproducible from the trace alone.
+A `ConfidenceBand` has three fields:
+
+| Field | Meaning |
+|---|---|
+| `lower`, `upper` | The interval bounds, within `[0, 1]` |
+| `source` | A `ConfidenceSource` naming what produced the band: `Conformal { alpha }` (split-conformal; `alpha` is the miscoverage rate, so `0.1` means 90% coverage), `EnsembleVariance { n_estimators }` (spread across an ensemble's estimators) or `Credal { lower_prior, upper_prior }` (an imprecise-probability interval) |
+
+In Python each record is a dict with the same four keys; `confidence_band` is `None` or a dict with `lower`, `upper`, `source` (`'conformal'`, `'ensemble_variance'` or `'credal'`) and `source_params` (for example `{'alpha': 0.1}`).
+
+The record does not carry the feature values, the model's `VERSION` or its xervo alias. EXPLAIN reads each record from the provenance store that the evaluation filled. When the store has no entry for an invocation (no store configured, or a row the evaluation never scored), EXPLAIN calls the registered classifier again on inputs rebuilt from the derived row; `semantic_match` and graph-structural arguments cannot be rebuilt there and arrive as null.
 
 ## Semiring Choice
 
@@ -265,9 +287,10 @@ The semiring controls how probabilities compose through `MNOR`, `MPROD`, and sha
 
 - **`AddMultProb` (default)** — independence-mode noisy-OR for `MNOR` and product for `MPROD`. Byte-identical to the pre-neural Locy. Use unless you have a reason to opt out.
 - **`MaxMinProb` (Viterbi / fuzzy-truth)** — `MNOR` becomes max, `MPROD` becomes min. Useful when probabilities aren't actually probabilities (e.g. fuzzy-set memberships) and you want monotone composition without the independence assumption. Emits a `FuzzyNotProbabilistic` warning on any rule that also declares `PROB`, since you opted out of probability semantics.
+- **`BddExact`** — computes each `MNOR`/`MPROD` group exactly, by weighted model counting over the whole group, instead of under the independence assumption.
 - **`TopKProofs { k }`** — evaluates each `MNOR` fact over its `k` most probable rows (proofs), exactly: each proof is its own event AND the facts it references, so proofs sharing an edge count it once. With `k` at least a fact's number of rows the value is the possible-worlds probability. Pick this when shared proofs are a real concern and you want to bound the work per fact.
 
-Set via `LocyConfig.semiring` (Rust: `SemiringKind::AddMultProb`, `SemiringKind::MaxMinProb`, `SemiringKind::TopKProofs { k: 8 }`). From Python pass `"add_mult_prob"`, `"max_min_prob"` or `"bdd_exact"` as a string, or the dict `{"top_k_proofs": 8}`: `with_config({"semiring": {"top_k_proofs": 8}})`.
+Set via `LocyConfig.semiring` (Rust: `SemiringKind::AddMultProb`, `SemiringKind::MaxMinProb`, `SemiringKind::BddExact`, `SemiringKind::TopKProofs { k: 8 }`). From Python pass `"add_mult_prob"`, `"max_min_prob"` or `"bdd_exact"` as a string, or the dict `{"top_k_proofs": 8}`: `with_config({"semiring": {"top_k_proofs": 8}})`.
 
 ## Warnings
 
@@ -304,6 +327,9 @@ Locy distinguishes two warning channels. **Compile-time warnings** (`WarningCode
 | `ArityMismatch { expected, actual }` | The classifier returned a different number of probabilities than inputs in the batch. |
 | `DomainViolation { value: v }` | A returned probability was NaN, negative, or greater than 1.0. |
 | `Provider(...)` | The classifier callable raised an exception. The wrapped Python exception text is included. |
+| `ModelArityMismatch` | Compile time: a call passes a different number of arguments than the model has `INPUT` bindings. |
+| `UnsupportedFeatureExpression` | Compile time: a call-site argument is not one of the accepted shapes (see "Feature Sources"), or a graph-structural function has the wrong arguments. |
+| `WhereModelInvocationNotYetSupported` | Compile time: a model is invoked in a `WHERE` clause. Yield it as a column instead. |
 | `NeuralPreviewDisabled` | `CREATE MODEL` appeared in a program but `LocyConfig.neural_predicates_preview = false`. Defaults to `true` since GA; setting `false` re-imposes the original compile-time rejection. |
 
 ## Configuration Summary
@@ -315,7 +341,7 @@ Fields on `LocyConfig` that govern neural predicates:
 | `classifier_registry` | `{}` | Map from `CREATE MODEL` name to `Arc<dyn NeuralClassifier>`. Populate before running. |
 | `classifier_cache` | `None` | Shared memoization cache across queries. `None` builds a fresh cache per query. |
 | `classifier_cache_max` | `100_000` | Max entries in the per-query cache before eviction. |
-| `classifier_provenance_store` | `None` | Where `NeuralProvenance` records land for EXPLAIN. `None` falls back to a yield-alias lookup. |
+| `classifier_provenance_store` | `None` (a Python dict config sets one) | Where per-invocation provenance lands for EXPLAIN. With `None`, EXPLAIN calls the classifier again to rebuild each record. |
 | `semiring` | `AddMultProb` | Active semiring; see "Semiring Choice" above. |
 | `top_k_proofs` | `0` | Keep at most this many recorded derivations per fact for `EXPLAIN RULE` provenance, the most probable first (`0` keeps all). Independent of the `TopKProofs { k }` semiring, which carries its own `k`. |
 | `neural_predicates_preview` | `true` | Compile-time toggle for `CREATE MODEL` acceptance. |

@@ -105,6 +105,11 @@ Durations accept seconds or `datetime.timedelta`; optional durations accept
 these fields with durations in seconds. Use `.cloud_config(...)` separately
 for S3/GCS/Azure credentials.
 
+`crdt_decode_mode` is `"strict"` (default) or `"lenient"`. It governs how a
+read decodes a CRDT value already in storage that fails validation: strict
+raises a typed error, lenient logs a warning and returns the stored value
+unchanged. Writes always reject an invalid CRDT payload.
+
 Locy `.with_config(...)` accepts a `LocyConfig` or dictionary. Dictionary
 `timeout` uses seconds/timedelta; the object constructor uses `timeout_secs`.
 `semiring` accepts `"add_mult_prob"`, `"max_min_prob"`, `"bdd_exact"`, or
@@ -142,7 +147,14 @@ class UniBuilder:
     def read_only(self) -> UniBuilder: ...
     def set_aside_stale_wal(self) -> UniBuilder: ...  # hybrid: move an earlier writer's WAL aside instead of raising UniStaleWalError
     def write_lease(self, lease: WriteLease) -> UniBuilder: ...
-    def build(self) -> Uni: ...  # AsyncUniBuilder: async def build() -> AsyncUni
+    def xervo_runtime(self, runtime: ModelRuntime) -> UniBuilder: ...  # share one runtime across databases
+    def skip_invalid_locy_rules(self, skip: bool) -> UniBuilder: ...
+    def strict_schema(self, enabled: bool) -> UniBuilder: ...  # reject undeclared labels / edge types
+    def max_forks(self, cap: int | None) -> UniBuilder: ...
+    def fork_default_ttl(self, ttl: timedelta | None) -> UniBuilder: ...
+    def fork_sweeper_interval(self, interval: timedelta) -> UniBuilder: ...
+    def disable_fork_sweeper(self, disabled: bool) -> UniBuilder: ...
+    def build(self) -> Uni: ...  # AsyncUniBuilder: same methods, async def build() -> AsyncUni
 ```
 
 ---
@@ -228,7 +240,7 @@ class Transaction:
     # Context manager: __enter__ / __exit__ (auto-rollback if not committed)
 ```
 
-> **AsyncTransaction:** `query/execute/locy/apply/commit/rollback/prepare*/cancel/appender` are `async`. Builder factories stay sync.
+> **AsyncTransaction:** `query/execute/locy/apply/commit/rollback/prepare*/cancel/appender` are `async`, and so are the accessors `id/started_at_version/is_dirty/is_completed/cancellation_token` (`await tx.id()`). Builder factories (`query_with/execute_with/locy_with/apply_with/bulk_writer/appender_builder`) and `rules()` stay sync.
 
 **Gotcha:** Always call `tx.commit()` explicitly -- the context manager auto-rollbacks on exception, it does NOT auto-commit.
 
@@ -265,6 +277,8 @@ class Transaction:
 `.param(name, value)`, `.params(dict)`, `.timeout(seconds)` -> self. Terminals:
 - `.run()` -> `ExecuteResult` (mutation counters from the tx's private L0).
 - `.profile()` -> `tuple[ExecuteResult, ProfileOutput]` (counters + per-operator timings/memory). The async variant on `AsyncTxExecuteBuilder.profile()` is awaitable.
+
+`ProfileOutput` has `total_time_ms`, `peak_memory_bytes`, `plan_text`, `logical_planning_ms`, `physical_planning_ms` and `operators`: one dict per physical operator (children first) with `operator`, `actual_rows: int | None`, `time_ms: float | None`, `memory_bytes` and, when reported, `index_hits`. `None` means unmeasured, never zero (an operator that ran and produced nothing reports `0`). `time_ms` is the operator's own compute time, excluding children; it is `None` for a full sort and for hash, cross and nested-loop joins, whose engine metric is known to be wrong.
 
 ### TransactionBuilder (`session.tx_with()`)
 
@@ -689,24 +703,37 @@ UniError (base)
 
 ### RAG Pipeline
 
-```python
-from uni_db import Uni, DataType
+`db.xervo()` needs a model catalog configured on the builder; a database opened
+without one raises "Uni-Xervo runtime is not configured". This catalog uses the
+OpenAI provider (reads `OPENAI_API_KEY`); see `references/xervo.md` for local
+providers.
 
-db = Uni.open("./rag_db")
+```python
+import json
+from uni_db import UniBuilder, DataType
+
+catalog = json.dumps([
+    {"alias": "embed/default", "task": "embed",
+     "provider_id": "remote/openai", "model_id": "text-embedding-3-small"},
+    {"alias": "llm/default", "task": "generate",
+     "provider_id": "remote/openai", "model_id": "gpt-4o-mini"},
+])
+db = UniBuilder.open("./rag_db").xervo_catalog_from_str(catalog).build()
 xervo = db.xervo()
 
+# text-embedding-3-small returns 1536-dimensional vectors
 db.schema().label("Document") \
-    .property("text", DataType.STRING()).vector("embedding", 384).apply()
+    .property("text", DataType.STRING()).vector("embedding", 1536).apply()
 
 session = db.session()
 with session.tx() as tx:
     docs = ["Uni is a graph database.", "Locy is a Datalog rule language."]
-    embs = xervo.embed("e5-small", docs)
+    embs = xervo.embed("embed/default", docs)
     for text, emb in zip(docs, embs):
         tx.execute("CREATE (:Document {text: $t, embedding: $e})", {"t": text, "e": emb})
     tx.commit()
 
-qe = xervo.embed("e5-small", ["How does Locy work?"])[0]
+qe = xervo.embed("embed/default", ["How does Locy work?"])[0]
 result = session.query(
     """MATCH (d:Document)
        WITH d, vector_similarity(d.embedding, $qe) AS score
@@ -714,7 +741,7 @@ result = session.query(
     {"qe": qe},
 )
 context = "\n".join(row["d.text"] for row in result)
-print(xervo.generate_text("llama3", f"Context:\n{context}\n\nQ: How does Locy work?").text)
+print(xervo.generate_text("llm/default", f"Context:\n{context}\n\nQ: How does Locy work?").text)
 ```
 
 ### Bulk Ingest + Query

@@ -154,7 +154,6 @@ RETURN path, length(path) AS hops
 The relationship variable of a variable-length pattern holds a **list** of
 relationships, so list functions and comprehensions apply to it:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH (a:Paper)-[r:CITES*1..3]->(b:Paper)
 RETURN size(r) AS hops, [e IN r | e.year] AS years
@@ -162,7 +161,6 @@ RETURN size(r) AS hops, [e IN r | e.year] AS years
 
 The same is true of `shortestPath` and `allShortestPaths`:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH p = shortestPath((a:Author {name: 'Alice'})-[r:COAUTHOR*]-(b:Author {name: 'Bob'}))
 RETURN size(r) AS hops, [e IN r | e.paper] AS papers
@@ -237,7 +235,6 @@ endpoints instead.
 A quantified path pattern repeats a whole sub-pattern, rather than a single
 relationship:
 
-<!-- doctest: skip -->
 ```cypher
 // Alice, then two rounds of "co-authored a paper that cites another paper"
 MATCH (a:Author {name: 'Alice'})((x)-[:AUTHORED]->(p:Paper)-[:CITES]->(y)){2}(b)
@@ -256,7 +253,6 @@ need them.
 Every variable declared inside a quantified pattern binds a **list** with one
 element per iteration of the quantifier — a *group variable*, following GQL:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH (a:Author {name: 'Alice'})((x)-[r:AUTHORED]->(p:Paper)){3}(b)
 RETURN [n IN p | n.title] AS papers, size(r) AS steps
@@ -289,7 +285,6 @@ and each node where one iteration ends and the next begins. A label on a later
 inner node holds for that node on every iteration. Each inner node may carry at
 most one label; filter extra labels in `WHERE`.
 
-<!-- doctest: skip -->
 ```cypher
 // Every node a hop starts from is a Person; the final node may be anything.
 MATCH (a {name: 'Alice'})((x:Person)-[:KNOWS]->(y)){1,3}(b)
@@ -309,20 +304,19 @@ The `WHERE` clause filters matched patterns.
 
 ### Comparison Operators
 
-<!-- doctest: skip -->
 ```cypher
 // Equality
-WHERE p.year = 2023
+MATCH (p:Paper) WHERE p.year = 2023 RETURN p
 
 // Inequality
-WHERE p.year <> 2020
-WHERE p.year != 2020
+MATCH (p:Paper) WHERE p.year <> 2020 RETURN p
+MATCH (p:Paper) WHERE p.year != 2020 RETURN p
 
 // Comparison
-WHERE p.year > 2020
-WHERE p.year >= 2020
-WHERE p.year < 2025
-WHERE p.year <= 2025
+MATCH (p:Paper) WHERE p.year > 2020 RETURN p
+MATCH (p:Paper) WHERE p.year >= 2020 RETURN p
+MATCH (p:Paper) WHERE p.year < 2025 RETURN p
+MATCH (p:Paper) WHERE p.year <= 2025 RETURN p
 ```
 
 Floats compare numerically, as openCypher specifies: `-0.0 = 0.0` is true and
@@ -345,31 +339,29 @@ a float column keeps each row's own type.
 
 ### Boolean Logic
 
-<!-- doctest: skip -->
 ```cypher
 // AND
-WHERE p.year > 2020 AND p.venue = 'NeurIPS'
+MATCH (p:Paper) WHERE p.year > 2020 AND p.venue = 'NeurIPS' RETURN p
 
 // OR
-WHERE p.venue = 'NeurIPS' OR p.venue = 'ICML'
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' OR p.venue = 'ICML' RETURN p
 
 // NOT
-WHERE NOT p.is_retracted
+MATCH (p:Paper) WHERE NOT p.is_retracted RETURN p
 
 // Parentheses for grouping
-WHERE (p.year > 2020 AND p.venue = 'NeurIPS') OR p.citations > 1000
+MATCH (p:Paper) WHERE (p.year > 2020 AND p.venue = 'NeurIPS') OR p.citations > 1000 RETURN p
 ```
 
 ### NULL Handling
 
-<!-- doctest: skip -->
 ```cypher
 // Check for NULL
-WHERE p.doi IS NULL
-WHERE p.doi IS NOT NULL
+MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
+MATCH (p:Paper) WHERE p.doi IS NOT NULL RETURN p
 
 // COALESCE (use default if NULL)
-RETURN COALESCE(p.nickname, p.name) AS display_name
+MATCH (p:Person) RETURN COALESCE(p.nickname, p.name) AS display_name
 ```
 
 Operators follow openCypher's NULL rules, whether an operand is a literal, a
@@ -389,34 +381,33 @@ declared property or a schemaless one:
 
 ### String Operations
 
-<!-- doctest: skip -->
 ```cypher
 // Starts with
-WHERE p.title STARTS WITH 'Attention'
+MATCH (p:Paper) WHERE p.title STARTS WITH 'Attention' RETURN p
 
 // Ends with
-WHERE p.title ENDS WITH 'Networks'
+MATCH (p:Paper) WHERE p.title ENDS WITH 'Networks' RETURN p
 
-// Contains (uses JSON FTS index if available)
-WHERE p.title CONTAINS 'Transformer'
+// Contains: substring match
+MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
 
-// Full-text search on JSON document column (requires JSON FTS index)
-WHERE a._doc CONTAINS 'graph database'
+// Substring match on a JSON document column (a JSON FTS index narrows the scan)
+MATCH (a:Article) WHERE a._doc CONTAINS 'graph database' RETURN a
 
-// Path-specific JSON FTS search
-WHERE a._doc.title CONTAINS 'graph'
+// Substring match on one path of a JSON document column
+MATCH (a:Article) WHERE a._doc.title CONTAINS 'graph' RETURN a
 
 // Regular expression matching: the pattern must match the WHOLE title
-WHERE p.title =~ '.*Transform.*'
+MATCH (p:Paper) WHERE p.title =~ '.*Transform.*' RETURN p
 
 // Case-insensitive regex
-WHERE p.email =~ '(?i)john@.*'
+MATCH (p:Paper) WHERE p.email =~ '(?i)john@.*' RETURN p
 
 // Email pattern matching (anchors are implied)
-WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
+MATCH (p:Paper) WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+' RETURN p
 ```
 
-**Note:** The `CONTAINS` operator is automatically routed to JSON FTS indexes when the column has an FTS index, enabling BM25-based full-text search with relevance ranking.
+**Note:** `CONTAINS` is always a plain substring test and produces no relevance score. On a JSON column that has a JSON full-text index, the index is used only as a prefilter: it narrows the scan to candidate rows and the substring test still runs on each of them, so the result is the same with or without the index. For BM25-ranked full-text search use the `uni.fts.query` procedure or `similar_to` (see [Full-Text + JSON Search](../features/full-text-json-search.md#fts-query-procedure)).
 
 **Regex Notes:**
 - `=~` matches the **whole** string (Java's `Pattern.matches` semantics):
@@ -508,24 +499,22 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
 
 ### List Operations
 
-<!-- doctest: skip -->
 ```cypher
 // IN list
-WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR']
+MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 
 // Not in list
-WHERE NOT p.venue IN ['Workshop', 'Demo']
+MATCH (p:Paper) WHERE NOT p.venue IN ['Workshop', 'Demo'] RETURN p
 ```
 
 ### Property Existence
 
-<!-- doctest: skip -->
 ```cypher
 // Check if property exists
-WHERE p.abstract IS NOT NULL
+MATCH (p:Paper) WHERE p.abstract IS NOT NULL RETURN p
 
 // Check if property is absent
-WHERE p.doi IS NULL
+MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
 ```
 
 ---
@@ -536,7 +525,6 @@ The `RETURN` clause specifies output columns.
 
 ### Basic Projections
 
-<!-- doctest: skip -->
 ```cypher
 // Single property
 RETURN p.title
@@ -667,6 +655,7 @@ Window functions perform calculations across a set of rows related to the curren
 
 ### Basic Syntax
 
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 function_name(args) OVER (
   [PARTITION BY partition_expr, ...]
@@ -881,34 +870,33 @@ RETURN p.title
 
 ### Sorting
 
-<!-- doctest: skip -->
 ```cypher
 // Ascending (default)
-ORDER BY p.year
+MATCH (p:Paper) RETURN p.title ORDER BY p.year
 
 // Descending
-ORDER BY p.year DESC
+MATCH (p:Paper) RETURN p.title ORDER BY p.year DESC
 
 // Multiple columns
-ORDER BY p.year DESC, p.title ASC
+MATCH (p:Paper) RETURN p.title ORDER BY p.year DESC, p.title ASC
 
 // By alias
+MATCH (p:Paper)
 RETURN p.title, p.citations AS cites
 ORDER BY cites DESC
 ```
 
 ### Pagination
 
-<!-- doctest: skip -->
 ```cypher
 // First 10 results
-LIMIT 10
+MATCH (p:Paper) RETURN p.title LIMIT 10
 
 // Skip first 20, take next 10
-SKIP 20
-LIMIT 10
+MATCH (p:Paper) RETURN p.title SKIP 20 LIMIT 10
 
 // Combined
+MATCH (p:Paper)
 RETURN p.title
 ORDER BY p.year DESC
 SKIP 100
@@ -1064,7 +1052,6 @@ runs once per input row, and a procedure that returns results must name the
 ones it uses with `YIELD`; only a procedure with no results may be called
 without it. Each yielded column has the type the procedure declares.
 
-<!-- doctest: skip -->
 ```cypher
 UNWIND ['1', '2'] AS s
 CALL uni.number.parseInt(s) YIELD result
@@ -1072,6 +1059,8 @@ RETURN s, result + 1 AS next
 ```
 
 ### Vector Search
+
+These need a declared `VECTOR(N)` property with a vector index, as in the `CREATE LABEL Paper` and `CREATE VECTOR INDEX` snippets under [Schema DDL](#schema-ddl) and [Create Indexes](#create-indexes).
 
 ```cypher
 // Basic vector search
@@ -1092,7 +1081,6 @@ With a kniv v7 model in the Xervo catalog, extract facts and entities from
 text, or analyse it word by word and sentence by sentence. See
 [NLP Extraction](../features/nlp-extraction.md).
 
-<!-- doctest: skip -->
 ```cypher
 // Facts, with relations taken from the declared edge types
 MATCH (d:Document)
@@ -1149,7 +1137,8 @@ CREATE INDEX paper_year_idx FOR (p:Paper) ON (p.year)
 // Named index
 CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 
-// Vector index
+// Vector index: the property must be declared VECTOR(N) first
+CREATE LABEL Paper (title STRING, year INT32, tags LIST<STRING>, embedding VECTOR(768))
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
 OPTIONS {type: 'hnsw'}
@@ -1199,9 +1188,10 @@ RETURN p.title
 
 ### CLI Usage
 
+`uni query` takes only the statement and `--path`; it has no parameter flag. Write values inline on the command line, and pass parameters through the API (`.param("year", 2023)` on a query builder in Rust, `params={"year": 2023}` in Python):
+
 ```bash
-uni query "MATCH (p:Paper) WHERE p.year = \$year RETURN p" \
-    --params '{"year": 2023}' \
+uni query "MATCH (p:Paper) WHERE p.year = 2023 RETURN p" \
     --path ./storage
 ```
 
@@ -1683,7 +1673,7 @@ explain = session.query_with(
 ).explain()
 
 for usage in explain.index_usage:
-    print(usage["property"], usage["index_type"], usage["used"], usage["reason"])
+    print(usage["property"], usage["index_type"], usage["used"], usage.get("reason"))  # "reason" is present only when set
 print(explain.cost_estimates["estimated_rows"])
 print(explain.warnings)  # e.g. ['No index available for filter on Paper.year, using full scan']
 ```
@@ -1904,33 +1894,33 @@ RETURN p.title, cites
 
 ## Graph Algorithms
 
-Uni provides 36 high-performance graph algorithms available via the `algo` namespace.
+Uni provides graph algorithms as `uni.algo.*` procedures. Most take the node labels and relationship types to project as their first two arguments, followed by algorithm-specific arguments. See [Graph Algorithms](../features/graph-algorithms.md) for more.
 
 ### Centrality Algorithms
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| PageRank | `algo.pageRank` | Importance based on incoming links |
-| Betweenness | `algo.betweenness` | Nodes on shortest paths |
-| Closeness | `algo.closeness` | Average distance to all nodes |
-| Degree Centrality | `algo.degreeCentrality` | Connection count |
-| Harmonic Centrality | `algo.harmonicCentrality` | Harmonic mean distance |
-| Eigenvector Centrality | `algo.eigenvectorCentrality` | Influence via neighbors |
-| Katz Centrality | `algo.katzCentrality` | Weighted path influence |
+| PageRank | `uni.algo.pageRank` | Importance based on incoming links |
+| Betweenness | `uni.algo.betweenness` | Nodes on shortest paths |
+| Closeness | `uni.algo.closeness` | Average distance to all nodes |
+| Degree Centrality | `uni.algo.degreeCentrality` | Connection count |
+| Harmonic Centrality | `uni.algo.harmonicCentrality` | Harmonic mean distance |
+| Eigenvector Centrality | `uni.algo.eigenvectorCentrality` | Influence via neighbors |
+| Katz Centrality | `uni.algo.katzCentrality` | Weighted path influence |
 
 ```cypher
 // PageRank
-CALL algo.pageRank(['Paper'], ['CITES'])
+CALL uni.algo.pageRank(['Paper'], ['CITES'])
 YIELD nodeId, score
 RETURN nodeId, score
 ORDER BY score DESC
 
 // Betweenness Centrality
-CALL algo.betweenness(['Author'], ['COAUTHOR'], true, 100)
+CALL uni.algo.betweenness(['Author'], ['COAUTHOR'], true, 100)
 YIELD nodeId, score
 
 // Closeness Centrality
-CALL algo.closeness(['Station'], ['CONNECTS'])
+CALL uni.algo.closeness(['Station'], ['CONNECTS'])
 YIELD nodeId, score
 ```
 
@@ -1938,36 +1928,36 @@ YIELD nodeId, score
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Louvain | `algo.louvain` | Modularity-based community detection |
-| Label Propagation | `algo.labelPropagation` | Fast community detection |
-| WCC | `algo.wcc` | Weakly connected components |
-| SCC | `algo.scc` | Strongly connected components |
-| K-Core | `algo.kCore` | K-core decomposition |
-| Triangle Count | `algo.triangleCount` | Count triangles per node |
+| Louvain | `uni.algo.louvain` | Modularity-based community detection |
+| Label Propagation | `uni.algo.labelPropagation` | Fast community detection |
+| WCC | `uni.algo.wcc` | Weakly connected components |
+| SCC | `uni.algo.scc` | Strongly connected components |
+| K-Core | `uni.algo.kCore` | K-core decomposition |
+| Triangle Count | `uni.algo.triangleCount` | Count triangles per node |
 
 ```cypher
 // Louvain
-CALL algo.louvain(['User'], ['INTERACTS'])
+CALL uni.algo.louvain(['User'], ['INTERACTS'])
 YIELD nodeId, communityId
 
 // Label Propagation
-CALL algo.labelPropagation(['User'], ['INTERACTS'])
+CALL uni.algo.labelPropagation(['User'], ['INTERACTS'])
 YIELD nodeId, communityId
 
 // Weakly Connected Components
-CALL algo.wcc(['User'], ['INTERACTS'])
+CALL uni.algo.wcc(['User'], ['INTERACTS'])
 YIELD nodeId, componentId
 
 // Strongly Connected Components
-CALL algo.scc(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.scc(['Task'], ['DEPENDS_ON'])
 YIELD nodeId, componentId
 
 // K-Core Decomposition
-CALL algo.kCore(['User'], ['FRIEND'], 3)
+CALL uni.algo.kCore(['User'], ['FRIEND'], 3)
 YIELD nodeId, coreNumber
 
 // Triangle Count
-CALL algo.triangleCount(['User'], ['FRIEND'])
+CALL uni.algo.triangleCount(['User'], ['FRIEND'])
 YIELD nodeId, triangleCount
 ```
 
@@ -1975,25 +1965,25 @@ YIELD nodeId, triangleCount
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Dijkstra | `algo.dijkstra` | Shortest weighted path |
-| Bellman-Ford | `algo.bellmanFord` | Shortest path with negative weights |
-| A* | `algo.astar` | Heuristic shortest path |
-| Bidirectional Dijkstra | `algo.bidirectionalDijkstra` | Two-way shortest path |
-| K-Shortest Paths | `algo.kShortestPaths` | Multiple shortest paths |
-| All Simple Paths | `algo.allSimplePaths` | All paths between nodes |
-| APSP | `algo.allPairsShortestPath` | All pairs shortest path |
+| Dijkstra | `uni.algo.dijkstra` | Shortest weighted path |
+| Bellman-Ford | `uni.algo.bellmanFord` | Shortest path with negative weights |
+| A* | `uni.algo.astar` | Heuristic shortest path |
+| Bidirectional Dijkstra | `uni.algo.bidirectionalDijkstra` | Two-way shortest path |
+| K-Shortest Paths | `uni.algo.kShortestPaths` | Multiple shortest paths |
+| All Simple Paths | `uni.algo.allSimplePaths` | All paths between nodes |
+| APSP | `uni.algo.allPairsShortestPath` | All pairs shortest path |
 
 ```cypher
 // Dijkstra shortest path
-CALL algo.dijkstra(['Station'], ['CONNECTS'], $startId, $endId, 'distance')
-YIELD path, cost
+CALL uni.algo.dijkstra(['Station'], ['CONNECTS'], $startId, $endId, 'distance')
+YIELD path, distance
 
 // K-Shortest Paths
-CALL algo.kShortestPaths(['Station'], ['CONNECTS'], $startId, $endId, 5)
+CALL uni.algo.kShortestPaths(['Station'], ['CONNECTS'], $startId, $endId, 5)
 YIELD path, cost
 
 // All Pairs Shortest Path
-CALL algo.allPairsShortestPath(['Station'], ['CONNECTS'])
+CALL uni.algo.allPairsShortestPath(['Station'], ['CONNECTS'])
 YIELD sourceNodeId, targetNodeId, distance
 ```
 
@@ -2001,18 +1991,18 @@ YIELD sourceNodeId, targetNodeId, distance
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Node Similarity | `algo.nodeSimilarity` | Jaccard similarity |
-| Random Walk | `algo.randomWalk` | Random graph traversal |
-| Maximal Cliques | `algo.maximalCliques` | Find all maximal cliques |
-| Graph Coloring | `algo.graphColoring` | Vertex coloring |
+| Node Similarity | `uni.algo.nodeSimilarity` | Jaccard similarity |
+| Random Walk | `uni.algo.randomWalk` | Random graph traversal |
+| Maximal Cliques | `uni.algo.maximalCliques` | Find all maximal cliques |
+| Graph Coloring | `uni.algo.graphColoring` | Vertex coloring |
 
 ```cypher
 // Node Similarity (Jaccard)
-CALL algo.nodeSimilarity(['Product'], ['PURCHASED'])
+CALL uni.algo.nodeSimilarity(['Product'], ['PURCHASED'])
 YIELD node1, node2, similarity
 
 // Random Walk
-CALL algo.randomWalk(['Page'], ['LINKS'], 10, 5)
+CALL uni.algo.randomWalk(['Page'], ['LINKS'], 10, 5)
 YIELD path
 ```
 
@@ -2020,39 +2010,39 @@ YIELD path
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Topological Sort | `algo.topologicalSort` | DAG ordering |
-| Cycle Detection | `algo.cycleDetection` | Find cycles |
-| Bipartite Check | `algo.bipartiteCheck` | Test bipartiteness |
-| Bridges | `algo.bridges` | Find bridge edges |
-| Articulation Points | `algo.articulationPoints` | Find cut vertices |
-| Elementary Circuits | `algo.elementaryCircuits` | Find all simple cycles |
+| Topological Sort | `uni.algo.topoSort` | DAG ordering |
+| Cycle Detection | `uni.algo.hasCycle` | Find cycles |
+| Bipartite Check | `uni.algo.isBipartite` | Test bipartiteness |
+| Bridges | `uni.algo.bridges` | Find bridge edges |
+| Articulation Points | `uni.algo.articulationPoints` | Find cut vertices |
+| Elementary Circuits | `uni.algo.elementaryCircuits` | Find all simple cycles |
 
 ```cypher
 // Topological sort (for DAGs)
-CALL algo.topologicalSort(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.topoSort(['Task'], ['DEPENDS_ON'])
 YIELD nodeId, order
 
 // Find articulation points
-CALL algo.articulationPoints(['Router'], ['CONNECTS'])
-YIELD nodeId
+CALL uni.algo.articulationPoints(['Router'], ['CONNECTS'])
+YIELD node
 ```
 
 ### Flow & Matching Algorithms
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Maximum Matching | `algo.maxMatching` | Maximum cardinality matching |
-| Minimum Spanning Tree | `algo.mst` | MST using Prim/Kruskal |
-| Dinic's Algorithm | `algo.dinic` | Maximum flow |
-| Ford-Fulkerson | `algo.fordFulkerson` | Maximum flow |
+| Maximum Matching | `uni.algo.maxMatching` | Maximum cardinality matching |
+| Minimum Spanning Tree | `uni.algo.mst` | MST using Prim/Kruskal |
+| Maximum Flow (Dinic) | `uni.algo.maxFlow` | Maximum flow |
+| Ford-Fulkerson | `uni.algo.fordFulkerson` | Maximum flow |
 
 ```cypher
 // Minimum Spanning Tree
-CALL algo.mst(['City'], ['ROAD'], 'distance')
-YIELD edge, cost
+CALL uni.algo.mst(['City'], ['ROAD'], 'distance')
+YIELD source, target, weight
 
 // Maximum Matching
-CALL algo.maxMatching(['Worker', 'Job'], ['CAN_DO'])
+CALL uni.algo.maxMatching(['Worker', 'Job'], ['CAN_DO'])
 YIELD node1, node2
 ```
 
@@ -2391,19 +2381,25 @@ Uni supports CRDT (Conflict-free Replicated Data Type) properties for distribute
 
 ### Schema Definition
 
-Define CRDT properties in your schema:
+Declare CRDT properties with the schema builder:
 
-```json
-{
-  "properties": {
-    "Paper": {
-      "title": { "type": "String", "nullable": false },
-      "view_count": { "type": "Crdt", "crdt_type": "GCounter" },
-      "tags": { "type": "Crdt", "crdt_type": "ORSet" },
-      "metadata": { "type": "Crdt", "crdt_type": "LWWMap" }
-    }
-  }
-}
+```rust
+use uni_db::{CrdtType, DataType};
+
+db.schema()
+    .label("Paper")
+        .property("title", DataType::String)
+        .property_nullable("view_count", DataType::Crdt(CrdtType::GCounter))
+        .property_nullable("tags", DataType::Crdt(CrdtType::ORSet))
+        .property_nullable("metadata", DataType::Crdt(CrdtType::LWWMap))
+    .apply()
+    .await?;
+```
+
+In Python the type is `DataType.crdt(CrdtType.G_COUNTER)` (also `OR_SET`, `LWW_MAP`, and so on). Cypher DDL accepts only `GCOUNTER` and `LWWREGISTER`:
+
+```cypher
+CREATE LABEL Page (title STRING, views GCOUNTER)
 ```
 
 ### Supported CRDT Types
@@ -2521,7 +2517,7 @@ For detailed CRDT semantics and merge behavior, see [CRDT Types](../concepts/crd
 | Database Management (BACKUP, COPY, compaction) | Stable |
 | Snapshots (create, list, restore) | Stable |
 | Schema Introspection (`uni.schema.*`) | Stable |
-| Inverted Index (`uni.schema.createIndex` type `INVERTED`; not yet used by the planner) | Built only |
+| Inverted Index (`CREATE INVERTED INDEX`, or `uni.schema.createIndex` type `INVERTED`; the planner uses it to narrow scans to candidate rows) | Used as a scan prefilter |
 | OPTIONAL MATCH | Stable |
 | Subqueries (EXISTS, CALL) | Stable |
 | WITH RECURSIVE (CTEs) | Stable |

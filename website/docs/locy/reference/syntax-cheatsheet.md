@@ -2,7 +2,8 @@
 
 ## Rule
 
-```cypher
+<!-- doc-check: skip reason="rule grammar notation, not a rule" -->
+```locy
 CREATE RULE name [PRIORITY n] AS
 MATCH ...
 [WHERE ...]                         // pre-aggregation filter
@@ -59,7 +60,8 @@ The aggregates marked *unbounded* are monotone but have no top element, so a rec
 
 ## Goal Query
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 QUERY name [WHERE ...] [RETURN [DISTINCT] items [ORDER BY ...] [SKIP n] [LIMIT n]]
 ```
 
@@ -68,33 +70,38 @@ QUERY name [WHERE ...] [RETURN [DISTINCT] items [ORDER BY ...] [SKIP n] [LIMIT n
 
 ## Derive Command
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 DERIVE name [WHERE ...]
 ```
 
+A rule with a `DERIVE` clause writes only when this command names it; defining the rule alone changes nothing.
+
 ## Explain
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 EXPLAIN RULE name [WHERE ...]
 ```
 
 ## Assume
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 ASSUME { <cypher mutations> } THEN { <locy/cypher body> }
 ```
 
 ## Abduce
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 ABDUCE [NOT] name [WHERE ...] [RETURN ...]
 ```
 
 ## Neural Predicates
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a model declaration" -->
+```locy
 CREATE MODEL name AS
   INPUT (binding [: Label])
   [FEATURES feature_expr (, feature_expr)*]
@@ -112,8 +119,8 @@ VALIDATE  rule_name  ON MATCH pattern [WHERE expr] TARGET expr METRICS metric (,
 
 ## Modules
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a program" -->
+```locy
 MODULE my.module                    // qualifies this program's rules: my.module.<rule>
 QUERY my.module.rule_name ...       // short or fully qualified name
 USE shared.rules [{ a, b }]         // import a registered module's rules (all, or the listed ones)

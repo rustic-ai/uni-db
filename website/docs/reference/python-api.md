@@ -124,7 +124,7 @@ with uni_db.Uni.open("./my_graph") as db:
 | `db.compaction()` | `Compaction` | Access compaction operations |
 | `db.metrics()` | `DatabaseMetrics` | Database-wide metrics snapshot |
 | `db.config()` | `dict` | Current database configuration |
-| `db.flush()` | `None` | Flush uncommitted changes to persistent storage |
+| `db.flush()` | `None` | Flush committed in-memory (L0) data to persistent storage |
 | `db.shutdown()` | `None` | Flush, stop background tasks and release the writer lock or lease. Raises if the final flush failed (the commits stay in the WAL); the tasks stop and the lease is released either way. On a `with` block's exit the failure is raised, or, when the block is already raising, issued as a `RuntimeWarning` |
 | `db.label_exists(name)` | `bool` | Check if a label exists |
 | `db.edge_type_exists(name)` | `bool` | Check if an edge type exists |
@@ -319,7 +319,7 @@ For Python callbacks or custom retry settings, use the existing
 `uni_db.transact_with_retry` / `async_transact_with_retry` helpers.
 Transaction execute and Locy builders both accept `.params({...})`.
 
-`db.load_python_plugin(source, module_name, grants=None)` registers for every
+`db.load_python_plugin(module_src, module_name, grants=None)` registers for every
 session of that database. `session.load_python_plugin(...)` retains its
 session-local scope. Async database and session methods are awaitable.
 
@@ -561,7 +561,7 @@ Returned by `session.query_with(cypher)`. Supports chaining.
 | `.max_memory(bytes)` | self | Set memory limit |
 | `.cancellation_token(token)` | self | Attach cancellation token |
 | `.fetch_all()` | `QueryResult` | Execute and return all rows |
-| `.fetch_one()` | `dict \| None` | Execute and return first row |
+| `.fetch_one()` | `Row \| None` | Execute and return first row |
 | `.cursor()` | `QueryCursor` | Open a streaming cursor |
 | `.explain()` | `ExplainOutput` | Explain without executing |
 | `.profile()` | `(QueryResult, ProfileOutput)` | Execute with profiling |
@@ -609,7 +609,7 @@ Returned by `tx.query_with(cypher)`.
 | `.max_memory(bytes)` | self | Set memory limit |
 | `.cancellation_token(token)` | self | Attach cancellation token |
 | `.fetch_all()` | `QueryResult` | Execute and return all rows |
-| `.fetch_one()` | `dict \| None` | Execute and return first row |
+| `.fetch_one()` | `Row \| None` | Execute and return first row |
 | `.execute()` | `ExecuteResult` | Execute as a mutation |
 | `.cursor()` | `QueryCursor` | Open a streaming cursor |
 | `.profile()` | `(QueryResult, ProfileOutput)` | Execute with profiling |
@@ -723,7 +723,14 @@ Returned by `schema.label(name)`.
 The `index_type` parameter can be a string (`"btree"`, `"vector"`, `"fulltext"`, `"inverted"`) or a dict with detailed configuration:
 
 ```python
-builder = db.schema().label("Document")
+# Indexed properties must be declared on the label first
+builder = (
+    db.schema().label("Document")
+    .property("name", "string")
+    .vector("embedding", 768)               # VECTOR(768)
+    .property("tokens", "list:vector:128")  # multi-vector, for MUVERA
+    .property("content", "string")
+)
 
 # Simple index
 builder.index("name", "btree")
@@ -1026,6 +1033,8 @@ in a single call when edges need their endpoints promoted alongside them —
 otherwise fork-only endpoints surface as `edges_skipped_no_endpoint`.
 
 ```python
+from uni_db import PromotePattern
+
 report = db.promote_from_fork("scenario_1", [
     PromotePattern.label("Person"),
     PromotePattern.edge_type("KNOWS"),
@@ -1381,31 +1390,30 @@ Prepared statements are also available on Transactions via `tx.prepare()` and `t
 
 Subscribe to real-time commit notifications from any session.
 
-:::note Best-effort delivery, not a change feed
+!!! note "Best-effort delivery, not a change feed"
 
-`watch()` runs over a bounded broadcast channel
-(`commit_channel_capacity`, default 256). A consumer that falls behind loses
-the **oldest** commits and always still receives the newest — which is correct
-for the intended use, invalidate-and-re-read, and is why `debounce()` also
-drops notifications on purpose.
+    `watch()` runs over a bounded broadcast channel
+    (`commit_channel_capacity`, default 256). A consumer that falls behind loses
+    the **oldest** commits and always still receives the newest — which is correct
+    for the intended use, invalidate-and-re-read, and is why `debounce()` also
+    drops notifications on purpose.
 
-If you do **non-idempotent per-commit work** (an audit mirror, a counter),
-check `notification.dropped_before`: it reports how many commits were lost
-immediately before this one. Filter skips are never counted there, so
-`labels()` or `debounce()` cannot raise a false alarm.
+    If you do **non-idempotent per-commit work** (an audit mirror, a counter),
+    check `notification.dropped_before`: it reports how many commits were lost
+    immediately before this one. Filter skips are never counted there, so
+    `labels()` or `debounce()` cannot raise a false alarm.
 
-```python
-for notification in stream:
-    if notification.dropped_before:
-        raise RuntimeError(
-            f"lost {notification.dropped_before} commits before v{notification.version}"
-        )
-    audit_log.append(notification)
-```
+    ```python
+    for notification in stream:
+        if notification.dropped_before:
+            raise RuntimeError(
+                f"lost {notification.dropped_before} commits before v{notification.version}"
+            )
+        audit_log.append(notification)
+    ```
 
-**If you need a contiguous feed, use CDC instead** — it guarantees contiguity,
-checkpoints, and halts on a gap rather than continuing past one.
-:::
+    **If you need a contiguous feed, use CDC instead** — it guarantees contiguity,
+    checkpoints, and halts on a gap rather than continuing past one.
 
 ```python
 session = db.session()
@@ -1488,7 +1496,7 @@ When defining properties with strings in `SchemaBuilder`:
 | `"datetime"` | `datetime` | Date and time |
 | `"duration"` | `timedelta` | Duration |
 | `"json"` | `Any` | Arbitrary JSON-like value |
-| `"bytes"` / `"blob"` / `"binary"` | `bytes` | Raw byte buffer |
+| `"bytes"` | `bytes` | Raw byte buffer |
 
 ### DataType Class
 
@@ -1497,7 +1505,7 @@ For programmatic type definitions, use `uni_db.DataType`:
 ```python
 from uni_db import DataType
 
-schema.label("Person") \
+db.schema().label("Person") \
     .property("name", DataType.STRING()) \
     .property("age", DataType.INT64()) \
     .property("score", DataType.FLOAT64()) \
@@ -1505,7 +1513,7 @@ schema.label("Person") \
     .property("embedding", DataType.vector(128)) \
     .property("tags", DataType.list(DataType.STRING())) \
     .property("metadata", DataType.map(DataType.STRING(), DataType.JSON())) \
-    .done()
+    .apply()
 ```
 
 Available constructors:
@@ -1541,7 +1549,7 @@ Returned by `session.query()` and `tx.query()`. Implements the sequence protocol
 ```python
 result = session.query("MATCH (n:Person) RETURN n.name AS name, n.age AS age")
 
-# Iterate rows (each row is a dict)
+# Iterate rows (each row is a Row; index it by column name or position)
 for row in result:
     print(row["name"], row["age"])
 
@@ -1728,7 +1736,7 @@ result, profile = session.query_with("MATCH (n:Person) RETURN n").profile()
 print(f"Total time: {profile.total_time_ms}ms")
 print(f"Peak memory: {profile.peak_memory_bytes} bytes")
 print(profile.plan_text)   # Plan with actual row counts
-print(profile.operators)   # Per-operator statistics
+print(profile.operators)   # Per-operator statistics; actual_rows / time_ms are None when unmeasured
 
 # Planning cost. Logical planning happens before execution and is not part of
 # total_time_ms; physical planning (including execution-time sub-plans) is.

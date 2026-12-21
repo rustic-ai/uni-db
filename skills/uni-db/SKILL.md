@@ -8,14 +8,14 @@ description: >-
   defining uni-db schemas, using graph algorithms, or answering questions about uni-db
   architecture, APIs, or features. Trigger on mentions of: uni-db, uni, Cypher queries
   in graph DB context, Locy rules, vector search with graph data, Pydantic OGM for graphs,
-  graph algorithms, ALONG/FOLD/BEST BY/DERIVE/ASSUME/ABDUCE, embedded graph database.
+  graph algorithms, ALONG/FOLD/BEST BY/REQUIRE/DERIVE/ASSUME/ABDUCE, embedded graph database.
 ---
 
 # uni-db Developer Skill
 
 ## What is uni-db?
 
-uni-db is an **embedded, serverless multi-model graph database** (graph + vector + document + columnar) that runs inside your process with no server required. It supports **OpenCypher** queries with extensions for vector search, full-text search, DDL, and time travel. **Locy** is its Datalog-inspired logic programming language for recursive rules, probabilistic reasoning, abductive inference, and inline neural predicates with calibration (`CREATE MODEL` / `CALIBRATE` / `VALIDATE` / `NeuralProvenance` in `EXPLAIN`). APIs are available in **Python** (sync/async via PyO3) and **Rust** (async/blocking), with a **Pydantic OGM** layer. Built-in capabilities include 8 single-vector ANN index algorithms (Flat, IVF-Flat/SQ/PQ/RQ, HNSW-Flat/SQ/PQ) with scalar, product, and RaBitQ quantization plus MUVERA for multi-vector columns, 4 scalar index types (BTree, Hash, Bitmap, LabelList), BM25 full-text search, hybrid search with RRF fusion, and 42 graph algorithms.
+uni-db is an **embedded, serverless multi-model graph database** (graph + vector + document + columnar) that runs inside your process with no server required. It supports **OpenCypher** queries with extensions for vector search, full-text search, DDL, and time travel. **Locy** is its Datalog-inspired logic programming language for recursive rules, probabilistic reasoning, abductive inference, and inline neural predicates with calibration (`CREATE MODEL` / `CALIBRATE` / `VALIDATE` / `NeuralProvenance` in `EXPLAIN`). APIs are available in **Python** (sync/async via PyO3) and **Rust** (async/blocking), with a **Pydantic OGM** layer. Built-in capabilities include 8 single-vector ANN index algorithms (Flat, IVF-Flat/SQ/PQ/RQ, HNSW-Flat/SQ/PQ) with scalar, product, and RaBitQ quantization plus MUVERA for multi-vector columns, 4 scalar index types (BTree, Hash, Bitmap, LabelList), BM25 full-text search, hybrid search with RRF fusion (`uni.search`), and 37 built-in `uni.algo.*` graph algorithms plus Pregel, GraphCompute and path-expansion procedures.
 
 ---
 
@@ -163,9 +163,13 @@ async fn main() -> uni_db::Result<()> {
 | Timestamp | `DataType.TIMESTAMP()` | `DataType::Timestamp` | `TIMESTAMP` |
 | Date | `DataType.DATE()` | `DataType::Date` | `DATE` |
 | DateTime | `DataType.DATETIME()` | `DataType::DateTime` | `DATETIME` |
+| Time | `DataType.TIME()` | `DataType::Time` | `TIME` |
 | Duration | `DataType.DURATION()` | `DataType::Duration` | `DURATION` |
 | Btic | `DataType.BTIC()` | `DataType::Btic` | `BTIC` |
 | Vector(N) | `DataType.vector(N)` | `DataType::Vector { dimensions: N }` | `VECTOR(N)` |
+| SparseVector(N) | `DataType.sparse_vector(N)` | `DataType::SparseVector { dimensions: N }` | `SPARSE_VECTOR(N)` |
+| BinaryVector(N) | string `"binary_vector:N"` | `DataType::BinaryVector { dimensions: N }` | `BINARY_VECTOR(N)` |
+| Point | string `"point:cartesian2d"` / `"point:cartesian3d"` / `"point:geographic"` | `DataType::Point(PointType::Cartesian2D / Cartesian3D / Geographic)` | `POINT`, `POINT3D`, `GEOPOINT` |
 | List(T) | `DataType.list(inner)` | `DataType::List(Box<T>)` | `LIST<T>` |
 | Map(K,V) | `DataType.map(k, v)` | `DataType::Map(Box<K>, Box<V>)` | `MAP<STRING, V>` |
 | JSON | `DataType.JSON()` | `DataType::CypherValue` | `JSON` |
@@ -242,7 +246,19 @@ async with await session.tx() as tx:
 
 ### Bulk Loading
 
+The bulk writer only writes to declared labels and edge types (an undeclared one
+raises `LabelNotFound` / `EdgeTypeNotFound`), so declare them first:
+
 ```python
+db.schema() \
+    .label("Person") \
+        .property("name", DataType.STRING()) \
+        .property("age", DataType.INT64()) \
+    .done().edge_type("KNOWS", ["Person"], ["Person"]) \
+        .property("since", DataType.INT64()) \
+    .apply()
+
+session = db.session()
 with session.tx() as tx:
     with tx.bulk_writer().batch_size(5000).build() as writer:
         vids = writer.insert_vertices("Person", [
@@ -282,6 +298,11 @@ result = session.query("MATCH (c:Company {name: $session.company}) RETURN c")
 ### Vector Search
 
 ```cypher
+// Declarations the queries below rely on (run once, each as its own statement):
+//   CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
+//   CREATE VECTOR INDEX doc_emb FOR (d:Document) ON (d.embedding)
+//   CREATE FULLTEXT INDEX doc_fts FOR (d:Document) ON EACH [d.content]
+
 // Basic vector search (top-K scan)
 CALL uni.vector.query('Document', 'embedding', $query_vector, 10)
 YIELD node, score
@@ -297,22 +318,26 @@ YIELD node, score
 RETURN node.title, score ORDER BY score DESC
 
 // ~= operator (shorthand for vector top-K scan, desugars to uni.vector.query)
-MATCH (d:Doc) WHERE d.embedding ~= $query_vector RETURN d.title LIMIT 10
+MATCH (d:Document) WHERE d.embedding ~= $query_vector RETURN d.title LIMIT 10
 
 // Inline per-row similarity scoring (no CALL/YIELD needed)
-MATCH (d:Doc)
+MATCH (d:Document)
 RETURN d.title, similar_to(d.embedding, $query_vector) AS score
 ORDER BY score DESC
 
-// Hybrid search: vector + FTS with RRF fusion (correct way)
-MATCH (d:Doc)
+// Multi-source per-row score: vector + FTS. RRF needs ranks, which a per-row
+// call does not have, so it falls back to equal-weight fusion and raises an
+// RrfPointContext warning. Use uni.search below for real RRF.
+MATCH (d:Document)
 RETURN d.title,
   similar_to([d.embedding, d.content], [$query_vector, $query_text]) AS score
 ORDER BY score DESC
 
-// Hybrid search via procedure
+// Hybrid search via procedure (RRF fusion). Pass the query vector; null makes the
+// procedure embed the text itself, which needs an index with an `embedding`
+// config and a Xervo runtime.
 CALL uni.search('Document', {vector: 'embedding', fts: 'content'},
-    'graph databases', null, 10)
+    'graph databases', $query_vector, 10)
 YIELD node, score, vector_score, fts_score
 RETURN node.title, score
 ```
@@ -439,9 +464,9 @@ MATCH (a)-[r:KNOWS]->(b) RETURN r, created_at(r), updated_at(r)
 
 8. **Vector index metric must match embedding model** -- Use `cosine` for normalized embeddings (most models), `l2` for raw/unnormalized embeddings. Mismatched metric produces poor search results.
 
-9. **Locy rules are NOT standard Datalog** -- Locy has `ALONG`, `FOLD`, `BEST BY`, `PROB`, `DERIVE`, `ASSUME`, `ABDUCE` which do not exist in standard Datalog. IS/IS NOT references invoke other rules. A recursive `FOLD` rolls up **per KEY, one level at a time** -- a self-reference reads the target's folded value, not the derivations behind it. Use `ALONG` for per-path accumulation.
+9. **Locy rules are NOT standard Datalog** -- Locy has `ALONG`, `FOLD`, `BEST BY`, `REQUIRE`, `PROB`, `DERIVE`, `ASSUME`, `ABDUCE` which do not exist in standard Datalog. IS/IS NOT references invoke other rules. A recursive `FOLD` rolls up **per KEY, one level at a time** -- a self-reference reads the target's folded value, not the derivations behind it. Use `ALONG` for per-path accumulation. `REQUIRE` (after `FOLD`) is a definitional threshold: in a recursive rule it applies to every iteration, so it constrains what the recursion derives, where a post-`FOLD` `WHERE` only filters the converged answer (see `references/locy.md` §7).
 
-10. **Variable-length paths: the cost is *path expansion*, not the search** -- A `[*1..n]` pattern searches the graph, then expands that search into individual paths **only if the query binds a path variable**. On a cyclic graph the number of distinct paths grows combinatorially with the hop bound while the search does not, so `RETURN DISTINCT b` is cheap where `RETURN p` is not. Prefer endpoints; use `shortestPath` when one path will do; a `LIMIT` stops the expansion (but the search still runs in full, and the limit applies one 8192-row batch at a time, so any limit up to 8192 costs the same). Two traps: `[*]` writes no upper bound, so **the planner supplies 100 hops**, and truncating there warns that results are incomplete -- write `[*..5]` when you know the depth; and an unbounded `[*]` binding a path with no `LIMIT` is unbounded work that will hit `query_timeout` or `max_query_memory`.
+10. **Variable-length paths: the cost is *path expansion*, not the search** -- A `[*1..n]` pattern searches the graph, then expands that search into individual paths **only if the query binds a path variable**. On a cyclic graph the number of distinct paths grows combinatorially with the hop bound while the search does not, so `RETURN DISTINCT b` is cheap where `RETURN p` is not. Prefer endpoints; use `shortestPath` when one path will do; a `LIMIT` stops the expansion: paths are produced one batch (the session `batch_size`) at a time and the rest of a source's paths are never walked once nothing pulls again (the per-source search itself still runs). Two traps: `[*]` writes no upper bound, so **the planner supplies 100 hops**, and truncating there warns that results are incomplete -- write `[*..5]` when you know the depth; and an unbounded `[*]` binding a path with no `LIMIT` is unbounded work that will hit `query_timeout` or `max_query_memory`.
 
 11. **Always use $param parameters** -- String concatenation in Cypher causes injection risk and prevents plan caching.
 

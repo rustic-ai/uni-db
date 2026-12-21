@@ -126,7 +126,7 @@ CREATE (:Doc {content: 'learned sparse retrieval with SPLADE'})
 For at-scale ingest, defer embedding to flush time (materialized in batches via the deferred-batch path):
 
 ```rust
-use uni_common::UniConfig;
+use uni_db::UniConfig;
 
 let cfg = UniConfig { defer_embeddings: true, ..UniConfig::default() };
 let db = Uni::temporary().config(cfg).xervo_catalog(vec![bge_m3]).build().await?;
@@ -199,7 +199,7 @@ CALL uni.search(
         sparse_query: {indices: [42, 9001], values: [1.0, 0.5]},
         reranker: 'maxsim',
         reranker_property: 'tokens',
-        maxsim_query: [[0.10, 0.20, /* ... */], [0.30, 0.40, /* ... */]],
+        maxsim_query: $query_tokens,   // list of per-token query embeddings
         maxsim_metric: 'cosine'
     }
 )

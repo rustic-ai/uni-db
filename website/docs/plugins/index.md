@@ -6,7 +6,7 @@ status: beta
 
 A **plugin** is the unit of extension in Uni. Concretely, it is a type that implements the `Plugin` trait, describes itself with a `PluginManifest`, registers what it provides through a `PluginRegistrar`, and is resolved at call time from a shared `PluginRegistry`. That single registry-backed mechanism is how every extension — a Cypher scalar function, an aggregate, a custom Locy aggregate, a stored procedure, a label-storage provider, an index kind, a CRDT, a graph algorithm, a hook, a trigger — enters the engine.
 
-The framing to keep in mind: **every built-in is itself a plugin.** The vector index is one index-kind provider among many, the five built-in CRDTs are CRDT registrations, the ten Locy aggregates (`MNOR`/`MPROD` and friends) are Locy-aggregate registrations, and the 38 APOC procedures are procedure registrations. Uni dogfoods the same extension path it offers you. The design rule is blunt: if the framework cannot express a built-in, the framework is wrong and gets fixed — not worked around.
+The framing to keep in mind: **every built-in is itself a plugin.** The index-kind surface ships a reference exact-KNN vector provider (the production vector index is native storage, not a registration), the five built-in CRDTs are CRDT registrations, the ten Locy aggregates (`MNOR`/`MPROD` and friends) are Locy-aggregate registrations, and the 38 APOC procedures are procedure registrations. Uni dogfoods the same extension path it offers you. The design rule is blunt: if the framework cannot express a built-in, the framework is wrong and gets fixed — not worked around.
 
 This section explains the model and routes you to the right page. If you just want to add a Cypher UDF in five minutes, jump to the [Quickstart](quickstart.md).
 
@@ -45,8 +45,8 @@ Today, only the Rust path can author all 22 surfaces. The four non-Rust loaders 
 - **Cypher UDFs** — add a domain scalar function (`geo.haversine`, `text.slugify`) and call it inline from Cypher, in any loader.
 - **Custom Locy aggregates and predicates** — extend the logic engine with your own fold operators or predicates, dispatched through the same trait path as the built-in `MNOR`/`MPROD`.
 - **Polyglot or untrusted third-party code** — ship sandboxed WASM (Component Model or Extism) so foreign code runs under a capability budget, with byte-identical parity to the Rust reference.
-- **In-process Python authoring** — register scalars, aggregates, and procedures straight from a notebook with the `@db.scalar_fn` decorator, including vectorized (per-`RecordBatch`) evaluation.
-- **Packaging your own built-ins** — bundle a coherent set of extensions as a versioned, manifest-described, optionally signed plugin — exactly how Uni packages the vector index, the CRDTs, and APOC.
+- **In-process Python authoring** — register scalars, aggregates, and procedures straight from a notebook with the `@session.scalar_fn` decorator, including vectorized (per-`RecordBatch`) evaluation.
+- **Packaging your own built-ins** — bundle a coherent set of extensions as a versioned, manifest-described, optionally signed plugin — exactly how Uni packages the CRDTs, the Locy aggregates, and APOC.
 
 ---
 

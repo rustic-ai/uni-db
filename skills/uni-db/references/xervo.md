@@ -20,7 +20,7 @@ Run inference on the host machine. No API keys needed.
 
 | Provider ID | Engine | Tasks | Best For |
 |---|---|---|---|
-| `remote/llamacpp` | llama.cpp server (`llama-server` you run) | Embed, EmbedImage, Rerank, Generate, Raw, DocumentExtract | Private local generation (text + vision), GGUF models, GPU via llama.cpp; one server per model, so one alias per task |
+| `remote/llamacpp` | llama.cpp server (`llama-server` you run) | Embed, Rerank, Generate, DocumentExtract | Private local generation (text + vision), GGUF models, GPU via llama.cpp; one server per model, so one alias per task |
 | `local/candle` | HuggingFace Candle | Embed | Lightweight CPU embeddings (Bert, JinaBert, Gemma) |
 | `local/onnx` | ONNX Runtime | Embed, EmbedSparse, EmbedMultiVector, EmbedHybrid, EmbedImage, Rerank, Raw, Nlp, DocumentExtract, Ocr | Fast CPU embeddings (FastEmbed alias strings supported), cross-encoder reranking (BERT-style), raw tensor execution, and kniv v7 entity/fact extraction (`uni.nlp.*`) |
 
@@ -59,7 +59,8 @@ Call external APIs. Require API keys via environment variables.
 **Provider-specific options:**
 
 ```json
-// All remote providers — custom API key env var
+// All remote providers and remote/llamacpp, except Vertex AI — custom API key env var
+// Vertex AI takes "api_token_env" instead; "api_key_env" there is an unknown option.
 { "api_key_env": "MY_CUSTOM_KEY" }
 
 // Anthropic
@@ -181,6 +182,13 @@ catalog_json = '[{"alias": "embed/default", "task": "embed", ...}]'
 db = UniBuilder.open("./my_db") \
     .xervo_catalog_from_str(catalog_json) \
     .build()
+
+# Share one runtime (one resident copy of the weights) across databases.
+# xervo_runtime() replaces any catalog set on the same builder.
+from uni_db import ModelRuntime
+runtime = ModelRuntime.from_catalog_file("./catalog.json")
+db_a = UniBuilder.open("./db_a").xervo_runtime(runtime).build()
+db_b = UniBuilder.open("./db_b").xervo_runtime(runtime).build()
 ```
 
 ### Rust
@@ -205,6 +213,12 @@ let db = Uni::open("./my_db")
     .xervo_catalog(uni_db::xervo_catalog_from_str(&json_string)?)
     .build()
     .await?;
+
+// Share one pre-built runtime (one resident copy of the weights) across databases.
+// Takes precedence over xervo_catalog() when both are set.
+let runtime = uni_db::xervo::build_model_runtime(catalog_vec).await?;
+let a = Uni::open("./db_a").xervo_runtime(runtime.clone()).build().await?;
+let b = Uni::open("./db_b").xervo_runtime(runtime).build().await?;
 ```
 
 ### Environment Variables
@@ -431,6 +445,8 @@ Vector indexes can automatically embed text properties on write and query.
 ### Schema Configuration
 
 ```python
+from uni_db import DataType
+
 db.schema() \
     .label("Document") \
         .property("title", DataType.STRING()) \
@@ -451,6 +467,9 @@ db.schema() \
 ### Cypher DDL
 
 ```cypher
+// The indexed property must be a declared VECTOR(N) column.
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
+
 CREATE VECTOR INDEX doc_embeddings
 FOR (d:Document) ON d.embedding
 OPTIONS {
@@ -518,8 +537,8 @@ Automatic instrumentation (when metrics enabled):
 
 | Metric | Type | Labels |
 |---|---|---|
-| `model_load.duration_seconds` | Histogram | alias, provider |
-| `model_load.total` | Counter | alias, provider, status |
+| `model_load.duration_seconds` | Histogram | (none) |
+| `model_load.total` | Counter | status |
 | `model_inference.duration_seconds` | Histogram | alias, task, provider |
 | `model_inference.total` | Counter | alias, task, provider, status |
 
@@ -567,7 +586,7 @@ The `local/onnx` provider handles tokenization (WordPiece) and batched ONNX infe
 let scored = db.xervo().rerank("rerank/minilm", "query text", &["doc1", "doc2"]).await?;
 // scored: Vec<ScoredDoc> { index, score, text }
 
-// Via search procedures (see vector-hybrid-search.md Section 11)
+// Via search procedures (see vector-hybrid-search.md Section 12)
 // Add reranker options to any CALL procedure:
 // {reranker: 'rerank/minilm', reranker_property: 'content'}
 ```
@@ -691,6 +710,16 @@ A single catalog alias with task `embed_hybrid` (`ModelTask::EmbedHybrid` in Rus
 | `List<Vector>` | multivector / ColBERT |
 
 ```cypher
+// Declare the three destination columns first: dense VECTOR(1024),
+// learned-sparse SPARSE_VECTOR(250002) (BGE-M3's vocabulary size) and
+// multivector LIST<VECTOR(1024)>.
+CREATE LABEL Document (
+  content STRING,
+  dense   VECTOR(1024),
+  sparse  SPARSE_VECTOR(250002),
+  colbert LIST<VECTOR(1024)>
+)
+
 // All three indexes share alias 'embed/bge-m3' + source ['content']
 // → one forward pass, head chosen by each property's column type.
 CREATE VECTOR INDEX doc_dense  FOR (d:Document) ON (d.dense)
@@ -777,6 +806,8 @@ print(answer.text)
 ### Auto-Embedding (No Manual Embed Calls)
 
 ```python
+from uni_db import DataType, UniBuilder
+
 # Configure catalog + schema with embedding config
 db = UniBuilder.open("./auto_db") \
     .xervo_catalog_from_file("./catalog.json") \
@@ -809,7 +840,7 @@ results = db.session().query("""
 
 ## 11. Gotchas
 
-1. **Xervo must be configured at startup** -- `db.xervo()` returns a facade that checks `is_available()`. If no catalog was provided via `xervo_catalog_from_file()` or `xervo_catalog_from_str()`, all embed/generate calls will error.
+1. **Xervo must be configured at startup** -- `db.xervo()` returns a facade that checks `is_available()`. If no catalog was provided via `xervo_catalog_from_file()` / `xervo_catalog_from_str()` (Rust: `xervo_catalog()`) and no runtime via `xervo_runtime()`, all embed/generate calls will error.
 
 2. **Schema validation at startup** -- If your schema has vector indexes with `embedding.alias` config, the database will fail to open if the referenced alias is not in the catalog.
 

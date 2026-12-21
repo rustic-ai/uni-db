@@ -27,12 +27,12 @@ variables are now group variables — lists holding one element per iteration �
 node is a type error:
 
 ```cypher
--- 3.3.0: `a` meant the start node
+// 3.3.0: `a` meant the start node
 MATCH ((a)-[:E]->(b)){2} RETURN a.id
 
--- 3.4.0: write the endpoints explicitly …
+// 3.4.0: write the endpoints explicitly …
 MATCH (s)((a)-[:E]->(b)){2}(e) RETURN s.id, e.id
--- … or read the group variable
+// … or read the group variable
 MATCH ((a)-[:E]->(b)){2} RETURN [n IN a | n.id]
 ```
 

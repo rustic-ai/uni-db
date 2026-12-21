@@ -18,8 +18,9 @@ Don't use them when:
 ## 2. CREATE MODEL Syntax
 
 ```text
+[@independent]
 CREATE MODEL model_name AS
-  INPUT (binding [: Label])
+  INPUT (binding [: Label]) [, (binding [: Label])]*
   [FEATURES feature_expr (, feature_expr)*]
   [FEATURES (subject, column) FROM source_rule]
   OUTPUT output_type result_name
@@ -27,6 +28,8 @@ CREATE MODEL model_name AS
   [CALIBRATION method]
   [VERSION 'string']
 ```
+
+`@independent` suppresses the `SharedNeuralInputArgument` / `SharedNeuralFeatureValue` warnings when every model involved carries it. Other `@identifier` annotations parse and are ignored. Several `INPUT` bindings are comma-separated, each in its own parentheses: `INPUT (s:Supplier), (p:Part)`; the call site then passes one argument per binding, in order.
 
 `output_type` ∈ `PROB | SCORE | LABEL | VECTOR`. `method` ∈ `platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | conformal | conformal(alpha) | dirichlet | none`.
 
@@ -101,6 +104,8 @@ Callable contract:
 
 ## 6. Registering a Classifier (Rust)
 
+These types live in the `uni-locy` crate (not re-exported from `uni_db`), so add `uni-locy` as a dependency. `uni_db::locy::LocyConfig` is the same type as `uni_locy::LocyConfig`.
+
 ```rust
 use std::sync::Arc;
 use uni_locy::{LocyConfig, MockClassifier, NeuralClassifier};
@@ -112,9 +117,14 @@ let c: Arc<dyn NeuralClassifier> = Arc::new(
 config.classifier_registry.insert("model_name".to_string(), c);
 ```
 
-Or implement `NeuralClassifier` directly:
+Or implement `NeuralClassifier` directly (the trait has `Debug` as a supertrait, and `classify` is an `async_trait` method):
 
 ```rust
+use uni_locy::{ClassifierResult, ClassifyInput, NeuralClassifier};
+
+#[derive(Debug)]
+struct MyClassifier;
+
 #[async_trait::async_trait]
 impl NeuralClassifier for MyClassifier {
     fn name(&self) -> &str { "model_name" }
@@ -138,7 +148,7 @@ CALIBRATE scorer ON MATCH (s:Sample) TARGET s.label METHOD platt_scaling HOLDOUT
 
 The classifier receives the same inputs as at a call site: the model's `FEATURES` expressions supply its `INPUT` values by position, so `INPUT (s) FEATURES s.score` passes `{"s": <s.score>}`, exactly as `scorer(s.score)` does in a rule. A model without `FEATURES` passes the `INPUT` variables themselves (a node arrives as its vid, as `scorer(s)` passes it). A FEATURES count that differs from the INPUT count is a compile error (`CalibrateFeatureArity`), and a feature that is null on every collected row is a runtime error. `TARGET` reads booleans, numbers (non-zero is positive) and strings (`'false'`, `'0'` and the empty string are negative).
 
-Returns `CalibrateCommandResult`:
+Produces `CommandResult::Calibrate(CalibrationResult)` in Rust. In Python the entry in `result.command_results` is a plain `dict` with `"type": "calibrate"`, the keys below, and `"calibrator"` (the fitted calibrator object):
 
 | Field | Type | Notes |
 |---|---|---|
@@ -162,7 +172,7 @@ VALIDATE rule_name ON MATCH pattern [WHERE expr] TARGET expr METRICS metric (, m
 VALIDATE risk ON MATCH (s:Item) TARGET s.label METRICS brier_score, debiased_ece, auc
 ```
 
-Returns `ValidateCommandResult`:
+Produces `CommandResult::Validate(ValidationResult)` in Rust. In Python the entry in `result.command_results` is a plain `dict` with `"type": "validate"` and the keys below:
 
 | Field | Type |
 |---|---|
@@ -184,15 +194,11 @@ Derivation nodes that crossed a classifier carry a `NeuralProvenance` record:
 | Field | Notes |
 |---|---|
 | `model_name` | |
-| `model_version` | From `VERSION 'string'` if set |
-| `xervo_alias` | From `USING xervo('alias')` |
-| `raw_probability` | Pre-calibration |
-| `calibrated_probability` | Post-calibration; `None` if no calibrator |
-| `confidence_band` | Optional `ConfidenceBand` |
-| `confidence_source` | `Frequentist | Conformal | Dirichlet | …` |
-| `feature_inputs` | Reproducible feature dict |
+| `raw_probability` | The classifier's direct output |
+| `calibrated_probability` | Post-calibration; `None` if no calibrator other than identity |
+| `confidence_band` | Optional `ConfidenceBand { lower, upper, source }` |
 
-The classifier is re-run on `feature_inputs` to verify the score — derivations are reproducible from the trace.
+`ConfidenceBand.source` is a `ConfidenceSource`: `Conformal { alpha }`, `EnsembleVariance { n_estimators }` or `Credal { lower_prior, upper_prior }`. In Python each derivation dict has a `neural_calls` list of dicts with these keys; `confidence_band` is `None` or `{"lower", "upper", "source": "conformal" | "ensemble_variance" | "credal", "source_params": {...}}`.
 
 ## 10. Semiring Choice
 
@@ -208,9 +214,10 @@ Set via `LocyConfig.semiring`.
 
 | Code | When |
 |---|---|
-| `FuzzyNotProbabilistic` | `MaxMinProb` + rule emits `PROB` |
-| `SharedNeuralInput` | Two models in same rule see identical input |
-| `SharedRetrievalContext` | Multiple `similar_to`/`semantic_match` features share a query embedding |
+| `FuzzyNotProbabilistic` (runtime) | `MaxMinProb` + rule emits `PROB` |
+| `SharedNeuralInputArgument` (compile) | Two model invocations in one rule share an input variable (`model_a(s)`, `model_b(s)`); suppressed by `@independent` |
+| `SharedNeuralFeatureValue` (compile) | Two model invocations share an equivalent feature expression (`model_a(s.tier)`, `model_b(s.tier)`); suppressed by `@independent` |
+| `SharedRetrievalContext` (compile) | Multiple `similar_to`/`semantic_match` features share a query embedding |
 | `CrossGroupCorrelationNotExact` | MNOR/MPROD composing across shared base facts in different key_groups |
 | `TopKPruningCrossedDependency` | `TopKProofs(k)` pruning lost a proof sharing a base fact with a kept proof |
 
@@ -231,7 +238,7 @@ Set via `LocyConfig.semiring`.
 | `classifier_registry` | `{}` | `{model_name: Arc<dyn NeuralClassifier>}` |
 | `classifier_cache` | `None` | Shared `ModelInvocationCache` across queries |
 | `classifier_cache_max` | `100_000` | Per-query cache size |
-| `neural_provenance_store` | `None` | Where EXPLAIN finds `NeuralProvenance` records |
+| `classifier_provenance_store` | `None` | Where EXPLAIN finds `NeuralProvenance` records (runtime-managed; not a Python config key) |
 | `semiring` | `AddMultProb` | One of three above |
 | `top_k_proofs` | `0` | For `TopKProofs(k)` |
 | `neural_predicates_preview` | `true` | GA since Phase D |
@@ -255,11 +262,11 @@ End-to-end notebooks under `website/docs/examples/python/`:
 | `…/RetrievalFeatures.feature` | `similar_to` / `semantic_match` in FEATURES |
 | `…/PathContextFeatures.feature` | `FEATURES (subj, col) FROM rule` |
 | `…/GraphStructuralFeatures.feature` | The 10 graph-structural functions |
-| `…/SharedNeuralInput.feature` | `SharedNeuralInput` warning |
+| `…/SharedNeuralInput.feature` | `SharedNeuralInputArgument` / `SharedNeuralFeatureValue` warnings |
 | `…/NoisyOrComposition.feature` | MNOR over neural-classified paths |
 | `…/Calibrate.feature` | CALIBRATE command, calibration methods |
 | `…/ConformalCalibration.feature` | Conformal predictor + `ConfidenceBand` |
 | `…/Validate.feature` | VALIDATE command, all metrics |
-| `…/NeuralProvenanceExplain.feature` | EXPLAIN with `NeuralProvenance` |
+| `…/ModelRelationComposition.feature` | A classifier-backed relation consumed through `IS` by other rules |
 | `…/IntegratedExample.feature` | Property features + ALONG + MNOR + MPROD end-to-end |
 | `…/CandleClassifier.feature` | Safetensors-backed CPU `CandleLinearClassifier` (historical name; no Candle dependency) |

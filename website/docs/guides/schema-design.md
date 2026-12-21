@@ -161,7 +161,7 @@ Use edge properties sparingly for relationship metadata:
 - Data specific to the relationship, not the connected vertices
 
 **When to Avoid Edge Properties:**
-- Frequently updated data (edges are immutable)
+- Data that every vertex query needs (edge properties are read only when the edge is traversed)
 - Large data (embeddings, documents)
 
 ---
@@ -565,22 +565,14 @@ session.query("
 When an overflow property becomes frequently queried, migrate it to schema:
 
 ```rust
-// Step 1: Add property to schema
+// Declare the property; existing overflow values are promoted into the
+// typed column as part of this call, so no backfill is needed.
 db.schema()
     .label("Product")
-    .property("manufacturer", DataType::String)  // Promote from overflow
+    .property_nullable("manufacturer", DataType::String)
     .apply().await?;
 
-// Step 2: Backfill existing data (one-time operation)
-let tx = session.tx().await?;
-tx.execute("
-    MATCH (p:Product)
-    WHERE p.manufacturer IS NOT NULL
-    SET p.manufacturer = p.manufacturer
-").await?;
-tx.commit().await?;
-
-// Future writes automatically use typed column
+// Existing and future rows now use the typed column
 ```
 
 ### Edge Overflow Properties
@@ -631,6 +623,10 @@ MATCH (p:Person) RETURN p.city
 Plan indexes based on query patterns:
 
 ```cypher
+// The vector index needs a declared VECTOR(N) property
+// (on an existing label: ALTER LABEL Paper ADD PROPERTY embedding VECTOR(768))
+CREATE LABEL Paper (title STRING, year INT32, doi STRING, embedding VECTOR(768))
+
 // Vector index for similarity search
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
@@ -643,7 +639,7 @@ CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 CREATE INDEX paper_doi FOR (p:Paper) ON (p.doi)
 ```
 
-DDL selects the vector algorithm only; for metric choice or tuning, use the Rust/Python schema builders.
+DDL `OPTIONS` also set the metric and tuning parameters (`metric`, `m`, `ef_construction`, `partitions`, `sub_vectors`, `num_bits`, and the MUVERA keys), for example `OPTIONS { type: 'hnsw_sq', metric: 'l2', m: 32, ef_construction: 200 }`. See [Index Tuning](vector-search.md#index-tuning).
 
 Scalar indexes also work on `DATETIME`, `TIME`, `BTIC` and point properties, and on a key of a typed map (`ON (p.scores.recall)`); list, vector and JSON properties take their own index kinds. See [Indexing — Property Types](../concepts/indexing.md#property-types).
 

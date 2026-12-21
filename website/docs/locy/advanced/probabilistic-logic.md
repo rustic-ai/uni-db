@@ -78,6 +78,8 @@ FOLD reliability = MPROD(1.0 - risk)
 YIELD KEY v, reliability
 ```
 
+`component_failure_risk` is a `PROB` rule (its `MNOR` output is marked `PROB` automatically, see [PROB Columns](#prob-columns-and-probabilistic-negation)), and this rule reads its probability as `1.0 - risk` rather than as one product factor. That raises the `ProbabilityReadNotFactor` runtime warning described under [Positive `IS` References](#positive-is-references-to-a-prob-rule): the referenced probability is used only through `1.0 - risk`, not multiplied in again.
+
 !!! note "MPROD multiplies over *matched* rows, not over an expected set"
     MPROD takes the product of the rows that actually match the clause body for each
     group. A condition that produces **no matching row** is simply *absent from the
@@ -90,6 +92,16 @@ YIELD KEY v, reliability
     groups where they are equal, or exclude incomplete groups with an `IS NOT` complement.
 
     ```locy
+    // the elements of each claim
+    CREATE RULE claim_elements AS
+      MATCH (c:Claim)-[:HAS_ELEMENT]->(ce:Element)
+      YIELD KEY c, KEY ce
+
+    // the elements a product maps, with the mapping's confidence
+    CREATE RULE element_mapped AS
+      MATCH (p:Product)-[m:MAPS_TO]->(ce:Element)
+      YIELD KEY p, KEY ce, m.confidence AS mapping_conf
+
     // total elements per claim
     CREATE RULE claim_size AS
       MATCH (c:Claim) WHERE c IS claim_elements TO ce
@@ -145,6 +157,8 @@ Accepted forms:
 - `expr AS PROB`
 - `expr AS alias PROB`
 - `expr PROB`
+
+The compiler also marks a column `PROB` without being asked: the output of an `MNOR` or `MPROD` fold (under its `YIELD` alias when renamed), and a `YIELD` item that calls a neural model declared `OUTPUT PROB`. A rule has at most one `PROB` column, so writing `PROB` on another column of such a rule is the compile error `MultipleProbColumns`. The positive-reference example below relies on the automatic marking: `reach` is a `PROB` rule through its `MNOR` fold alone.
 
 If `IS NOT` targets a rule with a `PROB` column, Locy uses probabilistic complement (`1 - p`) instead of Boolean anti-join:
 

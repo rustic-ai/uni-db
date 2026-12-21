@@ -241,9 +241,9 @@ register.
 | `LocyAggregate` | Locy aggregate functions. |
 | `LocyPredicate` | Locy predicates (including neural). |
 | `LocyGenerator` | Locy value generators. |
-| `Operator` | Physical operators / optimizer rules. |
+| `Operator` | Optimizer rules (`PluginRegistrar::optimizer_rule`). |
 | `Index` | Index kinds. |
-| `Storage` | Storage backends by URI scheme. |
+| `Storage` | Per-label storage providers (`PluginRegistrar::label_storage`). |
 | `Algorithm` | Graph algorithms. |
 | `GraphCompute` | GraphCompute coarse kernels (the handle-table runtime that guest-authored graph algorithms drive) — see [Graph Algorithms](graph-algorithms.md). |
 | `Crdt` | CRDT kinds. |
@@ -339,9 +339,13 @@ to declare it in the plugin manifest's `capabilities:` list instead.
 | `GraphComputeArenaBytes` | `u64` | Max GraphCompute handle-arena bytes per algorithm call. |
 | `BackgroundJob` | `max_concurrent: u32` | Background / scheduled jobs; a registration gate that carries a concurrency quota. |
 
-Today `FuelPerCall` and `MemoryBytes` are enforced (Rhai from the granted
+Enforced today: `FuelPerCall` and `MemoryBytes` (Rhai from the granted
 capability; the WASM Component Model and Extism loaders from their manifest
-fields). The remaining quota variants are recognized but not yet enforced.
+fields); `GraphComputeWork` and `GraphComputeArenaBytes` (the GraphCompute
+bridge reads them for every guest algorithm call); and `WallClockMillisPerCall`
+(the GraphCompute deadline, and the ceiling on host HTTP request timeouts).
+`ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are recognized but
+not yet enforced.
 
 > **Contract for adding a capability.** `Capability::grant_name` is an exhaustive
 > match with no wildcard arm, and the `every_variant_classified_exactly_once`

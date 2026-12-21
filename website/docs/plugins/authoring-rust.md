@@ -38,7 +38,7 @@ impl Plugin for GeoPlugin {
         Ok(())
     }
 
-    // `init(&self, cx)` and `shutdown(&self)` are optional (default no-ops).
+    // `init(&self, cx)` and `shutdown(&self)` have default no-op bodies; see below.
 }
 ```
 
@@ -46,7 +46,10 @@ impl Plugin for GeoPlugin {
   version, ABI range, declared capabilities, determinism, and an optional Ed25519 signature.
 - **`register()`** is called once at load time with a `PluginRegistrar`. Every registration is
   capability-gated and staged; the registrar commits atomically only if `register()` returns `Ok`.
-- **`init()` / `shutdown()`** are optional lifecycle callbacks.
+- **`init()` / `shutdown()`** have default no-op bodies. The host does not call `init()` today
+  (no `PluginInitContext` is ever built), so do setup in your constructor or lazily in
+  `register()`. `shutdown()` runs on the old instance only after `Uni::reload` or
+  `Uni::remove_plugin`; it does not run when the database is dropped.
 
 Add it to a database:
 

@@ -118,7 +118,7 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 | `ForkSubtreeInUse` | `blockers` | `UniForkSubtreeInUseError` | `drop_fork_cascade` blocked by live sessions / open transactions in the subtree. No branch is deleted. |
 | `ForkTagged` | `name`, `tags` | `UniForkTaggedError` | `drop_fork` (or `drop_fork_cascade`, naming the first tagged fork of the subtree) on a fork that has tags. Nothing is tombstoned; `untag_fork` each tag, then drop. |
 | `ForkBudgetExceeded` | `current`, `max` | `UniForkBudgetExceededError` | Fork creation would exceed `UniConfig::max_forks`. |
-| `PendingFlushTimeout` | `name` | (timeout `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
+| `PendingFlushTimeout` | `name` | (base `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
 | `ForkCorruptRegistry` | `message` | `UniForkCorruptRegistryError` | The on-disk fork registry failed to parse or validate. |
 | `ForkLifecycle` | `name`, `stage`, `source` | `UniForkLifecycleError` | A create, open, drop, schema-overlay, tag, untag or list-tags step failed at the named `stage` (for example `create_branch`, `tombstoned_open`, `delete_branch`, `overlay_persist`, `tag`). `tag_fork` also raises it (stage `tag`) for a fork that has branched no datasets, which has nothing to tag. |
 | `RestoreBlockedByForks` | `forks` | `UniRestoreBlockedByForksError` | `restore_snapshot` while any fork exists; drop them first. |
@@ -148,7 +148,7 @@ tx.commit().await?;
 // primary sees only its own rows.
 ```
 
-**Read resolution.** A leaf-fork read chains through Lance `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently — the depth cost is one extra commit lookup per level. The Phase 3 perf-sanity test asserts depth-5 latency within 5× depth-1 latency on the same query. All query types resolve through a nested fork — plain `MATCH`, filtered scans, vector ANN, and full-text search alike. (Branch scans use sequential predicate filtering rather than scalar-index pushdown, which is negligible for fork-sized datasets; an earlier limitation that errored on vector/FTS and filtered reads over a fork-of-a-fork was fixed in 2.3.0.)
+**Read resolution.** A leaf-fork read chains through Lance `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently — the depth cost is one extra commit lookup per level. Read latency through a depth-5 fork chain stays within a small constant factor of a depth-1 fork on the same query. All query types resolve through a nested fork — plain `MATCH`, filtered scans, vector ANN, and full-text search alike. (Branch scans use sequential predicate filtering rather than scalar-index pushdown, which is negligible for fork-sized datasets; vector/FTS and filtered reads over a fork-of-a-fork are supported.)
 
 **Snapshot isolation at every level.** Writes on an ancestor *after* a descendant was created stay invisible to the descendant. Writes on a descendant never leak up. Sibling forks under the same parent are mutually isolated.
 
@@ -271,7 +271,7 @@ let report = db
 | `vertices_conflicting` | Vertices edited on both sides since the fork point, resolved per `on_conflict`. |
 | `vertices_inserted_unverified`, `edges_inserted_unverified`, `vertices_deletes_unverified` | See the table above. |
 | `edges_inserted` | Edges inserted on primary. |
-| `edges_skipped_duplicate` | Fork edges skipped because primary already has an edge of that type between the endpoints. |
+| `edges_skipped_duplicate` | Fork edges skipped because primary already has an identical edge: same type, same endpoints and same properties. |
 | `edges_skipped_no_endpoint` | Fork edges skipped because an endpoint is not on primary. |
 | `edges_skipped` | Edges touching a promoted vertex that no edge pattern in the call promoted. |
 | `per_pattern_inserted` | Rows inserted per pattern, by position. |
@@ -331,7 +331,6 @@ The same surface is available via `uni_db` in Python, sync and async.
 
 ### Non-goals
 
-- Multi-edge promotion (parallel edges of the same type between the same endpoints with different property bags) — requires an edge-content UID; deferred.
 - Schema migration during promote — a label / edge type the fork *declared* (`fork_schema()`) must be registered on primary before promote, or the call errors with `LabelNotFound` / `EdgeTypeNotFound`. Labels and edge types declared on neither side (schemaless) need no registration: diff covers them and promote inserts them schemalessly, as a `CREATE` on primary would.
 
 ## Cheaper alternatives for throwaway rollouts
@@ -353,7 +352,7 @@ Reach for a real fork only when the result must survive — to diff, promote, ta
 
 | | Snapshot | Fork |
 |---|---|---|
-| Identity | Snapshot id (content) | Name (user-chosen) |
+| Identity | Generated UUID; optional name | Name (user-chosen) |
 | Mutable | No | Yes |
 | Survives restart | Yes | Yes |
 | Used for | Time-travel reads | What-if scenarios, audit, sandbox |
@@ -368,25 +367,24 @@ At fork creation, every dataset that exists on disk gets branched: the main labe
 On disk:
 
 - `catalog/fork_registry.json` — the registry of all forks.
-- `catalog/fork_schemas/{fork_id}.json` — per-fork schema overlay written by `fork_schema()` (empty under the default `strict_schema: false` mode, where datasets are materialized on-the-fly without a schema entry).
+- `catalog/fork_schemas/{fork_id}.json` — per-fork schema overlay: the labels and edge types declared by `fork_schema()`, plus the names of the schemaless edge types the fork has written (recorded after each fork commit and after the fork's WAL replay, so a reopened fork keeps identifying them by name).
 - `catalog/fork_tombstones/{fork_id}.json` — durable drop intent, removed on completion.
 - `catalog/forks/{fork_id}/id_allocator.json` — per-fork VID/EID allocator, bootstrapped from primary's HWM at fork creation.
 - `wal_forks/{fork_id}/` — per-fork WAL stream. Replayed in `at_fork`; primary's recovery never reads it.
 
 ## Concurrency and isolation
 
-- **Fork creation does not block primary** (spec §10). Reads and writes on primary continue at full throughput while a fork is being created.
+- **Fork creation does not block primary.** Reads and writes on primary continue at full throughput while a fork is being created.
 - **Different forks proceed in parallel.** Same-name open-or-create serializes via a per-name async mutex.
 - **Same-name fork sessions share a writer.** Two `session.fork("x")` calls on the same name resolve to the same `UniInner` (cached as `Weak<UniInner>` so the cache never extends a session's lifetime). A commit on session A is immediately visible to session B's reads — no flush required.
 - **Multiple sessions can hold the same fork.** A holder count is tracked and `drop_fork` refuses with `ForkInUse` while sessions are alive, or with `ForkInflightTx` when an open transaction has yet to commit or roll back.
 - **Lance compaction honors branch references.** Primary GC will not reclaim fragments that a live fork still references.
 
-:::caution Forks isolate **data**, not **code**
-A fork isolates graph data and schema. Database-level plugin registrations are
-shared with forks; session-level registrations are scoped to that session and
-shadow instance entries. A fork is not a code-execution or privilege sandbox:
-loader permissions and capabilities still govern plugin execution.
-:::
+!!! warning "Forks isolate data, not code"
+    A fork isolates graph data and schema. Database-level plugin registrations are
+    shared with forks; session-level registrations are scoped to that session and
+    shadow instance entries. A fork is not a code-execution or privilege sandbox:
+    loader permissions and capabilities still govern plugin execution.
 
 ## Fork-local indexes
 
@@ -426,7 +424,7 @@ fork.build_fork_local_index("Person", "email", ForkLocalIndexKind::ScalarBtree).
 | `fork_index_builder_interval` | `30s` | Background builder poll interval. |
 | `disable_fork_index_builder` | `false` | Skip spawning the builder (e.g. in tests). |
 
-**Seeing fusion in a plan.** When a fork-local index is used, `explain()` shows a `FusedIndexScan` node whose `FusionKind` is one of `BtreeUnion`, `SortedKWayMerge`, `VidUidForkFirst`, `AnnRerank`, `Bm25Rrf`, or `SparseDot`. A `uni.search` call whose properties map has a `sparse` key is labelled `SparseRrf`, independent of fork-local indexes. The lossy kinds (`Vector`, `FullText`, `Sparse`) are additionally wrapped as `FusedIndexScanWrapped`, purely for observability — runtime behaviour is identical.
+**Seeing fusion in a plan.** When a fork-local index is used, `explain()` shows it in one of two node forms. A label scan with an equality filter on a `VidUid` or `ScalarBtree` column, or a sort on a `Sorted` column, becomes a `FusedIndexScan` node whose `FusionKind` is `VidUidForkFirst`, `BtreeUnion` or `SortedKWayMerge`. The lossy kinds (`Vector`, `FullText`, `Sparse`) appear only as a `FusedIndexScanWrapped` node around the original vector, full-text or sparse call, with kind `AnnRerank`, `Bm25Rrf` or `SparseDot`; the wrap is purely for observability, and runtime behaviour is identical. A `uni.search` call whose properties map has a `sparse` key is labelled `SparseRrf`, independent of fork-local indexes.
 
 ## Lifecycle admin
 

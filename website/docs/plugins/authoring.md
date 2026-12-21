@@ -230,13 +230,13 @@ across both example crates — only the *export plumbing* differs.
         fn invoke_scalar(qname: String, ipc_bytes: Vec<u8>) -> Result<Vec<u8>, FnError> {
             if qname != "ai.example.geo.haversine" {
                 return Err(FnError {
-                    code: 1,
+                    code: 0x100,
                     message: format!("unknown qname: {qname}"),
                     retryable: false,
                 });
             }
             compute_and_encode(&ipc_bytes).map_err(|e| FnError {
-                code: 2,
+                code: 0x101,
                 message: e,
                 retryable: false,
             })
@@ -250,8 +250,10 @@ across both example crates — only the *export plumbing* differs.
     the output IPC bytes or a typed `fn-error`. The `qname` argument lets one
     plugin serve several scalars from a single export by dispatching on it.
     `FnError` is the WIT-generated error type; framework error codes occupy
-    `0..=0xFF`, so use codes above that for your own. Full source:
-    `examples/example-wasm-geo/src/lib.rs`.
+    `0..=0xFF` (`0x01` is the framework's unknown-function code, `0x02` its
+    type-coercion code), so use `0x100` and above for your own. Full source:
+    `examples/example-wasm-geo/src/lib.rs` (the example crate still returns the
+    reserved codes `1` and `2`; the snippet above uses plugin-range codes).
 
 === "Extism"
 
@@ -289,11 +291,11 @@ across both example crates — only the *export plumbing* differs.
     ```rust
     #[plugin_fn]
     pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
-        let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         let out_batch =
-            compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+            compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         let out_bytes =
-            encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+            encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         Ok(out_bytes)
     }
     ```
@@ -303,7 +305,7 @@ across both example crates — only the *export plumbing* differs.
     Full source: `examples/example-extism-geo/src/lib.rs`.
 
 Both example crates trim Arrow to just the IPC feature
-(`arrow = { version = "57", default-features = false, features = ["ipc"] }`)
+(`arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }`)
 so the wasm stays small — the default features pull in chrono / csv / json,
 none of which a scalar needs.
 
@@ -333,9 +335,9 @@ only in target triple.
 
     [dependencies]
     wit-bindgen = "0.51"
-    arrow = { version = "57", default-features = false, features = ["ipc"] }
-    arrow-array = "57"
-    arrow-schema = "57"
+    arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+    arrow-array = "58.4.1"
+    arrow-schema = "58.4.1"
 
     [profile.release]
     opt-level = "s"
@@ -369,9 +371,9 @@ only in target triple.
     [dependencies]
     extism-pdk = "1"
     serde_json = "1"
-    arrow = { version = "57", default-features = false, features = ["ipc"] }
-    arrow-array = "57"
-    arrow-schema = "57"
+    arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+    arrow-array = "58.4.1"
+    arrow-schema = "58.4.1"
 
     [profile.release]
     opt-level = "s"
@@ -425,7 +427,16 @@ session on that handle.
 === "Rust host API"
 
     The Rust path takes an explicit loader and capability set — this is
-    exactly what the Python methods wrap:
+    exactly what the Python methods wrap. `uni-db` does not re-export the
+    plugin crates, so add them as direct dependencies at the same version as
+    `uni-db`, and enable the loader feature on `uni-db`:
+
+    ```toml
+    [dependencies]
+    uni-db = { version = "<uni-db version>", features = ["wasm-plugins"] }  # "extism-plugins" for Extism
+    uni-plugin = "<uni-db version>"
+    uni-plugin-wasm = "<uni-db version>"  # or uni-plugin-extism
+    ```
 
     ```rust
     use uni_db::Uni;

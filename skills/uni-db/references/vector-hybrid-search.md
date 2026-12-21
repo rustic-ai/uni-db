@@ -6,7 +6,7 @@ Quick reference for Uni DB's vector similarity, full-text, and hybrid search cap
 
 ## 1. Vector Search -- `uni.vector.query`
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.vector.query(label, property, query_vector, k [, filter] [, threshold] [, options])
 YIELD node, score, distance, rerank_score, vid
@@ -20,7 +20,7 @@ YIELD node, score, distance, rerank_score, vid
 | `k` | Integer | Yes | Number of results |
 | `filter` | String | No | Lance/DataFusion WHERE predicate for **pre-filtering** |
 | `threshold` | Float | No | Minimum similarity on the yielded `score` scale ([0, 1] for cosine and L2 indexes); results below are excluded |
-| `options` | Map | No | ANN tuning (`nprobes`, `refine_factor`, `ef_search`) plus reranker configuration (see [ANN tuning](#ann-tuning-knobs) and [Section 12](#12-cross-encoder-reranking)) |
+| `options` | Map | No | ANN tuning (`nprobes`, `refine_factor`, `ef_search` / alias `ef`; `over_fetch` for multi-vector) plus reranker configuration (see [ANN tuning](#ann-tuning-knobs) and [Section 12](#12-cross-encoder-reranking)) |
 
 | YIELD Column | Type | Description |
 |---|---|---|
@@ -29,6 +29,8 @@ YIELD node, score, distance, rerank_score, vid
 | `score` | Float | Normalized similarity 0-1, or reranker score when reranker is active |
 | `distance` | Float | Raw distance (lower = closer; metric-dependent) |
 | `rerank_score` | Float | Cross-encoder score (null when reranker is not configured) |
+
+The examples in this section assume `CREATE LABEL Document (title STRING, category STRING, year INTEGER, embedding VECTOR(384))` and a vector index on `Document.embedding` (DDL in [Section 7](#7-creating-vector-indexes)).
 
 **Basic search:**
 ```cypher
@@ -53,6 +55,14 @@ YIELD node, score
 RETURN node.title, score
 ```
 
+**Multi-vector (late-interaction) search:** when `property` is a `LIST<VECTOR(N)>` column, pass a **list of query vectors** (or a string, auto-embedded through the index's model). `score` is exact MaxSim similarity (each query vector's best match, summed); the index generates `k * over_fetch` candidates (default `over_fetch` 4) and they are re-ranked exactly. There is no cross-encoder stage on this path.
+
+```cypher
+CALL uni.vector.query('Passage', 'tokens', $query_token_vectors, 10, NULL, NULL, { over_fetch: 8 })
+YIELD node, score
+RETURN node.text, score
+```
+
 ### ANN tuning knobs
 
 | Option | Applies to | Effect |
@@ -61,8 +71,8 @@ RETURN node.title, score
 | `nprobes` | all IVF families | How many IVF partitions to probe |
 | `ef_search` | HNSW families | Search beam width |
 
-**Since 3.5 a quantized index applies a `refine_factor` by default**, derived
-from its compression ratio; pass one explicitly to tune, or `refine_factor: 1` to
+**Since 3.5 a product-quantized index (IVF-PQ, HNSW-PQ) applies a `refine_factor` by default**, derived
+from its compression ratio (scalar and RaBitQ indexes get none); pass one explicitly to tune, or `refine_factor: 1` to
 opt out. The reason it exists: IVF-PQ is the *default* algorithm and stores lossy
 codes, so ranking on approximate distances alone caps recall — with no error and
 nothing unusual in the output. Measured on SIFT-1M (1M x 128-d, L2, K=10, against the dataset's own
@@ -117,6 +127,9 @@ Write values as a `{indices: [...], values: [...]}` map literal (`CREATE (:Docum
 ### Sparse Index DDL
 
 ```cypher
+// The property must be declared SPARSE_VECTOR(N); N = term-space size
+CREATE LABEL Document (title STRING, sparse_embedding SPARSE_VECTOR(30522))
+
 // Sparse index (8-bit weight quantization by default)
 CREATE VECTOR INDEX idx_sparse FOR (d:Document) ON (d.sparse_embedding)
 OPTIONS { type: 'sparse' }
@@ -126,7 +139,7 @@ CREATE VECTOR INDEX idx_sparse FOR (d:Document) ON (d.sparse_embedding)
 OPTIONS { type: 'sparse', quantize: false }
 ```
 
-`quantize` defaults **TRUE** (8-bit weight quantization); set `false` for lossless f32 weights.
+`quantize` defaults **TRUE** (8-bit weight quantization); set `false` for lossless f32 weights. `idf: true` reweights query terms by inverse document frequency (default `false`). A sparse index on a property that is not declared `SPARSE_VECTOR(N)` is refused ("is not a SparseVector column").
 
 Procedure path:
 ```cypher
@@ -136,7 +149,7 @@ CALL uni.schema.createIndex('Document', 'sparse_embedding',
 
 ### Query Procedure
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.sparse.query(label, property, query, k [, filter] [, threshold] [, options])
 YIELD vid, score, rerank_score
@@ -158,7 +171,7 @@ YIELD vid, score, rerank_score
 | `score` | Float | Dot product (higher = more similar) |
 | `rerank_score` | Float | Cross-encoder score (null when reranker not configured) |
 
-> **Note:** the YIELD columns are exactly `vid, score, rerank_score`. There is **no** `sparse_score` and **no** `distance` column on `uni.sparse.query` (`score` *is* the dot product). `sparse_score` only appears on `uni.search` (Section 5).
+> **Note:** the YIELD columns are exactly `vid, score, rerank_score`. `node` may also be yielded (the vertex, materialized from `vid`). There is **no** `sparse_score` and **no** `distance` column on `uni.sparse.query` (`score` *is* the dot product). `sparse_score` only appears on `uni.search` (Section 5).
 
 ### Example
 
@@ -175,7 +188,7 @@ ORDER BY score DESC
 
 ## 3. `similar_to()` Expression Function
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 similar_to(source, query [, options]) -> Float
 ```
@@ -188,7 +201,7 @@ A per-row expression for `WHERE`, `RETURN`, `ORDER BY`, and Locy rule bodies. Sc
 |---|---|---|
 | `n.embedding ~= $query` | **Top-K index scan** — desugars to `uni.vector.query`, returns nearest neighbors from vector index | "Find top 10 from millions" |
 | `similar_to(n.embedding, $q)` | **Per-row scoring** — evaluates inline, scores each already-bound node | "Score this matched node" |
-| `similar_to([sources], [queries])` | **Hybrid fusion** — combines vector + FTS via RRF or weighted fusion | "Rank by semantic + keyword" |
+| `similar_to([sources], [queries])` | **Multi-source fusion** — combines vector + FTS per row; the default `'rrf'` falls back to equal-weight averaging here (see gotcha below) | "Rank by semantic + keyword" |
 
 `~=` is **vector-only** (no FTS, no hybrid). For hybrid, use `similar_to()` with multi-source arrays.
 
@@ -245,7 +258,7 @@ RETURN p.name, similar_to(
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `method` | String | `'rrf'` | `'rrf'` or `'weighted'` |
-| `weights` | List\<Float\> | Equal | Per-source weights (must sum to 1.0); weighted mode only |
+| `weights` | List\<Float\> | — | Per-source weights, one per source, summing to 1.0 (±0.01; otherwise an error). **Required** with `method: 'weighted'` (omitting it is a `WeightsRequired` error) |
 | `k` | Integer | `60` | RRF constant |
 | `fts_k` | Float | `1.0` | BM25 saturation constant: `score / (score + fts_k)` |
 
@@ -255,7 +268,7 @@ RETURN p.name, similar_to(
 
 **Correct — single `similar_to` with multi-source arrays:**
 ```cypher
-// RRF fusion (default), proper BM25 normalization
+// Default method ('rrf') = equal-weight averaging per row (RrfPointContext warning); BM25 normalized
 MATCH (d:Doc)
 RETURN d.title,
   similar_to([d.embedding, d.content], [$qvec, $qtxt]) AS score
@@ -292,7 +305,7 @@ The multi-source form normalizes BM25 via `score / (score + fts_k)` before fusio
 
 ## 4. Full-Text Search -- `uni.fts.query`
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.fts.query(label, property, search_term, k [, filter] [, threshold] [, options])
 YIELD node, score, rerank_score, vid
@@ -437,7 +450,7 @@ ORDER BY score DESC
 
 ### Algorithm Variants
 
-All 8 algorithms available, grouped by architecture:
+All 8 single-vector algorithms available, grouped by architecture (plus `type: 'muvera'` for multi-vector columns, below):
 
 **Flat (no index structure):**
 
@@ -462,6 +475,14 @@ All 8 algorithms available, grouped by architecture:
 | **HNSW-SQ** | Scalar (int8) | `m`, `ef_construction`, `partitions` | Recommended for 10k–1M. Best recall-latency tradeoff |
 | **HNSW-PQ** | Product | `m`, `ef_construction`, `sub_vectors`, `partitions` | Large datasets needing graph-speed with memory savings |
 
+**MUVERA (multi-vector, `LIST<VECTOR(N)>` columns):** `type: 'muvera'` encodes each row's vectors into one fixed-dimensional encoding (FDE) and indexes that with an inner ANN (`inner`, any type above; default IVF-PQ). Parameters `k_sim` (default 4), `reps` (20), `d_proj` (16), `seed`. The defaults are starting points, not tuned for recall on any corpus. Queries re-rank candidates by exact MaxSim (Section 1).
+
+```cypher
+CREATE LABEL Passage (text STRING, tokens LIST<VECTOR(128)>)
+CREATE VECTOR INDEX idx_tokens FOR (p:Passage) ON (p.tokens)
+OPTIONS { type: 'muvera', inner: 'hnsw_sq', metric: 'cosine' }
+```
+
 ### Parameter Reference
 
 | Parameter | Applies To | Default | Description |
@@ -480,6 +501,8 @@ All 8 algorithms available, grouped by architecture:
 | `L2` | [0, inf) (squared Euclidean) | `1 / (1 + d)` | (0, 1] | Raw embeddings, spatial data |
 | `Dot` | (-inf, +inf) (negative dot) | Pass-through | Unbounded | Maximum inner product search |
 
+`metric` also accepts `euclidean` (= `l2`), `l1` / `manhattan`, and `hamming` / `jaccard` (for `BINARY_VECTOR(N)` columns, which are searched exactly and build no ANN index). Any other value is an error.
+
 Score conversion is **metric-aware**. `uni.vector.query` and `uni.search` use the table above. `similar_to()` matches it for L2, returns the actual dot product for Dot, and returns **raw cosine in [-1, 1]** for Cosine, not `(2 - d) / 2`: the same node scores `(1 + cos) / 2` from `uni.vector.query` but `cos` from `similar_to()`. Convert thresholds with `vector_query_score = (1 + similar_to) / 2`.
 
 ---
@@ -489,6 +512,9 @@ Score conversion is **metric-aware**. `uni.vector.query` and `uni.search` use th
 ### Cypher DDL
 
 ```cypher
+// The indexed property must be declared VECTOR(N); an undeclared one is refused
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
+
 // HNSW-SQ (recommended for 10k–1M; must be requested explicitly)
 CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding)
 OPTIONS { type: 'hnsw_sq', metric: 'cosine' }
@@ -601,6 +627,22 @@ CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.title, d.body]
 
 Index is built automatically on creation over existing data. No manual `rebuild_indexes()` needed.
 
+`OPTIONS` (unknown keys are refused):
+
+| Option | Values | Default |
+|---|---|---|
+| `analyzer` (alias `tokenizer`) | `'standard'`/`'simple'`, `'whitespace'`, `'raw'`/`'keyword'`, `'ngram'` (with `ngram_min`, `ngram_max`), or a backend-native tokenizer name | standard |
+| `language` | `'english'`, `'french'`, `'german'`, ... | `'english'` |
+| `stemmer` (alias `stem`), `lower_case`, `ascii_folding` | Boolean | `true` |
+| `stopwords` (alias `stop_words`) | Boolean, or a list of stop words | `true` |
+| `max_token_length` | Integer | none |
+| `with_positions` | Boolean (needed for phrase queries) | `true` |
+
+```cypher
+CREATE FULLTEXT INDEX idx_body FOR (a:Article) ON EACH [a.content]
+OPTIONS { language: 'french', stopwords: ['le', 'la'], with_positions: true }
+```
+
 ### JSON FTS Index
 
 ```cypher
@@ -622,6 +664,7 @@ MATCH (d:Doc) WHERE d.body CONTAINS 'vector' RETURN d.title
 ### Embedding Config on Vector Index
 
 ```cypher
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))  // N = the model's output width
 CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
 OPTIONS {
     metric: 'cosine',
@@ -688,7 +731,7 @@ vectors = xervo.embed("embed/default", ["graph databases", "neural search"])
 - **10k - 1M rows:** HNSW-SQ (recommended, best recall-latency tradeoff with scalar quantization). Request explicitly with `type: 'hnsw_sq'` — the no-type default is IVF-PQ.
 - **> 1M rows, quality priority:** HNSW-PQ or IVF-SQ (graph speed or good recall with moderate compression).
 - **> 1M rows, memory-constrained:** IVF-PQ (most aggressive compression, smallest footprint).
-- **Experimental:** IVF-RQ (residual quantization, potentially better accuracy than PQ at same compression).
+- **Experimental:** IVF-RQ (RaBitQ quantization, potentially better accuracy than PQ at same compression).
 
 ### Hybrid Search Tuning
 - Start with **RRF** (robust default, no tuning needed).
@@ -716,7 +759,8 @@ vectors = xervo.embed("embed/default", ["graph databases", "neural search"])
 ### RAG Pipeline End-to-End
 
 ```cypher
-// 1. Setup: schema + indexes
+// 1. Setup: schema + indexes (VECTOR(N) width must match the 'embed/default' model)
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
 CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
 OPTIONS {
     metric: 'cosine',
@@ -761,7 +805,8 @@ LIMIT 20
 ### Hybrid Search Setup
 
 ```cypher
-// Prerequisites: both index types
+// Prerequisites: a VECTOR(N) property and both index types
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
 CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
 OPTIONS {
     metric: 'cosine',

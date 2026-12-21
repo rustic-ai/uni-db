@@ -44,7 +44,7 @@ Traditional graph databases force you to choose:
 | Embedded vs. Server | Server (client-server graph databases) | Embedded (single process) |
 | OLTP vs. OLAP | Pick one | Both (Arrow columnar + graph traversal) |
 | Graph vs. Vector | Separate systems | Unified (Lance vector indexes) |
-| Schema vs. Schemaless | Pick one | Both (schema-defined + overflow JSONB) |
+| Schema vs. Schemaless | Pick one | Both (schema-defined columns + an overflow binary map) |
 | Simple queries vs. Reasoning | Simple pattern matching | Cypher + Locy recursive rules |
 | Local vs. Cloud | Pick one | Both (local, S3/GCS/Azure, hybrid) |
 
@@ -246,7 +246,7 @@ The runtime manages in-memory graph state and write coordination:
 
 Persistent storage using Lance (Arrow-native columnar format):
 
-- **VertexDataset**: Per-label Lance tables (`vertices_{label}`) with schema-defined columns plus JSONB overflow.
+- **VertexDataset**: Per-label Lance tables (`vertices_{label}`) with schema-defined columns plus an `overflow_json` column (a CypherValue-encoded binary map).
 - **EdgeDataset**: The main `edges` Lance table with endpoint VIDs and properties; per-type L1 runs live in the delta tables.
 - **AdjacencyDataset**: Chunked CSR format for O(1) neighbor lookups.
 - **DeltaDataset**: LSM-style L1 sorted runs with Insert/Delete operations.
@@ -1407,7 +1407,6 @@ Previously, mismatched values were silently accepted at write time and nulled at
 
 **One label per entity type.** Each label maps to a Lance table. Labels are the primary unit of storage organization.
 
-<!-- doctest: skip -->
 ```cypher
 // GOOD: Clear entity separation
 CREATE LABEL Person ( name STRING, age INTEGER )
@@ -1421,7 +1420,6 @@ CREATE LABEL Entity ( type STRING, name STRING, age INTEGER, founded DATE )
 
 **Use directional semantics** that read naturally in English. Specify source/destination label constraints when the relationship has clear domain semantics.
 
-<!-- doctest: skip -->
 ```cypher
 // GOOD: Clear directional semantics with constraints
 CREATE EDGE TYPE WORKS_AT (since DATE) FROM Person TO Company
@@ -1484,7 +1482,7 @@ Use multi-labels when an entity naturally belongs to multiple categories. Avoid 
 | **Missing indexes** | Full table scans on filtered properties | Index every property used in WHERE clauses |
 | **Strings for numbers** | Can't do range queries or aggregations | Use Int64/Float64 for numeric data |
 | **Large blobs as properties** | Bloats Lance tables, slows scans | Store blobs externally, keep references |
-| **Schemaless everything** | Properties in overflow JSONB lose columnar benefits | Define schema for frequently-queried properties; use `strict_schema: true` to enforce |
+| **Schemaless everything** | Properties in the overflow map lose columnar benefits | Define schema for frequently-queried properties; use `strict_schema: true` to enforce |
 
 ---
 
@@ -1850,7 +1848,7 @@ Each label gets its own Lance table with typed columns:
 | `_created_at` | Timestamp(ns) | Creation timestamp |
 | `_updated_at` | Timestamp(ns) | Last update timestamp |
 | *property columns* | *schema-defined* | One column per schema property |
-| `overflow_json` | LargeBinary | JSONB for non-schema properties |
+| `overflow_json` | LargeBinary | Non-schema properties as a CypherValue-encoded map |
 
 ### Main Vertex Table (`vertices`)
 
@@ -1862,7 +1860,7 @@ A unified table containing all vertices regardless of label:
 | `_uid` | FixedSizeBinary(32) | UniId |
 | `ext_id` | Utf8 (nullable) | External ID |
 | `labels` | List\<Utf8\> | All labels |
-| `props_json` | LargeBinary | All properties as JSONB |
+| `props_json` | LargeBinary | All properties as a CypherValue-encoded map |
 | `_deleted` | Boolean | Soft-delete |
 | `_version` | UInt64 | MVCC version |
 | `_created_at`, `_updated_at` | Timestamp(ns) | Timestamps |
@@ -1898,7 +1896,7 @@ into a `Utf8` child, and the read failed against the declared type.
 
 ### Overflow Properties (Schemaless)
 
-Properties not defined in the schema are stored in the `overflow_json` column as JSONB binary. When a query reads or filters on a property the label does not declare, the planner adds `overflow_json` to the scan's projection and the property is extracted from it during execution; the filter is not rewritten into Lance JSONB functions.
+Properties not defined in the schema are stored in the `overflow_json` column as one binary map per row, encoded with the CypherValue codec (`uni_common::cypher_value_codec`: a type tag byte plus a MessagePack payload; despite the column name, not JSON). When a query reads or filters on a property the label does not declare, the planner adds `overflow_json` to the scan's projection and the property is extracted from it during execution; the filter is not rewritten into JSON functions.
 
 Read-your-writes semantics apply to schemaless properties too: direct property access and `properties(node)` consult the L0 overlay before storage, so `SET n.extra = 42` is visible immediately without an explicit flush. The same overflow properties are preserved through flush and later compaction cycles.
 
@@ -1980,7 +1978,7 @@ L1Entry {
 | `_eid` | UInt64 | Edge ID |
 | `src_vid`, `dst_vid` | UInt64 | Endpoint vertices |
 | `type` | Utf8 | Edge type name |
-| `props_json` | LargeBinary | All properties as JSONB |
+| `props_json` | LargeBinary | All properties as a CypherValue-encoded map |
 | `_deleted`, `_version` | Boolean, UInt64 | MVCC fields |
 | `_created_at`, `_updated_at` | Timestamp(ns) | Timestamps |
 
@@ -2903,6 +2901,8 @@ CREATE INDEX idx_status FOR (o:Order) ON (o.status)         // BTree
 
 **Column types (#356).** Lance's BTree and Bitmap refuse a nested field, so a property stored as a nested Arrow column (`DateTime`, `Time` and points are structs; lists, maps and vectors are lists) cannot take a BTree, Hash or Bitmap index on its own column (`KeyKind::for_property`; LabelList is for lists). `SchemaManager::add_index`, where every declaration path registers an index, refuses a new one (`Schema::resolve_scalar_index` names the property and its type), and `IndexManager::create_scalar_index` refuses it before building. One already in a catalog (declared while the property was untyped, or by an earlier release) still loads: its build records it `Failed` without attempting it, `ensure_declared_indexes` skips a `Failed` scalar index at flush, and the background rebuild marks Online only the indexes it left built (not `Stale` or `Failed`), where it used to mark every index on the label Online. A `TIMESTAMP` property is a plain Arrow timestamp and indexes; it keeps no offset or zone name. `DATETIME` is no longer refused: it is indexed through a key (below).
 
+**One property per scalar index.** Lance builds a scalar index on exactly one column (`CreateIndexBuilder` refuses more), so `resolve_scalar_index` refuses any `ScalarIndexConfig` whose `properties` is not exactly one entry, whatever the types and index kind, with a pointer to one index per property (a conjunction over several indexed properties consults each index). Before, `CREATE INDEX … ON (p.a, p.b)` was accepted and recorded `Online` (`NotAttempted`, nothing built), the first flush's build failed and recorded it `Stale`, the rebuild retried it, and queries scanned every row with no warning; the existing test never flushed. A composite entry already in a catalog loads and is recorded `Failed` at its build, as the #356 refusals are. The uncalled `IndexManager::create_composite_index`, which asserted Lance had multi-column indexes, was removed. Pinned by `index/composite_index_flush`.
+
 **Index keys (keyed scalar indexes).** A property whose own column cannot take a Lance scalar index is indexed through flat *key columns* derived from it (design: `docs/proposals/index_keys_2026_11_23.md`). `ScalarIndexConfig::key: Option<IndexKey>` (absent from the JSON when `None`, so older catalogs read unchanged and older binaries see an unkeyed BTree) is chosen from the declared type by `Schema::resolve_scalar_index` (`KeyKind::for_property`), which `SchemaManager::add_index` and `IndexManager::create_scalar_index` call on every declaration path; a user never spells it. `properties` keeps the logical property, so listings report `ts`. Implemented kinds: `KeyKind::DateTimeInstant`, one Int64 column `__key_dt_<p>` holding `nanos_since_epoch` (a `localdatetime` stored in the column, offset NULL, keys its own nanos: `WHERE` treats it as the instant); and `KeyKind::BticBounds`, two Int64 columns `__key_lo_<p>` / `__key_hi_<p>` holding the interval's **raw** `lo` / `hi` in ms, sentinels `i64::MIN` / `i64::MAX` kept (not `btic_lo` / `btic_hi`, which are NULL for an unbounded side), derived from a stored `Btic` or a BTIC literal string as `build_btic_column` accepts. A BTIC column is a `FixedSizeBinary(24)`: a plain BTree on it built but no predicate used it; one already in a catalog is upgraded at the next writable open (`needs_key_upgrade`), and the rewrite drops the packed-column BTree. `KeyKind::TimeUtc` and `KeyKind::MapPath` (see *TIME and MAP key paths* below) and `KeyKind::PointCoords` (see *POINT* below) are implemented too; the types no scalar index serves are refused with a pointer (see *Refusals* below). A key serves a single-property index only.
 
 - *TIME and MAP key paths.* `KeyKind::TimeUtc`: one Int64 column `__key_time_<p>` holding `nanos_since_midnight − offset_seconds · 10⁹` with **no modulo**, which is what `WHERE` compares (`extract_time_nanos` on the struct, `compare_temporal` on values), so `time('23:00-05:00')` (28 h) is after `time('04:00Z')`, and `time('10:00+14:00')` is −4 h; the range fits Int64. A `localtime` stored in a TIME column is offset NULL (`values_to_time_struct_array`): `WHERE` computes NULL for it against every TIME, so it matches no served predicate and its key is NULL (pinned by T11). `=` and the ranges are exact on the key, `IN` (structural) a superset; a `localtime` constant has no key. `KeyKind::MapPath { path, value }`: `CREATE INDEX … ON (n.m.k)` normalizes to the property `m.k`; `resolve_scalar_index` turns an undeclared dotted property whose head is a declared `MAP<STRING, T>` (`Schema::map_path_choice`) into a key path when `T` is STRING, INT32/64 or FLOAT32/64 (`KeyKind::for_map_path`; BOOL, BYTES and nested values, a deeper path, and a composite are refused), one column `__key_map_<m>_<k>_<fnv32(path)>` of the type a read of `n.m.k` returns (Int64, Float64, String: `column_types`), so two paths of one map coexist. `KeyKind::source_property` names the column the key reads (`m`), for `derived_rows` and the backfill. The key is the value at the path converted as `build_map_column` stores it (INT32 drops an out-of-range integer, FLOAT32 rounds to `f32`, a float map stores an integer as a float), `-0.0` normalized, NULL for a missing key. The analyzer recognizes `variable.m.k` as the property `m.k`, either side of the comparison (`orient_property_comparisons` orients only `variable.p`). `cypher_expr_to_df` cannot read into a map, so a key-path conjunct has no Arrow form: its bound goes to the Lance SQL alone (as the `ext_id` equality's does), with a `true` runtime filter, and `apply_scan_filter` and the `Filter` above apply the conjunct to every row. `CREATE INDEX` keeps a property chain whole (`normalize_expression_for_storage`: `n.m.a.b` is `m.a.b`, refused; the regex strip made it `m.b`). `uni.schema.createIndex` now builds a keyed index whatever the row count, as the DDL does, so its key columns are registered before data (before, they were not, and the flush left the index for the next writable open; DATETIME too). A constant has a key only of the values' type (an exactly representable integer against floats); NaN and the infinities, which the SQL dialect cannot spell, have none. Whole-map predicates are never keyed. T12 (`index_keys/map_path_differential`) covers Cypher DDL, `uni.schema.createIndex` and the schema builder; the Python builder reaches the same `add_index`.
@@ -3466,7 +3466,7 @@ OPTIONAL MATCH (n:Person)-[r:MANAGES]->(m:Person) RETURN n, m
 
 ### Node Patterns
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="node pattern fragments, not a query" -->
 ```cypher
 (n)                    // Any node, bound to variable n
 (n:Person)             // Node with label Person
@@ -3478,7 +3478,7 @@ OPTIONAL MATCH (n:Person)-[r:MANAGES]->(m:Person) RETURN n, m
 
 ### Edge Patterns
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="relationship pattern fragments, not a query" -->
 ```cypher
 -[r]->                 // Outgoing edge
 <-[r]-                 // Incoming edge
@@ -3597,7 +3597,6 @@ nodes rather than rescanning the label each round.
 
 Recursive common table expressions (`WITH RECURSIVE name AS (...)`, no column list; the name is the set of values the single returned column produces):
 
-<!-- doctest: skip -->
 ```cypher
 WITH RECURSIVE reachable AS (
     MATCH (n:Person {name: 'Alice'}) RETURN n
@@ -3628,7 +3627,7 @@ RETURN count(*) AS total                // Aggregation
 
 Filtering conditions (applies to MATCH, WITH, RETURN):
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="WHERE predicate forms listed as clause fragments, not a query" -->
 ```cypher
 WHERE n.age > 25
 WHERE n.name = 'Alice' AND n.active = true
@@ -3726,7 +3725,7 @@ MATCH (n:Person) RETURN n.name UNION ALL MATCH (n:Company) RETURN n.name
 
 ### CASE Expression
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="CASE expression fragments, not a query" -->
 ```cypher
 CASE n.status
     WHEN 'active' THEN 'Active'
@@ -3743,7 +3742,7 @@ END
 
 ### Quantifiers
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="quantifier expression fragments, not a query" -->
 ```cypher
 ALL(x IN n.scores WHERE x > 50)       // All elements match
 ANY(x IN n.tags WHERE x = 'important') // At least one matches
@@ -3753,14 +3752,14 @@ NONE(x IN n.errors WHERE x IS NOT NULL) // No elements match
 
 ### REDUCE
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="REDUCE expression fragment, not a query" -->
 ```cypher
 REDUCE(total = 0, x IN n.scores | total + x) AS sum
 ```
 
 ### List Comprehension
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="list comprehension expression fragment, not a query" -->
 ```cypher
 [x IN range(1, 10) WHERE x % 2 = 0 | x * x] AS even_squares
 ```
@@ -5078,7 +5077,7 @@ This bound preserves exact-path top-k after buffered mutations without relying
 on a fixed over-fetch factor. ANN recall remains approximate. Fork scanners
 receive the requested distance metric explicitly, including on flat scans.
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.vector.query(label, property, query_vector, k [, filter] [, threshold] [, options])
 YIELD node, vid, distance, score, rerank_score
@@ -5139,7 +5138,7 @@ ORDER BY score DESC
 
 `similar_to()` is a unified similarity scoring expression that can be used directly in `RETURN`, `WHERE`, and `ORDER BY` clauses — no `CALL`/`YIELD` boilerplate required.
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 similar_to(source, query [, options]) → Float
 ```
@@ -5456,7 +5455,7 @@ Quantization defaults **on** (8-bit) for compactness; set `quantize: false` when
 
 ### `uni.sparse.query`
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.sparse.query(label, property, query, k [, filter] [, threshold] [, options])
 YIELD vid, score, rerank_score
@@ -5501,7 +5500,7 @@ The query is **MVCC- and L0-aware**: candidates retrieved from the index are exa
 
 ## Full-Text Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.fts.query(label, property, search_term, k [, filter] [, threshold] [, options])
 YIELD node, vid, score, rerank_score
@@ -6204,7 +6203,8 @@ CALL uni.plugin.declareFunction(
   'cypher', 'RETURN price * (1.0 - pct)')
 // A procedure (WRITE mode requires Capability::ProcedureWrites):
 CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')
-CALL uni.plugin.declareAggregate('myco.wmean', ...)
+CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')
+// (qname, init, update, finalize, return_type, arg_names_json)
 // 3.0.0: declareTrigger installs a REAL firing TriggerPlugin (was a no-op procedure).
 // Event filter: CREATE|UPDATE|DELETE [ON :Label | -[:Type]-] [WHEN pred] [ASYNC]; binds $vid/$label/$event_kind.
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',
@@ -6772,7 +6772,7 @@ CREATE RULE ruleName [PRIORITY n] AS
 
 Rules reference other rules using `IS`:
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="IS rule-reference forms listed as WHERE fragments, not a full rule" -->
 ```cypher
 // 1-arg form: single subject
 WHERE x IS reachable
@@ -10502,7 +10502,7 @@ All five loaders converge on `PluginRegistrar`; the execution layer is loader-ag
 | Reload | full | epoch-fenced | epoch-fenced | full | session-scope unregister |
 | Parity test | (reference) | `loaders/m6_cross_abi_parity.rs` | (same) | `loaders/m7_rhai_cross_loader_parity.rs` | `loaders/m8_pyo3_cross_loader_parity.rs` |
 
-> **Note:** Only the Rust path can author all 22 extension surfaces. As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 only; CM/Extism are IPC-batch, Rhai is row-mode.
+> **Note:** Only the Rust path can author all 22 extension surfaces. As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 and for Rhai scalars declared `vectorized` (Rhai's default is row mode); CM/Extism are IPC-batch.
 
 ## Loading a Plugin (Host API)
 
@@ -10697,7 +10697,7 @@ CALL uni.plugin.declareFunction(
   'myco.discount', '(price: float, pct: float) -> float',
   'cypher', 'RETURN price * (1.0 - pct)')
 CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')  // WRITE mode needs Capability::ProcedureWrites
-CALL uni.plugin.declareAggregate('myco.wmean', ...)
+CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')  // (qname, init, update, finalize, return_type, arg_names_json)
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',
   'CREATE (:AuditLog {vid: $vid})')        // (qname, event_filter, body[, deps_json])
 CALL uni.plugin.listDeclared()

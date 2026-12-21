@@ -10,9 +10,9 @@ separate). There is no bare-node form: to mark a node, derive an
 edge to a marker node, or yield the node from the rule and set the label in a
 follow-up Cypher write.
 
-### DERIVE in a rule body (inline mutation)
+### DERIVE in a rule body
 
-Replaces `YIELD` when a rule should write graph mutations rather than produce queryable derived facts:
+Replaces `YIELD` when a rule describes graph mutations rather than queryable derived facts. Defining such a rule writes nothing: its mutations are applied only when a `DERIVE <rule>` command (next section) names it.
 
 ```locy
 // Infer a new edge
@@ -24,16 +24,26 @@ DERIVE (a)-[:FRIEND]->(b)
 CREATE RULE merge_paths AS
 MATCH (a)-[r]->(b)
 DERIVE MERGE a, b
+
+// The commands that apply them
+DERIVE infer_friend
+DERIVE merge_paths
 ```
 
-These run during Phase 2 command dispatch, in program order, on the derived facts of the current state.
+The commands run during Phase 2 command dispatch, in program order, on the derived facts of the current state.
 
 ### DERIVE as a command
 
-Iterates over a named rule's facts in the current state, applies an optional WHERE filter, and executes the mutations:
+Iterates over a named rule's facts in the current state, applies an optional WHERE filter, and executes the mutations the rule's `DERIVE` clause describes:
 
 ```locy
-DERIVE risk_propagation WHERE threshold > 0.5
+CREATE RULE risk_propagation AS
+MATCH (a:Account)-[:TRANSFER]->(b:Account)
+WHERE a.fraud_score > 0.8
+DERIVE (b)-[:RISK_FROM]->(a)
+
+// Apply only the facts whose source scores above 0.9
+DERIVE risk_propagation WHERE a.fraud_score > 0.9
 ```
 
 Commands run in sequence, so every later command of the program — a `QUERY`,
@@ -142,7 +152,7 @@ ABDUCE NOT reachable WHERE a.name = 'Alice' RETURN b
 
 1. **Build derivation tree** via EXPLAIN to identify which facts contribute to the conclusion.
 2. **Extract candidate modifications** — for a negative goal, inspect graph evidence at every derivation level, including MATCH edges on rules with IS dependencies; for a positive goal, propose edge additions. Candidate edits still name concrete entities.
-3. **Validate each candidate**: savepoint → apply mutation → re-evaluate all strata → check if conclusion holds → rollback.
+3. **Validate each candidate**: savepoint → apply mutation → re-evaluate the strata the mutation can affect (the rest keep their facts) → check if conclusion holds → rollback.
 
 Each candidate is one edit — for `ABDUCE NOT`, one edge removed or one numeric
 property set to zero; for a positive `ABDUCE`, one edge added — and is

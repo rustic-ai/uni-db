@@ -8,11 +8,10 @@ Condensed syntax reference for the OpenCypher dialect supported by Uni DB.
 
 ### MATCH
 
-<!-- doctest: skip -->
 ```cypher
-MATCH (n:Label {prop: value})-[r:TYPE]->(m:Label)
-WHERE <predicate>
-RETURN <expr>
+MATCH (n:Person {name: 'Alice'})-[r:KNOWS]->(m:Person)
+WHERE m.age > 30
+RETURN m.name, r.since
 ```
 
 Finds subgraphs matching a pattern. Inline property filters `{prop: val}` are equivalent to WHERE.
@@ -70,7 +69,6 @@ RETURN a.name, paper_count
 
 ### WITH RECURSIVE
 
-<!-- doctest: skip -->
 ```cypher
 WITH RECURSIVE reachable AS (
     MATCH (n:Person {name: 'Alice'}) RETURN n
@@ -95,14 +93,14 @@ RETURN count(*) AS total                // Aggregation
 
 ### WHERE
 
-<!-- doctest: skip -->
 ```cypher
-WHERE n.age > 25 AND n.active = true
-WHERE n.name STARTS WITH 'A'           // also: CONTAINS, ENDS WITH
-WHERE n.name =~ '.*lice.*'             // Regex (Rust regex engine)
-WHERE n.name IN ['Alice', 'Bob']
-WHERE n.email IS NOT NULL
-WHERE EXISTS { MATCH (n)-[:KNOWS]->() }
+MATCH (n:Person) WHERE n.age > 25 AND n.active = true RETURN n
+MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n           // also: CONTAINS, ENDS WITH
+MATCH (n:Person) WHERE n.name =~ '.*lice.*' RETURN n             // Regex (Rust regex engine)
+MATCH (n:Person) WHERE n.name IN ['Alice', 'Bob'] RETURN n
+MATCH (n:Person) WHERE n.email IS NOT NULL RETURN n
+MATCH (n) WHERE n IS :Admin|Owner RETURN n                        // label test (one label or a disjunction)
+MATCH (n:Person) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n
 ```
 
 ### UNWIND
@@ -152,31 +150,52 @@ UNION ALL                               // Keeps duplicates
 MATCH (n:Company) RETURN n.name
 ```
 
+### Subqueries, FOREACH, Row Locks
+
+```cypher
+// CALL { } subquery (body may combine statements with UNION / UNION ALL)
+MATCH (p:Person)
+CALL { WITH p MATCH (p)-[:KNOWS]->(f) RETURN count(f) AS friends }
+RETURN p.name, friends
+
+// COUNT { } / COLLECT { } / EXISTS { } subquery expressions
+MATCH (p:Person)
+RETURN p.name,
+       COUNT { (p)-[:KNOWS]->() } AS degree,
+       COLLECT { MATCH (p)-[:KNOWS]->(f) RETURN f.name } AS friend_names
+
+// FOREACH: body holds update clauses only (CREATE, MERGE, SET, REMOVE, DELETE, nested FOREACH)
+MATCH (p:Person {name: 'Alice'})
+FOREACH (t IN ['a', 'b'] | CREATE (p)-[:TAGGED]->(:Tag {name: t}))
+
+// FOR UPDATE: per-key row locks on the matched nodes, held until commit (needs SSI; no-op otherwise)
+MATCH (c:Counter {id: 'x'}) FOR UPDATE
+SET c.n = c.n + 1
+```
+
 ---
 
 ## 2. Pattern Syntax
 
 ### Node Patterns
 
-<!-- doctest: skip -->
 ```cypher
-(n)                    // Any node, bound to variable n
-(n:Person)             // Node with label
-(n:Person:Employee)    // Multiple labels
-(n {name: 'Alice'})    // Property filter
-()                     // Anonymous node
+MATCH (n) RETURN *                    // Any node, bound to variable n
+MATCH (n:Person) RETURN *             // Node with label
+MATCH (n:Person:Employee) RETURN *    // Multiple labels
+MATCH (n {name: 'Alice'}) RETURN *    // Property filter
+MATCH () RETURN *                     // Anonymous node
 ```
 
 ### Edge Patterns
 
-<!-- doctest: skip -->
 ```cypher
--[r]->                 // Outgoing
-<-[r]-                 // Incoming
--[r]-                  // Undirected
--[r:KNOWS]->           // Typed
--[r:KNOWS|FRIEND_OF]-> -- Multiple types (OR)
--[r:KNOWS {since: 2020}]-> -- With properties
+MATCH (a)-[r]->(b) RETURN r                 // Outgoing
+MATCH (a)<-[r]-(b) RETURN r                 // Incoming
+MATCH (a)-[r]-(b) RETURN r                  // Undirected
+MATCH (a)-[r:KNOWS]->(b) RETURN r           // Typed
+MATCH (a)-[r:KNOWS|FRIEND_OF]->(b) RETURN r // Multiple types (OR)
+MATCH (a)-[r:KNOWS {since: 2020}]->(b) RETURN r // With properties
 ```
 
 ### Variable-Length Paths
@@ -212,6 +231,18 @@ When paths are genuinely needed:
   limit up to 8192 costs the same as `LIMIT 1`.
 - An unbounded `[*]` with no `LIMIT` and a path variable is unbounded work over
   a cyclic graph, and will hit `query_timeout` or `max_query_memory`.
+
+### Quantified Path Patterns
+
+A parenthesized pattern may carry a quantifier `+`, `*`, `{n}` or `{min,max}`:
+
+```cypher
+MATCH (a:Person {name: 'Alice'}) ((x)-[:KNOWS]->(y)){1,3} (b)
+WHERE b.age > 30
+RETURN b.name
+```
+
+A `WHERE` inside the parentheses (`((x)-[:KNOWS]->(y) WHERE y.age > 30){1,3}`) is not supported yet: the parser rejects it with an error rather than ignore the predicate. Filter in the enclosing `WHERE` instead, as above; note that this tests the end node `b` only, not every hop.
 
 ### Path Patterns
 
@@ -256,13 +287,12 @@ RETURN n{.name, .age, city: n.address.city} AS person_data
 
 ### CASE Expression
 
-<!-- doctest: skip -->
 ```cypher
 // Simple form
-CASE n.status WHEN 'active' THEN 'Active' WHEN 'inactive' THEN 'Inactive' ELSE 'Unknown' END
+MATCH (n:Person) RETURN CASE n.status WHEN 'active' THEN 'Active' WHEN 'inactive' THEN 'Inactive' ELSE 'Unknown' END AS label
 
 // Searched form
-CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END
+MATCH (n:Person) RETURN CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END AS label
 ```
 
 ### Quantifiers
@@ -271,9 +301,8 @@ CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END
 
 ### REDUCE
 
-<!-- doctest: skip -->
 ```cypher
-REDUCE(total = 0, x IN n.scores | total + x) AS sum
+MATCH (n) RETURN REDUCE(total = 0, x IN n.scores | total + x) AS sum
 ```
 
 ### Parameters
@@ -377,11 +406,10 @@ Non-aggregated columns in RETURN become implicit GROUP BY keys.
 
 ### Temporal Validity
 
-<!-- doctest: skip -->
 ```cypher
-WHERE uni.temporal.validAt(e, 'valid_from', 'valid_to', datetime($time))  // half-open interval
-WHERE e VALID_AT datetime('2024-06-15T12:00:00Z')                          // macro shorthand
-WHERE c VALID_AT(datetime($t), 'start_date', 'end_date')                   // custom props
+MATCH (e:Event) WHERE uni.temporal.validAt(e, 'valid_from', 'valid_to', datetime($time)) RETURN e  // half-open interval
+MATCH (e:Event) WHERE e VALID_AT datetime('2024-06-15T12:00:00Z') RETURN e                          // macro shorthand
+MATCH (e:Event) WHERE e VALID_AT(datetime($t), 'start_date', 'end_date') RETURN e                   // custom props
 ```
 
 ### BTIC Temporal Intervals
@@ -433,6 +461,7 @@ Options: `method` (`'rrf'`|`'weighted'`), `weights` (list), `k` (RRF constant, d
 
 ## 5. Window Functions
 
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 function(args) OVER ([PARTITION BY expr, ...] [ORDER BY expr [ASC|DESC], ...])
 ```
@@ -486,8 +515,11 @@ CREATE LABEL Person ( name STRING, age INTEGER, email STRING UNIQUE )
 ALTER LABEL Person ADD PROPERTY phone STRING
 ALTER LABEL Person DROP PROPERTY age
 ALTER LABEL Person RENAME PROPERTY name TO full_name
+ALTER LABEL Person SET DESCRIPTION 'A human user'
 DROP LABEL IF EXISTS Person
 ```
+
+Labels, edge types and properties take an optional `DESCRIPTION '...'` (`CREATE LABEL Person (name STRING DESCRIPTION 'Full name') DESCRIPTION 'A human user'`); `ALTER ... SET PROPERTY p DESCRIPTION '...'` / `DROP DESCRIPTION` change it.
 
 A property may carry a constant `DEFAULT` (`CREATE LABEL Item (qty INT DEFAULT 1)`), stored when an insert omits the property; an explicit `NULL` stays NULL and existing rows are not backfilled. `DROP LABEL` / `DROP EDGE TYPE` are refused while data carries them; the error names the count.
 
@@ -502,6 +534,7 @@ DROP EDGE TYPE IF EXISTS KNOWS
 ### Indexes
 
 ```cypher
+CREATE LABEL Document (title STRING, embedding VECTOR(384))   // a vector index needs a VECTOR(N) property
 CREATE INDEX idx_name FOR (p:Person) ON (p.name)
 CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding) OPTIONS { metric: 'cosine' }
 CREATE FULLTEXT INDEX idx_content FOR (a:Article) ON EACH [a.content]
@@ -550,7 +583,7 @@ Index `type` (here and in `SHOW INDEXES`): `SCALAR`, `VECTOR`, `FULLTEXT`, `INVE
 
 ### Vector Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.vector.query(label, property, query_vector, k [, filter] [, threshold] [, options])
 YIELD node, vid, distance, score, rerank_score
@@ -560,7 +593,7 @@ YIELD node, vid, distance, score, rerank_score
 
 ### Full-Text Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.fts.query(label, property, search_term, k [, filter] [, threshold] [, options])
 YIELD node, vid, score, rerank_score
@@ -570,7 +603,7 @@ BM25-based. `score` is `bm25 / (bm25 + fts_k)` (`options.fts_k`, default 1.0), i
 
 ### Hybrid Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, options])
 YIELD node, score, vector_score, fts_score, vid

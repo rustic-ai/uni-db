@@ -37,42 +37,30 @@ Query: "papers about attention mechanisms"
 
 ### Step 1: Define Vector Schema
 
-Add a `Vector` type property to your schema:
+Declare each vector property as `VECTOR(N)`, where `N` is the embedding width. A vector index can only be created on a declared `VECTOR(N)` property; on anything else `CREATE VECTOR INDEX` is refused.
 
-```json
-{
-  "properties": {
-    "Paper": {
-      "title": { "type": "String", "nullable": false },
-      "abstract": { "type": "String", "nullable": true },
-      "embedding": {
-        "type": "Vector",
-        "dimensions": 768
-      }
-    },
-    "Document": {
-      "title": { "type": "String", "nullable": false },
-      "content": { "type": "String", "nullable": true },
-      "embedding": {
-        "type": "Vector",
-        "dimensions": 384
-      }
-    },
-    "Product": {
-      "name": { "type": "String", "nullable": false },
-      "description": { "type": "String", "nullable": true },
-      "desc_embedding": {
-        "type": "Vector",
-        "dimensions": 384
-      },
-      "image_embedding": {
-        "type": "Vector",
-        "dimensions": 512
-      }
-    }
-  }
-}
+```cypher
+CREATE LABEL Paper (
+  title STRING NOT NULL,
+  abstract STRING,
+  embedding VECTOR(768)
+)
+
+CREATE LABEL Document (
+  title STRING NOT NULL,
+  content STRING,
+  embedding VECTOR(384)
+)
+
+CREATE LABEL Product (
+  name STRING NOT NULL,
+  description STRING,
+  desc_embedding VECTOR(384),
+  image_embedding VECTOR(512)
+)
 ```
+
+Run each statement separately. The schema builder does the same from code: `.label("Paper").property("title", DataType::String).vector("embedding", 768)` in Rust, or `.label("Paper").property("title", "string").vector("embedding", 768)` in Python.
 
 Declared dimensions are **enforced** (since 2.5.0): writing a vector of the wrong length into a declared `VECTOR(dim)` property fails with a `TypeError` naming the declared and actual lengths — on Cypher `CREATE`/`SET`, the bulk insert APIs, and auto-embed output (a model whose output width differs from the declared dimension errors, naming the embedding alias). Multi-vector `LIST<VECTOR(dim)>` columns enforce the dimension of every token vector. Previously such values were silently accepted and nulled at flush.
 
@@ -269,15 +257,15 @@ label).
 !!! note "`=~` is regex, `~=` is vector similarity"
     These are unrelated operators that look similar. `n.name =~ '(?i)john.*'` is a regex match (over the whole string). `n.embedding ~= $vec` is a vector similarity scan.
 
-### With Distance Threshold
+### With a Minimum Score Threshold
 
-Filter results by maximum distance:
+Keep only results whose score reaches a minimum:
 
 ```cypher
 CALL uni.vector.query('Paper', 'embedding', $query_vector, 100, NULL, 0.3)
-YIELD node, distance
-RETURN node.title, distance
-ORDER BY distance
+YIELD node, score
+RETURN node.title, score
+ORDER BY score DESC
 LIMIT 10
 ```
 
@@ -329,7 +317,7 @@ Combine both for maximum control:
 ```cypher
 CALL uni.vector.query(
   'Product',
-  'embedding',
+  'desc_embedding',
   $query_vector,
   100,
   'category = ''electronics'' AND price < 1000',  // Pre-filter
@@ -640,7 +628,7 @@ with open("papers.jsonl", "w") as f:
 The `uni.vector.query` procedure returns multiple values:
 
 ```cypher
-CALL uni.vector.query('Product', 'embedding', $vec, 10)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 10)
 YIELD node, vid, distance, score
 RETURN node.name, vid, distance, score
 ```
@@ -656,13 +644,13 @@ RETURN node.name, vid, distance, score
 
 ```cypher
 // Fast: Only loads IDs
-CALL uni.vector.query('Product', 'embedding', $vec, 1000)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 1000)
 YIELD vid, distance
 WHERE distance < 0.5
 RETURN vid
 
 // Slower: Loads all properties for 1000 nodes
-CALL uni.vector.query('Product', 'embedding', $vec, 1000)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 1000)
 YIELD node, distance
 WHERE distance < 0.5
 RETURN node
@@ -778,10 +766,13 @@ Late-interaction retrieval stores **many vectors per row** (one per token) and s
 
 ```cypher
 CREATE LABEL Document (
-    title  STRING,
-    tokens LIST<VECTOR(96)>
+    title     STRING,
+    embedding VECTOR(384),
+    tokens    LIST<VECTOR(96)>
 )
 ```
+
+`embedding` is the dense vector the re-rank example in step 3 uses for its first stage; `tokens` holds one 96-dimensional vector per token.
 
 **2. (Optional) Add a MUVERA index** for fast first-stage retrieval over the tokens:
 
@@ -792,9 +783,11 @@ OPTIONS { type: 'muvera', k_sim: 4, reps: 20, d_proj: 16 }
 
 **3. Query** — either re-rank a dense candidate set, or query the tokens directly:
 
+Every query token vector must have the declared width (96 here); a token of another width is refused with a dimension mismatch. `$query_tokens` is a list of 96-float lists and `$dense_q` a 384-float list.
+
 ```cypher
 // Direct multi-vector query: score is the exact MaxSim similarity
-CALL uni.vector.query('Document', 'tokens', [[0.1, 0.2], [0.3, 0.4]], 10)
+CALL uni.vector.query('Document', 'tokens', $query_tokens, 10)
 YIELD node, score
 RETURN node.title, score
 ORDER BY score DESC
@@ -802,7 +795,7 @@ ORDER BY score DESC
 // Or: dense first stage, then MaxSim re-rank
 CALL uni.vector.query('Document', 'embedding', $dense_q, 50, null, null,
   { reranker: 'maxsim', reranker_property: 'tokens',
-    maxsim_query: [[0.1, 0.2], [0.3, 0.4]] })
+    maxsim_query: $query_tokens })
 YIELD node, rerank_score
 RETURN node.title, rerank_score
 ORDER BY rerank_score DESC
@@ -906,7 +899,7 @@ RETURN node.title, distance
 ```cypher
 // Find documents similar to a natural language query
 WITH $query_embedding AS query_vec
-CALL uni.vector.query('Document', 'content_embedding', query_vec, 20)
+CALL uni.vector.query('Document', 'embedding', query_vec, 20)
 YIELD node AS doc, distance
 RETURN doc.title, doc.summary, distance
 ORDER BY distance
@@ -917,16 +910,17 @@ LIMIT 10
 
 ```cypher
 // Find products similar to what user viewed
+// (uses Product.desc_embedding VECTOR(384) from Step 1)
 MATCH (u:User {id: $user_id})-[:VIEWED]->(viewed:Product)
-WITH COLLECT(viewed.embedding) AS viewed_embeddings
+WITH u, COLLECT(viewed.desc_embedding) AS viewed_embeddings
 
-// Average the embeddings (simplified)
-WITH reduce(sum = [0.0]*384, e IN viewed_embeddings |
+// Average the embeddings (simplified); `u` is carried through every WITH
+WITH u, reduce(sum = [i IN range(0, 383) | 0.0], e IN viewed_embeddings |
   [i IN range(0, 383) | sum[i] + e[i]]) AS summed,
   size(viewed_embeddings) AS count
-WITH [x IN summed | x / count] AS avg_embedding
+WITH u, [x IN summed | x / count] AS avg_embedding
 
-CALL uni.vector.query('Product', 'embedding', avg_embedding, 20)
+CALL uni.vector.query('Product', 'desc_embedding', avg_embedding, 20)
 YIELD node AS product, distance
 WHERE NOT EXISTS((u)-[:VIEWED]->(product))  // Exclude already viewed
 RETURN product.name, product.price, distance
@@ -969,14 +963,14 @@ RETURN seed.title AS cluster_center, COLLECT(similar.title) AS cluster_members
 2. Use HNSW (higher recall) instead of IVF_PQ
 3. Check embedding model consistency (same model for indexing and querying)
 4. Verify dimensions match the schema
-5. (Rust) Increase HNSW `m` / `ef_construction` or IVF_PQ `partitions` / `sub_vectors`
+5. Increase HNSW `m` / `ef_construction` or IVF_PQ `partitions` / `sub_vectors` (Cypher `OPTIONS` or the schema builder, see [Index Tuning](#index-tuning)), or raise the query-time `nprobes` / `refine_factor` / `ef_search` options
 
 ### Slow Queries
 
 **Symptoms:** High latency on vector search
 
 **Solutions:**
-1. Reduce `k` or add a distance `threshold`
+1. Reduce `k` or add a minimum-score `threshold`
 2. Use IVF_PQ instead of HNSW for large datasets
 3. Pre-filter with `uni.vector.query(..., filter)` when possible
 4. Ensure a vector index exists (`SHOW INDEXES`)
@@ -987,8 +981,8 @@ RETURN seed.title AS cluster_center, COLLECT(similar.title) AS cluster_members
 
 **Solutions:**
 1. Switch to IVF_PQ (compressed vectors)
-2. (Rust) Reduce HNSW `m` / `ef_construction`
-3. (Rust) Reduce IVF_PQ `partitions` / `sub_vectors`
+2. Reduce HNSW `m` / `ef_construction`
+3. Reduce IVF_PQ `partitions` / `sub_vectors`
 4. Consider smaller embeddings or fewer indexed labels
 
 ---

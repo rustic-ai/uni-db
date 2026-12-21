@@ -2,7 +2,8 @@
 
 ## Rule Definition
 
-```cypher
+<!-- doc-check: skip reason="rule grammar notation, not a rule" -->
+```locy
 CREATE RULE rule_name [PRIORITY n] AS
 MATCH ...
 [WHERE ...]              // pre-aggregation filter
@@ -20,18 +21,30 @@ The first `WHERE` filters rows before aggregation. The second `WHERE` (after `FO
 
 ### Unary
 
-<!-- doctest: skip -->
-```cypher
+```locy
+CREATE RULE flagged AS
+MATCH (n:Account)
 WHERE n IS suspicious
+YIELD KEY n
+
+CREATE RULE cleared AS
+MATCH (n:Account)
 WHERE n IS NOT suspicious
+YIELD KEY n
 ```
 
 ### Binary/Tuple
 
-<!-- doctest: skip -->
-```cypher
+```locy
+CREATE RULE connected AS
+MATCH (a:Node), (b:Node)
 WHERE a IS reachable TO b
+YIELD KEY a, KEY b
+
+CREATE RULE controlled AS
+MATCH (x:Company), (y:Company)
 WHERE (x, y, c) IS control
+YIELD KEY x, KEY y, c
 ```
 
 Variables bind the referenced rule's columns in one order: its `KEY` columns, then its other
@@ -55,9 +68,11 @@ an integer column would match whichever integers happen to equal a node id.
 **`IS NOT`** runs after every positive condition, wherever it is written, so `NOT b IS blocked` may
 precede the reference that binds `b`:
 
-<!-- doctest: skip -->
-```cypher
-WHERE NOT b IS blocked, a IS link TO b    -- same as: a IS link TO b, NOT b IS blocked
+```locy
+CREATE RULE open_link AS
+MATCH (a:Node), (b:Node)
+WHERE NOT b IS blocked, a IS link TO b    // same as: a IS link TO b, NOT b IS blocked
+YIELD KEY a, KEY b
 ```
 
 Every variable on a `KEY` position of a negated reference must be bound somewhere in the body — by
@@ -71,8 +86,7 @@ A positive reference also exposes the referenced rule's *value* columns — the 
 subjects or target binds — by name, so a second rule can aggregate what a first one computed. `KEY`
 columns are never exposed by name: read a `KEY` by binding it to a variable of your own.
 
-<!-- doctest: skip -->
-```cypher
+```locy
 CREATE RULE stake AS
 MATCH (o:E)-[r:OWNS]->(e:E)
 FOLD pct = MAX(r.pct)
@@ -89,13 +103,18 @@ If two references in one clause expose the same name, exposing it is fine, but *
 bare name is a compile error, `AmbiguousRuleColumn` — nothing says which reference it means. Bind
 each value positionally to a name of its own instead:
 
-<!-- doctest: skip -->
-```cypher
--- AmbiguousRuleColumn: both r1 and r2 yield `score`
+```locy
+// AmbiguousRuleColumn: both r1 and r2 yield `score`
+CREATE RULE both AS
+MATCH (a:Node)
 WHERE a IS r1, a IS r2, score > 5
+YIELD KEY a
 
--- explicit
+// explicit
+CREATE RULE both AS
+MATCH (a:Node)
 WHERE (a, s1) IS r1, (a, s2) IS r2, s1 > 5
+YIELD KEY a, s1, s2
 ```
 
 (Before this rule the first reference in the `WHERE` silently won, so swapping two conditions
@@ -120,7 +139,7 @@ YIELD KEY a, KEY b, similar_to(b.embedding, a.embedding) AS PROB
 
 `similar_to()` supports metric-aware vector scoring (Cosine, L2, Dot Product), FTS scoring, and multi-source hybrid fusion. See the [Vector Search guide](../guides/vector-search.md#similar_to-expression-function) for full documentation.
 
-`PROB` can be written as `expr AS PROB`, `expr AS alias PROB`, or `expr PROB`. At most one output column per rule can be marked this way.
+`PROB` can be written as `expr AS PROB`, `expr AS alias PROB`, or `expr PROB`. The compiler also marks the output of an `MNOR`/`MPROD` fold, and a `YIELD` call to a model declared `OUTPUT PROB`, as the `PROB` column automatically. A rule has at most one `PROB` column (more is `MultipleProbColumns`).
 
 ### Probabilistic Aggregation with MNOR and MPROD
 
@@ -138,6 +157,8 @@ WHERE c IS failure_risk
 FOLD reliability = MPROD(1.0 - risk)
 YIELD KEY v, reliability
 ```
+
+Both rules are `PROB` rules through their folds. Because `vendor_reliability` reads `failure_risk`'s probability as `1.0 - risk` rather than as one product factor, it raises the `ProbabilityReadNotFactor` runtime warning.
 
 See [Probabilistic Logic](advanced/probabilistic-logic.md) for full documentation of MNOR and MPROD.
 
@@ -157,7 +178,7 @@ CREATE RULE at_risk AS
   YIELD KEY a, failure_likelihood(a.score) AS risk
 ```
 
-Register a Python callable (or Rust `NeuralClassifier` impl) under the model name in `LocyConfig.classifier_registry` before running. Calibrate against held-out labels with `CALIBRATE failure_likelihood ON MATCH (a:Asset) TARGET a.actually_failed METHOD platt_scaling`; validate the rule's output with `VALIDATE at_risk ON MATCH (a:Asset) TARGET a.actually_failed METRICS brier_score, auc`. `EXPLAIN` traces every classifier invocation with raw and calibrated probabilities, a confidence band, and the feature dict that produced the score.
+Register a Python callable (or Rust `NeuralClassifier` impl) under the model name in `LocyConfig.classifier_registry` before running. Calibrate against held-out labels with `CALIBRATE failure_likelihood ON MATCH (a:Asset) TARGET a.actually_failed METHOD platt_scaling`; validate the rule's output with `VALIDATE at_risk ON MATCH (a:Asset) TARGET a.actually_failed METRICS brier_score, auc`. `EXPLAIN` traces every classifier invocation with its model name, raw and calibrated probabilities, and a confidence band.
 
 See [Neural Predicates](advanced/neural-predicates.md) for the full reference (every FEATURES source, every calibration method, every warning).
 
@@ -184,9 +205,15 @@ than a filter that drops every row.
 
 ## DERIVE in Rules (Graph Mutation)
 
-Rules can use `DERIVE` instead of `YIELD` to directly write graph mutations:
+Rules can use `DERIVE` instead of `YIELD` to describe graph mutations. A `DERIVE` rule writes nothing by itself: its mutations are applied when a `DERIVE <rule> [WHERE ...]` command names it.
 
 ```locy
+// A rule other rules can reference
+CREATE RULE flagged AS
+MATCH (a:Account)
+WHERE a.fraud_score > 0.8
+YIELD KEY a
+
 // Infer a new edge from rule output
 CREATE RULE infer_risk AS
 MATCH (a:Account)-[:TRANSFER]->(b:Account)
@@ -198,9 +225,13 @@ CREATE RULE flag_accounts AS
 MATCH (a:Account), (m:Marker)
 WHERE a.fraud_score > 0.8
 DERIVE (a)-[:FLAGGED_AS]->(m)
+
+// The commands that write the edges
+DERIVE infer_risk
+DERIVE flag_accounts
 ```
 
-`DERIVE` rules run in Phase 2 (command dispatch) on converged derived facts. Use `YIELD` when you want to produce queryable derived facts; use `DERIVE` when you want to write mutations back to the graph.
+`DERIVE` commands run in Phase 2 (command dispatch), in program order, on converged derived facts. Use `YIELD` when you want to produce queryable derived facts; use a `DERIVE` rule plus a `DERIVE` command when you want to write mutations back to the graph.
 
 ## Derivation Commands
 

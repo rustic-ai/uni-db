@@ -81,8 +81,8 @@ flowchart TB
     C["3. On tx.commit():<br/>acquire writer lock (flush_lock)"]
     D["4. OCC validate under flush_lock:<br/>read-write or write-write conflict?"]
     E["5a. Conflict → ABORT<br/>(SerializationConflict /<br/>ConstraintConflict)"]
-    F["5b. No conflict → merge private<br/>buffer into shared storage"]
-    G["6. Append to WAL (durability)"]
+    F["5b. No conflict → append to WAL<br/>and flush it (the commit point)"]
+    G["6. Merge private buffer<br/>into shared L0"]
     H["7. Release writer lock,<br/>return CommitResult"]
     R["Caller retries via<br/>transact_with_retry"]
 
@@ -91,7 +91,7 @@ flowchart TB
     D -->|clean| F --> G --> H
 ```
 
-The commit (including the `flush_lock` acquisition and validation) is bounded by `UniConfig.commit_timeout` (default 5s); exceeding it returns `UniError::CommitTimeout`. Pure CRDT-mergeable property writes are excluded from the write-set (the CRDT carve-out), so they never cause a spurious conflict.
+`UniConfig.commit_timeout` (default 5s) bounds only the wait for `flush_lock`, that is, contention with another commit in progress; exceeding it returns `UniError::CommitTimeout` and the transaction stays active, so `commit()` can be retried. Once the lock is held, validation, the WAL flush and the L0 merge run to completion without a time bound, so a commit that is already durable is never reported as timed out. Pure CRDT-mergeable property writes are excluded from the write-set (the CRDT carve-out), so they never cause a spurious conflict.
 
 ### Why Optimistic Concurrency?
 
@@ -110,7 +110,7 @@ Transactions within one database handle are validated as above. Across handles, 
 
 ### Handling Conflicts: Abort and Retry
 
-With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, and `CommitTimeout`):
+With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, and `LockTimeout`):
 
 ```rust
 // Retries the whole transaction body on a retriable conflict.
@@ -428,6 +428,10 @@ transaction once the writer is built.
 ### Write Optimization
 
 ```rust
+// The label must be declared: bulk_insert_vertices on an undeclared
+// label returns LabelNotFound.
+db.schema().label("Item").property("name", DataType::String).apply().await?;
+
 // Good: Batch many writes into one transaction
 let tx = session.tx().await?;
 let props: Vec<HashMap<String, Value>> = items.iter().map(to_props).collect();

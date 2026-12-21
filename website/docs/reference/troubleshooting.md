@@ -15,7 +15,7 @@ uni query "CALL uni.schema.labels() YIELD label RETURN label" --path ./storage
 uni query "SHOW STATISTICS" --path ./storage
 
 # View recent logs
-RUST_LOG=uni_db=debug uni query "RETURN 1" --path ./storage 2>&1 | tail -50
+RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug uni query "RETURN 1" --path ./storage 2>&1 | tail -50
 ```
 
 ---
@@ -69,10 +69,7 @@ error: unknown feature 'avx2'
 
 **Solution:**
 ```bash
-# Build without SIMD optimizations
-cargo build --release --no-default-features
-
-# Or specify target CPU
+# Specify the target CPU
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
@@ -154,23 +151,23 @@ Error: Parse error at line 1, column 15: unexpected token
 **Common Causes:**
 
 1. **Missing quotes around strings:**
-   <!-- doctest: skip -->
+   <!-- doc-check: skip reason="deliberate wrong-way example: the first line is the syntax error being explained" -->
    ```cypher
    // Wrong
-   WHERE p.title = My Paper
+   MATCH (p:Paper) WHERE p.title = My Paper RETURN p
 
    // Correct
-   WHERE p.title = 'My Paper'
+   MATCH (p:Paper) WHERE p.title = 'My Paper' RETURN p
    ```
 
 2. **Wrong comparison operator:**
-   <!-- doctest: skip -->
+   <!-- doc-check: skip reason="deliberate wrong-way example: the first line is the syntax error being explained" -->
    ```cypher
    // Wrong (SQL style)
-   WHERE p.year == 2023
+   MATCH (p:Paper) WHERE p.year == 2023 RETURN p
 
    // Correct (Cypher style)
-   WHERE p.year = 2023
+   MATCH (p:Paper) WHERE p.year = 2023 RETURN p
    ```
 
 3. **Missing relationship direction:**
@@ -186,7 +183,7 @@ Error: Parse error at line 1, column 15: unexpected token
 
 **Symptom:**
 ```
-Error: Unknown label 'Paper'
+Label 'Paper' not found in schema
 ```
 
 **Solution:**
@@ -200,7 +197,7 @@ uni query "CALL uni.schema.labels() YIELD label RETURN label" --path ./storage
 
 **Symptom:**
 ```
-Error: Unknown property 'year' for label 'Paper'
+Property 'year' not found on node with label 'Paper'
 ```
 
 **Solution:**
@@ -216,7 +213,7 @@ uni query "ALTER LABEL Paper ADD PROPERTY year INT32" --path ./storage
 
 **Symptom:**
 ```
-Error: Query timeout after 300 seconds
+Operation timed out after 30000ms
 ```
 
 **Solutions:**
@@ -236,7 +233,10 @@ Error: Query timeout after 300 seconds
    ```
 
 3. **Increase timeout:**
+   The default `query_timeout` is 30 seconds.
+
    ```rust
+   use std::time::Duration;
    use uni_db::UniConfig;
 
    let mut config = UniConfig::default();
@@ -321,7 +321,12 @@ Error: Query execution failed: Out of memory
    # or
    uni query "CALL uni.schema.indexes()" --path ./storage
    ```
-   If you need a different **distance metric**, recreate the index via Rust/Python APIs (Cypher DDL uses cosine today).
+   If you need a different **distance metric**, drop and recreate the index with `OPTIONS { metric: ... }` (`cosine` is the default; `l2`, `dot`, `l1`, `hamming` and `jaccard` are also accepted), or through the Rust/Python schema builders:
+   ```cypher
+   DROP INDEX paper_embeddings
+   CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding
+   OPTIONS { type: 'hnsw_sq', metric: 'l2' }
+   ```
 
 #### Index Not Being Used
 
@@ -335,38 +340,40 @@ uni query "EXPLAIN MATCH (p:Paper) WHERE p.year > 2020 RETURN p" --path ./storag
 **Common Causes:**
 
 1. **Function on indexed column:**
-   <!-- doctest: skip -->
    ```cypher
    // Index NOT used (function applied to column)
-   WHERE LOWER(p.venue) = 'neurips'
+   MATCH (p:Paper) WHERE LOWER(p.venue) = 'neurips' RETURN p
 
    // Index used
-   WHERE p.venue = 'NeurIPS'
+   MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
    ```
 
 2. **OR conditions:**
-   <!-- doctest: skip -->
    ```cypher
    // May not use index efficiently
-   WHERE p.year > 2020 OR p.venue = 'NeurIPS'
+   MATCH (p:Paper) WHERE p.year > 2020 OR p.venue = 'NeurIPS' RETURN p
 
-   // Better: split into UNION (if supported)
+   // Alternative: one branch per condition, combined with UNION
+   MATCH (p:Paper) WHERE p.year > 2020 RETURN p
+   UNION
+   MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
    ```
 
 3. **Leading wildcard:**
-   <!-- doctest: skip -->
    ```cypher
    // Cannot use index
-   WHERE p.title CONTAINS 'attention'
+   MATCH (p:Paper) WHERE p.title CONTAINS 'attention' RETURN p
 
    // Can use full-text index (if available)
+   CALL uni.fts.query('Paper', 'title', 'attention', 10)
+   YIELD node, score
+   RETURN node.title, score
    ```
 
 4. **Low selectivity:**
-   <!-- doctest: skip -->
    ```cypher
    // If 80% of data matches, full scan may be faster
-   WHERE p.year > 2000
+   MATCH (p:Paper) WHERE p.year > 2000 RETURN p
    ```
 
 #### `CREATE INDEX` Is Refused
@@ -390,6 +397,9 @@ Error: Failed to build vector index: out of memory
 
 1. **Use IVF_PQ or Flat instead of HNSW:**
    ```cypher
+   // The indexed property is declared as VECTOR(N)
+   CREATE LABEL Paper (title STRING, embedding VECTOR(768))
+
    CREATE VECTOR INDEX paper_embeddings
    FOR (p:Paper) ON p.embedding
    OPTIONS { type: 'ivf_pq' }  // Less memory
@@ -539,6 +549,7 @@ target.
 
 2. **Flush L0 more frequently:**
    ```rust
+   use std::time::Duration;
    use uni_db::UniConfig;
 
    let mut config = UniConfig::default();
@@ -595,14 +606,16 @@ target.
 ### Enable Verbose Logging
 
 ```bash
-# All Uni logs at debug level
-RUST_LOG=uni_db=debug uni query "..." --path ./storage
+# Uni logs at debug level. Events are emitted under each crate's module
+# path: uni_db (API), uni_store (storage), uni_query (planner/executor),
+# uni_locy (Locy compiler)
+RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug uni query "..." --path ./storage
 
 # Specific module
-RUST_LOG=uni_db::storage=trace,uni_db::query=debug uni query "..."
+RUST_LOG=uni_store::storage=trace,uni_query=debug uni query "..."
 
 # Include Lance logs
-RUST_LOG=uni_db=debug,lance=info uni query "..."
+RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug,lance=info uni query "..."
 ```
 
 ### Query Profiling
@@ -632,7 +645,7 @@ cat <db>/catalog/schema.json | jq .
 
 ```bash
 # Run with verbose logging
-RUST_LOG=uni_db=debug uni query "..."
+RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug uni query "..."
 
 # Use heaptrack (Linux)
 heaptrack uni query "..."
@@ -653,13 +666,13 @@ heaptrack_gui heaptrack.uni.*.gz
 
 When reporting issues, include:
 
-1. **Uni version:** `uni --version`
+1. **Uni version:** the `uni-db` entry of your `Cargo.lock` (`cargo tree -p uni-db --depth 0`), or for Python `python -c "import importlib.metadata as m; print(m.version('uni-db'))"`
 2. **Rust version:** `rustc --version`
 3. **OS and version**
 4. **Minimal reproduction steps**
 5. **Error messages (full output)**
 6. **Query plan** (if query-related): `EXPLAIN ...`
-7. **Storage stats**: `uni stats --path ./storage`
+7. **Storage stats**: `uni query "SHOW STATISTICS" --path ./storage`
 
 ---
 

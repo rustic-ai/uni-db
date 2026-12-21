@@ -158,17 +158,17 @@ println!("{}", uid.to_multibase()); // b followed by 52 base32 characters
 
 ### VID Lookup by UniId
 
-```cypher
-MATCH (p:Paper)
-WHERE p._uid = $uid
-RETURN p
-```
+The UID index (`indexes/uni_id_to_vid/{label}/index.lance`, a separate Lance
+dataset per declared label) maps a UniId to its VID. It is used internally, for
+example by fork diff and promote to find a fork row's counterpart on primary:
 
-Resolution path:
-1. Query UID index (separate Lance dataset)
-2. Get VID from index
-3. Load visible vertex data using VID. On primary, verify candidates against
-   primary visibility: the UID index also contains fork entries.
+1. Query the UID index for the UniId
+2. Get a candidate VID from the index
+3. Verify the candidate against primary visibility before using it: the UID
+   index also contains fork entries.
+
+The Cypher query planner does not consult the UID index: a predicate on `_uid`
+in a `WHERE` clause is not turned into an index lookup.
 
 ---
 
@@ -200,7 +200,7 @@ IDs are allocated internally by the `IdAllocator`. This is an internal component
 
 **Allocation Properties:**
 - Object-store backed for durability (S3, GCS, local filesystem)
-- Batch allocation for performance (configurable batch size)
+- Batch allocation for performance (IDs are reserved 1000 at a time; not configurable)
 - Manifest-based persistence for recovery
 - One database-wide counter for VIDs and one for EIDs, shared by all labels and edge types
 - Never reuses IDs (even after deletes)

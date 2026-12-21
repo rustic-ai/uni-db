@@ -116,7 +116,17 @@ the procedures refuse it with an error naming the alias.
 === "Rust"
 
     ```rust
+    use uni_db::Uni;
     use uni_db::xervo::{ExtractOptions, NlpInput};
+
+    // Inside an async fn returning anyhow::Result<()>.
+    const CATALOG: &str = r#"[{"alias": "nlp/default", "task": "nlp", "provider_id": "local/onnx",
+                               "model_id": "dragonscale-ai/kniv-v7-xlarge-u-en",
+                               "options": {"variant": "int8,fp16"}}]"#;
+    let db = Uni::temporary()
+        .xervo_catalog(uni_db::xervo_catalog_from_str(CATALOG)?)
+        .build()
+        .await?;
 
     let facts = db
         .xervo()
@@ -334,19 +344,37 @@ them is the next step.
 Resolution decides which extracted mention names which existing node. Here
 it is a Locy program, so the matching policy is a few rules you can read,
 version and explain, rather than code. It works on `:Mention` nodes whose
-name is embedded on write, however they were made: the claims above, or
-every entity in a chunk:
+name is embedded on write, however they were made.
+
+The schema declares both embeddings and auto-embeds the name on write.
+`embed/names` stands for an embedding alias you add to the Xervo catalog;
+`VECTOR(384)` must match that model's output width:
 
 ```cypher
-// Schema: :Mention {text, type, embedding} and :Entity {name, type, embedding},
-// each embedding index auto-embedding the name ('text' / 'name').
+CREATE LABEL Entity (name STRING, type STRING, embedding VECTOR(384))
+CREATE LABEL Mention (text STRING, type STRING, doc STRING, turn INT, start INT,
+                      embedding VECTOR(384))
+CREATE LABEL Document (id STRING, text STRING)
+CREATE LABEL Chunk (text STRING)
+
+CREATE VECTOR INDEX entity_name FOR (e:Entity) ON (e.embedding)
+OPTIONS {metric: 'cosine', embedding: {alias: 'embed/names', source: ['name']}}
+
+CREATE VECTOR INDEX mention_text FOR (m:Mention) ON (m.embedding)
+OPTIONS {metric: 'cosine', embedding: {alias: 'embed/names', source: ['text']}}
+```
+
+Mentions can then come from the claims above, or from every entity in a chunk:
+
+```cypher
 MATCH (c:Chunk)
 CALL uni.nlp.entities(c.text, {entity_types: ['person', 'organization']})
 YIELD text, entity_type
 CREATE (c)-[:MENTIONS]->(:Mention {text: text, type: entity_type})
 ```
 
-Then run the program in a transaction:
+Then run the program in a transaction. The Python snippets below read it from
+`resolve.locy`, so save it there:
 
 ```locy
 // One clause per signal that mention m names entity e, each with a weight.
@@ -410,6 +438,9 @@ CREATE (m)-[:REFERS_TO]->(e)
 ```
 
 ```python
+RESOLVE = open("resolve.locy").read()  # the resolution program above
+
+session = db.session()
 with session.tx() as tx:
     tx.locy(RESOLVE)
     tx.commit()
@@ -491,6 +522,9 @@ committed: the program is idempotent, so running it on a schedule or after a
 batch of documents links whatever is new.
 
 ```python
+RESOLVE = open("resolve.locy").read()  # the resolution program above
+
+session = db.session()
 with session.tx() as tx:
     tx.locy(RESOLVE)
     tx.commit()

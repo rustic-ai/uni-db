@@ -43,8 +43,8 @@ class Person(UniNode):
     # Fulltext searchable
     bio: str | None = Field(default=None, index="fulltext")
 
-    # Vector for embeddings
-    embedding: Vector[768] = Field(metric="cosine")
+    # Vector for embeddings (optional, so a Person can be created without one)
+    embedding: Vector[768] | None = Field(default=None, metric="cosine")
 
     # Relationships (covered below)
     friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
@@ -72,6 +72,9 @@ class FriendshipEdge(UniEdge):
 Declare relationships using `Relationship()`:
 
 ```python
+class Company(UniNode):
+    name: str
+
 class Person(UniNode):
     # Outgoing: Person -[:FOLLOWS]-> Person
     following: list["Person"] = Relationship("FOLLOWS", direction="outgoing")
@@ -212,9 +215,9 @@ sorted_people = (
 )
 
 # Descending order
-newest_first = (
+oldest_first = (
     session.query(Person)
-    .order_by(Person.created_at, descending=True)
+    .order_by(Person.age, descending=True)
     .all()
 )
 
@@ -249,7 +252,8 @@ updated_count = (
 ### Vector, Sparse & Hybrid Search
 
 The query builder wraps uni's retrieval procedures, so you stay in typed, model-bound code instead
-of hand-writing Cypher.
+of hand-writing Cypher. These examples use the `Document` model defined under
+[Working with Vectors](#working-with-vectors).
 
 ```python
 # Dense vector search
@@ -318,9 +322,12 @@ session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020, "strength": 0.9})
 # Create edge with edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.8)
 session.create_edge(alice, "FRIEND_OF", charlie, friendship)
-
-session.commit()
 ```
+
+`session.create_edge` commits at once, in a transaction of its own; it does not wait for
+`session.commit()`. Both endpoints must already be saved (have a `vid`). To create several
+edges, or nodes and edges, atomically, use `tx.create_edge` inside a
+[transaction](#transactions).
 
 ## Raw Cypher
 

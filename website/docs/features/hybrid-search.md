@@ -12,6 +12,8 @@ Uni provides hybrid search that combines vector similarity and full-text search 
 
 ## Example
 
+These examples assume the `Document` label and the two indexes from [Prerequisites](#prerequisites).
+
 === "Cypher"
     ```cypher
     // Hybrid search with auto-embedding
@@ -72,10 +74,10 @@ Uni provides hybrid search that combines vector similarity and full-text search 
 
 ## Procedure Signature
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, options])
-YIELD vid, score, node [, vector_score] [, fts_score] [, sparse_score] [, distance]
+YIELD vid, score, node [, rerank_score] [, vector_score] [, fts_score] [, sparse_score] [, distance]
 ```
 
 Arguments are positional. `k` is the fifth, so `query_vector` cannot be dropped to reach it —
@@ -327,7 +329,7 @@ CALL uni.vector.query(
     {
         reranker: 'maxsim',
         reranker_property: 'tokens',               // the LIST<VECTOR> property to score
-        maxsim_query: [[0.1, 0.2], [0.3, 0.4]],    // per-token query embeddings
+        maxsim_query: $query_tokens,               // per-token query vectors, each as wide as the tokens' VECTOR(dim)
         maxsim_metric: 'cosine'                    // optional; default 'cosine'
     }
 )
@@ -364,7 +366,12 @@ Hybrid search requires both:
 1. A **vector index** with embedding configuration (`alias` names a model in the Uni-Xervo catalog)
 2. A **fulltext index** on the text property
 
+Both indexes need the label declared first, and the vector index needs its property declared as `VECTOR(N)`, with `N` equal to the embedding model's output width (384 here):
+
 ```cypher
+// Declare the label and its properties
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
+
 // Vector index with auto-embed
 CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
 OPTIONS {

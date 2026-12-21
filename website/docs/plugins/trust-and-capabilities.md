@@ -172,8 +172,9 @@ Two classes of capability are deliberately unreachable through the `grants` list
 - **Internal / first-party** capabilities (`Auth`, `Authz`, `Cdc`, `Catalog`,
   `PluginDeclare`) are never granted to a guest; only host code constructs them.
 
-Grant names are case- and separator-insensitive: `HostQuery` and `host-query`
-resolve identically. The strict load path (Rhai) raises on an unknown, quota, or
+Grant names are case-insensitive and accept the PascalCase variant name or the
+kebab-case tag: `HostQuery` and `host-query` resolve identically. Only `-` is
+folded, so `host_query` is an unknown name. The strict load path (Rhai) raises on an unknown, quota, or
 internal name; the lenient paths (the WASM and Extism methods, the Python
 source-string loader `load_python_plugin`, the decorator surface, and the CLI)
 drop it. Adding a new `Capability` variant is caught by
@@ -231,16 +232,21 @@ mechanism that keeps this surface from drifting.
 
 ## Quotas
 
-Per-call resource limits are applied at load:
+Per-call resource limits enforced today:
 
 | Limit | Bounds |
 | --- | --- |
 | `FuelPerCall` | Maximum fuel / operations consumed per call |
 | `MemoryBytes` | Maximum linear memory per instance |
+| `GraphComputeWork` | Maximum GraphCompute kernel work per algorithm call |
+| `GraphComputeArenaBytes` | Maximum GraphCompute handle-arena bytes per algorithm call |
+| `WallClockMillisPerCall` | GraphCompute deadline per call, and the ceiling on host HTTP request timeouts |
 
-The Rhai engine enforces these from the granted quota capabilities; the WASM
-Component Model and Extism loaders take the equivalent fuel/memory limits from
-their manifest fields. There is intentionally **no global `PluginConfig`**
+The Rhai engine enforces `FuelPerCall` / `MemoryBytes` from the granted quota
+capabilities; the WASM Component Model and Extism loaders take the equivalent
+fuel/memory limits from their manifest fields. The GraphCompute and wall-clock
+limits are read from the plugin's effective capabilities. `ConcurrentInstances`,
+`TotalMemoryBytes` and `MaxResultRows` are recognized but not yet enforced. There is intentionally **no global `PluginConfig`**
 struct — per-load grants and limits are the only knobs.
 
 ## Scope note

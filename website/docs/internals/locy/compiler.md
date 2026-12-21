@@ -6,12 +6,15 @@ The compiler transforms Locy AST into an executable, validated, stratified progr
 
 ## Main Stages
 
-1. Module context resolution.
-2. Rule grouping and dependency graph construction.
-3. Type and schema checks.
-4. Wardedness and safety checks.
-5. Stratification and topological ordering.
-6. Command validation and binding checks.
+Stages run in this order (`compile_with_context`, `crates/uni-locy/src/compiler/mod.rs`):
+
+1. Model declaration compilation.
+2. Module context resolution.
+3. Rule grouping and dependency graph construction.
+4. Stratification and topological ordering.
+5. Wardedness and safety checks.
+6. Type and schema checks.
+7. Strata assembly in topological order, then command validation and binding checks.
 
 ## Key Guarantees
 

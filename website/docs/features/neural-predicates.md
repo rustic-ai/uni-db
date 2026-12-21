@@ -6,14 +6,14 @@ Locy can invoke neural classifiers inline as part of a rule body. Declare a mode
 
 - **`CREATE MODEL`** statement that registers a model alias inside a Locy program. Models declare their `INPUT` binding, their `FEATURES` expressions, their `OUTPUT` type (e.g. `PROB risk`), and the provider hint (`USING xervo('alias')`).
 - **Four feature sources** that can be mixed inside one `CREATE MODEL`:
-    - **Property features** — `s.country`, `e.weight`, any Cypher property access.
-    - **Embedding similarity** — `similar_to(s.profile, $query)` and `semantic_match(s, $query)`.
+    - **Property features** — `s.country`, `e.weight`: a property of a bound variable.
+    - **Embedding similarity** — `similar_to(s.profile, other.profile)` and `semantic_match(s.profile, 'query text')`.
     - **Path-context features** — `FEATURES (subject, column) FROM source_rule` pulls a column from a prior rule's derivation, keyed by `subject`.
-    - **Graph-structural features** — `degree_centrality(n)`, `pagerank_score(n)`, `closeness_centrality(n)`, `betweenness_centrality(n)`, `eigenvector_centrality(n)`, `harmonic_centrality(n)`, `katz_centrality(n)`, `avg_neighbor(n, 'prop')`, `max_neighbor(n, 'prop')`, `sum_neighbor(n, 'prop')`.
-- **`CALIBRATE model ON MATCH pattern TARGET expr METHOD method [HOLDOUT n]`** — fit a calibrator (`platt_scaling`, `isotonic_regression`, `temperature_scaling`, `beta_calibration`, `dirichlet`, `conformal`) against ground-truth labels. Returns `CalibrationResult` with `raw_brier` / `raw_ece` / `calibrated_brier` / `calibrated_ece` so you can show the calibration delta, and `holdout_size`, the number of samples held out.
+    - **Graph-structural features** — `degree_centrality(n)`, `pagerank_score(n)`, `closeness_centrality(n)`, `betweenness_centrality(n)`, `eigenvector_centrality(n)`, `harmonic_centrality(n)`, `katz_centrality(n)`, and the one-hop neighbor aggregates `avg_neighbor(n, 'REL_TYPE', 'prop' [, direction])`, `max_neighbor(...)`, `sum_neighbor(...)`, where `direction` is `'OUTGOING'` (the default), `'INCOMING'` or `'BOTH'`.
+- **`CALIBRATE model ON MATCH pattern TARGET expr METHOD method [HOLDOUT fraction]`** — fit a calibrator (`platt_scaling`, `isotonic_regression`, `temperature_scaling`, `beta_calibration`, `dirichlet`, `conformal`) against ground-truth labels. `HOLDOUT` is the fraction of rows held out for scoring (default `0.2`). Returns `CalibrationResult` with `raw_brier` / `raw_ece` / `calibrated_brier` / `calibrated_ece` so you can show the calibration delta, and `holdout_size`, the number of samples held out.
 - **`VALIDATE rule ON MATCH pattern TARGET expr METRICS metric, ...`** — score a rule's predictions against ground-truth labels (`brier_score`, `log_loss`, `ece`, `debiased_ece`, `accuracy`, `auc`). Returns `ValidationResult` with per-metric values.
-- **`EXPLAIN` with neural provenance** — every derivation that crossed a classifier carries a `NeuralProvenance` record with `model_name`, `raw_probability`, `calibrated_probability`, `confidence_band`, and `ConfidenceSource` so an auditor can reproduce the score.
-- **Three semirings** — `AddMultProb` (the default; noisy-OR / product), `MaxMinProb` (Viterbi-style fuzzy truth), `TopKProofs(k)` (each fact's `k` most probable proofs, evaluated exactly). Pick per-call via `LocyConfig`.
+- **`EXPLAIN` with neural provenance** — every derivation that crossed a classifier carries a `NeuralProvenance` record with `model_name`, `raw_probability`, `calibrated_probability` and `confidence_band`; a band carries `lower`, `upper` and a `ConfidenceSource` (`Conformal`, `EnsembleVariance` or `Credal`) naming what produced it.
+- **Four semirings** — `AddMultProb` (the default; noisy-OR / product), `MaxMinProb` (Viterbi-style fuzzy truth), `BddExact` (exact weighted model counting over each group), `TopKProofs(k)` (each fact's `k` most probable proofs, evaluated exactly). Pick per-call via `LocyConfig`.
 
 ## Minimal Example
 
@@ -25,13 +25,18 @@ A model that scores assets for failure likelihood, invoked inside a rule:
 
     db = uni_db.Uni.temporary()
     (db.schema()
-        .label("Asset").property("score", "float")
+        .label("Asset").property("score", "float").property("failed", "float")
         .apply())
 
     session = db.session()
     tx = session.tx()
-    tx.execute("CREATE (:Asset {score: 0.1})")
-    tx.execute("CREATE (:Asset {score: 0.7})")
+    # score is the model's input; failed (0.0 or 1.0) is the observed outcome,
+    # used by CALIBRATE and VALIDATE below.
+    tx.execute("""
+        UNWIND [[0.1, 0.0], [0.2, 0.0], [0.3, 0.0], [0.4, 1.0], [0.5, 0.0],
+                [0.6, 1.0], [0.7, 1.0], [0.8, 0.0], [0.9, 1.0], [0.95, 1.0]] AS r
+        CREATE (:Asset {score: r[0], failed: r[1]})
+    """)
     tx.commit()
 
     def failure_likelihood(rows):
@@ -68,12 +73,19 @@ A model that scores assets for failure likelihood, invoked inside a rule:
 
     let db = Uni::temporary().build().await?;
     db.schema()
-        .label("Asset").property("score", uni_db::DataType::Float64)
+        .label("Asset")
+        .property("score", uni_db::DataType::Float64)
+        .property("failed", uni_db::DataType::Float64)
         .apply().await?;
     let session = db.session();
     let tx = session.tx().await?;
-    tx.execute("CREATE (:Asset {score: 0.1})").await?;
-    tx.execute("CREATE (:Asset {score: 0.7})").await?;
+    // score is the model's input; failed (0.0 or 1.0) is the observed outcome,
+    // used by CALIBRATE and VALIDATE below.
+    tx.execute(
+        "UNWIND [[0.1, 0.0], [0.2, 0.0], [0.3, 0.0], [0.4, 1.0], [0.5, 0.0],
+                 [0.6, 1.0], [0.7, 1.0], [0.8, 0.0], [0.9, 1.0], [0.95, 1.0]] AS r
+         CREATE (:Asset {score: r[0], failed: r[1]})",
+    ).await?;
     tx.commit().await?;
 
     // Any NeuralClassifier impl works — MockClassifier here for brevity.
@@ -112,7 +124,7 @@ Two things worth knowing up front:
 
 ## Calibrate, Validate, Explain
 
-After registering and running a model, calibrate it against ground-truth labels, validate the rule's predictions, and inspect the audit trail. Append the commands to the program; here `a.failed` holds the observed outcome (0.0 or 1.0):
+After registering and running a model, calibrate it against ground-truth labels, validate the rule's predictions, and inspect the audit trail. Append the commands to the program; `a.failed` is the observed outcome (0.0 or 1.0) the example above stores:
 
 ```text
 CALIBRATE failure_likelihood ON MATCH (a:Asset) TARGET a.failed METHOD platt_scaling HOLDOUT 0.2

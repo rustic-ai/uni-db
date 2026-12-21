@@ -27,7 +27,7 @@ The workaround is stitching together four or five systems — a graph database, 
 Uni is organized around five cognitive capabilities that intelligent systems need:
 
 1. **Structured Memory** — a typed property graph for entities and relationships (OpenCypher + 40+ graph algorithms)
-2. **Associative Recall** — hybrid retrieval that fuses semantic and lexical search (8 ANN index algorithms with RaBitQ/SQ/PQ quantization + BM25 full-text + `uni.search` fusion)
+2. **Associative Recall** — hybrid retrieval that fuses semantic and lexical search (8 ANN index algorithms with RaBitQ/SQ/PQ quantization, plus MUVERA for multi-vector columns + BM25 full-text + `uni.search` fusion)
 3. **Domain Physics** — declarative rules that encode how a domain actually works (Locy recursive rules with stratified negation)
 4. **Mental Simulation** — hypothetical reasoning that explores consequences before committing (ASSUME … THEN in a rollback boundary)
 5. **Explainable Decisions** — proof traces and abductive reasoning that show *why* and *what would need to change* (EXPLAIN RULE + ABDUCE)
@@ -52,6 +52,18 @@ CREATE RULE reachable AS
 MATCH (a:Service)-[:DEPENDS_ON]->(mid:Service)
 WHERE mid IS reachable TO b
 YIELD KEY a, KEY b
+
+// A service is impacted when a service it depends on is down...
+CREATE RULE impacted AS
+MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
+WHERE b.status = 'DOWN'
+YIELD KEY a
+
+// ...or when a service it depends on is itself impacted
+CREATE RULE impacted AS
+MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
+WHERE b IS impacted
+YIELD KEY a
 ```
 
 **Mental Simulation — what breaks if auth goes down?**
@@ -61,11 +73,14 @@ ASSUME {
   MATCH (s:Service {name: 'auth-service'})
   SET s.status = 'DOWN'
 } THEN {
-  QUERY reachable
-  WHERE a.name = 'auth-service'
-  RETURN b.name AS affected_service
+  // Every service that depends on auth-service, directly or transitively
+  // (assuming no other service was already DOWN)
+  QUERY impacted
+  RETURN a.name AS affected_service
 }
 ```
+
+The `impacted` rules read `status`, so the hypothetical `SET` changes what they derive; the change is rolled back when the `THEN` block ends.
 
 **Explainability — why is payment-service reachable from auth-service?**
 
@@ -98,7 +113,7 @@ The five pillars run on a unified substrate — one process, one data model, one
 
 **Associative Recall:**
 
-- Vector indexes — 8 algorithms (Flat, IVF-Flat/SQ/PQ/RQ, HNSW-Flat/SQ/PQ) with auto-embedding support
+- Vector indexes — 8 ANN algorithms (Flat, IVF-Flat/SQ/PQ/RQ, HNSW-Flat/SQ/PQ), plus MUVERA for multi-vector (late-interaction) columns, with auto-embedding support
 - Full-text search — BM25 ranking over text fields
 - JSON-path search — query nested document properties
 - Hybrid fusion — reciprocal-rank or weighted fusion across vector and text results via `uni.search`

@@ -15,6 +15,9 @@ Uni stores data in Lance tables on local disk or in an object store: Amazon S3 a
     ```rust
     use uni_db::{CloudStorageConfig, Uni};
 
+    // Runs inside an async fn, e.g. `#[tokio::main] async fn main() -> uni_db::Result<()>`
+    // (a complete program is on the Embedded & Serverless page).
+
     // Configured from the environment (AWS_* variables, IRSA, ECS task roles, ...).
     let db = Uni::open("s3://my-bucket/graph").build().await?;
 
@@ -121,6 +124,8 @@ Nothing a store writes leaves its prefix, so several stores can share a bucket. 
 
 === "Rust"
     ```rust
+    // Runs inside an async fn, e.g. `#[tokio::main] async fn main() -> uni_db::Result<()>`
+    // (a complete program is on the Embedded & Serverless page).
     let db = Uni::open("./local-wal")
         .hybrid("s3://my-bucket/graph")
         .build()

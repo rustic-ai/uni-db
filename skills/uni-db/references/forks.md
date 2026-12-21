@@ -1,6 +1,6 @@
 # Forks
 
-Named, durable, isolated branches of the graph. Phase 4a: writable + nested + lifecycle (TTL, tags, budget, cancellation, pin).
+Named, durable, isolated branches of the graph: writable, nestable, with lifecycle admin (TTL, tags, budget, cancellation, pin), fork-local indexes, diff and promote. Rust signatures: `rust-api.md` (Fork API).
 
 ## Quick start
 
@@ -22,21 +22,23 @@ tx.commit().await?;
 | `Session::fork(name)` | Open or create a fork. `.await` opens-or-creates; `.new_().await` errors with `ForkAlreadyExists` if the name is taken. |
 | `Session::is_forked()` | `true` when this session was returned by `fork`. |
 | `Session::fork_schema()` | Fork-local schema mutation builder. Mirrors `db.schema()`. Adds labels and edge types to the fork's overlay only — primary is unaffected. Required under `strict_schema: true` to introduce fork-only labels. Errors with `InvalidArgument` on a non-forked session. |
-| `Uni::list_forks()` | All Active forks. |
+| `Uni::list_forks()` | Active forks known to this handle (returns `Vec<ForkInfo>`, no `Result`). The registry is cached per handle: a fork created through a different `Uni` handle on the same store is silently missing until you reopen. |
 | `Uni::fork_info(name)` | Metadata for a single fork. |
 | `Uni::drop_fork(name)` | Full 2PC drop. Errors with `ForkInUse` while sessions are alive, `ForkInflightTx` while a transaction is open on the fork, `ForkHasChildren` while nested children exist, `ForkTagged { name, tags }` while the fork has tags (nothing is tombstoned). |
 | `Uni::drop_fork_cascade(name)` | Drop the fork and every descendant. Pre-validates the whole subtree (every node must satisfy the `ForkInUse`/`ForkInflightTx` checks and have no tags); errors with `ForkSubtreeInUse` or `ForkTagged` before tombstoning anything. Drops deepest-first; crash mid-cascade resumes via tombstone recovery. |
 | `Session::flush()` | Flush the session's writer to L1. On a forked session this flushes the fork's L0 to its Lance branches. Fork creation auto-flushes the parent session's L0 (primary or fork), but `Session::flush()` is the explicit knob when you need it. |
-| `Session::fork(name).ttl(Duration)` | Phase 4a. Set a wall-clock TTL on the fork; the background sweeper drops it via cascade once expired. Has no effect when the fork already exists. |
-| `Uni::tag_fork(name, tag)` | Phase 4a. Flush the fork, then tag its branches with a Lance tag pinned to the current version. Tagged refs are GC-exempt. A fork with no branched datasets errors with `ForkLifecycle { stage: "tag" }`. A tagged fork cannot be dropped (`ForkTagged`): untag it first. |
-| `Uni::untag_fork(name, tag)` | Phase 4a. Removes this fork's tag only. Idempotent — missing tags are no-ops. |
-| `Uni::list_fork_tags(name)` | Phase 4a. Returns the unique tag names on this fork's branches; another fork's tag of the same name is not listed. |
-| `Session::pin_to_version(snapshot_id)` / `pin_to_timestamp(ts)` / `refresh()` | Phase 4a now works on forked sessions. Pinned forked sessions read through the fork's branches at the pinned version; writes return `ReadOnly`. Also the cheap **read-only** rollout primitive — see "Cheaper alternatives" below. |
+| `Session::fork(name).ttl(Duration)` | Set a wall-clock TTL on the fork; the background sweeper drops it via cascade once expired. Has no effect when the fork already exists. |
+| `Uni::tag_fork(name, tag)` | Flush the fork, then tag its branches with a Lance tag pinned to the current version. Tagged refs are GC-exempt. A fork with no branched datasets errors with `ForkLifecycle { stage: "tag" }`. A tagged fork cannot be dropped (`ForkTagged`): untag it first. |
+| `Uni::untag_fork(name, tag)` | Removes this fork's tag only. Idempotent — missing tags are no-ops. |
+| `Uni::list_fork_tags(name)` | Returns the unique tag names on this fork's branches; another fork's tag of the same name is not listed. |
+| `Session::pin_to_version(snapshot_id)` / `pin_to_timestamp(ts)` / `refresh()` | Also works on forked sessions: Pinned forked sessions read through the fork's branches at the pinned version; writes return `ReadOnly`. Also the cheap **read-only** rollout primitive — see "Cheaper alternatives" below. |
 | `Session::scratch()` | Open an ephemeral, write-isolated transaction — the cheap **write** rollout primitive. Behaves like `tx()` (`execute`, `query` with read-your-writes incl. edge traversal, `rollback`, drop) but `commit()` is refused, so writes are always discarded. See "Cheaper alternatives" below. |
 
 ## Errors
 
-`UniError::Fork*`: `ForkNotFound`, `ForkAlreadyExists`, `ForkInUse { name, holder_count }`, `ForkInflightTx { name }`, `ForkHasChildren { name, children }`, `ForkTagged { name, tags }`, `ForkSubtreeInUse { blockers }`, `ForkBudgetExceeded { current, max }`, `ForkCorruptRegistry`, `ForkLifecycle { name, stage, source }`.
+`UniError::Fork*`: `ForkNotFound`, `ForkAlreadyExists`, `ForkNameInvalid { reason }` (empty, too long or control characters), `ForkInUse { name, holder_count }`, `ForkInflightTx { name }`, `ForkHasChildren { name, children }`, `ForkTagged { name, tags }`, `ForkSubtreeInUse { blockers }`, `ForkBudgetExceeded { current, max }`, `ForkCorruptRegistry`, `ForkLifecycle { name, stage, source }`.
+
+Related: `PendingFlushTimeout { name }` (drop refused: the fork's async flushes did not drain within `UniConfig::drop_fork_drain_timeout`) and `RestoreBlockedByForks { forks }` (`restore_snapshot` refused while any fork exists, since a restore does not rewind fork branches; drop them first).
 
 ## Cheaper alternatives: pinned reads and scratch writes
 
@@ -97,12 +99,12 @@ forked
     .await?;
 ```
 
-Subsequent writes from any session sharing the fork (Day 8 cache)
+Subsequent writes from any session sharing the fork
 see the addition immediately; primary's strict-schema view is
 unchanged. The overlay is persisted to
 `catalog/fork_schemas/{fork_id}.json` so a restart preserves it.
 
-## Nested forks (Phase 3)
+## Nested forks
 
 ```rust
 let a = session.fork("scenario_a").await?;
@@ -124,13 +126,13 @@ let names: Vec<String> = b
 
 Parent-inference rule: `session.fork(name)` always parents the new fork on the *receiver* session. If the receiver is a primary session, the new fork is a child of primary; if the receiver is a forked session, the new fork is a child of that fork. There is no API to override the parent.
 
-Read resolution: a leaf-fork read chains through `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently; the depth cost is one extra commit lookup per level (Phase 3 perf sanity asserts depth-5 within 5× depth-1 latency).
+Read resolution: a leaf-fork read chains through `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently; the depth cost is one extra commit lookup per level (a perf sanity test asserts depth-5 within 5× depth-1 latency).
 
 Drop semantics:
 - `drop_fork(parent)` errors with `ForkHasChildren` while any descendant exists.
 - `drop_fork_cascade(root)` removes the whole subtree. Pre-validates every node for `ForkInUse`/`ForkInflightTx` before tombstoning; on any blocker errors with `ForkSubtreeInUse` *and no branch is deleted*.
 
-## Lifecycle admin (Phase 4a)
+## Lifecycle admin
 
 **TTL.** `session.fork("ephemeral").ttl(Duration::from_secs(3600)).await?` stamps a wall-clock expiry on the fork. The background sweeper polls every `UniConfig::fork_sweeper_interval` (default 60s) and drops expired forks via `drop_fork_cascade`. `UniConfig::fork_default_ttl` is the fallback when the builder doesn't specify one. Set `UniConfig::disable_fork_sweeper = true` in tests that race against TTL.
 
@@ -140,9 +142,9 @@ Drop semantics:
 
 **Cancellation.** Forked sessions hold `parent_token.child_token()`. Cancelling a parent session cascades to every descendant; cancelling a child does not affect the parent. `Session::cancel()` cancels the currently-held token and replaces it with a fresh one — tests asserting propagation must capture token clones BEFORE calling cancel.
 
-**Pin on forked sessions.** `Session::pin_to_version`, `pin_to_timestamp`, `refresh`, `is_pinned` all work on forked sessions in Phase 4a. The pinned manager preserves `fork_scope` so reads still route through the fork's branches at the pinned version; writes return `UniError::ReadOnly` while pinned.
+**Pin on forked sessions.** `Session::pin_to_version`, `pin_to_timestamp`, `refresh`, `is_pinned` all work on forked sessions. The pinned manager preserves `fork_scope` so reads still route through the fork's branches at the pinned version; writes return `UniError::ReadOnly` while pinned.
 
-## Python (Phase 4b)
+## Python
 
 The full fork surface is bound to Python through both sync (`Uni` /
 `Session`) and async (`AsyncUni` / `AsyncSession`) facades. Builders
@@ -190,7 +192,7 @@ See `bindings/uni-db/examples/fork_quickstart.py` and
 `bindings/uni-db/examples/fork_audit.py` for runnable demos. Full
 reference at `website/docs/reference/python-api.md`.
 
-## Fork-local index fusion (Phase 5a-impl)
+## Fork-local index fusion
 
 Once a fork accumulates ~10k rows on a label whose column primary has
 indexed, the background builder schedules a fork-local `ScalarBtree`
@@ -200,21 +202,34 @@ build automatically. After the build registers, the planner rewrites
 `session.query_with(...).explain().await?.plan_text`.
 
 For deterministic builds (tests, power users) call
-`Session::build_fork_local_index(label, column, kind)` with
-`ForkLocalIndexKind::ScalarBtree`, `Sorted`, `VidUid` (Phase 5a-impl)
-or `Vector`, `FullText` (Phase 5b).
+`Session::build_fork_local_index(label, column, kind)` (errors with
+`InvalidArgument` on a non-forked session). `ForkLocalIndexKind` is not
+re-exported at the crate root: import it as
+`uni_db::store::fork::ForkLocalIndexKind`. Kinds: `ScalarBtree`,
+`Sorted`, `VidUid`, `Vector`, `FullText`, `Sparse` (the enum is
+`#[non_exhaustive]`). The background builder only builds `ScalarBtree`
+on its own.
 
-## Phase 5b — vector + FTS lossy fork-local fusion
+```rust
+use uni_db::store::fork::ForkLocalIndexKind;
+
+let fork = session.fork("scenario_1").await?;
+fork.build_fork_local_index("Person", "name", ForkLocalIndexKind::ScalarBtree).await?;
+```
+
+## Vector, full-text and sparse fork-local fusion
 
 `Vector` and `FullText` kinds build per-fork Lance native indexes
 that `BranchedBackend::vector_search` and `full_text_search` route
 through automatically. `CALL uni.vector.query(...)` and
 `CALL uni.fts.query(...)` on a forked session return fused results
 across primary-inherited and fork-local rows via Lance's
-`base_paths` chain. Recall scaffold lives at
+`base_paths` chain. `Sparse` switches `uni.sparse.query` on a fork to a
+fused operator (a brute-force branch scan re-scored by sparse dot
+product). Recall scaffold lives at
 `crates/uni/tests/common/fork/fork_index_recall_bench.rs` (`#[ignore]`'d).
 
-## Phase 6 / 6b — Diff & promote
+## Diff & promote
 
 `db.diff_fork_primary(name)` and `db.diff_forks(a, b)` return a
 `ForkDiff { vertices, edges }` describing the structural delta
@@ -229,10 +244,12 @@ VID / EID the descendant inherited. Ids never pair across unrelated
 forks; there an edit without `ext_id` is one delete plus one add.
 `diff(a, b).invert() == diff(b, a)` by construction.
 
-`db.promote_from_fork(name, &[PromotePattern])` scans the fork per
-pattern, dedups by `(label, uid)` for vertices and
-`(src_uid, dst_uid, edge_type)` for edges, and bulk-inserts on
-primary inside one transaction. Mix vertex and edge patterns in
+`db.promote_from_fork(name, &[PromotePattern])` flushes the fork,
+scans it per pattern, skips rows primary already holds (vertices by
+content UID, edges by content edge UID, which hashes both endpoint
+UIDs, the type and every property, so parallel edges with different
+property bags both promote), and bulk-inserts on primary inside one
+transaction: a failure in any pattern rolls back the whole call. Mix vertex and edge patterns in
 one call — endpoints inserted by an earlier vertex pattern become
 visible to a subsequent edge pattern via an in-memory cache.
 
@@ -262,12 +279,40 @@ report = db.promote_from_fork(
 
 Edge endpoints must already exist on primary by UID (or be
 promoted in the same call); otherwise the edge surfaces in
-`PromoteReport.edges_skipped_no_endpoint`.
+`PromoteReport.edges_skipped_no_endpoint`. Duplicates count in
+`edges_skipped_duplicate`.
 
-What's still out of scope after Phase 7:
-- Multi-edge promotion (parallel edges of the same type between
-  the same endpoints with different property bags). Needs an
-  edge-content UID column.
+**Target gate.** Before the transaction opens, every pattern's label or
+edge type must be declared on primary, or undeclared on both sides
+(schemaless: promoted schemalessly). A label / edge type the fork
+declared through `fork_schema()` but primary lacks is refused with
+`UniError::LabelNotFound` / `EdgeTypeNotFound`; declare it on primary
+first (`db.schema().label(...).apply()`). A read-only handle gets
+`UniError::ReadOnly`, and an unknown fork name `ForkNotFound`.
+
+**Options.** `promote_from_fork` is insert-only.
+`promote_from_fork_with_options(name, &patterns, &options)` takes a
+`PromoteOptions` (re-exported from `uni_db`, `#[non_exhaustive]`, so use
+the constructors):
+
+| Constructor | Behaviour |
+|---|---|
+| `PromoteOptions::insert_only()` / `default()` | Same as `promote_from_fork`. |
+| `PromoteOptions::with_upsert()` | A fork edit to a vertex primary already holds, matched by `(label, ext_id)`, is applied in place (`vertices_updated`) instead of inserting a twin. Rows without `ext_id` keep insert-or-skip. |
+| `PromoteOptions::with_merge()` | Upsert plus delete-promotion (primary rows present at the fork point and deleted on the fork are deleted from primary, `ext_id`-keyed; rows without `ext_id` are reported, never deleted) and conflict detection against the fork-point baseline. `.on_conflict(ConflictPolicy::Skip)` (default: keep primary's value, count `vertices_conflicting`) or `ConflictPolicy::Overwrite`. |
+
+```rust
+use uni_db::{ConflictPolicy, PromoteOptions, PromotePattern};
+
+let report = db.promote_from_fork_with_options(
+    "staging",
+    &[PromotePattern::label("Person")],
+    &PromoteOptions::with_merge().on_conflict(ConflictPolicy::Overwrite),
+).await?;
+println!("{} updated, {} deleted", report.vertices_updated, report.vertices_deleted);
+```
+
+Still out of scope:
 - Property additions through `fork_schema()` (label/edge-type
   only for now; `SchemaDelta::added_properties` is reserved for
   a follow-up).

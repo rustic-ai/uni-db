@@ -1,7 +1,7 @@
 # Vectorized Execution Engine
 
 !!! note "Design Model"
-    This document describes the **design model** behind Uni's query execution. The principles — batch processing, selection vectors, late materialization, SIMD kernels, and morsel-driven parallelism — are accurate. The actual implementation delegates to **Apache DataFusion's ExecutionPlan** infrastructure, so the concrete Rust struct and enum names shown here (e.g., `VectorizedBatch`, `ScanOperator`) are **conceptual illustrations**, not literal code.
+    This document describes the **design model** behind Uni's query execution. The principles — batch processing, late materialization, SIMD kernels, and morsel-driven parallelism — are accurate. There are no selection vectors: a filter copies the selected rows into a new batch. The actual implementation delegates to **Apache DataFusion's ExecutionPlan** infrastructure, so the concrete Rust struct and enum names shown here (e.g., `VectorizedBatch`, `ScanOperator`) are **conceptual illustrations**, not literal code.
 
 Uni's query engine uses **vectorized execution** inspired by systems like DuckDB, Velox, and KuzuDB. Instead of the traditional tuple-at-a-time (Volcano) model, the engine processes data in batches (vectors), achieving significant performance gains through reduced interpretation overhead and improved CPU cache utilization.
 
@@ -22,7 +22,7 @@ Traditional Volcano Model:
 
 Vectorized Model:
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│   for each batch (1024-4096 rows):                                           │
+│   for each batch (default 8192 rows):                                        │
 │     • Single virtual function call                                           │
 │     • Amortized interpretation                                               │
 │     • Predictable branches                                                   │
@@ -40,59 +40,36 @@ Vectorized Model:
 
 ## Core Data Structures
 
-### VectorizedBatch
+### Batches
 
-The fundamental unit of data in Uni's execution engine:
-
-```rust
-pub struct VectorizedBatch {
-    /// Underlying columnar data (Apache Arrow RecordBatch)
-    data: RecordBatch,
-
-    /// Selection vector for filtered rows (avoids data copying)
-    selection: Option<SelectionVector>,
-
-    /// Number of active (non-filtered) rows
-    cardinality: usize,
-}
-
-pub struct SelectionVector {
-    /// Indices of selected rows
-    indices: Vec<u32>,
-
-    /// Original batch size
-    original_size: usize,
-}
-```
+The unit of data is an Apache Arrow `RecordBatch`: one Arrow array per
+column, with a schema that fixes the column types. Operators are DataFusion
+`ExecutionPlan`s that pass streams of `RecordBatch`es to each other.
 
 **Key Properties:**
 
 | Property | Description |
 |----------|-------------|
-| **Columnar** | Wraps Apache Arrow RecordBatch for zero-copy |
-| **Selection Vector** | Filters rows without physical deletion |
-| **Morsel-Sized** | 1024-4096 rows to fit L1/L2 cache |
+| **Columnar** | Arrow arrays; projection and slicing share buffers without copying |
+| **Batch-Sized** | 8192 rows by default (`UniConfig::execution_batch_size`, else DataFusion's default) |
 | **Type-Safe** | Arrow schema enforces column types |
 
-### Selection Vector Optimization
+### Filtering copies rows
 
-Instead of physically removing filtered rows (expensive copying), we maintain a selection vector:
+Uni does not keep selection vectors. A filter evaluates its predicate to a
+boolean mask and builds a new batch holding only the selected rows (Arrow's
+`filter_record_batch`; DataFusion's `FilterExec` does the same):
 
 ```
-Original Batch:        Selection Vector:        Effective View:
-┌─────┬─────┬─────┐   ┌───────┐              ┌─────┬─────┬─────┐
-│ VID │ Year│Title│   │ [0,2] │   ──────▶    │ v1  │ 2023│ "A" │
-├─────┼─────┼─────┤   └───────┘              │ v3  │ 2021│ "C" │
-│ v1  │ 2023│ "A" │                          └─────┴─────┴─────┘
-│ v2  │ 2018│ "B" │  (rows 0,2 selected)
+Original Batch:        Predicate mask:          Output batch (copied):
+┌─────┬─────┬─────┐   ┌───────────────────┐    ┌─────┬─────┬─────┐
+│ VID │ Year│Title│   │ [true,false,true] │──▶ │ v1  │ 2023│ "A" │
+├─────┼─────┼─────┤   └───────────────────┘    │ v3  │ 2021│ "C" │
+│ v1  │ 2023│ "A" │                            └─────┴─────┴─────┘
+│ v2  │ 2018│ "B" │
 │ v3  │ 2021│ "C" │
 └─────┴─────┴─────┘
 ```
-
-**Benefits:**
-- No memory allocation for filtering
-- Multiple filters compose by ANDing selection vectors
-- Original data preserved for backtracking
 
 ---
 
@@ -103,7 +80,7 @@ Original Batch:        Selection Vector:        Effective View:
 ```mermaid
 flowchart LR
     Scan["Scan<br/><i>[RecordBatch]</i>"]
-    Filter["Filter<br/><i>[Selection]</i>"]
+    Filter["Filter<br/><i>[Filtered copy]</i>"]
     Traverse["Traverse<br/><i>[Expanded]</i>"]
     Project["Project<br/><i>[Projected]</i>"]
     Results["Results"]
@@ -169,13 +146,8 @@ impl FilterOperator {
         // Evaluate predicate to boolean array
         let mask = self.predicate.evaluate(&batch.data);
 
-        // Combine with existing selection
-        let new_selection = match batch.selection {
-            Some(sel) => sel.and(&mask),
-            None => SelectionVector::from_boolean(&mask),
-        };
-
-        batch.with_selection(new_selection)
+        // Copy the selected rows into a new batch
+        VectorizedBatch::new(filter_record_batch(&batch.data, &mask))
     }
 }
 ```
@@ -204,8 +176,8 @@ pub struct TraverseOperator {
     /// Direction (outgoing, incoming, both)
     direction: Direction,
 
-    /// Adjacency cache reference
-    adjacency_cache: Arc<AdjacencyCache>,
+    /// CSR adjacency (AdjacencyManager)
+    adjacency: Arc<AdjacencyManager>,
 }
 
 impl TraverseOperator {
@@ -213,9 +185,16 @@ impl TraverseOperator {
         // Extract source VIDs
         let src_vids = batch.column::<VidArray>("_vid");
 
-        // Batch lookup neighbors for ALL source vertices
-        let (dst_vids, src_indices) = self.adjacency_cache
-            .batch_neighbors(src_vids, self.edge_type, self.direction);
+        // Look up neighbors for every source vertex, remembering which
+        // input row produced each output row
+        let mut dst_vids = Vec::new();
+        let mut src_indices = Vec::new();
+        for (idx, vid) in src_vids.iter().enumerate() {
+            for (dst, _eid) in self.adjacency.get_neighbors(vid, self.edge_type, self.direction) {
+                dst_vids.push(dst);
+                src_indices.push(idx as u32);
+            }
+        }
 
         // Build expanded batch: each (src, dst) pair becomes a row
         self.build_expanded_batch(batch, dst_vids, src_indices)
@@ -339,8 +318,8 @@ CSR Representation:
 offsets:  [0,    3,    5,         9,    9,    11]
           │     │     │          │     │     │
           ▼     ▼     ▼          ▼     ▼     ▼
-targets:  [1, 2, 3, 0, 4, 0, 5, 6, 7, -, 1, 2]
-          ├──────┤├────┤├────────────┤ ├─────┤
+targets:  [1, 2, 3, 0, 4, 0, 5, 6, 7, 1, 2]
+          ├──────┤├────┤├────────────┤├────┤
           v0 adj   v1    v2 neighbors   v4 adj
 
 neighbors(v) = targets[offsets[v]..offsets[v+1]]
@@ -348,65 +327,47 @@ neighbors(v) = targets[offsets[v]..offsets[v+1]]
 
 ### Cache Architecture
 
+The CSR cache is `AdjacencyManager` (`crates/uni-store/src/storage/adjacency_manager.rs`),
+abridged:
+
 ```rust
-pub struct AdjacencyCache {
-    /// Per edge-type, per-direction CSR structures
-    csr_maps: HashMap<(EdgeTypeId, Direction), CsrGraph>,
+pub struct AdjacencyManager {
+    /// Main CSR per (edge type, direction): all alive edges
+    main_csr: DashMap<(u32, Direction), Arc<MainCsr>>,
 
-    /// LRU eviction for memory management
-    lru: LruCache<CacheKey, CsrChunk>,
+    /// In-memory overlay for recent writes, plus frozen segments awaiting compaction
+    active_overlay: Arc<RwLock<L0CsrSegment>>,
+    frozen_segments: RwLock<Vec<Arc<FrozenCsrSegment>>>,
 
-    /// Maximum cache size in bytes
-    max_size: usize,
+    /// Deleted edges, kept for time-travel reads
+    shadow: ShadowCsr,
 
-    /// Statistics
-    stats: CacheStats,
+    /// Memory accounting against a fixed budget (no LRU eviction)
+    current_bytes: AtomicUsize,
+    max_bytes: usize,
+    // ...
 }
 
-pub struct CsrGraph {
-    /// Vertex count
-    num_vertices: usize,
-
-    /// Offset array (num_vertices + 1 elements)
-    offsets: Vec<u64>,
-
-    /// Target vertex IDs
-    targets: Vec<Vid>,
-
-    /// Edge IDs (parallel to targets)
-    edge_ids: Vec<Eid>,
+pub struct MainCsr {
+    /// entries for vertex i: offsets[i]..offsets[i+1]
+    offsets: Vec<u32>,
+    /// neighbor VID, EID and version metadata per edge
+    entries: Vec<CsrEdgeEntry>,
 }
 ```
 
-### Batch Neighbor Lookup
+A VID is a plain `u64` that indexes the offset array directly; there is no
+label or offset bit-packing to decode.
+
+### Neighbor Lookup
 
 ```rust
-impl AdjacencyCache {
-    pub fn batch_neighbors(
-        &self,
-        src_vids: &[Vid],
-        edge_type: EdgeTypeId,
-        direction: Direction,
-    ) -> (Vec<Vid>, Vec<u32>) {
-        let csr = self.get_or_load_csr(edge_type, direction);
-
-        let mut dst_vids = Vec::new();
-        let mut src_indices = Vec::new();
-
-        for (idx, &vid) in src_vids.iter().enumerate() {
-            let start = csr.offsets[vid.local_offset() as usize];
-            let end = csr.offsets[vid.local_offset() as usize + 1];
-
-            for i in start..end {
-                dst_vids.push(csr.targets[i as usize]);
-                src_indices.push(idx as u32);  // Track which src produced this dst
-            }
-        }
-
-        (dst_vids, src_indices)
-    }
-}
+// One vertex: Main CSR, merged with the L0 overlay and minus tombstones
+let neighbors: Vec<(Vid, Eid)> = adjacency.get_neighbors(vid, edge_type, Direction::Outgoing);
 ```
+
+A batch traversal calls this per source row and records which input row
+produced each output row.
 
 **Performance Characteristics:**
 
@@ -414,16 +375,17 @@ impl AdjacencyCache {
 |-----------|------------|-------|
 | Single neighbor lookup | O(degree) | Direct array access |
 | Batch lookup (n vertices) | O(Σ degrees) | Cache-friendly sequential scan |
-| Cache miss | O(chunk_size) | Load from Lance |
+| First access to an edge type | O(edges of that type) | Builds the Main CSR from Lance |
 
 ### Cache Warming
 
-```rust
-// Warm cache for frequently accessed vertices
-cache.warm(&high_degree_vertices).await;
+`warm` loads the Main CSR for one edge type and direction (it runs lazily on
+first access, and can be called ahead of time):
 
-// Warm for specific traversal pattern
-cache.warm_for_query(&query_plan).await;
+```rust
+adjacency
+    .warm(&storage, edge_type_id, Direction::Outgoing, None)
+    .await?;
 ```
 
 ---

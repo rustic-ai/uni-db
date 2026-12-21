@@ -103,7 +103,7 @@ returned to the caller; `elementId(entity)` is its string representation.
   `RETURN DISTINCT`, an `ORDER BY` after `WITH DISTINCT` may name only what
   the `WITH` projects (or an expression over it):
   `MATCH (n) WITH DISTINCT n.name AS name ORDER BY n.age RETURN name` fails
-  with `SyntaxError: UndefinedVariable` (GQLSTATUS 42N44), because the
+  with `SyntaxError: UndefinedVariable`, because the
   deduplicated rows no longer carry `n`. Earlier releases accepted it.
 - **Recursive queries report budget exhaustion.** `WITH RECURSIVE` has a
   1,000-round iteration budget. If convergence has not been established within

@@ -49,8 +49,21 @@ Vector indexes enable fast approximate nearest neighbor (ANN) search on embeddin
 | **Cosine** | 1 - (A·B)/(‖A‖‖B‖) | Normalized embeddings |
 | **L2** | Σ(aᵢ-bᵢ)² | Squared Euclidean distance |
 | **Dot** | -A·B | Inner product (unnormalized) |
+| **L1** | Σ\|aᵢ-bᵢ\| | Manhattan distance; exact search only, no ANN index |
+| **Hamming** | Σ popcount(aᵢ ⊕ bᵢ) | `BINARY_VECTOR(N)` columns only; exact search only |
+| **Jaccard** | 1 - \|A∩B\|/\|A∪B\| (bitwise) | `BINARY_VECTOR(N)` columns only; exact search only |
+
+The metric is chosen with the `metric` option (`cosine`, `l2`, `dot`, `l1`, `hamming`, `jaccard`); the default is `cosine`.
 
 ### Creating Vector Indexes
+
+A vector index can only be created on a property declared as `VECTOR(N)`, where `N` is the embedding width; on an undeclared or untyped property `CREATE VECTOR INDEX` is refused. The Cypher examples in this section use these labels:
+
+```cypher
+CREATE LABEL Paper (title STRING, embedding VECTOR(768))
+CREATE LABEL Product (name STRING, embedding VECTOR(384))
+CREATE LABEL Document (title STRING, tokens LIST<VECTOR(96)>)
+```
 
 **Via Cypher:**
 
@@ -163,6 +176,7 @@ Vector ANN queries accept tuning options in the procedure OPTIONS map to trade r
 |--------|------|-----------|-------------|
 | `nprobes` | Integer | IVF indexes | Number of IVF partitions to probe (higher = better recall, slower) |
 | `refine_factor` | Integer | IVF-PQ/SQ | Re-rank `refine_factor × k` candidates with exact distances (recovers quantization error) |
+| `ef_search` (alias `ef`) | Integer | HNSW indexes | Search-time beam width (candidate list size); see [Choosing `ef_search`](#choosing-ef_search-for-hnsw) |
 | `over_fetch` | Float | multi-vector | Candidate over-fetch multiplier before MaxSim re-rank (default `4.0`) |
 
 ```cypher
@@ -208,7 +222,14 @@ ORDER BY score DESC
 
 `ef_search` widens the HNSW search beam. On the same SIFT-1M corpus recall
 saturates early and throughput then declines, so there is a useful band rather
-than "higher is better":
+than "higher is better". Set it per query in the OPTIONS map:
+
+```cypher
+CALL uni.vector.query('Paper', 'embedding', $query_vector, 10, NULL, NULL,
+  { ef_search: 50 })
+YIELD node, score
+RETURN node.title, score
+```
 
 | `ef_search` | recall@10 | QPS |
 |---:|---:|---:|
@@ -265,6 +286,8 @@ Sparse vector indexes serve **learned-sparse** retrieval (SPLADE, BGE-M3's spars
 A sparse column has type `SparseVector { dimensions }` (`sparse_vector(N)` in Cypher DDL). It is indexed with the `sparse` index kind:
 
 ```cypher
+CREATE LABEL Doc (content STRING, emb SPARSE_VECTOR(30522))
+
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc) ON (d.emb)
 OPTIONS { type: 'sparse', quantize: false }
@@ -324,7 +347,7 @@ CALL uni.schema.createIndex('Event', 'status', {"type": "BITMAP"})
 CALL uni.schema.createIndex('Doc', 'tags', {"type": "LABEL_LIST"})
 ```
 
-`CREATE INDEX` always builds a BTree. `uni.schema.createIndex` accepts `BTREE`, `BITMAP` and `LABEL_LIST`. `Hash` is available only from the Rust schema builder (`ScalarType::Hash`); it has no separate on-disk form and is stored as a BTree.
+`CREATE INDEX` always builds a BTree. `uni.schema.createIndex` accepts the scalar types `BTREE` (or `SCALAR`), `BITMAP` and `LABEL_LIST`, and also `VECTOR`, `INVERTED` and `SPARSE` (see the sections on those index kinds). `Hash` is available only from the Rust schema builder (`ScalarType::Hash`); it has no separate on-disk form and is stored as a BTree.
 
 ### Property Types
 
@@ -356,25 +379,21 @@ A `DURATION` or `JSON` BTree created by an earlier release keeps working.
 
 **An index name names one index.** `CREATE INDEX i …` is refused when `i` already names an index on a different label or property; drop it first or choose another name. Repeating the same declaration, or `IF NOT EXISTS`, is fine.
 
-### Composite Indexes
+### One Property per Scalar Index
 
-Index multiple properties together:
+A scalar index covers exactly one property. A declaration that names several, such as `ON (p.venue, p.year)`, is refused with an error that says to declare one index per property. To serve a filter on several properties, index each one; the query consults every index whose property it filters on:
 
 ```cypher
-CREATE INDEX paper_venue_year FOR (p:Paper) ON (p.venue, p.year)
+CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue)
+CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 ```
 
-**Query utilization:**
-
 ```cypher
-// Uses index (prefix match)
-MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020
+// Uses both indexes
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020 RETURN p
 
-// Uses index (first column only)
-MATCH (p:Paper) WHERE p.venue = 'NeurIPS'
-
-// Does NOT use index (missing prefix)
-MATCH (p:Paper) WHERE p.year > 2020
+// Uses paper_venue
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
 ```
 
 ### Index Selection
@@ -483,7 +502,6 @@ JSON Full-Text indexes enable BM25-based full-text search on JSON document colum
 |----------|------------|
 | Search within JSON documents | JSON Full-Text Index |
 | Keyword search in text fields | JSON Full-Text Index |
-| Exact JSON path matching | JsonPath Index |
 | Equality filters on scalar fields | Scalar Index |
 
 ### Creating JSON Full-Text Indexes
@@ -551,12 +569,10 @@ RETURN node.title, score
 The query planner routes predicates to the most efficient index:
 
 ```
-1. _uid = 'xxx'                    → UidIndex (O(1) lookup)
-2. path = 'exact'                  → JsonPathIndex (exact match)
-3. doc[.path] CONTAINS 'text'      → JSON full-text candidates, then the predicate
-4. ANY(x IN n.p WHERE x IN [...])  → Inverted-index candidates, then the predicate
-5. Pushable predicates             → Lance scan filter
-6. Else                            → Residual (post-load filter)
+1. doc[.path] CONTAINS 'text'      → JSON full-text candidates, then the predicate
+2. ANY(x IN n.p WHERE x IN [...])  → Inverted-index candidates, then the predicate
+3. Pushable predicates             → Lance scan filter
+4. Else                            → Residual (post-load filter)
 ```
 
 ### JSON FTS Configuration

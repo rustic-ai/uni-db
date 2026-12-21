@@ -118,7 +118,7 @@ Full-scan aggregations over all vertices:
 | `GROUP BY n.age, COUNT(n)` | 26.4 ms | 108.7 ms | 181.8 ms | Linear |
 | `AVG(n.age)` | 3.10 ms | 2.93 ms | 3.18 ms | Constant |
 
-`COUNT` and `GROUP BY` require a full table scan — 8x more data yields ~7x more time. `AVG` uses columnar statistics and returns in constant time regardless of dataset size.
+`COUNT` and `GROUP BY` require a full table scan — 8x more data yields ~7x more time. The `AVG` figures stayed flat across sizes in this run, but the engine has no code path that answers an aggregate from column statistics (its only metadata shortcut is a row count used to plan scans), so treat that flat curve as unexplained rather than as a property of `AVG`.
 
 ### Indexed Queries
 
@@ -331,32 +331,35 @@ The hybrid query is sensitive to both node count (more vector matches) and edge 
 | `algo_benchmarks` | `crates/uni/benches/algo_benchmarks.rs` | Graph algorithms (PageRank, WCC, etc.) |
 | `micro_benchmarks` | `crates/uni/benches/micro_benchmarks.rs` | Low-level: storage, CSR, vector search |
 
+These are four of the 22 benches `crates/uni/Cargo.toml` declares. Several of
+the others need setup a bare run does not have: `ann_pareto` and `ldbc_snb`
+read pinned fixtures (see `docs/fixtures.md`) and panic without them, and
+`hot_paths_iai` needs `valgrind`. So name the suite rather than running every
+bench at once.
+
 
 ### Running
 
 ```bash
-# Run all benchmarks
-cargo bench
-
 # Run a specific suite
-cargo bench --bench comprehensive
-cargo bench --bench algo_benchmarks
-cargo bench --bench mutation_benchmarks
-cargo bench --bench micro_benchmarks
+cargo bench -p uni-db --bench comprehensive
+cargo bench -p uni-db --bench algo_benchmarks
+cargo bench -p uni-db --bench mutation_benchmarks
+cargo bench -p uni-db --bench micro_benchmarks
 
 # Run with custom dataset size (comprehensive suite)
-BENCH_NODES=5000 BENCH_EDGES=2500 cargo bench --bench comprehensive
+BENCH_NODES=5000 BENCH_EDGES=2500 cargo bench -p uni-db --bench comprehensive
 
 # Run only matching benchmarks
-BENCH_NODES=1000 cargo bench --bench comprehensive -- traversal
+BENCH_NODES=1000 cargo bench -p uni-db --bench comprehensive -- traversal
 
 # Algorithm benchmarks with custom graph size
-BENCH_NODES=2000 BENCH_EDGES_PER_NODE=10 cargo bench --bench algo_benchmarks
+BENCH_NODES=2000 BENCH_EDGES_PER_NODE=10 cargo bench -p uni-db --bench algo_benchmarks
 
 # Save baseline and compare
-cargo bench -- --save-baseline main
+cargo bench -p uni-db --bench comprehensive -- --save-baseline main
 # ... make changes ...
-cargo bench -- --baseline main
+cargo bench -p uni-db --bench comprehensive -- --baseline main
 
 # View HTML reports
 open target/criterion/report/index.html
@@ -366,11 +369,11 @@ open target/criterion/report/index.html
 
 ```bash
 # CPU profiling with perf
-perf record cargo bench --bench comprehensive -- traversal
+perf record cargo bench -p uni-db --bench comprehensive -- traversal
 perf report
 
 # Flame graphs
-cargo flamegraph --bench comprehensive -- --bench
+cargo flamegraph -p uni-db --bench comprehensive -- --bench
 ```
 
 ---

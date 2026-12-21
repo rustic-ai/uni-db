@@ -92,7 +92,7 @@ config.parallelism = 4;
 
 | Variable | Description |
 |----------|-------------|
-| `RUST_LOG` | Log level (`uni=debug`, `uni_db::storage=trace`) |
+| `RUST_LOG` | Log level (`uni_db=debug,uni_store=debug,uni_query=debug`, `uni_store::storage=trace`) |
 | `AWS_REGION` / `AWS_DEFAULT_REGION` | AWS region for S3 access |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | AWS credentials |
 | `AWS_SESSION_TOKEN` | AWS session token (optional) |

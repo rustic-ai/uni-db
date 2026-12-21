@@ -44,9 +44,9 @@ Each line is a JSON object representing a **Paper** vertex for the built-in demo
 - `title` (String)
 - `year` (Integer)
 - `citation_count` (Integer)
-- `embedding` (Array[Float])
 
 **Optional Fields:**
+- `embedding` (Array[Float]): exactly 768 floats when present; a paper without it is stored with no embedding
 - Additional fields are ignored by the CLI importer
 
 #### Edges (JSONL)
@@ -82,7 +82,7 @@ uni import semantic-scholar \
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `<name>` | Required | Dataset name (label only; used for logging) |
+| `<name>` | Required | Importer to run; `semantic-scholar` is the only one, and any other name is refused |
 | `--papers` | Required | Path to papers JSONL file |
 | `--citations` | Required | Path to citations JSONL file |
 | `--output` | `./storage` | Output storage path |
@@ -204,6 +204,15 @@ use uni_db::{EdgeData, Result, Uni, Value};
 async fn main() -> Result<()> {
     let db = Uni::open("./my-graph").build().await?;
     let session = db.session();
+
+    // The bulk writer refuses an undeclared label or edge type: declare them first
+    let tx = session.tx().await?;
+    tx.execute("CREATE LABEL Paper (title STRING, year INT32, embedding VECTOR(768))").await?;
+    tx.execute("CREATE EDGE TYPE CITES () FROM Paper TO Paper").await?;
+    tx.commit().await?;
+
+    // `papers` and `citations` are your source records; `vid_map` maps a
+    // source id to the VID `insert_vertices` returned for it.
     let tx = session.tx().await?;
 
     // Create a bulk writer with deferred indexing
@@ -709,13 +718,15 @@ CHECK validation covers a single `property <op> literal` comparison (`=`, `!=`/`
 
 ### Common Errors
 
-| Error | Cause | Solution |
+| Error (message starts with) | Cause | Solution |
 |-------|-------|----------|
-| `Property type mismatch` | Wrong data type | Check schema types |
-| `Unknown property` | Property not in schema | Add to schema or filter |
-| `Vector dimension mismatch` | Wrong embedding size | Ensure consistent dimensions |
-| `Unique constraint violation` | Duplicate key | Deduplicate source data or change constraint |
-| `Missing required property` | Null in non-nullable | Fix source data |
+| `Label '...' not found in schema` | The label is not declared | Declare the label before the bulk load |
+| `vector dimension mismatch at row N` | Wrong embedding size | Ensure every vector has the declared width |
+| `UNIQUE constraint violation at row N` | Duplicate key in the batch, or a key that conflicts with a loaded or committed row | Deduplicate source data or change the constraint |
+| `NOT NULL constraint violation at row N` | A `NOT NULL` property is missing or null | Fix source data |
+| `EXISTS constraint violation at row N` | A property an `EXISTS` constraint requires is missing | Fix source data |
+
+Properties the schema does not declare are not an error: they are stored as schemaless (overflow) properties.
 
 ---
 
