@@ -2538,7 +2538,7 @@ impl<'a> PropertyExtractor<'a> {
 /// Encodes an in-memory CRDT property value (a JSON-text string from Cypher,
 /// or a parsed map) as the MessagePack bytes a CRDT column stores.
 ///
-/// The value goes through [`uni_crdt::decode`]. Write paths refuse an invalid
+/// The value goes through [`uni_crdt::decode()`]. Write paths refuse an invalid
 /// payload, so a failure here means state written before validation existed
 /// (an older WAL or buffer). Such a value is quarantined, not dropped: its
 /// JSON is stored unchanged, so a read reports it under the configured

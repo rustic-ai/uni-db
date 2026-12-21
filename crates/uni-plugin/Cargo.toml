@@ -47,7 +47,7 @@ smallvec = { version = "1.15", features = ["serde"] }
 # is a footgun whose failure mode is silent acceptance of forged manifests. The
 # ~2 MB of ed25519-dalek + curve25519-dalek + base64 is negligible next to the
 # DataFusion / Arrow / Lance / wasmtime that uni-db already links.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 base64 = { version = "0.22" }
 # M11: cron-expression parsing for `Schedule::Cron(...)` background jobs.
 # Compute the next fire instant from a cron expression + current time.
@@ -69,7 +69,7 @@ otel = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 [dev-dependencies]
 proptest = { workspace = true }
 serde_test = "1.0"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "rand_core"] }
 rand = { workspace = true }
 base64 = "0.22"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

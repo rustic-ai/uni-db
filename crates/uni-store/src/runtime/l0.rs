@@ -55,7 +55,7 @@ fn now_nanos() -> i64 {
 /// so the carve-out can never exclude an item the merge would actually overwrite
 /// (which would silently lose an update).
 ///
-/// Decodes through [`uni_crdt::decode`], so an invalid CRDT-shaped map is
+/// Decodes through [`uni_crdt::decode()`], so an invalid CRDT-shaped map is
 /// "not a CRDT" here: it is never merged, and the write path has already
 /// refused it for a declared CRDT property.
 pub(crate) fn try_as_crdt(v: &Value) -> Option<Crdt> {

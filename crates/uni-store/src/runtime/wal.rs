@@ -610,7 +610,7 @@ impl WriteAheadLog {
     ///
     /// # Errors
     /// When the log's directory is not a directory
-    /// ([`Self::check_log_directory`]), or the log cannot be listed or read.
+    /// (`check_log_directory`), or the log cannot be listed or read.
     pub async fn initialize(&self) -> Result<u64> {
         self.check_log_directory().await?;
         self.wait_for_pending_seals().await;
@@ -1302,7 +1302,7 @@ impl WriteAheadLog {
     ///
     /// # Errors
     /// When the log's directory is not a directory
-    /// ([`Self::check_log_directory`]), or the log cannot be listed.
+    /// (`check_log_directory`), or the log cannot be listed.
     pub async fn has_segments(&self) -> Result<bool> {
         self.check_log_directory().await?;
         let metas = list_with_timeout(&self.store, Some(&self.prefix), DEFAULT_TIMEOUT).await?;

@@ -7,7 +7,7 @@ This guide covers all methods for installing Uni.
 | Component | Requirement |
 |-----------|-------------|
 | **OS** | Linux (x86_64, aarch64), macOS (x86_64, Apple Silicon) |
-| **Rust** (library and CLI) | 1.96 or newer (the workspace `rust-version`) |
+| **Rust** (library and CLI) | 1.97 or newer (the workspace `rust-version`) |
 | **Python** (bindings) | 3.10 or newer |
 | **Memory** | 4 GB RAM minimum, 16 GB recommended for large graphs |
 | **Disk** | SSD recommended for optimal performance |

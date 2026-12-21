@@ -91,7 +91,10 @@ edition = "2024"
 # Raised 1.91 -> 1.96 on 2026-10-19: wasmtime/wasmtime-wasi 49 (the first major
 # with the RUSTSEC-2026-0352/0359/0362/0363 fixes that extism also supports,
 # via extism 1.41) declare `rust-version = "1.96.0"`.
-rust-version = "1.96"
+# Raised 1.96 -> 1.97 on 2026-12-20: wasmtime/wasmtime-wasi 50 (the first major
+# with the RUSTSEC-2026-0633..0643/0646..0648 fixes that extism also supports,
+# via extism 1.42; 49.x got no backport) declare `rust-version = "1.97.0"`.
+rust-version = "1.97"
 authors = ["Dragonscale Industries Inc. <dev@dragonscale.ai>"]
 license = "Apache-2.0"
 repository = "https://github.com/rustic-ai/uni-db"

@@ -471,7 +471,7 @@ fn check_property_names(
 /// The declared form is the map a flushed CRDT column reads back as: the
 /// validated CRDT serialized through `serde_json`. A CRDT arrives as JSON
 /// text (Cypher writes one as a string literal) or as a map (the Rust and
-/// Python APIs, a value read back); both go through [`uni_crdt::decode`],
+/// Python APIs, a value read back); both go through [`uni_crdt::decode()`],
 /// which validates the type's invariants. `Null` stays `Null`.
 ///
 /// # Errors

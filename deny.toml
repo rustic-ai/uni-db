@@ -59,7 +59,13 @@ ignore = [
   # the same change (VERSION SYNC in both plugin Cargo.toml files). 49.0.4
   # (2026-10-20) fixes RUSTSEC-2026-0378/0379; the floor moved with it.
   # 49.0.6 (2026-11-19) fixes RUSTSEC-2026-0566..0573; the floor moved with it
-  # and the lock is at 49.0.7.
+  # and the lock is at 49.0.7. RUSTSEC-2026-0633..0643/0646..0648/0691..0693
+  # have no 49.x fix, so extism moved to 1.42 (wasmtime 50) and uni-plugin-wasm
+  # to wasmtime 50.0.4 (2026-12-20); the lock is at 50.0.5.
+  #
+  # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) is fixed only in
+  # curve25519-dalek 5.1, so uni-plugin moved to ed25519-dalek 3 (2026-12-20).
+  # RUSTSEC-2026-0649/0650/0659 were cleared by serde_json 1.0.157.
   #
   # RUSTSEC-2025-0057 (fxhash, unmaintained) was here and is gone (#174).
   #
