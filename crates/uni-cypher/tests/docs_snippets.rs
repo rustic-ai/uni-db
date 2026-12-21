@@ -1,37 +1,60 @@
 //! Doc-snippet parse harness.
 //!
-//! Extracts every fenced ```cypher / ```locy block from the documentation tree
-//! and asserts it parses against the real pest grammar. This is the compiler
-//! that the documentation surface previously lacked: prose review cannot catch
-//! `--` used as a comment, the `CREATE CONSTRAINT ... REQUIRE` syntax, or a
-//! `PROFILE` token that the grammar has never had.
+//! Extracts every fenced ```` ```cypher ```` / ```` ```locy ```` block (language
+//! tag matched case-insensitively) from the documentation tree and asserts it
+//! parses against the real pest grammar, through the same entry points the
+//! engine calls first: [`uni_cypher::parse`] for Cypher (what `Session::query`
+//! parses) and [`uni_cypher::parse_locy`] for Locy (what the Locy compiler
+//! parses). Prose review cannot catch `--` used as a comment (the grammar's
+//! `COMMENT` is `//` and `/* */` only, `cypher.pest:6-9`), an index declared as
+//! `ON Label (prop)`, or a token the grammar has never had.
 //!
-//! Three escape hatches, all deliberate and all visible in the source of the
-//! doc being skipped:
+//! # Statement splitting
 //!
-//! * An HTML comment `<!-- doctest: skip -->` on the line immediately before the
-//!   opening fence. **Preferred**, because it is invisible in rendered output and
-//!   leaves the fence info string alone, so mkdocs highlighting is unaffected.
-//!   Use for clause fragments, API-signature notation, and deliberate
-//!   counter-examples ("// Wrong" blocks) that are *supposed* not to parse.
-//! * A fence whose info string carries `no-parse` (e.g. ```` ```cypher no-parse ````).
-//! * A snippet containing an elision marker (`...` / `…`), because a
-//!   deliberately abbreviated fragment is not expected to parse.
+//! The grammar has no statement separator: `;` is not a token, and neither the
+//! query API nor the CLI REPL (one line, one statement) accepts several
+//! statements in one input. A block is therefore accepted when:
 //!
-//! Everything else must parse. When this test fails it prints `file:line` for
-//! each offending snippet along with the parse error.
+//! 1. the whole block parses as one statement; or
+//! 2. (Locy) a leading `MODULE` / `USE` prelude is lifted off and re-attached to
+//!    each statement below; then
+//! 3. the block splits on blank lines into at least one non-blank chunk, and
+//!    every chunk parses whole, or (for a chunk of several one-line statements
+//!    with no blank line between them) every non-blank line of it parses.
+//!
+//! A `;` is never treated as a separator, because no input path accepts it: a
+//! block that uses one fails, as it would when pasted into `Session::query`.
+//! Comment-only chunks are ignored.
+//!
+//! # Opting out
+//!
+//! The only opt-out is an HTML comment on the line before the opening fence
+//! (blank lines between them are allowed), invisible in rendered output:
+//!
+//! ```text
+//! <!-- doc-check: skip reason="shows the error a missing label raises" -->
+//! ```
+//!
+//! The reason is mandatory and must be non-empty. Use it only for a snippet that
+//! is meant not to parse: a deliberate counter-example, pseudo-syntax, or a
+//! fragment with `...` placeholders. A marker without a reason, or in the older
+//! `<!-- doctest: skip -->` form, is itself reported as a failure so every skip
+//! carries its justification in the doc source.
+//!
+//! On failure the test prints `path:line: <parser error>` for every failing
+//! block (the line is the opening fence), then the count.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Documentation roots scanned for snippets, relative to the repo root.
-const DOC_ROOTS: &[&str] = &["website/docs", "docs", "skills"];
+const DOC_ROOTS: &[&str] = &["website/docs", "skills/uni-db", "docs"];
 
-/// Info-string marker opting a fence out of the parse check.
-const OPT_OUT: &str = "no-parse";
+/// Prefix of the render-invisible opt-out marker on the line before a fence.
+const SKIP_MARKER: &str = "<!-- doc-check: skip";
 
-/// Render-invisible marker, placed on the line before the opening fence.
-const SKIP_COMMENT: &str = "<!-- doctest: skip -->";
+/// Earlier marker form, which carries no reason and is no longer accepted.
+const LEGACY_SKIP_MARKER: &str = "<!-- doctest: skip -->";
 
 #[derive(Debug)]
 struct Snippet {
@@ -40,12 +63,49 @@ struct Snippet {
     line: usize,
     lang: Lang,
     body: String,
+    /// Opt-out state from the marker above the fence.
+    skip: Skip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Cypher,
     Locy,
+}
+
+/// The opt-out state of a fence, read from the line above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skip {
+    /// No marker: the block must parse.
+    No,
+    /// A well-formed marker with its reason.
+    Justified(String),
+    /// A marker that is malformed or has no reason; reported as a failure.
+    Invalid(String),
+}
+
+/// Read the opt-out marker from the last non-blank line above a fence.
+fn skip_marker(line: &str) -> Skip {
+    let line = line.trim();
+    if line == LEGACY_SKIP_MARKER {
+        return Skip::Invalid(format!(
+            "`{LEGACY_SKIP_MARKER}` has no reason; use `<!-- doc-check: skip reason=\"...\" -->`"
+        ));
+    }
+    let Some(rest) = line.strip_prefix(SKIP_MARKER) else {
+        return Skip::No;
+    };
+    let reason = rest
+        .trim()
+        .strip_suffix("-->")
+        .map(str::trim)
+        .and_then(|r| r.strip_prefix("reason=\""))
+        .and_then(|r| r.strip_suffix('"'))
+        .map(str::trim);
+    match reason {
+        Some(r) if !r.is_empty() => Skip::Justified(r.to_string()),
+        _ => Skip::Invalid("doc-check skip marker needs a non-empty `reason=\"...\"`".to_string()),
+    }
 }
 
 fn repo_root() -> PathBuf {
@@ -71,20 +131,19 @@ fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Classify a fence info string, e.g. `cypher title="x"` -> `Some(Cypher)`.
+/// Classify a fence info string, e.g. `Cypher title="x"` -> `Some(Cypher)`.
 ///
-/// Returns `None` for languages we do not check and for opted-out fences.
+/// Returns `None` for languages we do not check.
 fn classify(info: &str) -> Option<Lang> {
-    let info = info.trim();
-    if info.contains(OPT_OUT) {
-        return None;
-    }
     // The language is the first whitespace-delimited token; mkdocs allows
     // trailing attributes such as `title=` and `linenums=`.
-    match info.split_whitespace().next()? {
-        "cypher" => Some(Lang::Cypher),
-        "locy" => Some(Lang::Locy),
-        _ => None,
+    let lang = info.split_whitespace().next()?;
+    if lang.eq_ignore_ascii_case("cypher") {
+        Some(Lang::Cypher)
+    } else if lang.eq_ignore_ascii_case("locy") {
+        Some(Lang::Locy)
+    } else {
+        None
     }
 }
 
@@ -107,16 +166,12 @@ fn extract(path: &Path) -> Vec<Snippet> {
         //
         // Scan back past blank lines for the skip marker, so it may sit above a
         // blank separator rather than jammed against the fence.
-        let skipped_by_comment = all[..idx]
+        let skip = all[..idx]
             .iter()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .is_some_and(|l| l.trim() == SKIP_COMMENT);
-        let lang = if skipped_by_comment {
-            None
-        } else {
-            classify(info)
-        };
+            .map_or(Skip::No, |l| skip_marker(l));
+        let lang = classify(info);
         let indent = line.len() - trimmed.len();
         let mut body = String::new();
         for (_, inner) in lines.by_ref() {
@@ -138,13 +193,15 @@ fn extract(path: &Path) -> Vec<Snippet> {
                 line: idx + 1,
                 lang,
                 body,
+                skip,
             });
         }
     }
     snippets
 }
 
-/// A snippet showing an abbreviated fragment is not expected to parse.
+/// A host-language string literal holding an abbreviated fragment is not
+/// checked. Fenced blocks get no such pass: they opt out with a marker.
 fn is_elided(body: &str) -> bool {
     body.contains("...") || body.contains('…')
 }
@@ -231,24 +288,31 @@ fn parses(body: &str, lang: Lang) -> Result<(), String> {
         return Ok(());
     }
 
-    // Fall back to per-statement parsing, coarse split first. Every non-blank
-    // chunk must parse, and there must be at least two, so a single-statement
-    // body cannot pass by a different route than the whole-body parse above.
-    // A chunk may itself hold several one-line statements with no blank line
-    // between them (`SHOW DATABASE` / `SHOW INDEXES` / ...), so each chunk is
-    // accepted if it parses whole *or* line by line. Without the per-chunk
-    // recursion, one such chunk would force the entire body down to
-    // line-splitting, where a legitimate multi-line statement then fails.
+    // Fall back to per-statement parsing, coarse split first: every non-blank
+    // blank-line-separated chunk must parse. A chunk may itself hold several
+    // statements with no blank line between them (`SHOW INDEXES` / `SHOW
+    // CONSTRAINTS`, or a `CREATE LABEL` spanning two lines followed by a
+    // `CREATE VECTOR INDEX`), so a chunk is accepted when its non-comment
+    // lines partition into consecutive runs that each parse as one statement.
     //
-    // Limitation: a broken multi-line statement whose every line happens to
+    // Limitation: a broken multi-line statement whose pieces each happen to
     // parse standalone would slip through. The whole-body attempt runs first,
-    // so this only ever sees blocks that already failed.
+    // so this only ever sees blocks that already failed, and every line must
+    // belong to a run that parses.
     let chunk_ok = |c: &str| -> bool {
         if parse_one(c).is_ok() {
             return true;
         }
         let lines: Vec<&str> = c.lines().filter(|l| !is_blank(l)).collect();
-        lines.len() >= 2 && lines.iter().all(|l| parse_one(l).is_ok())
+        // reachable[i]: lines[..i] partition into statements that parse.
+        let mut reachable = vec![false; lines.len() + 1];
+        reachable[0] = true;
+        for end in 1..=lines.len() {
+            reachable[end] = (0..end)
+                .rev()
+                .any(|start| reachable[start] && parse_one(&lines[start..end].join("\n")).is_ok());
+        }
+        reachable[lines.len()]
     };
 
     let chunks: Vec<&str> = body.split("\n\n").filter(|c| !is_blank(c)).collect();
@@ -534,65 +598,130 @@ fn embedded_cypher_literals_parse() {
     );
 }
 
+/// One-line summary of a parse error: its first line, the pest
+/// `= expected ...` line, and the offending source line, since the first line
+/// of a pest error is only its location.
+fn error_summary(err: &str) -> String {
+    let mut lines = err.lines();
+    let mut out = lines.next().unwrap_or("").trim().to_string();
+    let rest: Vec<&str> = lines.map(str::trim).collect();
+    if let Some(expected) = rest.iter().find(|l| l.starts_with("= ")) {
+        out.push(' ');
+        out.push_str(expected.trim_start_matches("= "));
+    }
+    // pest renders the source line as `<n> | <text>`.
+    let source = rest.iter().find_map(|l| {
+        let (num, text) = l.split_once(" | ")?;
+        num.trim().parse::<usize>().ok().map(|_| text.trim())
+    });
+    if let Some(text) = source {
+        out.push_str(" | at: ");
+        out.push_str(text);
+    }
+    out
+}
+
+#[test]
+fn skip_marker_requires_a_reason() {
+    assert_eq!(
+        skip_marker(r#"<!-- doc-check: skip reason="counter-example" -->"#),
+        Skip::Justified("counter-example".to_string())
+    );
+    assert!(matches!(
+        skip_marker(r#"<!-- doc-check: skip reason="  " -->"#),
+        Skip::Invalid(_)
+    ));
+    assert!(matches!(
+        skip_marker("<!-- doc-check: skip -->"),
+        Skip::Invalid(_)
+    ));
+    assert!(matches!(
+        skip_marker("<!-- doctest: skip -->"),
+        Skip::Invalid(_)
+    ));
+    assert_eq!(skip_marker("Some prose."), Skip::No);
+}
+
+#[test]
+fn fence_language_is_case_insensitive() {
+    assert_eq!(classify("Cypher"), Some(Lang::Cypher));
+    assert_eq!(classify("LOCY title=\"x\""), Some(Lang::Locy));
+    assert_eq!(classify("python"), None);
+    assert_eq!(classify(""), None);
+}
+
 #[test]
 fn documented_snippets_parse() {
     let root = repo_root();
     let snippets = gather();
     assert!(
         !snippets.is_empty(),
-        "harness found no snippets — the doc roots moved?"
+        "harness found no snippets: the doc roots moved?"
     );
 
     let mut failures = Vec::new();
-    let mut mistagged = Vec::new();
+    let mut justified = Vec::new();
     let mut checked = 0usize;
-    let mut skipped = 0usize;
 
     for s in &snippets {
-        if is_elided(&s.body) {
-            skipped += 1;
-            continue;
+        let rel = s.file.strip_prefix(&root).unwrap_or(&s.file);
+        let at = format!("{}:{}", rel.display(), s.line);
+        match &s.skip {
+            Skip::Justified(reason) => {
+                // Listed so a skip that has gone stale (the block parses now)
+                // is visible in the log; not a failure, since a counter-example
+                // may be valid syntax that fails later, at plan or run time.
+                let stale = if parses(&s.body, s.lang).is_ok() {
+                    " [parses now]"
+                } else {
+                    ""
+                };
+                justified.push(format!("{at}: skipped{stale}: {reason}"));
+                continue;
+            }
+            Skip::Invalid(why) => {
+                // Say whether the block parses, so the fix (delete the marker
+                // or give it a reason) is evident from the report.
+                let state = match parses(&s.body, s.lang) {
+                    Ok(()) => "block parses, remove the marker".to_string(),
+                    Err(e) => format!("block fails: {}", error_summary(&e)),
+                };
+                failures.push(format!("{at}: {why} ({state})"));
+                continue;
+            }
+            Skip::No => {}
         }
         checked += 1;
         let Err(e) = parses(&s.body, s.lang) else {
             continue;
         };
-        let rel = s.file.strip_prefix(&root).unwrap_or(&s.file);
-        let head = s.body.lines().next().unwrap_or("").trim();
-
         // A ```cypher fence holding Locy is a tagging bug, not a syntax bug:
-        // the code is correct, the fence label is wrong. Report it apart so the
-        // fix is `retag`, not `rewrite`.
+        // the fix is to retag the fence, not to rewrite the code.
         if s.lang == Lang::Cypher && parses(&s.body, Lang::Locy).is_ok() {
-            mistagged.push(format!("{}:{}  | {}", rel.display(), s.line, head));
+            failures.push(format!(
+                "{at}: fence is tagged `cypher` but holds Locy; retag it `locy`"
+            ));
             continue;
         }
-        failures.push(format!(
-            "{}:{} [{:?}] {}\n    | {}",
-            rel.display(),
-            s.line,
-            s.lang,
-            e,
-            head
-        ));
+        failures.push(format!("{at}: [{:?}] {}", s.lang, error_summary(&e)));
     }
 
     eprintln!(
-        "doc snippets: {} total, {} checked, {} skipped (elided), {} mistagged, {} failed",
+        "doc snippets: {} total, {} checked, {} skipped with a reason, {} failed",
         snippets.len(),
         checked,
-        skipped,
-        mistagged.len(),
+        justified.len(),
         failures.len()
     );
+    for j in &justified {
+        eprintln!("  {j}");
+    }
 
     assert!(
-        failures.is_empty() && mistagged.is_empty(),
-        "{} snippet(s) do not parse and {} fence(s) are tagged `cypher` but hold Locy:\n\n\
-         -- PARSE FAILURES --\n{}\n\n-- MISTAGGED FENCES (retag to ```locy) --\n{}\n",
+        failures.is_empty(),
+        "{} documentation snippet(s) fail the parse check:\n\n{}\n\n{} failing block(s)\n",
         failures.len(),
-        mistagged.len(),
         failures.join("\n"),
-        mistagged.join("\n"),
+        failures.len(),
     );
 }
