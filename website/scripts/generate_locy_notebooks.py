@@ -226,8 +226,10 @@ def _rust_eval_lines() -> list[str]:
         '    println!("{}: {} row(s)", name, rows.len());',
         "}",
         "",
-        "if let Some(rows) = result.rows() {",
-        '    println!("Rows: {:?}", rows);',
+        "for (i, cmd) in result.command_results().iter().enumerate() {",
+        "    if let Some(rows) = cmd.rows() {",
+        '        println!("Command #{} rows: {:?}", i + 1, rows);',
+        "    }",
         "}",
     ]
 
@@ -428,7 +430,7 @@ def _rust_notebook(case: LocyUseCase) -> dict[str, Any]:
             notebook_key,
             len(cells),
             [
-                ':dep uni-db = { path = "../../../crates/uni" }',
+                ':dep uni-db = { path = "../../../../crates/uni" }',
                 ':dep tokio = { version = "1", features = ["full"] }',
             ],
         )
@@ -628,8 +630,8 @@ def _cases() -> list[LocyUseCase]:
                 "YIELD KEY u, KEY r, 2 AS decision_code",
             ],
             expected_outcomes=[
-                "In `derived['access']`, `alice` should have `decision_code = 1` (ALLOW path).",
-                "In `derived['access']`, `bob` should have `decision_code = 2` (DENY override).",
+                "In the `access` rule's rows, `alice` should have `decision_code = 1` (ALLOW path).",
+                "In the `access` rule's rows, `bob` should have `decision_code = 2` (DENY override).",
                 "Exactly one derived row per `(user, resource)` should remain after priority filtering.",
             ],
         ),

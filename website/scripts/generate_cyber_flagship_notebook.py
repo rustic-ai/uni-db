@@ -442,7 +442,7 @@ def _build_notebook() -> dict[str, Any]:
                 "## 5) Integrated Hybrid Retrieval (`uni.search`)",
                 "",
                 "What this does:",
-                "Builds vector + full-text indexes on `KnowledgeDoc`, runs hybrid retrieval, and derives a per-CVE evidence boost.",
+                "Builds a full-text index on `KnowledgeDoc.content`, runs hybrid retrieval over it and the declared `embedding` vectors (no vector index is created, so the vector arm scans them), and derives a per-CVE evidence boost.",
                 "",
                 "What to expect:",
                 "Non-empty hybrid result rows (`doc_id`, `cve_id`, `score`, `vector_score`, `fts_score`).",

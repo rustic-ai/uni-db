@@ -48,38 +48,47 @@ We provide examples in **Python**, **Python with Pydantic OGM**, and **Rust** to
 
 ### Python Notebooks
 
-```bash
-# Install dependencies
-cd bindings/uni-db
-pip install -e .
+The Python bindings are a Rust extension, so a source checkout builds them first.
+This needs a Rust toolchain and [uv](https://docs.astral.sh/uv/):
 
-# Run Jupyter
-jupyter notebook examples/
+```bash
+# Build and install uni-db into the project's virtual environment
+cd bindings/uni-db
+uv sync --group dev
+uv run maturin develop
+
+# Run Jupyter in that environment
+uv run --with jupyter jupyter notebook examples/
 ```
 
 ### Pydantic OGM Notebooks
 
 ```bash
-# Install uni-pydantic
+# Install uni-pydantic; uv builds the local uni-db (../uni-db) as an editable dependency
 cd bindings/uni-pydantic
-poetry install
+uv sync --group dev
 
-# Run Jupyter
-poetry run jupyter notebook examples/
+# Run Jupyter in that environment
+uv run --with jupyter jupyter notebook examples/
 ```
 
 ### Rust Notebooks
 
-Rust notebooks require the `evcxr_jupyter` kernel:
+Rust notebooks require the `evcxr_jupyter` kernel. Each notebook loads the `uni-db`
+crate from the checkout with an evcxr `:dep` path relative to the notebook's directory,
+so open them from inside the repository:
 
 ```bash
 # Install the Rust Jupyter kernel
 cargo install evcxr_jupyter
 evcxr_jupyter --install
 
-# Run Jupyter
-jupyter notebook examples/rust/
+# Run Jupyter from the repository root
+jupyter notebook website/docs/examples/rust/
 ```
+
+`examples/rust/` holds the same five use-case notebooks plus `forks.ipynb`, a fork
+write-audit-publish walkthrough.
 
 ## What You'll Learn
 

@@ -3,7 +3,7 @@
 
 Each companion mirrors the Python flagship's domain at a compact ~12-cell
 shape: schema → seed inline → register a MockClassifier → CREATE MODEL +
-invocation → CALIBRATE → VALIDATE → EXPLAIN. The Rust side uses
+invocation → CALIBRATE → EXPLAIN. The Rust side uses
 MockClassifier (uni-locy crate) as the registered classifier so the
 notebook stays self-contained without ONNX or sklearn.
 """
@@ -50,8 +50,8 @@ def _code(key: str, idx: int, lines: list[str]) -> dict[str, Any]:
 def _deps(key: str, idx: int) -> dict[str, Any]:
     # evcxr dependency directives; paths are relative to this notebook.
     return _code(key, idx, [
-        ":dep uni-db = { path = \"../../../crates/uni\" }",
-        ":dep uni-locy = { path = \"../../../crates/uni-locy\" }",
+        ":dep uni-db = { path = \"../../../../crates/uni\" }",
+        ":dep uni-locy = { path = \"../../../../crates/uni-locy\" }",
         ":dep tokio = { version = \"1\", features = [\"full\"] }",
     ])
 
@@ -89,7 +89,7 @@ def _pdm_notebook() -> dict[str, Any]:
     cells.append(_md(key, len(cells), [
         "# Locy Neural Use Case: Predictive Maintenance (Rust)",
         "",
-        "Compact Rust counterpart to the Python predictive-maintenance flagship. Same Phase D capability surface — `CREATE MODEL` + `CALIBRATE` + `VALIDATE` + `EXPLAIN` — driving a small inline equipment graph through a `MockClassifier` rather than a registered Python callable.",
+        "Compact Rust counterpart to the Python predictive-maintenance flagship. Same Phase D capability surface — `CREATE MODEL` + `CALIBRATE` + `EXPLAIN` — driving a small inline equipment graph through a `MockClassifier` rather than a registered Python callable.",
     ]))
     cells.append(_md(key, len(cells), [
         "## How To Read This Notebook",
@@ -176,7 +176,7 @@ def _pdm_notebook() -> dict[str, Any]:
         "let asset_rows = result.derived_rules().await?.get(\"asset_risk\").map(|v| v.len()).unwrap_or(0);",
         "println!(\"Scored {} equipment\", asset_rows);",
     ]))
-    cells.append(_md(key, len(cells), ["## 6) CALIBRATE + VALIDATE"]))
+    cells.append(_md(key, len(cells), ["## 6) CALIBRATE"]))
     cells.append(_code(key, len(cells), [
         "let calibrate_program = r#\"",
         "CREATE MODEL failure_likelihood AS",
@@ -215,7 +215,7 @@ def _adr_notebook() -> dict[str, Any]:
     cells.append(_md(key, len(cells), [
         "# Locy Neural Use Case: Adverse Drug Reaction Signal Detection (Rust)",
         "",
-        "Compact Rust counterpart to the Python ADR flagship. Same shape: an inline pharmacovigilance graph + a `MockClassifier` registered under the model name + `CREATE MODEL` + `CALIBRATE` + `VALIDATE` + `EXPLAIN`.",
+        "Compact Rust counterpart to the Python ADR flagship. Same shape: an inline pharmacovigilance graph + a `MockClassifier` registered under the model name + `CREATE MODEL` + `CALIBRATE` + `EXPLAIN`.",
     ]))
     cells.append(_md(key, len(cells), ["## 1) Setup + Schema"]))
     cells.append(_deps(key, len(cells)))
@@ -324,7 +324,7 @@ def _ddi_notebook() -> dict[str, Any]:
     cells.append(_md(key, len(cells), [
         "# Locy Neural Use Case: Drug-Drug Interaction Risk Scoring (Rust)",
         "",
-        "Compact Rust counterpart to the Python DDI flagship. Same shape: inline pairwise-interaction graph + a `MockClassifier` + `CREATE MODEL` + `CALIBRATE` + `VALIDATE` + `EXPLAIN`. In production this is exactly where you'd plug in a small MLP head over precomputed R-GCN drug embeddings.",
+        "Compact Rust counterpart to the Python DDI flagship. Same shape: inline pairwise-interaction graph + a `MockClassifier` + `CREATE MODEL` + `CALIBRATE` + `EXPLAIN`. In production this is exactly where you'd plug in a small MLP head over precomputed R-GCN drug embeddings.",
     ]))
     cells.append(_md(key, len(cells), ["## 1) Setup + Schema"]))
     cells.append(_deps(key, len(cells)))
