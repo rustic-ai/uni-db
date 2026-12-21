@@ -45,13 +45,24 @@ permissions:
 # self-hosted aks-isolated-linux pool, set the variable to the self-hosted label
 # (shown in parens) in Settings > Secrets and variables > Actions > Variables;
 # to roll back, clear the variable.
-#   CI_RUNNER_XLARGE64  default ubuntu-xlarge  → set to linux-64core  — soak, fuzz,
-#                                                 model-check, metamorphic, dqp, tsan, miri, bench
+#   CI_RUNNER_XLARGE64  default ubuntu-xlarge  → set to linux-64core  — soak,
+#                                                 ignored-sweep, fault-model, fuzz, model-check,
+#                                                 metamorphic, metamorphic-binding, dqp, tsan,
+#                                                 miri, bench
 # Note XLARGE64's GitHub-hosted default is ubuntu-xlarge here vs ci.yml's
 # linux-xlarge-64 (preserving each workflow's pre-existing choice); the self-hosted
 # target you'd set it to (linux-64core) is shared. The cloud job is NOT indirected:
 # it is hardcoded to the GitHub-hosted linux-xlarge-32 (matches ci.yml) so its
 # LocalStack S3 tests always run on GitHub infra even after the self-hosted cutover.
+# Every `run:` step gets `bash -eo pipefail`. Without `shell:`, GitHub runs
+# steps under plain `bash -e`, where a pipeline's status is its LAST command's:
+# `iai_gate.py ... | tee` and `cargo miri test ... | tee` exited 0 whatever the
+# gate or the tests said. The perf gate printed FAIL (hnsw_top10_search +2.1%)
+# on three consecutive main runs from 2026-11-23 and the job stayed green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   soak:
     if: github.repository == 'rustic-ai/uni-db'
@@ -173,7 +184,7 @@ jobs:
   fault-model:
     if: github.repository == 'rustic-ai/uni-db'
     name: Fault-model state machine (failpoints)
-    runs-on: ubuntu-xlarge
+    runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

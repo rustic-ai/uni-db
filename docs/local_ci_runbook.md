@@ -4,7 +4,7 @@ This document lists every CI job from `.github/workflows/pr.yml` and `.github/wo
 with the **exact command** to run it locally, plus prerequisites, ordering, and the local-only
 gotchas that bite.
 
-> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-10-27.
+> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-12-20.
 > If a command here disagrees with `.github/workflows/{pr,ci}.yml`, the YAML wins — update this doc.
 > **Bump the date above whenever you add a job or change a command.** The stamp is how drift gets
 > noticed: it sat at 2026-07-26 through four later edits while three PR-blocking jobs went
@@ -142,6 +142,14 @@ cargo clippy --workspace \
   --exclude uni-tck --exclude uni-python-cuda --exclude uni-python-metal \
   --exclude uni-python-onnx-cuda --exclude uni-python-onnx-metal \
   --all-targets -- -D warnings
+# The standalone plugin examples are their own workspaces with their own
+# tracked Cargo.lock; a dependency change in a crate they reach (uni-plugin)
+# makes `--locked` fail here. Refresh with
+# `cargo update --workspace --manifest-path examples/<name>/Cargo.toml`.
+CARGO_TARGET_DIR=$PWD/target PYO3_PYTHON=python3 \
+  cargo check --locked --manifest-path examples/example-rhai-geo/Cargo.toml
+CARGO_TARGET_DIR=$PWD/target PYO3_PYTHON=python3 \
+  cargo check --locked --manifest-path examples/example-pyo3-geo/Cargo.toml
 ```
 
 ### Supply Chain (cargo-deny)
@@ -160,7 +168,8 @@ change to this repo** — see §5.
 # The fuzz crate's own lockfile must be current; the job checks it first.
 # (`static_guards.py --with-fuzz-lock` runs the same check, on stable.)
 cargo +nightly metadata --locked --format-version 1 > /dev/null
-for target in cypher_parse locy_parse wal_decode btic_decode; do
+for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge \
+    schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
   # Corpus-dir order is load-bearing. libFuzzer writes newly-discovered inputs
   # into the FIRST directory listed and treats the rest as read-only, so
   # `corpus/$target` must come first: naming `seeds/$target` first makes the
@@ -168,7 +177,7 @@ for target in cypher_parse locy_parse wal_decode btic_decode; do
   # buries its handful of regression inputs under a few hundred generated files.
   mkdir -p "corpus/$target"
   seeds=""
-  # Only some targets have a seed dir (today: btic_decode alone), and a missing
+  # Only some targets have a seed dir, and a missing
   # path makes libFuzzer error rather than skip it.
   [ -d "seeds/$target" ] && seeds="seeds/$target"
   cargo +nightly fuzz run --target x86_64-unknown-linux-gnu \
@@ -225,13 +234,13 @@ UNI_GC_TRACE=1 cargo nextest run -p uni-plugin-builtin -p uni-plugin-rhai -E 'te
 # #[ignore]d because fail-rs's registry and the counters in lance_branch.rs are
 # process-global.
 cargo nextest run -p uni-db -p uni-store --features failpoints --run-ignored all \
-  -E 'test(/resilience|recovery|durability|crash_harness/)'
+  -E 'test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)'
 
 # And the other half of the contract -- the seams must stay inert without the
 # feature, since that is what every other job builds:
 cargo nextest run -p uni-store -E 'test(/resilience|recovery/)'
 ```
-152 tests, 19 s warm. The cold cost is 3 min 41 s and is almost entirely the
+290 tests (2026-12-20), ~25 s warm. The cold cost is 3 min 41 s and is almost entirely the
 second feature configuration compiling, so expect a slow first run after any
 dependency change.
 
@@ -487,8 +496,21 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
 AWS_ENDPOINT_URL=http://localhost:4566 AWS_ALLOW_HTTP=true \
   cargo nextest run -p uni-db --test integration --run-ignored all \
     -E 'test(/^hybrid_localstack_e2e::/)'
+# Again with the endpoint and credentials left to the cloud configuration alone.
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
+AWS_ENDPOINT_URL=http://localhost:4566 AWS_ALLOW_HTTP=true UNI_LOCALSTACK_CONFIG_ONLY=1 \
+  cargo nextest run -p uni-db --test integration --run-ignored all \
+    -E 'test(/^hybrid_localstack_e2e::/)'
 
-docker rm -f uni-localstack          # teardown
+# Azurite + the `uni-test` bucket, then the object-store emulator smoke tests.
+scripts/ci/start_emulators.sh
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
+AWS_ENDPOINT_URL=http://localhost:4566 AWS_ALLOW_HTTP=true \
+  cargo nextest run -p uni-db --test integration --run-ignored all \
+    -E 'test(/^emulator_smoke::/) and not test(fake_gcs_store_round_trips)'
+
+scripts/ci/start_emulators.sh stop   # teardown
+docker rm -f uni-localstack
 ```
 
 ### Documentation
@@ -618,6 +640,43 @@ into `.uni_cache/` (override with `UNI_CACHE_DIR`). `--profile soak` is
 required: the 1M-row trigger probes take 8–13 minutes in a debug build, past
 the default profile's 180 s ceiling.
 
+### The other `nightly.yml` lanes
+
+All use the nextest `soak` profile except loom/shuttle, miri and the benches.
+`--profile soak` is what lifts the 180 s ceiling for the long seeds.
+```bash
+# Soak & Stress
+UNI_FORK_SOAK_FORKS=40 UNI_FORK_SOAK_MUTATIONS=300 UNI_FORK_SOAK_RESTARTS=4 ORACLE_SOAK_CASES=10000 \
+  cargo nextest run --profile soak -p uni-db -p uni-store -p uni-locy-oracle --run-ignored ignored-only \
+  -E '(test(/soak/) | test(/stress/)) and not test(/dqp::/)'
+# Fault-model state machine
+FAULT_MODEL_RUNS=20 FAULT_MODEL_STEPS=200 cargo nextest run --profile soak -p uni-db \
+  --features failpoints --run-ignored ignored-only -E 'test(/fault_model::/)'
+# Concurrency model check (loom at 3 preemptions, then shuttle)
+LOOM_MAX_PREEMPTIONS=3 cargo nextest run -p uni-store --features loom --test occ_model
+cargo nextest run -p uni-store --features shuttle --test occ_model
+# Metamorphic, binding (5 shards in CI, each its own seed) and DQP soaks
+METAMORPHIC_CASES=50000 cargo nextest run --profile soak -p uni-db --test integration --run-ignored ignored-only \
+  -E 'test(/metamorphic::/) and test(soak) and not test(/dqp::/) and not test(/binding::/)'
+METAMORPHIC_CASES=10000 PROPTEST_RNG_SEED=<seed> cargo nextest run --profile soak -p uni-db --test integration \
+  --run-ignored ignored-only -E 'test(metamorphic::binding::binding_guard_soak)'
+DQP_CASES=10000 cargo nextest run --profile soak -p uni-db --test integration --run-ignored ignored-only \
+  -E 'test(/metamorphic::dqp::/) and test(soak)'
+# ThreadSanitizer on the SSI suite (nightly toolchain, build-std)
+RUSTFLAGS=-Zsanitizer=thread PROPTEST_CASES=16 \
+TSAN_OPTIONS="suppressions=$PWD/.config/tsan-suppressions.txt:halt_on_error=0:exitcode=66:second_deadlock_stack=1:history_size=4" \
+  cargo +nightly nextest run -Z build-std --target x86_64-unknown-linux-gnu -p uni-db --test integration \
+  --test-threads 1 -E 'test(/ssi_invariants::/) | test(/ssi_occ_e2e::/) | test(/ssi_stress::/)'
+# Miri on uni-crdt
+cargo +nightly-2026-07-11 miri test -p uni-crdt --lib -- --test-threads=1
+# Benches: stanza check (see the job), type-check, then the three commit benches
+cargo check -p uni-db --benches
+cargo bench -p uni-db --bench ssi_commit_overhead
+cargo bench -p uni-db --bench concurrent_mutations
+cargo bench -p uni-db --bench commit_throughput
+# Fuzz: the Fuzz Smoke loop above with -max_total_time=300; Cloud: as in ci.yml.
+```
+
 ---
 
 ## 4. Not run locally
@@ -631,6 +690,13 @@ the default profile's 180 s ceiling.
 ## 5. Local-only gotchas
 
 - **`RUSTC_WRAPPER=""`** — see §0. Unset any global wrapper for cargo/maturin.
+- **A pipe into `tee` hides a failure unless the shell has `pipefail`.** The
+  workflows set `defaults: run: shell: bash` (`bash -eo pipefail`) since
+  2026-12-20. Before that the perf gate (`iai_gate.py ... | tee`) and the miri
+  steps (`cargo miri test ... | tee`) ran under plain `bash -e` and exited 0 on
+  failure: main's perf gate printed FAIL on three consecutive runs while the job
+  stayed green. Locally, judge a piped command by `${PIPESTATUS[0]}` or run it
+  under `set -o pipefail`.
 - **Wheel size: use `--profile dist`, not `--release`.** `maturin build --release` produces a
   wheel ~1.4x the published size (measured: 115.8 MiB vs 83.6 MiB; `lib_uni_db.so` 317.3 vs
   223.5 MiB). `release` uses `codegen-units = 16` for build speed; `dist` uses `1`, which lets
