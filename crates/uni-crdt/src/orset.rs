@@ -685,7 +685,13 @@ mod tests {
     fn issue_369_randomized_merge_laws_and_invariant() {
         let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
         let (mut comm, mut assoc, mut idem, mut order, mut inconsistent) = (0, 0, 0, 0, 0);
-        let trials = 2000;
+        // Miri interprets ~10^4x slower than a native debug run: the full 2000
+        // trials take ~0.3-0.5 s natively and ran past 45 minutes under miri,
+        // beyond the nightly miri job's 90-minute budget. The miri lane looks
+        // for undefined behaviour, which a few trials exercise; every native
+        // lane still runs all 2000. Set here, not by env var: miri hides the
+        // environment.
+        let trials = if cfg!(miri) { 20 } else { 2000 };
         for _ in 0..trials {
             let mut base: ORSet<String> = ORSet::new();
             base.add("p".into());

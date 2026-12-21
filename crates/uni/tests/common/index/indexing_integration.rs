@@ -41,7 +41,8 @@ async fn test_auto_embedding_and_vector_search() -> Result<()> {
         .await?;
 
     let tx = db.session().tx().await?;
-    tx.execute("CREATE LABEL Document (content STRING)").await?;
+    tx.execute("CREATE LABEL Document (content STRING, embedding VECTOR(384))")
+        .await?;
     tx.execute(
         r#"
         CREATE VECTOR INDEX doc_embed_idx

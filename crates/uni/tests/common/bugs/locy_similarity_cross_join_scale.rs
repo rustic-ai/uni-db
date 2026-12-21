@@ -157,8 +157,10 @@ const SIMILAR: &str = "similar_to(m.embedding, e.embedding) >= 0.99";
 struct Pairing {
     /// Rows the `CrossJoinExec` operators produced.
     cross_join_rows: usize,
-    /// Time in the `CrossJoinExec` operators, in milliseconds.
-    cross_join_ms: f64,
+    /// Time in the `CrossJoinExec` operators, in milliseconds, or `None` when
+    /// PROFILE did not measure it. It reports none for a DataFusion cross
+    /// join today, since that figure includes the build side's time.
+    cross_join_ms: Option<f64>,
     /// Time in the `FilterExec` operators, in milliseconds.
     filter_ms: f64,
 }
@@ -172,7 +174,7 @@ async fn pairing(db: &Uni, predicate: &str) -> Result<Pairing> {
     let (_, profile) = db.session().locy_with(&program).profile().await?;
     let mut out = Pairing {
         cross_join_rows: 0,
-        cross_join_ms: 0.0,
+        cross_join_ms: None,
         filter_ms: 0.0,
     };
     let operators = profile
@@ -186,7 +188,9 @@ async fn pairing(db: &Uni, predicate: &str) -> Result<Pairing> {
     for o in operators {
         if o.operator.starts_with("CrossJoinExec") {
             out.cross_join_rows += o.actual_rows.expect("CrossJoinExec rows measured");
-            out.cross_join_ms += o.time_ms.expect("CrossJoinExec time measured");
+            if let Some(ms) = o.time_ms {
+                *out.cross_join_ms.get_or_insert(0.0) += ms;
+            }
         } else if o.operator.starts_with("FilterExec") {
             out.filter_ms += o.time_ms.expect("FilterExec time measured");
         }
@@ -241,8 +245,11 @@ async fn similarity_pairing_time_grows_with_the_product_of_both_sides() -> Resul
             let rows_equal = pairing(&db, "m.k = e.k").await?.cross_join_rows;
             println!(
                 "dim={dim:3} n={n:5}  similar_to: {t_similar:>10.2?} ({} pairs; cross join \
-                 {:.1} ms, filter {:.1} ms)  equality: {t_equal:>10.2?} ({rows_equal} pairs)",
-                p.cross_join_rows, p.cross_join_ms, p.filter_ms
+                 {}, filter {:.1} ms)  equality: {t_equal:>10.2?} ({rows_equal} pairs)",
+                p.cross_join_rows,
+                p.cross_join_ms
+                    .map_or_else(|| "unmeasured".to_owned(), |ms| format!("{ms:.1} ms")),
+                p.filter_ms
             );
             assert_eq!((similar, equal), (n, n));
         }

@@ -520,7 +520,14 @@ mod tests {
     fn issue_368_randomized_merge_laws() {
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let (mut comm, mut assoc, mut idem, mut order, mut trials) = (0, 0, 0, 0, 0);
-        for _ in 0..2000 {
+        // Miri interprets ~10^4x slower than a native debug run: the full 2000
+        // trials take ~0.3-0.5 s natively and ran past 45 minutes under miri,
+        // beyond the nightly miri job's 90-minute budget. The miri lane looks
+        // for undefined behaviour, which a few trials exercise; every native
+        // lane still runs all 2000. Set here, not by env var: miri hides the
+        // environment.
+        let rounds = if cfg!(miri) { 20 } else { 2000 };
+        for _ in 0..rounds {
             let actors = ["r0", "r1", "r2"];
             let mut reps: Vec<VCRegister<String>> = actors
                 .iter()
