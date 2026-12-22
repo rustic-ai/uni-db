@@ -11306,6 +11306,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "rmp-serde",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha3",

@@ -201,6 +201,16 @@ pub(crate) struct CsrSlot {
     pub(crate) stale: bool,
 }
 
+impl CsrSlot {
+    /// The identity of this slot. A slot keeps it while any lease is held on
+    /// it (its lease counter survives a replacement of the CSR, and a leased
+    /// slot is never removed), so it matches [`CsrLease::slot_id`] of every
+    /// lease taken on it.
+    pub(crate) fn slot_id(&self) -> CsrSlotId {
+        CsrSlotId(Arc::as_ptr(&self.leases) as usize)
+    }
+}
+
 /// The cached Main CSRs of one adjacency manager.
 pub(crate) struct SlotTable {
     pub(crate) map: DashMap<CsrKey, CsrSlot>,
@@ -332,16 +342,6 @@ impl SlotTable {
             leases: Arc::clone(&slot.leases),
             budget: Arc::clone(&self.budget),
         })
-    }
-
-    /// Whether `key` has a slot that a reader holds a lease on.
-    /// The identity of the slot for `key`, if one is installed. A slot
-    /// keeps it while any lease is held on it (its lease counter survives a
-    /// replacement of the CSR, and a leased slot is never removed).
-    pub(crate) fn slot_id(&self, key: CsrKey) -> Option<CsrSlotId> {
-        self.map
-            .get(&key)
-            .map(|slot| CsrSlotId(Arc::as_ptr(&slot.leases) as usize))
     }
 
     /// Removes the slot for `key` when no lease is held on it.

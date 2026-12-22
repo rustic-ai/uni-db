@@ -56,6 +56,7 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }

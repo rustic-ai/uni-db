@@ -18,9 +18,10 @@
 //!    O(out-degree) entry scan.
 //! 2. **Frozen segments** — a `Vec<Arc<FrozenCsrSegment>>`. Each frozen segment is a
 //!    plain `HashMap` (lock-free read). The read iterates this vec; each segment is
-//!    short-circuited via [`FrozenCsrSegment::has_entries_for`] when it contributed
-//!    no edges of the queried `(edge_type, direction)`, AND its tombstones map is
-//!    empty. Both checks are O(1).
+//!    short-circuited when it contributed no edges of the queried
+//!    `(edge_type, direction)` (the lookup of its inserts misses, and the same
+//!    lookup serves the read when it hits), AND its tombstones map is empty.
+//!    Both checks are O(1).
 //! 3. **Active overlay** — single `RwLock<L0CsrSegment>` taken once per read; same
 //!    short-circuits applied as for frozen segments.
 //!
@@ -243,26 +244,33 @@ impl Drop for PinGuard {
 fn dedup_entries_by_eid(entries: &mut Vec<(u64, Vid, Eid, u64)>) {
     use std::collections::hash_map::Entry;
 
-    let mut best: HashMap<Eid, usize> = HashMap::new();
-    for (idx, (_, _, eid, ver)) in entries.iter().enumerate() {
-        match best.entry(*eid) {
+    // Warms and compactions run this over every entry of a CSR, so it hashes
+    // each entry once, with a hasher suited to integer ids (eids are
+    // allocated by this database, not supplied by a client), and skips the
+    // removal pass when no eid repeats, the usual case.
+    let mut best: rustc_hash::FxHashMap<Eid, usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    for (idx, &(_, _, eid, ver)) in entries.iter().enumerate() {
+        match best.entry(eid) {
             Entry::Vacant(e) => {
                 e.insert(idx);
             }
             Entry::Occupied(mut e) => {
-                if *ver < entries[*e.get()].3 {
+                if ver < entries[*e.get()].3 {
                     e.insert(idx);
                 }
             }
         }
     }
-    let keep: HashSet<usize> = best.into_values().collect();
-    let mut idx = 0;
-    entries.retain(|_| {
-        let k = keep.contains(&idx);
-        idx += 1;
-        k
-    });
+    if best.len() == entries.len() {
+        return;
+    }
+    let mut keep = vec![false; entries.len()];
+    for idx in best.into_values() {
+        keep[idx] = true;
+    }
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().unwrap_or(false));
 }
 
 /// What storage publishes at the read cut a compaction runs after: every
@@ -479,16 +487,16 @@ impl AdjacencyManager {
     /// warmed, so either way the read would return only the overlay's edges.
     /// Release builds do not evaluate the check.
     fn csr_for_read(&self, key: CsrKey, cover: Cover<'_>) -> Option<Arc<MainCsr>> {
-        let csr = self.slots.map.get(&key).map(|slot| Arc::clone(&slot.csr));
+        // One map lookup serves both the read and the lease check: this runs
+        // once per neighbor read, so a second lookup (a SipHash of the key)
+        // was a measurable share of a debug build's traversal cost.
+        let slot = self.slots.map.get(&key);
         debug_assert!(
             match cover {
                 Cover::BestEffort => true,
                 Cover::Leased(reader) =>
                     !self.strict_leases
-                        || self
-                            .slots
-                            .slot_id(key)
-                            .is_some_and(|slot| reader.holds(slot)),
+                        || slot.as_ref().is_some_and(|s| reader.holds(s.slot_id())),
             },
             "adjacency read of (edge_type {}, {:?}) without a CSR lease of the reader's \
              own: warm the type through a lease-returning call, hold the lease while \
@@ -496,7 +504,7 @@ impl AdjacencyManager {
             key.0,
             key.1
         );
-        csr
+        slot.map(|slot| Arc::clone(&slot.csr))
     }
 
     /// Returns neighbors for the current state (hot path, no version filtering).
@@ -568,15 +576,13 @@ impl AdjacencyManager {
             // so this is a strict speedup that scales away with frozen-segment count
             // when most segments don't touch the queried edge type. See issue #55.
             for segment in self.frozen_segments.read().iter() {
-                let has_inserts = segment.has_entries_for(edge_type, dir);
+                // One lookup decides the skip and serves the read.
+                let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
-                if !has_inserts && !has_tombstones {
+                if inserts.is_none() && !has_tombstones {
                     continue;
                 }
-                if has_inserts
-                    && let Some(adj) = segment.inserts.get(&(edge_type, dir))
-                    && let Some(neighbors) = adj.get(&vid)
-                {
+                if let Some(neighbors) = inserts.and_then(|adj| adj.get(&vid)) {
                     result.extend(neighbors.iter().map(|&(neighbor, eid, _)| (neighbor, eid)));
                 }
                 // Apply tombstones against ALL prior results (Main CSR + older segments).
@@ -591,10 +597,8 @@ impl AdjacencyManager {
             // Same short-circuits as the frozen branch, plus we hold the read lock
             // for the whole branch so DashMap atomic-op cost is paid once, not twice.
             let active = self.active_overlay.read();
-            let active_has_inserts = active.has_entries_for(edge_type, dir);
             let active_has_tombstones = !active.tombstones.is_empty();
-            if active_has_inserts
-                && let Some(adj) = active.inserts.get(&(edge_type, dir))
+            if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
             {
                 result.extend(neighbors.iter().map(|&(neighbor, eid, _)| (neighbor, eid)));
@@ -681,15 +685,13 @@ impl AdjacencyManager {
             // 2. Frozen segments — filter inserts by version, apply tombstones.
             // Same skip-irrelevant-segment short-circuit as get_neighbors. See issue #55.
             for segment in self.frozen_segments.read().iter() {
-                let has_inserts = segment.has_entries_for(edge_type, dir);
+                // One lookup decides the skip and serves the read.
+                let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
-                if !has_inserts && !has_tombstones {
+                if inserts.is_none() && !has_tombstones {
                     continue;
                 }
-                if has_inserts
-                    && let Some(adj) = segment.inserts.get(&(edge_type, dir))
-                    && let Some(neighbors) = adj.get(&vid)
-                {
+                if let Some(neighbors) = inserts.and_then(|adj| adj.get(&vid)) {
                     result.extend(
                         neighbors
                             .iter()
@@ -709,10 +711,8 @@ impl AdjacencyManager {
 
             // 3. Active overlay — add version-filtered inserts, then apply tombstones
             let active = self.active_overlay.read();
-            let active_has_inserts = active.has_entries_for(edge_type, dir);
             let active_has_tombstones = !active.tombstones.is_empty();
-            if active_has_inserts
-                && let Some(adj) = active.inserts.get(&(edge_type, dir))
+            if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
             {
                 for &(neighbor, eid, ver) in neighbors {
@@ -1703,6 +1703,34 @@ impl std::fmt::Debug for AdjacencyManager {
 mod tests {
     use super::*;
     use crate::storage::adjacency_budget::{CsrLeaseSet, NoCsrLease};
+
+    /// Each eid keeps its lowest version; among equal versions the first seen
+    /// wins; the survivors keep their input order.
+    #[test]
+    fn dedup_keeps_lowest_version_first_seen_in_input_order() {
+        let e = |offset: u64, neighbor: u64, eid: u64, ver: u64| {
+            (offset, Vid::new(neighbor), Eid::new(eid), ver)
+        };
+        let mut entries = vec![
+            e(3, 30, 7, 5),
+            e(1, 10, 9, 2),
+            e(3, 31, 7, 4),
+            e(2, 20, 8, 6),
+            e(1, 11, 9, 2),
+            e(3, 32, 7, 9),
+        ];
+        dedup_entries_by_eid(&mut entries);
+        assert_eq!(
+            entries,
+            vec![e(1, 10, 9, 2), e(3, 31, 7, 4), e(2, 20, 8, 6)]
+        );
+
+        // No eid repeats: every entry stays, in order.
+        let unique = vec![e(2, 20, 4, 1), e(0, 10, 1, 3), e(1, 11, 2, 2)];
+        let mut copy = unique.clone();
+        dedup_entries_by_eid(&mut copy);
+        assert_eq!(copy, unique);
+    }
 
     #[test]
     fn test_insert_and_get_neighbors() {

@@ -9009,6 +9009,7 @@ dependencies = [
  "object_store 0.14.2",
  "parking_lot",
  "rmp-serde",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha3",
