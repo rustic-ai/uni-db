@@ -960,7 +960,8 @@ impl BulkWriter {
             for (idx, props) in vertices.iter().enumerate() {
                 // NOT NULL constraints
                 for (prop_name, meta) in props_meta {
-                    if !meta.nullable && props.get(prop_name).is_none_or(|v| v.is_null()) {
+                    if meta.required_on_write() && props.get(prop_name).is_none_or(|v| v.is_null())
+                    {
                         return Err(anyhow::Error::from(UniError::Constraint {
                             message: format!(
                                 "NOT NULL constraint violation at row {}: property '{}' cannot be null for label '{}'",

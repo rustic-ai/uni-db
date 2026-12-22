@@ -2191,12 +2191,16 @@ impl StorageManager {
         Ok(total)
     }
 
-    /// The nullability to record for a property being *added* to `entity`.
+    /// The stored nullability for a property being *added* to `entity`.
     ///
     /// A `NOT NULL` property cannot be satisfied by rows that already exist --
-    /// they have no value for it. It is recorded as nullable instead, with a
-    /// warning, so the catalog matches what the data can support; `NOT NULL`
-    /// is still enforced forward, at write time. Only for a property the
+    /// they have no value for it. Its column is stored nullable instead, and
+    /// the caller records the declaration as
+    /// [`PropertyMeta::required_for_writes`](uni_common::core::schema::PropertyMeta::required_for_writes)
+    /// (`SchemaDraft::set_required_for_writes`), so `NOT NULL` is enforced on
+    /// every write after the declaration while the existing rows keep `null`.
+    /// Returns `true` for a nullable column: either declared nullable, or
+    /// declared `NOT NULL` over existing rows. Only for a property the
     /// catalog does not hold yet: rewriting the declaration of one it already
     /// holds is what made unchanged re-declarations collide (#286).
     ///
@@ -2217,12 +2221,12 @@ impl StorageManager {
         if rows == 0 {
             return Ok(false);
         }
-        tracing::warn!(
+        tracing::info!(
             entity,
             property,
             rows,
-            "declaring a NOT NULL property on a populated entity; \
-             recording it as nullable because existing rows have no value"
+            "declaring a NOT NULL property on a populated entity: existing rows \
+             keep no value (stored nullable), new writes must supply it"
         );
         Ok(true)
     }

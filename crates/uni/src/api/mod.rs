@@ -1096,15 +1096,23 @@ async fn migrate_post_fork_labels(
 /// Record nullable, in a fork's merged view, every `NOT NULL` property its
 /// parent declared after the fork was created.
 ///
-/// Primary records a `NOT NULL` declared over its own populated label or edge
+/// Primary stores a `NOT NULL` declared over its own populated label or edge
 /// type nullable (`StorageManager::new_property_nullability`), but it counts
 /// only its own rows: a fork holding rows of the entity without the value
 /// (schemaless rows written before the declaration, flushed or still in the
 /// fork's WAL) saw the declaration as `NOT NULL`, and its next flush failed on
 /// the non-nullable column, for good. The fork's view, never saved, holds the
-/// property nullable instead, as primary would had it held those rows; the
-/// fork's later writes are not held to it either, and promoting such a row to
-/// primary is still refused by primary's own check. A property the fork
+/// property nullable instead.
+///
+/// The fork's own writes are not held to it either (`required_for_writes` is
+/// cleared in the view), unlike primary's writes after a populated
+/// declaration: the fork did not declare it, it was created under a schema
+/// without it, and its rows of the entity written before the declaration
+/// (which primary cannot count) are indistinguishable from those written
+/// after. The constraint binds where the parent's data is written: promoting
+/// such a row to primary is refused by primary's own check. A `NOT NULL`
+/// primary declared before the fork was created is inherited and enforced on
+/// the fork's writes. A property the fork
 /// declared itself (`SchemaDelta::added_properties`) keeps its declaration:
 /// the fork's own populated check applied to it. "After the fork" is
 /// `PropertyMeta::added_in` at or above `ForkInfo::schema_version_at_creation`
@@ -1124,8 +1132,9 @@ fn relax_post_fork_not_null(
                 .added_properties
                 .iter()
                 .any(|a| &a.owner == entity && &a.property == name);
-            if !meta.nullable && meta.added_in >= since && !fork_local {
+            if meta.required_on_write() && meta.added_in >= since && !fork_local {
                 meta.nullable = true;
+                meta.required_for_writes = false;
                 relaxed.push(format!("{entity}.{name}"));
             }
         }

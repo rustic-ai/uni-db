@@ -6,8 +6,8 @@
 ``EdgeTypeBuilder.property`` declares ``NOT NULL`` (``property_nullable`` an
 optional property). A relationship that lacks or nulls a ``NOT NULL`` property
 raises ``UniConstraintError`` on Cypher writes and on the bulk writer. A
-``NOT NULL`` property added to an edge type that already holds relationships is
-recorded nullable.
+``NOT NULL`` property added to an edge type that already holds relationships
+leaves them without a value and holds every later write to it.
 """
 
 import pytest
@@ -75,7 +75,7 @@ def test_edge_not_null_on_the_bulk_writer():
     tx.rollback()
 
 
-def test_not_null_on_a_populated_edge_type_is_recorded_nullable():
+def test_not_null_on_a_populated_edge_type_applies_to_new_writes():
     db = uni_db.Uni.in_memory()
     _run(db, "CREATE LABEL P (name STRING)")
     _run(db, "CREATE EDGE TYPE R (note STRING) FROM P TO P")
@@ -83,9 +83,14 @@ def test_not_null_on_a_populated_edge_type_is_recorded_nullable():
     db.schema().edge_type("R", ["P"], ["P"]).property("since", "int64").apply()
     info = db.get_edge_type_info("R")
     since = next(p for p in info.properties if p.name == "since")
-    assert since.nullable
+    # Introspection reports the declaration new writes are held to.
+    assert not since.nullable
     db.flush()
     assert _count(db) == 1
+    with pytest.raises(uni_db.UniConstraintError, match="since"):
+        _run(db, AB + "CREATE (a)-[:R {note: 'new'}]->(b)")
+    _run(db, AB + "CREATE (a)-[:R {since: 1}]->(b)")
+    assert _count(db) == 2
 
 
 @pytest.mark.asyncio

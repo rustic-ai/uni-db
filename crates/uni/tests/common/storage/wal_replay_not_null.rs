@@ -10,7 +10,8 @@
 //! replayed, every flush failed on the non-nullable column ("declared as
 //! non-nullable but contains null values"), for good. The open now records
 //! each such property nullable (as a `NOT NULL` declared over a populated
-//! entity is), relaxes its stored column, and the flush succeeds.
+//! entity is), relaxes its stored column, and the flush succeeds. The
+//! declaration still holds every write made after the open.
 //!
 //! The records are written into the store's WAL directly, as the older binary
 //! would have left them.
@@ -160,6 +161,9 @@ async fn wal_replay_not_null_violation_relaxes_and_flushes() -> Result<()> {
         count(&s, "MATCH ()-[r:KNOWS]->() RETURN count(r) AS c").await?,
         2
     );
+    // The replayed history is accepted; writes after the open are still
+    // held to the declarations.
+    assert_not_null_refused(&s).await?;
     drop(s);
     drop(db);
 
@@ -170,5 +174,26 @@ async fn wal_replay_not_null_violation_relaxes_and_flushes() -> Result<()> {
         count(&db.session(), "MATCH (p:Person) RETURN count(p) AS c").await?,
         3
     );
+    assert_not_null_refused(&db.session()).await?;
+    Ok(())
+}
+
+/// A new `Person` without `age` and a new `KNOWS` without `since` are
+/// refused with `UniError::Constraint`.
+async fn assert_not_null_refused(s: &Session) -> Result<()> {
+    for (cypher, prop) in [
+        ("CREATE (:Person {name: 'new'})", "age"),
+        (
+            "MATCH (a:Person {name: 'a'}), (b:Person {name: 'b'}) CREATE (a)-[:KNOWS]->(b)",
+            "since",
+        ),
+    ] {
+        match run(s, cypher).await {
+            Err(UniError::Constraint { message }) => {
+                assert!(message.contains(prop), "{cypher}: {message}")
+            }
+            other => panic!("{cypher}: expected UniError::Constraint, got {other:?}"),
+        }
+    }
     Ok(())
 }

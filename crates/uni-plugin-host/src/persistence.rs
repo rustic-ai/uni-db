@@ -83,7 +83,8 @@ impl LazyCypherSink {
             .host_executor
             .get()
             .ok_or_else(|| "LazyCypherSink: host executor not wired".to_owned())?;
-        exec.execute_write_cypher(cypher)
+        // The database's own bookkeeping, not a caller's statement.
+        exec.execute_write_cypher(&uni_plugin::scheduler::CallerContext::system(), cypher)
     }
 }
 

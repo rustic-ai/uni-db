@@ -168,6 +168,11 @@ pub struct ProcedureContext<'a> {
     pub deadline: Option<Duration>,
     /// Authenticated principal, if any.
     pub principal: Option<&'a Principal>,
+    /// The calling session's own plugin registry (its session-scoped
+    /// plugins), if any. A procedure that runs Cypher on the caller's behalf
+    /// passes it on, with the principal and the deadline, so that Cypher
+    /// resolves the same plugins the caller's statement does.
+    pub session_registry: Option<std::sync::Arc<crate::PluginRegistry>>,
     /// Lifetime marker. The plugin ABI keeps `'a` exposed so future
     /// fields (session / transaction) can borrow without a breaking
     /// change.
@@ -201,6 +206,16 @@ impl<'a> ProcedureContext<'a> {
         self.principal = Some(principal);
         self
     }
+
+    /// Attach the calling session's own plugin registry.
+    #[must_use]
+    pub fn with_session_registry(
+        mut self,
+        registry: std::sync::Arc<crate::PluginRegistry>,
+    ) -> Self {
+        self.session_registry = Some(registry);
+        self
+    }
 }
 
 impl std::fmt::Debug for ProcedureContext<'_> {
@@ -209,6 +224,10 @@ impl std::fmt::Debug for ProcedureContext<'_> {
             .field("host", &self.host.map(|_| "<host>"))
             .field("deadline", &self.deadline)
             .field("principal", &self.principal)
+            .field(
+                "session_registry",
+                &self.session_registry.as_ref().map(|_| "<registry>"),
+            )
             .finish()
     }
 }

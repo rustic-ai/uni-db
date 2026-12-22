@@ -2902,6 +2902,7 @@ mod keyed_tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         };
         let props = schema.properties.entry("L".into()).or_default();
         props.insert("p".into(), meta(ty));

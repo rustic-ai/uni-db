@@ -11,8 +11,8 @@
 //!   declaration is held to it at commit.
 //! - A `NOT NULL` property declared on an edge type that already holds
 //!   relationships (ALTER, the builder, `load_schema`, CREATE EDGE TYPE and
-//!   `uni.schema.createEdgeType` over schemaless relationships) is recorded
-//!   nullable, as for a populated label.
+//!   `uni.schema.createEdgeType` over schemaless relationships) is stored
+//!   nullable, as for a populated label, and enforced on every later write.
 //! - Violations are the typed `UniError::Constraint`.
 //!
 //! Run with:
@@ -432,8 +432,8 @@ async fn populated(flushed: bool) -> Result<(Uni, Session)> {
     Ok((db, s))
 }
 
-/// The recorded property is nullable, the old relationship survives a flush
-/// and reads `null`, and a new relationship without the property is accepted.
+/// The stored property is nullable, the old relationship survives a flush
+/// and reads `null`, and a new relationship is held to the declaration.
 async fn assert_relaxed(db: &Uni, s: &Session, how: &str) -> Result<()> {
     assert!(
         nullable(db, "KNOWS", "since"),
@@ -449,7 +449,11 @@ async fn assert_relaxed(db: &Uni, s: &Session, how: &str) -> Result<()> {
         1,
         "{how}"
     );
-    run(s, &format!("{AB}CREATE (a)-[:KNOWS {{note: 'new'}}]->(b)")).await?;
+    assert_constraint(
+        run(s, &format!("{AB}CREATE (a)-[:KNOWS {{note: 'new'}}]->(b)")).await,
+        &format!("{how}: a new relationship without the property"),
+    );
+    run(s, &format!("{AB}CREATE (a)-[:KNOWS {{since: 1}}]->(b)")).await?;
     Ok(())
 }
 
@@ -526,7 +530,12 @@ async fn not_null_on_a_populated_label_via_load_schema_is_recorded_nullable() ->
     std::fs::write(&path, serde_json::to_string(&schema)?)?;
     db.load_schema(&path).await?;
     assert!(nullable(&db, "Person", "age"));
-    run(&s, "CREATE (:Person {name: 'c'})").await?;
+    // Enforced on new writes.
+    match run(&s, "CREATE (:Person {name: 'c'})").await {
+        Err(UniError::Constraint { message }) => assert!(message.contains("age"), "{message}"),
+        other => panic!("a new Person without `age`: expected Constraint, got {other:?}"),
+    }
+    run(&s, "CREATE (:Person {name: 'c', age: 3})").await?;
     db.flush().await?;
     assert_eq!(
         count(
@@ -534,7 +543,7 @@ async fn not_null_on_a_populated_label_via_load_schema_is_recorded_nullable() ->
             "MATCH (p:Person) WHERE p.age IS NULL RETURN count(p) AS c"
         )
         .await?,
-        3
+        2
     );
     Ok(())
 }

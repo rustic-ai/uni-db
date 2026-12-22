@@ -485,6 +485,97 @@ async fn bulk_writer_auto_embed_not_null_target() -> Result<()> {
     Ok(())
 }
 
+/// A NOT NULL auto-embedded column is satisfied by its embedding on a Cypher
+/// write, eager or deferred to the flush (`defer_embeddings`): the row does
+/// not name the column, the engine fills it.
+#[tokio::test]
+async fn cypher_auto_embed_not_null_target_eager_and_deferred() -> Result<()> {
+    for defer in [false, true] {
+        let counters = Counters::default();
+        let config = UniConfig {
+            defer_embeddings: defer,
+            ..UniConfig::default()
+        };
+        let db = open_db(&counters, true, None, true, config).await?;
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:Doc {title: 't', content: 'a b'})")
+            .await
+            .map_err(|e| anyhow::anyhow!("defer_embeddings: {defer}: {e}"))?;
+        tx.commit().await?;
+        db.flush().await?;
+        assert_eq!(
+            read_emb(&db, "t").await?,
+            vec![2.0; DIM],
+            "defer_embeddings: {defer}"
+        );
+    }
+    Ok(())
+}
+
+/// A NOT NULL auto-embedded column declared over existing rows: the old rows
+/// keep no vector, a new row is embedded (eager or deferred) and so
+/// satisfies the declaration, and a new row the model cannot embed (no
+/// source text) is refused.
+#[tokio::test]
+async fn auto_embed_not_null_target_declared_over_existing_rows() -> Result<()> {
+    for defer in [false, true] {
+        let counters = Counters::default();
+        let db = Uni::temporary()
+            .config(UniConfig {
+                defer_embeddings: defer,
+                ..UniConfig::default()
+            })
+            .xervo_runtime(runtime(&counters, None).await)
+            .build()
+            .await?;
+        db.schema()
+            .label("Doc")
+            .property("title", DataType::String)
+            .property_nullable("content", DataType::String)
+            .apply()
+            .await?;
+        let s = db.session();
+        let tx = s.tx().await?;
+        tx.execute("CREATE (:Doc {title: 'old', content: 'x'})")
+            .await?;
+        tx.commit().await?;
+        db.flush().await?;
+        db.schema()
+            .label("Doc")
+            .property("emb", DataType::Vector { dimensions: DIM })
+            .index(
+                "emb",
+                IndexType::Vector(VectorIndexCfg {
+                    algorithm: VectorAlgo::Flat,
+                    metric: VectorMetric::Cosine,
+                    embedding: Some(emb_cfg()),
+                }),
+            )
+            .apply()
+            .await?;
+        let tx = s.tx().await?;
+        tx.execute("CREATE (:Doc {title: 'new', content: 'a b c'})")
+            .await
+            .map_err(|e| anyhow::anyhow!("defer_embeddings: {defer}: {e}"))?;
+        tx.commit().await?;
+        db.flush().await?;
+        assert_eq!(
+            read_emb(&db, "new").await?,
+            vec![3.0; DIM],
+            "defer: {defer}"
+        );
+        assert!(read_emb(&db, "old").await?.is_empty(), "defer: {defer}");
+        let tx = s.tx().await?;
+        match tx.execute("CREATE (:Doc {title: 'no source'})").await {
+            Err(uni_db::UniError::Constraint { message }) => {
+                assert!(message.contains("emb"), "defer: {defer}: {message}")
+            }
+            other => panic!("defer: {defer}: a row with nothing to embed: got {other:?}"),
+        }
+    }
+    Ok(())
+}
+
 /// A fork's bulk writer embeds with the fork's writer; primary is untouched.
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_bulk_writer_fills_auto_embedding() -> Result<()> {

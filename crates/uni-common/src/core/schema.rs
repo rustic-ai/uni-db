@@ -903,6 +903,33 @@ pub struct PropertyMeta {
         with = "property_default_serde"
     )]
     pub default: Option<crate::value::Value>,
+    /// Declared `NOT NULL` while the stored column is nullable.
+    ///
+    /// `nullable` is the stored column's nullability. A `NOT NULL` property
+    /// declared on a label or edge type that already holds rows is stored
+    /// nullable, since those rows have no value for it, and this flag records
+    /// the declaration: every write after it (a created row, or an update)
+    /// must leave the property non-null. Rows that existed at the declaration
+    /// keep reading `null` until a write supplies a value. Read it through
+    /// [`PropertyMeta::required_on_write`].
+    ///
+    /// Absent from catalogs written before the flag existed; such a catalog
+    /// loads with `false` (the relaxed property is not enforced, as before)
+    /// until the property is declared `NOT NULL` again (`SchemaBuilder`
+    /// re-applies record it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_for_writes: bool,
+}
+
+impl PropertyMeta {
+    /// Whether a write must leave this property non-null.
+    ///
+    /// True for a property declared `NOT NULL`: one stored non-nullable, or
+    /// one declared over existing rows ([`Self::required_for_writes`]).
+    #[must_use]
+    pub fn required_on_write(&self) -> bool {
+        !self.nullable || self.required_for_writes
+    }
 }
 
 /// Serde for [`PropertyMeta::default`]: the value-codec encoding, as base64.
@@ -1562,7 +1589,7 @@ impl Schema {
         let declared = self.properties.get(entity)?;
         let mut missing: Option<&'a str> = None;
         for (name, meta) in declared {
-            if !meta.nullable
+            if meta.required_on_write()
                 && props.get(name).is_none_or(crate::Value::is_null)
                 && missing.is_none_or(|m| name.as_str() < m)
             {
@@ -2731,6 +2758,7 @@ impl SchemaManager {
                         generation_expression: None,
                         description: None,
                         default: None,
+                        required_for_writes: false,
                     },
                 );
             }
@@ -3695,6 +3723,7 @@ impl<'a> SchemaDraft<'a> {
                 generation_expression: None,
                 description,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -3762,6 +3791,7 @@ impl<'a> SchemaDraft<'a> {
                 generation_expression: None,
                 description,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -3815,6 +3845,7 @@ impl<'a> SchemaDraft<'a> {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         schema.bump_version();
@@ -3852,6 +3883,7 @@ impl<'a> SchemaDraft<'a> {
                 generation_expression: Some(expr),
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -3919,6 +3951,47 @@ impl<'a> SchemaDraft<'a> {
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
         meta.default = default;
         schema.bump_version();
+        Ok(())
+    }
+
+    /// Record whether a declared property is required on write while its
+    /// stored column is nullable ([`PropertyMeta::required_for_writes`]).
+    ///
+    /// For a `NOT NULL` property declared over existing rows: the property is
+    /// added nullable (those rows have no value), then marked here so every
+    /// later write is held to it. A no-op when the flag already has that value.
+    ///
+    /// # Errors
+    ///
+    /// The entity or the property is not declared, or `required` is asked of
+    /// a property whose stored column is non-nullable (its storage already
+    /// requires it).
+    pub fn set_required_for_writes(
+        &mut self,
+        entity: &str,
+        prop_name: &str,
+        required: bool,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
+        let props = schema
+            .properties
+            .get_mut(entity)
+            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let meta = props
+            .get_mut(prop_name)
+            .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
+        if required && !meta.nullable {
+            return Err(anyhow!(
+                "Property '{}' on '{}' is stored NOT NULL; it cannot also be marked \
+                 required over a nullable column",
+                prop_name,
+                entity
+            ));
+        }
+        if meta.required_for_writes != required {
+            meta.required_for_writes = required;
+            schema.bump_version();
+        }
         Ok(())
     }
 
@@ -4425,6 +4498,7 @@ mod tests {
                 generation_expression: None,
                 description: None,
                 default: Some(default.clone()),
+                required_for_writes: false,
             };
             let json = serde_json::to_string(&meta).unwrap();
             let back: PropertyMeta = serde_json::from_str(&json).unwrap();
@@ -4439,6 +4513,7 @@ mod tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         })
         .unwrap();
         assert!(old.get("default").is_none());
@@ -4463,6 +4538,7 @@ mod tests {
                 generation_expression: None,
                 description: None,
                 default: Some(Value::Int(1)),
+                required_for_writes: false,
             },
         );
         schema.properties.insert("L".to_string(), props);
@@ -4513,6 +4589,7 @@ mod tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         };
         let mut schema = Schema::default();
         for (label, t) in [
@@ -5945,5 +6022,69 @@ mod missing_required_property_tests {
             schema().missing_required_property("OTHER", &crate::Properties::new()),
             None
         );
+    }
+
+    /// A `NOT NULL` declared over existing rows is stored nullable and still
+    /// required on write.
+    #[test]
+    fn a_required_for_writes_property_is_required() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_property("KNOWS", "weight", DataType::Int64, true)
+            .unwrap();
+        draft
+            .set_required_for_writes("KNOWS", "weight", true)
+            .unwrap();
+        let mut props = crate::Properties::new();
+        props.insert("a_req".into(), Value::Int(1));
+        props.insert("since".into(), Value::Int(1));
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("weight")
+        );
+        props.insert("weight".into(), Value::Int(1));
+        assert_eq!(schema.missing_required_property("KNOWS", &props), None);
+    }
+
+    /// Marking a property stored `NOT NULL` is refused: storage already
+    /// requires it.
+    #[test]
+    fn a_stored_not_null_property_cannot_be_marked() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        assert!(
+            draft
+                .set_required_for_writes("KNOWS", "since", true)
+                .is_err()
+        );
+        assert!(
+            draft
+                .set_required_for_writes("KNOWS", "nope", true)
+                .is_err()
+        );
+    }
+
+    /// The flag round-trips through the catalog JSON, and a catalog written
+    /// before it existed loads with the flag off.
+    #[test]
+    fn required_for_writes_round_trips_and_older_catalogs_load() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_property("KNOWS", "weight", DataType::Int64, true)
+            .unwrap();
+        draft
+            .set_required_for_writes("KNOWS", "weight", true)
+            .unwrap();
+        let json = serde_json::to_string(&schema).unwrap();
+        let back: Schema = serde_json::from_str(&json).unwrap();
+        assert!(back.properties["KNOWS"]["weight"].required_for_writes);
+        assert!(!back.properties["KNOWS"]["note"].required_for_writes);
+        // Written only when set, so an unchanged catalog's JSON is unchanged.
+        assert_eq!(json.matches("required_for_writes").count(), 1);
+        let older = r#"{"type":"Int64","nullable":true,"added_in":1}"#;
+        let meta: PropertyMeta = serde_json::from_str(older).unwrap();
+        assert!(!meta.required_for_writes && !meta.required_on_write());
     }
 }

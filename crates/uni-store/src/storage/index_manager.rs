@@ -1326,6 +1326,7 @@ impl IndexManager {
                     generation_expression: None,
                     description: None,
                     default: None,
+                    required_for_writes: false,
                 });
         }
         let label_id = widened
@@ -2038,6 +2039,7 @@ impl IndexManager {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             });
         let label_id = widened
             .label_id_by_name(label)

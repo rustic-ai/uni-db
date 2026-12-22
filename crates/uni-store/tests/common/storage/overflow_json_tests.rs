@@ -45,6 +45,7 @@ fn create_test_schema_with_partial_props() -> Schema {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         },
     );
     person_props.insert(
@@ -57,6 +58,7 @@ fn create_test_schema_with_partial_props() -> Schema {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         },
     );
     schema.properties.insert("Person".to_string(), person_props);
@@ -289,6 +291,7 @@ mod delta_tests {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         schema.properties.insert("KNOWS".to_string(), knows_props);

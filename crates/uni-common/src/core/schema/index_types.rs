@@ -1352,6 +1352,7 @@ mod index_key_tests {
                     generation_expression: None,
                     description: None,
                     default: None,
+                    required_for_writes: false,
                 },
             );
         }
@@ -1574,6 +1575,7 @@ mod point_and_refusal_tests {
                     generation_expression: None,
                     description: None,
                     default: None,
+                    required_for_writes: false,
                 },
             );
         }
@@ -1604,6 +1606,7 @@ mod point_and_refusal_tests {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         schema.properties.insert("Doc".into(), props);

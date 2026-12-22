@@ -940,6 +940,9 @@ class PropertyInfo:
     #: (Before 3.5 this was a Rust ``Debug`` rendering, e.g.
     #: ``"BinaryVector { dimensions: 64 }"``, which nothing accepted.)
     data_type: str
+    #: Whether a write may leave the property null. ``False`` for a property
+    #: declared NOT NULL, including one declared over rows that already
+    #: existed (those rows read null; every later write must supply it).
     nullable: bool
     is_indexed: bool
     description: str | None
@@ -1722,8 +1725,9 @@ class EdgeTypeBuilder:
         Every relationship of the type must carry a non-null value for it on
         every write path, as for a label's NOT NULL property; a write that
         leaves it missing or null raises ``UniConstraintError``. Declared on an
-        edge type that already holds relationships, it is recorded nullable
-        (with a warning). Use ``property_nullable`` for an optional property.
+        edge type that already holds relationships, those relationships keep
+        reading null and every later write is held to it. Use
+        ``property_nullable`` for an optional property.
         """
         ...
     def property_nullable(
@@ -3320,8 +3324,9 @@ class AsyncEdgeTypeBuilder:
         Every relationship of the type must carry a non-null value for it on
         every write path, as for a label's NOT NULL property; a write that
         leaves it missing or null raises ``UniConstraintError``. Declared on an
-        edge type that already holds relationships, it is recorded nullable
-        (with a warning). Use ``property_nullable`` for an optional property.
+        edge type that already holds relationships, those relationships keep
+        reading null and every later write is held to it. Use
+        ``property_nullable`` for an optional property.
         """
         ...
     def property_nullable(

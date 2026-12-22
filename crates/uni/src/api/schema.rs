@@ -547,10 +547,10 @@ fn build_draft(
                 // already exist -- they have no value for it. `property()`
                 // defaults to NOT NULL, so rejecting would make the most
                 // common builder call fail against any populated label.
-                // Record it as nullable instead, and say so: the catalog
-                // then matches what the data can actually support, rather
-                // than asserting a constraint every existing row violates.
-                // (NOT NULL is enforced forward, at write time, either way.)
+                // Store it nullable instead (the column then matches what
+                // the data can actually support) and record the declaration
+                // as required on write, so NOT NULL is enforced on every
+                // write after it.
                 //
                 // That adjustment applies only to a property being added.
                 // Applying it to one already in the catalog was issue #286:
@@ -561,17 +561,32 @@ fn build_draft(
                 // `declare_property` decides idempotency by comparing the
                 // declaration against the stored one, so anything that
                 // rewrites the declaration first defeats that check.
-                let existing_nullable = draft
+                let existing = draft
                     .schema()
                     .properties
                     .get(label_or_type)
                     .and_then(|props| props.get(name))
-                    .map(|meta| meta.nullable);
-                let effective_nullable = match existing_nullable {
-                    // Recorded nullable, now re-declared NOT NULL: this is
-                    // the adjustment below, already applied on an earlier
-                    // open. Keep the recorded value so re-registering the
-                    // same schema stays a no-op.
+                    .map(|meta| (meta.nullable, meta.required_for_writes));
+                // Recorded NOT NULL (over rows that existed when it was
+                // declared), now re-declared nullable: a change of
+                // declaration, refused as `declare_property` refuses
+                // NOT NULL -> nullable on a stored NOT NULL column.
+                if let Some((_, true)) = existing
+                    && *nullable
+                {
+                    return Err(schema_err(anyhow::anyhow!(
+                        "Property '{name}' on '{label_or_type}' is declared NOT NULL (rows \
+                         that existed when it was declared may lack it); cannot re-declare it \
+                         as nullable. Declare it NOT NULL (`property`), or use a new property \
+                         name"
+                    )));
+                }
+                let effective_nullable = match existing.map(|(stored, _)| stored) {
+                    // Stored nullable, now (re-)declared NOT NULL: the
+                    // adjustment below, applied on an earlier open, or a
+                    // property declared nullable before. Keep the stored
+                    // value so re-registering the same schema stays a no-op;
+                    // the declaration is recorded as required on write below.
                     Some(true) if !nullable => true,
                     // Otherwise pass the declaration through untouched and
                     // let `declare_property` judge it — identical is a
@@ -589,6 +604,11 @@ fn build_draft(
                         effective_nullable,
                         description.clone(),
                     )
+                    .map_err(schema_err)?;
+                // Declared NOT NULL over a nullable column: enforced on every
+                // later write, while the rows stored without it keep `null`.
+                draft
+                    .set_required_for_writes(label_or_type, name, !nullable && effective_nullable)
                     .map_err(schema_err)?;
                 // An identical re-declaration with a new description updates
                 // it, as for labels and edge types.
@@ -1066,6 +1086,9 @@ pub struct EdgeTypeInfo {
 pub struct PropertyInfo {
     pub name: String,
     pub data_type: String,
+    /// Whether a write may leave the property null: `false` for a property
+    /// declared `NOT NULL`, including one declared over rows that already
+    /// existed (those rows read null; every later write must supply it).
     pub nullable: bool,
     pub is_indexed: bool,
     pub description: Option<String>,
@@ -1415,7 +1438,9 @@ fn property_infos_for(
                 // Debug rendering produced `"BinaryVector { dimensions: 64 }"`,
                 // which nothing accepts.
                 data_type: prop_meta.r#type.type_spec(),
-                nullable: prop_meta.nullable,
+                // What writes are held to: false for a property declared NOT
+                // NULL, whether or not rows stored before the declaration lack it.
+                nullable: !prop_meta.required_on_write(),
                 is_indexed: schema
                     .indexes
                     .iter()
@@ -1694,10 +1719,12 @@ impl Uni {
         }
 
         // A NOT NULL property the file adds to a label or an edge type that
-        // already holds rows is recorded nullable, with a warning, as every
-        // other declaration surface records it; one the catalog already
-        // records nullable stays nullable, so loading a saved schema again is
-        // a no-op (as for `SchemaBuilder::apply`).
+        // already holds rows is stored nullable and recorded required on
+        // write, as every other declaration surface records it; one the
+        // catalog already stores nullable stays nullable (and is recorded
+        // required on write), so loading a saved schema again is a no-op (as
+        // for `SchemaBuilder::apply`). A file saved from such a catalog
+        // carries the flag itself.
         let mut schema = schema;
         {
             let l0 = self
@@ -1714,18 +1741,20 @@ impl Uni {
                     if meta.nullable {
                         continue;
                     }
-                    match stored.and_then(|p| p.get(name)) {
-                        Some(recorded) => meta.nullable = recorded.nullable,
-                        None if gains => {
-                            meta.nullable = self
-                                .inner
-                                .storage
-                                .new_property_nullability(entity, name, false, &l0)
-                                .await
-                                .map_err(UniError::Internal)?;
-                        }
-                        None => {}
-                    }
+                    let stored_nullable = match stored.and_then(|p| p.get(name)) {
+                        Some(recorded) => recorded.nullable,
+                        None if gains => self
+                            .inner
+                            .storage
+                            .new_property_nullability(entity, name, false, &l0)
+                            .await
+                            .map_err(UniError::Internal)?,
+                        None => false,
+                    };
+                    // Declared NOT NULL: a nullable column keeps the
+                    // declaration as required on write.
+                    meta.nullable = stored_nullable;
+                    meta.required_for_writes = stored_nullable;
                 }
             }
         }

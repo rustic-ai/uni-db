@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! `uni.periodic.submit` and `uni.periodic.iterate` run their statements as
+//! the caller.
+//!
+//! Both procedures run Cypher passed to them as strings, in sessions of
+//! their own. Those sessions carried no principal, so a policy judged the
+//! inner statements as the anonymous principal: a caller denied a write
+//! could make it through either procedure, since the outer `CALL` names no
+//! label. The inner statements now run under the caller's principal (and
+//! its session-scoped plugins and remaining deadline), so the policy sees
+//! the caller for every statement the procedure runs.
+//!
+//! The procedures run Cypher on the host through `block_in_place`, so every
+//! test uses the multi-thread runtime.
+//!
+//! Run with:
+//!   cargo nextest run -p uni-db --test integration -E 'test(periodic_principal)'
+
+// Rust guideline compliant
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use uni_db::{Session, Uni, UniError};
+use uni_plugin::traits::connector::{
+    Action, AuthzError, AuthzPolicy, Decision, Principal, Resource,
+};
+use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar};
+
+/// Denies `mallory` any write touching the `Secret` label; allows the rest.
+/// Records the principal of every write it judges that names `Secret`.
+#[derive(Default)]
+struct NoSecretWritesForMallory {
+    judged: Mutex<Vec<String>>,
+}
+
+impl AuthzPolicy for NoSecretWritesForMallory {
+    fn check(
+        &self,
+        principal: &Principal,
+        action: &Action,
+        resource: &Resource,
+    ) -> Result<Decision, AuthzError> {
+        let secret = resource.labels.iter().any(|l| l == "Secret");
+        if action.verb == "write" && secret {
+            self.judged
+                .lock()
+                .expect("policy log")
+                .push(principal.id.clone());
+            if principal.id == "mallory" {
+                return Ok(Decision::Deny {
+                    reason: "mallory may not write Secret".to_owned(),
+                });
+            }
+        }
+        Ok(Decision::Allow)
+    }
+}
+
+async fn setup() -> Result<(Uni, Arc<NoSecretWritesForMallory>)> {
+    let db = Uni::in_memory().build().await?;
+    let policy = Arc::new(NoSecretWritesForMallory::default());
+    let caps = CapabilitySet::from_iter_of([Capability::Authz]);
+    let mut r = PluginRegistrar::new(
+        PluginId::new("test-no-secret-writes"),
+        &caps,
+        db.plugin_registry(),
+    );
+    r.authz_policy(policy.clone() as Arc<dyn AuthzPolicy>)?;
+    r.commit_to_registry()?;
+    let s = db.session();
+    let tx = s.tx().await?;
+    tx.execute("UNWIND range(1, 3) AS i CREATE (:Item {id: i})")
+        .await?;
+    tx.commit().await?;
+    Ok((db, policy))
+}
+
+fn as_user(db: &Uni, id: &str) -> Session {
+    db.session().with_principal(Arc::new(Principal {
+        id: id.to_owned(),
+        groups: vec![],
+        capabilities: CapabilitySet::default(),
+    }))
+}
+
+async fn secrets(db: &Uni) -> Result<i64> {
+    Ok(db
+        .session()
+        .query("MATCH (s:Secret) RETURN count(s) AS c")
+        .await?
+        .rows()[0]
+        .get::<i64>("c")?)
+}
+
+fn assert_denied<T: std::fmt::Debug>(r: std::result::Result<T, UniError>, how: &str) {
+    match r {
+        Err(e) => assert!(
+            e.to_string().contains("mallory may not write Secret"),
+            "{how}: expected the policy's denial, got {e}"
+        ),
+        Ok(v) => panic!("{how}: expected the policy's denial, got Ok({v:?})"),
+    }
+}
+
+const SUBMIT: &str = "CALL uni.periodic.submit('CREATE (:Secret {by: 1})') YIELD submitted \
+                      RETURN submitted";
+const ITERATE: &str = "CALL uni.periodic.iterate('MATCH (i:Item) RETURN i.id AS id', \
+                       'CREATE (:Secret {id: id})', '{\"batchSize\": 2}') \
+                       YIELD batches RETURN batches";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_principal_submit_runs_as_the_caller() -> Result<()> {
+    let (db, policy) = setup().await?;
+    // Control: the same write, issued directly, is denied.
+    assert_denied(
+        as_user(&db, "mallory").run("CREATE (:Secret)").await,
+        "direct write",
+    );
+    assert_denied(
+        as_user(&db, "mallory").run(SUBMIT).await,
+        "uni.periodic.submit as mallory",
+    );
+    assert_eq!(secrets(&db).await?, 0, "nothing written for mallory");
+
+    policy.judged.lock().expect("log").clear();
+    as_user(&db, "alice").run(SUBMIT).await?;
+    assert_eq!(secrets(&db).await?, 1);
+    assert_eq!(
+        *policy.judged.lock().expect("log"),
+        vec!["alice".to_owned()],
+        "the inner statement is judged as the caller"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_principal_iterate_runs_as_the_caller() -> Result<()> {
+    let (db, policy) = setup().await?;
+    assert_denied(
+        as_user(&db, "mallory").run(ITERATE).await,
+        "uni.periodic.iterate as mallory",
+    );
+    assert_eq!(secrets(&db).await?, 0, "no batch committed for mallory");
+
+    policy.judged.lock().expect("log").clear();
+    let rows = as_user(&db, "alice").run(ITERATE).await?;
+    assert_eq!(rows.rows()[0].get::<i64>("batches")?, 2);
+    assert_eq!(secrets(&db).await?, 3);
+    assert_eq!(
+        *policy.judged.lock().expect("log"),
+        vec!["alice".to_owned(), "alice".to_owned()],
+        "every batch is judged as the caller"
+    );
+    Ok(())
+}
+
+/// A policy that denies reads denies the driver query too: the driver runs
+/// as the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_principal_iterate_driver_runs_as_the_caller() -> Result<()> {
+    struct NoReadsForEve;
+    impl AuthzPolicy for NoReadsForEve {
+        fn check(
+            &self,
+            principal: &Principal,
+            action: &Action,
+            _resource: &Resource,
+        ) -> Result<Decision, AuthzError> {
+            if principal.id == "eve" && action.verb == "read" {
+                return Ok(Decision::Deny {
+                    reason: "eve may not read".to_owned(),
+                });
+            }
+            Ok(Decision::Allow)
+        }
+    }
+    let (db, _) = setup().await?;
+    let caps = CapabilitySet::from_iter_of([Capability::Authz]);
+    let mut r = PluginRegistrar::new(PluginId::new("test-no-reads"), &caps, db.plugin_registry());
+    r.authz_policy(Arc::new(NoReadsForEve))?;
+    r.commit_to_registry()?;
+    let iterate = "CALL uni.periodic.iterate('MATCH (i:Item) RETURN i.id AS id', \
+                   'CREATE (:Copy {id: id})', '{}') YIELD batches RETURN batches";
+    match as_user(&db, "eve").run(iterate).await {
+        Err(e) => assert!(
+            e.to_string().contains("eve may not read"),
+            "expected the read denial, got {e}"
+        ),
+        Ok(v) => panic!("eve's driver query read Items: {v:?}"),
+    }
+    let copies = db
+        .session()
+        .query("MATCH (c:Copy) RETURN count(c) AS c")
+        .await?
+        .rows()[0]
+        .get::<i64>("c")?;
+    assert_eq!(copies, 0);
+    Ok(())
+}

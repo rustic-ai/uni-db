@@ -1006,8 +1006,9 @@ impl Executor {
             None
         };
         // Rows that already carry the label cannot satisfy a NOT NULL
-        // property, so it is recorded nullable (as `SchemaBuilder::apply`
-        // does). Decided before the label enters the catalog.
+        // property, so it is stored nullable and enforced on later writes
+        // (as `SchemaBuilder::apply` does). Decided before the label enters
+        // the catalog.
         let l0 = self
             .writer
             .as_ref()
@@ -1047,6 +1048,13 @@ impl Executor {
                     dt.clone(),
                     *nullable,
                     prop.description.clone(),
+                )?;
+                // Declared NOT NULL over existing rows: stored nullable,
+                // enforced on every later write.
+                draft.set_required_for_writes(
+                    &clause.name,
+                    &prop.name,
+                    !prop.nullable && *nullable,
                 )?;
                 if default.is_some() {
                     draft.set_property_default(&clause.name, &prop.name, default.clone())?;
@@ -1214,7 +1222,8 @@ impl Executor {
                 .await?
         };
         // Relationships already written under the type cannot satisfy a NOT
-        // NULL property, so it is recorded nullable, as for a label.
+        // NULL property, so it is stored nullable and enforced on later
+        // writes, as for a label.
         let l0 = self
             .writer
             .as_ref()
@@ -1260,7 +1269,8 @@ impl Executor {
                     default: _,
                     description,
                 } = prop;
-                // Nullable as declared, or relaxed over existing relationships.
+                // Nullable as declared, or stored nullable over existing
+                // relationships and enforced on every later write.
                 draft.add_property_with_desc(
                     &clause.name,
                     prop_name,
@@ -1268,6 +1278,7 @@ impl Executor {
                     *nullable || *relaxed,
                     description.clone(),
                 )?;
+                draft.set_required_for_writes(&clause.name, prop_name, !*nullable && *relaxed)?;
                 if default_value.is_some() {
                     draft.set_property_default(&clause.name, prop_name, default_value.clone())?;
                 }
@@ -1314,8 +1325,9 @@ impl Executor {
             AlterAction::AddProperty(prop) => {
                 let dt = Self::parse_data_type(&prop.data_type)?;
                 // A NOT NULL property cannot be satisfied by rows that already
-                // exist -- they have no value for it. Recorded nullable, with a
-                // warning, by the rule every declaration surface shares.
+                // exist -- they have no value for it. Stored nullable and
+                // enforced on every later write, by the rule every
+                // declaration surface shares.
                 let effective_nullable = storage
                     .new_property_nullability(entity_name, &prop.name, prop.nullable, l0)
                     .await?;
@@ -1340,6 +1352,11 @@ impl Executor {
                         dt.clone(),
                         effective_nullable,
                         prop.description.clone(),
+                    )?;
+                    draft.set_required_for_writes(
+                        entity_name,
+                        &prop.name,
+                        !prop.nullable && effective_nullable,
                     )?;
                     // New writes only: rows already stored are not backfilled.
                     if default.is_some() {

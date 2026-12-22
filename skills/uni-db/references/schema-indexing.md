@@ -431,7 +431,7 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 - Use `.property_nullable()` in builders or omit `NOT NULL` in DDL
 - The Rust builder's `.property()` declares `NOT NULL`; use `.property_nullable()` for optional fields
 - `NOT NULL` is enforced on edge types exactly as on labels: a relationship missing (or nulling) a `NOT NULL` property is refused with `UniError::Constraint` / `UniConstraintError` on every write path (Cypher, COPY FROM, bulk, forks, promote). Builder edge properties are `NOT NULL` unless declared with `.property_nullable()`
-- A `NOT NULL` property added to a label or edge type that already has rows is recorded as **nullable** (with a warning), since existing rows have no value; `NOT NULL` is still enforced on later writes. This applies to the builder, `ALTER ... ADD PROPERTY`, `load_schema`, and `CREATE LABEL` / `CREATE EDGE TYPE` over schemaless data
+- A `NOT NULL` property added to a label or edge type that already has rows applies to **new writes**: existing rows keep reading NULL (they have no value), while every later write is held to it -- a new row without it is refused, and so is an update that leaves an old row without it (supply the value in the same `SET`). It persists across reopen and introspection reports it as not nullable. This applies to the builder, `ALTER ... ADD PROPERTY`, `load_schema`, and `CREATE LABEL` / `CREATE EDGE TYPE` over schemaless data
 
 ### Naming Conventions
 
@@ -543,7 +543,7 @@ db.indexes().rebuild("Person", background=True)
 
 `count` on both `LabelInfo` and `EdgeTypeInfo` is computed with a Cypher `count()`, so it includes rows still in the L0 buffers (no flush needed) and excludes tombstoned/superseded versions. It is **not** the same number as `nodeCount` from `CALL uni.schema.labels()`, which is still a raw storage row count: flushed rows only, tombstones and superseded versions included. The name is backtick-quoted in the generated query, so punctuation (`.` included), leading digits and non-ASCII names count correctly; a name containing a backtick is refused with an error, since Cypher's quoted-identifier syntax has no escape for it.
 
-**PropertyInfo fields:** `name`, `data_type`, `nullable`, `is_indexed`
+**PropertyInfo fields:** `name`, `data_type`, `nullable` (false for a declared `NOT NULL`, even when rows stored before the declaration lack it), `is_indexed`
 
 **IndexInfo fields:** `name`, `index_type`, `properties: list[str]`, `status`
 

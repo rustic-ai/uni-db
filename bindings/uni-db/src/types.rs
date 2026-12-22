@@ -3913,7 +3913,7 @@ impl PySchema {
                 // also an *input* type, so what a caller read off a schema
                 // could not be fed back into `.property(name, spec)`.
                 data_type: pmeta.r#type.type_spec(),
-                nullable: pmeta.nullable,
+                nullable: !pmeta.required_on_write(),
                 is_indexed: false,
                 description: pmeta.description.clone(),
             })

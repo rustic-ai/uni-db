@@ -213,15 +213,19 @@ pub trait JobHost: Send + Sync + std::any::Any + std::fmt::Debug {
     /// Trigger a best-effort storage compaction.
     ///
     /// The built-in `uni.system.compaction` job calls this from its
-    /// `execute()` body. The default impl is a no-op so test hosts
-    /// don't have to implement storage access.
+    /// `execute()` body. The default impl returns an error, as
+    /// [`Self::execute_write_cypher`]'s does: a host without storage access
+    /// must not report a compaction that never ran.
     ///
     /// # Errors
     ///
-    /// Returns [`FnError`] if the host's storage manager surfaces a
-    /// compaction failure.
+    /// Returns [`FnError`] if the host has no storage access (default) or
+    /// its storage manager surfaces a compaction failure.
     fn compact_storage(&self) -> Result<(), FnError> {
-        Ok(())
+        Err(FnError::new(
+            0xD14,
+            "JobHost: storage compaction not supported by this host; nothing ran",
+        ))
     }
 
     /// Execute a write-mode Cypher statement against the host.

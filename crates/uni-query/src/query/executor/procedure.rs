@@ -1121,6 +1121,7 @@ impl Executor {
         // cancellation cannot reach it. Without the budget the body ran to
         // completion on a fresh `query_timeout` and ignored the token.
         let (deadline, token) = self.procedure_budget(ctx);
+        let caller_deadline = deadline.effective();
         host = host.with_budget(deadline, token);
         // Same reasoning as the graphRef resolver below: every row-path plugin
         // procedure (including `uni.graph.project`'s Cypher mode and every
@@ -1137,7 +1138,10 @@ impl Executor {
         // host + principal -> ProcedureContext construction is
         // consolidated in `uni_plugin::host::build_procedure_context`.
         let principal = crate::current_principal();
-        let pctx = uni_plugin::host::build_procedure_context(&host, principal.as_deref());
+        let pctx = crate::query::df_graph::procedure_call::caller_procedure_context(
+            uni_plugin::host::build_procedure_context(&host, principal.as_deref()),
+            caller_deadline,
+        );
         let mut stream = entry
             .procedure
             .invoke(pctx, &columnar_args)

@@ -1390,14 +1390,17 @@ impl Writer {
         found.into_iter().collect()
     }
 
-    /// Records nullable every declared `NOT NULL` property that replayed
+    /// Stores nullable every declared `NOT NULL` property that replayed
     /// committed rows lack, so they can be flushed; returns the pairs relaxed.
+    /// The declaration itself stands
+    /// ([`uni_common::core::schema::PropertyMeta::required_for_writes`]): the
+    /// replayed rows are accepted, every write after the open is held to it.
     ///
     /// WAL replay applies committed history as written, and a row without a
     /// required value made every flush fail on the non-nullable column. The
-    /// value cannot be invented and the commit cannot be dropped, so the
-    /// declaration yields, as a `NOT NULL` declared over a populated entity
-    /// does (`StorageManager::new_property_nullability`): storage first (each
+    /// value cannot be invented and the commit cannot be dropped, so the stored
+    /// column yields, as for a `NOT NULL` declared over a populated entity
+    /// (`StorageManager::new_property_nullability`): storage first (each
     /// stored label or delta table's column is relaxed, then the read cut is
     /// published), catalog second (one DDL transaction). Logged at `warn!`.
     /// Call at a writable primary open, after replay and before the store
@@ -1417,8 +1420,8 @@ impl Writer {
             tracing::warn!(
                 entity = %entity,
                 property = %property,
-                "WAL replay: committed rows lack this NOT NULL property; recording it as \
-                 nullable so they can be flushed"
+                "WAL replay: committed rows lack this NOT NULL property; storing it \
+                 nullable so they can be flushed; new writes are still held to it"
             );
             let tables: Vec<String> = if schema.labels.contains_key(entity) {
                 vec![crate::backend::table_names::vertex_table_name(entity)]
@@ -1454,7 +1457,11 @@ impl Writer {
                             .get_mut(entity)
                             .and_then(|p| p.get_mut(property))
                         {
+                            // Stored nullable so the replayed rows flush;
+                            // still declared NOT NULL, so every write after
+                            // the open is held to it.
                             meta.nullable = true;
+                            meta.required_for_writes = true;
                         }
                     }
                     draft.replace(next)
@@ -2925,7 +2932,10 @@ impl Writer {
                         ));
                     }
 
-                    if !meta.nullable && present.is_none_or(|v| v.is_null()) {
+                    if meta.required_on_write()
+                        && present.is_none_or(|v| v.is_null())
+                        && !self.filled_by_deferred_embedding(&schema, label, prop_name, properties)
+                    {
                         log::warn!(
                             "Constraint violation: Property '{}' cannot be null for label '{}'",
                             prop_name,
@@ -3221,7 +3231,9 @@ impl Writer {
                             e
                         ));
                     }
-                    if !meta.nullable && properties.get(prop_name).is_none_or(|v| v.is_null()) {
+                    if meta.required_on_write()
+                        && properties.get(prop_name).is_none_or(|v| v.is_null())
+                    {
                         return Err(constraint_violation(format!(
                             "at index {}: Property '{}' cannot be null",
                             idx, prop_name
@@ -5863,6 +5875,45 @@ impl Writer {
     /// the same tx as a SET on the source column must run with the flag
     /// off; opt in only when no such reads happen between write and
     /// commit.
+    /// Whether `prop` of a `label` row is filled by a deferred auto-embedding
+    /// at flush, so a write may omit it although it is required.
+    ///
+    /// With `defer_embeddings`, a row missing an auto-embedded column is
+    /// queued ([`Self::try_defer_embedding`]) and embedded when its buffer
+    /// flushes, before anything is stored. The column is then filled exactly
+    /// when the eager path would fill it now: the row has source text (a
+    /// string in one of the source properties). A row without source text is
+    /// not filled, so its required column stays missing and is refused.
+    fn filled_by_deferred_embedding(
+        &self,
+        schema: &uni_common::core::schema::Schema,
+        label: &str,
+        prop: &str,
+        properties: &Properties,
+    ) -> bool {
+        if !self.config.defer_embeddings {
+            return false;
+        }
+        let has_source = |cfg: &uni_common::core::schema::EmbeddingConfig| {
+            cfg.source_properties
+                .iter()
+                .any(|src| properties.get(src).and_then(Value::as_str).is_some())
+        };
+        schema.indexes.iter().any(|idx| match idx {
+            IndexDefinition::Vector(v) => {
+                v.label == label
+                    && v.property == prop
+                    && v.embedding_config.as_ref().is_some_and(has_source)
+            }
+            IndexDefinition::Sparse(s) => {
+                s.label == label
+                    && s.property == prop
+                    && s.embedding_config.as_ref().is_some_and(has_source)
+            }
+            _ => false,
+        })
+    }
+
     fn try_defer_embedding(
         &self,
         labels: &[String],

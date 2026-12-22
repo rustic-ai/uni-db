@@ -45,7 +45,7 @@ use datafusion::logical_expr::ColumnarValue;
 use uni_common::Value;
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
-use uni_plugin::scheduler::SchedulerControl;
+use uni_plugin::scheduler::{CallerContext, SchedulerControl};
 use uni_plugin::traits::background::Schedule;
 use uni_plugin::traits::procedure::{
     NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
@@ -266,15 +266,20 @@ impl ProcedurePlugin for PeriodicProcPlugin {
 
     fn invoke(
         &self,
-        _ctx: ProcedureContext<'_>,
+        ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
+        // Every statement these procedures run is the caller's: it runs
+        // under the caller's principal, session plugins and deadline, so an
+        // authorization policy judges the caller (they used to run as an
+        // anonymous session, so a caller denied a write could make it here).
+        let caller = CallerContext::from_procedure(&ctx);
         match self.proc {
             PeriodicProc::Schedule => schedule_invoke(&*self.scheduler, args),
             PeriodicProc::Cancel => cancel_invoke(&*self.scheduler, args),
             PeriodicProc::List => list_invoke(&*self.scheduler),
-            PeriodicProc::Submit => submit_invoke(&*self.scheduler, args),
-            PeriodicProc::Iterate => iterate_invoke(&*self.scheduler, args),
+            PeriodicProc::Submit => submit_invoke(&*self.scheduler, &caller, args),
+            PeriodicProc::Iterate => iterate_invoke(&*self.scheduler, &caller, args),
             PeriodicProc::Commit => commit_invoke(&*self.scheduler),
         }
     }
@@ -409,10 +414,11 @@ fn list_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchSt
 
 fn submit_invoke(
     scheduler: &dyn SchedulerControl,
+    caller: &CallerContext,
     args: &[ColumnarValue],
 ) -> Result<SendableRecordBatchStream, FnError> {
     let cypher = extract_utf8(args, 0, "cypher")?;
-    scheduler.submit_cypher(&cypher)?;
+    scheduler.submit_cypher(caller, &cypher)?;
     single_bool("submitted", true)
 }
 
@@ -518,6 +524,7 @@ fn batch_statement(columns: &[String], mutating_query: &str) -> String {
 /// stay committed.
 fn iterate_invoke(
     scheduler: &dyn SchedulerControl,
+    caller: &CallerContext,
     args: &[ColumnarValue],
 ) -> Result<SendableRecordBatchStream, FnError> {
     let query = extract_utf8(args, 0, "query")?;
@@ -526,15 +533,17 @@ fn iterate_invoke(
     let options =
         parse_iterate_options(&options_json).map_err(|e| FnError::new(0xB38, e.to_string()))?;
 
-    let driver = scheduler.query_rows(&query, &options.params).map_err(|e| {
-        FnError::new(
-            0xB39,
-            format!(
-                "uni.periodic.iterate: driver query failed, no batch ran: {}",
-                e.message
-            ),
-        )
-    })?;
+    let driver = scheduler
+        .query_rows(caller, &query, &options.params)
+        .map_err(|e| {
+            FnError::new(
+                0xB39,
+                format!(
+                    "uni.periodic.iterate: driver query failed, no batch ran: {}",
+                    e.message
+                ),
+            )
+        })?;
     let total = driver.rows.len();
     let statement = batch_statement(&driver.columns, &mutating_query);
     let batch_count = total.div_ceil(options.batch_size);
@@ -556,7 +565,7 @@ fn iterate_invoke(
         let mut params = options.params.clone();
         params.insert(BATCH_PARAM.to_owned(), Value::List(batch));
         scheduler
-            .submit_cypher_with_params(&statement, &params)
+            .submit_cypher_with_params(caller, &statement, &params)
             .map_err(|e| {
                 FnError::new(
                     0xB3A,
@@ -628,6 +637,7 @@ mod tests {
         cancelled: Mutex<Vec<QName>>,
         list_records: Mutex<Vec<SchedulerJobRecord>>,
         submitted_cyphers: Mutex<Vec<String>>,
+        callers: Mutex<Vec<Option<String>>>,
         flush_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -646,8 +656,11 @@ mod tests {
             self.list_records.lock().clone()
         }
 
-        fn submit_cypher(&self, cypher: &str) -> Result<(), FnError> {
+        fn submit_cypher(&self, caller: &CallerContext, cypher: &str) -> Result<(), FnError> {
             self.submitted_cyphers.lock().push(cypher.to_owned());
+            self.callers
+                .lock()
+                .push(caller.principal.as_ref().map(|p| p.id.clone()));
             Ok(())
         }
 
@@ -747,6 +760,42 @@ mod tests {
         assert!(cy[0].contains("CREATE (:Job"));
     }
 
+    /// Both procedures hand every statement they run the caller's principal.
+    #[test]
+    fn submit_and_iterate_run_as_the_caller() {
+        let principal = uni_plugin::traits::connector::Principal {
+            id: "alice".to_owned(),
+            groups: vec![],
+            capabilities: uni_plugin::CapabilitySet::default(),
+        };
+        let rec = Arc::new(RecordingScheduler::default());
+        let p = PeriodicProcPlugin::new(PeriodicProc::Submit, rec.clone());
+        let _ = p
+            .invoke(
+                ProcedureContext::default().with_principal(&principal),
+                &[utf8("CREATE (:Job)")],
+            )
+            .expect("invoke");
+        assert_eq!(*rec.callers.lock(), vec![Some("alice".to_owned())]);
+
+        let it = Arc::new(IteratingScheduler {
+            driver_rows: (1..=3).collect(),
+            ..Default::default()
+        });
+        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, it.clone());
+        let _ = p
+            .invoke(
+                ProcedureContext::default().with_principal(&principal),
+                &iterate_args(r#"{"batchSize": 2}"#),
+            )
+            .expect("invoke");
+        assert_eq!(
+            *it.callers.lock(),
+            vec![Some("alice".to_owned()); 3],
+            "the driver and both batches"
+        );
+    }
+
     /// `query_rows` answers with `driver_rows` (one `id` column); a
     /// submitted statement whose `$_batch` has `fail_batch_len` rows fails.
     #[derive(Debug, Default)]
@@ -755,6 +804,7 @@ mod tests {
         fail_batch_len: Option<usize>,
         queried: Mutex<Vec<(String, HashMap<String, Value>)>>,
         batches: Mutex<Vec<(String, HashMap<String, Value>)>>,
+        callers: Mutex<Vec<Option<String>>>,
     }
 
     impl SchedulerControl for IteratingScheduler {
@@ -769,9 +819,13 @@ mod tests {
         }
         fn query_rows(
             &self,
+            caller: &CallerContext,
             cypher: &str,
             params: &HashMap<String, Value>,
         ) -> Result<uni_plugin::scheduler::QueryRows, FnError> {
+            self.callers
+                .lock()
+                .push(caller.principal.as_ref().map(|p| p.id.clone()));
             self.queried
                 .lock()
                 .push((cypher.to_owned(), params.clone()));
@@ -786,9 +840,13 @@ mod tests {
         }
         fn submit_cypher_with_params(
             &self,
+            caller: &CallerContext,
             cypher: &str,
             params: &HashMap<String, Value>,
         ) -> Result<(), FnError> {
+            self.callers
+                .lock()
+                .push(caller.principal.as_ref().map(|p| p.id.clone()));
             let len = match params.get("_batch") {
                 Some(Value::List(rows)) => rows.len(),
                 _ => 0,

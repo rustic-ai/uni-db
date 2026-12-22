@@ -691,18 +691,23 @@ need to drop and recreate them.
 
 Three behaviours worth knowing:
 
-**A `NOT NULL` property on a populated label or edge type is recorded as
-nullable.** The builder's `property()` defaults to `NOT NULL`, but rows (or
+**A `NOT NULL` property on a populated label or edge type applies to new
+writes.** The builder's `property()` defaults to `NOT NULL`, but rows (or
 relationships) that already exist have no value for a property you are only now
-declaring, so the declaration is recorded as nullable and a warning is logged.
-This holds for every declaration surface: the builder, `ALTER ... ADD PROPERTY`,
+declaring. They keep reading `null`; every write after the declaration is held
+to it: creating a row without the property is refused with a constraint error,
+and so is an update that leaves an old row without it (supply the value in the
+same update, for example `SET n.name = 'x', n.age = coalesce(n.age, 0)`). This
+holds for every declaration surface: the builder, `ALTER ... ADD PROPERTY`,
 `load_schema`, and `CREATE EDGE TYPE` / `CREATE LABEL` (and their `uni.schema.*`
-procedures) over schemaless data. `NOT NULL` is still enforced on every
-subsequent write. Two related cases yield the same way, with a warning: a fork
-created before the declaration sees the property as nullable (it may hold rows
-written without it; promoting such a row to the primary is still refused), and
-an open that replays committed WAL records lacking the value records the
-property nullable, so the store can flush them. Use `property_nullable()` to say so explicitly and skip the
+procedures) over schemaless data, and it survives a reopen. Schema
+introspection reports such a property as not nullable. Two related cases: a
+fork created before the declaration is not held to it (the fork may hold rows
+written without it; promoting such a row to the primary is refused), and an
+open that replays committed WAL records lacking the value accepts those
+records, with a warning, while later writes are held to the declaration. An
+auto-embedded `NOT NULL` column is satisfied by its embedding, also with
+`defer_embeddings`, when the row has source text. Use `property_nullable()` to say so explicitly and skip the
 warning.
 
 **`NOT NULL` is enforced on edge types exactly as on labels.** A relationship

@@ -982,12 +982,35 @@ async fn execute_plugin_procedure(
     // The host + principal -> ProcedureContext construction is
     // consolidated in `uni_plugin::host::build_procedure_context`.
     let principal = crate::current_principal();
-    let ctx = uni_plugin::host::build_procedure_context(&host, principal.as_deref());
+    let ctx = caller_procedure_context(
+        uni_plugin::host::build_procedure_context(&host, principal.as_deref()),
+        graph_ctx.deadline_for_host(),
+    );
     let stream = entry.procedure.invoke(ctx, &columnar_args).map_err(|e| {
         datafusion::error::DataFusionError::Execution(format!("Procedure '{procedure_name}': {e}"))
     })?;
 
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
+}
+
+/// Completes a procedure's context with the rest of the caller's session
+/// context: its session-scoped plugin registry and the time left before
+/// `deadline`.
+///
+/// A procedure that runs Cypher on the caller's behalf (`uni.periodic.*`)
+/// passes these on with the principal, so those statements resolve the
+/// caller's plugins and finish within the caller's deadline.
+pub(crate) fn caller_procedure_context(
+    mut ctx: uni_plugin::traits::procedure::ProcedureContext<'_>,
+    deadline: Option<std::time::Instant>,
+) -> uni_plugin::traits::procedure::ProcedureContext<'_> {
+    if let Some(registry) = crate::current_session_plugin_registry() {
+        ctx = ctx.with_session_registry(registry);
+    }
+    if let Some(deadline) = deadline {
+        ctx = ctx.with_deadline(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+    ctx
 }
 
 /// Drain a plugin's result stream into a single, yield-projected batch.

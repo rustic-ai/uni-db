@@ -306,11 +306,17 @@ from each phase for deeper context.
   named was wrong — the failure is *projection*, not read-merge —
   and it was a primary-side bug, not a fork limitation: primary
   wedged too.)
-- **A `NOT NULL` property declared on a populated label is recorded
-  as nullable**, with a `warn!`. Pre-existing rows have no value for
-  it and cannot satisfy the constraint; `SchemaBuilder::property`
+- **A `NOT NULL` property declared on a populated label or edge type
+  is stored nullable and enforced forward.** Pre-existing rows have no
+  value for it and cannot satisfy the constraint; `SchemaBuilder::property`
   defaults to `NOT NULL`, so rejecting would break the most common
-  builder call. `NOT NULL` is still enforced forward, at write time.
+  builder call. The column is stored nullable (`PropertyMeta::nullable`)
+  and the declaration is recorded as `PropertyMeta::required_for_writes`;
+  every write check reads `PropertyMeta::required_on_write()`, never
+  `nullable` alone, so every write after the declaration (insert or
+  update) must supply the value. Only a fork's view of a property its
+  parent declared after the fork clears the flag (the fork did not
+  declare it; promote is held to it by primary).
 - **Every catalog change that alters a label's property set must
   widen storage before the property enters the live catalog** — not
   merely before its own `SchemaManager::save`, because any commit's

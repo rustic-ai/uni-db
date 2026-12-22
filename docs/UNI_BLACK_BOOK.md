@@ -1225,18 +1225,37 @@ What happens on `ADD PROPERTY`:
 
 Two related behaviours:
 
-- **`NOT NULL` on a populated label or edge type is recorded as nullable**,
-  with a `warn!` naming the row count. One rule decides it,
+- **`NOT NULL` on a populated label or edge type is stored nullable and
+  enforced on every later write.** The column is stored nullable
+  (`PropertyMeta::nullable`, which every Arrow schema reads) and the
+  declaration is recorded as `PropertyMeta::required_for_writes`; the write
+  checks (`Schema::missing_required_property`, the writer's per-row and batch
+  vertex checks, the bulk loader's) read `PropertyMeta::required_on_write()`
+  (`!nullable || required_for_writes`), so a created row, or an update that
+  leaves the row without the value, is refused with `UniError::Constraint`
+  while the rows stored before the declaration keep `null`. Introspection
+  (`PropertyInfo::nullable`, `uni.schema.labelInfo`) reports the declaration.
+  The flag is serialized only when set; a catalog written before it loads with
+  it off until the property is declared `NOT NULL` again (a builder re-apply or
+  a re-loaded file records it). One rule decides the stored nullability,
   `StorageManager::new_property_nullability` (rows from
   `existing_row_count`: L0, the entity's tables, the main vertex table for a
   schemaless label, and an undeclared edge type's `delta_{type}_fwd`), used by
   the builder, `ALTER ... ADD PROPERTY`, `load_schema`, `CREATE LABEL` /
-  `CREATE EDGE TYPE` and `uni.schema.createLabel` / `createEdgeType`. A
-  property the catalog already records nullable stays nullable when a
-  re-declaration (builder re-apply, re-loaded schema file) says `NOT NULL`. `SchemaBuilder::property` defaults to `NOT NULL`, so
-  rejecting would break the most common builder call; and pre-existing rows
-  cannot satisfy the constraint. `NOT NULL` is still enforced forward, at write
-  time, exactly as before.
+  `CREATE EDGE TYPE` and `uni.schema.createLabel` / `createEdgeType`, each of
+  which then sets `required_for_writes` (`SchemaDraft::set_required_for_writes`)
+  for a property declared `NOT NULL` over a nullable column. A property the
+  catalog already stores nullable stays stored nullable when a re-declaration
+  (builder re-apply, re-loaded schema file) says `NOT NULL`, and is recorded
+  required on write; a property recorded required and re-declared nullable is
+  refused, as `NOT NULL` -> nullable is on a stored `NOT NULL` column.
+  `SchemaBuilder::property` defaults to `NOT NULL`, so rejecting would break the
+  most common builder call; and pre-existing rows cannot satisfy the
+  constraint. A required auto-embedded column is satisfied by its embedding:
+  eagerly before the check, or, with `defer_embeddings`, by the flush-time
+  embedding when the row has source text
+  (`Writer::filled_by_deferred_embedding`); a row without source text is
+  refused.
 - **Rows the populated check cannot count.** Two more sources of rows hold no
   value for a `NOT NULL` property, and each used to leave committed history
   that every flush refused ("declared as non-nullable but contains null
@@ -1245,21 +1264,28 @@ Two related behaviours:
     edge type a fork holds schemaless (flushed on its branch or still in its
     WAL) is declared `NOT NULL` on primary. `UniInner::at_fork` records, in the
     fork's merged view only (never saved), every `NOT NULL` property whose
-    `added_in` is at or above `ForkInfo::schema_version_at_creation` nullable
-    (`relax_post_fork_not_null`), except a property the fork's own overlay
-    declares. Fork writes are then not held to it; promoting such a row is
-    refused by primary's own check. Pinned by `fork/fork_not_null_declared_after_fork`.
+    `added_in` is at or above `ForkInfo::schema_version_at_creation` nullable,
+    with `required_for_writes` cleared (`relax_post_fork_not_null`), except a
+    property the fork's own overlay declares. Fork writes are then not held to
+    it: the fork did not declare it, and its rows written before the
+    declaration cannot be told from those written after. Promoting such a row
+    is refused by primary's own check. A `NOT NULL` primary declared before the
+    fork was created (relaxed or not) is inherited and enforced on the fork's
+    writes. Pinned by `fork/fork_not_null_declared_after_fork` and
+    `session_tx/not_null_forward_enforcement_test`.
   - *A replayed WAL.* Replay applies committed history as written, so a row
     committed before the property was enforced (an older binary) comes back
     without it. At a writable primary open, after replay,
     `Writer::relax_replayed_not_null` finds every declared `NOT NULL` property
     a live L0 row lacks, relaxes the stored column (`evolve_table_schema` on
     `vertices_{label}` / `deltas_{type}_{fwd,bwd}` where it is non-nullable),
-    publishes the read cut, then records the property nullable in one
-    `transact`, with a `warn!` per property. The value cannot be invented and
-    the commit cannot be dropped, so the declaration yields, as over a
-    populated entity. Pinned by `storage/wal_replay_not_null` (records written
-    into the store's WAL directly).
+    publishes the read cut, then stores the property nullable with
+    `required_for_writes` set in one `transact`, with a `warn!` per property.
+    The value cannot be invented and the commit cannot be dropped, so the
+    stored column yields, as over a populated entity; the replayed rows are
+    accepted and every write after the open is held to the declaration. Pinned
+    by `storage/wal_replay_not_null` (records written into the store's WAL
+    directly).
 - **`DROP PROPERTY` is the mirror case.** Lance tolerates a column missing from
   an appended batch only when the *stored* field is nullable, so dropping a
   `NOT NULL` property wedges the table with `missing=[p], unexpected=[]`. The
@@ -1317,7 +1343,7 @@ which `ForkSchemaBuilder::apply` persists *after* the backfill.
 
 `existing_row_count` also counts main-table rows carrying a label, so a
 `NOT NULL` property declared together with a schemaless-populated label is
-recorded nullable, as above; Cypher `CREATE LABEL` and `uni.schema.createLabel`
+stored nullable and enforced forward, as above; Cypher `CREATE LABEL` and `uni.schema.createLabel`
 apply the same rule, and `CREATE EDGE TYPE` / `uni.schema.createEdgeType` over
 relationships written schemaless under the type's name do too.
 
@@ -6378,7 +6404,7 @@ CALL uni.periodic.iterate('MATCH (n:Big) RETURN n', 'DETACH DELETE n', '{"batchS
 CALL uni.periodic.commit()                                                    // flush the scheduler's checkpoint buffer
 ```
 
-`uni.periodic.iterate` runs the read-only driver `query` once and reads its whole result before any batch, so batches never change what it sees; then it runs `mutating_query` once per `batchSize` driver rows, each batch in its own transaction committed before the next. The statement is prefixed with `UNWIND $_batch AS _batch WITH _batch.<col> AS <col>, ...`, so every driver column is a variable of the same name in the mutating query (one row per driver row; an unaliased column such as `n.id` is bound as `` `n.id` ``), and `$_batch` is the batch as a list of maps. Options (`OptionMap`, every other key refused): `batchSize` (positive integer, default 1000), `params` (map passed to both queries; `_batch` is reserved), `parallel` (only `false`: concurrent batches are not implemented and `true` is refused). It yields `batches` (committed) and `total` (driver rows). A failing batch is rolled back and stops the run; the error names the batch and how many committed before it, which stay committed. The batches run in fresh sessions outside the calling statement's transaction, so the caller's rollback does not undo them. The driver and batch statements go through `SchedulerControl::query_rows` / `submit_cypher_with_params` (host: `HostCypherExecutor::query_read_cypher` / `execute_write_cypher_with_params`), which fail when no executor is wired rather than report success. `uni.periodic.list` yields `consecutive_failures` as Int64; it was UInt32, which the procedure-output decoder refuses, so the procedure failed on every call.
+`uni.periodic.iterate` runs the read-only driver `query` once and reads its whole result before any batch, so batches never change what it sees; then it runs `mutating_query` once per `batchSize` driver rows, each batch in its own transaction committed before the next. The statement is prefixed with `UNWIND $_batch AS _batch WITH _batch.<col> AS <col>, ...`, so every driver column is a variable of the same name in the mutating query (one row per driver row; an unaliased column such as `n.id` is bound as `` `n.id` ``), and `$_batch` is the batch as a list of maps. Options (`OptionMap`, every other key refused): `batchSize` (positive integer, default 1000), `params` (map passed to both queries; `_batch` is reserved), `parallel` (only `false`: concurrent batches are not implemented and `true` is refused). It yields `batches` (committed) and `total` (driver rows). A failing batch is rolled back and stops the run; the error names the batch and how many committed before it, which stay committed. The batches run in fresh sessions outside the calling statement's transaction, so the caller's rollback does not undo them. Those sessions act as the caller: `uni.periodic.submit` and `uni.periodic.iterate` build a `CallerContext` from their `ProcedureContext` (principal, the calling session's plugin registry, the time left before the calling statement's deadline; both procedure call sites fill the last two through `caller_procedure_context`), and every `SchedulerControl` / `HostCypherExecutor` Cypher method takes one. `UniInnerCypherExecutor` opens the session with that principal (so every `AuthzPolicy` check, for the driver and for each batch, judges the caller; they used to run as the anonymous principal, so a caller denied a write could make it through these procedures), that session registry, and the time left as its query and transaction timeout (at most `UniConfig::query_timeout`); a passed deadline runs nothing. `CallerContext::system()` (no principal) is the database's own work: scheduled jobs and the plugin persistence mirror. The driver and batch statements go through `SchedulerControl::query_rows` / `submit_cypher_with_params`, `uni.periodic.submit` through `submit_cypher` (host: `HostCypherExecutor::query_read_cypher` / `execute_write_cypher_with_params` / `execute_write_cypher`), all of which fail when no executor is wired rather than report success. `uni.periodic.list` yields `consecutive_failures` as Int64; it was UInt32, which the procedure-output decoder refuses, so the procedure failed on every call.
 
 Schedule kinds: `once` / `periodic` / `cron` / `manual`. Built-in jobs: `uni.system.ttl_sweep` and `uni.system.compaction` are wired to real host hooks; `uni.system.statistics_refresh` is a stub pending a planner statistics API. A `CircuitBreaker` opens a job after 10 consecutive failures (30 s cooldown). The Rust API exposes `Uni::periodic_schedule` / `periodic_cancel` / `periodic_list`.
 
@@ -11010,7 +11036,8 @@ The scheduler (M11) drives durable, recurring maintenance:
 - **Cypher API:** `uni.periodic.{schedule, cancel, list, submit, iterate, commit}`. **Rust API:** `Uni::periodic_schedule`, `Uni::periodic_cancel`, `Uni::periodic_list`.
 - **Built-in jobs** (`uni.system.*`): `ttl_sweep` (real — runs `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` via a host hook), `compaction` (real — `host.compact_storage()`), `statistics_refresh` (a tracing stub pending a planner statistics API).
 - **Persistence:** `SystemLabelSchedulerPersistence` dual-writes `<data_path>/_system/background_jobs.json` and `_BackgroundJob` graph nodes.
-- **Resilience:** a `CircuitBreaker` (`crates/uni-plugin/src/circuit_breaker.rs`) opens after 10 consecutive failures and cools down for 30 s with a half-open probe.
+- **Resilience:** a `CircuitBreaker` (`crates/uni-plugin/src/circuit_breaker.rs`) opens after 10 consecutive failures and cools down for 30 s with a half-open probe. A run fails when `execute` returns `Err` *or* `Ok(JobOutcome::Failed { .. })` (`run_job`; the latter used to count as a success, for the breaker and for the persisted `success` flag).
+- **Nothing ran is a failure.** `SchedulerJobHost::execute_write_cypher` with no executor wired returns an error (0xD13), as do the `JobHost` defaults (`execute_write_cypher` 0xD10, `compact_storage` 0xD14); the built-in `ttl_sweep` / `compaction` jobs report `Failed { retry: true }` when no `JobHost` is attached. Each used to report success with nothing done.
 
 ## Triggers
 

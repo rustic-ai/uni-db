@@ -33,7 +33,11 @@ struct LabelConfig {
 /// One entry of a label config's `properties` map.
 struct PropertyConfig {
     data_type: String,
+    /// Stored nullability; see `required_for_writes`.
     nullable: bool,
+    /// Declared `NOT NULL` over existing rows: stored nullable, enforced on
+    /// every later write (`PropertyMeta::required_for_writes`).
+    required_for_writes: bool,
     description: Option<String>,
 }
 
@@ -154,6 +158,8 @@ fn parse_label_config(config_val: &Value, context: &str) -> Result<LabelConfig> 
             let config = PropertyConfig {
                 data_type: p.require("type")?,
                 nullable: p.take_or("nullable", true)?,
+                // Decided against the rows the entity holds, at declaration.
+                required_for_writes: false,
                 description: p.take("description")?,
             };
             p.finish()?;
@@ -221,6 +227,7 @@ fn add_properties(
             prop_config.nullable,
             prop_config.description.clone(),
         )?;
+        draft.set_required_for_writes(name, prop_name, prop_config.required_for_writes)?;
     }
     Ok(())
 }
@@ -301,12 +308,15 @@ pub async fn create_label(
     let mut config = parse_label_config(config_val, "uni.schema.createLabel")?;
 
     // Rows that already carry the label cannot satisfy a NOT NULL property,
-    // so it is recorded nullable, as `SchemaBuilder::apply` does.
+    // so it is stored nullable and enforced on later writes, as
+    // `SchemaBuilder::apply` does.
     let l0 = writer.map(|w| w.committed_l0_context()).unwrap_or_default();
     for (prop_name, prop_config) in config.properties.iter_mut() {
+        let declared_nullable = prop_config.nullable;
         prop_config.nullable = storage
-            .new_property_nullability(name, prop_name, prop_config.nullable, &l0)
+            .new_property_nullability(name, prop_name, declared_nullable, &l0)
             .await?;
+        prop_config.required_for_writes = !declared_nullable && prop_config.nullable;
     }
 
     // Existing schemaless values must fit the declared types, or the backfill
@@ -421,12 +431,15 @@ pub async fn create_edge_type(
     };
 
     // Relationships already written under the type cannot satisfy a NOT NULL
-    // property, so it is recorded nullable, as for a label.
+    // property, so it is stored nullable and enforced on later writes, as
+    // for a label.
     let l0 = writer.map(|w| w.committed_l0_context()).unwrap_or_default();
     for (prop_name, prop_config) in config.properties.iter_mut() {
+        let declared_nullable = prop_config.nullable;
         prop_config.nullable = storage
-            .new_property_nullability(name, prop_name, prop_config.nullable, &l0)
+            .new_property_nullability(name, prop_name, declared_nullable, &l0)
             .await?;
+        prop_config.required_for_writes = !declared_nullable && prop_config.nullable;
     }
 
     let widened = widened_pairs(name, &config.properties);

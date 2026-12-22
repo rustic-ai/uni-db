@@ -810,7 +810,7 @@ containing punctuation (such as `.` or a backtick), leading digits, or non-ASCII
 characters count correctly. Counting failures propagate as an `Err` rather than
 being reported as `count: 0`.
 
-**`PropertyInfo`:** `name: String`, `data_type: String`, `nullable: bool`, `is_indexed: bool`, `description: Option<String>`
+**`PropertyInfo`:** `name: String`, `data_type: String`, `nullable: bool`, `is_indexed: bool`, `description: Option<String>`. `nullable` is whether a write may leave the property null: `false` for a property declared `NOT NULL`, including one declared over rows that already existed (those rows read null; every later write must supply it).
 
 **`IndexInfo`:** `name: String`, `index_type: String`, `properties: Vec<String>`, `status: String`
 

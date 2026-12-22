@@ -517,7 +517,10 @@ impl ProcedurePlugin for SchemaLabelInfoProc {
                         "dataType".to_owned(),
                         Value::String(format!("{:?}", prop_meta.r#type)),
                     ),
-                    ("nullable".to_owned(), Value::Bool(prop_meta.nullable)),
+                    (
+                        "nullable".to_owned(),
+                        Value::Bool(!prop_meta.required_on_write()),
+                    ),
                     ("indexed".to_owned(), Value::Bool(is_indexed)),
                     ("unique".to_owned(), Value::Bool(unique)),
                 ]));

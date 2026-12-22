@@ -131,10 +131,10 @@ impl SchedulerJobHost {
 /// `SchedulerControl` impl for the host-side `SchedulerHost`.
 ///
 /// Delegates list/add/cancel to the inner [`Scheduler`] and overrides
-/// `submit_cypher` to dispatch through the attached
-/// [`SchedulerJobHost`]'s `execute_write_cypher`. This is what makes
-/// the `uni.periodic.submit` / `uni.periodic.iterate` procedures
-/// actually run Cypher when invoked.
+/// the Cypher methods to run through the host's [`HostCypherExecutor`],
+/// as the caller they are given. This is what makes the
+/// `uni.periodic.submit` / `uni.periodic.iterate` procedures actually run
+/// Cypher when invoked, under the caller's authorization.
 impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
     fn add_scheduled_job(
         &self,
@@ -192,33 +192,37 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         self.scheduler.list()
     }
 
-    fn submit_cypher(&self, cypher: &str) -> Result<(), uni_plugin::FnError> {
-        let Some(host) = self.job_host.as_ref() else {
-            return Err(uni_plugin::FnError::new(
-                0xD21,
-                "submit_cypher: scheduler host has no JobHost wired",
-            ));
-        };
-        host.execute_write_cypher(cypher)
+    fn submit_cypher(
+        &self,
+        caller: &uni_plugin::scheduler::CallerContext,
+        cypher: &str,
+    ) -> Result<(), uni_plugin::FnError> {
+        // Run as the caller, through the executor directly: the job-host
+        // path (`JobHost::execute_write_cypher`) is the database's own work.
+        self.wired_executor(0xD21)?
+            .execute_write_cypher(caller, cypher)
+            .map_err(|e| uni_plugin::FnError::new(0xD21, format!("submit_cypher: {e}")))
     }
 
     fn query_rows(
         &self,
+        caller: &uni_plugin::scheduler::CallerContext,
         cypher: &str,
         params: &std::collections::HashMap<String, uni_common::Value>,
     ) -> Result<uni_plugin::scheduler::QueryRows, uni_plugin::FnError> {
         self.wired_executor(0xD25)?
-            .query_read_cypher(cypher, params)
+            .query_read_cypher(caller, cypher, params)
             .map_err(|e| uni_plugin::FnError::new(0xD25, e))
     }
 
     fn submit_cypher_with_params(
         &self,
+        caller: &uni_plugin::scheduler::CallerContext,
         cypher: &str,
         params: &std::collections::HashMap<String, uni_common::Value>,
     ) -> Result<(), uni_plugin::FnError> {
         self.wired_executor(0xD26)?
-            .execute_write_cypher_with_params(cypher, params)
+            .execute_write_cypher_with_params(caller, cypher, params)
             .map_err(|e| uni_plugin::FnError::new(0xD26, e))
     }
 
@@ -248,26 +252,28 @@ impl JobHost for SchedulerJobHost {
     }
 
     fn execute_write_cypher(&self, cypher: &str) -> Result<(), uni_plugin::FnError> {
-        // The host executor is set after `Uni::build`. Absence means
-        // the host isn't wired yet (or has been dropped — racing
-        // shutdown); bail without error so the scheduler doesn't open
-        // the circuit breaker on a graceful-shutdown race. The
-        // executor owns the `block_in_place`/current-thread-runtime
-        // guard and the Session/tx/commit body — see
-        // `UniInnerCypherExecutor` in `uni-db`.
-        let Some(exec) = self.host_executor.get() else {
-            tracing::debug!("execute_write_cypher: host executor not wired (shutdown race?)",);
-            return Ok(());
-        };
-        exec.execute_write_cypher(cypher)
+        // The host executor is set after `Uni::build`. Without it nothing
+        // runs, and the job is told so: reporting success here made a
+        // scheduled job (and `uni.periodic.submit`, which used to come
+        // through here) report work that never happened. The executor owns
+        // the `block_in_place`/current-thread-runtime guard and the
+        // Session/tx/commit body — see `UniInnerCypherExecutor` in `uni-db`.
+        let exec = self.host_executor.get().ok_or_else(|| {
+            uni_plugin::FnError::new(
+                0xD13,
+                "execute_write_cypher: no Cypher executor is wired (the database is opening \
+                 or shutting down); the statement did not run",
+            )
+        })?;
+        // A scheduled job is the database's own work, not a caller's.
+        exec.execute_write_cypher(&uni_plugin::scheduler::CallerContext::system(), cypher)
             .map_err(|e| uni_plugin::FnError::new(0xD12, format!("execute_write_cypher: {e}")))
     }
 }
 
 impl SchedulerHost {
     /// The host's Cypher executor, or an error with `code` when none is
-    /// wired. Unlike the scheduled-job path, which tolerates a shutdown race,
-    /// a caller waiting on a result must be told nothing ran.
+    /// wired: a caller must be told nothing ran.
     fn wired_executor(
         &self,
         code: u32,
@@ -637,7 +643,21 @@ async fn run_job(
     let (success, body_running) = tokio::select! {
         joined = &mut blocking => {
             let success = match joined {
-                Ok(outcome) => outcome.is_ok(),
+                // A job reports its own failure as `Ok(JobOutcome::Failed)`;
+                // counting that as success kept the breaker closed and
+                // recorded `success = true` for a run that did nothing.
+                Ok(Ok(
+                    uni_plugin::traits::background::JobOutcome::Done
+                    | uni_plugin::traits::background::JobOutcome::DoneAndReschedule(_),
+                )) => true,
+                Ok(Ok(failed)) => {
+                    tracing::warn!(job = %id, outcome = ?failed, "scheduler: job reported failure");
+                    false
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(job = %id, error = %e, "scheduler: job returned an error");
+                    false
+                }
                 Err(join_err) => {
                     tracing::warn!(
                         job = %id,
@@ -892,6 +912,101 @@ mod tests {
         );
 
         let _ = shutdown.shutdown_async().await;
+    }
+
+    /// A job that reports its failure as `Ok(JobOutcome::Failed)`, the way
+    /// the built-in jobs do.
+    #[derive(Debug)]
+    struct ReportsFailureJob {
+        definition: JobDefinition,
+        attempts: Arc<AtomicU64>,
+    }
+
+    impl BackgroundJobProvider for ReportsFailureJob {
+        fn definition(&self) -> &JobDefinition {
+            &self.definition
+        }
+
+        fn execute(&self, _ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(JobOutcome::Failed {
+                reason: "reported failure".to_owned(),
+                retry: true,
+            })
+        }
+    }
+
+    /// A reported failure counts as a failure, as a job that returns `Err`
+    /// does: the job's consecutive-failure count (which drives the breaker
+    /// and the persisted `success` flag) grows. It used to count as a
+    /// success and reset the count to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reported_job_failure_counts_as_failure() {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let id = QName::new("test", "reports");
+        let provider = Arc::new(ReportsFailureJob {
+            definition: JobDefinition {
+                id: id.clone(),
+                schedule: Schedule::Periodic(Duration::from_millis(20)),
+                concurrency: ConcurrencyLimit::Exclusive,
+                timeout: Duration::from_secs(1),
+                retry: RetryPolicy::Never,
+                docs: "reports failure".to_owned(),
+            },
+            attempts: Arc::clone(&attempts),
+        });
+        let registry = make_registry_with_job(provider);
+        let shutdown = ShutdownHandle::new(Duration::from_secs(5));
+        let host = SchedulerHost::spawn(
+            registry,
+            Arc::new(MemoryPersistence),
+            &shutdown,
+            Duration::from_millis(10),
+        );
+        host.scheduler()
+            .add_scheduled_job(id.clone(), Schedule::Periodic(Duration::from_millis(20)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let the third run's lifecycle record land.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let record = host
+            .scheduler()
+            .list()
+            .into_iter()
+            .find(|r| r.id == id)
+            .expect("job record");
+        assert!(
+            record.consecutive_failures >= 2,
+            "a run reporting `JobOutcome::Failed` must count as a failure; \
+             consecutive_failures = {} after {} runs",
+            record.consecutive_failures,
+            attempts.load(Ordering::SeqCst)
+        );
+        let _ = shutdown.shutdown_async().await;
+    }
+
+    /// A job host with no Cypher executor wired refuses to run a statement
+    /// instead of reporting it ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_host_without_executor_refuses_cypher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema = Arc::new(
+            uni_common::core::schema::SchemaManager::load(dir.path().join("schema.json"))
+                .await
+                .expect("schema"),
+        );
+        let storage = Arc::new(
+            StorageManager::new(dir.path().to_str().expect("utf8"), schema)
+                .await
+                .expect("storage"),
+        );
+        let host = SchedulerJobHost::new(storage);
+        let err = host
+            .execute_write_cypher("CREATE (:X)")
+            .expect_err("no executor wired: nothing ran, so no success");
+        assert!(err.to_string().contains("did not run"), "{err}");
     }
 
     /// A job whose `execute` blocks its thread for `delay`.
