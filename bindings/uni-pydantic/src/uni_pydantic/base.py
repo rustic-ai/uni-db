@@ -24,6 +24,7 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 from pydantic.fields import FieldInfo
 
+from ._identifiers import validate_identifier
 from .exceptions import SchemaError
 from .fields import (
     RelationshipConfig,
@@ -648,6 +649,7 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
         # Set default label to class name if not specified
         if not cls.__label__:
             cls.__label__ = cls.__name__
+        validate_identifier(cls.__label__, "label")
 
     def model_post_init(self, __context: Any) -> None:
         """Clear dirty tracking after construction."""
@@ -823,6 +825,7 @@ class UniEdge(BaseModel, metaclass=UniModelMeta):
         # Set default edge type to class name if not specified
         if not cls.__edge_type__:
             cls.__edge_type__ = cls.__name__
+        validate_identifier(cls.__edge_type__, "edge type")
 
     @property
     def eid(self) -> int | None:

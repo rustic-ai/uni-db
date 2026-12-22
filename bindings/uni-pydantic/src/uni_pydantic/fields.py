@@ -21,6 +21,8 @@ from typing import (
 
 from pydantic.fields import FieldInfo
 
+from ._identifiers import validate_identifier
+
 if TYPE_CHECKING:
     from .base import UniEdge, UniNode
 
@@ -377,6 +379,7 @@ def Relationship(
         ...         edge_model=FriendshipEdge
         ...     )
     """
+    validate_identifier(edge_type, "edge type")
     if direction not in DIRECTIONS:
         raise _schema_error(
             f"Relationship({edge_type!r}, direction={direction!r}): direction "

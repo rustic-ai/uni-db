@@ -495,8 +495,7 @@ impl AdjacencyManager {
             match cover {
                 Cover::BestEffort => true,
                 Cover::Leased(reader) =>
-                    !self.strict_leases
-                        || slot.as_ref().is_some_and(|s| reader.holds(s.slot_id())),
+                    !self.strict_leases || slot.as_ref().is_some_and(|s| reader.holds(s.slot_id())),
             },
             "adjacency read of (edge_type {}, {:?}) without a CSR lease of the reader's \
              own: warm the type through a lease-returning call, hold the lease while \

@@ -17,6 +17,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import ValidationError as PydanticValidationError
 
+from ._identifiers import bind_properties, validate_identifier
 from .base import UniEdge, UniNode, _resolve_type_hints
 from .exceptions import (
     BulkLoadError,
@@ -158,6 +159,7 @@ class UniTransaction:
         **kwargs: Any,
     ) -> None:
         """Create an edge between two nodes in this transaction."""
+        validate_identifier(edge_type, "edge type")
         for node in (source, target):
             if not node.is_persisted and not self._is_pending(node):
                 raise NotPersisted(node)
@@ -584,9 +586,16 @@ class UniSession:
 
     @staticmethod
     def _validate_edge_endpoints(
-        source: UniNode, target: UniNode
+        source: UniNode, target: UniNode, edge_type: str | None = None
     ) -> tuple[int, int, str, str]:
-        """Validate that both endpoints are persisted and return (src_vid, dst_vid, src_label, dst_label)."""
+        """Validate the endpoints (and ``edge_type``) of an edge operation.
+
+        Returns ``(src_vid, dst_vid, src_label, dst_label)``. The edge type and
+        both labels are written into the Cypher text, so each must be a plain
+        identifier (``CypherInjectionError`` otherwise).
+        """
+        if edge_type is not None:
+            validate_identifier(edge_type, "edge type")
         # `is_persisted` is `_vid is not None`; test the ids themselves so the
         # returned vids are known to be ints.
         src_vid = source._vid
@@ -598,20 +607,71 @@ class UniSession:
         return (
             src_vid,
             dst_vid,
-            source.__class__.__label__,
-            target.__class__.__label__,
+            validate_identifier(source.__class__.__label__, "label"),
+            validate_identifier(target.__class__.__label__, "label"),
         )
 
     @staticmethod
-    def _normalize_edge_properties(
+    def _edge_property_params(
+        edge_type: str,
         properties: dict[str, Any] | UniEdge | None,
-    ) -> dict[str, Any]:
-        """Normalize edge properties from dict, UniEdge, or None."""
+        edge_models: dict[str, type[UniEdge]],
+    ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+        """Validate edge property keys and bind their values.
+
+        Every key must be a plain identifier; a dict's keys must also be
+        fields of the edge model registered for ``edge_type``, when one is.
+        Values are bound under generated names (``$p0``, ...), apart from the
+        statement's own ``$src`` / ``$dst``.
+        """
+        model: type[UniEdge] | None = None
         if isinstance(properties, UniEdge):
-            return properties.to_properties()
-        if properties:
-            return properties
-        return {}
+            props = properties.to_properties()
+        else:
+            props = dict(properties) if properties else {}
+            model = edge_models.get(edge_type)
+        for key in props:
+            _validate_property(key, model)
+        return bind_properties(props)
+
+    @staticmethod
+    def _create_edge_cypher(
+        src_label: str, edge_type: str, dst_label: str, pairs: list[tuple[str, str]]
+    ) -> str:
+        """``CREATE`` of one edge between ``$src`` and ``$dst``."""
+        rel = f"r:{edge_type}"
+        if pairs:
+            rel += " {" + ", ".join(f"{k}: ${p}" for k, p in pairs) + "}"
+        return (
+            f"MATCH (a:{src_label}), (b:{dst_label}) "
+            f"WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[{rel}]->(b)"
+        )
+
+    @staticmethod
+    def _update_edge_cypher(
+        src_label: str, edge_type: str, dst_label: str, pairs: list[tuple[str, str]]
+    ) -> str:
+        """``SET`` of edge properties between ``$src`` and ``$dst``."""
+        if not pairs:
+            raise ValueError(
+                "update_edge: `properties` is empty; pass at least one property to set"
+            )
+        set_parts = ", ".join(f"r.{k} = ${p}" for k, p in pairs)
+        return (
+            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
+            f"WHERE a._vid = $src AND b._vid = $dst "
+            f"SET {set_parts} "
+            f"RETURN count(r) as count"
+        )
+
+    @staticmethod
+    def _node_property_params(
+        props: dict[str, Any],
+    ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+        """Validate node property keys and bind values under generated names."""
+        for key in props:
+            _validate_property(key)
+        return bind_properties(props)
 
     def create_edge(
         self,
@@ -622,18 +682,13 @@ class UniSession:
     ) -> None:
         """Create an edge between two nodes."""
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
-        props = self._normalize_edge_properties(properties)
-
-        # Build CREATE edge query with labels (required by Cypher implementation)
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type}]->(b)"
-
-        params = {"src": src_vid, "dst": dst_vid, **props}
+        pairs, prop_params = self._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = self._create_edge_cypher(src_label, edge_type, dst_label, pairs)
+        params = {"src": src_vid, "dst": dst_vid, **prop_params}
         with self._db_session.tx() as tx:
             tx.execute(cypher, params)
             tx.commit()
@@ -646,7 +701,7 @@ class UniSession:
     ) -> int:
         """Delete edges between two nodes. Returns the number of deleted edges."""
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
         cypher = (
             f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
@@ -667,16 +722,13 @@ class UniSession:
     ) -> int:
         """Update properties on edges between two nodes. Returns the number of updated edges."""
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
-        set_parts = [f"r.{k} = ${k}" for k in properties]
-        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **properties}
-        cypher = (
-            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
-            f"WHERE a._vid = $src AND b._vid = $dst "
-            f"SET {', '.join(set_parts)} "
-            f"RETURN count(r) as count"
+        pairs, prop_params = self._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
         )
+        cypher = self._update_edge_cypher(src_label, edge_type, dst_label, pairs)
+        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **prop_params}
         with self._db_session.tx() as tx:
             results = tx.query(cypher, params)
             tx.commit()
@@ -691,7 +743,7 @@ class UniSession:
     ) -> list[dict[str, Any]] | list[EdgeT]:
         """Get edges between two nodes. Returns dicts or edge model instances."""
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
         cypher = (
             f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
@@ -829,10 +881,10 @@ class UniSession:
     def _insert_node(entity: UniNode, tx: uni_db.Transaction) -> int | None:
         """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
-        props = entity.to_properties()
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
+        pairs, params = UniSession._node_property_params(entity.to_properties())
+        props_str = ", ".join(f"{k}: ${p}" for k, p in pairs)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-        results = tx.query(cypher, props)
+        results = tx.query(cypher, params)
         return cast(int, results[0]["vid"]) if results else None
 
     def _create_node_in_tx(self, entity: UniNode, tx: uni_db.Transaction) -> None:
@@ -857,18 +909,14 @@ class UniSession:
         tx: uni_db.Transaction,
     ) -> None:
         """Create an edge within a transaction."""
-        props = properties.to_properties() if properties else {}
-        src_label = source.__class__.__label__
-        dst_label = target.__class__.__label__
-
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type}]->(b)"
-
-        params = {"src": source._vid, "dst": target._vid, **props}
-        tx.query(cypher, params)
+        src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
+            source, target, edge_type
+        )
+        pairs, prop_params = self._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = self._create_edge_cypher(src_label, edge_type, dst_label, pairs)
+        tx.query(cypher, {"src": src_vid, "dst": dst_vid, **prop_params})
 
     @staticmethod
     def _write_update(entity: UniNode, tx: uni_db.Transaction) -> None:
@@ -888,9 +936,10 @@ class UniSession:
         if not dirty_props:
             return
 
-        set_clause = ", ".join(f"n.{k} = ${k}" for k in dirty_props)
+        pairs, params = UniSession._node_property_params(dirty_props)
+        set_clause = ", ".join(f"n.{k} = ${p}" for k, p in pairs)
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        tx.execute(cypher, {"vid": entity._vid, **dirty_props})
+        tx.execute(cypher, {"vid": entity._vid, **params})
 
     @staticmethod
     def _write_delete(entity: UniNode, tx: uni_db.Transaction) -> None:

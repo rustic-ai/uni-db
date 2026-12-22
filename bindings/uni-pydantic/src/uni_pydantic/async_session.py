@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import ValidationError as PydanticValidationError
 
+from ._identifiers import validate_identifier
 from .async_query import AsyncQueryBuilder
 from .base import UniEdge, UniNode, _resolve_type_hints
 from .exceptions import (
@@ -100,6 +101,7 @@ class AsyncUniTransaction:
         properties: UniEdge | None = None,
     ) -> None:
         """Create an edge between two nodes in this transaction (sync — just collects)."""
+        validate_identifier(edge_type, "edge type")
         for node in (source, target):
             if not node.is_persisted and not self._is_pending(node):
                 raise NotPersisted(node)
@@ -462,18 +464,14 @@ class AsyncUniSession:
     ) -> None:
         """Create an edge between two nodes."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
-        props = UniSession._normalize_edge_properties(properties)
-
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type}]->(b)"
-
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = UniSession._create_edge_cypher(src_label, edge_type, dst_label, pairs)
         async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, {"src": src_vid, "dst": dst_vid, **props})
+            await tx.execute(cypher, {"src": src_vid, "dst": dst_vid, **prop_params})
             await tx.commit()
 
     async def delete_edge(
@@ -481,7 +479,7 @@ class AsyncUniSession:
     ) -> int:
         """Delete edges between two nodes. Returns the number of deleted edges."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
         cypher = (
             f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
@@ -502,16 +500,13 @@ class AsyncUniSession:
     ) -> int:
         """Update properties on edges between two nodes. Returns the number of updated edges."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
-        set_parts = [f"r.{k} = ${k}" for k in properties]
-        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **properties}
-        cypher = (
-            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
-            f"WHERE a._vid = $src AND b._vid = $dst "
-            f"SET {', '.join(set_parts)} "
-            f"RETURN count(r) as count"
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
         )
+        cypher = UniSession._update_edge_cypher(src_label, edge_type, dst_label, pairs)
+        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **prop_params}
         async with await self._db_session.tx() as tx:
             results = await tx.query(cypher, params)
             await tx.commit()
@@ -526,7 +521,7 @@ class AsyncUniSession:
     ) -> list[dict[str, Any]] | list[EdgeT]:
         """Get edges between two nodes. Returns dicts or edge model instances."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
         cypher = (
             f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
@@ -612,10 +607,10 @@ class AsyncUniSession:
     async def _insert_node(entity: UniNode, tx: uni_db.AsyncTransaction) -> int | None:
         """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
-        props = entity.to_properties()
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
+        pairs, params = UniSession._node_property_params(entity.to_properties())
+        props_str = ", ".join(f"{k}: ${p}" for k, p in pairs)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-        results = await tx.query(cypher, props)
+        results = await tx.query(cypher, params)
         return cast(int, results[0]["vid"]) if results else None
 
     async def _create_node_in_tx(
@@ -636,16 +631,15 @@ class AsyncUniSession:
         properties: UniEdge | None,
         tx: uni_db.AsyncTransaction,
     ) -> None:
-        props = properties.to_properties() if properties else {}
-        src_label = source.__class__.__label__
-        dst_label = target.__class__.__label__
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type}]->(b)"
-        params = {"src": source._vid, "dst": target._vid, **props}
-        await tx.query(cypher, params)
+        """As ``UniSession._create_edge_in_tx``."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target, edge_type
+        )
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = UniSession._create_edge_cypher(src_label, edge_type, dst_label, pairs)
+        await tx.query(cypher, {"src": src_vid, "dst": dst_vid, **prop_params})
 
     @staticmethod
     async def _write_update(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
@@ -660,9 +654,10 @@ class AsyncUniSession:
             dirty_props[name] = value
         if not dirty_props:
             return
-        set_clause = ", ".join(f"n.{k} = ${k}" for k in dirty_props)
+        pairs, params = UniSession._node_property_params(dirty_props)
+        set_clause = ", ".join(f"n.{k} = ${p}" for k, p in pairs)
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        await tx.execute(cypher, {"vid": entity._vid, **dirty_props})
+        await tx.execute(cypher, {"vid": entity._vid, **params})
 
     @staticmethod
     async def _write_delete(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:

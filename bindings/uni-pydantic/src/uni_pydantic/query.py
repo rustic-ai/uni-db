@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -257,7 +258,9 @@ _VALID_PROPERTY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _SYSTEM_PROPERTIES = {"_id", "_label", "_type", "_src", "_dst"}
 
 
-def _validate_property(name: str, model: type[UniNode] | None = None) -> None:
+def _validate_property(
+    name: str, model: type[UniNode] | type[UniEdge] | None = None
+) -> None:
     """Validate a property name to prevent Cypher injection.
 
     Raises CypherInjectionError for invalid names.
@@ -273,6 +276,27 @@ def _validate_property(name: str, model: type[UniNode] | None = None) -> None:
             name,
             f"Property {name!r} is not defined on model {model.__name__!r}",
         )
+
+
+def _require_number(where: str, name: str, value: Any, *, integer: bool) -> None:
+    """Refuse a value the builder would write into the Cypher text as a number.
+
+    ``k``, thresholds and fusion options are written as literals, so a string
+    (or a bool, which is an ``int`` subclass) would change the statement.
+
+    Raises:
+        QueryError: ``value`` is not an ``int`` (``integer``) or not a finite
+            ``int`` / ``float``.
+    """
+    if isinstance(value, bool):
+        ok = False
+    elif integer:
+        ok = isinstance(value, int)
+    else:
+        ok = isinstance(value, (int, float)) and math.isfinite(value)
+    if not ok:
+        kind = "an integer" if integer else "a finite number"
+        raise QueryError(f"{where}: {name} must be {kind}, got {value!r}")
 
 
 class FilterOp(Enum):
@@ -301,6 +325,10 @@ class FilterExpr:
     property_name: str
     op: FilterOp
     value: Any = None
+
+    def __post_init__(self) -> None:
+        # The property name is written into the WHERE clause.
+        _validate_property(self.property_name)
 
     def to_cypher(self, node_var: str, param_name: str) -> tuple[str, dict[str, Any]]:
         """Convert to Cypher WHERE clause fragment."""
@@ -791,6 +819,9 @@ class _QueryBuilderBase(Generic[NodeT]):
         contrast, trims the ``k`` rows the search already chose.
         """
         self._refuse_second_search("vector_search")
+        _require_number("vector_search", "k", k, integer=True)
+        if threshold is not None:
+            _require_number("vector_search", "threshold", threshold, integer=False)
         new = self._clone()
         name = prop._property_name if isinstance(prop, PropertyProxy) else prop
         _validate_property(name)
@@ -821,6 +852,9 @@ class _QueryBuilderBase(Generic[NodeT]):
         :meth:`vector_search`.
         """
         self._refuse_second_search("sparse_search")
+        _require_number("sparse_search", "k", k, integer=True)
+        if threshold is not None:
+            _require_number("sparse_search", "threshold", threshold, integer=False)
         new = self._clone()
         name = prop._property_name if isinstance(prop, PropertyProxy) else prop
         _validate_property(name)
@@ -931,6 +965,14 @@ class _QueryBuilderBase(Generic[NodeT]):
             raise QueryError(
                 "hybrid_search requires at least one of vector=, fts=, sparse="
             )
+        _require_number("hybrid_search", "k", k, integer=True)
+        if rrf_k is not None:
+            _require_number("hybrid_search", "rrf_k", rrf_k, integer=True)
+        for _opt, _val in (("alpha", alpha), ("over_fetch", over_fetch)):
+            if _val is not None:
+                _require_number("hybrid_search", _opt, _val, integer=False)
+        for _w in weights or ():
+            _require_number("hybrid_search", "each weight", _w, integer=False)
         _check_hybrid_options(
             method=method,
             weights=weights,

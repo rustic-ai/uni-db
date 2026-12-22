@@ -357,7 +357,23 @@ session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020})
 # With edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.9)
 session.create_edge(alice, "FRIEND_OF", bob, friendship)
+
+# Update or read the edges between two nodes
+session.update_edge(alice, "FRIEND_OF", bob, {"strength": 1.0})  # -> edges updated
+session.get_edge(alice, "FRIEND_OF", bob, edge_model=FriendshipEdge)
 ```
+
+The OGM writes labels, edge types and property keys into the Cypher text, so
+each must be a plain identifier (letters, digits and underscores, not starting
+with a digit); anything else raises `CypherInjectionError`. A model whose
+`__label__` / `__edge_type__`, or a `Relationship(...)` whose edge type, is not
+one is refused when the class is defined. When an edge model is registered for
+the edge type, the keys of a `properties` dict passed to `create_edge` /
+`update_edge` must be fields of that model. Property values are always bound as
+parameters, so a property may have any name the model allows (`src` and `dst`
+included). The query builder's numeric options (`k`, `threshold`, `alpha`,
+`rrf_k`, `over_fetch`, `weights`) must be numbers (`QueryError` otherwise), and
+a `FilterExpr` validates its property name when it is built.
 
 ### Raw Cypher
 

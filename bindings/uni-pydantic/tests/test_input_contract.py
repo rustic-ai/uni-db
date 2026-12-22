@@ -17,6 +17,7 @@ import pytest
 import uni_db
 
 from uni_pydantic import (
+    CypherInjectionError,
     Field,
     NotRegisteredError,
     QueryError,
@@ -784,3 +785,150 @@ class TestSearchModes:
         assert q.count() == 3
         assert q.limit(2).count() == 2
         assert q.exists()
+
+
+# ---------------------------------------------------------------------------
+# Names spliced into Cypher are identifiers; values are bound parameters
+# ---------------------------------------------------------------------------
+
+
+class Peer(UniNode):
+    __label__ = "Peer"
+    name: str
+
+
+class Vouches(UniEdge):
+    __edge_type__ = "VOUCHES"
+    __from__ = Peer
+    __to__ = Peer
+    weight: int = 0
+
+
+_INJECTED_TYPE = "KNOWS]->(x) DETACH DELETE x //"
+
+
+class TestEdgeNamesAreIdentifiers:
+    @pytest.fixture
+    def pair(self, db):
+        s = UniSession(db)
+        s.register(Peer, Vouches)
+        s.sync_schema()
+        a, b = Peer(name="a"), Peer(name="b")
+        s.add_all([a, b])
+        s.commit()
+        return s, a, b
+
+    def test_edge_type_injection_is_refused(self, db, pair):
+        s, a, b = pair
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            s.create_edge(a, _INJECTED_TYPE, b)
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            s.update_edge(a, _INJECTED_TYPE, b, {"w": 1})
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            s.get_edge(a, _INJECTED_TYPE, b)
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            s.delete_edge(a, _INJECTED_TYPE, b)
+        assert _rows(db, "MATCH (p:Peer) RETURN count(p) AS c") == [{"c": 2}]
+
+    def test_property_key_injection_is_refused(self, db, pair):
+        s, a, b = pair
+        s.create_edge(a, "KNOWS", b)
+        bad = "w = 1 WITH r MATCH (x) DETACH DELETE x SET r.w"
+        with pytest.raises(CypherInjectionError, match="property"):
+            s.update_edge(a, "KNOWS", b, {bad: 2})
+        with pytest.raises(CypherInjectionError, match="property"):
+            s.create_edge(a, "KNOWS", b, {bad: 2})
+        assert _rows(db, "MATCH (p:Peer) RETURN count(p) AS c") == [{"c": 2}]
+
+    def test_a_property_named_src_does_not_clobber_the_endpoint(self, db, pair):
+        s, a, b = pair
+        s.create_edge(a, "KNOWS", b, {"dst": 7})
+        assert s.update_edge(a, "KNOWS", b, {"src": 999}) == 1
+        [edge] = s.get_edge(a, "KNOWS", b)
+        assert (edge["src"], edge["dst"]) == (999, 7)
+
+    def test_registered_edge_model_refuses_undeclared_keys(self, pair):
+        s, a, b = pair
+        s.create_edge(a, "VOUCHES", b, Vouches(weight=1))
+        with pytest.raises(CypherInjectionError, match="not defined"):
+            s.update_edge(a, "VOUCHES", b, {"undeclared": 1})
+        assert s.update_edge(a, "VOUCHES", b, {"weight": 5}) == 1
+
+    def test_a_label_that_is_not_an_identifier_is_refused_at_definition(self):
+        with pytest.raises(CypherInjectionError, match="label"):
+
+            class Bad(UniNode):
+                __label__ = "Bad) DETACH DELETE (n"
+                name: str
+
+        with pytest.raises(CypherInjectionError, match="edge type"):
+
+            class BadEdge(UniEdge):
+                __edge_type__ = "BAD TYPE"
+
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            Relationship("R]-(x")
+
+
+class TestBuilderTextIsNotInjectable:
+    """Names and numbers the query builder writes into the Cypher text."""
+
+    def test_a_filter_expression_on_an_invalid_property_is_refused(self):
+        from uni_pydantic import FilterExpr, FilterOp
+
+        with pytest.raises(CypherInjectionError, match="property"):
+            FilterExpr("name = 'a' OR true //", FilterOp.EQ, 1)
+
+    def test_a_filter_expression_is_refused_before_it_runs(self, db):
+        s = UniSession(db)
+        s.register(Peer)
+        s.sync_schema()
+        s.add_all([Peer(name="a"), Peer(name="b")])
+        s.commit()
+        from uni_pydantic import FilterExpr, FilterOp
+
+        with pytest.raises(CypherInjectionError):
+            s.query(Peer).filter(
+                FilterExpr("name IS NULL OR n.name", FilterOp.EQ, "a")
+            ).all()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"k": "1) MATCH (x) DETACH DELETE x //"},
+            {"k": True},
+            {"threshold": "0 OR true"},
+        ],
+    )
+    def test_vector_search_numbers_must_be_numbers(self, db, kwargs):
+        class Emb(UniNode):
+            __label__ = "Emb"
+            v: Vector[2]
+
+        s = UniSession(db)
+        s.register(Emb)
+        with pytest.raises(QueryError, match="must be"):
+            s.query(Emb).vector_search("v", [1.0, 0.0], **kwargs)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"k": "3"},
+            {"method": "weighted", "alpha": "0.5}) MATCH (x) DETACH DELETE x //"},
+            {"rrf_k": 1.5},
+            {"over_fetch": "2"},
+            {"method": "weighted", "weights": [1.0, "x"]},
+        ],
+    )
+    def test_hybrid_search_numbers_must_be_numbers(self, db, kwargs):
+        class HDoc(UniNode):
+            __label__ = "HDoc"
+            v: Vector[2]
+            body: str
+
+        s = UniSession(db)
+        s.register(HDoc)
+        with pytest.raises(QueryError, match="must be"):
+            s.query(HDoc).hybrid_search(
+                vector=("v", [1.0, 0.0]), fts="body", query_text="q", **kwargs
+            )

@@ -4812,10 +4812,12 @@ impl Writer {
             self.fill_auto_embeddings(&labels, &mut properties_batch)
                 .await?;
 
-            // Batch constraint validation (O(N) instead of O(N²))
-            let label = labels
-                .first()
-                .ok_or_else(|| anyhow!("No labels provided"))?;
+            // Batch constraint validation (O(N) instead of O(N²)), for every
+            // label; the CRDT merge below also reads every label, so neither
+            // needs a single "first" label any more.
+            if labels.is_empty() {
+                return Err(anyhow!("No labels provided"));
+            }
             self.validate_vertex_batch_constraints(&vids, &properties_batch, &labels, tx_l0)
                 .await?;
 

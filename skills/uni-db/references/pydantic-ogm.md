@@ -238,6 +238,8 @@ class UniSession:
     def delete_edge(self, source, edge_type: str, target) -> int
     def update_edge(self, source, edge_type: str, target, properties: dict) -> int
     def get_edge(self, source, edge_type: str, target, edge_model=None) -> list
+    # edge_type, labels and property keys must be plain identifiers (CypherInjectionError);
+    # with a registered edge model, dict keys must be its fields. Values are bound parameters.
 
     # Bulk
     def bulk_add(self, entities: Sequence[UniNode]) -> list[int]

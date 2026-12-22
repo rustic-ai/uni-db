@@ -10,6 +10,7 @@ import uni_db
 
 from uni_pydantic import (
     AsyncUniSession,
+    CypherInjectionError,
     Field,
     NotRegisteredError,
     QueryError,
@@ -203,3 +204,73 @@ class TestAsyncSyncSchema:
         await tx.commit()
         with pytest.raises(ValidationError, match="AItem"):
             await s.query(AItem).all()
+
+
+# Async twins of ``TestEdgeNamesAreIdentifiers``.
+
+
+class APeer(UniNode):
+    __label__ = "APeer"
+    name: str
+
+
+class AVouches(UniEdge):
+    __edge_type__ = "A_VOUCHES"
+    __from__ = APeer
+    __to__ = APeer
+    weight: int = 0
+
+
+_A_INJECTED_TYPE = "KNOWS]->(x) DETACH DELETE x //"
+
+
+async def _apeer_count(db) -> int:
+    rows = await db.session().query("MATCH (p:APeer) RETURN count(p) AS c")
+    return rows[0]["c"]
+
+
+class TestAsyncEdgeNamesAreIdentifiers:
+    async def _pair(self, async_db):
+        s = AsyncUniSession(async_db)
+        s.register(APeer, AVouches)
+        await s.sync_schema()
+        a, b = APeer(name="a"), APeer(name="b")
+        s.add_all([a, b])
+        await s.commit()
+        return s, a, b
+
+    async def test_edge_type_injection_is_refused(self, async_db):
+        s, a, b = await self._pair(async_db)
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            await s.create_edge(a, _A_INJECTED_TYPE, b)
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            await s.update_edge(a, _A_INJECTED_TYPE, b, {"w": 1})
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            await s.get_edge(a, _A_INJECTED_TYPE, b)
+        with pytest.raises(CypherInjectionError, match="edge type"):
+            await s.delete_edge(a, _A_INJECTED_TYPE, b)
+        assert await _apeer_count(async_db) == 2
+
+    async def test_property_key_injection_is_refused(self, async_db):
+        s, a, b = await self._pair(async_db)
+        await s.create_edge(a, "KNOWS", b)
+        bad = "w = 1 WITH r MATCH (x) DETACH DELETE x SET r.w"
+        with pytest.raises(CypherInjectionError, match="property"):
+            await s.update_edge(a, "KNOWS", b, {bad: 2})
+        with pytest.raises(CypherInjectionError, match="property"):
+            await s.create_edge(a, "KNOWS", b, {bad: 2})
+        assert await _apeer_count(async_db) == 2
+
+    async def test_a_property_named_src_does_not_clobber_the_endpoint(self, async_db):
+        s, a, b = await self._pair(async_db)
+        await s.create_edge(a, "KNOWS", b, {"dst": 7})
+        assert await s.update_edge(a, "KNOWS", b, {"src": 999}) == 1
+        [edge] = await s.get_edge(a, "KNOWS", b)
+        assert (edge["src"], edge["dst"]) == (999, 7)
+
+    async def test_registered_edge_model_refuses_undeclared_keys(self, async_db):
+        s, a, b = await self._pair(async_db)
+        await s.create_edge(a, "A_VOUCHES", b, AVouches(weight=1))
+        with pytest.raises(CypherInjectionError, match="not defined"):
+            await s.update_edge(a, "A_VOUCHES", b, {"undeclared": 1})
+        assert await s.update_edge(a, "A_VOUCHES", b, {"weight": 5}) == 1

@@ -133,7 +133,6 @@ ERROR_NO_DEDICATED_EXCEPTION = {
     "AuthorizationDenied": "auth is not reachable through the Python entry points",
     "EphemeralWriteAttempt": "legacy base exception; transient entity kind/id remain in the message",
     "ForkNameInvalid": "collapses to UniError; message carries the reason",
-    "PendingFlushTimeout": "not bound yet; the only fork-lifecycle variant without one",
     "ForkWritesNotYetSupported": "explicitly routed to base UniError",
     "BulkLoadUnsupported": "only a backend that cannot stage raises it; none is reachable from Python",
     "BulkLoadBlockedByTrigger": "legacy base exception when declared synchronous before-triggers block a bulk load",
