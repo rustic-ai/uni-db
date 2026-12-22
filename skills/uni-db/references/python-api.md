@@ -44,6 +44,9 @@ class Uni:
     def background_task_count(self) -> int: ...
     def load_python_plugin(self, module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]: ...
     def load_rhai_plugin(self, script: str, grants: list[str] | None=None) -> dict[str, Any]: ...
+    def plugins(self) -> list[tuple[str, int, str]]: ...   # (plugin_id, generation, state), state lowercase e.g. "active"
+    def remove_plugin(self, plugin_id: str) -> None: ...    # unloads a loaded plugin; AsyncUni: awaitable
+    # Loading an id already installed raises UniPluginError (reason "already_installed").
     # Only in a build with the `wasm-plugins` / `extism-plugins` features (not the default wheel):
     def load_wasm_component(self, wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]: ...
     def load_wasm_extism(self, wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]: ...
@@ -697,6 +700,8 @@ UniError (base)
   +-- UniForkInflightTxError / UniForkHasChildrenError / UniForkSubtreeInUseError
   +-- UniForkTaggedError                  (drop refused while the fork has tags; .name, .tags)
   +-- UniForkBudgetExceededError / UniForkLifecycleError (.name, .stage) / UniForkCorruptRegistryError
+  +-- UniPluginError                      (plugin refused; .plugin, .reason = snake_case tag)
+        +-- UniPluginInitError / UniPluginInUseError / UniPluginDependencyError / UniPluginAbiError
 ```
 
 ---

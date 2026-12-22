@@ -1172,6 +1172,39 @@ pub fn create_index_definition_from_config(
     }
 }
 
+/// The plugins installed on `db`, in install order, as
+/// `(plugin_id, generation, state)` with the state in lower case.
+pub fn plugins_core(db: &Uni) -> Vec<(String, u64, String)> {
+    db.plugins()
+        .into_iter()
+        .map(|(id, handle, state)| {
+            (
+                id.to_string(),
+                handle.generation,
+                format!("{state:?}").to_lowercase(),
+            )
+        })
+        .collect()
+}
+
+/// Remove the installed plugin `plugin_id` (native or guest-loaded).
+///
+/// # Errors
+/// [`UniError::PluginRefused`] (`NotInstalled`) when no plugin has that id,
+/// or (`InUse`) while another installed plugin depends on it.
+pub fn remove_plugin_core(db: &Uni, plugin_id: &str) -> Result<(), UniError> {
+    let id = uni_plugin::PluginId::parse(plugin_id).map_err(|e| UniError::InvalidArgument {
+        arg: "plugin_id".to_owned(),
+        message: e.to_string(),
+    })?;
+    let handle = db.plugin(&id).ok_or_else(|| UniError::PluginRefused {
+        plugin: plugin_id.to_owned(),
+        reason: uni_db::PluginRefusal::NotInstalled,
+        message: "no plugin with this id is installed; see plugins()".to_owned(),
+    })?;
+    db.remove_plugin(&handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

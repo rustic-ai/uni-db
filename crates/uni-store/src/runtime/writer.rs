@@ -4331,6 +4331,18 @@ impl Writer {
         write.await
     }
 
+    /// Refuse a write to a vertex carrying a label that plugin label
+    /// storage serves (see [`StorageManager::plugin_storage_write_refusal`]).
+    fn refuse_plugin_storage_write(&self, labels: &[String]) -> Result<()> {
+        match self
+            .storage
+            .plugin_storage_write_refusal(labels.iter().map(String::as_str))
+        {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
+    }
+
     /// Body of [`Self::insert_vertex_with_labels`] (`create`) and
     /// [`Self::update_vertex_with_labels`].
     async fn write_vertex_row(
@@ -4342,6 +4354,7 @@ impl Writer {
         create: bool,
     ) -> Result<Properties> {
         let start = std::time::Instant::now();
+        self.refuse_plugin_storage_write(labels)?;
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
 
@@ -4889,6 +4902,9 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let start = std::time::Instant::now();
+        if let Some(provided) = labels.as_deref() {
+            self.refuse_plugin_storage_write(provided)?;
+        }
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
         self.freeze_for_non_tx_write_if_pinned(tx_l0).await; // C1 (G4)
@@ -4903,6 +4919,9 @@ impl Writer {
         let has_labels = {
             let l0_guard = self.resolve_l0(tx_l0);
             let guard = l0_guard.read();
+            if let Some(known) = guard.vertex_labels.get(&vid) {
+                self.refuse_plugin_storage_write(known)?;
+            }
             guard.vertex_labels.contains_key(&vid)
         };
 
@@ -4926,6 +4945,9 @@ impl Writer {
             }
             found
         };
+        if let Some(found) = backfill_labels.as_deref() {
+            self.refuse_plugin_storage_write(found)?;
+        }
 
         // Test-only seam (no-op without the `failpoints` feature): pause a
         // non-transactional delete AFTER the awaited label discovery but BEFORE

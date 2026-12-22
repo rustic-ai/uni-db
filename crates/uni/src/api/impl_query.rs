@@ -118,6 +118,8 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
         refused
     } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
         reserved
+    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
+        refused
     } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
         stalled
     } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
@@ -176,6 +178,8 @@ fn into_execution_error(
         UniError::Constraint { message: msg }
     } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
         reserved
+    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
+        refused
     } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
         stalled
     } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
@@ -242,6 +246,8 @@ fn into_stream_error(
         UniError::Constraint { message: msg }
     } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
         reserved
+    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
+        refused
     } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
         stalled
     } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
@@ -542,6 +548,48 @@ pub(crate) struct CancelScope {
     scope: Option<tokio_util::sync::CancellationToken>,
     /// A token attached to this one statement by the caller.
     caller: Option<tokio_util::sync::CancellationToken>,
+    /// The phased `on_execute_start` hooks this statement fires as it
+    /// begins executing; `None` for internal statements.
+    execute_start: Option<ExecuteStartHooks>,
+}
+
+/// Fires the registry's `SessionHook::on_execute_start` once per statement.
+///
+/// Carried by the statement's [`CancelScope`], which every execution
+/// terminal receives, so the hook runs at the one point all of them share:
+/// right before the executor starts. Clones share the `fired` flag, so the
+/// commands a Locy program runs, which reuse its scope, do not fire it again.
+#[derive(Clone)]
+pub(crate) struct ExecuteStartHooks {
+    registry: Arc<uni_plugin::PluginRegistry>,
+    session_id: Arc<str>,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ExecuteStartHooks {
+    pub(crate) fn new(registry: Arc<uni_plugin::PluginRegistry>, session_id: &str) -> Self {
+        Self {
+            registry,
+            session_id: Arc::from(session_id),
+            fired: Arc::default(),
+        }
+    }
+
+    /// Run the hooks unless this statement already ran them.
+    fn fire(&self) -> Result<()> {
+        if self.fired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Ok(());
+        }
+        let hooks = self.registry.hooks();
+        let ctx = uni_plugin::traits::hook::ExecuteContext::new(&self.session_id);
+        for hook in hooks.iter() {
+            if let uni_plugin::errors::HookOutcome::Reject { reason } = hook.on_execute_start(&ctx)
+            {
+                return Err(UniError::HookRejected { message: reason });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CancelScope {
@@ -549,7 +597,30 @@ impl CancelScope {
         scope: Option<tokio_util::sync::CancellationToken>,
         caller: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
-        Self { scope, caller }
+        Self {
+            scope,
+            caller,
+            execute_start: None,
+        }
+    }
+
+    /// This scope, firing `hooks` as its statement begins executing.
+    pub(crate) fn with_execute_start(mut self, hooks: ExecuteStartHooks) -> Self {
+        self.execute_start = Some(hooks);
+        self
+    }
+
+    /// This scope for one more execution of a stored statement (a prepared
+    /// query or program): its `on_execute_start` hooks fire again.
+    pub(crate) fn for_execution(&self) -> Self {
+        let mut next = self.clone();
+        if let Some(h) = &self.execute_start {
+            next.execute_start = Some(ExecuteStartHooks::new(
+                Arc::clone(&h.registry),
+                &h.session_id,
+            ));
+        }
+        next
     }
 
     /// This scope without the enclosing session or transaction scope: only
@@ -559,7 +630,19 @@ impl CancelScope {
         Self {
             scope: None,
             caller: self.caller.clone(),
+            execute_start: None,
         }
+    }
+
+    /// The statement is parsed and planned and about to execute: fire its
+    /// `on_execute_start` hooks (once per statement).
+    ///
+    /// # Errors
+    /// [`UniError::HookRejected`] when a hook rejects the statement.
+    pub(crate) fn begin_execution(&self) -> Result<()> {
+        self.execute_start
+            .as_ref()
+            .map_or(Ok(()), ExecuteStartHooks::fire)
     }
 
     /// Resolve as soon as any source is cancelled; pend forever if there are
@@ -986,6 +1069,7 @@ impl crate::api::UniInner {
         let config = overrides.apply(&self.config);
         self.storage.refresh_read_cut().await;
         let mut executor = self.statement_executor(config.clone(), &env);
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1058,6 +1142,7 @@ impl crate::api::UniInner {
 
         self.storage.refresh_read_cut().await;
         let mut executor = self.statement_executor(config.clone(), &env);
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         Ok(self.build_guarded_cursor(executor, logical_plan, params, cypher, &config, cancel))
@@ -1405,6 +1490,7 @@ impl crate::api::UniInner {
         if let Some(r) = id_reservoir {
             executor.set_id_reservoir(r);
         }
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1521,6 +1607,7 @@ impl crate::api::UniInner {
         if let Some(r) = id_reservoir {
             executor.set_id_reservoir(r);
         }
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1589,6 +1676,7 @@ impl crate::api::UniInner {
         if let Some(r) = id_reservoir {
             executor.set_id_reservoir(r);
         }
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         Ok(self.build_guarded_cursor(executor, logical_plan, params, cypher, &config, cancel))
@@ -1693,6 +1781,7 @@ impl crate::api::UniInner {
         // write throttle once, and its side-effect counts see what it created.
         let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
         executor.set_transaction_l0(tx_l0);
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1769,6 +1858,7 @@ impl crate::api::UniInner {
 
         self.storage.refresh_read_cut().await;
         let mut executor = self.statement_executor(config.clone(), &env);
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&logical_plan);
@@ -1871,6 +1961,7 @@ impl crate::api::UniInner {
 
         self.storage.refresh_read_cut().await;
         let mut executor = self.statement_executor(config.clone(), env);
+        cancel.begin_execution()?;
         cancel.install(&mut executor);
 
         let projection_order = extract_projection_order(&plan);

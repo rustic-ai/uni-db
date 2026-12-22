@@ -323,6 +323,11 @@ Transaction execute and Locy builders both accept `.params({...})`.
 session of that database. `session.load_python_plugin(...)` retains its
 session-local scope. Async database and session methods are awaitable.
 
+`db.plugins()` returns `[(plugin_id, generation, state)]` for every plugin loaded
+on the database (state lowercase, e.g. `"active"`), and
+`db.remove_plugin(plugin_id)` unloads one. On `AsyncUni` both are awaitable.
+Loading an id that is already installed raises `UniPluginError`.
+
 ---
 
 ### Session
@@ -1976,6 +1981,16 @@ except uni_db.UniError as e:
 | `UniForkCorruptRegistryError` | The fork registry on disk is malformed |
 | `UniForkLifecycleError` | A step of a fork create, open or drop failed; `name`, `stage` |
 | `UniRestoreBlockedByForksError` | `restore_snapshot` refused because the database has forks; `forks` lists them |
+
+**Plugins:**
+
+| Exception | Description |
+|-----------|-------------|
+| `UniPluginError` | A plugin load, removal or reload was refused; `plugin`, `reason` (snake_case tag such as `already_installed`, `not_installed`, `in_use`) |
+| `UniPluginInitError` | Subclass of `UniPluginError`: the plugin's init failed |
+| `UniPluginInUseError` | Subclass of `UniPluginError`: another installed plugin depends on it |
+| `UniPluginDependencyError` | Subclass of `UniPluginError`: a required dependency is not installed |
+| `UniPluginAbiError` | Subclass of `UniPluginError`: the plugin's ABI range is not supported |
 
 ---
 

@@ -74,8 +74,37 @@ pub enum PluginError {
     },
 
     /// A cycle was detected in the dependency graph.
+    ///
+    /// `Uni::add_plugin` requires every non-optional dependency to be
+    /// installed already, so a cycle cannot form through it; the variant is
+    /// kept for batch-install loaders.
     #[error("dependency cycle in plugin graph: {0:?}")]
     DependencyCycle(Vec<String>),
+
+    /// A registration targeted a surface the host accepts no registrations
+    /// for, because nothing in the engine would ever consult it.
+    ///
+    /// Raised by the registrar at registration time, so the whole plugin is
+    /// refused rather than loaded with a registration that has no effect.
+    #[error("plugin {plugin}: {surface} registrations are not supported: {reason}")]
+    SurfaceUnsupported {
+        /// Plugin id whose `register()` made the registration.
+        plugin: String,
+        /// The refused surface (e.g. `"index kind"`).
+        surface: &'static str,
+        /// Why it is refused and what to register instead.
+        reason: String,
+    },
+
+    /// The manifest's `side_effects`, `determinism` or `provides` does not
+    /// match what the plugin's `register()` actually registered.
+    #[error("plugin {plugin}: manifest does not match its registrations: {message}")]
+    ManifestMismatch {
+        /// Plugin id whose manifest disagrees with its registrations.
+        plugin: String,
+        /// The first disagreement found, naming the field and registration.
+        message: String,
+    },
 
     /// The manifest's signature failed verification against the trust root.
     #[error("plugin manifest signature invalid: {0}")]

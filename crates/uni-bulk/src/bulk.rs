@@ -705,6 +705,9 @@ impl BulkWriter {
             .ok_or_else(|| UniError::LabelNotFound {
                 label: label.to_string(),
             })?;
+        if let Some(refusal) = self.backend.storage.plugin_storage_write_refusal([label]) {
+            return Err(refusal.into());
+        }
         // DDL `DEFAULT`s for properties a row does not name, before the
         // NOT NULL check, as on every other insert path.
         if schema.has_property_defaults([label]) {

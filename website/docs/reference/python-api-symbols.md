@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**203 classes.**
+**208 classes.**
 
 ---
 
@@ -550,6 +550,8 @@ The main asynchronous Uni database interface.
 | `async load_rhai_plugin(script: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
+| `async remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 | `schema() -> AsyncSchemaBuilder` | — |
 | `async label_exists(name: str) -> bool` | — |
 | `async edge_type_exists(name: str) -> bool` | — |
@@ -2391,6 +2393,8 @@ The main synchronous Uni database interface.
 | `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
 | `background_task_count() -> int` | — |
 | `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
+| `remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 
 ---
 
@@ -2782,6 +2786,43 @@ Cypher or Locy parse error.
 ## `UniPermissionDeniedError` — extends `UniError`
 
 Permission denied.
+
+---
+
+## `UniPluginAbiError` — extends `UniPluginError`
+
+The manifest's ``abi`` range matches no ABI the host supports.
+
+---
+
+## `UniPluginDependencyError` — extends `UniPluginError`
+
+A non-optional ``depends_on`` entry is not installed at a satisfying version.
+
+---
+
+## `UniPluginError` — extends `UniError`
+
+A plugin install, reload or removal was refused.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `plugin` | `str` |
+| `reason` | `str` |
+
+---
+
+## `UniPluginInUseError` — extends `UniPluginError`
+
+Another installed plugin depends on this one; remove the dependents first.
+
+---
+
+## `UniPluginInitError` — extends `UniPluginError`
+
+A plugin's ``init()`` failed; nothing of it was installed.
 
 ---
 

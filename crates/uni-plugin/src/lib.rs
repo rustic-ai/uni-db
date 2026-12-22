@@ -91,9 +91,9 @@ pub use crate::fs_guard::normalize_capability_path;
 #[doc(inline)]
 pub use crate::host_services::{HttpEgress, HttpResponse, KmsProvider};
 #[doc(inline)]
-pub use crate::manifest::{AbiRange, PluginManifest, ProvidedSurfaces};
+pub use crate::manifest::{AbiRange, PluginDep, PluginManifest, ProvidedSurfaces};
 #[doc(inline)]
-pub use crate::plugin::{Plugin, PluginHandle, PluginId, PluginInitContext};
+pub use crate::plugin::{HOST_ABI_MAJORS, Plugin, PluginHandle, PluginId, PluginInitContext};
 #[doc(inline)]
 pub use crate::qname::{QName, RESERVED_PLUGIN_IDS, is_reserved_plugin_id};
 #[doc(inline)]

@@ -89,6 +89,7 @@ uni-cypher = { workspace = true }
 uni-locy = { workspace = true }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
+semver = { workspace = true }
 datafusion = { workspace = true }
 tokio-util = { workspace = true }
 scopeguard = "1"

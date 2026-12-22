@@ -135,7 +135,11 @@ All `async`. Forks are created and opened through `Session::fork`.
 
 | Method | Description |
 |--------|-------------|
-| `add_plugin(plugin)` | Register a compiled-in `uni_plugin::Plugin`. |
+| `add_plugin(plugin)` | Install a compiled-in `uni_plugin::Plugin`: trust, ABI, `scope = instance`, duplicate-id and dependency checks, `register()`, manifest checks, `init()`, atomic commit. A refusal is `UniError::PluginRefused { plugin, reason, message }` and installs nothing. See [Lifecycle](../plugins/authoring-rust.md#lifecycle). |
+| `plugins()` | `Vec<(PluginId, PluginHandle, LifecycleState)>` of installed plugins, guest-loaded ones included (built-ins are not listed). |
+| `plugin(id)` | `Option<PluginHandle>` for an installed id. |
+| `remove_plugin(handle)` | Unregister a plugin and run its `shutdown()`. Refused (`InUse`) while another plugin depends on it; `NotInstalled` for an unknown id. |
+| `reload(handle, plugin)` | Swap in a new instance under the same id; returns the new `PluginHandle`. Any refusal leaves the old plugin installed and active. A guest-loaded plugin cannot be reloaded this way (`GuestReload`). |
 | `load_rhai_plugin(loader, script, registrar_caps)` | Load a Rhai script plugin (`rhai-plugins` feature). |
 | `load_wasm_component(loader, bytes, host_grants, registrar_caps)` | Load a WASM component plugin (`wasm-plugins` feature). |
 | `load_wasm_extism(loader, bytes, host_grants, registrar_caps)` | Load an Extism plugin (`extism-plugins` feature). |
@@ -1289,6 +1293,16 @@ session.add_hook("audit", AuditHook);
 `Session::add_hook` and the other hook methods are deprecated; a hook registered
 as a plugin (`Uni::add_plugin(uni_plugin_host::hooks::BuiltinHookPlugin::new(...))`)
 fires for every session.
+
+A plugin can also implement the phased `uni_plugin::traits::hook::SessionHook`
+directly. Its `on_execute_start` runs once per statement, after parse and logical
+planning and right before execution (also for plan-cache hits, cursors and
+PROFILE; once per Locy program; not for EXPLAIN, and not when parse or planning
+fails); `HookOutcome::Reject` stops the statement with `UniError::HookRejected`.
+`on_abort` runs once when a transaction ends without committing, with
+`ctx.reason` set to `"rollback"`, `"dropped without commit"` or
+`"commit failed: <error>"`. `on_analyze` and `on_plan` are deprecated and never
+called.
 
 ---
 

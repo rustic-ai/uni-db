@@ -284,7 +284,7 @@ crates/
 ├── uni-tck/        # OpenCypher TCK compliance tests
 ├── uni-locy-tck/   # Locy TCK tests
 ├── uni-plugin/             # Plugin framework foundation — traits, manifest, capability, registry, lifecycle
-├── uni-plugin-builtin/     # Built-ins as plugins (Locy aggregates, CRDTs, collations, vector index, storage)
+├── uni-plugin-builtin/     # Built-ins as plugins (Locy aggregates, CRDTs, APOC); also exports collation, logical-type, exact-KNN and memory-storage types
 ├── uni-plugin-apoc-core/   # APOC-analogue procedures (38 across 6 namespaces)
 ├── uni-plugin-custom/      # Meta-plugin: uni.plugin.declare* from Cypher
 ├── uni-plugin-host/        # Scheduler, declared-plugin persistence, OTel host layer
@@ -9012,6 +9012,13 @@ db.load_rhai_plugin(open("geo.rhai").read(), grants=["ScalarFn"])
 db.load_python_plugin(open("geo.py").read(), "ai.dragonscale.geo", grants=["ScalarFn"])
 db.load_wasm_component(open("geo.wasm", "rb").read(), grants=["ScalarFn"])
 db.load_wasm_extism(open("geo_extism.wasm", "rb").read(), grants=["ScalarFn"])
+
+# Every instance-scoped load creates a registry entry; loading an installed id is refused.
+db.plugins()                         # [(plugin_id, generation, state)], state lowercase, e.g. "active"
+db.remove_plugin("ai.dragonscale.geo")
+# AsyncUni: await db.plugins() / await db.remove_plugin(plugin_id).
+# Refusals raise UniPluginError (a UniError) with .plugin and .reason (snake_case tag);
+# subclasses UniPluginInitError, UniPluginInUseError, UniPluginDependencyError, UniPluginAbiError.
 ```
 
 ### Async API
@@ -10025,7 +10032,7 @@ Plugins are **not** configured through `UniConfig` — there is no `PluginConfig
 
 - **Host grants.** Each `load_*` call (and `uni plugin install --grants …`, and Python `grants=…`) supplies the capabilities the host is willing to grant. The plugin's *effective* set is `declared ∩ granted`; anything denied is reported back (sandboxed loaders expose `denied_capabilities`) and the corresponding host functions are not linked. Grant the minimum — `[ScalarFn]` is enough for a pure-compute fn.
 - **Resource quotas** ride on the same capability mechanism: `FuelPerCall(n)`, `WallClockMillisPerCall(n)`, `MemoryBytes(n)`, `ConcurrentInstances(n)`, `MaxResultRows(n)`.
-- **Trust.** `verify_hash_pin` checks a Blake3 `hash` in the manifest; `verify_signed_manifest` performs Ed25519 verification against a `TrustRoot` (Ed25519 verification is **always compiled in** — a non-optional dependency, no feature flag). The host policy — `SignaturePolicy ∈ { Disabled, WarnIfUnsigned, RequireSigned }` plus the trust root of allowed keys — is configured via `Uni::open(...).plugin_trust(PluginTrustConfig { signature_policy, trust_root })`, a builder-level runtime object (`TrustRoot` is neither `Clone` nor `Serialize`, so it can't live in `UniConfig`). The default is `Disabled` + empty root — accept everything, as before. It is **enforced today on the compile-time `add_plugin` path**: under `RequireSigned`, an unsigned manifest or an untrusted key is rejected. The sandboxed/scripted loader manifest formats (`ComponentManifest`, `ExtismPluginManifest`, …) do **not yet carry signature fields**, so enforcing the policy on WASM/Extism/Rhai/Python *loads* is the remaining plugin-signing work (tracked follow-up — the deferred Phase-D signing subsystem); for those, hash-pinning recorded at install is the durable control.
+- **Trust.** `verify_hash_pin` checks a Blake3 `hash` in the manifest; `verify_signed_manifest` performs Ed25519 verification against a `TrustRoot` (Ed25519 verification is **always compiled in** — a non-optional dependency, no feature flag). The host policy — `SignaturePolicy ∈ { Disabled, WarnIfUnsigned, RequireSigned }` plus the trust root of allowed keys — is configured via `Uni::open(...).plugin_trust(PluginTrustConfig { signature_policy, trust_root })`, a builder-level runtime object (`TrustRoot` is neither `Clone` nor `Serialize`, so it can't live in `UniConfig`). The default is `Disabled` + empty root — accept everything, as before. It is **enforced today on the compile-time `add_plugin` path**: under `RequireSigned`, an unsigned manifest or an untrusted key is rejected. Trust is the first install check; the ABI, scope, duplicate-id, dependency, manifest-consistency and `init()` steps follow (see [Plugin Lifecycle & Teardown](#plugin-lifecycle--teardown)). The sandboxed/scripted loader manifest formats (`ComponentManifest`, `ExtismPluginManifest`, …) do **not yet carry signature fields**, so enforcing the policy on WASM/Extism/Rhai/Python *loads* is the remaining plugin-signing work (tracked follow-up — the deferred Phase-D signing subsystem); for those, hash-pinning recorded at install is the durable control.
 
 There is intentionally **no global `PluginConfig` for grants or resource limits** — those are per-plugin capabilities resolved at load time (least privilege), not instance-wide defaults. The one instance-wide knob is the host **trust** policy (`plugin_trust`, above). See [Part XVII: Plugin Framework](#part-xvii-plugin-framework) for the capability model and manifest shape.
 
@@ -10461,7 +10468,7 @@ Carve-outs that have surfaced in user questions and are explicitly out of scope 
 
 # Part XVII: Plugin Framework
 
-Uni's extensibility is a single registry-backed plugin framework. Every extension — a scalar function, an aggregate, a Locy aggregate, a procedure, a storage backend, an index kind, a CRDT, a graph algorithm, a hook, a trigger, an auth provider — implements one of the surface traits in the foundation crate `uni-plugin`, is described by a `PluginManifest`, registers through a `PluginRegistrar`, and is resolved at call time from a shared `PluginRegistry`. The framework replaced roughly five separate ad-hoc registries (the old `CustomFunctionRegistry`, the closed `FoldAggKind` enum, the hardcoded procedure-dispatch match, the algorithm registry, and hardcoded index/storage dispatch) with one path. Built-in functionality is *dogfooded* through that same path: the built-in vector index is one `IndexKindProvider` among many, the Lance backend is one per-label `Storage` registration, and the Locy `MNOR`/`MPROD` aggregates are `LocyAggregate` registrations. If the framework cannot express a built-in, the framework is wrong and we fix the framework — that is the integrity invariant.
+Uni's extensibility is a single registry-backed plugin framework. Every extension — a scalar function, an aggregate, a Locy aggregate, a procedure, a per-label storage provider, a physical optimizer rule, a CRDT, a graph algorithm, a hook, a trigger, an auth provider — implements one of the surface traits in the foundation crate `uni-plugin`, is described by a `PluginManifest`, registers through a `PluginRegistrar`, and is resolved at call time from a shared `PluginRegistry`. The framework replaced roughly five separate ad-hoc registries (the old `CustomFunctionRegistry`, the closed `FoldAggKind` enum, the hardcoded procedure-dispatch match, the algorithm registry, and hardcoded index/storage dispatch) with one path. Built-in functionality goes through that same path: the five CRDTs are `CrdtKindProvider` registrations, the APOC procedures are procedure registrations, and the Locy `MNOR`/`MPROD` aggregates are `LocyAggregate` registrations, each installed through the same lifecycle (manifest checks, `init()`, atomic commit). The vector index and Lance storage are native, not registrations; index kinds, collations and logical types are refused at registration (see [Surface Traits Reference](#surface-traits-reference)). If the framework cannot express a built-in, the framework is wrong and we fix the framework — that is the integrity invariant.
 
 ```mermaid
 graph TB
@@ -10488,7 +10495,7 @@ graph TB
 
 ## What Is the Plugin Framework?
 
-The unit of extension is a **plugin**: a type implementing the `Plugin` trait (`crates/uni-plugin/src/plugin.rs`), which exposes a `manifest(&self) -> &PluginManifest` and a `register(&self, r: &mut PluginRegistrar) -> Result<(), PluginError>`. Inside `register`, the plugin calls one registrar method per extension it provides. The registrar validates each call against the plugin's *effective capabilities* and its qualified-name namespace, stages the registration, and — only if every call in the batch succeeds — atomically commits them to the registry via `commit_to_registry`. A capability mismatch fails the whole `register()` call; partial registration is never observable.
+The unit of extension is a **plugin**: a type implementing the `Plugin` trait (`crates/uni-plugin/src/plugin.rs`), which exposes a `manifest(&self) -> &PluginManifest` and a `register(&self, r: &mut PluginRegistrar) -> Result<(), PluginError>`. Inside `register`, the plugin calls one registrar method per extension it provides. The registrar validates each call against the plugin's *effective capabilities* and its qualified-name namespace, stages the registration, and — only if every call in the batch succeeds, the manifest agrees with what was staged, and the plugin's `init()` returns `Ok` — atomically commits them to the registry via `commit_to_registry`. A capability mismatch fails the whole `register()` call; partial registration is never observable. The full install order, refusal reasons and teardown contract are in [Plugin Lifecycle & Teardown](#plugin-lifecycle--teardown).
 
 Names are `QName { namespace: SmolStr, local: SmolStr }` (`crates/uni-plugin/src/qname.rs`) — reverse-DNS plugin id plus a local name, e.g. `ai.dragonscale.geo` × `haversine`. The registry is consulted by the executor, planner, and writer through point-lookups; there are zero hardcoded dispatch arms left (the mechanical invariant: `grep` for `enum FoldAggKind` or a `match name { "MIN" | "MAX" | ... }` in `crates/uni-query/src/query/df_graph/` returns nothing).
 
@@ -10542,10 +10549,16 @@ let effective = declared.intersect(&granted);
 | `provides` | `ProvidedSurfaces` | declared surface inventory |
 | `docs`, `metadata` | `String`, `BTreeMap` | free-form |
 
-- **ABI range.** `AbiRange::parse` (`manifest.rs`) delegates to semver `VersionReq`, so `^1`, `^2`, `>=1, <99` all parse; `matches(host_major)` probes whether a host major satisfies the range. The framework keys multi-version linking off the *major* (see [§XVII.13](#hot-reload--multi-version-abi)).
+- **ABI range.** `AbiRange::parse` (`manifest.rs`) delegates to semver `VersionReq`, so `^1`, `^2`, `>=1, <99` all parse; `matches(host_major)` probes whether a host major satisfies the range. `add_plugin` refuses a range that matches none of `uni_plugin::HOST_ABI_MAJORS` (currently `[1]`) with `AbiUnsupported`.
+- **Scope.** `add_plugin` accepts only `Scope::Instance`; a `Session` manifest is refused (`ScopeUnsupported`). A Python plugin is loaded for one session with `Session::add_python_plugin`.
+- **Dependencies.** Every non-optional `depends_on` entry must already be installed at a version satisfying `version_req` (`DependencyMissing`). There is no batch install, so dependency cycles cannot form. The framework keys multi-version linking off the *major* (see [§XVII.13](#hot-reload--multi-version-abi)).
 - **Hash pinning.** `verify_hash_pin` (`crates/uni-plugin/src/verify.rs`) checks `manifest.hash == blake3(payload).to_hex()`. Unconditional, always available.
 - **Signed manifests.** `verify_signed_manifest` / `verify_ed25519` perform real Ed25519 verification (`ed25519_dalek`) against a `TrustRoot`. Signing is a security primitive, so `ed25519-dalek` is a **non-optional dependency** — verification is always compiled in (there is no `ed25519` feature flag to disable it), and a signed manifest covers the whole manifest.
-- **`ProvidedSurfaces`** enumerates what `register()` will populate (`scalar_fns`, `aggregate_fns`, `window_fns`, `procedures`, `locy_aggregates`, `locy_predicates`, `algorithms`, `storage_backends`, `index_kinds`, `crdt_kinds`, `logical_types` as name lists; `hooks` / `triggers` / `background_jobs` as bools) — used by the host to validate and route before registration runs.
+- **`ProvidedSurfaces`** enumerates what `register()` will populate (`scalar_fns`, `aggregate_fns`, `window_fns`, `procedures`, `locy_aggregates`, `locy_predicates`, `algorithms`, `storage_backends`, `index_kinds`, `crdt_kinds`, `logical_types` as name lists; `hooks` / `triggers` / `background_jobs` as bools).
+- **Manifest vs registrations** (checked at install for native plugins and built-ins, after `register()` stages and before `init()`; a violation is `ManifestMismatch`):
+  - `side_effects = ReadOnly` admits only Read-mode procedures whose own `side_effects` is read-only; `Writes` admits graph-writing procedures but not ones declaring external I/O; `ExternalIo` admits all.
+  - `determinism = Pure` admits only `Immutable` scalar / aggregate / window functions; `SessionScoped` admits `Immutable` and `Stable`; `Nondeterministic` admits all.
+  - A non-empty `provides` must list exactly what `register()` registers, per surface, by local name. Entries in `storage_backends`, `connectors`, `index_kinds` or `logical_types` are refused, since no plugin can register those. An empty `provides` is not checked.
 
 ## Five Loaders — the Loader Matrix
 
@@ -10556,14 +10569,14 @@ All five loaders converge on `PluginRegistrar`; the execution layer is loader-ag
 | Crate | `uni-plugin-builtin` / `-apoc-core` | `uni-plugin-wasm` | `uni-plugin-extism` | `uni-plugin-rhai` | `uni-plugin-pyo3` |
 | Sandbox | none (trusted) | wasmtime + WIT | extism host-fn ABI | Rhai engine | none (trusted) |
 | Boundary | native trait | WIT bindings (Arrow IPC) | Arrow IPC / JSON over linear memory | `rhai::Engine` | PyCapsule (Arrow C Data Interface) |
-| Surfaces shipped | **all 22** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** |
+| Surfaces shipped | every accepted surface | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** |
 | Vectorized scalars | n/a | row/IPC-batch | row/IPC-batch | row | **yes** (`vectorized=True`) |
 | Cap. gating | compile-time | structural (linker omits imports) | runtime (host-fn filter) | runtime (engine factory) | manifest + runtime |
 | Parity tier | reference | byte-identical | byte-identical | ≤ 4 ULP | ≤ 4 ULP |
-| Reload | full | epoch-fenced | epoch-fenced | full | session-scope unregister |
+| Reload | full (`Uni::reload`) | remove + reload artifact | remove + reload artifact | remove + reload artifact | remove + reload artifact; session-scope unregister |
 | Parity test | (reference) | `loaders/m6_cross_abi_parity.rs` | (same) | `loaders/m7_rhai_cross_loader_parity.rs` | `loaders/m8_pyo3_cross_loader_parity.rs` |
 
-> **Note:** Only the Rust path can author all 22 extension surfaces. As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 and for Rhai scalars declared `vectorized` (Rhai's default is row mode); CM/Extism are IPC-batch.
+> **Note:** Only the Rust path can author the in-process extension surfaces (three of the 22 — index kind, collation, logical type — are refused at registration for every loader). As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 and for Rhai scalars declared `vectorized` (Rhai's default is row mode); CM/Extism are IPC-batch.
 
 ## Loading a Plugin (Host API)
 
@@ -10582,6 +10595,8 @@ uni.load_wasm_extism(&ExtismLoader::new(),  &bytes, &host_grants, &registrar_cap
 uni.load_rhai_plugin(&RhaiLoader::new(),    script,  &registrar_caps)?;
 uni.load_python_plugin(py, &loader,         module_src, module_name, &registrar_caps)?;
 ```
+
+Every `load_*` call creates a registry entry under the manifest's id, so `Uni::plugins()` / `Uni::plugin(id)` list guest plugins and `Uni::remove_plugin` unloads them; loading an id already installed is refused (`AlreadyInstalled`). Guests export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a native object (`GuestReload`): remove it and load the new artifact.
 
 > **Note:** There is no single shared `LoadOutcome` type — each loader crate defines its own with the same conceptual fields. `add_plugin` returns `Result<()>` (the typed plugin self-reports through its manifest). The `load_*` methods are gated behind the `wasm-plugins`, `extism-plugins`, `rhai-plugins`, and `pyo3-plugins` features respectively.
 
@@ -10611,6 +10626,12 @@ class WeightedMean: ...
 def expand(...): ...
 # Session-scoped equivalents exist on `session` (@session.scalar_fn / aggregate_fn /
 # procedure), and shadow the global registry for the session's lifetime.
+
+# Registry entries and removal (AsyncUni: await db.plugins() / await db.remove_plugin(id)):
+db.plugins()                    # [(plugin_id, generation, state)], state lowercase, e.g. "active"
+db.remove_plugin("ai.example.geo")
+# Refusals raise UniPluginError(UniError) with .plugin and .reason (snake_case tag);
+# subclasses: UniPluginInitError, UniPluginInUseError, UniPluginDependencyError, UniPluginAbiError.
 ```
 
 ### CLI
@@ -10632,7 +10653,7 @@ Cross-loader byte-parity is a real test: `crates/uni/tests/common/loaders/m6_cro
 
 ## Surface Traits Reference
 
-Every surface trait lives in `crates/uni-plugin/src/traits/`, is `Send + Sync + 'static`, and speaks Arrow at the boundary. The registrable provider traits, with their real names (several differ from older docs — `LogicalTypeProvider` not "TypePlugin", `CollationProvider` not "Collation", `OptimizerRuleProvider` for planner extension). **3.0.0 removed four registrable-but-never-dispatched traits** — `PregelProgramProvider`, `OperatorProvider`, the plugin-level `StorageBackend` (the per-label `Storage` surface is retained), and `Connector` (its `AuthProvider` / `AuthzPolicy` siblings are retained) — see [§What's Not in the Plugin Framework](#whats-not-in-the-plugin-framework-current-scope):
+Every surface trait lives in `crates/uni-plugin/src/traits/`, is `Send + Sync + 'static`, and speaks Arrow at the boundary. The registrable provider traits, with their real names (several differ from older docs — `LogicalTypeProvider` not "TypePlugin", `CollationProvider` not "Collation", `OptimizerRuleProvider` for planner extension). Three of them — `IndexKindProvider`, `CollationProvider`, `LogicalTypeProvider` — are refused at registration: `PluginRegistrar::index_kind`, `::collation` and `::logical_type` always fail with `SurfaceUnsupported` (after the capability check), because no DDL, comparison, sort, cast or schema path consults them. Their types, and the built-in collation, logical-type and exact-KNN implementations, stay exported for direct use; to serve a vector index through a plugin, register an `IndexHandle` with `PluginRegistry::register_index_handle`. **3.0.0 removed four registrable-but-never-dispatched traits** — `PregelProgramProvider`, `OperatorProvider`, the plugin-level `StorageBackend` (the per-label `Storage` surface is retained), and `Connector` (its `AuthProvider` / `AuthzPolicy` siblings are retained) — see [§What's Not in the Plugin Framework](#whats-not-in-the-plugin-framework-current-scope):
 
 | Surface | Trait (file) | Key method(s) | Built-in impls shipped |
 |---|---|---|---|
@@ -10643,23 +10664,29 @@ Every surface trait lives in `crates/uni-plugin/src/traits/`, is `Send + Sync + 
 | Locy aggregate | `LocyAggregate` + `LocyAggState` (locy.rs) | `semilattice`, `create`, `ingest_indices`, `finalize` | **10** (MIN/MAX/SUM/MSUM/COUNT/COUNTALL/AVG/COLLECT/MNOR/MPROD) |
 | Locy predicate | `LocyPredicate` (locy.rs) | `evaluate` (1:1 row filter) | — |
 | Locy generator | `LocyGenerator` (locy.rs) | `signature`, `generate` (1:N table-valued binding) | — |
-| Optimizer rule | `OptimizerRuleProvider` (operator.rs) | `rule` (logical), `physical_rule` | pushdown negotiation |
+| Optimizer rule | `OptimizerRuleProvider` (operator.rs) | `physical_rule`, `precedence`, `schema_check` (physical only; `rule` deprecated) | — (`PushdownNegotiationRule` is exported, not registered) |
 | Pushdown markers | `SupportsFilter/Projection/Limit/TopN/AggregatePushdown` (pushdown.rs) | negotiation | (5 markers) |
-| Index kind | `IndexKindProvider` + `IndexBuild`/`IndexHandle` (index.rs) | `kind`, `build`, `open` | vector index |
-| Storage | `Storage` (storage.rs) | per-label async read / write | — (Lance is the built-in storage engine, not a registered `Storage` plugin) |
+| Index kind | `IndexKindProvider` + `IndexBuild`/`IndexHandle` (index.rs) | `kind`, `build`, `open` | — (refused at registration) |
+| Storage | `Storage` (storage.rs) | per-label async read (writes to the label are refused) | — (Lance is the built-in storage engine, not a registered `Storage` plugin) |
 | Algorithm | `AlgorithmProvider` + `AlgorithmHost` (algorithm.rs) | `signature`, `run(AlgorithmContext)` | 37 native + 6 provider-authored built-ins + guest-authored |
 | GraphCompute / GraphView | `AlgorithmProvider` + `AlgorithmHost::project → GraphView` (algorithm.rs) | typed `AlgorithmSignature { args, slices }`; `AlgoSession` kernels over handles | `uni.algo.gcpagerank` / `gcwalks` / `gcoverlap` |
 | CRDT | `CrdtKindProvider` + `CrdtState` (crdt.rs) | `kind`, `empty`, `from_persisted` | 5 (LWW/OR-Set/G-Counter/MV-Register/RGA) |
-| Hook | `SessionHook` (hook.rs) | `on_parse`/`on_analyze`/`on_plan`/`on_execute_start` | phased + legacy bridge |
+| Hook | `SessionHook` (hook.rs) | `on_parse`/`on_execute_start`/`on_abort` (`on_analyze`/`on_plan` deprecated, never called) | phased + legacy bridge |
 | Trigger | `TriggerPlugin` (trigger.rs) | `subscription`, `fire`, `on_deferred` | — |
 | Background job | `BackgroundJobProvider` + `JobHost` (background.rs) | `definition`, `execute` | ttl_sweep / compaction / statistics_refresh |
-| Logical type | `LogicalTypeProvider` (types.rs) | `name`, `arrow_type`, `from_literal` | 5 (uri / geo.point / email / ipv4 / ipv6) |
-| Collation | `CollationProvider` (collation.rs) | `name`, `compare`, `normalize` | 5 (ascii ×2, unicode ×2, natural) |
+| Logical type | `LogicalTypeProvider` (types.rs) | `name`, `arrow_type`, `from_literal` | — (refused at registration) |
+| Collation | `CollationProvider` (collation.rs) | `name`, `compare`, `normalize` | — (refused at registration) |
 | Auth | `AuthProvider` (connector.rs) | `authenticate` | — |
 | Authz | `AuthzPolicy` (connector.rs) | `check` | — |
 | CDC output | `CdcOutputProvider` + `CdcStream` (cdc.rs) | `name`, `start` (+ `resumes_from_checkpoint`, default `true`) | — (opt-in `memory`, not persisted, via `MemoryCdcPlugin`) |
 | Catalog | `CatalogProvider` + `CatalogTable` (catalog.rs) | `list_labels`, `resolve_label` | — |
 | Replacement scan | `ReplacementScanProvider` (catalog.rs) | — | — |
+
+**Optimizer rules are physical only.** uni lowers Cypher and Locy into its own logical plan and hand-builds the DataFusion physical `ExecutionPlan` tree in `HybridPhysicalPlanner` (`crates/uni-query/src/query/df_planner.rs`); no DataFusion logical or physical optimizer pass (`create_physical_plan`, `SessionState::optimize`) ever runs. So `PluginRegistrar::optimizer_rule` refuses a provider whose `phase()` is `Logical` or `Both`, or a `Physical` provider whose `physical_rule()` is `None`, with `PluginError::SurfaceUnsupported` (surfaced as `PluginRefused` / `SurfaceUnsupported`). Registered physical rules run in `HybridPhysicalPlanner::finish_physical` (EXPLAIN, which renders the logical plan and builds no physical plan, runs none) on every finished physical plan — the statement plan and every execution-time sub-plan (correlated subquery bodies, Locy clause bodies) and PROFILE's plan — in ascending `precedence()` (registration order among equals), **before** deadline guards (`deadline_guard::insert_deadline_guards`) and fetch pushdown (`df_graph::fetch_pushdown`), so both see the operators a rule inserts. A rule may not change the plan's column names or types; when its `schema_check()` is `true` it may not change the schema at all; a violation fails the query with an error naming the rule. An operator a rule inserts that is not metered shows as unmeasured (`None`) in PROFILE. The built-in pushdown-negotiation rule is not registered; `PushdownNegotiationRule` / `PushdownAwareTable` stay exported for use in an embedder's own DataFusion `SessionContext`.
+
+**Hooks.** `SessionHook::on_execute_start` runs once per statement, after parse and logical planning and right before execution — Cypher through a session, transaction or prepared statement, plan-cache hits, cursors and PROFILE; once per Locy program; not for EXPLAIN, and not when parse or planning fails. `HookOutcome::Reject` stops the statement with `UniError::HookRejected`. `on_abort` runs once when a transaction ends without committing, with `ctx.reason` = `"rollback"`, `"dropped without commit"` or `"commit failed: <error>"`. `on_analyze` and `on_plan` are deprecated and never called (their contexts carry only the session id).
+
+**Label storage.** Reads of a label registered through `PluginRegistrar::label_storage` come from the plugin. Writes to such a label (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, and bulk `insert_vertices`) are refused with `UniError::InvalidArgument` naming the label, because a row written to native storage would never be read back once flushed; write through the plugin's own store.
 
 **CDC checkpoints** (`crates/uni-plugin-host/src/cdc_runtime.rs`). After a stream accepts a commit, the driver task queues the stream's `checkpoint()` LSN with a per-runtime writer task, which persists `<data_path>/_system/cdc_checkpoints.json` on the blocking pool — never inline on the executor, where its two `fsync`s once stalled whole `current_thread` runtimes for the duration of a slow disk flush. The writer keeps only the latest LSN per provider and runs one write at a time, so a stale checkpoint never overwrites a newer one; the persisted LSN may lag (coalesced or failed writes ⇒ after a restart the provider is started from an LSN older than the last commit it received; the runtime itself never re-sends history, so only a provider that replays from `from_lsn` out of its own log sees those commits twice) but never runs ahead of a delivered commit, and shutdown waits for queued writes. Providers whose `resumes_from_checkpoint()` is `false` (they ignore `from_lsn`, like the built-in `memory` provider) are not persisted. **No CDC provider is registered by default.** The runtime starts a stream for every registered provider and the transaction commit path extracts per-row mutation events whenever any CDC output is registered (`transaction.rs`, `cdc_active`); the in-memory `memory` provider keeps every batch it receives until shutdown, so registering it by default made every database retain every commit (≈9.9 KB of RSS per small commit, measured over 20k commits). It is opt-in: `db.add_plugin(uni_plugin_builtin::extras::MemoryCdcPlugin::with_provider(p.clone()))`, then read `p.delivered()`.
 
@@ -10742,10 +10769,32 @@ The WASM Component Model adds an **`algorithm-plugin`** WIT world importing **tw
 
 `PluginRegistry` (`crates/uni-plugin/src/registry.rs`) backs all reads. It uses two storage strategies:
 
-- **Keyed point-lookups via `DashMap`** for surfaces addressed by name/key: `scalar_fn(&QName)`, `aggregate(&QName)`, `procedure(&QName)` / `procedure_with_arity(&QName, usize)` / `procedure_overloads(&QName)`, `locy_aggregate(&QName)`, `index_kind(&IndexKind)`, `storage_backend(&str)` (scheme), `crdt_kind(&CrdtKind)`.
-- **Append/list surfaces via `ArcSwap<Vec<…>>`** for collections consulted in bulk — truly wait-free reads: `triggers()`, `auth_providers()`, `authz_policies()`, hooks, connectors, optimizer rules, background jobs. A reader gets a consistent `Arc` snapshot; a reload swaps a new `Arc` in without blocking readers.
+- **Keyed point-lookups via `DashMap`** for surfaces addressed by name/key: `scalar_fn(&QName)`, `aggregate(&QName)`, `procedure(&QName)` / `procedure_with_arity(&QName, usize)` / `procedure_overloads(&QName)`, `locy_aggregate(&QName)`, `crdt_kind(&CrdtKind)`, `index_handle(&str)` (handles registered with `register_index_handle`). The `index_kind(&IndexKind)` and `storage_backend(&str)` lookups never return an entry, since nothing can register one.
+- **Append/list surfaces via `ArcSwap<Vec<…>>`** for collections consulted in bulk — truly wait-free reads: `triggers()`, `auth_providers()`, `authz_policies()`, hooks, physical optimizer rules, background jobs. A reader gets a consistent `Arc` snapshot; a reload swaps a new `Arc` in without blocking readers.
 
-`remove_plugin(&PluginId)` clears every registration a plugin owns across all surfaces (tracked per-plugin), the basis for hot-reload and unload.
+`PluginRegistry::remove_plugin(&PluginId)` clears every registration a plugin owns across all surfaces (tracked per-plugin), the basis for hot-reload and unload. The host-level `Uni::remove_plugin` / `Uni::reload` add the lifecycle checks around it (below).
+
+## Plugin Lifecycle & Teardown
+
+**Install** (`Uni::add_plugin`), in order; the first failing step refuses the plugin and installs nothing:
+
+1. Trust policy (signature).
+2. ABI: the manifest's `abi` range must match a `HOST_ABI_MAJORS` entry (`AbiUnsupported`).
+3. Scope: must be `Instance` (`ScopeUnsupported`).
+4. Duplicate id: refused while a plugin with that id is installed (`AlreadyInstalled`); use `Uni::reload(handle, plugin)` or `remove_plugin` first.
+5. Dependencies: every non-optional `depends_on` installed at a matching version (`DependencyMissing`).
+6. `register()` stages registrations.
+7. Manifest `side_effects` / `determinism` / `provides` checked against the staged set (`ManifestMismatch`).
+8. `Plugin::init(&PluginInitContext)` — the context carries `effective_caps`, `plugin_id` and `host_abi_major`, and no database handle; nothing of the plugin is visible yet. A failing `init` (`InitFailed`) commits nothing.
+9. Atomic commit. If the commit fails after a successful `init`, the plugin's `shutdown()` runs.
+
+Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }`, reasons `AlreadyInstalled`, `NotInstalled`, `AbiUnsupported`, `ScopeUnsupported`, `DependencyMissing`, `InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch`, `GuestReload`; `PluginRefusal::as_str()` gives the snake_case tag the Python `UniPluginError.reason` carries.
+
+**Remove** (`Uni::remove_plugin`): `NotInstalled` for an unknown id; `InUse` while another installed plugin lists it as a non-optional dependency. Otherwise the footprint is evicted, in-flight references drain, and `shutdown()` runs.
+
+**Reload** (`Uni::reload(handle, new)`): the new plugin passes the install checks (its version must also satisfy installed dependents' `version_req`, else `InUse`); its `register()` is staged and its `init()` runs while the old instance still serves. Then the old footprint is evicted, the new registrations commit, the CRDT compatibility check runs, in-flight references drain, the old instance's `shutdown()` runs, and the generation bumps. Every refusal leaves the old plugin installed, registered and `Active` under its old generation; a new instance whose `init()` succeeded is shut down. A guest-loaded plugin cannot be reloaded with a native object (`GuestReload`).
+
+**Teardown.** `Plugin::shutdown()` is called exactly once per successful `init()`. At database teardown — `Uni::shutdown` / `shutdown_in_place`, or the drop of the last handle to the primary database — `UniInner::shutdown_plugins` shuts the installed plugins down in reverse install order, then the built-in plugins (initialized at build, not listed by `Uni::plugins()`) last. Each call is panic-contained (a panic is logged and teardown continues), and the step is idempotent: a second teardown finds nothing to shut down, and after teardown `Uni::plugins()` is empty. Only the primary database runs it: dropping a fork or snapshot view, which shares the primary's plugin set, does not shut plugins down. The installed-plugin map and its lifecycle operations live behind `PluginAdmin`.
 
 Call sites consult the registry directly. The procedure dispatcher (`crates/uni-query/src/query/executor/procedure.rs`) collapses to a resolve-or-fallback: `resolve_user_procedure` maps a dotted call name (`uni.text.toUpper`) onto a registry entry — exact `ns.local` first, then stripping the `uni.` prefix and trying the `["uni","builtin","apoc-core","custom"]` namespaces — and invokes the entry if found. The M4 cutover removed the hardcoded dispatch match; `procedure_call.rs::execute_procedure` is now `if registry.resolve(...) { invoke } else { tck_mock_fallback }`.
 
@@ -10796,7 +10845,7 @@ The scheduler (M11) drives durable, recurring maintenance:
 
 A captured `Arc<dyn ScalarPluginFn>` keeps serving its version while a post-reload registry lookup returns the new one — long-running queries finish on the version they began with (the arc-swap invariant, tested in `crates/uni/tests/common/reload/hot_reload_consistency.rs`).
 
-- **`LifecycleState`** (`crates/uni-plugin/src/lifecycle.rs`): `Loaded → Linked → Initialized → Active → Draining → Removed`.
+- **`LifecycleState`** (`crates/uni-plugin/src/lifecycle.rs`): `Loaded → Linked → Initialized → Active → Draining → Removed`. A refused reload leaves the old plugin `Active`.
 - **`EpochFencedReload`**: `begin_drain` / `wait_for_drain` / `finalize` — drains in-flight invocations before swapping.
 - **`MultiVersionLinker`** (`crates/uni-plugin-wasm/src/multi_version.rs`): per-major wasmtime linker map keyed by `(host_major, caps_signature)`, so two ABI majors can coexist; `AbiRange` selects the linker.
 
@@ -10850,6 +10899,7 @@ Explicit deferrals, matching the proposal §19 scorecard (▶ in place / ⏳ pen
 - **`oci://…` install** (⏳) and **`extism://hub/…` install** (⏳) — M12.
 - **Component-Model capability-gated host-fn body** — the structural gating (linker omits host-fs/host-net/host-kms imports) is in place; an end-to-end `host-fs.read` body is the remaining half of criterion 6 (▶/⏳).
 - **GUC config parameters** (`config_param`, `SHOW`/`SET <plugin>.<name>`, `host.config_get`) — not implemented; tracked as criterion 29 (⏳), to be designed against the first plugin that needs a tunable.
+- **Index kinds, collations and logical types** — refused at registration (`SurfaceUnsupported`): no DDL, comparison, sort, cast or schema path consults them. **Logical optimizer rules** — refused; uni runs no DataFusion optimizer pass. **Writes to plugin-stored labels** — refused.
 - **Non-Rust authoring of surfaces beyond scalar/aggregate/procedure/algorithm** — as of 3.0.0 **graph algorithms are guest-authorable across all four non-Rust loaders** via GraphCompute. The remaining surfaces stay Rust-only: `operator`/`storage` are infeasible across the Component Model (in-process trait objects, `&Expr` trees, async streams), and a `crdt` WIT world is tractable but deferred. Criterion 30.
 - **Removed in 3.0.0 (breaking):** the `PregelProgramProvider`, `OperatorProvider`, plugin `StorageBackend`, and `Connector` traits — registrable but never dispatched — were removed, along with `Capability::Connector`, `SurfaceKind::Connector`, and the `Uni::start_connector` / `stop_connector` / `ConnectorLifecycle` API. Migrate to `AlgorithmProvider`/GraphCompute, `OptimizerRuleProvider`, the per-label `Storage` surface, and `CatalogProvider` / `ReplacementScanProvider` respectively (`AuthProvider` / `AuthzPolicy` are retained).
 - **Secrets WIT membrane** (`host-secrets`) and **plugin-side `host.span_*` OTel imports** — Phase D (▶).

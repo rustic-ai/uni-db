@@ -277,7 +277,7 @@ impl PreparedQuery {
                     tx.tx_l0.clone(),
                     Some(tx.id_reservoir.clone()),
                     snapshot,
-                    self.cancel.clone(),
+                    self.cancel.for_execution(),
                     crate::api::impl_query::QueryOverrides::default(),
                 )
                 .await;
@@ -299,7 +299,7 @@ impl PreparedQuery {
                 &self.query_text,
                 params,
                 self.db.config.clone(),
-                self.cancel.clone(),
+                self.cancel.for_execution(),
             )
             .await
     }
@@ -548,7 +548,7 @@ impl PreparedLocy {
             locy_l0: tx_l0,
             collect_derive: self.tx.is_none(),
             read_snapshot,
-            cancel: self.cancel.clone(),
+            cancel: self.cancel.for_execution(),
             // No per-call override on this path; the database
             // setting applies.
             max_memory: None,

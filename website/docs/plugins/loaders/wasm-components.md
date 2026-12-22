@@ -183,14 +183,17 @@ impl Guest for GeoPlugin {
 
     fn invoke_scalar(qname: String, ipc_bytes: Vec<u8>) -> Result<Vec<u8>, FnError> {
         if qname != "ai.example.geo.haversine" {
-            return Err(FnError { code: 1, message: format!("unknown qname: {qname}"), retryable: false });
+            return Err(FnError { code: 0x100, message: format!("unknown qname: {qname}"), retryable: false });
         }
-        compute_and_encode(&ipc_bytes).map_err(|e| FnError { code: 2, message: e, retryable: false })
+        compute_and_encode(&ipc_bytes).map_err(|e| FnError { code: 0x101, message: e, retryable: false })
     }
 }
 
 export!(GeoPlugin);
 ```
+
+Error codes `0..=0xFF` are reserved for the framework; plugin codes start at
+`0x100`.
 
 The `manifest` declares no capabilities (`"capabilities": []`) because
 haversine is pure compute. The `register` payload's signature shape
@@ -324,6 +327,13 @@ to read the `manifest` export, intersects the declared capabilities with
 the host grants, rebuilds the engine with the effective capability set (and
 any per-call fuel / memory / timeout limits from the manifest), then reads
 the `register` export and installs an adapter for each qname.
+
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
 
 ## Cross-ABI parity
 

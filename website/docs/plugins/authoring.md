@@ -16,8 +16,8 @@ We show the two WASM paths side by side — the **Component Model** (WASM-CM)
 and **Extism** — because they are the production sandboxed loaders. If you
 want the in-process scripting loaders instead, the same surface and manifest
 concepts apply; jump to [Rhai](loaders/rhai.md) or [PyO3](loaders/pyo3.md)
-once you've read this page. To author the Rust-only surfaces — optimizer rules,
-index kinds, label storage, CRDTs, hooks, triggers, and more — see
+once you've read this page. To author the Rust-only surfaces — physical optimizer
+rules, label storage, CRDTs, hooks, triggers, and more — see
 [Authoring native (Rust) plugins](authoring-rust.md).
 
 The worked sources for this guide live in the repository:
@@ -51,7 +51,7 @@ carry. When you're choosing, the rule of thumb is:
   has side effects → **procedure**.
 
 The full catalogue of surfaces the framework defines (label storage,
-index kinds, CRDTs, hooks, algorithms, and more) — including which are
+CRDTs, hooks, algorithms, and more) — including which are
 reachable from native Rust plugins only — is on the
 [Concepts](concepts.md) page. This guide builds a scalar; the manifest and
 build mechanics are the same for the other two.

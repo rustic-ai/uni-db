@@ -2060,6 +2060,23 @@ impl StorageManager {
         }
     }
 
+    /// The refusal of a write to a label that plugin label storage serves.
+    ///
+    /// Reads of such a label come from the plugin (`Storage::read_batch`), so a
+    /// row written to native storage could never be read back once flushed.
+    /// Writes are refused instead of accepted and lost. `None` when no label
+    /// in `labels` is plugin-served.
+    pub fn plugin_storage_write_refusal<'l>(
+        &self,
+        labels: impl IntoIterator<Item = &'l str>,
+    ) -> Option<uni_common::UniError> {
+        let registry = self.plugin_registry.as_ref()?;
+        labels
+            .into_iter()
+            .find(|l| registry.lookup_label_storage(l).is_some())
+            .map(uni_common::UniError::plugin_storage_write)
+    }
+
     /// Borrow the plugin registry used for registry-dispatched CRDT merges.
     ///
     /// Returns `None` when no registry has been installed, in which case the

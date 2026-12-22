@@ -5,48 +5,50 @@ use std::sync::Arc;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 
-/// Phase at which an `OptimizerRule` runs.
+/// Phase at which an optimizer rule runs.
+///
+/// Only [`OptimizerPhase::Physical`] is accepted: the registrar refuses
+/// `Logical` and `Both`, because uni plans Cypher and Locy into its own
+/// logical plan and never builds a DataFusion logical plan for a logical
+/// rule to rewrite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OptimizerPhase {
-    /// Logical optimizer.
+    /// Logical optimizer. Refused at registration.
     Logical,
-    /// Physical optimizer.
+    /// Physical optimizer: the rule rewrites the finished physical plan.
     Physical,
-    /// Both — the rule is applied at logical and physical phases.
+    /// Both phases. Refused at registration.
     Both,
 }
 
 /// A registered optimizer-rule provider.
 ///
-/// A provider that runs at the logical phase returns a logical
-/// [`OptimizerRule`] from [`rule`](Self::rule); a provider that runs at
-/// the physical phase returns a [`PhysicalOptimizerRule`] from
-/// [`physical_rule`](Self::physical_rule). A `Both` provider must
-/// supply both. The host iterates the registered providers, inspects
-/// `phase`, and installs each rule into the matching DataFusion
-/// optimizer chain.
-///
-/// The default `physical_rule` returns `None`, so existing
-/// logical-only providers compile unchanged across the 1.6 → 1.7
-/// minor bump.
+/// A provider declares [`OptimizerPhase::Physical`] and returns its
+/// [`PhysicalOptimizerRule`] from [`physical_rule`](Self::physical_rule).
+/// The host runs every registered rule on each finished physical plan
+/// (Cypher statements and sub-plans, Locy clause bodies, PROFILE; EXPLAIN
+/// builds no physical plan), in ascending
+/// [`precedence`](Self::precedence), before deadline guards and fetch
+/// pushdown. A rule that changes the plan's column names or types (or, when
+/// its `schema_check()` is true, the schema at all) fails the query.
 pub trait OptimizerRuleProvider: Send + Sync {
-    /// The DataFusion logical `OptimizerRule` to apply.
+    /// A DataFusion logical `OptimizerRule`.
     ///
-    /// Logical-phase and `Both`-phase providers must return a real
-    /// rule. Physical-only providers may return any rule (the host
-    /// ignores it when `phase()` is [`OptimizerPhase::Physical`]);
-    /// returning a sentinel/no-op is conventional. The default impl
-    /// returns a no-op rule that never rewrites.
+    /// Never run: logical-phase providers are refused at registration. The
+    /// default returns a no-op rule.
+    #[deprecated(
+        since = "6.1.0",
+        note = "logical optimizer rules are refused at registration; implement physical_rule"
+    )]
     fn rule(&self) -> Arc<dyn OptimizerRule + Send + Sync> {
         Arc::new(NoopOptimizerRule)
     }
 
     /// The DataFusion physical [`PhysicalOptimizerRule`] to apply.
     ///
-    /// Physical-phase and `Both`-phase providers should return
-    /// `Some(...)`. The default `None` keeps existing logical-only
-    /// providers source-compatible.
+    /// A provider must return `Some(...)`; `None` is refused at
+    /// registration.
     fn physical_rule(&self) -> Option<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         None
     }
@@ -54,7 +56,8 @@ pub trait OptimizerRuleProvider: Send + Sync {
     /// Phase the rule runs at.
     fn phase(&self) -> OptimizerPhase;
 
-    /// Ordering hint — lower precedence rules run first.
+    /// Ordering: rules with a lower precedence run first; equal precedences
+    /// run in registration order.
     fn precedence(&self) -> i32 {
         0
     }

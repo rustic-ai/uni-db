@@ -551,7 +551,9 @@ impl Session {
                     .load(py, module_src, module_name, r, registrar_caps)
                     .map_err(|e| crate::api::py_plugin_err_to_uni("module_src", e))
             },
+            |_| Ok(()),
         )
+        .map(|(outcome, _)| outcome)
     }
 
     /// Commit accumulated decorator entries from a
@@ -592,7 +594,9 @@ impl Session {
                         other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                     })
             },
+            |_| Ok(()),
         )
+        .map(|(outcome, _)| outcome)
     }
 
     /// Run every registered [`AuthzPolicy`] against the session's
@@ -1273,6 +1277,10 @@ impl Session {
         caller: Option<CancellationToken>,
     ) -> crate::api::impl_query::CancelScope {
         crate::api::impl_query::CancelScope::new(Some(self.cancellation_token()), caller)
+            .with_execute_start(crate::api::impl_query::ExecuteStartHooks::new(
+                Arc::clone(&self.db.plugin_registry),
+                &self.id,
+            ))
     }
 
     // ── Prepared Statements ──────────────────────────────────────────

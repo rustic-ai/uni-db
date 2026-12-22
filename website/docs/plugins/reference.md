@@ -6,8 +6,8 @@ see [Trust & Capabilities](trust-and-capabilities.md); for per-runtime loading
 guides see [Loaders](loaders/index.md).
 
 The Python load methods are instance-scoped: a plugin loaded through `Uni` /
-`AsyncUni` is visible to every session on that instance until the instance is
-dropped.
+`AsyncUni` is visible to every session on that instance until it is removed
+with `remove_plugin` or the instance is dropped.
 
 ## Python API
 
@@ -116,6 +116,40 @@ alternative to loading from a source string. All of these return a dict with
 `effective_capabilities` key, unlike the two WASM methods). See
 [Rhai](loaders/rhai.md) and [PyO3](loaders/pyo3.md) for usage.
 
+### Listing and removing plugins
+
+Every instance-scoped load (WASM, Extism, Rhai, Python) creates a registry
+entry. Loading a plugin whose id is already installed is refused.
+
+| Method | On | Returns |
+| --- | --- | --- |
+| `plugins()` | `Uni` (sync); `await AsyncUni.plugins()` | `list[tuple[str, int, str]]` — `(plugin_id, generation, state)`, state lowercase (e.g. `"active"`) |
+| `remove_plugin(plugin_id)` | `Uni` (sync); `await AsyncUni.remove_plugin(plugin_id)` | `None`; unregisters everything the plugin registered |
+
+```python
+for plugin_id, generation, state in db.plugins():
+    print(plugin_id, generation, state)
+db.remove_plugin("ai.example.geo")
+```
+
+### Python exceptions
+
+A refused install, removal or reload raises `UniPluginError` (a subclass of
+`UniError`). It carries `.plugin` (the plugin id) and `.reason` (the snake_case
+refusal tag, e.g. `"already_installed"`, `"in_use"`). Subclasses narrow it:
+`UniPluginInitError` (init failed), `UniPluginInUseError` (another plugin
+depends on it), `UniPluginDependencyError` (a dependency is missing) and
+`UniPluginAbiError` (ABI range unsupported).
+
+```python
+from uni_db import UniPluginError
+
+try:
+    db.load_rhai_plugin(script)
+except UniPluginError as e:
+    print(e.plugin, e.reason)
+```
+
 ## Rust host API
 
 The Rust host owns the loaders explicitly: you construct a `WasmLoader` /
@@ -152,7 +186,20 @@ pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()>;
 
 `add_plugin` is where the host **signature trust policy is enforced today**: the
 plugin's manifest is checked against the configured `PluginTrustConfig` before
-any registration runs. The default policy (`SignaturePolicy::Disabled`) accepts
+any registration runs. It then checks the ABI range, `scope = instance`, that the
+id is not already installed and that every non-optional dependency is installed;
+stages `register()`; checks the manifest's `side_effects`, `determinism` and
+`provides` against the staged registrations; runs `init()`; and commits. Any
+refusal is `UniError::PluginRefused { plugin, reason, message }` and installs
+nothing. The full order, the shutdown contract, and the `remove_plugin` /
+`reload` rules are in [Authoring native plugins → Lifecycle](authoring-rust.md#lifecycle).
+
+```rust
+pub fn plugins(&self) -> Vec<(PluginId, PluginHandle, LifecycleState)>;
+pub fn plugin(&self, id: &PluginId) -> Option<PluginHandle>;
+pub fn remove_plugin(&self, handle: &PluginHandle) -> Result<()>;
+pub fn reload<P: uni_plugin::Plugin>(&self, handle: &PluginHandle, plugin: P) -> Result<PluginHandle>;
+``` The default policy (`SignaturePolicy::Disabled`) accepts
 everything; `RequireSigned` rejects an unsigned manifest or one signed by an
 untrusted key. Compile-time built-in plugins are implicitly trusted.
 
@@ -241,16 +288,16 @@ register.
 | `LocyAggregate` | Locy aggregate functions. |
 | `LocyPredicate` | Locy predicates (including neural). |
 | `LocyGenerator` | Locy value generators. |
-| `Operator` | Optimizer rules (`PluginRegistrar::optimizer_rule`). |
-| `Index` | Index kinds. |
+| `Operator` | Physical optimizer rules (`PluginRegistrar::optimizer_rule`); logical rules are refused. |
+| `Index` | Index kinds. Registration is refused (`SurfaceUnsupported`). |
 | `Storage` | Per-label storage providers (`PluginRegistrar::label_storage`). |
 | `Algorithm` | Graph algorithms. |
 | `GraphCompute` | GraphCompute coarse kernels (the handle-table runtime that guest-authored graph algorithms drive) — see [Graph Algorithms](graph-algorithms.md). |
 | `Crdt` | CRDT kinds. |
 | `Hook` | Session / query lifecycle hooks. |
 | `Trigger` | Fine-grained mutation triggers. |
-| `Type` | Logical (Arrow extension) types. |
-| `Collation` | Collations (sort orders). |
+| `Type` | Logical (Arrow extension) types. Registration is refused (`SurfaceUnsupported`). |
+| `Collation` | Collations (sort orders). Registration is refused (`SurfaceUnsupported`). |
 | `PluginStorage` | Per-plugin scoped K/V store. **Reserved** — declared and intersected, host functions not yet callable. |
 
 The Python load methods default to `ScalarFn`, `AggregateFn`, `Procedure` when

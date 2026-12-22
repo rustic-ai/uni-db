@@ -1107,15 +1107,85 @@ impl HybridPhysicalPlanner {
         crate::query::decorrelate::decorrelate(logical.clone(), &mut |d| self.record_decline(&d))
     }
 
-    /// The passes over a finished physical plan: deadline checkpoints, then
-    /// fetch pushdown ([`crate::query::df_graph::fetch_pushdown`]), which must
-    /// see the guards so it can walk through them.
+    /// The passes over a finished physical plan: plugin physical optimizer
+    /// rules, deadline checkpoints, then fetch pushdown
+    /// ([`crate::query::df_graph::fetch_pushdown`]), which must see the guards
+    /// so it can walk through them. The plugin rules run first, so a rewrite
+    /// cannot drop a deadline guard and fetch bounds still apply to its tree.
     fn finish_physical(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let guarded = self.guard_deadlines(plan)?;
+        let rewritten = self.apply_plugin_physical_rules(plan)?;
+        let guarded = self.guard_deadlines(rewritten)?;
         Ok(crate::query::df_graph::fetch_pushdown::push_fetch_down(
             guarded,
             self.sort_fetch_bound(),
         ))
+    }
+
+    /// Run the registered plugin physical optimizer rules over `plan`, in
+    /// ascending precedence (registration order among equals).
+    ///
+    /// Rules come from the host registry and the statement's session-scoped
+    /// registry. A rule may not change the plan's column names or types; when
+    /// its `schema_check()` is true it may not change the schema at all
+    /// (nullability included), the check DataFusion's own physical optimizer
+    /// applies.
+    ///
+    /// # Errors
+    /// A rule's own error, or a schema change, naming the rule.
+    fn apply_plugin_physical_rules(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut providers: Vec<Arc<dyn uni_plugin::traits::operator::OptimizerRuleProvider>> = self
+            .plugin_registry
+            .optimizer_rules()
+            .iter()
+            .cloned()
+            .collect();
+        if let Some(session) = crate::query::df_udfs_plugin::current_session_plugin_registry()
+            && !Arc::ptr_eq(&session, &self.plugin_registry)
+        {
+            providers.extend(session.optimizer_rules().iter().cloned());
+        }
+        if providers.is_empty() {
+            return Ok(plan);
+        }
+        providers.sort_by_key(|p| p.precedence());
+        let config = {
+            let ctx = self.session_ctx.read();
+            let state = ctx.state_ref();
+            state.read().config_options().as_ref().clone()
+        };
+        let mut plan = plan;
+        for provider in providers {
+            let Some(rule) = provider.physical_rule() else {
+                continue;
+            };
+            let before = plan.schema();
+            plan = rule.optimize(plan, &config).map_err(|e| {
+                anyhow!(
+                    "plugin physical optimizer rule '{}' failed: {e}",
+                    rule.name()
+                )
+            })?;
+            let after = plan.schema();
+            let same_columns = before.fields().len() == after.fields().len()
+                && before
+                    .fields()
+                    .iter()
+                    .zip(after.fields().iter())
+                    .all(|(b, a)| b.name() == a.name() && b.data_type() == a.data_type());
+            if !same_columns || (rule.schema_check() && before != after) {
+                return Err(anyhow!(
+                    "plugin physical optimizer rule '{}' changed the plan schema from {:?} to \
+                     {:?}; a physical rule must preserve the schema of the plan it rewrites",
+                    rule.name(),
+                    before.fields(),
+                    after.fields()
+                ));
+            }
+        }
+        Ok(plan)
     }
 
     /// How large a fetch a sort may take under this query's memory pool and

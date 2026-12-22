@@ -1359,6 +1359,25 @@ impl Database {
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         crate::builders::load_outcome_to_pydict(py, &outcome)
     }
+
+    /// The plugins installed on this database, in install order.
+    ///
+    /// Lists plugins loaded with ``load_python_plugin``, ``load_rhai_plugin``,
+    /// ``load_wasm_component`` and ``load_wasm_extism`` (and native plugins
+    /// installed from Rust), as ``(plugin_id, generation, state)`` tuples.
+    fn plugins(&self) -> Vec<(String, u64, String)> {
+        core::plugins_core(&self.inner)
+    }
+
+    /// Unload the installed plugin ``plugin_id``.
+    ///
+    /// Its functions and procedures stop resolving. Raises
+    /// ``UniPluginError`` (reason ``not_installed``) for an unknown id and
+    /// ``UniPluginInUseError`` while another installed plugin depends on it.
+    fn remove_plugin(&self, py: Python<'_>, plugin_id: &str) -> PyResult<()> {
+        py.detach(|| core::remove_plugin_core(&self.inner, plugin_id))
+            .map_err(crate::exceptions::uni_error_to_pyerr)
+    }
 }
 
 // ============================================================================

@@ -346,8 +346,7 @@ impl Executor {
         };
 
         // Two-mode session construction (hot/cold template path, main)
-        // fused with plugin-framework scalar/optimizer registration
-        // (plugin-fw).
+        // fused with plugin-framework scalar registration (plugin-fw).
         //
         // Hot path: clone the pre-built `df_session_template` — an O(1)
         // Arc bump on the inner `SessionState`. Skips the ~140 µs cost of
@@ -356,13 +355,12 @@ impl Executor {
         // `Uni::build` → `register_cypher_udfs`), so it is ONLY safe to
         // reuse when this query needs no per-query dynamic registration:
         //   - no legacy `CustomFunctionRegistry` scalars,
-        //   - no plugin-registered optimizer rules,
         //   - no host-level plugin scalars (`Uni::load_*_plugin`),
         //   - no session-scoped plugin scalars.
         //
-        // Cold path: construct a fresh, isolated `SessionContext` (folding
-        // in any plugin optimizer rules) and register the dynamic scalar
-        // sets so they do not leak into the shared template.
+        // Cold path: construct a fresh, isolated `SessionContext` and
+        // register the dynamic scalar sets so they do not leak into the
+        // shared template.
         let has_custom_udfs = self
             .custom_function_registry
             .as_ref()
@@ -371,19 +369,10 @@ impl Executor {
             .procedure_registry
             .as_ref()
             .and_then(|pr| pr.plugin_registry());
-        // Optimizer rules come from the host plugin registry (the legacy
-        // `CustomFunctionRegistry` only ever carried scalar fns). When no
-        // host registry is attached, there are no plugin optimizer rules.
-        let optimizer_providers = host_plugin_registry
-            .as_ref()
-            .map(|pr| pr.optimizer_rules())
-            .unwrap_or_default();
         let session_local_registry =
             crate::query::df_udfs_plugin::current_session_plugin_registry();
-        let needs_dynamic_registration = has_custom_udfs
-            || !optimizer_providers.is_empty()
-            || host_plugin_registry.is_some()
-            || session_local_registry.is_some();
+        let needs_dynamic_registration =
+            has_custom_udfs || host_plugin_registry.is_some() || session_local_registry.is_some();
 
         // `max_query_memory` reaches DataFusion here, as a memory pool on the
         // runtime environment. The pool cannot be swapped onto an existing
@@ -410,57 +399,14 @@ impl Executor {
                 .build();
             SessionContext::new_with_state(state)
         } else {
-            // Cold path: build a fresh session, optionally with any
-            // plugin-registered optimizer rules folded in.
-            //
-            // M5h: build a `SessionContext` that includes any
-            // plugin-registered optimizer rules. The rule chain is
-            // snapshotted at session-construction time; reload discipline
-            // is M10's problem.
-            let session = if optimizer_providers.is_empty() {
-                SessionContext::new_with_config_rt(
-                    datafusion_session_config(&self.config),
-                    Arc::clone(&df_runtime),
-                )
-            } else {
-                use datafusion::execution::session_state::SessionStateBuilder;
-                use uni_plugin::traits::operator::OptimizerPhase;
-                let mut builder = SessionStateBuilder::new()
-                    .with_config(datafusion_session_config(&self.config))
-                    .with_default_features()
-                    .with_runtime_env(Arc::clone(&df_runtime));
-                for provider in optimizer_providers.iter() {
-                    match provider.phase() {
-                        OptimizerPhase::Logical => {
-                            builder = builder.with_optimizer_rule(provider.rule());
-                        }
-                        OptimizerPhase::Physical => {
-                            if let Some(rule) = provider.physical_rule() {
-                                builder = builder.with_physical_optimizer_rule(rule);
-                            } else {
-                                tracing::debug!(
-                                    target: "uni.plugin.registry",
-                                    "physical-phase provider returned no physical_rule(); skipping"
-                                );
-                            }
-                        }
-                        OptimizerPhase::Both => {
-                            builder = builder.with_optimizer_rule(provider.rule());
-                            if let Some(rule) = provider.physical_rule() {
-                                builder = builder.with_physical_optimizer_rule(rule);
-                            }
-                        }
-                        _ => {
-                            tracing::debug!(
-                                target: "uni.plugin.registry",
-                                "skipping optimizer rule for unknown phase"
-                            );
-                        }
-                    }
-                }
-                let state = builder.build();
-                SessionContext::new_with_state(state)
-            };
+            // Cold path: build a fresh, isolated session. Plugin optimizer
+            // rules are not installed here: no DataFusion optimizer pass runs
+            // on uni's hand-built physical plans, so the planner applies the
+            // plugin physical rules itself (`HybridPhysicalPlanner::finish_physical`).
+            let session = SessionContext::new_with_config_rt(
+                datafusion_session_config(&self.config),
+                Arc::clone(&df_runtime),
+            );
             crate::query::df_udfs::register_cypher_udfs(&session)?;
             // Instance-scope, legacy `CustomFunctionRegistry` shadow path
             // (db.register_function() entries + apoc-core mirrors). Routed

@@ -28,23 +28,17 @@
 //! Probe-result schema:
 //! - `vid` (Int64).
 //! - `distance` (Float32, L2 squared — caller takes sqrt if needed).
+//!
+//! Not registered with the plugin registry: no DDL path builds or probes an
+//! index through an `IndexKindProvider`, so the registrar refuses index
+//! kinds. The provider stays public for direct use (the conformance suite).
 
 use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use uni_plugin::FnError;
 use uni_plugin::traits::index::{IndexBuild, IndexHandle, IndexKind, IndexKindProvider};
-use uni_plugin::{FnError, PluginError, PluginRegistrar};
-
-/// Register the built-in vector-index provider.
-///
-/// # Errors
-///
-/// Returns [`PluginError`] on duplicate kind registration.
-pub fn register_into(r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
-    r.index_kind(IndexKind::new("vector"), Arc::new(VectorIndexProvider))?;
-    Ok(())
-}
 
 /// Provider for the built-in exact-KNN vector index.
 ///

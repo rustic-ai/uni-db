@@ -170,6 +170,13 @@ parity test confirms the `haversine` scalar agrees with the native computation
 to **within 4 ULP** on the canonical inputs (Rhai uses its own math package, so
 trig functions differ by at most a few ULP).
 
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
+
 ## Scope & limitations
 
 !!! note "Sandboxed, v1 surface"

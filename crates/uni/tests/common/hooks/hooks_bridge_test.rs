@@ -16,8 +16,8 @@ use uni_db::api::hooks::{
 use uni_db::api::transaction::CommitResult;
 use uni_plugin::errors::HookOutcome;
 use uni_plugin::traits::hook::{
-    AbortContext, AnalyzeContext, CommitContext, ExecuteContext, ParseContext, PlanContext,
-    QueryMetrics, SessionHook as PluginSessionHook,
+    AbortContext, CommitContext, ExecuteContext, ParseContext, QueryMetrics,
+    SessionHook as PluginSessionHook,
 };
 use uni_query::QueryMetrics as LegacyQueryMetrics;
 
@@ -144,16 +144,11 @@ fn bridge_unmapped_phases_pass_through_as_continue() {
     let counter: Arc<CountingHook> = Arc::new(CountingHook::default());
     let adapter = LegacyHookAdapter::new("c", counter.clone() as Arc<dyn SessionHook>);
 
-    let analyze = AnalyzeContext::new("s");
-    let plan = PlanContext::new("s");
+    // `on_analyze` / `on_plan` are deprecated and never called by the
+    // engine, so the adapter no longer overrides them.
     let exec = ExecuteContext::new("s");
     let abort = AbortContext::new("s", "test");
 
-    assert!(matches!(
-        adapter.on_analyze(&analyze),
-        HookOutcome::Continue
-    ));
-    assert!(matches!(adapter.on_plan(&plan), HookOutcome::Continue));
     assert!(matches!(
         adapter.on_execute_start(&exec),
         HookOutcome::Continue

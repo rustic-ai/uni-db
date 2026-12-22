@@ -273,6 +273,13 @@ returned Arrow IPC batch — for the geo example, invoking
 `ai.example.geo.haversine` with Paris and London coordinates returns
 ≈343.556 km.
 
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
+
 ## WASM Component Model vs Extism
 
 Both loaders register into the same registry and emit byte-identical output, but

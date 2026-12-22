@@ -16,11 +16,10 @@ use crate::qname::QName;
 use crate::registry::PluginRegistry;
 use crate::surfaces::{
     AggregateSurface, AlgorithmSurface, AppendReg, AuthSurface, AuthzSurface, BackgroundJobSurface,
-    CatalogSurface, CdcSurface, CollationSurface, CrdtSurface, DynPendingRegistration, HookSurface,
-    IndexKindSurface, KeyedUniqueReg, LabelStorageSurface, LocyAggregateSurface,
-    LocyGeneratorSurface, LocyPredicateSurface, LogicalTypeSurface, NamedUniqueReg,
-    OptimizerRuleSurface, ProcedureSurface, ReplacementScanSurface, ScalarSurface, TriggerSurface,
-    VersionedReg, WindowSurface,
+    CatalogSurface, CdcSurface, CrdtSurface, DynPendingRegistration, HookSurface, KeyedUniqueReg,
+    LabelStorageSurface, LocyAggregateSurface, LocyGeneratorSurface, LocyPredicateSurface,
+    NamedUniqueReg, OptimizerRuleSurface, ProcedureSurface, ReplacementScanSurface, ScalarSurface,
+    TriggerSurface, VersionedReg, WindowSurface,
 };
 use crate::traits::aggregate::{AggSignature, AggregatePluginFn};
 use crate::traits::algorithm::AlgorithmProvider;
@@ -64,6 +63,30 @@ pub struct PluginRegistrar<'a> {
     /// successful commit — without this, the Cypher planner classifies
     /// `RETURN myAgg(x)` as a scalar UDF and fails to resolve it.
     aggregate_qnames: Vec<QName>,
+    /// What the staged registrations are, for [`Self::check_manifest`].
+    staged: StagedSummary,
+}
+
+/// A summary of the staged registrations, compared against the manifest's
+/// `provides`, `side_effects` and `determinism` by
+/// [`PluginRegistrar::check_manifest`].
+#[derive(Debug, Default)]
+struct StagedSummary {
+    scalar_fns: Vec<(SmolStr, datafusion::logical_expr::Volatility)>,
+    aggregate_fns: Vec<(SmolStr, datafusion::logical_expr::Volatility)>,
+    window_fns: Vec<(SmolStr, datafusion::logical_expr::Volatility)>,
+    procedures: Vec<(
+        SmolStr,
+        crate::traits::procedure::ProcedureMode,
+        crate::capability::SideEffects,
+    )>,
+    locy_aggregates: Vec<SmolStr>,
+    locy_predicates: Vec<SmolStr>,
+    algorithms: Vec<SmolStr>,
+    crdt_kinds: Vec<SmolStr>,
+    hooks: bool,
+    triggers: bool,
+    background_jobs: bool,
 }
 
 impl<'a> std::fmt::Debug for PluginRegistrar<'a> {
@@ -92,6 +115,7 @@ impl<'a> PluginRegistrar<'a> {
             registry,
             pending: Vec::new(),
             aggregate_qnames: Vec::new(),
+            staged: StagedSummary::default(),
         }
     }
 
@@ -155,6 +179,9 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::ScalarFn)?;
         self.validate_qname(&qname)?;
+        self.staged
+            .scalar_fns
+            .push((SmolStr::new(qname.local()), sig.volatility));
         self.pending.push(Box::new(NamedUniqueReg::<ScalarSurface> {
             q: qname,
             sig,
@@ -176,6 +203,9 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::AggregateFn)?;
         self.validate_qname(&qname)?;
+        self.staged
+            .aggregate_fns
+            .push((SmolStr::new(qname.local()), sig.volatility));
         self.aggregate_qnames.push(qname.clone());
         self.pending
             .push(Box::new(NamedUniqueReg::<AggregateSurface> {
@@ -199,6 +229,9 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::WindowFn)?;
         self.validate_qname(&qname)?;
+        self.staged
+            .window_fns
+            .push((SmolStr::new(qname.local()), sig.volatility));
         self.pending.push(Box::new(NamedUniqueReg::<WindowSurface> {
             q: qname,
             sig,
@@ -228,6 +261,9 @@ impl<'a> PluginRegistrar<'a> {
             ProcedureMode::Read => {}
         }
         self.validate_qname(&qname)?;
+        self.staged
+            .procedures
+            .push((SmolStr::new(qname.local()), sig.mode, sig.side_effects));
         self.pending
             .push(Box::new(VersionedReg::<ProcedureSurface> {
                 q: qname,
@@ -249,6 +285,9 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::LocyAggregate)?;
         self.validate_qname(&qname)?;
+        self.staged
+            .locy_aggregates
+            .push(SmolStr::new(qname.local()));
         self.pending
             .push(Box::new(NamedUniqueReg::<LocyAggregateSurface> {
                 q: qname,
@@ -271,6 +310,9 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::LocyPredicate)?;
         self.validate_qname(&qname)?;
+        self.staged
+            .locy_predicates
+            .push(SmolStr::new(qname.local()));
         self.pending
             .push(Box::new(NamedUniqueReg::<LocyPredicateSurface> {
                 q: qname,
@@ -302,38 +344,93 @@ impl<'a> PluginRegistrar<'a> {
         Ok(self)
     }
 
-    /// Register an optimizer rule.
+    /// Register a physical optimizer rule.
+    ///
+    /// The host runs every registered physical rule on each finished
+    /// physical plan (Cypher statements and sub-plans, Locy clause bodies,
+    /// PROFILE; EXPLAIN builds no physical plan), in ascending
+    /// [`OptimizerRuleProvider::precedence`], before deadline guards and
+    /// fetch pushdown. A rule that changes the plan's schema fails the query.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Operator`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Operator`]
+    /// is absent, and [`PluginError::SurfaceUnsupported`] for a provider whose
+    /// [`OptimizerRuleProvider::phase`] is not
+    /// [`OptimizerPhase::Physical`](crate::traits::operator::OptimizerPhase::Physical)
+    /// or whose [`OptimizerRuleProvider::physical_rule`] is `None`: uni plans
+    /// Cypher and Locy into its own logical plan, so a DataFusion logical
+    /// rule would never run.
     pub fn optimizer_rule(
         &mut self,
         r: Arc<dyn OptimizerRuleProvider>,
     ) -> Result<&mut Self, PluginError> {
+        use crate::traits::operator::OptimizerPhase;
         self.require(&Capability::Operator)?;
+        match r.phase() {
+            OptimizerPhase::Physical => {
+                if r.physical_rule().is_none() {
+                    return Err(self.unsupported(
+                        "optimizer rule",
+                        "a Physical-phase provider returned no physical_rule(); return \
+                         Some(rule) from OptimizerRuleProvider::physical_rule",
+                    ));
+                }
+            }
+            phase => {
+                return Err(self.unsupported(
+                    "optimizer rule",
+                    format!(
+                        "the provider's phase is {phase:?}; uni does not build DataFusion \
+                         logical plans for Cypher or Locy, so a logical OptimizerRule would \
+                         never run. Register a PhysicalOptimizerRule with \
+                         OptimizerPhase::Physical instead"
+                    ),
+                ));
+            }
+        }
         self.pending
             .push(Box::new(AppendReg::<OptimizerRuleSurface> { provider: r }));
         Ok(self)
     }
 
-    /// Register an index kind.
+    /// Build a [`PluginError::SurfaceUnsupported`] for this plugin.
+    fn unsupported(&self, surface: &'static str, reason: impl Into<String>) -> PluginError {
+        PluginError::SurfaceUnsupported {
+            plugin: self.plugin_id.to_string(),
+            surface,
+            reason: reason.into(),
+        }
+    }
+
+    /// Refused: index kinds are not consulted by the engine.
+    ///
+    /// No DDL path builds, probes or persists an index through an
+    /// [`IndexKindProvider`], so a registered kind would have no effect.
+    /// To serve a vector index through a plugin, register an
+    /// [`IndexHandle`](crate::traits::index::IndexHandle) with
+    /// [`PluginRegistry::register_index_handle`].
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Index`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Index`] is
+    /// absent, and otherwise always [`PluginError::SurfaceUnsupported`].
     pub fn index_kind(
         &mut self,
         kind: IndexKind,
-        p: Arc<dyn IndexKindProvider>,
+        _p: Arc<dyn IndexKindProvider>,
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Index)?;
-        self.pending
-            .push(Box::new(KeyedUniqueReg::<IndexKindSurface> {
-                key_override: Some(kind),
-                provider: p,
-            }));
-        Ok(self)
+        Err(self.unsupported(
+            "index kind",
+            format!(
+                "index kind `{}`: no DDL path builds or probes an index through an \
+                 IndexKindProvider, so the registration would have no effect; register an \
+                 IndexHandle with PluginRegistry::register_index_handle for an existing \
+                 vector index instead",
+                kind.0
+            ),
+        ))
     }
 
     /// Register a per-label plugin storage (M5h.2).
@@ -371,6 +468,7 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Algorithm)?;
         self.validate_qname(&qname)?;
+        self.staged.algorithms.push(SmolStr::new(qname.local()));
         // Slice-version negotiation (proposal §4.3 / D6): refuse at load time if
         // the algorithm declares a capability slice/version the host does not
         // implement, rather than trapping later on an unknown kernel op.
@@ -400,6 +498,7 @@ impl<'a> PluginRegistrar<'a> {
         p: Arc<dyn CrdtKindProvider>,
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Crdt)?;
+        self.staged.crdt_kinds.push(SmolStr::new(kind.0.as_str()));
         self.pending.push(Box::new(KeyedUniqueReg::<CrdtSurface> {
             key_override: Some(kind),
             provider: p,
@@ -414,27 +513,35 @@ impl<'a> PluginRegistrar<'a> {
     /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Hook`] is absent.
     pub fn hook(&mut self, h: Arc<dyn SessionHook>) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Hook)?;
+        self.staged.hooks = true;
         self.pending
             .push(Box::new(AppendReg::<HookSurface> { provider: h }));
         Ok(self)
     }
 
-    /// Register a logical type.
+    /// Refused: logical types are not consulted by the engine.
+    ///
+    /// No schema type, cast, literal or display path resolves a
+    /// [`LogicalTypeProvider`], so a registered type would have no effect.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Type`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Type`] is
+    /// absent, and otherwise always [`PluginError::SurfaceUnsupported`].
     pub fn logical_type(
         &mut self,
         t: Arc<dyn LogicalTypeProvider>,
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Type)?;
-        self.pending
-            .push(Box::new(KeyedUniqueReg::<LogicalTypeSurface> {
-                key_override: None,
-                provider: t,
-            }));
-        Ok(self)
+        Err(self.unsupported(
+            "logical type",
+            format!(
+                "logical type `{}`: no schema, cast, literal or display path resolves a \
+                 LogicalTypeProvider, so the registration would have no effect; store the \
+                 value in a native property type and convert it with a scalar function",
+                t.name()
+            ),
+        ))
     }
 
     /// Register an authentication provider.
@@ -468,24 +575,33 @@ impl<'a> PluginRegistrar<'a> {
     /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Trigger`] is absent.
     pub fn trigger(&mut self, t: Arc<dyn TriggerPlugin>) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Trigger)?;
+        self.staged.triggers = true;
         self.pending
             .push(Box::new(AppendReg::<TriggerSurface> { provider: t }));
         Ok(self)
     }
 
-    /// Register a collation.
+    /// Refused: collations are not consulted by the engine.
+    ///
+    /// No comparison, `ORDER BY` or index path asks for a collation (and
+    /// openCypher has no collation syntax), so a registered collation would
+    /// have no effect.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Collation`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Collation`]
+    /// is absent, and otherwise always [`PluginError::SurfaceUnsupported`].
     pub fn collation(&mut self, c: Arc<dyn CollationProvider>) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Collation)?;
-        self.pending
-            .push(Box::new(KeyedUniqueReg::<CollationSurface> {
-                key_override: None,
-                provider: c,
-            }));
-        Ok(self)
+        Err(self.unsupported(
+            "collation",
+            format!(
+                "collation `{}`: no comparison, ORDER BY or index path consults a \
+                 CollationProvider, so the registration would have no effect; sort on a \
+                 key computed by a scalar function instead",
+                c.name()
+            ),
+        ))
     }
 
     /// Register a CDC output sink.
@@ -545,9 +661,42 @@ impl<'a> PluginRegistrar<'a> {
         j: Arc<dyn BackgroundJobProvider>,
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::BackgroundJob { max_concurrent: 0 })?;
+        self.staged.background_jobs = true;
         self.pending
             .push(Box::new(AppendReg::<BackgroundJobSurface> { provider: j }));
         Ok(self)
+    }
+
+    /// Check the manifest's `provides`, `side_effects` and `determinism`
+    /// against the staged registrations.
+    ///
+    /// The host calls this after [`crate::Plugin::register`] and before
+    /// [`Self::commit_to_registry`]. The rules:
+    ///
+    /// - `side_effects = read-only` admits only `Read`-mode procedures whose
+    ///   own `side_effects` is read-only. `writes` admits procedures that
+    ///   write the graph but not ones declaring external I/O;
+    ///   `external-io` admits every procedure.
+    /// - `determinism = pure` admits only `Immutable` scalar, aggregate and
+    ///   window functions; `session-scoped` admits `Immutable` and `Stable`;
+    ///   `nondeterministic` admits every volatility.
+    /// - A non-empty `provides` must list exactly what was registered, per
+    ///   surface (function and procedure names by local name). Entries for
+    ///   surfaces no plugin can register (`storage_backends`, `connectors`,
+    ///   `index_kinds`, `logical_types`) are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::ManifestMismatch`] naming the first
+    /// disagreement.
+    pub fn check_manifest(&self, manifest: &crate::PluginManifest) -> Result<(), PluginError> {
+        check_side_effects(manifest.side_effects, &self.staged)
+            .and_then(|()| check_determinism(manifest.determinism, &self.staged))
+            .and_then(|()| check_provides(&manifest.provides, &self.staged))
+            .map_err(|message| PluginError::ManifestMismatch {
+                plugin: manifest.id.to_string(),
+                message,
+            })
     }
 
     /// Commit batched registrations to the registry.
@@ -562,5 +711,407 @@ impl<'a> PluginRegistrar<'a> {
     /// is already taken in the registry.
     pub fn commit_to_registry(self) -> Result<(), PluginError> {
         self.registry.apply_pending(&self.plugin_id, self.pending)
+    }
+}
+
+fn check_side_effects(
+    declared: crate::capability::SideEffects,
+    staged: &StagedSummary,
+) -> Result<(), String> {
+    use crate::capability::SideEffects;
+    use crate::traits::procedure::ProcedureMode;
+    for (local, mode, effects) in &staged.procedures {
+        let writes = !matches!(mode, ProcedureMode::Read) || *effects == SideEffects::Writes;
+        let external = *effects == SideEffects::ExternalIo;
+        let allowed = match declared {
+            SideEffects::ReadOnly => !writes && !external,
+            SideEffects::Writes => !external,
+            SideEffects::ExternalIo => true,
+        };
+        if !allowed {
+            return Err(format!(
+                "side_effects is {declared:?} but procedure `{local}` is {mode:?}-mode with \
+                 side_effects {effects:?}; declare side_effects = {} in the manifest",
+                if external { "external-io" } else { "writes" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_determinism(
+    declared: crate::capability::Determinism,
+    staged: &StagedSummary,
+) -> Result<(), String> {
+    use crate::capability::Determinism;
+    use datafusion::logical_expr::Volatility;
+    let admits = |v: Volatility| match declared {
+        Determinism::Pure => v == Volatility::Immutable,
+        Determinism::SessionScoped => v != Volatility::Volatile,
+        Determinism::Nondeterministic => true,
+    };
+    let fns = staged
+        .scalar_fns
+        .iter()
+        .map(|f| ("scalar function", f))
+        .chain(
+            staged
+                .aggregate_fns
+                .iter()
+                .map(|f| ("aggregate function", f)),
+        )
+        .chain(staged.window_fns.iter().map(|f| ("window function", f)));
+    for (what, (local, volatility)) in fns {
+        if !admits(*volatility) {
+            return Err(format!(
+                "determinism is {declared:?} but {what} `{local}` is {volatility:?}; declare \
+                 the manifest's determinism as that of its most volatile function"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_provides(
+    provides: &crate::manifest::ProvidedSurfaces,
+    staged: &StagedSummary,
+) -> Result<(), String> {
+    if *provides == crate::manifest::ProvidedSurfaces::default() {
+        return Ok(());
+    }
+    for (field, listed) in [
+        ("storage_backends", &provides.storage_backends),
+        ("connectors", &provides.connectors),
+        ("index_kinds", &provides.index_kinds),
+        ("logical_types", &provides.logical_types),
+    ] {
+        if let Some(first) = listed.first() {
+            return Err(format!(
+                "provides.{field} lists `{first}`, but no plugin can register that surface; \
+                 remove the entry"
+            ));
+        }
+    }
+    fn names<T>(v: &[(SmolStr, T)]) -> Vec<SmolStr> {
+        v.iter().map(|(n, _)| n.clone()).collect()
+    }
+    let procs: Vec<SmolStr> = staged
+        .procedures
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .collect();
+    let lists: [(&str, &Vec<SmolStr>, Vec<SmolStr>); 8] = [
+        (
+            "scalar_fns",
+            &provides.scalar_fns,
+            names(&staged.scalar_fns),
+        ),
+        (
+            "aggregate_fns",
+            &provides.aggregate_fns,
+            names(&staged.aggregate_fns),
+        ),
+        (
+            "window_fns",
+            &provides.window_fns,
+            names(&staged.window_fns),
+        ),
+        ("procedures", &provides.procedures, procs),
+        (
+            "locy_aggregates",
+            &provides.locy_aggregates,
+            staged.locy_aggregates.clone(),
+        ),
+        (
+            "locy_predicates",
+            &provides.locy_predicates,
+            staged.locy_predicates.clone(),
+        ),
+        (
+            "algorithms",
+            &provides.algorithms,
+            staged.algorithms.clone(),
+        ),
+        (
+            "crdt_kinds",
+            &provides.crdt_kinds,
+            staged.crdt_kinds.clone(),
+        ),
+    ];
+    for (field, listed, registered) in lists {
+        if let Some(missing) = registered.iter().find(|r| !listed.contains(r)) {
+            return Err(format!(
+                "`{missing}` is registered but not listed in provides.{field}; list it, or \
+                 leave provides empty"
+            ));
+        }
+        if let Some(extra) = listed.iter().find(|l| !registered.contains(l)) {
+            return Err(format!(
+                "provides.{field} lists `{extra}`, which register() did not register"
+            ));
+        }
+    }
+    for (field, listed, registered) in [
+        ("hooks", provides.hooks, staged.hooks),
+        ("triggers", provides.triggers, staged.triggers),
+        (
+            "background_jobs",
+            provides.background_jobs,
+            staged.background_jobs,
+        ),
+    ] {
+        if listed != registered {
+            return Err(format!(
+                "provides.{field} is {listed} but register() {} one",
+                if registered {
+                    "registered"
+                } else {
+                    "did not register"
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use datafusion::logical_expr::Volatility;
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+
+    use super::*;
+    use crate::capability::{Determinism, Scope, SideEffects};
+    use crate::manifest::{AbiRange, PluginManifest, ProvidedSurfaces};
+    use crate::traits::operator::OptimizerPhase;
+    use crate::traits::scalar::{ArgType, NullHandling};
+
+    struct Phased(OptimizerPhase, bool);
+
+    #[derive(Debug)]
+    struct Keep;
+
+    impl PhysicalOptimizerRule for Keep {
+        fn optimize(
+            &self,
+            plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            _c: &datafusion::common::config::ConfigOptions,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            Ok(plan)
+        }
+        fn name(&self) -> &str {
+            "keep"
+        }
+        fn schema_check(&self) -> bool {
+            true
+        }
+    }
+
+    impl OptimizerRuleProvider for Phased {
+        fn physical_rule(&self) -> Option<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+            self.1.then(|| Arc::new(Keep) as _)
+        }
+        fn phase(&self) -> OptimizerPhase {
+            self.0
+        }
+    }
+
+    fn caps(c: Capability) -> CapabilitySet {
+        CapabilitySet::from_iter_of([c])
+    }
+
+    fn is_unsupported(e: PluginError) -> bool {
+        matches!(e, PluginError::SurfaceUnsupported { .. })
+    }
+
+    #[test]
+    fn optimizer_rule_refuses_logical_and_both_phases() {
+        let reg = PluginRegistry::default();
+        let c = caps(Capability::Operator);
+        let mut r = PluginRegistrar::new(PluginId::new("t"), &c, &reg);
+        for (phase, has_physical) in [
+            (OptimizerPhase::Logical, false),
+            (OptimizerPhase::Both, true),
+            (OptimizerPhase::Physical, false),
+        ] {
+            let err = r
+                .optimizer_rule(Arc::new(Phased(phase, has_physical)))
+                .expect_err("refused");
+            assert!(is_unsupported(err), "{phase:?}");
+        }
+        r.optimizer_rule(Arc::new(Phased(OptimizerPhase::Physical, true)))
+            .expect("a physical rule is accepted");
+        r.commit_to_registry().expect("commit");
+        assert_eq!(reg.optimizer_rules().len(), 1);
+    }
+
+    #[test]
+    fn unconsulted_surfaces_are_refused() {
+        #[derive(Debug)]
+        struct Coll;
+        impl CollationProvider for Coll {
+            fn name(&self) -> &str {
+                "c"
+            }
+            fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+                a.cmp(b)
+            }
+        }
+        let reg = PluginRegistry::default();
+        let c = caps(Capability::Collation);
+        let mut r = PluginRegistrar::new(PluginId::new("t"), &c, &reg);
+        let err = r.collation(Arc::new(Coll)).expect_err("refused");
+        assert!(err.to_string().contains("collation `c`"), "{err}");
+        assert!(is_unsupported(err));
+        // The capability gate still answers first.
+        let none = CapabilitySet::new();
+        let mut r = PluginRegistrar::new(PluginId::new("t"), &none, &reg);
+        assert!(matches!(
+            r.collation(Arc::new(Coll)),
+            Err(PluginError::CapabilityRequired(_))
+        ));
+    }
+
+    fn manifest() -> PluginManifest {
+        PluginManifest {
+            id: PluginId::new("t"),
+            version: "1.0.0".parse().expect("version"),
+            abi: AbiRange::parse("^1").expect("abi"),
+            depends_on: vec![],
+            capabilities: CapabilitySet::new(),
+            determinism: Determinism::Pure,
+            side_effects: SideEffects::ReadOnly,
+            scope: Scope::Instance,
+            hash: None,
+            signature: None,
+            provides: ProvidedSurfaces::default(),
+            docs: String::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn staged_scalar(volatility: Volatility) -> StagedSummary {
+        StagedSummary {
+            scalar_fns: vec![(SmolStr::new("f"), volatility)],
+            ..StagedSummary::default()
+        }
+    }
+
+    #[test]
+    fn determinism_bounds_function_volatility() {
+        assert!(
+            check_determinism(Determinism::Pure, &staged_scalar(Volatility::Immutable)).is_ok()
+        );
+        assert!(check_determinism(Determinism::Pure, &staged_scalar(Volatility::Stable)).is_err());
+        assert!(
+            check_determinism(
+                Determinism::SessionScoped,
+                &staged_scalar(Volatility::Stable)
+            )
+            .is_ok()
+        );
+        assert!(
+            check_determinism(
+                Determinism::SessionScoped,
+                &staged_scalar(Volatility::Volatile)
+            )
+            .is_err()
+        );
+        assert!(
+            check_determinism(
+                Determinism::Nondeterministic,
+                &staged_scalar(Volatility::Volatile)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn side_effects_bound_procedures() {
+        use crate::traits::procedure::ProcedureMode;
+        let staged = |mode, fx| StagedSummary {
+            procedures: vec![(SmolStr::new("p"), mode, fx)],
+            ..StagedSummary::default()
+        };
+        let read = staged(ProcedureMode::Read, SideEffects::ReadOnly);
+        let write = staged(ProcedureMode::Write, SideEffects::ReadOnly);
+        let io = staged(ProcedureMode::Read, SideEffects::ExternalIo);
+        assert!(check_side_effects(SideEffects::ReadOnly, &read).is_ok());
+        let msg = check_side_effects(SideEffects::ReadOnly, &write).expect_err("write");
+        assert!(msg.contains("`p`") && msg.contains("writes"), "{msg}");
+        assert!(check_side_effects(SideEffects::ReadOnly, &io).is_err());
+        assert!(check_side_effects(SideEffects::Writes, &write).is_ok());
+        assert!(check_side_effects(SideEffects::Writes, &io).is_err());
+        assert!(check_side_effects(SideEffects::ExternalIo, &write).is_ok());
+    }
+
+    #[test]
+    fn provides_must_match_registrations() {
+        let staged = staged_scalar(Volatility::Immutable);
+        let mut p = ProvidedSurfaces::default();
+        assert!(
+            check_provides(&p, &staged).is_ok(),
+            "empty provides is not checked"
+        );
+        p.scalar_fns = vec![SmolStr::new("f")];
+        assert!(check_provides(&p, &staged).is_ok());
+        p.scalar_fns.push(SmolStr::new("g"));
+        let msg = check_provides(&p, &staged).expect_err("extra entry");
+        assert!(msg.contains("`g`"), "{msg}");
+        p.scalar_fns = vec![SmolStr::new("other")];
+        assert!(check_provides(&p, &staged).is_err(), "missing entry");
+        let mut p = ProvidedSurfaces {
+            scalar_fns: vec![SmolStr::new("f")],
+            ..ProvidedSurfaces::default()
+        };
+        p.hooks = true;
+        assert!(
+            check_provides(&p, &staged).is_err(),
+            "hooks flag without a hook"
+        );
+        let p = ProvidedSurfaces {
+            scalar_fns: vec![SmolStr::new("f")],
+            index_kinds: vec![SmolStr::new("ivf")],
+            ..ProvidedSurfaces::default()
+        };
+        assert!(
+            check_provides(&p, &staged).is_err(),
+            "unregistrable surface"
+        );
+    }
+
+    #[test]
+    fn check_manifest_reads_the_staged_registrations() {
+        struct F;
+        impl crate::traits::scalar::ScalarPluginFn for F {
+            fn signature(&self) -> &FnSignature {
+                unreachable!("not invoked")
+            }
+            fn invoke(
+                &self,
+                _a: &[datafusion::logical_expr::ColumnarValue],
+                _r: usize,
+            ) -> Result<datafusion::logical_expr::ColumnarValue, crate::FnError> {
+                unreachable!("not invoked")
+            }
+        }
+        let reg = PluginRegistry::default();
+        let c = caps(Capability::ScalarFn);
+        let mut r = PluginRegistrar::new(PluginId::new("t"), &c, &reg);
+        let sig = FnSignature {
+            args: vec![],
+            returns: ArgType::Primitive(arrow_schema::DataType::Int64),
+            volatility: Volatility::Volatile,
+            null_handling: NullHandling::PropagateNulls,
+        };
+        r.scalar_fn(QName::new("t", "rand"), sig, Arc::new(F))
+            .expect("staged");
+        let err = r.check_manifest(&manifest()).expect_err("pure manifest");
+        assert!(matches!(err, PluginError::ManifestMismatch { .. }), "{err}");
+        let mut m = manifest();
+        m.determinism = Determinism::Nondeterministic;
+        r.check_manifest(&m)
+            .expect("nondeterministic admits volatile");
     }
 }

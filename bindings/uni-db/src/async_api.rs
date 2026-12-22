@@ -327,6 +327,32 @@ impl AsyncDatabase {
         })
     }
 
+    /// Async counterpart of the sync [`Uni.plugins`]: the installed plugins,
+    /// in install order, as `(plugin_id, generation, state)` tuples.
+    fn plugins<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(crate::core::plugins_core(&inner))
+        })
+    }
+
+    /// Async counterpart of the sync [`Uni.remove_plugin`]: unload the
+    /// installed plugin `plugin_id`.
+    fn remove_plugin<'py>(
+        &self,
+        py: Python<'py>,
+        plugin_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // The drain wait may block; keep it off the runtime's workers.
+            tokio::task::spawn_blocking(move || crate::core::remove_plugin_core(&inner, &plugin_id))
+                .await
+                .map_err(|e| crate::exceptions::UniInternalError::new_err(e.to_string()))?
+                .map_err(crate::exceptions::uni_error_to_pyerr)
+        })
+    }
+
     // ========================================================================
     // Context Manager
     // ========================================================================

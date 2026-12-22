@@ -156,6 +156,12 @@ pub struct UniInner {
     /// the underlying `plugin_registry` is shared too — reloading a
     /// plugin on any session must be observable to siblings.
     pub(crate) plugins: Arc<parking_lot::RwLock<HashMap<uni_plugin::PluginId, UniPluginEntry>>>,
+    /// Install serialization, install order and the built-ins' teardown
+    /// list; shared with derived views like `plugins`.
+    pub(crate) plugin_admin: Arc<plugins::PluginAdmin>,
+    /// Whether this inner owns the plugins: the primary database does, and
+    /// shuts them down at teardown; a fork or snapshot view does not.
+    pub(crate) owns_plugins: bool,
     /// In-memory deferral queue for `TriggerOutcome::Defer` (M11 v1).
     /// Persistent backing is `TODO(M11-persist)`. The background tick
     /// task spawned in `Uni::build` drives this queue; the trigger
@@ -598,6 +604,8 @@ impl UniInner {
             procedure_registry: self.procedure_registry.clone(),
             plugin_registry: self.plugin_registry.clone(),
             plugins: self.plugins.clone(),
+            plugin_admin: Arc::clone(&self.plugin_admin),
+            owns_plugins: false,
             defer_queue: self.defer_queue.clone(),
             ec_queue: self.ec_queue.clone(),
             scheduler_host: Arc::clone(&self.scheduler_host),
@@ -1738,6 +1746,10 @@ impl Uni {
             .await
             .map_err(UniError::Internal);
 
+        // Background work that may call plugin code has stopped: shut the
+        // plugins down, newest first (idempotent; `Drop` finds none left).
+        self.inner.shutdown_plugins();
+
         // Every task has stopped (or failed to): give the store up for the
         // next writer either way. Keeping the lease would only block the
         // same-host reopen that replays the WAL, and it expires anyway.
@@ -2135,6 +2147,9 @@ impl Drop for UniInner {
         // derived from this one (a nested fork) are left alone, and the tasks
         // stay tracked by the root handle, whose shutdown still waits for them.
         self.shutdown_handle.release();
+        // The last handle to the primary database is gone: shut its plugins
+        // down (a no-op after `Uni::shutdown`, and on a fork or snapshot view).
+        self.shutdown_plugins();
         // Releasing the `Arc` is the whole teardown: `ScratchDir::drop` removes
         // the directory once no background task still holds a claim.
         drop(self._temp_dir.take());
@@ -2607,10 +2622,12 @@ impl UniBuilder {
         // sidecar root — for those, persistence falls back to
         // `NullPersistence`.
         let persistence_data_path: Option<std::path::PathBuf> = wal_fs_root.clone();
-        let custom_persistence_sink =
+        let builtin_install =
             register_builtin_plugins(&plugin_registry, persistence_data_path.as_deref()).expect(
                 "BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry",
             );
+        let custom_persistence_sink = builtin_install.cypher_sink;
+        let builtin_plugins = builtin_install.plugins;
 
         // Load and recompile persisted Locy rules (catalog/locy_rules.json).
         // A missing file yields an empty registry; a rule that no longer
@@ -3727,6 +3744,8 @@ impl UniBuilder {
                 procedure_registry,
                 plugin_registry,
                 plugins: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                plugin_admin: Arc::new(plugins::PluginAdmin::new(builtin_plugins)),
+                owns_plugins: true,
                 defer_queue,
                 ec_queue,
                 scheduler_host: Arc::clone(&scheduler_host),

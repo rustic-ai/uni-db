@@ -99,8 +99,19 @@ impl Uni {
     pub fn session_template(&self) -> SessionTemplateBuilder;
     pub fn session_with_credentials(&self, creds: uni_plugin::traits::connector::Credentials) -> Result<Session>; // via registered auth providers
 
-    // Plugins
+    // Plugins. add_plugin: trust -> ABI (HOST_ABI_MAJORS) -> scope must be instance ->
+    // id not installed -> non-optional depends_on installed -> register() staged ->
+    // manifest side_effects/determinism/provides checked -> init() -> atomic commit.
+    // Refusals: UniError::PluginRefused { plugin, reason: PluginRefusal, message }.
+    // shutdown() runs once per successful init(): remove_plugin, reload (old instance),
+    // failed commit, and database teardown (reverse install order).
     pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()>;
+    pub fn plugins(&self) -> Vec<(PluginId, PluginHandle, LifecycleState)>; // also guest-loaded plugins
+    pub fn plugin(&self, id: &PluginId) -> Option<PluginHandle>;
+    pub fn remove_plugin(&self, handle: &PluginHandle) -> Result<()>;       // InUse if a dependent needs it
+    pub fn reload<P: uni_plugin::Plugin>(&self, handle: &PluginHandle, new: P) -> Result<PluginHandle>; // refusal keeps the old one
+    // Optimizer rules: physical only. Index kinds, collations, logical types: refused (SurfaceUnsupported).
+    // Labels served by label_storage are read-only through Cypher/bulk (writes -> InvalidArgument).
 
     // Schema DDL
     pub fn schema(&self) -> SchemaBuilder<'_>;
@@ -181,6 +192,8 @@ impl Session {
 
     // Hooks: add_hook / remove_hook / list_hooks / clear_hooks are deprecated.
     // Install hooks with db.add_plugin(BuiltinHookPlugin::new(name, Arc::new(hook))).
+    // on_execute_start runs once per statement right before execution (not EXPLAIN);
+    // on_abort runs once when a tx ends uncommitted; on_analyze / on_plan are never called.
 
     // Commit notifications
     pub fn watch(&self) -> CommitStream;           // all commits

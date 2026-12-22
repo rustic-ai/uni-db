@@ -2471,6 +2471,16 @@ class Uni:
     def load_python_plugin(
         self, module_src: str, module_name: str, grants: list[str] | None = None
     ) -> dict[str, Any]: ...
+    def plugins(self) -> list[tuple[str, int, str]]:
+        """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
+        ...
+    def remove_plugin(self, plugin_id: str) -> None:
+        """Unload the installed plugin ``plugin_id``.
+
+        Raises ``UniPluginError`` (reason ``not_installed``) for an unknown id and
+        ``UniPluginInUseError`` while another installed plugin depends on it.
+        """
+        ...
 
 class AsyncUniBuilder:
     """Async builder for creating and configuring an AsyncUni instance."""
@@ -2554,6 +2564,12 @@ class AsyncUni:
     async def load_wasm_extism(
         self, wasm_bytes: bytes, grants: list[str] | None = None
     ) -> dict[str, Any]: ...
+    async def plugins(self) -> list[tuple[str, int, str]]:
+        """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
+        ...
+    async def remove_plugin(self, plugin_id: str) -> None:
+        """Unload the installed plugin ``plugin_id``."""
+        ...
 
     # Schema DDL & Inspection
     def schema(self) -> AsyncSchemaBuilder: ...
@@ -3516,3 +3532,27 @@ class UniBulkCommitOutcomeUnknownError(UniError):
 
     load_id: str
     reason: str
+
+class UniPluginError(UniError):
+    """A plugin install, reload or removal was refused.
+
+    ``reason`` is one of ``already_installed``, ``not_installed``,
+    ``abi_unsupported``, ``scope_unsupported``, ``dependency_missing``,
+    ``in_use``, ``init_failed``, ``surface_unsupported``, ``manifest_mismatch``,
+    ``guest_reload``.
+    """
+
+    plugin: str
+    reason: str
+
+class UniPluginInitError(UniPluginError):
+    """A plugin's ``init()`` failed; nothing of it was installed."""
+
+class UniPluginInUseError(UniPluginError):
+    """Another installed plugin depends on this one; remove the dependents first."""
+
+class UniPluginDependencyError(UniPluginError):
+    """A non-optional ``depends_on`` entry is not installed at a satisfying version."""
+
+class UniPluginAbiError(UniPluginError):
+    """The manifest's ``abi`` range matches no ABI the host supports."""

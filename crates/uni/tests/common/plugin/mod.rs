@@ -1,9 +1,13 @@
+pub mod optimizer_rule_dispatch;
 pub mod plugin_custom_declare;
 pub mod plugin_index_handle_dispatch;
+pub mod plugin_label_storage_writes;
+pub mod plugin_lifecycle;
 pub mod plugin_mid_pattern_virtual;
 pub mod plugin_native_label_storage;
 pub mod plugin_procedure_dispatch_test;
 pub mod plugin_replacement_scan_dispatch;
 pub mod plugin_storage_catalog;
+pub mod plugin_surface_refusals;
 pub mod plugin_virtual_label_dispatch;
 pub mod window_fn_dispatch;

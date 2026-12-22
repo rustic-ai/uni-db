@@ -239,8 +239,12 @@ cargo run --release
       across cores. Sub-interpreter / free-threaded parallelism is deferred.
     - **Scope depends on the entry point.** The Python session methods register
       **session-scoped**; `Uni.load_python_plugin` / `AsyncUni.load_python_plugin`
-      and the Rust `Uni::load_python_plugin` register on the instance registry
-      (drop with `Uni::remove_plugin` for instance semantics).
+      and the Rust `Uni::load_python_plugin` register on the instance registry:
+      `Uni.plugins()` lists them and `Uni.remove_plugin(plugin_id)` unloads them
+      (Rust: `Uni::plugins()`, `Uni::remove_plugin`). Loading an id that is
+      already installed is refused (`UniPluginError`, reason
+      `already_installed`). Rust code can load a Python plugin for one session
+      with `Session::add_python_plugin`.
 
 ## See also
 

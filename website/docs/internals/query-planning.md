@@ -425,17 +425,32 @@ Limit(10)
     a removed design, they were invented. They are deleted here rather than
     reworded, because an absent chapter is more useful than a fictional one.
 
-Uni does not implement its own cost-based optimizer. The Cypher front-end lowers
-a validated logical plan, and **optimization and physical planning are delegated
-to DataFusion**:
+Uni does not implement a cost-based optimizer, and it does not run DataFusion's
+optimizer either. The Cypher and Locy front-ends lower into Uni's own logical
+plan, and Uni builds the DataFusion physical `ExecutionPlan` tree itself:
 
 - `crates/uni-query/src/query/planner.rs` builds the logical plan from the AST
   and applies Uni-specific rewrites (for example fork-local index fusion, see
   `rewrite_for_fork_fusion`).
-- `crates/uni-query/src/query/df_planner.rs` provides `HybridPhysicalPlanner`,
-  which converts that plan into a DataFusion `ExecutionPlan`.
-- DataFusion then owns predicate/projection pushdown, join ordering, statistics
-  and cost estimation, using its own optimizer rule set.
+- `crates/uni-query/src/query/df_planner.rs` provides `HybridPhysicalPlanner`.
+  It runs two logical pre-passes — `decorrelate`
+  (`crates/uni-query/src/query/decorrelate.rs`, correlated subqueries planned as
+  joins) and `merge_unwind_in_filters` — then constructs the physical operator
+  tree by hand (scans, joins, filters, projections, sorts, and the graph
+  operators). Predicate pushdown into scans and join selection are decisions
+  this planner makes as it builds the tree.
+- `HybridPhysicalPlanner::finish_physical` then rewrites every finished physical
+  plan (the statement plan and each execution-time sub-plan: correlated
+  subquery bodies, Locy clause bodies; PROFILE too. EXPLAIN shows the logical
+  plan and builds no physical plan, so it does not run them): first the physical
+  optimizer rules registered by plugins, in ascending precedence; then deadline
+  guards (`deadline_guard::insert_deadline_guards`,
+  `crates/uni-query/src/query/df_graph/deadline_guard.rs`); then fetch pushdown
+  into sorts (`df_graph::fetch_pushdown`,
+  `crates/uni-query/src/query/df_graph/fetch_pushdown.rs`).
+- No DataFusion logical or physical optimizer pass runs (`create_physical_plan`
+  and `SessionState::optimize` are never called). DataFusion's physical planner
+  is used only to compile expressions (`create_physical_expr`).
 
 Uni-specific physical operators exist only where DataFusion has no equivalent —
 graph expansion, vector/FTS retrieval, and the Locy fixpoint runtime. Those live

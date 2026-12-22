@@ -90,16 +90,46 @@ impl PluginHandle {
     }
 }
 
+/// The plugin ABI majors a native host accepts.
+///
+/// `Uni::add_plugin` refuses a manifest whose [`crate::AbiRange`] matches none
+/// of these. The guest loaders keep their own lists (the WASM and Extism ABIs
+/// version separately).
+pub const HOST_ABI_MAJORS: &[u64] = &[1];
+
 /// Init-time context provided to [`Plugin::init`].
 ///
-/// Currently carries the effective capability set; future fields may add
-/// host-version information, configured workspace paths, etc.
+/// Built by the host for each `init` call. It deliberately carries no
+/// database handle: `init` runs before the plugin's registrations are
+/// visible, so it must not run queries.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PluginInitContext<'a> {
-    /// The capability set after intersecting manifest-requested with
-    /// host-granted.
+    /// The capability set the plugin's registrations were gated against.
     pub effective_caps: &'a crate::CapabilitySet,
+    /// The id of the plugin being initialized.
+    pub plugin_id: &'a PluginId,
+    /// The plugin ABI major the host matched the manifest's `abi` range to.
+    pub host_abi_major: u64,
+}
+
+impl<'a> PluginInitContext<'a> {
+    /// Build an init context.
+    ///
+    /// Called by the host loader; plugin authors receive one in
+    /// [`Plugin::init`] and never construct it.
+    #[must_use]
+    pub fn new(
+        effective_caps: &'a crate::CapabilitySet,
+        plugin_id: &'a PluginId,
+        host_abi_major: u64,
+    ) -> Self {
+        Self {
+            effective_caps,
+            plugin_id,
+            host_abi_major,
+        }
+    }
 }
 
 /// Marker trait for plugin-side extension state.
@@ -144,37 +174,49 @@ pub trait Plugin: Send + Sync + 'static {
 
     /// Register extension points with the host.
     ///
-    /// Called exactly once at load time, after capability negotiation. The
-    /// plugin uses the registrar's typed builder methods to claim qualified
-    /// names for each kind of extension.
+    /// Called once per install, after the host has checked the manifest
+    /// (ABI, scope, duplicate id, dependencies). The plugin uses the
+    /// registrar's typed builder methods to claim qualified names for each
+    /// kind of extension. Registrations are staged: nothing is visible
+    /// until [`Plugin::init`] has succeeded and the host commits them.
     ///
     /// # Errors
     ///
     /// Returns [`PluginError::DuplicateRegistration`] if two registrations
-    /// claim the same `QName`, or [`PluginError::CapabilityRequired`] if a
-    /// registration requires a capability not in the effective set.
+    /// claim the same `QName`, [`PluginError::CapabilityRequired`] if a
+    /// registration requires a capability not in the effective set, or
+    /// [`PluginError::SurfaceUnsupported`] for a surface the host refuses.
     fn register(&self, r: &mut PluginRegistrar<'_>) -> Result<(), PluginError>;
 
     /// Optional initialization callback.
     ///
-    /// Called once after registration, in dependency order over the
-    /// manifest's `depends_on` list. The default no-op is sufficient for
-    /// plugins that don't need init-time setup.
+    /// Called exactly once per install (and once for the new instance of a
+    /// `Uni::reload`), after [`Plugin::register`] has staged the plugin's
+    /// registrations and before any of them is committed. Every
+    /// non-optional `depends_on` entry is already installed and
+    /// initialized, so dependencies initialize before their dependents.
+    /// The default does nothing.
     ///
     /// # Errors
     ///
-    /// Plugins that fail initialization should return a [`PluginError`];
-    /// the host will then unregister this plugin's registrations and
-    /// propagate the error to the caller of `Uni::add_plugin`.
+    /// A plugin that fails initialization returns a [`PluginError`]; the
+    /// host then commits nothing, installs nothing, and returns the error
+    /// to the caller of `Uni::add_plugin` (or `Uni::reload`, which keeps
+    /// the old instance). [`Plugin::shutdown`] is not called for a failed
+    /// `init`.
     fn init(&self, _cx: &PluginInitContext<'_>) -> Result<(), PluginError> {
         Ok(())
     }
 
     /// Optional shutdown callback.
     ///
-    /// Called once at instance teardown, in reverse dependency order. The
-    /// default does nothing; plugins holding external resources (open
-    /// files, network connections) override this for graceful cleanup.
+    /// Called exactly once for every successful [`Plugin::init`]: at
+    /// `Uni::remove_plugin`, at `Uni::reload` (on the old instance), when
+    /// the commit that follows `init` fails, or at database teardown
+    /// (`Uni::shutdown`, or when the last handle to the primary database
+    /// is dropped), in reverse install order. A panic here is contained
+    /// and logged. The default does nothing; plugins holding external
+    /// resources (open files, network connections) override this.
     fn shutdown(&self) {}
 }
 

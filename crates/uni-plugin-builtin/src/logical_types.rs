@@ -4,28 +4,16 @@
 //! placeholder extension types so plugins building against these
 //! identifiers find them at load time. Full GIS integration arrives in
 //! a follow-up commit.
-
-use std::sync::Arc;
+//!
+//! Not registered with the plugin registry: no schema, cast, literal or
+//! display path resolves a logical type, so the registrar refuses them. The
+//! types stay public for direct use.
 
 use arrow_schema::DataType;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
+use uni_plugin::FnError;
 use uni_plugin::traits::types::LogicalTypeProvider;
-use uni_plugin::{FnError, PluginError, PluginRegistrar};
-
-/// Register built-in logical types.
-///
-/// # Errors
-///
-/// Returns [`PluginError`] on duplicate registration.
-pub fn register_into(r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
-    r.logical_type(Arc::new(UriLogicalType))?;
-    r.logical_type(Arc::new(GeoPointLogicalType))?;
-    r.logical_type(Arc::new(EmailLogicalType))?;
-    r.logical_type(Arc::new(Ipv4LogicalType))?;
-    r.logical_type(Arc::new(Ipv6LogicalType))?;
-    Ok(())
-}
 
 /// Shared `to_display` body for the Utf8-backed logical types.
 ///

@@ -1,14 +1,14 @@
 # Plugin Concepts
 
-Uni's extensibility is a single registry-backed plugin framework. Whether you are adding a scalar function, a custom aggregate, a Locy aggregate, a procedure, a label-storage provider, an index kind, a CRDT, or an auth provider, the path is the same: you implement one of the framework's *surface traits*, describe your extension with a `PluginManifest`, register it through a `PluginRegistrar`, and the engine resolves it at call time from a shared `PluginRegistry`.
+Uni's extensibility is a single registry-backed plugin framework. Whether you are adding a scalar function, a custom aggregate, a Locy aggregate, a procedure, a label-storage provider, a physical optimizer rule, a CRDT, or an auth provider, the path is the same: you implement one of the framework's *surface traits*, describe your extension with a `PluginManifest`, register it through a `PluginRegistrar`, and the engine resolves it at call time from a shared `PluginRegistry`.
 
 The whole model fits in two axes and one lifecycle:
 
-- **Surfaces** — *what* you extend. There are 22 extension surfaces (scalar functions, aggregates, index kinds, label storage, triggers, …), each gated by a capability. Picking a surface means picking which trait you implement.
+- **Surfaces** — *what* you extend. There are 22 extension surfaces (scalar functions, aggregates, label storage, triggers, …), each gated by a capability; three of them (index kind, collation, logical type) are refused at registration. Picking a surface means picking which trait you implement.
 - **Loaders** — *how* you author and sandbox the code. The same surface can be authored in native Rust, in WebAssembly (Component Model or Extism), in Rhai, or in Python via PyO3. The loader decides the language, the boundary, and the sandbox — not what the extension does.
 - **Declare → register → resolve** — the lifecycle every plugin follows regardless of surface or loader. A manifest *declares* identity, surfaces, and capabilities; a registrar *registers* the surfaces (gated by trust); the planner and executor *resolve* them by name at query time.
 
-Built-in functionality is dogfooded through this exact path — the CRDTs, collations and logical types are ordinary registrations, and Locy's `MNOR`/`MPROD` aggregates are ordinary `LocyAggregate` registrations. If the framework can't express a built-in, the framework is wrong.
+Built-in functionality goes through this exact path — the CRDTs are ordinary `CrdtKindProvider` registrations, and Locy's `MNOR`/`MPROD` aggregates are ordinary `LocyAggregate` registrations. If the framework can't express a built-in, the framework is wrong.
 
 This page is the mental model. For hands-on authoring see [Authoring](authoring.md); for loader specifics see [Loaders](loaders/index.md); for the security boundary see [Trust & Capabilities](trust-and-capabilities.md).
 
@@ -27,13 +27,13 @@ A **surface** is a single extension point — one trait in `crates/uni-plugin/sr
 | | Locy aggregate | `LocyAggregate` + `LocyAggState` | **10** (see below) |
 | | Locy predicate | `LocyPredicate` | — |
 | | Locy generator | `LocyGenerator` | — |
-| | Optimizer rule | `OptimizerRuleProvider` | pushdown negotiation |
-| | Index kind | `IndexKindProvider` | reference exact-KNN vector provider (a conformance fixture; the production vector index is native, not a registration) |
+| | Optimizer rule (physical only) | `OptimizerRuleProvider` | — |
+| | Index kind | `IndexKindProvider` | — (refused at registration; serve a plugin vector index as an `IndexHandle` via `PluginRegistry::register_index_handle`) |
 | **Engine** | Label storage | `Storage` | — (`MemoryStorage` reference implementation for the conformance suite; Lance storage is native, not a registration) |
 | | Algorithm | `AlgorithmProvider` + `AlgorithmHost` | 44 qnames: the 37 `uni-algo` algorithms plus 7 providers (`algo.reachability`, `algo.pagerank`, `algo.sssp`, `path.expand`, `algo.gcpagerank`, `algo.gcwalks`, `algo.gcoverlap`); `algo.pageRank` and `algo.pagerank` both compute PageRank |
 | | CRDT kind | `CrdtKindProvider` + `CrdtState` | 5 (LWW / OR-Set / G-Counter / MV-Register / RGA) |
-| | Logical type | `LogicalTypeProvider` | 5 (uri / geo.point / email / ipv4 / ipv6) |
-| | Collation | `CollationProvider` | 5 (ascii ×2, unicode ×2, natural) |
+| | Logical type | `LogicalTypeProvider` | — (refused at registration) |
+| | Collation | `CollationProvider` | — (refused at registration) |
 | **Lifecycle / integration** | Session hook | `SessionHook` | phased + legacy bridge |
 | | Trigger | `TriggerPlugin` | 1 reference (`LabelAuditTrigger` on `_AuditMe`, async) |
 | | Background job | `BackgroundJobProvider` + `JobHost` | ttl_sweep / compaction / statistics_refresh |
@@ -46,13 +46,19 @@ A **surface** is a single extension point — one trait in `crates/uni-plugin/sr
 The authoritative count is the **22** registrable surfaces asserted in
 `uni_plugin::surfaces` (`assert_eq!(kinds.len(), 22)`). `OperatorProvider`,
 `StorageBackend`, `PregelProgramProvider` and `Connector` were removed in 3.0.
+`PluginRegistrar::index_kind`, `::collation` and `::logical_type` always fail with
+`SurfaceUnsupported` (after the capability check), because no DDL, comparison, sort,
+cast or schema path consults them; the built-in collation, logical-type and exact-KNN
+types stay exported for direct use. `optimizer_rule` accepts only physical rules: uni
+builds the physical plan itself and runs no DataFusion optimizer pass, so a logical
+rule would never apply (see [Authoring native plugins](authoring-rust.md#surfaces-traits-and-registrar-methods)).
 Registering a surface requires holding its capability. Capabilities are a
 separate, larger enum: `uni_plugin::Capability` has 26 extension-surface variants
 (for example `Procedure` is split into `Procedure`, `ProcedureWrites`,
 `ProcedureSchema` and `ProcedureDbms`, and `GraphCompute` gates the kernels guest
 algorithms drive) plus host-import and quota variants. (Neural predicates register through the `LocyPredicate` surface; rerankers are *not* a plugin surface — they are a separate subsystem.)
 
-**Rust-only vs. loader-portable.** Only the native Rust loader can author all 22 surfaces today. The sandboxed and scripted loaders (WASM Component Model, Extism, Rhai, PyO3) author four: **scalar function, aggregate, procedure, and graph algorithm** (algorithms drive the GraphCompute kernels; see [Graph Algorithms](graph-algorithms.md)). The remaining eighteen surfaces are deep in-process contracts — `&Expr` trees, async streams, trait objects — that are Rust-only in v1. So "what can a Python plugin do?" has a crisp answer: scalar fns, aggregates, procedures, and graph algorithms.
+**Rust-only vs. loader-portable.** Only the native Rust loader can author the in-process surfaces. The sandboxed and scripted loaders (WASM Component Model, Extism, Rhai, PyO3) author four: **scalar function, aggregate, procedure, and graph algorithm** (algorithms drive the GraphCompute kernels; see [Graph Algorithms](graph-algorithms.md)). The remaining surfaces are deep in-process contracts — `&Expr` trees, async streams, trait objects — that are Rust-only in v1. So "what can a Python plugin do?" has a crisp answer: scalar fns, aggregates, procedures, and graph algorithms.
 
 ### Locy aggregates
 
@@ -94,10 +100,13 @@ A plugin's `PluginManifest` (`crates/uni-plugin/src/manifest.rs`) is its self-de
 - **Surfaces** — `provides` (a `ProvidedSurfaces` inventory) enumerates exactly what `register()` will populate, so the host can validate and route before registration runs.
 - **Capabilities** — the `CapabilitySet` the plugin *requests* at load time (see below).
 - **Semantics & provenance** — `determinism` (`Pure` / `SessionScoped` / `Nondeterministic`), `side_effects`, `scope`, an optional Blake3 `hash`, and an optional Ed25519 `signature`.
+- **Dependencies** — `depends_on`, a list of `{id, version_req, optional}`. A native plugin installs only when every non-optional dependency is installed at a matching version.
+
+For native plugins and built-ins, `side_effects`, `determinism` and a non-empty `provides` are checked against what `register()` actually staged, and a mismatch refuses the plugin (`ManifestMismatch`). `scope` must be `instance`. See [Lifecycle](authoring-rust.md#lifecycle).
 
 **The wire format for sandboxed loaders is Arrow IPC.** When a plugin runs outside the host process — WASM Component Model or Extism — columnar data crosses the boundary as Arrow IPC bytes: the host serializes input columns, the plugin deserializes, computes, and serializes results back. (The in-process loaders avoid the copy: PyO3 uses the Arrow C Data Interface, native Rust passes trait objects directly.) This is why cross-loader **byte-parity** is testable — the CM and Extism paths produce bit-identical results to the Rust reference.
 
-The ABI range is a semver `VersionReq` (`^1`, `>=1, <99`, …) keyed off the host *major* version, which lets two ABI majors coexist for hot-reload.
+The ABI range is a semver `VersionReq` (`^1`, `>=1, <99`, …) keyed off the host *major* version. A native plugin whose range matches none of `uni_plugin::HOST_ABI_MAJORS` (currently `[1]`) is refused (`AbiUnsupported`).
 
 ---
 
@@ -124,7 +133,7 @@ See [Trust & Capabilities](trust-and-capabilities.md) for the full capability ta
 
 ## Load → register → resolve
 
-Every plugin, on every loader, flows through one lifecycle: the host loads bytes, the loader validates the manifest and applies trust, the registrar commits surfaces into the registry, and — later, at query time — the planner resolves a qname and invokes the surface.
+Every plugin, on every loader, flows through one lifecycle: the host loads bytes, the loader validates the manifest and applies trust, the registrar stages surfaces, the host checks the manifest against them and (for native plugins) runs `init()`, the staged surfaces commit into the registry, and — later, at query time — the planner resolves a qname and invokes the surface.
 
 ```mermaid
 sequenceDiagram
@@ -139,9 +148,11 @@ sequenceDiagram
     Loader->>Loader: verify hash / signature, apply trust policy
     Loader->>Loader: effective = declared ∩ granted
     Loader->>Registrar: register() — one call per surface
-    Registrar->>Registrar: gate each call vs. effective caps + namespace
+    Registrar->>Registrar: gate each call vs. effective caps + namespace (staged)
+    Registrar->>Registrar: check manifest side_effects / determinism / provides
+    Registrar->>Registrar: Plugin::init() (native plugins)
     Registrar->>Registry: commit_to_registry() (atomic)
-    Note over Registrar,Registry: any failure aborts the whole batch
+    Note over Registrar,Registry: any failure aborts the whole batch; nothing is installed
     Registry-->>Host: LoadOutcome (effective + denied caps, counts)
 
     Note over Planner,Registry: ── later, at query time ──
@@ -149,5 +160,7 @@ sequenceDiagram
     Registry-->>Planner: Arc<dyn Surface>
     Planner->>Planner: invoke (Arrow data in / out)
 ```
+
+Before staging, a native plugin's id must not already be installed and its non-optional dependencies must be installed. Guest plugins (Rhai, Python, WASM, Extism) get a registry entry too: `Uni::plugins()` lists them and `Uni::remove_plugin` unloads them. Guests export no `init`/`shutdown` hooks. A native plugin's `shutdown()` runs once per successful `init()`: at `remove_plugin`, on the old instance at `reload`, if the commit after `init` fails, and at database teardown in reverse install order.
 
 The two halves are deliberately decoupled. **Load → register** happens once, eagerly, with full validation and trust enforcement. **Resolve → invoke** happens per query, as a cheap point-lookup against the registry — and because the registry hands back an `Arc`, a long-running query keeps invoking the version it started with even if the plugin is hot-reloaded underneath it.

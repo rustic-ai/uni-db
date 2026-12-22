@@ -956,6 +956,7 @@ impl<'a> LocyEngine<'a> {
             &compiled,
         )?;
         self.db.storage.refresh_read_cut().await;
+        self.cancel.begin_execution()?;
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(UniError::Cancelled),

@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use uni_plugin::errors::HookOutcome;
 use uni_plugin::traits::hook::{
-    AbortContext, AnalyzeContext, CommitContext, ExecuteContext, ParseContext, PlanContext,
-    QueryMetrics, SessionHook,
+    AbortContext, CommitContext, ExecuteContext, ParseContext, QueryMetrics, SessionHook,
 };
 use uni_plugin::{PluginError, PluginRegistrar};
 
@@ -23,7 +22,8 @@ pub fn register_into(r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Emits a `tracing::debug!` event at each session-lifecycle phase.
+/// Emits a `tracing::debug!` event at each session-lifecycle phase the
+/// engine calls.
 ///
 /// Useful as a starting template for real audit hooks; the M5e cutover
 /// replaces this with a `query.audit` hook that records to
@@ -38,14 +38,6 @@ impl SessionHook for LoggingHook {
             source_len = ctx.source.len(),
             "uni.hook.on_parse"
         );
-        HookOutcome::Continue
-    }
-    fn on_analyze(&self, ctx: &AnalyzeContext<'_>) -> HookOutcome {
-        tracing::debug!(session_id = ctx.session_id, "uni.hook.on_analyze");
-        HookOutcome::Continue
-    }
-    fn on_plan(&self, ctx: &PlanContext<'_>) -> HookOutcome {
-        tracing::debug!(session_id = ctx.session_id, "uni.hook.on_plan");
         HookOutcome::Continue
     }
     fn on_execute_start(&self, ctx: &ExecuteContext<'_>) -> HookOutcome {
@@ -92,15 +84,11 @@ mod tests {
     fn logging_hook_phase_methods_dont_panic() {
         let h = LoggingHook;
         let p = ParseContext::new("x", "s");
-        let a = AnalyzeContext::new("s");
-        let pl = PlanContext::new("s");
         let e = ExecuteContext::new("s");
         let c = CommitContext::new("s");
         let ab = AbortContext::new("s", "test");
 
         let _ = h.on_parse(&p);
-        let _ = h.on_analyze(&a);
-        let _ = h.on_plan(&pl);
         let _ = h.on_execute_start(&e);
         h.on_execute_end(&e, &QueryMetrics::default());
         let _ = h.before_commit(&c);

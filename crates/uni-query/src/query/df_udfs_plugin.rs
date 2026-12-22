@@ -351,8 +351,14 @@ impl PluginScalarUdf {
         // FnSignature is the canonical source of truth.)
         let volatility = entry.signature.volatility;
         let return_type = derive_return_type(&entry);
+        // `VariadicAny` alone requires at least one argument, so a function
+        // declared with no arguments could be registered but never called
+        // ("does not support zero arguments"). Admit the nullary call too.
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, volatility),
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                volatility,
+            ),
             name,
             entry,
             return_type,

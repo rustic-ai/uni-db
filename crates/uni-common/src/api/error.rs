@@ -260,6 +260,19 @@ pub enum UniError {
     #[error("Hook rejected: {message}")]
     HookRejected { message: String },
 
+    /// A plugin install, reload or removal was refused.
+    ///
+    /// `reason` says which check refused it (stable across releases, see
+    /// [`PluginRefusal::as_str`]); `message` says why and what to do instead.
+    /// Nothing of a refused install or reload is registered, and a refused
+    /// reload or removal leaves the installed plugin as it was.
+    #[error("plugin '{plugin}' refused ({reason}): {message}")]
+    PluginRefused {
+        plugin: String,
+        reason: PluginRefusal,
+        message: String,
+    },
+
     /// A synchronous trigger returned `TriggerOutcome::Reject` (or `Err`)
     /// during a `BeforeMutation` / `BeforeCommit` phase, aborting commit.
     #[error("Trigger '{trigger}' rejected commit: {reason}")]
@@ -654,6 +667,11 @@ pub const UNCOMMITTED_WRITES_TAG: &str = "UncommittedWritesInTransaction:";
 /// layer (see [`UniError::reserved_property_from_message`]).
 pub const RESERVED_PROPERTY_TAG: &str = "ReservedPropertyName";
 
+/// Tag carried in the message of a refused write to a plugin-storage label,
+/// so the typed error survives the string boundary between the executor and
+/// the API layer (see [`UniError::plugin_storage_write_from_message`]).
+pub const PLUGIN_STORAGE_READ_ONLY_TAG: &str = "PluginStorageReadOnly";
+
 /// `Display` for [`UniError::Type`]: see that variant for the two shapes.
 fn type_error_display(expected: &str, actual: &str) -> String {
     if actual.is_empty() {
@@ -674,6 +692,44 @@ impl UniError {
                  please choose a different name"
             ),
         }
+    }
+
+    /// The refusal of a write to `label`, which plugin label storage serves.
+    ///
+    /// Reads of such a label come from the plugin, so a row written to
+    /// native storage could never be read back once flushed.
+    #[must_use]
+    pub fn plugin_storage_write(label: &str) -> Self {
+        Self::InvalidArgument {
+            arg: "label".to_string(),
+            message: format!(
+                "{PLUGIN_STORAGE_READ_ONLY_TAG}: label '{label}' is served by plugin label \
+                 storage, which is read-only: reads of '{label}' come from the plugin, so a row \
+                 written here could never be read back. Write through the plugin's own store \
+                 instead"
+            ),
+        }
+    }
+
+    /// Recovers a [`Self::plugin_storage_write`] refusal from its display
+    /// text, wherever it sits in `msg` (upstream layers may prefix it).
+    ///
+    /// # Examples
+    /// ```
+    /// use uni_common::UniError;
+    ///
+    /// let msg = format!("CREATE failed: {}", UniError::plugin_storage_write("P"));
+    /// assert!(matches!(
+    ///     UniError::plugin_storage_write_from_message(&msg),
+    ///     Some(UniError::InvalidArgument { arg, .. }) if arg == "label"
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn plugin_storage_write_from_message(msg: &str) -> Option<Self> {
+        let prefix = format!("{PLUGIN_STORAGE_READ_ONLY_TAG}: label '");
+        let tail = &msg[msg.find(&prefix)? + prefix.len()..];
+        let (label, _) = tail.split_once("' is served by plugin label storage")?;
+        Some(Self::plugin_storage_write(label))
     }
 
     /// Recovers a [`Self::reserved_property_name`] rejection from its display
@@ -1048,6 +1104,63 @@ impl LocyIncompleteReason {
 }
 
 impl std::fmt::Display for LocyIncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which check refused a plugin install, reload or removal.
+///
+/// Carried by [`UniError::PluginRefused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PluginRefusal {
+    /// A plugin with this id is already installed; reload it instead.
+    AlreadyInstalled,
+    /// No plugin with this id is installed.
+    NotInstalled,
+    /// The manifest's `abi` range matches no ABI major the host supports.
+    AbiUnsupported,
+    /// The manifest declares a scope this entry point cannot install.
+    ScopeUnsupported,
+    /// A non-optional `depends_on` entry is not installed, or its version
+    /// does not satisfy the requirement.
+    DependencyMissing,
+    /// Another installed plugin depends on this one.
+    InUse,
+    /// The plugin's `init()` returned an error.
+    InitFailed,
+    /// A registration targets a surface the engine never consults.
+    SurfaceUnsupported,
+    /// The manifest's `side_effects`, `determinism` or `provides` does not
+    /// match the plugin's registrations.
+    ManifestMismatch,
+    /// A plugin loaded through a guest loader cannot be reloaded with a
+    /// native plugin object.
+    GuestReload,
+}
+
+impl PluginRefusal {
+    /// A stable machine-readable tag (`"already_installed"`, `"in_use"`, ...)
+    /// for non-Rust callers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyInstalled => "already_installed",
+            Self::NotInstalled => "not_installed",
+            Self::AbiUnsupported => "abi_unsupported",
+            Self::ScopeUnsupported => "scope_unsupported",
+            Self::DependencyMissing => "dependency_missing",
+            Self::InUse => "in_use",
+            Self::InitFailed => "init_failed",
+            Self::SurfaceUnsupported => "surface_unsupported",
+            Self::ManifestMismatch => "manifest_mismatch",
+            Self::GuestReload => "guest_reload",
+        }
+    }
+}
+
+impl std::fmt::Display for PluginRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }

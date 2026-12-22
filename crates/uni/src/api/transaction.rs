@@ -127,6 +127,8 @@ pub struct Transaction {
     /// Session's metrics counters (for commit/rollback tracking)
     session_metrics: Arc<crate::api::session::SessionMetricsInner>,
     completed: bool,
+    /// Whether the phased `on_abort` hooks already ran for this transaction.
+    abort_fired: bool,
     /// Rollback-only poison flag (bug #15 / statement atomicity).
     ///
     /// Set to `true` the first time any statement execution returns an `Err`.
@@ -427,6 +429,7 @@ impl Transaction {
             rule_registry: Arc::new(std::sync::RwLock::new(session_registry)),
             session_metrics: session.metrics_inner.clone(),
             completed: false,
+            abort_fired: false,
             rollback_only: AtomicBool::new(false),
             id,
             session_id: session.id().to_string(),
@@ -1284,7 +1287,37 @@ impl Transaction {
     #[instrument(skip(self), fields(transaction_id = %self.id, duration_ms), level = "info")]
     pub async fn commit(mut self) -> Result<CommitResult> {
         self.check_completed()?;
+        let result = self.commit_inner().await;
+        if let Err(e) = &result {
+            self.fire_abort(&format!("commit failed: {e}"));
+        }
+        result
+    }
 
+    /// Run the phased `on_abort` hooks, once per transaction, with panics
+    /// contained.
+    fn fire_abort(&mut self, reason: &str) {
+        if std::mem::replace(&mut self.abort_fired, true) {
+            return;
+        }
+        let hooks = self.db.plugin_registry.hooks();
+        if hooks.is_empty() {
+            return;
+        }
+        let ctx = uni_plugin::traits::hook::AbortContext::new(&self.session_id, reason);
+        for hook in hooks.iter() {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.on_abort(&ctx);
+            }));
+            if let Err(e) = result {
+                tracing::error!("registry on_abort hook panicked: {:?}", e);
+            }
+        }
+    }
+
+    /// The body of [`Self::commit`]; an `Err` leaves the transaction
+    /// uncommitted.
+    async fn commit_inner(&mut self) -> Result<CommitResult> {
         // G8/E2: a scratch transaction can never be committed — refuse before any
         // writer lock or L0 merge, so its writes are always discarded on drop.
         if self.ephemeral {
@@ -1829,6 +1862,7 @@ impl Transaction {
             return;
         }
         self.completed = true;
+        self.fire_abort("rollback");
 
         // Component C1: release the snapshot pin promptly (symmetric with commit).
         self.snapshot.lock().take();
@@ -1886,6 +1920,10 @@ impl Transaction {
         caller: Option<CancellationToken>,
     ) -> crate::api::impl_query::CancelScope {
         crate::api::impl_query::CancelScope::new(Some(self.cancellation_token.clone()), caller)
+            .with_execute_start(crate::api::impl_query::ExecuteStartHooks::new(
+                Arc::clone(&self.db.plugin_registry),
+                &self.session_id,
+            ))
     }
 
     /// Run a parameterized mutation against this transaction's private L0 and
@@ -1996,6 +2034,7 @@ impl Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if !self.completed {
+            self.fire_abort("dropped without commit");
             if self.is_dirty() {
                 warn!(
                     transaction_id = %self.id,

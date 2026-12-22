@@ -3,26 +3,14 @@
 //! M5c scaffolding: ships ASCII case-insensitive and Unicode-codepoint
 //! collations. ICU locale-aware collations land in M5c cutover commits
 //! gated by an `icu` feature.
+//!
+//! Not registered with the plugin registry: no comparison, `ORDER BY` or
+//! index path consults a collation, so the registrar refuses them. The
+//! types stay public for direct use.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use uni_plugin::traits::collation::CollationProvider;
-use uni_plugin::{PluginError, PluginRegistrar};
-
-/// Register the built-in collation providers.
-///
-/// # Errors
-///
-/// Returns [`PluginError`] on duplicate registration.
-pub fn register_into(r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
-    r.collation(Arc::new(AsciiCaseSensitive))?;
-    r.collation(Arc::new(AsciiCaseInsensitive))?;
-    r.collation(Arc::new(UnicodeCodepoint))?;
-    r.collation(Arc::new(UnicodeCaseInsensitive))?;
-    r.collation(Arc::new(NaturalNumeric))?;
-    Ok(())
-}
 
 /// ASCII case-sensitive collation (default for `ORDER BY string-col`).
 #[derive(Debug)]

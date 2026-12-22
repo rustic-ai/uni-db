@@ -78,7 +78,8 @@ impl ApocCorePlugin {
             depends_on: vec![],
             capabilities: Self::declared_capabilities(),
             determinism: Determinism::Pure,
-            side_effects: SideEffects::ReadOnly,
+            // `apoc.create.uuid` / `uuids` declare `SideEffects::ExternalIo`.
+            side_effects: SideEffects::ExternalIo,
             scope: Scope::Instance,
             hash: None,
             signature: None,

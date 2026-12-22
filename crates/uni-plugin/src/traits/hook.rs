@@ -1,8 +1,9 @@
 //! Session-lifecycle hooks — Postgres-style phased.
 //!
 //! The trait expands the legacy `before_query` / `after_query` shape to
-//! phased hooks at parse / analyze / plan / execute_start / execute_end /
-//! before_commit / after_commit / abort. Each phase has a default no-op
+//! phased hooks at parse / execute_start / execute_end / before_commit /
+//! after_commit / abort (`on_analyze` and `on_plan` are deprecated and never
+//! called). Each phase has a default no-op
 //! implementation so existing hooks that only override the legacy methods
 //! continue to work.
 
@@ -65,18 +66,43 @@ pub trait SessionHook: Send + Sync {
         HookOutcome::Continue
     }
 
-    /// Called after semantic analysis. Useful for row-level security
-    /// predicate injection.
+    /// Never called.
+    ///
+    /// Deprecated: the engine has no analysis phase this hook could run in,
+    /// and [`AnalyzeContext`] carries only the session id, so a hook could
+    /// neither inspect nor change anything. Use [`Self::on_parse`] (the
+    /// query text) or [`Self::on_execute_start`] (after planning) instead.
+    #[deprecated(
+        since = "6.1.0",
+        note = "never called: AnalyzeContext carries only the session id; use on_parse or on_execute_start"
+    )]
     fn on_analyze(&self, _ctx: &AnalyzeContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
 
-    /// Called after logical planning; the hook may rewrite the plan.
+    /// Never called.
+    ///
+    /// Deprecated: [`PlanContext`] carries only the session id, so a hook
+    /// cannot see or rewrite the plan. Use [`Self::on_execute_start`], which
+    /// runs once the statement is planned, or a physical optimizer rule
+    /// (`PluginRegistrar::optimizer_rule`) to rewrite plans.
+    #[deprecated(
+        since = "6.1.0",
+        note = "never called: PlanContext carries no plan; use on_execute_start or a physical optimizer rule"
+    )]
     fn on_plan(&self, _ctx: &PlanContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
 
-    /// Called immediately before physical execution begins.
+    /// Called once per statement, after it is parsed and planned and
+    /// immediately before it starts executing.
+    ///
+    /// Runs for every Cypher statement a session or transaction executes
+    /// (including plan-cache hits, cursors, `PROFILE` and prepared
+    /// statements) and once per Locy program; not for `EXPLAIN`, which does
+    /// not execute, nor for a statement that fails to parse or plan.
+    /// Returning [`HookOutcome::Reject`] stops the statement before it
+    /// reads or writes anything; the caller gets `UniError::HookRejected`.
     fn on_execute_start(&self, _ctx: &ExecuteContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
@@ -92,7 +118,12 @@ pub trait SessionHook: Send + Sync {
     /// Called after a successful commit.
     fn after_commit(&self, _ctx: &CommitContext<'_>) {}
 
-    /// Called when a transaction aborts (by rollback or error).
+    /// Called once when a transaction ends without committing.
+    ///
+    /// `ctx.reason` is `"rollback"` for an explicit `rollback()`,
+    /// `"dropped without commit"` when an uncommitted transaction is
+    /// dropped, and `"commit failed: <error>"` when `commit()` fails. A
+    /// panic here is contained and logged.
     fn on_abort(&self, _ctx: &AbortContext<'_>) {}
 }
 

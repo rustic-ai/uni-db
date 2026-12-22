@@ -419,7 +419,9 @@ impl CustomPlugin {
                 Capability::Trigger,
             ]),
             determinism: Determinism::Nondeterministic,
-            side_effects: SideEffects::ReadOnly,
+            // The `uni.plugin.declare*` / `dropDeclared` procedures are
+            // write-mode.
+            side_effects: SideEffects::Writes,
             scope: Scope::Instance,
             hash: None,
             signature: None,

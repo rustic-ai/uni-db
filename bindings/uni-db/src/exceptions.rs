@@ -391,6 +391,42 @@ create_exception!(
      before retrying. Carries `load_id: str` and `reason: str` attributes."
 );
 
+create_exception!(
+    _uni_db,
+    UniPluginError,
+    UniError,
+    "A plugin install, reload or removal was refused. Carries `plugin: str` and `reason: str` \
+     (`already_installed`, `not_installed`, `abi_unsupported`, `scope_unsupported`, \
+     `dependency_missing`, `in_use`, `init_failed`, `surface_unsupported`, \
+     `manifest_mismatch`, `guest_reload`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginInitError,
+    UniPluginError,
+    "A plugin's init() failed; nothing of it was installed (reason `init_failed`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginInUseError,
+    UniPluginError,
+    "Another installed plugin depends on this one (reason `in_use`); remove the dependents first."
+);
+create_exception!(
+    _uni_db,
+    UniPluginDependencyError,
+    UniPluginError,
+    "A non-optional `depends_on` entry is not installed at a satisfying version (reason \
+     `dependency_missing`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginAbiError,
+    UniPluginError,
+    "The plugin manifest's `abi` range matches no ABI the host supports (reason \
+     `abi_unsupported`)."
+);
+
 // ============================================================================
 // Error conversion
 // ============================================================================
@@ -655,6 +691,21 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        PluginRefused { plugin, reason, .. } => {
+            use uni_common::PluginRefusal as R;
+            let err = match reason {
+                R::InitFailed => UniPluginInitError::new_err(msg),
+                R::InUse => UniPluginInUseError::new_err(msg),
+                R::DependencyMissing => UniPluginDependencyError::new_err(msg),
+                R::AbiUnsupported => UniPluginAbiError::new_err(msg),
+                _ => UniPluginError::new_err(msg),
+            };
+            fork_err_with(err, |_py, val| {
+                val.setattr("plugin", plugin)?;
+                val.setattr("reason", reason.as_str())?;
+                Ok(())
+            })
+        }
         // Catch-all for future variants (non_exhaustive)
         _ => UniError::new_err(msg),
     }
@@ -798,6 +849,12 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Bulk load commit outcomes
         UniBulkCommitIncompleteError,
         UniBulkCommitOutcomeUnknownError,
+        // Plugin lifecycle
+        UniPluginError,
+        UniPluginInitError,
+        UniPluginInUseError,
+        UniPluginDependencyError,
+        UniPluginAbiError,
     );
 
     Ok(())

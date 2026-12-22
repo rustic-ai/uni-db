@@ -28,6 +28,10 @@ use extism_pdk::*;
 
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
+/// Return code for an input batch the haversine kernel cannot compute. Codes
+/// `0..=0xFF` are reserved for the framework; plugin codes start at `0x100`.
+const ERR_COMPUTE: i32 = 0x101;
+
 #[plugin_fn]
 pub fn manifest(_: ()) -> FnResult<String> {
     Ok(serde_json::json!({
@@ -83,11 +87,12 @@ fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f
 /// `invoke_ai_example_geo_haversine`.
 #[plugin_fn]
 pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
-    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let batch =
+        decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), ERR_COMPUTE))?;
     let out_batch = compute_haversine_batch(&batch)
-        .map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        .map_err(|e| WithReturnCode::new(Error::msg(e), ERR_COMPUTE))?;
     let out_bytes =
-        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), ERR_COMPUTE))?;
     Ok(out_bytes)
 }
 

@@ -83,9 +83,9 @@ pub trait SessionHook: Send + Sync {
 // M5e — Phased-hook bridge.
 //
 // The plugin framework ships a richer, Postgres-style phased SessionHook
-// (`uni_plugin::traits::hook::SessionHook`) with on_parse / on_analyze /
-// on_plan / on_execute_start / on_execute_end / before_commit /
-// after_commit / on_abort. [`LegacyHookAdapter`] wraps a legacy
+// (`uni_plugin::traits::hook::SessionHook`) with on_parse /
+// on_execute_start / on_execute_end / before_commit / after_commit /
+// on_abort (plus the deprecated, never-called on_analyze / on_plan). [`LegacyHookAdapter`] wraps a legacy
 // 4-method [`SessionHook`] into the phased trait so existing hooks can
 // be registered through `PluginRegistrar::hook()` without being
 // rewritten.
@@ -112,8 +112,8 @@ use std::sync::Arc;
 use datafusion::scalar::ScalarValue;
 use uni_plugin::errors::HookOutcome;
 use uni_plugin::traits::hook::{
-    AbortContext, AnalyzeContext, CommitContext as PluginCommitContext, ExecuteContext,
-    ParseContext, PlanContext, QueryMetrics as PluginQueryMetrics, QueryType as PluginQueryType,
+    AbortContext, CommitContext as PluginCommitContext, ExecuteContext, ParseContext,
+    QueryMetrics as PluginQueryMetrics, QueryType as PluginQueryType,
     SessionHook as PluginSessionHook,
 };
 
@@ -236,12 +236,6 @@ impl PluginSessionHook for LegacyHookAdapter {
 
     // Phases not modeled by the legacy trait pass through with no-op
     // defaults; `#[non_exhaustive]` context types are tolerated.
-    fn on_analyze(&self, _ctx: &AnalyzeContext<'_>) -> HookOutcome {
-        HookOutcome::Continue
-    }
-    fn on_plan(&self, _ctx: &PlanContext<'_>) -> HookOutcome {
-        HookOutcome::Continue
-    }
     fn on_execute_start(&self, _ctx: &ExecuteContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
