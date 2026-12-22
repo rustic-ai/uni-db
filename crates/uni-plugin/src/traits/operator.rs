@@ -38,8 +38,8 @@ pub trait OptimizerRuleProvider: Send + Sync {
     /// Never run: logical-phase providers are refused at registration. The
     /// default returns a no-op rule.
     #[deprecated(
-        since = "6.1.0",
-        note = "logical optimizer rules are refused at registration; implement physical_rule"
+        since = "7.0.0",
+        note = "logical optimizer rules are refused at registration; implement physical_rule; removed in 8.0.0"
     )]
     fn rule(&self) -> Arc<dyn OptimizerRule + Send + Sync> {
         Arc::new(NoopOptimizerRule)

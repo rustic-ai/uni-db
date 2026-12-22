@@ -114,7 +114,7 @@
 - `check_source_patterns.py` (rule `consumed-inputs`) enforces both at the sites
   listed in `scripts/ci/consumed_inputs.txt`, and checks that every field of the
   wide config structs listed there is read somewhere; a dead field is listed
-  `dead` with the workstream that removes or wires it. Register a new option
+  `dead` with the issue that removes or wires it. Register a new option
   parser or single-consumer site there when you add one.
 
 ## PROFILE metrics — invariant

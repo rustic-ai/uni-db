@@ -73,8 +73,8 @@ pub trait SessionHook: Send + Sync {
     /// neither inspect nor change anything. Use [`Self::on_parse`] (the
     /// query text) or [`Self::on_execute_start`] (after planning) instead.
     #[deprecated(
-        since = "6.1.0",
-        note = "never called: AnalyzeContext carries only the session id; use on_parse or on_execute_start"
+        since = "7.0.0",
+        note = "never called: AnalyzeContext carries only the session id; use on_parse or on_execute_start; removed in 8.0.0"
     )]
     fn on_analyze(&self, _ctx: &AnalyzeContext<'_>) -> HookOutcome {
         HookOutcome::Continue
@@ -87,8 +87,8 @@ pub trait SessionHook: Send + Sync {
     /// runs once the statement is planned, or a physical optimizer rule
     /// (`PluginRegistrar::optimizer_rule`) to rewrite plans.
     #[deprecated(
-        since = "6.1.0",
-        note = "never called: PlanContext carries no plan; use on_execute_start or a physical optimizer rule"
+        since = "7.0.0",
+        note = "never called: PlanContext carries no plan; use on_execute_start or a physical optimizer rule; removed in 8.0.0"
     )]
     fn on_plan(&self, _ctx: &PlanContext<'_>) -> HookOutcome {
         HookOutcome::Continue

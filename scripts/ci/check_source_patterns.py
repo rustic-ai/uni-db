@@ -91,7 +91,7 @@ allowlist entry carrying its reason. The rules:
                       error under `clippy -D warnings`; `ignore FILE FN
                       STRUCT.FIELD` permits one `_` binding with its reason.
                       `pending FILE FN STRUCT`: a site that cannot be made
-                      exhaustive until the named workstream changes it; the
+                      exhaustive until the named issue is resolved; the
                       function must still exist, and a pending site whose
                       patterns already name every field is refused (make it
                       a `destructure` entry). `options FILE FN`: FN builds
@@ -109,7 +109,7 @@ allowlist entry carrying its reason. The rules:
                       not counted, since a Python getter echoes a value
                       without using it. `#[deprecated]` fields are exempt.
                       `dead STRUCT.FIELD`: a field known dead, with the
-                      workstream that removes or wires it; the entry must be
+                      issue that removes or wires it; the entry must be
                       removed once the field is read. A field name shared
                       with an unrelated struct can hide a dead field (the
                       check matches `.field`, not types).
@@ -494,8 +494,8 @@ def check_exhaustive_match(root: Path, listing: Path) -> list[str]:
 
 CONSUMED = Path("scripts/ci/consumed_inputs.txt")
 CONSUMED_KINDS = {"destructure", "ignore", "pending", "options", "live", "dead"}
-# A `pending` or `dead` entry names the workstream that resolves it.
-WORKSTREAM = re.compile(r"\bW\d+[a-z]?\b")
+# A `pending` or `dead` entry names the issue that resolves it, as `#123`.
+OWNER_ISSUE = re.compile(r"#\d+\b")
 OPTION_MAP_CTOR = re.compile(r"\bOptionMap::(?:from_value|from_map|from_owned|from_json|from_json_map)\s*\(")
 RAW_KEY_READ = re.compile(r"\.(?:get|contains_key|remove)\s*\(\s*\"([^\"]*)\"")
 RETURN_OK = re.compile(r"\breturn\s+Ok\s*\(")
@@ -679,10 +679,10 @@ def check_destructure(root: Path, entries) -> list[str]:
             problems.append(f"consumed-inputs: `{fn}` is no longer defined in {rel}")
             continue
         if kind == "pending":
-            if not WORKSTREAM.search(reason):
+            if not OWNER_ISSUE.search(reason):
                 problems.append(
                     f"consumed-inputs: pending entry for `{fn}` / `{struct}` (line {n}) must "
-                    "name the workstream that makes it exhaustive"
+                    "name the issue (#N) that makes it exhaustive"
                 )
             if not re.search(rf"\b{re.escape(struct)}\b", code):
                 problems.append(f"consumed-inputs: `{struct}` no longer appears in {rel}")
@@ -886,10 +886,10 @@ def check_liveness(root: Path, entries) -> list[str]:
                         f"consumed-inputs: `{struct}.{field}` is listed as dead (line "
                         f"{dead[key][1]}) but is read at {live_at}; remove its `dead` entry"
                     )
-                elif not WORKSTREAM.search(dead[key][0]):
+                elif not OWNER_ISSUE.search(dead[key][0]):
                     problems.append(
                         f"consumed-inputs: dead entry `{struct}.{field}` (line {dead[key][1]}) "
-                        "must name the workstream that removes or wires it"
+                        "must name the issue (#N) that removes or wires it"
                     )
                 continue
             if live_at is None and not deprecated:
@@ -986,7 +986,7 @@ def main() -> int:
                 "\nfix: read option maps through `uni_common::options::OptionMap` and end with "
                 "`finish()`; destructure a single-consumer input with every field named; read "
                 "or deprecate a config field (or list it in scripts/ci/consumed_inputs.txt "
-                "with the workstream that owns it)"
+                "with the issue that owns it)"
             )
         if plugin_scope_problems:
             print(

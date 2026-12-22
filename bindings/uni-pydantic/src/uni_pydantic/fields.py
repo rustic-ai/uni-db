@@ -410,7 +410,7 @@ def Relationship(
         warnings.warn(
             "Relationship(cascade_delete=True) is redundant: deleting a node "
             "always removes its relationships. The argument is deprecated and "
-            "will be removed in the next release; remove it.",
+            "will be removed in 8.0.0; remove it.",
             DeprecationWarning,
             stacklevel=2,
         )

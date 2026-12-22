@@ -338,17 +338,17 @@ fn schemaless_edge_types_of(tx_l0: &L0Buffer) -> Vec<u32> {
 ///
 /// No code constructs a writer from it: the writer is configured by
 /// `UniConfig` (`max_l0_mutations`, `write_throttle`, ...). Kept so existing
-/// code still builds; removed in 7.0.0.
+/// code still builds; removed in 8.0.0.
 #[deprecated(
-    since = "6.0.0",
-    note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 7.0.0"
+    since = "7.0.0",
+    note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 8.0.0"
 )]
 #[derive(Clone, Debug)]
 pub struct WriterConfig {
     /// Read by nothing; see the type's deprecation.
     #[deprecated(
-        since = "6.0.0",
-        note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 7.0.0"
+        since = "7.0.0",
+        note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 8.0.0"
     )]
     pub max_mutations: usize,
     /// Inert; kept so existing configurations still build.
@@ -368,7 +368,7 @@ pub struct WriterConfig {
 
 #[expect(
     deprecated,
-    reason = "the deprecated type keeps its Default until 7.0.0"
+    reason = "the deprecated type keeps its Default until 8.0.0"
 )]
 impl Default for WriterConfig {
     fn default() -> Self {

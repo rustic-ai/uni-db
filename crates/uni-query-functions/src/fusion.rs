@@ -254,8 +254,8 @@ pub fn fuse_mean(scores: &[f32]) -> f32 {
 /// Returns `(fused_score, used_fallback)` where `used_fallback` is true
 /// for any non-empty input.
 #[deprecated(
-    since = "6.1.0",
-    note = "this is the equal-weight mean, not RRF; use fuse_mean"
+    since = "7.0.0",
+    note = "this is the equal-weight mean, not RRF; use fuse_mean; removed in 8.0.0"
 )]
 pub fn fuse_rrf_point(scores: &[f32]) -> (f32, bool) {
     (fuse_mean(scores), !scores.is_empty())

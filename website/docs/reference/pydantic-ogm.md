@@ -217,7 +217,7 @@ class Person(UniNode):
 | `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction. Any other value raises `SchemaError` |
 | `edge_model` | `type[UniEdge]` | Edge model for edge properties. Must be a `UniEdge` subclass (an explicit `__edge_type__` on it must equal `edge_type`), and the field must be annotated `list[tuple[Target, EdgeModel]]` or `tuple[Target, EdgeModel] \| None`. Loading returns `(node, edge)` pairs |
 | `eager` | `bool` | Load the relationship with every `query(...).all()` / `first()` / `one()` and `session.get()` that returns the model. One level: the loaded targets' own `eager` relationships are not followed |
-| `cascade_delete` | `bool` | Deprecated, removed in the next release. Deleting a node always removes its relationships (`DETACH DELETE`), so `True` is redundant and emits a `DeprecationWarning`, and `False` cannot be honoured and raises `SchemaError` |
+| `cascade_delete` | `bool` | Deprecated, removed in 8.0.0. Deleting a node always removes its relationships (`DETACH DELETE`), so `True` is redundant and emits a `DeprecationWarning`, and `False` cannot be honoured and raises `SchemaError` |
 
 `Relationship()` fields are allowed on `UniNode` models only; on a `UniEdge` they raise
 `SchemaError`. Loading a relationship whose target model was never passed to
@@ -684,7 +684,7 @@ from uni_pydantic import (
 ```
 
 `NotTrackedError` is deprecated (nothing raises it; accessing it warns) and is removed in
-the next release.
+8.0.0.
 
 ---
 

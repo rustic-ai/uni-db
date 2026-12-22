@@ -1,0 +1,283 @@
+# uni-db 7.0.0 — unreleased
+
+Changes since 6.0.0.
+
+7.0.0 changes what happens to inputs that were accepted and then ignored. Many used to be parsed and
+dropped: misspelled option keys, edge constraints, `NOT NULL` on edges or over existing
+rows, Locy clauses and plugin manifest fields. They now take effect or fail with an error that names
+them. Errors keep their type from where they are raised to the Rust or Python caller. The release also
+fixes several cases of lost data and wrong answers, two authorization and trust gaps, and a Cypher
+injection in the Python OGM. Read the next section before upgrading; most code that breaks, breaks there.
+
+## Upgrading: what to check first
+
+- **`NOT NULL` is enforced on relationships and over existing rows.** A write that leaves a declared `NOT NULL` property without a value fails with `UniError::Constraint` (Python `UniConstraintError`), also on an edge type and also when the property was declared after rows existed. The schema builder's `.property(...)` declares `NOT NULL`. Declare optional properties with `.property_nullable(...)`, give them a `DEFAULT`, or supply the value.
+- **Updating an old row can fail.** An update of a row stored before a `NOT NULL` declaration must supply the value in the same statement, for example `SET p.name = 'b', p.age = coalesce(p.age, 0)`.
+- **Re-apply your schema once.** Earlier releases recorded a `NOT NULL` declared over existing rows as plain nullable. 7.0.0 cannot tell which properties those were; the first open logs one warning listing the candidates. Run the schema builder's `apply()` or `load_schema` again to record and enforce them.
+- **Unknown or mistyped options are errors.** Option maps of the search, algorithm and schema procedures, `CREATE INDEX ... OPTIONS`, `COPY ... WITH`, storage options, temporal and point constructor maps and the Python config dicts refuse keys they do not read. The error is usually `UniError::InvalidArgument` (`UniInvalidArgumentError`) and lists the accepted keys. Fix the spelling or remove the key.
+- **Catch the specific error class.** Constraint violations, refused options, policy denials and other typed errors that arrived as `UniError::Query` / `UniQueryError` now arrive as their own variant or class. `UniConstraintError` and `UniInvalidArgumentError` are not subclasses of `UniQueryError`; all of them are subclasses of `UniError`.
+- **`uni.search` with a precomputed vector.** A `query_text` that nothing reads is refused. Pass `null` as the text, or configure a full-text arm.
+- **Multi-property scalar indexes are refused.** `CREATE INDEX ... ON (n.a, n.b)` fails. Such an index never built and never served a query. Declare one index per property.
+- **`uni.periodic.iterate` runs its driver query.** The mutating query now runs once per batch of driver rows, with the driver's columns bound as variables; it used to run once. Use `uni.periodic.submit` for a single write.
+- **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
+- **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
+- **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
+- **Rust 1.97 is the minimum** (it was 1.96).
+
+## Breaking changes
+
+### Schema and constraints
+
+- **Edge `NOT NULL` is enforced** on every write path: Cypher, `COPY FROM`, `bulk_insert_edges`, the bulk writer (with `validate_constraints` on, the default), forks and promote. It was recorded and ignored, and the next flush failed. Supply the value or declare the property nullable.
+- **`NOT NULL` over existing rows is enforced on new writes**, on labels and edge types. The existing rows keep reading `null`. Introspection (`PropertyInfo.nullable`, `uni.schema.labelInfo`) reports `nullable = false` for such a property.
+- **Declaring a property first stored nullable as `NOT NULL` now takes effect**; it was a silent no-op. The reverse, re-declaring a required property nullable, is refused; use a new property name.
+- **A transaction open while a constraint or `NOT NULL` is declared is held to it at commit.** Its commit can now fail with `UniError::Constraint`.
+- **Edge `EXISTS` and `CHECK` constraints are enforced** on every write path, and the bulk writer enforces edge `UNIQUE` and `NODE KEY`. Writes that break them fail. Fix the data or drop the constraint.
+- **Declaring a constraint checks existing rows**, flushed and unflushed, however it is declared. A violated declaration is refused, names a violating row and records nothing. Fix the rows, then declare.
+- **Constraints that cannot be enforced are refused**: on an undeclared label, edge type or property, and a `CHECK` other than `property <op> literal`. Declare the target first; split a compound `CHECK`.
+- **Constraint violations are `UniError::Constraint`** (`UniConstraintError`) on every path, Cypher included. Code that matched `UniError::Query` must change.
+- **Constraint names.** An unnamed constraint is named after its rule (`Person_email_unique`, `..._node_key`, `..._exists`, `..._check`) instead of `auto_constraint` or `Person_unique_email`. Stored names are kept. `IF NOT EXISTS` and `IF EXISTS` are honoured; re-declaring a rule in Cypher without `IF NOT EXISTS` is an error.
+- **`UNIQUE` in `CREATE EDGE TYPE` and `ALTER ... ADD PROPERTY` declares the constraint**; it was dropped.
+- **`bulk_insert_vertices_labeled` checks every label's constraints**, not only the first label's. Supply the values each label requires.
+- **Multi-property scalar indexes are refused.** One recorded by an older catalog loads as `FAILED` and is not retried. Declare one index per property.
+- **Scalar index `OPTIONS` are read.** `type` takes `btree`, `hash`, `bitmap` or `label_list`; any other key or value is refused. Every index used to be a BTree whatever the options said.
+- **Partial indexes (`CREATE INDEX ... WHERE`) are refused**; a full index used to be built. Drop the `WHERE`.
+- **The variable in an index's `ON (...)` must be the `FOR` variable**; another one is a syntax error.
+- **Scalar indexes no predicate could use are refused** with the index kind that fits: lists, vectors, whole `JSON` or `MAP` columns and `DURATION`. An index name already used on another label or property is refused too; it used to replace that index.
+- **Indexes are checked before anything is recorded.** `SchemaBuilder::apply`, `uni.schema.createIndex` and `createLabel` refuse the whole call (`UniError::Schema`) for a vector index on a property that is not `VECTOR(N)`, a metric or algorithm with no index, `sub_vectors` that do not divide the dimension, or an invalid analyzer. The labels used to stay declared and the index read `ONLINE` with nothing built.
+- **Schema procedure config maps refuse unknown keys** at any depth, options of another index type, and `dimensions` on a vector index (the property type gives it).
+- **`load_schema` and `schema_file` refuse unknown JSON keys**, naming the path. Errors, an unreadable file included, are `UniError::InvalidArgument`.
+- **`UniBuilder::schema_file` is applied at `build()`**; it was never read. The build fails when the file is unreadable, a declaration is refused or the handle is read-only.
+- **DDL on a forked session is refused.** Cypher and index DDL there wrote the fork's view over primary's catalog. Declare indexes and constraints on primary; add fork-local labels with `Session::fork_schema()`.
+- **`DROP LABEL` and `DROP EDGE TYPE` are refused while data carries them**; the error gives the count. Delete the rows first.
+- **Invalid CRDT payloads are refused on write, and fail on read.** `UniConfig::crdt_decode_mode` is `Strict` by default; `Lenient` logs a stored value that does not decode and returns it unchanged.
+
+### Cypher
+
+- **Unknown functions are refused before the statement runs**, with `SyntaxError: UnknownFunction` (`UniError::Parse`, `UniParseError`), everywhere: projections, `CREATE` / `MERGE` / `SET` values, `FOREACH` lists and `CALL` arguments. A query over no rows used to succeed. Fix the name or register the function.
+- **`EXPLAIN` refuses what running refuses at planning**, such as an unknown function or an argument type a plugin never accepts. It now builds the physical plan, though the printed plan is still the logical one.
+- **Temporal constructor maps refuse keys they do not read, wrong types and incomplete combinations**: `date({year: 2020, mnth: 3})`, `date({year: 2020, day: 5})`, `time({hour: 1, second: 5})`, or two date forms in one map. The error is `InvalidArgument`. Supply the larger components and one date form.
+- **`point()` refuses** unknown keys, `height`, mixed coordinate forms, and a `crs` or `srid` that does not name the system the coordinates build.
+- **`exists()` takes a property only.** `exists(n.prop)` now works and means `n.prop IS NOT NULL`; any other argument is a parse error. Write `EXISTS { (a)-->(b) }` for a pattern.
+- **`YIELD` of a name the procedure does not declare is a syntax error**; it returned a NULL column. The search procedures still accept any name for the node.
+- **`f(DISTINCT x)` on a scalar function, `REMOVE n:A|B`, and `WHERE` inside a `CREATE` or `MERGE` pattern are refused**; each was ignored or misread.
+- **`RETURN` or `WITH DISTINCT ... ORDER BY` a value that is not projected is refused** with `UndefinedVariable`. Project the value you sort by.
+- **`Session::query` refuses a write inside `FOREACH`**, as it refuses any other write. Use a transaction.
+- **`a - b` on two dates or two datetimes is the duration from `b` to `a`**; the sign was reversed.
+- **`COPY ... WITH` refuses** unknown keys, CSV options on Parquet, `src_col` / `dst_col` where they mean nothing, a string `header`, and a delimiter of more than one character. Nothing is read or written.
+- **`BACKUP TO <local path> WITH {..}` is refused**; the options were dropped. Remove them.
+- **Session template timeouts apply on every path.** `query_timeout` and `transaction_timeout` were read by `query_with` and `tx_with` only. A short template timeout can now raise `UniError::Timeout` elsewhere.
+- **`uni.periodic.iterate`** yields integer `batches` and `total`, and refuses unknown options, a non-positive `batchSize`, `parallel: true`, options that are not a JSON object, and a driver query that writes. A failing batch stops the run and earlier batches stay committed. A typed error is returned as the statement's own; the batch number and committed count are then in the log.
+- **`uni.math.round(x, precision)` refuses a fractional `precision`**; it was truncated.
+- **`PROFILE` reports unmeasured values as `None`.** `actual_rows` and `time_ms` are optional, and `time_ms` is the operator's own time without its children's. Handle `None`; it used to read as 0.
+
+### Search and vector indexes
+
+- **`uni.search` options are strict.** Refused: an unknown `method` (it fell back to RRF), a key the chosen method does not read (`weights` under `'rrf'`, `rrf_k` outside it), `alpha` with `weights`, `weights` of the wrong length or type, `over_fetch` below 1, and an options argument that is not a map.
+- **Every `uni.search` input needs an arm that reads it.** A `query_vector`, `sparse_query` or index tuning key without its arm is refused, as is a sparse arm without `sparse_query`.
+- **`query_text` may be `null`, and is refused when nothing reads it or when it is needed and empty.** It is read by the full-text arm, by auto-embedding, and by a cross-encoder without `reranker_query`.
+- **Positional arguments of the search procedures** follow one rule. A wrong type, such as `'two'` for `k`, is a parse error (`UniParseError`); `2.5` for `k` is `UniError::Type`; a value out of range, such as `-1`, is `InvalidArgument`.
+- **Rerankers.** Reranker keys without `reranker`, an unknown `maxsim_metric`, and `reranker_k` outside `k..=max(k, 1000)` are refused. `reranker: 'maxsim'` requires `maxsim_query` and `reranker_property`, the name of a `LIST<VECTOR>` property.
+- **`uni.vector.query`, `uni.sparse.query` and `uni.fts.query` refuse unknown keys** and keys that belong to another path. `fts_k` must be greater than 0.
+- **`similar_to` options are checked everywhere it runs, Locy included.** Refused: unknown keys, `k`, `weights` without `method: 'weighted'` and the reverse, `fts_k` without a full-text source, and an options map that differs between rows.
+- **`similar_to` fusion is named `'mean'`.** The multi-source default computes the same numbers as before. `method: 'rrf'` over several sources is refused; use `'mean'`, `'weighted'` or `CALL uni.search`.
+- **Vector index options are strict.** An unknown or miscased type such as `'HNSW'` built IVF_PQ and is now refused, as are unknown keys, a parameter of another index type, and numbers of the wrong type or out of range. Use the lowercase type names. The `embedding` option is checked the same way.
+- **Full-text options are typed.** A value of the wrong type, `ngram_min` / `ngram_max` without the `ngram` tokenizer, both spellings of one option, and unknown keys are refused.
+- **`uni.fts.query` reads query syntax**: `AND`, `OR`, `NOT`, `-term`, quoted phrases and parentheses. A malformed or all-negated query is an error, as is a phrase on an index without positions.
+- **The `ngram` tokenizer means the same in Cypher and Python.** In Cypher it no longer drops stop words or stems; pass `stopwords: true` / `stemmer: true` for that. In Python the default range is 3 to 3, not 2 to 4; pass `ngram_min` / `ngram_max`.
+- **An analyzer's unset `max_token_length` is 40 bytes**, as documented; it was unlimited. Pass a value to index longer tokens. Existing indexes keep their terms until rebuilt.
+- **NLP procedure options** (`uni.nlp.*`) fail with `InvalidArgument`, not `Query`. `uni.nlp.entities` refuses the relation options, and a `rel_offsets` value must be a finite 32-bit float.
+
+### Graph algorithms
+
+- **Config and graph maps of `uni.algo.*` are strict.** Unknown keys, keys of another graph form, mistyped values and negative integers are refused with `InvalidArgument`; negatives used to fall back to defaults.
+- **Argument errors of `uni.algo.*`** (wrong type, too few, too many) are `InvalidArgument`, not `Query`.
+- **`labelPropagation` refuses `write` and `writeProperty`**; they never wrote. Set the property from the yielded `communityId`. A positional `seed` now follows `maxIterations`.
+- **Weights must be read and must agree.** Refused: a graph weight on an algorithm that reads none, one that disagrees with the config, and a config weight with a Cypher or named graph.
+- **`includeReverse` that contradicts the algorithm is refused**, as is a named projection without in-edges for an algorithm that reads them.
+- **`uni.graph.project` refuses any key in its config map**, which it never read.
+- **`shortestPath`, `astar` and `allSimplePaths` refuse a graph map.** Call them positionally.
+- **Plugin algorithms and `uni.algo.gcpagerank` read projection keys strictly.** A mistyped scope used to leave the projection covering the whole graph; it is now `InvalidArgument`.
+
+### Locy
+
+- **`ABDUCE ... RETURN` and `EXPLAIN RULE ... RETURN` are parse errors.** The clause was never read. Delete it; narrow with `WHERE`.
+- **`CREATE MODEL ... CALIBRATION <method>` is enforced.** Evaluation fails with `UniError::ModelCalibrationNotRegistered` unless the registered classifier carries a calibrator of that method. Register it with one (Python `register_classifier(..., calibrator=...)`), or remove the clause.
+- **`dirichlet` calibration, `OUTPUT LABEL` and `OUTPUT VECTOR` are compile errors.** Use a binary method, and `OUTPUT PROB` or `OUTPUT SCORE`.
+- **`CALIBRATE` fits on the base classifier's raw outputs**, not on already calibrated ones. A mismatch between the FEATURES and INPUT counts is a compile error.
+- **Annotations other than `@independent` before `CREATE MODEL` are parse errors.** Remove them.
+- **An unknown function in a program is a parse error** (`UniError::Parse`, `UniParseError`).
+- **Errors from commands and rules keep their type**, for example `UniError::Constraint`. They were `UniError::Query` with a `LocyRuntimeError:` prefix.
+- **External-I/O procedures are refused in `ASSUME` bodies and in `session.locy(...)`.** Run them in a transaction or a plain query.
+- **Generator values that do not fit the declared type fail**; `2.5` became `2` and an overflow NULL.
+- **`LocyBuilder` setters win over `with_config`** whichever is called first.
+- **`rules().remove(name)` is refused while other rules depend on it.** Remove those first.
+- **`LocyConfig::top_k_proofs_training` is removed.** It was never read; delete it.
+
+### Bulk loading
+
+- **The bulk writer, the appender and `bulk_add` auto-embed** as Cypher `CREATE` does; the column used to be NULL. Without an embedding runtime the insert fails. Configure one, supply vectors, or remove the `embedding` config.
+- **Vector lengths are always checked**, on vertices and edges and with `validate_constraints(false)`. A wrong length used to be stored as NULL.
+- **Declared CRDT properties are validated.** An invalid payload is `UniError::Constraint` at insert.
+- **`defer_vector_indexes` and `defer_scalar_indexes` each control their own kind**, with or without `async_indexes`. `true` rebuilds in the background after commit; `false` rebuilds before `commit()` returns; unset follows `async_indexes`. Pass `false`, or drop the call, to keep a synchronous rebuild.
+
+### Storage, sessions and configuration
+
+- **Unknown storage options fail the open.** Use a key the store's provider or the table format reads, or `lance.<key>` to pass one through unchecked. Storage options on a local path are refused.
+- **`Uni::create` and `Uni::open_existing` ask the store whether it holds a database.** `open_existing` on an empty directory or bucket prefix fails with `NotFound`; `create` over an existing remote store fails.
+- **`cache_size` is enforced.** It is a byte budget for cached adjacency, shared with forks and pinned views, and a byte bound for the property cache. A larger working set is rebuilt from storage, with the same results. If `adjacency_cache_warms` keeps rising, raise `cache_size`.
+- **`max_frontier_size` is honoured, with its default of 1,000,000.** Traversal stopped at 500,000. Set `500_000` to keep that limit and its memory use.
+- **`compaction.worker_threads` other than 1 is refused** at build. Remove the setting.
+- **`shutdown()` returns a failed final flush** instead of logging it. Python raises it; a `with` block that is already raising issues a `RuntimeWarning`.
+- **Dropping a tagged fork fails with `ForkTagged`** (`UniForkTaggedError`). Untag it first.
+- **`tag_fork`, `promote_from_fork` and the diff functions return `ForkNotFound`** for an unknown name; they created the fork. `tag_fork` fails on a fork with nothing written.
+
+### Python bindings
+
+- **Cursors return `Row`, not `dict`.** Indexing, `get`, `in` and `len` work as before. Call `row.to_dict()` where you need `items()`, `keys()` or `values()`.
+- **Engine errors that were a bare `UniError` have their own class**, all subclasses of `UniError`: `UniTransactionRollbackOnlyError`, `UniGraphComputeIncompleteError`, `UniTriggerRejectedError`, `UniAuthenticationError`, `UniAuthorizationDeniedError`, `UniEphemeralWriteError`, `UniForkNameInvalidError`, `UniBulkLoadBlockedByTriggerError`, `UniBulkLoadUnsupportedError` and `UniForkWritesNotYetSupportedError`. A fork drop that times out raises `UniTimeoutError`.
+- **Index config dicts raise `ValueError`** for an unknown key or full-text tokenizer.
+- **Plugin `grants` raise `ValueError`** for an unknown name; it was dropped.
+- **`Xervo.generate` refuses message keys** other than `role` and `content`.
+- **`explain()` forwards bound parameters and the Locy config**; it dropped them.
+- **`PromoteReport.vertices_skipped_no_uid` is removed**; it was always 0.
+- **Type stubs match the runtime.** A type checker may report `LocyConfig.classifier_aliases` (a method), `fetch_one()` (`Row | None`), `LocyResult.incomplete` (`dict | None`) and `apply_with` (not awaitable).
+- **`python -m uni_db recommend` names only published wheels**: `uni-db-cuda` on Linux x86_64 only.
+
+### Pydantic OGM
+
+- **`sync_schema()` declares existing models too, in one change, and raises `SchemaError` on any failure**, with nothing applied. It skipped existing labels and swallowed index failures. Make the model match the stored schema.
+- **`Field(unique=True)` declares a UNIQUE constraint.** Duplicate writes fail, and so does `sync_schema()` over duplicate rows. Deduplicate first or drop the option.
+- **Changing a model field from required to optional is refused by `sync_schema()`**; making one required is enforced on new writes.
+- **`Field()` and `Relationship()` refuse options they cannot honour, at class definition**: `generated=`, unknown `index`, `metric`, `tokenizer` or `direction` values, index options that do not fit the field type, and any index option or lifecycle hook on a `UniEdge`.
+- **A stored row that does not fit its model raises `uni_pydantic.ValidationError`**; it was dropped with a warning. Fix the row or relax the model.
+- **`edge_model=` relationships return `(node, edge)` pairs**, as documented; they returned bare nodes.
+- **A relationship to an unregistered model raises `NotRegisteredError`**; it returned `[]`.
+- **`delete()`, `update()` and `count()` honour the whole builder.** `.limit(1).delete()` deleted every match. `delete()` or `update()` with a search or `traverse()`, a second search on one builder, and a search with `traverse()` raise `QueryError`.
+- **`hybrid_search` sends no `method` unless given one**, and refuses `weights`, `alpha` or `rrf_k` outside their methods. Pass `method='weighted'` with `weights`.
+- **`UniSession.commit()` is one transaction.** On failure nothing is written and the changes stay pending. `before_*` hooks all run before any write; `after_*` hooks, also on a transaction, run after the commit.
+- **`UniTransaction.create_edge` takes no keyword arguments**; they were dropped. Pass a `UniEdge` as `properties`.
+- **Names must be plain identifiers.** See Security.
+
+### Plugins
+
+- **Native installs are checked.** `Uni::add_plugin` refuses a duplicate id, an unsupported `abi`, `scope = session`, a missing `depends_on` entry and a failing `init`, with `UniError::PluginRefused` (`UniPluginError`) and a `reason`. Use `Uni::reload` to replace a plugin.
+- **`init` and `shutdown` are called.** `shutdown` runs once per successful `init`: on removal, on reload and at database teardown. `remove_plugin` is refused while another plugin depends on the plugin.
+- **A manifest must match what is registered** (`side_effects`, `determinism`, `provides`). Correct the manifest, or leave `provides` empty.
+- **Surfaces the engine never used are refused at registration**: logical optimizer rules, index kinds, collations and logical types. Register a physical optimizer rule or an index handle instead.
+- **Physical optimizer rules run**, on every physical plan, including the one `EXPLAIN` builds and discards. A rule that changes the plan's column names or types fails the statement.
+- **Writes to a label served by plugin storage are refused**; they went to native storage and could not be read back. Write through the plugin's store.
+- **`on_execute_start` and `on_abort` hooks run**; they were never called. A hook that rejects now stops the statement with `UniError::HookRejected`.
+- **Values must fit the declared type exactly**, for arguments and results of every plugin and user function, and for every loader. `2.5` for an integer is a `TypeError`; a type that never converts is refused at planning where it is known. Values used to be truncated, rounded, stringified or nulled. Convert explicitly, or declare `CypherValue`.
+- **Functions and aggregates declared from Cypher return their declared type exactly.** An `int` function whose body yields `2.5` fails. Use `toInteger(...)`, `round(...)` or `toString(...)` in the body.
+- **Custom functions receive values, not text**, for `Int32`, `Float32`, date and timestamp columns.
+- **Session plugins shadow instance plugins** of the same name on every surface; aggregates, window functions and generators resolved the other way. Rename one if you relied on that.
+- **Zero-argument aggregates must implement `update_rows`**; a native one that implements only `update_batch` is refused at its first batch.
+- **Trigger declarations are validated.** A malformed event filter or a `WHEN` predicate that does not compile is refused. A stored trigger with a malformed filter is listed inactive; drop and re-declare it.
+- **A read-mode procedure that declares writes is refused.** Declare it in write mode, and do not use `ExternalIo` to mark nondeterminism.
+- **Guest errors keep the guest's code** (`0x100` and above). Other guest failures are `0x06`, and an exhausted budget is `0x04`. Match the code; the message text changed.
+- **A WASM component is refused at load when it lacks an export for something it registers.** It no longer needs an `invoke-scalar` export if it registers no scalar function.
+- **Background jobs report failure when they did not run**, and the scheduler counts it as a failure.
+
+### Rust API
+
+- **Minimum Rust version is 1.97**, required by wasmtime 50.
+- **`UniError::recover` and `recover_anyhow` read a typed error from an error's source chain.** They replace the message classifiers (`constraint_from_message`, `parameter_missing_from_message` and the others), which are removed.
+- **New variants break exhaustive matches**: `SchemaChange::AddUniqueConstraint`, `LocyError::Engine`, `NlpExtractError::InvalidOption`. `SimilarToError` option errors are now `SimilarToError::Option`.
+- **`OperatorStats::actual_rows` and `time_ms` are `Option`.**
+- **`FnError` has a private field.** Build it with `FnError::new` or `FnError::retryable`, and attach the error it reports with `with_cause`.
+- **`SchedulerControl` and `HostCypherExecutor` methods take a `&CallerContext` first**, and `HostCypherExecutor` returns `UniError`. `JobHost::compact_storage` returns an error by default.
+- **`TriggerBodySynthesizer` requires `check`**, and `TriggerRouter::from_registry_with_queue` takes the custom-function registry.
+- **Plugin aggregates are resolved per statement.** `uni_cypher`'s `plugin_aggregates` module is gone, `Expr::is_aggregate` takes a closure, and `compile_with_oracles_and_config` takes an aggregate oracle.
+- **`AbduceQuery` and `ExplainRule` have no `return_clause`.**
+- **Bulk and algorithm config types changed.** `BulkConfig::defer_*_indexes` are `Option<bool>`, `IndexRebuildTask` gains `kinds`, `LabelPropagationConfig` loses its write and seed-property fields, and `ProjectionInput`'s `include_reverse` is `Option<bool>`.
+- **`uni-store` adjacency reads take the caller's CSR leases**, and `warm_adjacency*` returns a `CsrLease`. Hold the lease while reading and pass it. `PropertyManager::new` takes a byte budget.
+- **`EntitySnapshot::lance_version` and `StorageManager::get_edge_version_by_id` are removed.** Use `StorageManager::snapshot_version_hwm()`. Older manifests still load.
+- **`SimilarToOptions::k` is removed** and `fts_k` is `Option<f32>`. `build_vector_index_type` returns a `Result`. `LoadOutcome::pool` in `uni-plugin-wasm` is an `Option`.
+- **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
+
+## Security
+
+- **Periodic procedures ran without the caller's authorization.** Statements run by `uni.periodic.submit` and `uni.periodic.iterate` were judged as the anonymous principal, so a caller could make a write its policy denies. They now run as the calling session's principal, with its plugins and within its remaining deadline. A denied statement fails with `UniError::AuthorizationDenied`. Grant the write to callers that need it.
+- **Session Python plugin loads skipped the artifact hash-pin allowlist.** `Session::add_python_plugin` now enforces `PluginTrustConfig::pinned_artifacts` as instance loads do. A module that is not on a non-empty allowlist is refused; pin its digest. An empty allowlist still allows every module.
+- **Cypher injection in the Python OGM.** Edge types, property names and some numeric search options were written into statement text unchecked, so a crafted edge type could delete data. Names must now be plain identifiers (`CypherInjectionError`), property keys must be fields of a registered edge model, search numbers must be numbers (`QueryError`), and property values are bound as parameters.
+- **A write inside `FOREACH` was authorized as a read** in a transaction, and labels inside `CALL {}` and `EXISTS {}` bodies were not passed to the policy. Both now are.
+
+## Fixes
+
+### Data loss and durability
+
+- A CRDT property merges whichever of a vertex's labels declares it. Only the first label was consulted, so other writes replaced the stored value. Values already overwritten are not recovered.
+- Compacting the in-memory edge overlay no longer hides stored edges of a relationship type the session had not traversed. This needed `frozen_segments_compact_threshold = 0`. Overlay compaction, which never ran at its default setting, now runs.
+- A failed commit or DDL statement has no effect. A commit whose log write failed could become durable with the next one, and half of a failed DDL could be saved later (#366).
+- A crash during the first flush no longer leaves the store unopenable.
+- CRDT merges no longer drop concurrent register values, and two writes to a CRDT before a flush merge instead of overwriting.
+- Committed rows that lack a required value no longer block every flush after recovery. They are kept, and later writes are held to the declaration.
+- A `NOT NULL` declared on primary after a fork was created no longer blocks the fork's flushes. The fork's writes are not held to it; promoting a row without the value is refused.
+
+### Wrong answers
+
+- `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
+- Quantified path patterns find stored edges on hops in the other direction.
+- A transaction keeps seeing an edge that a later transaction updated.
+- Removing a label an edge type requires is refused for stored edges too.
+- `COUNT {}` and `EXISTS {}` over a declared label no longer return 0 or false (#365).
+- `DISTINCT ... ORDER BY` keeps its order when the query spills to disk.
+- Each row of a writing clause sees the writes of earlier rows, in `SET`, `MERGE`, `FOREACH` and writing `CALL` subqueries.
+- `CASE`, `coalesce` and `nullIf` keep each value's type; mixed branches were turned into text.
+- Fork promote no longer duplicates vertices that were bulk-loaded, unflushed on primary or carry a map property. The first writable open after upgrading scans each label table once to register vertices bulk-loaded by earlier releases.
+- Every label of a multi-label vertex is auto-embedded, not only the first.
+- Values written outside Cypher are stored in their declared form, so their identity does not depend on the write path.
+- A flush replaces an updated vertex's inverted-index terms, and a `SET` keeps the vertex's `created_at`.
+- `uni.search` keeps `weights` when the sparse arm finds nothing, and `reranker` works on multi-vector and sparse queries.
+- A shared Locy classifier cache no longer serves values of a previously registered calibrator, and EXPLAIN reports the raw probability of a cached output.
+- `allPairsShortestPath` returns distances instead of NULL, and `harmonicCentrality` returns `0.0`, not `-0.0`.
+
+### Other fixes
+
+- A `NOT NULL` auto-embedded column can be bulk-loaded and works with `defer_embeddings`. A row without source text is still refused.
+- Indexes left `ONLINE` or `BUILDING` with nothing built are rebuilt at the next writable open, and a failed build is listed as `FAILED` or `STALE` instead of `ONLINE`.
+- Compaction starts as soon as a flush reaches `max_l1_runs`; frequent flushes used to stall writes for seconds. Compacting a label with a JSON full-text or multi-vector index no longer hangs.
+- `flush_stream_timeout` bounds the time without progress, so a slow flush that keeps committing is not abandoned (#355).
+- Session plugins are found by transactions, prepared statements, Locy and rule registration.
+- Plugin functions, `CASE`, list comprehensions and other expressions work in `CALL` arguments and in property values.
+- Zero-argument plugin procedures, functions and aggregates can be called.
+- `uni.periodic.list` and `elementId()` over a computed expression work, and `uni.system.statistics_refresh` refreshes statistics.
+- A trigger whose predicate cannot be compiled during recovery no longer stops the other triggers.
+- Rules inside an `ASSUME` body can invoke the program's models. `USE module` resolves registered modules.
+- Window functions work in `WITH`; `pow` accepts integers; the bitwise shift functions can be called.
+- DDL `DEFAULT` values apply to new rows on every write path.
+- OGM: `Field(alias=...)` and `eager=True` work, `Vector[N] | None` fields are nullable, and edges can be created between nodes added in the same transaction.
+- `uni import <name>` runs the importer it names.
+
+## Features
+
+- **Indexes on more types.** Scalar indexes on `DATETIME`, `TIME`, `BTIC` and point properties, and on a key of a typed map (`n.m.k`), are built and used.
+- **Inverted and JSON full-text prefilters.** `ANY(x IN n.p WHERE x IN $list)` uses an inverted index, and `CONTAINS` on JSON uses a JSON full-text index. `uni.fts.query` searches JSON columns.
+- **Unique constraints in the schema builder**: `.unique(...)` on labels and edge types, in Rust and Python. `uni.schema.createConstraint` accepts edge types.
+- **Plugin management**: `Uni::plugins()` and `Uni::remove_plugin` cover plugins from every loader and are available in Python.
+- **`UniBuilder::function(name, f)`** registers a custom function before the open, so trigger predicates can call it during recovery. `recovery_trigger_skips()` lists triggers that missed recovered commits.
+- **Triggers can call plugin scalar functions and custom functions** in their predicates.
+- **Cache metrics** in `DatabaseMetrics`: `adjacency_cache_bytes`, `adjacency_cache_evictions`, `adjacency_cache_warms`, `property_cache_bytes` and others.
+- **Correlated subqueries** are planned as joins where possible instead of once per row. EXPLAIN and PROFILE list the rewrites that were declined.
+- **Algorithms with required arguments** accept them in the config map with a graph map, and `allPairsShortestPath`, `harmonicCentrality` and `randomWalk` take `weightProperty`.
+- **`duration({quarters: n})`** and `crs` / `srid` in `point()` are supported.
+- **`CREATE MODEL ... VERSION`** appears in EXPLAIN provenance as `model_version`.
+- **The appender gains `defer_scalar_indexes`.**
+- **OGM**: `AsyncUniSession` gains `begin()`, `update_edge()` and `get_edge()`; `Field(index=...)` accepts `bitmap` and `inverted`; `hybrid_search` accepts `relative_score`, `rsf` and `dbsf`.
+- **`uni_common::options::OptionMap`** is the strict option reader, for plugins and embedders.
+- **`uni_db::Credentials` and `uni_db::Principal`** are re-exported, and `uni --version` works.
+
+## Deprecations
+
+Each item is deprecated in 7.0.0 and removed in 8.0.0.
+
+- `CompactionConfig::worker_threads`: compaction is one task. Remove the setting.
+- `ServerConfig` and its fields: nothing reads them, so `api_key` and `allowed_origins` protect nothing. Enforce authentication in the server that embeds uni-db.
+- `WriterConfig` in `uni-store`: never read. Use `UniConfig`.
+- `SessionHook::on_analyze` and `on_plan`: never called. Use `on_parse` or `on_execute_start`.
+- `OptimizerRuleProvider::rule()`: logical rules are refused. Implement `physical_rule()`.
+- `fusion::fuse_rrf_point`: use `fusion::fuse_mean`.
+- `QueryWarning::RrfPointContext` (Python code `rrf_point_context`): no longer emitted.
+- OGM `Relationship(cascade_delete=...)`: deleting a node always removes its relationships. `True` warns and `False` raises `SchemaError`. Remove the argument.
+- OGM `NotTrackedError`: never raised. Remove references to it.

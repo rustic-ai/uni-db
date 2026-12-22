@@ -88,7 +88,7 @@ class NotPersisted(SessionError):
 
 
 class _NotTrackedError(SessionError):
-    """Deprecated: never raised. Accessing the name warns; removed next release."""
+    """Deprecated: never raised. Accessing the name warns; removed in 8.0.0."""
 
 
 class TransactionError(SessionError):
@@ -136,7 +136,7 @@ def _deprecated_not_tracked(stacklevel: int) -> type[SessionError]:
 
     warnings.warn(
         "uni_pydantic.NotTrackedError is deprecated: no operation raises it. "
-        "Remove references to it; it will be removed in the next release.",
+        "Remove references to it; it will be removed in 8.0.0.",
         DeprecationWarning,
         stacklevel=stacklevel + 1,
     )

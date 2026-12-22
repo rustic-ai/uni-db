@@ -669,7 +669,7 @@ All inherit from `UniPydanticError`.
 | `ValidationError` | A stored row does not satisfy its model while hydrating (query, `get`, relationships, `cypher(result_type=)`); pydantic error chained; constructing a model directly still raises pydantic's own `pydantic.ValidationError` |
 | `NotRegisteredError` | Loading a relationship whose target model is not registered |
 | `NotPersisted` | `refresh()` or edge op on entity without VID (a node `add`-ed to the same transaction is accepted by `tx.create_edge`) |
-| `NotTrackedError` | Deprecated, never raised; accessing it warns; removed next release |
+| `NotTrackedError` | Deprecated, never raised; accessing it warns; removed in 8.0.0 |
 | `RelationshipError` | `eager_load()` names a field that is not a relationship |
 | `TransactionError` | Transaction state violation (double commit, etc.) |
 | `QueryError` | Query failure or `one()` with != 1 result |

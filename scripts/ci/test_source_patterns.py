@@ -44,7 +44,7 @@ MUST_REPORT = [
     "`build_hidden` (crates/demo/src/consumed.rs:14) destructures `DemoBuilder` but binds `b` to `_`",
     "`build_missing` (crates/demo/src/consumed.rs:28) does not destructure `DemoBuilder`",
     "consumed-inputs: `vanished` is no longer defined in crates/demo/src/consumed.rs",
-    "pending entry for `build_hidden` / `DemoBuilder` (line 11) must name the workstream",
+    "pending entry for `build_hidden` / `DemoBuilder` (line 11) must name the issue",
     "pending entry for `build_ok` / `DemoBuilder` (line 12) is already exhaustive (crates/demo/src/consumed.rs:19)",
     "pending entry for `build_ignored` / `DemoBuilder` (line 13) is already exhaustive (crates/demo/src/consumed.rs:24)",
     # consumed-inputs (b): option maps.
@@ -57,7 +57,7 @@ MUST_REPORT = [
     "`DemoConfig.echoed` (crates/demo/src/consumed.rs) is never read",
     "`DemoConfig.cloned` (crates/demo/src/consumed.rs) is never read",
     "`DemoConfig.revived` is listed as dead (line 21) but is read at crates/demo/src/consumed.rs:",
-    "dead entry `DemoConfig.unowned` (line 23) must name the workstream",
+    "dead entry `DemoConfig.unowned` (line 23) must name the issue",
     "dead entry `DemoConfig.dead_no_owner` names no field of a `live` struct",
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
@@ -89,7 +89,7 @@ MUST_NOT_REPORT = [
     "`InUnitTest`",
     "`NoMetrics` (crates/demo/src/exec.rs:5) is in a file that builds no",
     # consumed-inputs: a full destructure, an `ignore`d `_` binding, a pattern
-    # inside a tuple variant, a pending entry naming its workstream, a clean
+    # inside a tuple variant, a pending entry naming its issue, a clean
     # option parser (raw reads in a comment, a string or a same-named function
     # outside its impl do not count), a field read once, a field read through
     # a called method, a deprecated field and an owned dead field all pass.

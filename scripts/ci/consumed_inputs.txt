@@ -4,14 +4,14 @@
 #   destructure FILE FN STRUCT       FN destructures STRUCT naming every field
 #   ignore FILE FN STRUCT.FIELD      one `_` binding allowed in that pattern
 #   pending FILE FN STRUCT           not exhaustive yet; the reason names the
-#                                    workstream that makes it so
+#                                    issue that makes it so
 #   options FILE FN                  FN reads its option map through OptionMap
 #                                    and calls finish()
 #   live FILE STRUCT                 every pub field of STRUCT is read somewhere
-#   dead STRUCT.FIELD                a known-dead field and its owner workstream
+#   dead STRUCT.FIELD                a known-dead field and its owner issue
 #
-# Every line ends with ` -- reason`. A `pending` or `dead` reason names a
-# workstream (W1..W7, from the Step 4 plan); the rule refuses one that does not.
+# Every line ends with ` -- reason`. A `pending` or `dead` reason names an
+# issue (`#123`); the rule refuses one that does not.
 
 # --- Single-consumer sites: exhaustive destructure ---------------------------
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateFullTextIndex -- the only consumer of the FULLTEXT DDL node; a new field must reach the index config
@@ -66,13 +66,13 @@ live crates/uni-common/src/config.rs WriteThrottleConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs WriterLeaseConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs ObjectStoreConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs FileSandboxConfig -- nested in UniConfig
-live crates/uni-common/src/config.rs ServerConfig -- deprecated (read by nothing; removed in 7.0.0): every field is #[deprecated]
+live crates/uni-common/src/config.rs ServerConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
 live crates/uni-locy/src/config.rs LocyConfig -- Locy evaluation configuration, Rust and Python
 live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature and pinning policy
 live crates/uni-bulk/src/bulk.rs BulkConfig -- bulk loader options, Rust and Python
 live crates/uni-plugin-host/src/observability.rs OtelConfig -- plugin tracing export
 live crates/uni-plugin/src/circuit_breaker.rs BreakerConfig -- plugin circuit breaker
-live crates/uni-store/src/runtime/writer.rs WriterConfig -- deprecated (read by nothing; removed in 7.0.0): every field is #[deprecated]
+live crates/uni-store/src/runtime/writer.rs WriterConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
 live crates/uni-common/src/core/schema/index_types.rs VectorIndexConfig -- vector index definition (DDL, procedures, Python)
 live crates/uni-common/src/core/schema/index_types.rs SparseVectorIndexConfig -- sparse index definition
 live crates/uni-common/src/core/schema/index_types.rs FullTextIndexConfig -- full-text index definition

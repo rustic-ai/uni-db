@@ -315,8 +315,8 @@ pub enum QueryWarning {
     /// No longer emitted: `similar_to`'s default fusion is `method: 'mean'`,
     /// and an explicit `method: 'rrf'` over several sources is refused.
     #[deprecated(
-        since = "6.1.0",
-        note = "never emitted: similar_to defaults to method 'mean' and refuses 'rrf' over several sources"
+        since = "7.0.0",
+        note = "never emitted: similar_to defaults to method 'mean' and refuses 'rrf' over several sources; removed in 8.0.0"
     )]
     RrfPointContext,
     /// Generic warning message.
