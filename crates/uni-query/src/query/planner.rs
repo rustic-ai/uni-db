@@ -12936,13 +12936,7 @@ impl QueryPlanner {
                 if_not_exists,
             }) => {
                 reject_unknown_index_options("FULLTEXT", &options, FULLTEXT_INDEX_OPTIONS)?;
-                let tokenizer = Self::parse_tokenizer_options(&options)?;
-                let with_positions = match options.get("with_positions") {
-                    None => true,
-                    Some(v) => v.as_bool().ok_or_else(|| {
-                        anyhow!("FULLTEXT index option `with_positions` must be a boolean")
-                    })?,
-                };
+                let (tokenizer, with_positions) = Self::parse_fulltext_options(&options)?;
                 Ok(LogicalPlan::CreateFullTextIndex {
                     config: FullTextIndexConfig {
                         name,
@@ -13117,23 +13111,29 @@ impl QueryPlanner {
         }
     }
 
-    /// Parse `CREATE FULLTEXT INDEX ... OPTIONS { ... }` into a [`TokenizerConfig`].
+    /// Parse `CREATE FULLTEXT INDEX ... OPTIONS { ... }` into a [`TokenizerConfig`]
+    /// and the `with_positions` flag.
     ///
     /// With no analyzer-related options the result is [`TokenizerConfig::Standard`]
     /// (the unchanged default). Recognized keys:
     /// `analyzer`/`tokenizer` (base tokenizer name), `language`, `stemmer`/`stem`,
-    /// `stopwords` (bool or explicit list), `ascii_folding`, `lower_case`,
-    /// `max_token_length`, `ngram_min`/`ngram_max`.
+    /// `stopwords`/`stop_words` (bool or explicit list), `ascii_folding`,
+    /// `lower_case`, `max_token_length`, `ngram_min`/`ngram_max`. The options
+    /// are read through [`uni_common::options::OptionMap`], so every value is
+    /// type-checked; none falls back to its default. `with_positions` is not a
+    /// tokenizer option, but it is read here too (default `true`), so one map
+    /// reads every key.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown `language`, an unusable `ngram_min`/`ngram_max`
-    /// range, or an option value of the wrong type.
-    fn parse_tokenizer_options(
+    /// range, gram bounds on a tokenizer other than `ngram`, a value of the wrong
+    /// type, a `max_token_length` below 1, or both spellings of one option.
+    fn parse_fulltext_options(
         options: &std::collections::HashMap<String, Value>,
-    ) -> Result<TokenizerConfig> {
+    ) -> Result<(TokenizerConfig, bool)> {
         // Keys that, when present, opt into the richer analyzer pipeline.
-        const ANALYZER_KEYS: [&str; 11] = [
+        const ANALYZER_KEYS: [&str; 12] = [
             "analyzer",
             "tokenizer",
             "language",
@@ -13145,45 +13145,60 @@ impl QueryPlanner {
             "lower_case",
             "max_token_length",
             "ngram_min",
+            "ngram_max",
         ];
-        let has_ngram_max = options.contains_key("ngram_max");
-        if !has_ngram_max && !ANALYZER_KEYS.iter().any(|k| options.contains_key(*k)) {
+        let mut map = uni_common::options::OptionMap::from_map("FULLTEXT index", options);
+        let with_positions = map.take_or("with_positions", true)?;
+        if !ANALYZER_KEYS.iter().any(|k| options.contains_key(*k)) {
             // No FTS analyzer options → keep the historical default.
-            return Ok(TokenizerConfig::Standard);
+            map.finish()?;
+            return Ok((TokenizerConfig::Standard, with_positions));
         }
 
-        let base_raw = options
-            .get("analyzer")
-            .or_else(|| options.get("tokenizer"))
-            .and_then(|v| v.as_str());
-        let ngram_min = options.get("ngram_min").and_then(|v| v.as_i64());
-        let ngram_max = options.get("ngram_max").and_then(|v| v.as_i64());
+        let base_raw = take_one_spelling::<String>(&mut map, "analyzer", "tokenizer")?;
+        let ngram_min = map.take_in::<u32, _>("ngram_min", 1..)?;
+        let ngram_max = map.take_in::<u32, _>("ngram_max", 1..)?;
 
-        let base = match base_raw.map(|s| s.to_ascii_lowercase()).as_deref() {
+        let base = match base_raw.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("standard") | Some("simple") | None => BaseTokenizer::Simple,
             Some("whitespace") => BaseTokenizer::Whitespace,
             Some("raw") | Some("keyword") => BaseTokenizer::Raw,
             Some("ngram") => {
                 let min = ngram_min.unwrap_or(3);
                 let max = ngram_max.unwrap_or_else(|| min.max(3));
-                if min < 1 || min > max {
-                    return Err(anyhow!(
-                        "invalid ngram options: ngram_min ({min}) must be >= 1 and <= ngram_max ({max})"
-                    ));
+                if min > max {
+                    return Err(map
+                        .invalid(
+                            "ngram_min",
+                            format!(
+                                "invalid ngram options: ngram_min ({min}) must be <= ngram_max ({max})"
+                            ),
+                        )
+                        .into());
                 }
-                BaseTokenizer::Ngram {
-                    min: min as u32,
-                    max: max as u32,
-                }
+                BaseTokenizer::Ngram { min, max }
             }
             // Passthrough for backend-native tokenizers (e.g. "jieba/default",
             // "lindera/ipadic"); preserve the original casing.
-            Some(_) => BaseTokenizer::Custom(base_raw.unwrap().to_string()),
+            Some(_) => BaseTokenizer::Custom(base_raw.clone().unwrap_or_default()),
         };
+        if !matches!(base, BaseTokenizer::Ngram { .. }) {
+            for (key, given) in [("ngram_min", ngram_min), ("ngram_max", ngram_max)] {
+                if given.is_some() {
+                    return Err(map
+                        .invalid(
+                            key,
+                            "applies only to tokenizer 'ngram'; add tokenizer: 'ngram' or \
+                             drop it",
+                        )
+                        .into());
+                }
+            }
+        }
 
-        let language = match options.get("language").and_then(|v| v.as_str()) {
+        let language = match map.take::<String>("language")? {
             None => FtsLanguage::English,
-            Some(s) => Self::parse_fts_language(s)?,
+            Some(s) => Self::parse_fts_language(&s).map_err(|e| map.invalid("language", e))?,
         };
 
         // Unset filters take the base tokenizer's defaults, so a tokenizer
@@ -13192,49 +13207,42 @@ impl QueryPlanner {
         // filters on, except that n-grams are neither stemmed nor
         // stop-word filtered.
         let defaults = AnalyzerConfig::defaults_for(&base);
-        let lower_case = options
-            .get("lower_case")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.lower_case);
-        let stem = options
-            .get("stemmer")
-            .or_else(|| options.get("stem"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.stem);
-        let ascii_folding = options
-            .get("ascii_folding")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.ascii_folding);
-        let max_token_length = options
-            .get("max_token_length")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.max(0) as u32);
+        let lower_case = map.take_or("lower_case", defaults.lower_case)?;
+        let stem = take_one_spelling::<bool>(&mut map, "stemmer", "stem")?.unwrap_or(defaults.stem);
+        let ascii_folding = map.take_or("ascii_folding", defaults.ascii_folding)?;
+        let max_token_length = map.take_in::<u32, _>("max_token_length", 1..)?;
 
         // `stopwords`/`stop_words` accepts either a bool toggle or an explicit
         // list of stop words (which also enables removal).
-        let stopwords_val = options
-            .get("stopwords")
-            .or_else(|| options.get("stop_words"));
-        let (remove_stop_words, custom_stop_words) = match stopwords_val {
+        let stopwords = match (
+            map.take_value("stopwords").filter(|v| !v.is_null()),
+            map.take_value("stop_words").filter(|v| !v.is_null()),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(map
+                    .invalid(
+                        "stop_words",
+                        "`stopwords` and `stop_words` are two spellings of one option; give one",
+                    )
+                    .into());
+            }
+            (Some(v), None) => Some(("stopwords", v.into_owned())),
+            (None, Some(v)) => Some(("stop_words", v.into_owned())),
+            (None, None) => None,
+        };
+        let (remove_stop_words, custom_stop_words) = match stopwords {
             None => (defaults.remove_stop_words, None),
-            Some(v) => {
-                if let Some(arr) = v.as_array() {
-                    let words: Vec<String> = arr
-                        .iter()
-                        .filter_map(|w| w.as_str().map(|s| s.to_string()))
-                        .collect();
-                    (true, Some(words))
-                } else if let Some(b) = v.as_bool() {
-                    (b, None)
-                } else {
-                    return Err(anyhow!(
-                        "invalid `stopwords` option: expected a boolean or a list of strings"
-                    ));
-                }
+            Some((_, Value::Bool(b))) => (b, None),
+            Some((key, v @ Value::List(_))) => (true, Some(map.read::<Vec<String>>(key, &v)?)),
+            Some((key, _)) => {
+                return Err(map
+                    .invalid(key, "expected a boolean or a list of strings")
+                    .into());
             }
         };
+        map.finish()?;
 
-        Ok(TokenizerConfig::Analyzer(AnalyzerConfig {
+        let tokenizer = TokenizerConfig::Analyzer(AnalyzerConfig {
             base,
             language,
             lower_case,
@@ -13243,7 +13251,17 @@ impl QueryPlanner {
             custom_stop_words,
             ascii_folding,
             max_token_length,
-        }))
+        });
+        Ok((tokenizer, with_positions))
+    }
+
+    /// The tokenizer half of [`Self::parse_fulltext_options`], for the unit
+    /// tests.
+    #[cfg(test)]
+    fn parse_tokenizer_options(
+        options: &std::collections::HashMap<String, Value>,
+    ) -> Result<TokenizerConfig> {
+        Ok(Self::parse_fulltext_options(options)?.0)
     }
 
     /// Map a language name (case-insensitive) onto an [`FtsLanguage`].
@@ -16538,6 +16556,24 @@ fn scalar_index_ddl_type(options: &HashMap<String, Value>) -> Result<ScalarIndex
     };
     opts.finish()?;
     Ok(index_type)
+}
+
+/// Reads an option that has two spellings (`analyzer` / `tokenizer`): either
+/// may be given, not both, since one of the two values would be dropped.
+fn take_one_spelling<T: uni_common::options::FromOption>(
+    map: &mut uni_common::options::OptionMap<'_>,
+    first: &str,
+    second: &str,
+) -> std::result::Result<Option<T>, uni_common::options::OptionError> {
+    let a = map.take::<T>(first)?;
+    let b = map.take::<T>(second)?;
+    match (a, b) {
+        (Some(_), Some(_)) => Err(map.invalid(
+            second,
+            format!("`{first}` and `{second}` are two spellings of one option; give one"),
+        )),
+        (a, b) => Ok(a.or(b)),
+    }
 }
 
 /// The OPTIONS a `CREATE FULLTEXT INDEX` accepts.

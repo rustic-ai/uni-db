@@ -251,22 +251,22 @@ impl_wasm_call_err!(crate::bindings::algorithm::uni::plugin::types::FnError);
 /// Collapse a typed export call's nested result into our error model.
 ///
 /// `Ok(Ok(bytes))` is the success path; `Ok(Err(fn_err))` is a plugin-returned
-/// fn-error; the outer `Err` is a wasmtime trap. Resource-limit traps (fuel
-/// exhaustion, epoch/wall-clock interrupt) classify as
-/// [`WasmError::ResourceLimit`]; everything else as [`WasmError::Invoke`],
-/// tagged with `label` (the export name).
+/// fn-error, kept whole as [`WasmError::Guest`]; the outer `Err` is a wasmtime
+/// trap. Resource-limit traps (fuel exhaustion, epoch/wall-clock interrupt)
+/// classify as [`WasmError::ResourceLimit`]; every other trap as
+/// [`WasmError::Invoke`], tagged with `label` (the export name).
 fn map_call<E: WasmCallErr>(
     label: &str,
     result: Result<Result<Vec<u8>, E>, wasmtime::Error>,
 ) -> Result<Vec<u8>, WasmError> {
     match result {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(fn_err)) => Err(WasmError::Invoke(format!(
-            "{label} fn-error code={} retryable={}: {}",
-            fn_err.code(),
-            fn_err.retryable(),
-            fn_err.message()
-        ))),
+        Ok(Err(fn_err)) => Err(WasmError::Guest {
+            export: label.to_owned(),
+            code: fn_err.code(),
+            message: fn_err.message().to_owned(),
+            retryable: fn_err.retryable(),
+        }),
         Err(e) => Err(classify_trap(label, &e)),
     }
 }
@@ -297,8 +297,9 @@ impl ScalarPluginInstance {
     ///
     /// # Errors
     ///
-    /// - [`WasmError::Invoke`] if the underlying wasmtime call traps or
-    ///   the plugin returns a fn-error.
+    /// - [`WasmError::Guest`] if the plugin returns a fn-error.
+    /// - [`WasmError::Invoke`] or [`WasmError::ResourceLimit`] if the call
+    ///   traps.
     pub fn invoke_scalar(&mut self, qname: &str, ipc: &[u8]) -> Result<Vec<u8>, WasmError> {
         let result = self
             .bindings

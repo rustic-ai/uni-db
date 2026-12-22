@@ -128,6 +128,8 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
         endpoint
     } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
         identity
+    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
+        ephemeral
     } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
@@ -188,6 +190,8 @@ fn into_execution_error(
         endpoint
     } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
         identity
+    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
+        ephemeral
     } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
@@ -256,6 +260,8 @@ fn into_stream_error(
         endpoint
     } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
         identity
+    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
+        ephemeral
     } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {

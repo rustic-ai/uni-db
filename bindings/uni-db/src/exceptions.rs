@@ -6,6 +6,11 @@
 //! Every `UniError` variant maps to a dedicated Python exception class rooted
 //! under `UniError(Exception)`.  This lets Python callers write
 //! `except uni_db.UniLabelNotFoundError` instead of matching on message strings.
+//!
+//! [`uni_error_to_pyerr`] names every variant: it carries
+//! `#[deny(clippy::wildcard_enum_match_arm)]` (enforced by the
+//! `exhaustive-match` rule in `scripts/ci/check_source_patterns.py`), so a new
+//! `UniError` variant fails clippy until it is mapped here.
 
 use pyo3::prelude::*;
 use pyo3::{create_exception, exceptions::PyException};
@@ -113,6 +118,20 @@ create_exception!(
 create_exception!(_uni_db, UniQueryError, UniError, "Query execution error.");
 create_exception!(
     _uni_db,
+    UniEphemeralWriteError,
+    UniQueryError,
+    "A write targeted an ephemeral (in-query, return-only) node or edge, such \
+     as one `uni.create.vNode` minted. Carries `kind` (`node` or `edge`) and `id`."
+);
+create_exception!(
+    _uni_db,
+    UniTriggerRejectedError,
+    UniError,
+    "A synchronous before-mutation or before-commit trigger rejected the \
+     commit. Carries `trigger` and `reason`."
+);
+create_exception!(
+    _uni_db,
     UniModelCalibrationNotRegisteredError,
     UniQueryError,
     "A Locy model declares `CALIBRATION <method>` but the classifier registered \
@@ -136,6 +155,14 @@ create_exception!(
     UniTransactionError,
     "The operation cannot run in a transaction that holds uncommitted writes, \
      because its effect is not transactional. Carries `operation` and `reason`."
+);
+create_exception!(
+    _uni_db,
+    UniTransactionRollbackOnlyError,
+    UniTransactionError,
+    "A previous statement in this transaction failed, so it can only be rolled \
+     back: every further statement and `commit()` is refused. Roll back and \
+     retry in a fresh transaction."
 );
 create_exception!(
     _uni_db,
@@ -201,6 +228,15 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniGraphComputeIncompleteError,
+    UniError,
+    "A graph algorithm stopped before completing: its wall-clock deadline, its \
+     iteration cap or its native-work budget ran out. Carries `reason` \
+     (`timeout`, `iteration_limit` or `exhausted`), `algorithm`, `elapsed_ms`, \
+     `iterations`, `work_charged` and `work_budget`."
+);
+create_exception!(
+    _uni_db,
     UniLocyIncompleteError,
     UniError,
     "Locy evaluation stopped before completing (timeout or iteration limit). \
@@ -239,6 +275,20 @@ create_exception!(
     UniPermissionDeniedError,
     UniError,
     "Permission denied."
+);
+create_exception!(
+    _uni_db,
+    UniAuthorizationDeniedError,
+    UniPermissionDeniedError,
+    "An authorization policy denied the operation for the session's principal \
+     (attribute: reason)."
+);
+create_exception!(
+    _uni_db,
+    UniAuthenticationError,
+    UniError,
+    "The credentials matched no authentication provider, or the provider \
+     rejected them (attribute: reason)."
 );
 
 // Storage & I/O
@@ -307,6 +357,13 @@ create_exception!(
     UniForkNotFoundError,
     UniError,
     "Fork with the given name does not exist."
+);
+create_exception!(
+    _uni_db,
+    UniForkNameInvalidError,
+    UniInvalidArgumentError,
+    "The fork name is empty, all whitespace, too long, or contains control \
+     characters; nothing was created (attribute: reason)."
 );
 create_exception!(
     _uni_db,
@@ -454,6 +511,9 @@ pub fn warn_shutdown_failed(py: Python<'_>, e: &PyErr) {
     }
 }
 
+///
+/// Every variant is named: a new one fails clippy here until it is mapped.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
     use uni_common::UniError::*;
     let msg = e.to_string();
@@ -471,6 +531,7 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         ConstraintConflict { .. } => UniConstraintConflictError::new_err(msg),
         LockTimeout { .. } => UniLockTimeoutError::new_err(msg),
         TransactionAlreadyCompleted => UniTransactionAlreadyCompletedError::new_err(msg),
+        TransactionRollbackOnly => UniTransactionRollbackOnlyError::new_err(msg),
         ReadOnly { .. } => UniReadOnlyError::new_err(msg),
         StoreLocked { store, holder } => {
             let err = UniStoreLockedError::new_err(msg);
@@ -550,6 +611,17 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        GraphComputeIncomplete { detail } => {
+            fork_err_with(UniGraphComputeIncompleteError::new_err(msg), |_py, val| {
+                val.setattr("reason", detail.reason.as_str())?;
+                val.setattr("algorithm", detail.algorithm.as_str())?;
+                val.setattr("elapsed_ms", detail.elapsed_ms)?;
+                val.setattr("iterations", detail.iterations)?;
+                val.setattr("work_charged", detail.work_charged)?;
+                val.setattr("work_budget", detail.work_budget)?;
+                Ok(())
+            })
+        }
         Type { .. } => UniTypeError::new_err(msg),
         Constraint { .. } => UniConstraintError::new_err(msg),
         Storage { .. } => UniStorageError::new_err(msg),
@@ -567,6 +639,29 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         StaleDerivedFacts { .. } => UniStaleDerivedFactsError::new_err(msg),
         RuleConflict { .. } => UniRuleConflictError::new_err(msg),
         HookRejected { .. } => UniHookRejectedError::new_err(msg),
+        TriggerRejected { trigger, reason } => {
+            fork_err_with(UniTriggerRejectedError::new_err(msg), |_py, val| {
+                val.setattr("trigger", trigger)?;
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        AuthenticationFailed { reason } => {
+            fork_err_with_attrs::<UniAuthenticationError>(msg, &[("reason", reason)])
+        }
+        AuthorizationDenied { reason } => {
+            fork_err_with_attrs::<UniAuthorizationDeniedError>(msg, &[("reason", reason)])
+        }
+        EphemeralWriteAttempt { kind, id } => {
+            fork_err_with(UniEphemeralWriteError::new_err(msg), |_py, val| {
+                val.setattr("kind", kind)?;
+                val.setattr("id", id)?;
+                Ok(())
+            })
+        }
+        ForkNameInvalid { reason } => {
+            fork_err_with_attrs::<UniForkNameInvalidError>(msg, &[("reason", reason)])
+        }
 
         // Fork lifecycle (Phase 4b). The four payload-bearing variants
         // get their fields attached as Python attributes so callers can
@@ -722,6 +817,14 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 R::InUse => UniPluginInUseError::new_err(msg),
                 R::DependencyMissing => UniPluginDependencyError::new_err(msg),
                 R::AbiUnsupported => UniPluginAbiError::new_err(msg),
+                R::AlreadyInstalled
+                | R::NotInstalled
+                | R::ScopeUnsupported
+                | R::SurfaceUnsupported
+                | R::ManifestMismatch
+                | R::GuestReload => UniPluginError::new_err(msg),
+                // `PluginRefusal` is `#[non_exhaustive]`: the arm is required,
+                // and the deny above fails clippy while a refusal is unnamed.
                 _ => UniPluginError::new_err(msg),
             };
             fork_err_with(err, |_py, val| {
@@ -730,7 +833,9 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
-        // Catch-all for future variants (non_exhaustive)
+        // `UniError` is `#[non_exhaustive]`, so the arm is required; it
+        // matches nothing while every variant is named above, which
+        // `#[deny(clippy::wildcard_enum_match_arm)]` enforces.
         _ => UniError::new_err(msg),
     }
 }
@@ -818,11 +923,14 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Query & parse
         UniParseError,
         UniQueryError,
+        UniEphemeralWriteError,
+        UniTriggerRejectedError,
         UniModelCalibrationNotRegisteredError,
         UniParameterMissingError,
         UniTypeError,
         // Transaction
         UniTransactionError,
+        UniTransactionRollbackOnlyError,
         UniUncommittedWritesError,
         UniTransactionConflictError,
         UniTransactionAlreadyCompletedError,
@@ -836,12 +944,15 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniWriteStalledError,
         UniRegexBacktrackLimitError,
         UniLocyIncompleteError,
+        UniGraphComputeIncompleteError,
         // Access control
         UniReadOnlyError,
         UniStoreLockedError,
         UniStaleWalError,
         UniWriterFencedError,
         UniPermissionDeniedError,
+        UniAuthorizationDeniedError,
+        UniAuthenticationError,
         // Storage & I/O
         UniStorageError,
         UniIOError,
@@ -861,6 +972,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniLocyRuntimeError,
         // Fork lifecycle (Phase 4b)
         UniForkNotFoundError,
+        UniForkNameInvalidError,
         UniForkAlreadyExistsError,
         UniForkInUseError,
         UniForkInflightTxError,

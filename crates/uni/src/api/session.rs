@@ -456,15 +456,10 @@ impl Session {
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        use uni_plugin::traits::procedure::ProcedureMode;
-        match (
+        crate::api::plugins::effective_procedure_mode(
             registered_mode(&self.session_plugin_registry, name),
             registered_mode(&self.db.plugin_registry, name),
-        ) {
-            (Some(ProcedureMode::Read), Some(other)) => Some(other),
-            (Some(mode), _) => Some(mode),
-            (None, other) => other,
-        }
+        )
     }
 
     /// Run an administrative statement (only reads plus `Dbms`-mode

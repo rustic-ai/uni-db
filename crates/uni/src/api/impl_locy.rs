@@ -895,12 +895,13 @@ impl<'a> LocyEngine<'a> {
             .await
     }
 
-    /// The mode a registered procedure is declared with, by name.
+    /// The mode a registered procedure is declared with, by name, as the
+    /// session in scope sees it (its own registry, then the instance one).
     fn registered_procedure_mode(
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::registered_procedure_mode(&self.db.plugin_registry, name)
+        crate::api::plugins::scoped_procedure_mode(&self.db.plugin_registry, name)
     }
 
     /// Evaluate an already-compiled Locy program with custom config.
@@ -4135,8 +4136,9 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
         };
         let result = match &self.session_plugins {
             Some(plugins) => {
-                uni_query::scoped_with_session_context(
+                uni_query::scoped_with_locy_context(
                     Arc::clone(plugins),
+                    Arc::clone(&db.plugin_registry),
                     self.principal.clone(),
                     run,
                 )

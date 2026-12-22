@@ -13,3 +13,4 @@ crates/uni-cypher/src/visit.rs walk_set_item -- reaches SET / ON MATCH / ON CREA
 crates/uni-cypher/src/visit.rs walk_remove_item -- reaches REMOVE expressions
 crates/uni-cypher/src/visit.rs is_write -- the write classification of a clause
 crates/uni-cypher/src/visit.rs is_read_only -- the read-only classification of a schema command
+bindings/uni-db/src/exceptions.rs uni_error_to_pyerr -- maps every UniError variant to its typed Python exception; a new variant must not fall into a catch-all

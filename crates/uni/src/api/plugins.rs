@@ -189,6 +189,38 @@ fn registered_procedure_signature<T>(
         .map(|e| field(&e.signature))
 }
 
+/// The mode of a procedure registered in a session's registry (`session`)
+/// and/or the instance registry (`instance`), as one statement on that
+/// session sees it: the session's, unless that is `Read` and the instance
+/// registry holds a more privileged one; `None` when neither holds it.
+pub(crate) fn effective_procedure_mode(
+    session: Option<uni_plugin::traits::procedure::ProcedureMode>,
+    instance: Option<uni_plugin::traits::procedure::ProcedureMode>,
+) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+    use uni_plugin::traits::procedure::ProcedureMode;
+    match (session, instance) {
+        (Some(ProcedureMode::Read), Some(other)) => Some(other),
+        (Some(mode), _) => Some(mode),
+        (None, other) => other,
+    }
+}
+
+/// The mode of `name` for the statement running now: the session-local
+/// registry in scope (`uni_query::current_session_plugin_registry`, set by
+/// the Locy and Cypher entry points), then `instance`.
+///
+/// The Locy gates (the session-level refusal of schema and administrative
+/// procedures, the authorization verbs) use it, so a procedure registered on
+/// the session is classified as `session.query` would classify it.
+pub(crate) fn scoped_procedure_mode(
+    instance: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+    let session = uni_query::current_session_plugin_registry()
+        .and_then(|registry| registered_procedure_mode(&registry, name));
+    effective_procedure_mode(session, registered_procedure_mode(instance, name))
+}
+
 /// Register the framework-wide built-in plugins into a fresh
 /// `PluginRegistry`. Called once at `Uni::build()` time.
 ///

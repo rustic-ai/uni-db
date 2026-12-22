@@ -432,7 +432,7 @@ Dict-like: `row["col"]`, `row[0]`, `"col" in row`, `row.to_dict()`, `row.get("co
 
 ### QueryCursor
 
-`columns: list[str]`, `fetch_one() -> dict|None`, `fetch_many(n) -> list[dict]`, `fetch_all() -> list[dict]`, `close()`. Iterable + context manager.
+`columns: list[str]`, `fetch_one() -> Row|None`, `fetch_many(n) -> list[Row]`, `fetch_all() -> list[Row]`, `close()`. Iterable (yields `Row`) + context manager; the async cursor returns the same types.
 
 ### ExecuteResult
 
@@ -503,8 +503,8 @@ Opaque wrapper from `LocyResult.derived_fact_set`, passed to `tx.apply()`. Prope
 
 ```python
 class LocyConfig:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         max_iterations: int | None = None,
         timeout_secs: float | None = None,
         allow_partial: bool | None = None,
@@ -524,7 +524,7 @@ class LocyConfig:
         neural_predicates_preview: bool | None = None,
         classifier_cache_max: int | None = None,
         returned_rules: str | list[str] | None = None,  # "all" | "none" | rule names
-    ) -> None: ...
+    ) -> LocyConfig: ...
     # All params available as read-only properties
 ```
 
@@ -669,18 +669,24 @@ UniError (base)
   +-- UniParseError
   +-- UniQueryError
   |     +-- UniParameterMissingError      (a $param was not supplied)
+  |     +-- UniEphemeralWriteError        (write to a return-only vNode/vRelationship; .kind, .id)
+  +-- UniTriggerRejectedError             (a before-trigger vetoed the commit; .trigger, .reason)
   +-- UniTypeError
   +-- UniRegexBacktrackLimitError
   +-- UniTransactionError
   |     +-- UniUncommittedWritesError     (operation cannot run with uncommitted writes)
+  |     +-- UniTransactionRollbackOnlyError (a statement failed; only rollback() succeeds)
   +-- UniTransactionConflictError / UniTransactionAlreadyCompletedError / UniTransactionExpiredError
   +-- UniCommitTimeoutError
   +-- UniLockTimeoutError                 (FOR UPDATE row lock wait; retriable)
   +-- UniWriteStalledError                (write throttle hard limit with compaction disabled)
   +-- UniMemoryLimitExceededError
   +-- UniTimeoutError
+  +-- UniGraphComputeIncompleteError      (graph algorithm out of time/iterations/work; .reason, ...)
   +-- UniReadOnlyError
   +-- UniPermissionDeniedError
+  |     +-- UniAuthorizationDeniedError   (an authz policy denied it; .reason)
+  +-- UniAuthenticationError              (credentials refused; .reason)
   +-- UniWriteContextAlreadyActiveError
   +-- UniCancelledError
   +-- UniStorageError
@@ -689,6 +695,7 @@ UniError (base)
   +-- UniSnapshotNotFoundError
   +-- UniRestoreBlockedByForksError       (restore_snapshot refused while forks exist)
   +-- UniInvalidArgumentError
+  |     +-- UniForkNameInvalidError       (empty / too long / control characters; .reason)
   +-- UniStaleDerivedFactsError
   +-- UniRuleConflictError
   +-- UniHookRejectedError

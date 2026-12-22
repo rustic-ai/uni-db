@@ -16,6 +16,7 @@ use std::collections::HashMap;
 // Re-export TemporalType so downstream modules (expr_eval, etc.) that import from
 // `crate::datetime::TemporalType` continue to work.
 pub use uni_common::TemporalType;
+use uni_common::options::{OptionError, OptionErrorKind};
 use uni_common::{TemporalValue, Value};
 
 // ============================================================================
@@ -1266,10 +1267,277 @@ fn eval_date(args: &[Value]) -> Result<Value> {
                 Err(anyhow!("date(): temporal value has no date component"))
             }
         }
-        Value::Map(map) => eval_date_from_map(map),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::Date, map)?;
+            eval_date_from_map(map)
+        }
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("date() expects a string or map argument")),
     }
+}
+
+// ============================================================================
+// Map-argument keys
+// ============================================================================
+
+/// Date components a calendar map takes (`date({year, month, day})`, the week
+/// and quarter forms, `ordinalDay`).
+const DATE_COMPONENTS: &[&str] = &[
+    "year",
+    "month",
+    "day",
+    "week",
+    "dayOfWeek",
+    "quarter",
+    "dayOfQuarter",
+    "ordinalDay",
+];
+
+/// Time-of-day components a time map takes.
+const TIME_COMPONENTS: &[&str] = &[
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "nanosecond",
+];
+
+/// The components `duration({..})` takes (openCypher temporal proposal).
+const DURATION_COMPONENTS: &[&str] = &[
+    "years",
+    "quarters",
+    "months",
+    "weeks",
+    "days",
+    "hours",
+    "minutes",
+    "seconds",
+    "milliseconds",
+    "microseconds",
+    "nanoseconds",
+];
+
+/// Which temporal constructor a map argument is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemporalMapKind {
+    Date,
+    LocalTime,
+    Time,
+    LocalDateTime,
+    DateTime,
+    Duration,
+}
+
+impl TemporalMapKind {
+    fn function(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::LocalTime => "localtime",
+            Self::Time => "time",
+            Self::LocalDateTime => "localdatetime",
+            Self::DateTime => "datetime",
+            Self::Duration => "duration",
+        }
+    }
+}
+
+/// An error for `key` of `function`'s map argument, reported to the caller as
+/// an invalid argument.
+fn map_key_error(
+    function: &str,
+    key: &str,
+    kind: OptionErrorKind,
+    detail: String,
+) -> anyhow::Error {
+    OptionError::new(format!("{function}()"), Some(key), kind, detail).into()
+}
+
+/// Refuses a key of a temporal constructor's map argument that no component
+/// reads, and a component of the wrong type.
+///
+/// Before this check such a key was dropped and its default used
+/// (`date({year: 2020, mnth: 3})` built 2020-01-01). The keys follow the
+/// openCypher temporal proposal: calendar and time components, `timezone` for
+/// the zoned types, the projection sources `date` / `time` / `datetime` (with
+/// `weekYear` when projecting a date), and `epochSeconds` (with `nanosecond`)
+/// or `epochMillis` for `datetime` / `localdatetime`, alone.
+fn check_temporal_map(kind: TemporalMapKind, map: &HashMap<String, Value>) -> Result<()> {
+    use TemporalMapKind as K;
+    let function = kind.function();
+    let projects_date = matches!(kind, K::Date | K::LocalDateTime | K::DateTime)
+        && (map.contains_key("date") || map.contains_key("datetime"));
+    const EPOCH_MILLIS: &[&str] = &["epochMillis"];
+    const EPOCH_SECONDS: &[&str] = &["epochSeconds", "nanosecond"];
+    let epoch: Option<&[&str]> = match kind {
+        K::LocalDateTime | K::DateTime if map.contains_key("epochMillis") => Some(EPOCH_MILLIS),
+        K::LocalDateTime | K::DateTime if map.contains_key("epochSeconds") => Some(EPOCH_SECONDS),
+        _ => None,
+    };
+    let accepts = |key: &str| -> bool {
+        if let Some(alone) = epoch {
+            return alone.contains(&key);
+        }
+        let date = DATE_COMPONENTS.contains(&key) || (projects_date && key == "weekYear");
+        let time = TIME_COMPONENTS.contains(&key);
+        match kind {
+            K::Date => date || key == "date",
+            K::LocalTime => time || key == "time",
+            K::Time => time || key == "time" || key == "timezone",
+            K::LocalDateTime => date || time || matches!(key, "date" | "time" | "datetime"),
+            K::DateTime => date || time || matches!(key, "date" | "time" | "datetime" | "timezone"),
+            K::Duration => DURATION_COMPONENTS.contains(&key),
+        }
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = &map[key];
+        if !accepts(key) {
+            let detail = match epoch {
+                Some(alone) => format!(
+                    "key '{key}' cannot be combined with '{}': an epoch is a complete instant",
+                    alone[0]
+                ),
+                None => format!(
+                    "unknown key '{key}' in the map argument; {function}() reads {}",
+                    accepted_keys(kind, projects_date).join(", ")
+                ),
+            };
+            return Err(map_key_error(
+                function,
+                key,
+                OptionErrorKind::Unknown,
+                detail,
+            ));
+        }
+        let well_typed = match (key.as_str(), value) {
+            (_, Value::Null) => true,
+            ("date" | "time" | "datetime", _) => true,
+            ("timezone", v) => matches!(v, Value::String(_)),
+            (_, Value::Int(_)) => true,
+            // Duration components cascade a fraction to the next smaller unit.
+            (_, Value::Float(_)) => kind == K::Duration,
+            _ => false,
+        };
+        if !well_typed {
+            let want = match (key.as_str(), kind) {
+                ("timezone", _) => "a string",
+                (_, K::Duration) => "a number",
+                _ => "an integer",
+            };
+            return Err(map_key_error(
+                function,
+                key,
+                OptionErrorKind::WrongType,
+                format!("key '{key}' must be {want}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The keys [`check_temporal_map`] accepts for `kind`, for its error message.
+fn accepted_keys(kind: TemporalMapKind, projects_date: bool) -> Vec<&'static str> {
+    use TemporalMapKind as K;
+    let mut keys: Vec<&'static str> = Vec::new();
+    let date = |keys: &mut Vec<&'static str>| {
+        keys.extend_from_slice(DATE_COMPONENTS);
+        if projects_date {
+            keys.push("weekYear");
+        }
+    };
+    match kind {
+        K::Date => {
+            date(&mut keys);
+            keys.push("date");
+        }
+        K::LocalTime => {
+            keys.extend_from_slice(TIME_COMPONENTS);
+            keys.push("time");
+        }
+        K::Time => {
+            keys.extend_from_slice(TIME_COMPONENTS);
+            keys.extend_from_slice(&["time", "timezone"]);
+        }
+        K::LocalDateTime | K::DateTime => {
+            date(&mut keys);
+            keys.extend_from_slice(TIME_COMPONENTS);
+            keys.extend_from_slice(&["date", "time", "datetime"]);
+            if kind == K::DateTime {
+                keys.push("timezone");
+            }
+            keys.extend_from_slice(&["epochSeconds", "epochMillis"]);
+        }
+        K::Duration => keys.extend_from_slice(DURATION_COMPONENTS),
+    }
+    keys
+}
+
+/// Refuses a key of a truncate adjustment map that the truncation does not
+/// apply, and a non-map adjustment argument.
+///
+/// `type_name` is the truncated type (`date`, `time`, ...). A date adjustment
+/// sets `dayOfWeek`, `month` or `day`; a time adjustment the time components
+/// (and `timezone` for a zoned time); a date-time adjustment both, plus `year`.
+fn truncate_adjustment<'a>(
+    type_name: &str,
+    arg: Option<&'a Value>,
+) -> Result<Option<&'a HashMap<String, Value>>> {
+    let function = format!("{type_name}.truncate");
+    let map = match arg {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Map(m)) => m,
+        Some(other) => {
+            return Err(anyhow!(
+                "{function}(): the third argument must be a map of components to set, got {other:?}"
+            ));
+        }
+    };
+    const DATE_SET: &[&str] = &["year", "month", "day", "dayOfWeek"];
+    const ZONE: &[&str] = &["timezone"];
+    let accepted: Vec<&str> = match type_name {
+        "date" => vec!["dayOfWeek", "month", "day"],
+        "localtime" => TIME_COMPONENTS.to_vec(),
+        "time" => [TIME_COMPONENTS, ZONE].concat(),
+        "localdatetime" => [DATE_SET, TIME_COMPONENTS].concat(),
+        _ => [DATE_SET, TIME_COMPONENTS, ZONE].concat(),
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = &map[key];
+        if !accepted.contains(&key.as_str()) {
+            return Err(map_key_error(
+                &function,
+                key,
+                OptionErrorKind::Unknown,
+                format!(
+                    "unknown key '{key}' in the adjustment map; {function}() sets {}",
+                    accepted.join(", ")
+                ),
+            ));
+        }
+        let well_typed = match (key.as_str(), value) {
+            (_, Value::Null) => true,
+            ("timezone", v) => matches!(v, Value::String(_)),
+            (_, v) => matches!(v, Value::Int(_)),
+        };
+        if !well_typed {
+            let want = if key == "timezone" {
+                "a string"
+            } else {
+                "an integer"
+            };
+            return Err(map_key_error(
+                &function,
+                key,
+                OptionErrorKind::WrongType,
+                format!("key '{key}' must be {want}"),
+            ));
+        }
+    }
+    Ok(Some(map))
 }
 
 /// Convert a NaiveDate to days since Unix epoch.
@@ -1552,7 +1820,10 @@ fn eval_time(args: &[Value]) -> Result<Value> {
                 offset_seconds: offset,
             }))
         }
-        Value::Map(map) => eval_time_from_map(map, true),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::Time, map)?;
+            eval_time_from_map(map, true)
+        }
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("time() expects a string or map argument")),
     }
@@ -1583,7 +1854,10 @@ fn eval_localtime(args: &[Value]) -> Result<Value> {
                 nanos_since_midnight: time_to_nanos(&time),
             }))
         }
-        Value::Map(map) => eval_time_from_map(map, false),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::LocalTime, map)?;
+            eval_time_from_map(map, false)
+        }
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("localtime() expects a string or map argument")),
     }
@@ -2006,7 +2280,10 @@ fn eval_datetime(args: &[Value]) -> Result<Value> {
             };
             Ok(datetime_value_from_local_and_offset(&ndt, offset, None))
         }
-        Value::Map(map) => eval_datetime_from_map(map, true),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::DateTime, map)?;
+            eval_datetime_from_map(map, true)
+        }
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("datetime() expects a string or map argument")),
     }
@@ -2058,7 +2335,10 @@ fn eval_localdatetime(args: &[Value]) -> Result<Value> {
             let ndt = NaiveDateTime::new(date, time);
             Ok(localdatetime_value_from_naive(&ndt))
         }
-        Value::Map(map) => eval_datetime_from_map(map, false),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::LocalDateTime, map)?;
+            eval_datetime_from_map(map, false)
+        }
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("localdatetime() expects a string or map argument")),
     }
@@ -3284,7 +3564,10 @@ fn eval_duration(args: &[Value]) -> Result<Value> {
             }))
         }
         Value::Temporal(TemporalValue::Duration { .. }) => Ok(args[0].clone()),
-        Value::Map(map) => eval_duration_from_map(map),
+        Value::Map(map) => {
+            check_temporal_map(TemporalMapKind::Duration, map)?;
+            eval_duration_from_map(map)
+        }
         Value::Int(_) | Value::Float(_) => {
             if let Some(micros) = args[0].as_i64() {
                 let duration = CypherDuration::from_micros(micros);
@@ -3315,6 +3598,9 @@ fn eval_duration_from_map(map: &HashMap<String, Value>) -> Result<Value> {
     // Calendar components with fractional cascading
     if let Some(years) = map.get("years").and_then(get_numeric_value) {
         months_f += years * 12.0;
+    }
+    if let Some(quarters) = map.get("quarters").and_then(get_numeric_value) {
+        months_f += quarters * 3.0;
     }
     if let Some(m) = map.get("months").and_then(get_numeric_value) {
         months_f += m;
@@ -3530,7 +3816,7 @@ fn eval_truncate(type_name: &str, args: &[Value]) -> Result<Value> {
         .ok_or_else(|| anyhow!("truncate requires unit as first argument"))?;
 
     let temporal = args.get(1);
-    let adjust_map = args.get(2).and_then(|v| v.as_object());
+    let adjust_map = truncate_adjustment(type_name, args.get(2))?;
 
     match type_name {
         "date" => truncate_date(unit, temporal, adjust_map),

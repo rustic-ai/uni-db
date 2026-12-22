@@ -12,12 +12,15 @@
 //!   cargo nextest run -p uni-db --test integration -E 'test(accepted_inputs::)'
 
 mod copy_backup_options;
+mod fulltext_tokenizer_options;
 mod index_options;
+mod locy_session_plugins;
 mod open_create;
 mod schema_file;
 mod schema_procedures;
 mod session_timeouts;
 mod small_inputs;
+mod temporal_point_map_keys;
 mod yield_columns;
 
 /// The full text of an error and its causes, for substring assertions.

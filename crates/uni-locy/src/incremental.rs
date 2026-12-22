@@ -925,11 +925,11 @@ mod tests {
         let fp = mutation("CREATE (:Audit)");
         for src in [
             "CREATE RULE r AS MATCH (p:Person) WHERE rand() > 0.5 YIELD KEY p\n",
-            "CREATE RULE r AS MATCH (p:Person) WHERE exists((p)-[:KNOWS]->()) YIELD KEY p\n",
+            "CREATE RULE r AS MATCH (p:Person) WHERE EXISTS { (p)-[:KNOWS]->() } YIELD KEY p\n",
             "CREATE RULE r AS MATCH (p:Person) YIELD KEY p, keys(p) AS k\n",
         ] {
             let program = compile(src);
-            // `rand()` and `exists(...)` are opaque. `keys(p)` reads every
+            // `rand()` and `EXISTS { ... }` are opaque. `keys(p)` reads every
             // label, and creating any node changes label membership.
             assert!(affected_strata(&program, &fp)[0], "{src}");
         }

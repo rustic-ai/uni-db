@@ -48,6 +48,15 @@ tokio::task_local! {
         std::sync::Arc<uni_plugin::PluginRegistry>;
 }
 
+tokio::task_local! {
+    /// Tokio task-local carrying the database's **instance** plugin
+    /// registry beside a session-local one, for the resolvers that read
+    /// only task-locals (Locy predicate dispatch on the in-memory
+    /// evaluation path). Set by [`scoped_with_locy_context`].
+    pub static INSTANCE_PLUGIN_REGISTRY:
+        std::sync::Arc<uni_plugin::PluginRegistry>;
+}
+
 /// Run `fut` inside a scope that exposes `registry` as the current
 /// session-local plugin registry. Returns the future's output.
 ///
@@ -92,6 +101,35 @@ pub async fn scoped_with_session_context<F: std::future::Future>(
     fut: F,
 ) -> F::Output {
     scoped_with_session_plugin_registry(registry, maybe_scope_with_principal(principal, fut)).await
+}
+
+/// Borrow the instance plugin registry installed by
+/// [`scoped_with_locy_context`], if any.
+#[must_use]
+pub fn current_instance_plugin_registry() -> Option<std::sync::Arc<uni_plugin::PluginRegistry>> {
+    INSTANCE_PLUGIN_REGISTRY.try_with(|r| r.clone()).ok()
+}
+
+/// Run a Locy evaluation with both plugin registries of its caller in scope:
+/// `session` as the session-local registry (resolved first, as for a Cypher
+/// statement on that session) and `instance` as the fallback, plus the
+/// principal.
+///
+/// The executor's procedure, UDF and aggregate resolvers fall back to the
+/// instance registry on their own; the in-memory Locy predicate dispatch reads
+/// only task-locals, so it needs `instance` installed here.
+pub async fn scoped_with_locy_context<F: std::future::Future>(
+    session: std::sync::Arc<uni_plugin::PluginRegistry>,
+    instance: std::sync::Arc<uni_plugin::PluginRegistry>,
+    principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    fut: F,
+) -> F::Output {
+    INSTANCE_PLUGIN_REGISTRY
+        .scope(
+            instance,
+            scoped_with_session_context(session, principal, fut),
+        )
+        .await
 }
 
 /// Two-registry variant of [`register_plugin_scalar_udfs`] — registers

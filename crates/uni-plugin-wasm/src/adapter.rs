@@ -17,7 +17,7 @@ use uni_plugin::errors::FnError;
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 use uni_plugin_wasm_rt::ipc::{decode_batch, encode_batch};
 
-use crate::adapter_common::{acquire, ipc_to_fn_err};
+use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
 use crate::loader::ScalarPluginInstance;
 use crate::pool::WasmInstancePool;
 
@@ -88,16 +88,10 @@ impl ScalarPluginFn for ComponentScalarFn {
 
         let mut leased = acquire(&self.pool, "plugin")?;
         let qname_str = self.qname.to_string();
-        let out_bytes: Vec<u8> =
-            leased
-                .get_mut()
-                .invoke_scalar(&qname_str, &bytes)
-                .map_err(|e| {
-                    FnError::new(
-                        FnError::CODE_UNEXPECTED_NULL,
-                        format!("wasm component invoke_scalar `{qname_str}`: {e}"),
-                    )
-                })?;
+        let out_bytes: Vec<u8> = leased
+            .get_mut()
+            .invoke_scalar(&qname_str, &bytes)
+            .map_err(|e| guest_call_to_fn_err(&format!("invoke_scalar `{qname_str}`"), e))?;
         drop(leased);
 
         let out_batch = decode_batch(&out_bytes)

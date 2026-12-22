@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**209 classes, 6 module functions.**
+**216 classes, 6 module functions.**
 
 ---
 
@@ -263,9 +263,9 @@ Async streaming cursor for large result sets.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
-| `async fetch_many(n: int) -> list[dict[str, Any]]` | — |
-| `async fetch_all() -> list[dict[str, Any]]` | — |
+| `async fetch_one() -> Row | None` | — |
+| `async fetch_many(n: int) -> list[Row]` | — |
+| `async fetch_all() -> list[Row]` | — |
 | `async close() -> None` | — |
 
 ---
@@ -756,7 +756,7 @@ High-performance bulk data loader.
 | `commit() -> BulkStats` | — |
 | `abort() -> None` | — |
 | `__enter__() -> BulkWriter` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -848,7 +848,7 @@ A synchronous iterator over commit notifications.
 |---|---|
 | `close() -> None` | — |
 | `__enter__() -> CommitStream` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -1859,12 +1859,12 @@ Streaming cursor for large result sets.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
-| `fetch_many(n: int) -> list[dict[str, Any]]` | — |
-| `fetch_all() -> list[dict[str, Any]]` | — |
+| `fetch_one() -> Row | None` | — |
+| `fetch_many(n: int) -> list[Row]` | — |
+| `fetch_all() -> list[Row]` | — |
 | `close() -> None` | — |
 | `__enter__() -> QueryCursor` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -2082,7 +2082,7 @@ A query session with scoped variables.
 | `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure') -> Callable[..., Any]` | — |
 | `procedure(name: str, args: Any, yields: Any, mode: str='read') -> Callable[..., Any]` | — |
 | `__enter__() -> Session` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `compile_locy_with_config(program: str, config: LocyConfig | dict[str, Any]) -> CompiledProgram` | — |
 | `build_fork_local_index(label: str, column: str, kind: str) -> None` | — |
 | `execute_with_retry(cypher: str) -> ExecuteResult` | — |
@@ -2233,7 +2233,7 @@ Streaming data appender for a single label.
 | `abort() -> None` | — |
 | `buffered_count() -> int` | — |
 | `__enter__() -> StreamingAppender` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -2280,7 +2280,7 @@ A database transaction with ACID guarantees.
 | `appender(label: str) -> StreamingAppender` | — |
 | `appender_builder(label: str) -> TxAppenderBuilder` | — |
 | `__enter__() -> Transaction` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -2434,11 +2434,35 @@ The main synchronous Uni database interface.
 | `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `__enter__() -> Uni` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `background_task_count() -> int` | — |
 | `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
 | `remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
+
+---
+
+## `UniAuthenticationError` — extends `UniError`
+
+The credentials matched no authentication provider, or it rejected them.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
+## `UniAuthorizationDeniedError` — extends `UniPermissionDeniedError`
+
+An authorization policy denied the operation for the session's principal.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
 
 ---
 
@@ -2575,6 +2599,19 @@ Edge type not found in schema.
 
 ---
 
+## `UniEphemeralWriteError` — extends `UniQueryError`
+
+A write targeted an ephemeral (in-query, return-only) node or edge.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `kind` | `str` |
+| `id` | `int` |
+
+---
+
 ## `UniError` — extends `Exception`
 
 Base exception for all Uni database errors.
@@ -2663,6 +2700,18 @@ A 2PC step on a fork lifecycle operation failed.
 
 ---
 
+## `UniForkNameInvalidError` — extends `UniInvalidArgumentError`
+
+The fork name is empty, all whitespace, too long, or has control characters.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
 ## `UniForkNotFoundError` — extends `UniError`
 
 Fork with the given name does not exist.
@@ -2697,6 +2746,23 @@ Fork with the given name does not exist.
 |---|---|
 | `name` | `str` |
 | `tags` | `list[str]` |
+
+---
+
+## `UniGraphComputeIncompleteError` — extends `UniError`
+
+A graph algorithm stopped before completing.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+| `algorithm` | `str` |
+| `elapsed_ms` | `int` |
+| `iterations` | `int` |
+| `work_charged` | `int` |
+| `work_budget` | `int` |
 
 ---
 
@@ -3017,6 +3083,25 @@ Transaction error.
 ## `UniTransactionExpiredError` — extends `UniError`
 
 Transaction exceeded its deadline.
+
+---
+
+## `UniTransactionRollbackOnlyError` — extends `UniTransactionError`
+
+A previous statement in this transaction failed; it can only be rolled back.
+
+---
+
+## `UniTriggerRejectedError` — extends `UniError`
+
+A synchronous before-mutation or before-commit trigger rejected the commit.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `trigger` | `str` |
+| `reason` | `str` |
 
 ---
 

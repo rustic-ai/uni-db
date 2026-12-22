@@ -1240,14 +1240,38 @@ fn build_primary_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         }
         Rule::EXISTS => {
             let list = inner.next().unwrap();
-            Ok(Expr::FunctionCall {
-                name: first.as_str().to_string(),
-                args: build_expression_list(list)?,
-                distinct: false,
-                window_spec: None,
-            })
+            build_exists_function(build_expression_list(list)?)
         }
         _ => unreachable!("Unexpected primary: {:?}", first.as_rule()),
+    }
+}
+
+/// Builds the openCypher 9 `exists(property)` function: true when the
+/// property is set, which for a stored entity is `property IS NOT NULL`.
+///
+/// Any other argument is refused here rather than left to fail at run time
+/// as an unknown function. A pattern argument (`exists((a)-->(b))`) is not
+/// openCypher 9; the message points to `EXISTS { ... }` and the bare pattern
+/// predicate, which are.
+fn build_exists_function(mut args: Vec<Expr>) -> Result<Expr, ParseError> {
+    let arg = if args.len() == 1 { args.pop() } else { None };
+    match arg {
+        Some(prop @ Expr::Property(..)) => Ok(Expr::IsNotNull(Box::new(prop))),
+        Some(Expr::Exists {
+            from_pattern_predicate: true,
+            ..
+        }) => Err(ParseError::new(
+            "exists(<pattern>) is not supported: write EXISTS { <pattern> } \
+             (or the pattern itself as a predicate, `WHERE (a)-->(b)`); \
+             exists() takes a single property, as in exists(n.prop)"
+                .to_owned(),
+        )),
+        _ => Err(ParseError::new(
+            "exists() takes one property, as in exists(n.prop); to test for a \
+             pattern write EXISTS { <pattern> }, and for any other value write \
+             `<expr> IS NOT NULL`"
+                .to_owned(),
+        )),
     }
 }
 

@@ -126,13 +126,6 @@ CONFIG_NOT_BOUND = {
 }
 
 ERROR_NO_DEDICATED_EXCEPTION = {
-    "TransactionRollbackOnly": "collapses to UniError; no payload to lose",
-    "GraphComputeIncomplete": "not bound yet; LocyIncomplete has one, this does not",
-    "TriggerRejected": "legacy base exception for declared-trigger rejection; message carries the reason",
-    "AuthenticationFailed": "auth is not reachable through the Python entry points",
-    "AuthorizationDenied": "auth is not reachable through the Python entry points",
-    "EphemeralWriteAttempt": "legacy base exception; transient entity kind/id remain in the message",
-    "ForkNameInvalid": "collapses to UniError; message carries the reason",
     "ForkWritesNotYetSupported": "explicitly routed to base UniError",
     "BulkLoadUnsupported": "only a backend that cannot stage raises it; none is reachable from Python",
     "BulkLoadBlockedByTrigger": "legacy base exception when declared synchronous before-triggers block a bulk load",

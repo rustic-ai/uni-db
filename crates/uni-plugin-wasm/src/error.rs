@@ -14,9 +14,26 @@ pub enum WasmError {
     #[error("wasm instantiation failed: {0}")]
     Instantiate(String),
 
-    /// A plugin export call trapped or returned a fn-error.
+    /// A plugin export call trapped, or could not run.
     #[error("wasm invoke failed: {0}")]
     Invoke(String),
+
+    /// A plugin export returned its WIT `fn-error`.
+    ///
+    /// The guest's `code`, `message` and `retryable` are kept as returned, so
+    /// an adapter can hand a plugin-range code (`0x100` and above) to the
+    /// caller unchanged.
+    #[error("wasm `{export}` returned fn-error code={code:#x} retryable={retryable}: {message}")]
+    Guest {
+        /// The export that failed (`invoke-scalar`, `agg-new`, ...).
+        export: String,
+        /// The guest's error code.
+        code: u32,
+        /// The guest's message.
+        message: String,
+        /// The guest's retry hint.
+        retryable: bool,
+    },
 
     /// Arrow IPC marshalling across the linear-memory boundary failed.
     #[error("arrow IPC at wasm boundary: {0}")]

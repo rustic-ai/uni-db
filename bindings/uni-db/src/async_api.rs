@@ -3666,9 +3666,7 @@ impl AsyncQueryCursor {
         let buffer = self.buffer.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             match next_row_async(&cursor, &buffer).await {
-                Ok(Some(row)) => {
-                    Python::attach(|py| Ok(Some(convert::row_to_dict(py, &row)?.into_py_any(py)?)))
-                }
+                Ok(Some(row)) => Python::attach(|py| Ok(Some(convert::row_to_py(py, &row)?))),
                 Ok(None) => Ok(None),
                 Err(e) => Err(crate::exceptions::uni_error_to_pyerr(e)),
             }
@@ -3739,9 +3737,7 @@ impl AsyncQueryCursor {
         let buffer = self.buffer.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             match next_row_async(&cursor, &buffer).await {
-                Ok(Some(row)) => {
-                    Python::attach(|py| convert::row_to_dict(py, &row)?.into_py_any(py))
-                }
+                Ok(Some(row)) => Python::attach(|py| convert::row_to_py(py, &row)),
                 Ok(None) => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(
                     "end of cursor",
                 )),

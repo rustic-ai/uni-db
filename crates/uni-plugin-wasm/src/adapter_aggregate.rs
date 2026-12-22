@@ -20,7 +20,7 @@ use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin_wasm_rt::ipc::{decode_batch, encode_batch};
 
-use crate::adapter_common::{acquire, ipc_to_fn_err};
+use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
 use crate::loader::AggregatePluginInstance;
 use crate::pool::WasmInstancePool;
 
@@ -54,12 +54,10 @@ impl ComponentAggregateFn {
     fn call_new(&self) -> Result<Vec<u8>, FnError> {
         let mut leased = acquire(&self.pool, "aggregate")?;
         let qname_str = self.qname.to_string();
-        let state = leased.get_mut().agg_new(&qname_str).map_err(|e| {
-            FnError::new(
-                FnError::CODE_UNEXPECTED_NULL,
-                format!("wasm agg_new `{qname_str}`: {e}"),
-            )
-        })?;
+        let state = leased
+            .get_mut()
+            .agg_new(&qname_str)
+            .map_err(|e| guest_call_to_fn_err(&format!("agg_new `{qname_str}`"), e))?;
         drop(leased);
         Ok(state)
     }
@@ -122,12 +120,7 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
         let new_state = leased
             .get_mut()
             .agg_update(&self.qname, &self.state, &ipc)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("wasm agg_update `{}`: {e}", self.qname),
-                )
-            })?;
+            .map_err(|e| guest_call_to_fn_err(&format!("agg_update `{}`", self.qname), e))?;
         drop(leased);
         self.state = new_state;
         Ok(())
@@ -160,12 +153,7 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
         let new_state = leased
             .get_mut()
             .agg_merge(&self.qname, &self.state, &ipc)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("wasm agg_merge `{}`: {e}", self.qname),
-                )
-            })?;
+            .map_err(|e| guest_call_to_fn_err(&format!("agg_merge `{}`", self.qname), e))?;
         drop(leased);
         self.state = new_state;
         Ok(())
@@ -182,12 +170,7 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
         let out_bytes = leased
             .get_mut()
             .agg_evaluate(&self.qname, &self.state)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("wasm agg_evaluate `{}`: {e}", self.qname),
-                )
-            })?;
+            .map_err(|e| guest_call_to_fn_err(&format!("agg_evaluate `{}`", self.qname), e))?;
         drop(leased);
         let batch = decode_batch(&out_bytes)
             .map_err(ipc_to_fn_err)?

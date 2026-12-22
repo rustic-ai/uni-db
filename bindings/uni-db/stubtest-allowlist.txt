@@ -170,39 +170,3 @@ uni_db.AsyncUni.load_wasm_component
 uni_db.AsyncUni.load_wasm_extism
 uni_db.Uni.load_wasm_component
 uni_db.Uni.load_wasm_extism
-
-# 3. Signature drift (32 entries) -- REAL but lower severity.
-# Missing parameters, invented parameters, and defaults the stub records as
-# required. Mostly __exit__/__aexit__ triples and #[new] constructors where the
-# stub was hand-written against an older signature. Wrong enough to mislead a
-# type checker, not wrong enough to block this gate landing. Chip away at these.
-# ---------------------------------------------------------------------------
-uni_db.AsyncBulkWriter.__aexit__
-uni_db.AsyncQueryCursor.__aexit__
-uni_db.AsyncSession.__aexit__
-uni_db.AsyncStreamingAppender.__aexit__
-uni_db.AsyncTransaction.__aexit__
-uni_db.AsyncUni.__aexit__
-uni_db.Btic.__init__
-uni_db.Btic.__new__
-uni_db.BulkWriter.__exit__
-uni_db.CommitStream.__exit__
-uni_db.Eid.__init__
-uni_db.Eid.__new__
-uni_db.LocyConfig.__init__
-uni_db.LocyConfig.__new__
-uni_db.Message.__init__
-uni_db.Message.__new__
-uni_db.PromoteOptions.__init__
-uni_db.PromoteOptions.__new__
-uni_db.QueryCursor.__exit__
-uni_db.Session.__exit__
-uni_db.SparseVector.__init__
-uni_db.SparseVector.__new__
-uni_db.StreamingAppender.__exit__
-uni_db.Transaction.__exit__
-uni_db.Uni.__exit__
-uni_db.UniId.__init__
-uni_db.UniId.__new__
-uni_db.Vid.__init__
-uni_db.Vid.__new__

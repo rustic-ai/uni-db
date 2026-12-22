@@ -996,6 +996,42 @@ impl UniError {
         })
     }
 
+    /// Recovers [`Self::EphemeralWriteAttempt`] from its display text,
+    /// wherever it sits in `msg` (the write executor wraps it in `SET failed:`
+    /// and the query layer in `Execution error:`).
+    ///
+    /// # Examples
+    /// ```
+    /// use uni_common::UniError;
+    ///
+    /// let err = UniError::EphemeralWriteAttempt { kind: "edge", id: 7 };
+    /// let back = UniError::ephemeral_write_from_message(&format!("SET failed: {err}"));
+    /// assert!(matches!(
+    ///     back,
+    ///     Some(UniError::EphemeralWriteAttempt { kind: "edge", id: 7 })
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn ephemeral_write_from_message(msg: &str) -> Option<Self> {
+        const HEAD: &str = "Cannot mutate ephemeral ";
+        const TAIL: &str = ": ephemeral entities are return-only";
+        let tail = &msg[msg.find(HEAD)? + HEAD.len()..];
+        let (kind, tail) = tail.split_once(' ')?;
+        let kind = match kind {
+            "node" => "node",
+            "edge" => "edge",
+            _ => return None,
+        };
+        let (id, rest) = tail.split_once(':')?;
+        if !format!(":{rest}").starts_with(TAIL) {
+            return None;
+        }
+        Some(Self::EphemeralWriteAttempt {
+            kind,
+            id: id.parse().ok()?,
+        })
+    }
+
     /// Recovers [`Self::RestoreBlockedByForks`] from its display text,
     /// wherever it sits in `msg`.
     ///

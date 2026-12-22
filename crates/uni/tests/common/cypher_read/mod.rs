@@ -25,6 +25,7 @@ pub mod entity_after_unwind_test;
 mod entity_comparison_test;
 pub mod entity_function_binding_shapes_test;
 pub mod entity_identity_in_list_test;
+pub mod exists_function_test;
 pub mod explain_test;
 pub mod expression_value_semantics_test;
 pub mod float_ieee_semantics_test;

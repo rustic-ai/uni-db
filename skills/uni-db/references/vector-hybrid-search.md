@@ -632,7 +632,7 @@ CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.title, d.body]
 
 Index is built automatically on creation over existing data. No manual `rebuild_indexes()` needed.
 
-`OPTIONS` (unknown keys are refused):
+`OPTIONS` (unknown keys are refused; a value of the wrong type, gram bounds without `tokenizer: 'ngram'`, or both spellings of one option is refused too):
 
 | Option | Values | Default |
 |---|---|---|
@@ -640,7 +640,7 @@ Index is built automatically on creation over existing data. No manual `rebuild_
 | `language` | `'english'`, `'french'`, `'german'`, ... | `'english'` |
 | `stemmer` (alias `stem`), `lower_case`, `ascii_folding` | Boolean | `true` (`stemmer` is `false` for `ngram`) |
 | `stopwords` (alias `stop_words`) | Boolean, or a list of stop words | `true` (`false` for `ngram`) |
-| `max_token_length` | Integer | 40 (longer tokens are not indexed) |
+| `max_token_length` | Integer, at least 1 | 40 (longer tokens are not indexed) |
 | `with_positions` | Boolean (needed for phrase queries) | `true` |
 
 ```cypher

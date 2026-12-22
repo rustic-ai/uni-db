@@ -99,9 +99,12 @@ MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n           // also: CONTAI
 MATCH (n:Person) WHERE n.name =~ '.*lice.*' RETURN n             // Regex (Rust regex engine)
 MATCH (n:Person) WHERE n.name IN ['Alice', 'Bob'] RETURN n
 MATCH (n:Person) WHERE n.email IS NOT NULL RETURN n
+MATCH (n:Person) WHERE exists(n.email) RETURN n                  // same test; exists() takes one property only
 MATCH (n) WHERE n IS :Admin|Owner RETURN n                        // label test (one label or a disjunction)
 MATCH (n:Person) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n
 ```
+
+`exists((n)-[:KNOWS]->())` (a pattern inside the function form) is not openCypher 9 and is a parse error; use `EXISTS { ... }` or the bare pattern predicate `WHERE (n)-[:KNOWS]->()`.
 
 ### UNWIND
 

@@ -1716,10 +1716,14 @@ Streaming cursor for large result sets. Created via `session.query_with(cypher).
 ```python
 with session.query_with("MATCH (n) RETURN n").cursor() as cursor:
     print(cursor.columns)           # Column names
-    row = cursor.fetch_one()        # Single row or None
-    batch = cursor.fetch_many(100)  # Up to 100 rows
-    rest = cursor.fetch_all()       # All remaining rows
+    row = cursor.fetch_one()        # Single Row or None
+    batch = cursor.fetch_many(100)  # Up to 100 Rows
+    rest = cursor.fetch_all()       # All remaining Rows
 ```
+
+Every read returns `Row`, the type a `QueryResult` holds and the builders'
+`fetch_one()` returns (`row["col"]`, `row[0]`, `row.get("col")`,
+`row.to_dict()` for a plain dict), on the sync and the async cursor alike.
 
 Also supports Python iterator protocol:
 
@@ -1901,6 +1905,8 @@ except uni_db.UniError as e:
 | `UniParseError` | Cypher or Locy parse error |
 | `UniQueryError` | Query execution error |
 | `UniParameterMissingError` | Subclass of `UniQueryError`: the query refers to a `$parameter` the call did not supply; `names` |
+| `UniEphemeralWriteError` | Subclass of `UniQueryError`: a write targeted an ephemeral (in-query, return-only) node or edge such as `uni.create.vNode` mints; `kind` (`node` / `edge`), `id` |
+| `UniTriggerRejectedError` | A synchronous before-mutation or before-commit trigger rejected the commit; `trigger`, `reason` |
 | `UniTypeError` | Type mismatch error |
 
 **Transaction:**
@@ -1909,6 +1915,7 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniTransactionError` | General transaction error |
 | `UniUncommittedWritesError` | Subclass of `UniTransactionError`: the operation cannot run in a transaction holding uncommitted writes; `operation`, `reason` |
+| `UniTransactionRollbackOnlyError` | Subclass of `UniTransactionError`: a previous statement in the transaction failed, so every further statement and `commit()` is refused; roll back and retry in a fresh transaction |
 | `UniTransactionConflictError` | Transaction serialization conflict |
 | `UniTransactionAlreadyCompletedError` | Transaction already committed or rolled back |
 | `UniTransactionExpiredError` | Transaction exceeded its deadline |
@@ -1924,6 +1931,7 @@ except uni_db.UniError as e:
 | `UniTimeoutError` | Operation timed out |
 | `UniWriteStalledError` | Writes stopped at the write throttle's hard limit with compaction disabled; `l1_runs`, `hard_limit` |
 | `UniRegexBacktrackLimitError` | A `=~` match exceeded `regex_backtrack_limit`; carries `pattern` and `limit` |
+| `UniGraphComputeIncompleteError` | A graph algorithm stopped before completing; `reason` (`timeout`, `iteration_limit`, `exhausted`), `algorithm`, `elapsed_ms`, `iterations`, `work_charged`, `work_budget` |
 
 **Access Control:**
 
@@ -1931,6 +1939,8 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniReadOnlyError` | Write on a read-only database |
 | `UniPermissionDeniedError` | Permission denied |
+| `UniAuthorizationDeniedError` | Subclass of `UniPermissionDeniedError`: an authorization policy denied the operation for the session's principal; `reason` |
+| `UniAuthenticationError` | The credentials matched no authentication provider, or it rejected them; `reason` |
 
 **Storage & I/O:**
 
@@ -1982,6 +1992,7 @@ except uni_db.UniError as e:
 | Exception | Description |
 |-----------|-------------|
 | `UniForkNotFoundError` | No fork with that name; `name` |
+| `UniForkNameInvalidError` | Subclass of `UniInvalidArgumentError`: the fork name is empty, all whitespace, too long, or has control characters; nothing was created. `reason` |
 | `UniForkAlreadyExistsError` | A fork with that name already exists; `name` |
 | `UniForkInUseError` | Drop refused while forked sessions are alive; `name`, `holder_count` |
 | `UniForkInflightTxError` | Drop refused while a transaction on the fork has uncommitted mutations; `name` |

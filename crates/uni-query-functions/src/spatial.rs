@@ -24,6 +24,7 @@ fn eval_point(args: &[Value]) -> Result<Value> {
     let map = args[0]
         .as_object()
         .ok_or_else(|| anyhow!("point() requires a map argument"))?;
+    check_point_keys(map)?;
 
     // Geographic point: {latitude, longitude}
     if map.contains_key("latitude") && map.contains_key("longitude") {
@@ -85,6 +86,75 @@ fn eval_point(args: &[Value]) -> Result<Value> {
     Err(anyhow!(
         "point() requires either {{latitude, longitude}} or {{x, y}}"
     ))
+}
+
+/// Refuses a key of `point()`'s map that the point it builds does not honour.
+///
+/// `{latitude, longitude}` builds a WGS-84 point and `{x, y[, z]}` a
+/// Cartesian one; nothing else is read. `crs` and `srid` are accepted when
+/// they name the CRS the coordinates build (`'cartesian'` / 7203,
+/// `'cartesian-3d'` / 9157, `'wgs-84'` / 4326, any case), since that is
+/// honoured; any other CRS (a 3-D WGS-84 point, `height`, a CRS that contradicts
+/// the coordinates) is refused. Before this check every such key was dropped,
+/// so `point({x: 1, y: 2, crs: 'wgs-84'})` built a Cartesian point.
+fn check_point_keys(map: &HashMap<String, Value>) -> Result<()> {
+    let geographic = map.contains_key("latitude") || map.contains_key("longitude");
+    let (coordinates, built): (&[&str], (&str, i64)) = if geographic {
+        (&["latitude", "longitude"], ("wgs-84", 4326))
+    } else if map.get("z").is_some_and(|z| !z.is_null()) {
+        (&["x", "y", "z"], ("cartesian-3d", 9157))
+    } else {
+        (&["x", "y", "z"], ("cartesian", 7203))
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = &map[key];
+        let honoured = match key.as_str() {
+            k if coordinates.contains(&k) => true,
+            "crs" => value
+                .as_str()
+                .is_some_and(|crs| crs.eq_ignore_ascii_case(built.0)),
+            "srid" => value.as_i64() == Some(built.1),
+            _ => false,
+        };
+        if !honoured {
+            let detail = match key.as_str() {
+                "crs" | "srid" => format!(
+                    "key '{key}' ({}) does not name the CRS these coordinates build ({} / \
+                     srid {}); point() builds WGS-84 2-D from {{latitude, longitude}} and \
+                     Cartesian from {{x, y[, z]}}",
+                    describe(value),
+                    built.0,
+                    built.1
+                ),
+                "height" => "key 'height' is not supported: a 3-D WGS-84 point is not \
+                             supported; point() builds WGS-84 2-D from {latitude, longitude}"
+                    .to_owned(),
+                _ => format!(
+                    "unknown key '{key}' in the map argument; this point reads {}, and \
+                     optionally crs / srid",
+                    coordinates.join(", ")
+                ),
+            };
+            return Err(uni_common::options::OptionError::new(
+                "point()",
+                Some(key),
+                uni_common::options::OptionErrorKind::Unknown,
+                detail,
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// A short rendering of a `crs` / `srid` value for an error message.
+fn describe(value: &Value) -> String {
+    match value {
+        Value::String(s) => format!("'{s}'"),
+        other => format!("{other:?}"),
+    }
 }
 
 fn eval_distance(args: &[Value]) -> Result<Value> {

@@ -49,6 +49,9 @@ pub use query::df_udfs_plugin::{
     maybe_scope_with_principal, scoped_with_principal, scoped_with_session_context,
     scoped_with_session_plugin_registry,
 };
+pub use query::df_udfs_plugin::{
+    INSTANCE_PLUGIN_REGISTRY, current_instance_plugin_registry, scoped_with_locy_context,
+};
 pub use query::planner::{
     CostEstimates, CountExpr, ExplainOutput, ForkIndexLookup, FusionKind, IndexUsage, LogicalPlan,
     ParamBinding, PlannerEnv, QueryPlanner, fuse_create_set, resolve_traversal_endpoints,

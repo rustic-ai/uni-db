@@ -607,31 +607,25 @@ pub fn convert_params_ref(
     Ok(map)
 }
 
-/// Convert a single query result row to a Python `{column: value}` dict.
+/// Convert a single query result row to a Python `Row`, as a query result
+/// holds them.
 ///
-/// Shared by the sync and async cursor `fetch_*` / iteration paths.
-pub fn row_to_dict<'py>(py: Python<'py>, row: &::uni_db::Row) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(py);
-    for (col, val) in row.as_map() {
-        dict.set_item(col, value_to_py(py, val)?)?;
+/// Shared by the sync and async cursor `fetch_*` / iteration paths, so a
+/// cursor yields the same type as `QueryResult` and the builders' `fetch_one`.
+pub fn row_to_py(py: Python, row: &::uni_db::Row) -> PyResult<Py<PyAny>> {
+    let columns: Vec<String> = row.columns().to_vec();
+    let mut values = Vec::with_capacity(columns.len());
+    for col in &columns {
+        let val = row.value(col).unwrap_or(&::uni_db::Value::Null);
+        values.push(value_to_py(py, val)?);
     }
-    Ok(dict)
+    let py_row = crate::types::PyRow { columns, values };
+    Ok(Py::new(py, py_row)?.into_any())
 }
 
 /// Convert query result rows to Python Row objects.
 pub fn rows_to_py(py: Python, rows: Vec<::uni_db::Row>) -> PyResult<Vec<Py<PyAny>>> {
-    let mut result = Vec::new();
-    for row in rows {
-        let columns: Vec<String> = row.columns().to_vec();
-        let mut values = Vec::with_capacity(columns.len());
-        for col in &columns {
-            let val = row.value(col).unwrap_or(&::uni_db::Value::Null);
-            values.push(value_to_py(py, val)?);
-        }
-        let py_row = crate::types::PyRow { columns, values };
-        result.push(Py::new(py, py_row)?.into_any());
-    }
-    Ok(result)
+    rows.iter().map(|row| row_to_py(py, row)).collect()
 }
 
 /// Convert Locy rows (HashMap<String, Value>) to a Python list of dicts.

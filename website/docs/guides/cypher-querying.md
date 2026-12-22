@@ -515,7 +515,16 @@ MATCH (p:Paper) WHERE p.abstract IS NOT NULL RETURN p
 
 // Check if property is absent
 MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
+
+// The openCypher 9 function form: the same test as `p.abstract IS NOT NULL`
+MATCH (p:Paper) WHERE exists(p.abstract) RETURN p
 ```
+
+`exists()` takes exactly one property (`variable.prop`, on a node, a
+relationship or a map). Any other argument is a parse error. In particular
+`exists((a)-[:CITES]->(b))` is not openCypher 9 and is refused: write the
+pattern as a predicate (`WHERE (a)-[:CITES]->(b)`) or as an existential
+subquery (`WHERE EXISTS { (a)-[:CITES]->(b) }`).
 
 ---
 

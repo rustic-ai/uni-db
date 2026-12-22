@@ -111,9 +111,10 @@ pub(crate) fn authorize_replay(
     Ok(())
 }
 
-/// Mode of a registered (non-built-in) procedure, from the db-level registry.
+/// Mode of a registered procedure: the session-local registry in scope, then
+/// the db-level one.
 fn registered_mode(db: &UniInner, name: &str) -> Option<ProcedureMode> {
-    crate::api::plugins::registered_procedure_mode(&db.plugin_registry, name)
+    crate::api::plugins::scoped_procedure_mode(&db.plugin_registry, name)
 }
 
 /// The authorization requests a program needs, gathered before any is made.

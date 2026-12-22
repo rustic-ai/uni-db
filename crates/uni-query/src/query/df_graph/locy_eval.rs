@@ -440,12 +440,19 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
 /// registered.
 ///
 /// Resolution uses the same convention-agnostic `candidate_splits` lookup as
-/// Locy aggregates and scalars, against the session-local plugin registry. This
-/// is what makes the otherwise-dead `LocyPredicate` trait reachable from Locy.
+/// Locy aggregates and scalars, against the session-local plugin registry and
+/// then the instance one (both task-locals, set by
+/// [`crate::scoped_with_locy_context`]). This is what makes the otherwise-dead
+/// `LocyPredicate` trait reachable from Locy.
 fn try_dispatch_locy_predicate(name: &str, args: &[Value]) -> Option<Result<Value, LocyError>> {
-    let session_pr = crate::query::df_udfs_plugin::current_session_plugin_registry()?;
-    let entry = uni_plugin::QName::candidate_splits(name)
-        .find_map(|cand| session_pr.locy_predicate(&cand))?;
+    let lookup = |registry: std::sync::Arc<uni_plugin::PluginRegistry>| {
+        uni_plugin::QName::candidate_splits(name).find_map(|cand| registry.locy_predicate(&cand))
+    };
+    let entry = crate::query::df_udfs_plugin::current_session_plugin_registry()
+        .and_then(lookup)
+        .or_else(|| {
+            crate::query::df_udfs_plugin::current_instance_plugin_registry().and_then(lookup)
+        })?;
     Some(invoke_locy_predicate(&entry, name, args))
 }
 

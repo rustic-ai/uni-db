@@ -285,18 +285,18 @@ impl<'a> LocyBuilder<'a> {
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
         let config = self.config_with_session_params();
-        // Expose a plugin registry (and principal) as task-locals so in-memory
-        // Locy dispatch — e.g. `LocyGenerator` / `LocyPredicate` via
-        // `eval_function` on the SLG path — can resolve registered plugins.
-        // `add_plugin` registers into the instance registry, so scope that (the
-        // Cypher query path reaches instance plugins through its UDF-registration
-        // step; the SLG eval path reads only this task-local). Without it the SLG
-        // resolver sees no registry and a registered generator/predicate is
-        // reported "not registered".
-        let session_pr = std::sync::Arc::clone(self.session.instance_plugin_registry());
+        // Expose both plugin registries (and the principal) as task-locals, as
+        // a Cypher statement on this session sees them: the session's own
+        // registry first, then the instance one. The executor's procedure, UDF
+        // and aggregate resolvers fall back to the instance registry
+        // themselves; the in-memory Locy dispatch (`LocyPredicate` via
+        // `eval_function` on the SLG path) reads only the task-locals, and the
+        // Locy gates look procedure modes up through them. Scoping the instance
+        // registry alone made a session-registered procedure unknown to Locy.
         let principal = self.session.principal.clone();
-        uni_query::scoped_with_session_context(
-            session_pr,
+        uni_query::scoped_with_locy_context(
+            std::sync::Arc::clone(self.session.plugin_registry()),
+            std::sync::Arc::clone(self.session.instance_plugin_registry()),
             principal,
             crate::api::impl_locy::evaluate_with_db_and_config(
                 &self.session.db,
@@ -338,7 +338,8 @@ impl<'a> LocyBuilder<'a> {
         let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
         // The same task-local scope `run` installs: profiling executes the
         // program, so a procedure it calls must see the session's principal.
-        let result = uni_query::scoped_with_session_context(
+        let result = uni_query::scoped_with_locy_context(
+            std::sync::Arc::clone(self.session.plugin_registry()),
             std::sync::Arc::clone(self.session.instance_plugin_registry()),
             self.session.principal.clone(),
             crate::api::impl_locy::evaluate_with_db_and_config_capturing(

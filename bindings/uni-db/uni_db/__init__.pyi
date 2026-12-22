@@ -119,6 +119,15 @@ class UniQueryError(UniError):
 
     ...
 
+class UniEphemeralWriteError(UniQueryError):
+    """A write targeted an ephemeral (in-query, return-only) node or edge.
+
+    ``kind`` is ``"node"`` or ``"edge"``; ``id`` is its transient id.
+    """
+
+    kind: str
+    id: int
+
 class UniModelCalibrationNotRegisteredError(UniQueryError):
     """A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
     classifier registered under its name carries no calibrator of that
@@ -161,6 +170,15 @@ class UniUncommittedWritesError(UniTransactionError):
 
     operation: str
     reason: str
+
+class UniTransactionRollbackOnlyError(UniTransactionError):
+    """A previous statement in this transaction failed; it can only be rolled back.
+
+    Every further statement and ``commit()`` raises this. Roll back and retry
+    in a fresh transaction.
+    """
+
+    ...
 
 class UniTransactionConflictError(UniError):
     """Transaction serialization conflict."""
@@ -313,6 +331,16 @@ class UniPermissionDeniedError(UniError):
 
     ...
 
+class UniAuthorizationDeniedError(UniPermissionDeniedError):
+    """An authorization policy denied the operation for the session's principal."""
+
+    reason: str
+
+class UniAuthenticationError(UniError):
+    """The credentials matched no authentication provider, or it rejected them."""
+
+    reason: str
+
 # Storage & I/O
 class UniStorageError(UniError):
     """Storage layer error."""
@@ -372,6 +400,12 @@ class UniHookRejectedError(UniError):
 
     ...
 
+class UniTriggerRejectedError(UniError):
+    """A synchronous before-mutation or before-commit trigger rejected the commit."""
+
+    trigger: str
+    reason: str
+
 class UniLocyCompileError(UniError):
     """Locy program compilation error."""
 
@@ -381,6 +415,20 @@ class UniLocyRuntimeError(UniError):
     """Locy program runtime error."""
 
     ...
+
+class UniGraphComputeIncompleteError(UniError):
+    """A graph algorithm stopped before completing.
+
+    ``reason`` is ``"timeout"`` (raise the deadline), ``"iteration_limit"``
+    (did not converge) or ``"exhausted"`` (its native-work budget ran out).
+    """
+
+    reason: str
+    algorithm: str
+    elapsed_ms: int
+    iterations: int
+    work_charged: int
+    work_budget: int
 
 class UniLocyIncompleteError(UniError):
     """Locy evaluation stopped early (timeout or iteration/depth limit).
@@ -480,7 +528,7 @@ class DataType:
 class Vid:
     """Vertex identifier (64-bit sequential ID)."""
 
-    def __init__(self, id: int) -> None: ...
+    def __new__(cls, id: int) -> Vid: ...
     def as_int(self) -> int: ...
     def __int__(self) -> int: ...
     def __index__(self) -> int: ...
@@ -491,7 +539,7 @@ class Vid:
 class Eid:
     """Edge identifier (64-bit sequential ID)."""
 
-    def __init__(self, id: int) -> None: ...
+    def __new__(cls, id: int) -> Eid: ...
     def as_int(self) -> int: ...
     def __int__(self) -> int: ...
     def __index__(self) -> int: ...
@@ -502,7 +550,7 @@ class Eid:
 class UniId:
     """Universal content-addressed identifier (SHA3-256, multibase-encoded)."""
 
-    def __init__(self, multibase: str) -> None: ...
+    def __new__(cls, multibase: str) -> UniId: ...
     def to_multibase(self) -> str: ...
     def as_bytes(self) -> bytes: ...
     def __eq__(self, other: object) -> bool: ...
@@ -554,7 +602,7 @@ class Value:
 class SparseVector:
     """Learned-sparse vector (term-id -> weight) for SPLADE/BGE-M3 retrieval."""
 
-    def __init__(self, indices: list[int], values: list[float]) -> None: ...
+    def __new__(cls, indices: list[int], values: list[float]) -> SparseVector: ...
     @staticmethod
     def from_dict(mapping: dict[int, float]) -> SparseVector: ...
     @property
@@ -569,7 +617,7 @@ class SparseVector:
 class Btic:
     """Bitemporal interval `[lo, hi)` (ms since epoch) with granularity/certainty."""
 
-    def __init__(self, literal: str) -> None: ...
+    def __new__(cls, literal: str) -> Btic: ...
     @staticmethod
     def from_raw(lo: int, hi: int, meta: int) -> Btic: ...
     @property
@@ -1307,7 +1355,7 @@ class Message:
     role: str
     content: str
 
-    def __init__(self, role: str, content: str) -> None: ...
+    def __new__(cls, role: str, content: str) -> Message: ...
     @staticmethod
     def user(text: str) -> Message: ...
     @staticmethod
@@ -1545,9 +1593,9 @@ class CommitStream:
     def __enter__(self) -> CommitStream: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class WatchBuilder:
@@ -1839,9 +1887,9 @@ class BulkWriter:
     def __enter__(self) -> BulkWriter: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -1865,9 +1913,9 @@ class StreamingAppender:
     def __enter__(self) -> StreamingAppender: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -1898,18 +1946,18 @@ class QueryCursor:
 
     @property
     def columns(self) -> list[str]: ...
-    def fetch_one(self) -> dict[str, Any] | None: ...
-    def fetch_many(self, n: int) -> list[dict[str, Any]]: ...
-    def fetch_all(self) -> list[dict[str, Any]]: ...
+    def fetch_one(self) -> Row | None: ...
+    def fetch_many(self, n: int) -> list[Row]: ...
+    def fetch_all(self) -> list[Row]: ...
     def close(self) -> None: ...
     def __iter__(self) -> QueryCursor: ...
-    def __next__(self) -> dict[str, Any]: ...
+    def __next__(self) -> Row: ...
     def __enter__(self) -> QueryCursor: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -2116,9 +2164,9 @@ class Session:
     def __enter__(self) -> Session: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2194,9 +2242,9 @@ class Transaction:
     def __enter__(self) -> Transaction: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class TxBulkWriterBuilder:
@@ -2245,8 +2293,8 @@ class TxAppenderBuilder:
 
 class LocyConfig:
     """Configuration for Locy program evaluation."""
-    def __init__(
-        self,
+    def __new__(
+        cls,
         max_iterations: int | None = None,
         timeout_secs: float | None = None,
         allow_partial: bool | None = None,
@@ -2270,7 +2318,7 @@ class LocyConfig:
         # "all" (the default) | "none" | a list of rule names: the rules
         # whose facts the result carries. Commands are answered the same.
         returned_rules: str | list[str] | None = None,
-    ) -> None: ...
+    ) -> LocyConfig: ...
     @property
     def max_iterations(self) -> int: ...
     @property
@@ -2553,9 +2601,9 @@ class Uni:
     def __enter__(self) -> Uni: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2729,9 +2777,9 @@ class AsyncUni:
     async def __aenter__(self) -> AsyncUni: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2849,9 +2897,9 @@ class AsyncSession:
     async def __aenter__(self) -> AsyncSession: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2934,9 +2982,9 @@ class AsyncTransaction:
     async def __aenter__(self) -> AsyncTransaction: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncTxBulkWriterBuilder:
@@ -3106,9 +3154,9 @@ class AsyncBulkWriter:
     async def __aenter__(self) -> AsyncBulkWriter: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -3132,9 +3180,9 @@ class AsyncStreamingAppender:
     async def __aenter__(self) -> AsyncStreamingAppender: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncTxAppenderBuilder:
@@ -3173,18 +3221,18 @@ class AsyncQueryCursor:
 
     @property
     def columns(self) -> list[str]: ...
-    async def fetch_one(self) -> dict[str, Any] | None: ...
-    async def fetch_many(self, n: int) -> list[dict[str, Any]]: ...
-    async def fetch_all(self) -> list[dict[str, Any]]: ...
+    async def fetch_one(self) -> Row | None: ...
+    async def fetch_many(self, n: int) -> list[Row]: ...
+    async def fetch_all(self) -> list[Row]: ...
     async def close(self) -> None: ...
     async def __aiter__(self) -> AsyncQueryCursor: ...
-    async def __anext__(self) -> dict[str, Any]: ...
+    async def __anext__(self) -> Row: ...
     async def __aenter__(self) -> AsyncQueryCursor: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncCommitStream:
@@ -3561,12 +3609,12 @@ class PromoteOptions:
 
     upsert: bool
     delete_promotion: bool
-    def __init__(
-        self,
+    def __new__(
+        cls,
         upsert: bool = False,
         delete_promotion: bool = False,
         on_conflict: ConflictPolicy = ...,
-    ) -> None: ...
+    ) -> PromoteOptions: ...
 
 class PromotePattern:
     """Selector for which rows `Uni.promote_from_fork` copies up."""
@@ -3604,6 +3652,11 @@ class UniForkNotFoundError(UniError):
     """Fork with the given name does not exist."""
 
     name: str
+
+class UniForkNameInvalidError(UniInvalidArgumentError):
+    """The fork name is empty, all whitespace, too long, or has control characters."""
+
+    reason: str
 
 class UniForkAlreadyExistsError(UniError):
     """`Session.fork(name).new_()` called against an existing fork."""

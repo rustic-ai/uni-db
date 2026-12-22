@@ -193,7 +193,11 @@ export!(GeoPlugin);
 ```
 
 Error codes `0..=0xFF` are reserved for the framework; plugin codes start at
-`0x100`.
+`0x100`. A returned `fn-error` with a plugin code reaches the caller as an
+`FnError` with that `code`, the guest's `message` and its `retryable` hint. A
+guest that returns a reserved code, or traps, is reported with
+`FnError::CODE_GUEST_FAILED` (`0x06`); a call stopped by its fuel or wall-clock
+budget with `FnError::CODE_RESOURCE_LIMIT` (`0x04`).
 
 The `manifest` declares no capabilities (`"capabilities": []`) because
 haversine is pure compute. The `register` payload's signature shape

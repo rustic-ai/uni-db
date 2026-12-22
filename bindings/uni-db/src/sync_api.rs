@@ -70,7 +70,7 @@ impl QueryCursor {
     /// Fetch a single row, or `None` if exhausted.
     fn fetch_one(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
         match self.next_row(py)? {
-            Some(row) => Ok(Some(convert::row_to_dict(py, &row)?.into())),
+            Some(row) => Ok(Some(convert::row_to_py(py, &row)?)),
             None => Ok(None),
         }
     }
@@ -81,7 +81,7 @@ impl QueryCursor {
         let mut result = Vec::with_capacity(n);
         for _ in 0..n {
             match self.next_row(py)? {
-                Some(row) => result.push(convert::row_to_dict(py, &row)?.into()),
+                Some(row) => result.push(convert::row_to_py(py, &row)?),
                 None => break,
             }
         }

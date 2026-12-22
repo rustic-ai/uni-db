@@ -20,7 +20,7 @@ use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 use uni_plugin_wasm_rt::ipc::{decode_batches, encode_batch};
 
-use crate::adapter_common::{acquire, ipc_to_fn_err};
+use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
 use crate::loader::ProcedurePluginInstance;
 use crate::pool::WasmInstancePool;
 
@@ -107,12 +107,7 @@ impl ProcedurePlugin for ComponentProcedure {
         let out_bytes = leased
             .get_mut()
             .invoke_procedure(&qname_str, &ipc)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("wasm invoke_procedure `{qname_str}`: {e}"),
-                )
-            })?;
+            .map_err(|e| guest_call_to_fn_err(&format!("invoke_procedure `{qname_str}`"), e))?;
         drop(leased);
 
         let batches = decode_batches(&out_bytes).map_err(ipc_to_fn_err)?;

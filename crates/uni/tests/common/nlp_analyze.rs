@@ -513,6 +513,37 @@ async fn several_documents_are_numbered_by_doc() -> Result<()> {
     Ok(())
 }
 
+/// A refused analysis option is an `InvalidArgument` naming the procedure,
+/// as for `uni.nlp.extract`, not a generic query error.
+#[tokio::test]
+async fn refused_analysis_options_are_invalid_argument_errors() -> Result<()> {
+    let (db, _) = db_with_mock().await?;
+    for (cypher, needle) in [
+        (
+            "CALL uni.nlp.words('Ada.', {aliass: 'nlp/default'}) YIELD word RETURN word",
+            "aliass",
+        ),
+        (
+            "CALL uni.nlp.sentences('Ada.', {alias: 7}) YIELD sentence RETURN sentence",
+            "alias",
+        ),
+        (
+            "CALL uni.nlp.sentences('Ada.', 'nlp/default') YIELD sentence RETURN sentence",
+            "map",
+        ),
+    ] {
+        match db.session().query(cypher).await {
+            Err(uni_db::UniError::InvalidArgument { arg, message }) => {
+                assert!(arg.starts_with("uni.nlp."), "{arg}: {message}");
+                assert!(message.contains(needle), "{cypher}: {message}");
+            }
+            Err(other) => panic!("{cypher}: expected InvalidArgument, got {other:?}"),
+            Ok(_) => panic!("{cypher}: expected a refusal"),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn analysis_errors_are_reported() -> Result<()> {
     let (db, _) = db_with_mock().await?;
