@@ -902,6 +902,35 @@ impl Executor {
         Ok((session_ctx, execution_plan, planner))
     }
 
+    /// Build the physical plan for `plan` and drop it: the planning half of
+    /// execution, with every check it makes, and nothing run.
+    ///
+    /// A plan that writes is planned without a mutation context: write
+    /// operators are planned from the logical plan alone, and the check this
+    /// serves (function names and argument types in its expressions) does not
+    /// depend on the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error physical planning raises.
+    pub(crate) async fn plan_physical_only(
+        &self,
+        plan: &LogicalPlan,
+        prop_manager: &PropertyManager,
+        params: &HashMap<String, Value>,
+    ) -> Result<()> {
+        if plan.contains_writes() && self.writer.is_some() {
+            let (_session, _plan, _planner) = self
+                .prepare_datafusion_execution(plan, prop_manager, params)
+                .await?;
+        } else {
+            let (_session, planner, _props) =
+                self.create_datafusion_planner(prop_manager, params).await?;
+            planner.plan(plan)?;
+        }
+        Ok(())
+    }
+
     /// Execute a query through DataFusion, yielding batches as they are produced.
     ///
     /// The streaming counterpart of [`Self::execute_datafusion`]. Handles are
@@ -3372,6 +3401,9 @@ impl Executor {
                     options,
                 } => self.execute_backup(&destination, &options).await,
                 LogicalPlan::Explain { plan } => {
+                    // EXPLAIN refuses what running the statement would refuse
+                    // at planning.
+                    self.check_plan(&plan, prop_manager, params).await?;
                     let plan_str = format!("{:#?}", plan);
                     let mut row = HashMap::new();
                     row.insert("plan".to_string(), Value::String(plan_str));

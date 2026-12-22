@@ -489,6 +489,16 @@ fn kind_is_edge(kind: TriggerEventMask) -> bool {
     (kind.0 & mask.0) != 0
 }
 
+/// A trigger left out of a router built by
+/// [`TriggerRouter::for_recovered_commits`], and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTrigger {
+    /// The trigger's name.
+    pub trigger: String,
+    /// Why it could not be routed (its predicate's compile error).
+    pub reason: String,
+}
+
 /// Per-commit trigger dispatcher.
 pub struct TriggerRouter {
     by_phase: [Vec<RouteEntry>; PHASE_COUNT],
@@ -572,6 +582,42 @@ impl TriggerRouter {
         defer_queue: Option<Arc<DeferralQueue>>,
         ec_queue: Arc<EcQueue>,
     ) -> Result<Self, UniError> {
+        Self::build(reg, custom, defer_queue, ec_queue, None)
+    }
+
+    /// The router for commits already durable (WAL recovery at open): a
+    /// trigger whose predicate does not compile is left out of it, and named
+    /// with the reason in the returned list, instead of failing the whole
+    /// router.
+    ///
+    /// A live commit is refused when a trigger's predicate does not compile
+    /// ([`Self::from_registry_with_queue`]); a recovered commit cannot be:
+    /// it is durable already. Failing the router dropped every trigger's
+    /// fire for every recovered commit because of one predicate (one calling
+    /// a custom function registered only after the open, say). Now only that
+    /// trigger misses them, and the caller records which one and why.
+    ///
+    /// # Errors
+    ///
+    /// None today; the signature matches the other constructors.
+    pub fn for_recovered_commits(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+        defer_queue: Option<Arc<DeferralQueue>>,
+        ec_queue: Arc<EcQueue>,
+    ) -> Result<(Self, Vec<SkippedTrigger>), UniError> {
+        let mut skipped = Vec::new();
+        let router = Self::build(reg, custom, defer_queue, ec_queue, Some(&mut skipped))?;
+        Ok((router, skipped))
+    }
+
+    fn build(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+        defer_queue: Option<Arc<DeferralQueue>>,
+        ec_queue: Arc<EcQueue>,
+        mut skipped: Option<&mut Vec<SkippedTrigger>>,
+    ) -> Result<Self, UniError> {
         let triggers = reg.triggers();
         let mut by_phase: [Vec<RouteEntry>; PHASE_COUNT] =
             [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -591,6 +637,18 @@ impl TriggerRouter {
             };
             let (compiled_predicate, properties_referenced) = match sub.predicate_source.as_deref()
             {
+                Some(src) if skipped.is_some() => match compile_predicate(src, reg, custom) {
+                    Ok((expr, refs)) => (Some(expr), refs),
+                    Err(e) => {
+                        if let Some(list) = skipped.as_deref_mut() {
+                            list.push(SkippedTrigger {
+                                trigger: name.clone(),
+                                reason: format!("WHEN predicate `{src}` does not compile: {e}"),
+                            });
+                        }
+                        continue;
+                    }
+                },
                 Some(src) => {
                     let (expr, refs) = compile_predicate(src, reg, custom).map_err(|e| {
                         UniError::TriggerRejected {

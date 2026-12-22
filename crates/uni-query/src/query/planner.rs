@@ -3853,6 +3853,75 @@ impl QueryPlanner {
         })
     }
 
+    /// Refuses, at planning, a literal procedure argument whose type never
+    /// converts to the type the procedure declares for it (a string literal
+    /// where an integer is declared, a list where a float is), naming the
+    /// procedure, the argument and both types.
+    ///
+    /// The plugin-boundary contract ([`uni_plugin::convert`]) converts every
+    /// argument at execution; a literal's type is known here, so a refusal
+    /// that is certain is reported before the statement runs. Arguments of
+    /// other shapes are converted (or refused) when their value arrives.
+    fn check_procedure_argument_literals(&self, procedure: &str, arguments: &[Expr]) -> Result<()> {
+        use uni_plugin::convert::{Callee, CalleeKind, Conversion, Slot, conversion};
+        use uni_plugin::traits::scalar::ArgType;
+
+        let Some(entry) = self.resolve_plugin_procedure(procedure) else {
+            return Ok(());
+        };
+        let callee = Callee::new(CalleeKind::Procedure, procedure);
+        for (i, arg) in arguments.iter().enumerate() {
+            let Some(declared) = entry.signature.args.get(i) else {
+                continue;
+            };
+            let ArgType::Primitive(target) = &declared.ty else {
+                continue;
+            };
+            let actual: Option<(String, Option<DataType>)> = match arg {
+                Expr::Literal(CypherLiteral::Bool(_)) => {
+                    Some(("Boolean".into(), Some(DataType::Boolean)))
+                }
+                Expr::Literal(CypherLiteral::Integer(_)) => {
+                    Some(("Int64".into(), Some(DataType::Int64)))
+                }
+                Expr::Literal(CypherLiteral::Float(_)) => {
+                    Some(("Float64".into(), Some(DataType::Float64)))
+                }
+                Expr::Literal(CypherLiteral::String(_)) => {
+                    Some(("Utf8".into(), Some(DataType::Utf8)))
+                }
+                Expr::List(_) => Some(("a list".into(), None)),
+                Expr::Map(_) => Some(("a map".into(), None)),
+                _ => None,
+            };
+            let Some((shown, ty)) = actual else {
+                continue;
+            };
+            let refused = match &ty {
+                Some(t) => conversion(target, t) == Conversion::Refused,
+                None => true,
+            };
+            if refused {
+                let message = match &ty {
+                    Some(t) => uni_plugin::convert::inconvertible_arg_message(
+                        &callee,
+                        Slot::NamedArg(i, declared.name.as_str()),
+                        target,
+                        t,
+                    ),
+                    None => format!(
+                        "SyntaxError: InvalidArgumentType - {callee}: {} declares {target} but \
+                         receives {shown}, which does not convert to it; pass a value of the \
+                         declared type",
+                        Slot::NamedArg(i, declared.name.as_str())
+                    ),
+                };
+                return Err(anyhow::Error::new(uni_plugin::convert::refusal(message)));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a `YIELD` name the procedure does not declare.
     ///
     /// openCypher: YIELD selects fields of the procedure's declared output, so
@@ -4831,6 +4900,7 @@ impl QueryPlanner {
                                 procedure.clone()
                             };
                             self.check_yield_names(&procedure_name, &yields)?;
+                            self.check_procedure_argument_literals(&procedure_name, arguments)?;
                             if matches!(plan, LogicalPlan::Empty) {
                                 // Standalone CALL (first clause) — use directly
                                 plan = LogicalPlan::ProcedureCall {

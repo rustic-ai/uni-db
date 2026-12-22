@@ -78,7 +78,9 @@ fn float_to_string_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("value"),
-            ty: ArgType::Primitive(DataType::Float64),
+            // An integer or a float, each formatted exactly: declaring
+            // `Float64` would widen an integer above 2^53 before it arrives.
+            ty: ArgType::CypherValue,
             default: None,
             doc: "Numeric value to format.".to_owned(),
         }],

@@ -261,3 +261,104 @@ async fn vectorized_procedure_arguments_evaluate_plugin_scalars() -> Result<()> 
     assert!(msg.contains("Unknown function 'nosuch.fn'"), "{msg}");
     Ok(())
 }
+
+/// A `CALL` argument is any expression a `RETURN` accepts, whichever engine
+/// evaluates it. The built-in procedures that run on the vectorized engine
+/// evaluated their standalone arguments with a constant evaluator that
+/// admitted literals, parameters, lists, maps, operators and functions only:
+/// `CALL uni.schema.labelInfo(CASE … END) YIELD …` failed with "Unsupported
+/// expression type for procedure argument: Case" while `RETURN CASE … END`
+/// answered.
+#[tokio::test]
+async fn vectorized_procedure_arguments_accept_every_expression() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("Doc")
+        .property("title", uni_db::DataType::String)
+        .done()
+        .apply()
+        .await?;
+    let session = db.session();
+    for arg in [
+        "CASE WHEN true THEN 'Doc' ELSE 'None' END",
+        "CASE 1 WHEN 1 THEN 'Doc' END",
+        "CASE WHEN $p IS NULL THEN 'Doc' END",
+        "reduce(s = '', c IN ['D', 'o', 'c'] | s + c)",
+        "head([x IN ['Doc', 'Other'] WHERE x STARTS WITH 'D'])",
+        "CASE WHEN any(x IN [1, 2] WHERE x > 1) THEN 'Doc' END",
+        "CASE WHEN 'Doc' IN ['Doc'] THEN 'Doc' END",
+    ] {
+        // The same expression in `RETURN` answers (the control).
+        let control = format!("RETURN {arg} AS v");
+        session
+            .query_with(&control)
+            .param("p", Value::Null)
+            .fetch_all()
+            .await
+            .map_err(|e| anyhow::anyhow!("{control}: {}", text(&e)))?;
+        let q = format!("CALL uni.schema.labelInfo({arg}) YIELD property RETURN property");
+        let rows = session
+            .query_with(&q)
+            .param("p", Value::Null)
+            .fetch_all()
+            .await
+            .map_err(|e| anyhow::anyhow!("{q}: {}", text(&e)))?;
+        assert!(
+            rows.rows()
+                .iter()
+                .any(|r| r.value("property") == Some(&Value::String("title".to_owned()))),
+            "{q}"
+        );
+    }
+    Ok(())
+}
+
+/// The same for a plugin procedure, on the standalone, the row-evaluated and
+/// the in-query path. The vectorized engine's standalone-argument evaluator
+/// admitted literals, parameters, lists, maps, operators and functions only,
+/// so `CALL p(CASE … END) YIELD …` failed with "Unsupported expression type
+/// for procedure argument: Case" while `CALL p(CASE … END)` (the row
+/// evaluator) and `RETURN CASE … END` answered.
+#[tokio::test]
+async fn call_arguments_accept_every_expression_on_every_path() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    register_echo(db.plugin_registry())?;
+    let session = db.session();
+    let tx = session.tx().await?;
+    tx.execute("CREATE (:Doc {title: 'a'})").await?;
+    tx.commit().await?;
+    for (arg, want) in [
+        ("CASE WHEN true THEN 4 ELSE 0 END", 4),
+        ("CASE 2 WHEN 1 THEN 0 WHEN 2 THEN 7 END", 7),
+        ("CASE WHEN $p IS NULL THEN 1 ELSE 2 END", 1),
+        ("size([x IN [1, 2, 3] WHERE x > 1 | x * 2])", 2),
+        ("reduce(s = 0, x IN [1, 2, 3] | s + x)", 6),
+        ("CASE WHEN 2 IN [1, 2] THEN 3 END", 3),
+        ("coalesce(null, 5)", 5),
+        ("[1, 2, 9][2]", 9),
+        ("CASE WHEN 'ab' STARTS WITH 'a' THEN 8 END", 8),
+    ] {
+        let params = [("p", Value::Null)];
+        for q in [
+            format!("CALL arg.echo({arg}) YIELD n RETURN n"),
+            format!("CALL arg.echo({arg})"),
+            format!("MATCH (d:Doc) CALL arg.echo({arg}) YIELD n RETURN n"),
+            format!("WITH 1 AS one CALL arg.echo({arg}) YIELD n RETURN n"),
+        ] {
+            let mut builder = session.query_with(&q);
+            for (k, v) in &params {
+                builder = builder.param(*k, v.clone());
+            }
+            let rows = builder
+                .fetch_all()
+                .await
+                .map_err(|e| anyhow::anyhow!("{q}: {}", text(&e)))?;
+            assert_eq!(
+                rows.rows().first().and_then(|r| r.value("n").cloned()),
+                Some(Value::Int(want)),
+                "{q}"
+            );
+        }
+    }
+    Ok(())
+}

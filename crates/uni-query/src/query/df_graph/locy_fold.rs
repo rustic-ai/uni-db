@@ -530,9 +530,18 @@ impl ExecutionPlan for FoldExec {
                     .distinct
                     .then(|| distinct_value_groups(col.as_ref(), &groups))
                     .transpose()?;
+                let declared = output_schema
+                    .field(output_columns.len())
+                    .data_type()
+                    .clone();
                 let agg_col = compute_fold_aggregate(
                     col.as_ref(),
                     &binding.aggregate,
+                    FoldOutput {
+                        aggregate: &binding.name,
+                        output: &binding.output_name,
+                        declared: &declared,
+                    },
                     FoldGroups {
                         ordered_keys: &ordered_keys,
                         groups: distinct_groups.as_ref().unwrap_or(&groups),
@@ -591,6 +600,7 @@ struct FoldGroups<'a> {
 fn compute_fold_aggregate(
     col: &dyn Array,
     aggregate: &Arc<dyn LocyAggregate>,
+    output: FoldOutput<'_>,
     groups_ctx: FoldGroups<'_>,
     cx: &FoldContext,
 ) -> DFResult<arrow_array::ArrayRef> {
@@ -607,7 +617,33 @@ fn compute_fold_aggregate(
             .map_err(fn_error_to_df)?;
         scalars.push(state.finalize().map_err(fn_error_to_df)?);
     }
-    ScalarValue::iter_to_array(scalars)
+    if scalars.is_empty() {
+        return Ok(arrow_array::new_empty_array(output.declared));
+    }
+    let array = ScalarValue::iter_to_array(scalars)?;
+    // The finalized values cross the plugin boundary into the column the
+    // aggregate declared (`output_type_for_input`): converted exactly, or a
+    // `TypeError` naming the aggregate (`uni_plugin::convert`).
+    if array.data_type() == output.declared || *output.declared == DataType::LargeBinary {
+        return Ok(array);
+    }
+    uni_plugin::convert::convert_output_array(
+        &array,
+        output.declared,
+        output.output,
+        &uni_plugin::convert::Callee::new(
+            uni_plugin::convert::CalleeKind::Aggregate,
+            output.aggregate,
+        ),
+    )
+}
+
+/// The FOLD output a [`compute_fold_aggregate`] call fills: the aggregate's
+/// name, the output column's name and the type the aggregate declared for it.
+struct FoldOutput<'a> {
+    aggregate: &'a str,
+    output: &'a str,
+    declared: &'a DataType,
 }
 
 /// Keeps, per key group, the first row of each distinct input value.

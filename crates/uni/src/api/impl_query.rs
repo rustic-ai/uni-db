@@ -941,11 +941,51 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
-        let env = self.planner_env(uni_query::ParamBinding::bound(params), replacement_scans);
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(params.clone()),
+            replacement_scans,
+        ));
         // Phase 5a-impl: `plan_statement` applies the fork-aware fusion
         // rewrite so explain output reflects the operators the executor will
         // actually pick on a forked session.
         let logical_plan = self.plan_statement(&env, ast, cypher)?;
+        // Refuse what running the statement would refuse at planning (an
+        // unknown function, an argument type a plugin never accepts): the
+        // physical plan is built and dropped, nothing runs.
+        //
+        // EXPLAIN describes the plan for any parameter values, so a parameter
+        // the caller did not supply is checked as NULL, and a refusal that
+        // comes from such a parameter (its absence, or NULL where a value is
+        // required) is not EXPLAIN's to raise; running the statement raises
+        // it.
+        let executor = self.statement_executor(self.config.clone(), &env);
+        let inner = match &logical_plan {
+            LogicalPlan::Explain { plan } => plan.as_ref(),
+            other => other,
+        };
+        let missing: Vec<String> = uni_cypher::parse_with_parameters(cypher)
+            .map(|(_, names)| names)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| !params.contains_key(n))
+            .collect();
+        let mut check_params = params.clone();
+        for name in &missing {
+            check_params.insert(name.clone(), ApiValue::Null);
+        }
+        if let Err(e) = executor
+            .check_plan(inner, &self.properties, &check_params)
+            .await
+        {
+            let err = into_query_error(e, cypher);
+            let from_missing = matches!(err, UniError::ParameterMissing { .. })
+                || missing
+                    .iter()
+                    .any(|n| err.to_string().contains(&format!("${n}")));
+            if !from_missing {
+                return Err(err);
+            }
+        }
         env.planner()
             .explain_logical_plan(&logical_plan)
             .map_err(|e| into_query_error(e, cypher))

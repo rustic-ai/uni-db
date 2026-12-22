@@ -72,6 +72,33 @@ impl Executor {
         Ok(())
     }
 
+    /// Check `plan` as running it would before reading a row, without
+    /// running it: what EXPLAIN refuses.
+    ///
+    /// EXPLAIN built only the logical plan, so a statement that running
+    /// refuses at planning (a function nothing registers, in a `RETURN` or a
+    /// `CREATE` value, an argument type a plugin never accepts) was explained
+    /// anyway. This runs both planning-time checks of execution: the
+    /// row-evaluated function names ([`Self::check_row_evaluated_functions`])
+    /// and the physical plan, which is built and dropped. DDL and admin plans
+    /// build no physical plan when they run either.
+    ///
+    /// # Errors
+    ///
+    /// The error running the statement would raise at planning.
+    pub async fn check_plan(
+        &self,
+        plan: &LogicalPlan,
+        prop_manager: &uni_store::runtime::property_manager::PropertyManager,
+        params: &std::collections::HashMap<String, uni_common::Value>,
+    ) -> Result<()> {
+        self.check_row_evaluated_functions(plan)?;
+        if self.is_ddl_or_admin(plan) {
+            return Ok(());
+        }
+        self.plan_physical_only(plan, prop_manager, params).await
+    }
+
     /// Refuse a call to a function nothing registers in a row-evaluated
     /// position of `plan`, before any of it runs.
     ///

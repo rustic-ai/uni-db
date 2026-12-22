@@ -360,10 +360,12 @@ fn build_batch<R>(
             .get(i)
             .map_or(DataType::Utf8, |f| f.data_type().clone());
         columns.push(build_typed_column(
+            "uni.nlp",
+            name,
             values.iter().map(|v| (!v.is_null()).then_some(v)),
             rows.len(),
             &data_type,
-        ));
+        )?);
     }
     if columns.is_empty() {
         return RecordBatch::try_new_with_options(

@@ -129,10 +129,16 @@ fn scalar_to_value(s: &datafusion::scalar::ScalarValue) -> Result<Value, FnError
         ScalarValue::Utf8(None) => Value::Null,
         ScalarValue::LargeBinary(Some(bytes)) => return decode_cypher_value(bytes),
         ScalarValue::LargeBinary(None) => Value::Null,
-        // Other types: fall back to displaying as a String so the closure
-        // sees something coherent. A future commit narrows this once the
-        // legacy adapter is purely a transitional code path.
-        _ => Value::String(s.to_string()),
+        // Every other type (another integer or float width, a date, a
+        // timestamp, a list) is read as the Cypher value it holds: rendering
+        // it as text handed a custom function the string "7" for an `Int32`
+        // property and so changed the value crossing into it.
+        _ => {
+            let arr = s
+                .to_array()
+                .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()))?;
+            return array_to_values(arr.as_ref()).map(|mut v| v.pop().unwrap_or(Value::Null));
+        }
     })
 }
 
@@ -206,11 +212,21 @@ fn array_to_values(arr: &dyn Array) -> Result<Vec<Value>, FnError> {
                 });
             }
         }
+        // Every other type is read as the Cypher value it holds, as a stored
+        // column of that type reads.
         other => {
-            return Err(FnError::new(
-                FnError::CODE_TYPE_COERCION,
-                format!("unsupported arrow type in legacy adapter: {other:?}"),
-            ));
+            for i in 0..n {
+                out.push(
+                    uni_store::storage::arrow_convert::arrow_to_value(arr, i, None).map_err(
+                        |e| {
+                            FnError::new(
+                                FnError::CODE_TYPE_COERCION,
+                                format!("custom function argument of type {other}: {e}"),
+                            )
+                        },
+                    )?,
+                );
+            }
         }
     }
 

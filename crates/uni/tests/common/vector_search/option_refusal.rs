@@ -747,39 +747,63 @@ async fn refusals_name_the_procedure() -> anyhow::Result<()> {
 
 // ── positional arguments and unused inputs ──────────────────────────────────
 
-/// A mistyped positional argument (`k`, `query_text`, `label`) is the caller's
-/// mistake: `InvalidArgument` naming the procedure and the argument.
+/// A positional argument of the declared type that the procedure refuses
+/// (a negative `k`) is the caller's mistake: `InvalidArgument` naming the
+/// procedure and the argument.
 #[tokio::test]
 async fn positional_argument_errors_are_invalid_argument() -> anyhow::Result<()> {
     let db = setup().await?;
-    for (cypher, arg, needle) in [
+    // A value of the declared type that the procedure does not accept is the
+    // procedure's own refusal.
+    assert_refused(
+        &db,
+        "CALL uni.search('Doc', 'content', 'zebra', null, -1) YIELD node RETURN node",
+        "uni.search",
+        &["k"],
+    )
+    .await;
+    Ok(())
+}
+
+/// A literal whose type never converts to the type the procedure declares
+/// for the argument is refused at planning under the plugin-boundary
+/// contract (`SyntaxError: InvalidArgumentType`, a `Parse` error naming the
+/// procedure and the argument), as for every plugin procedure; a value of a
+/// convertible type the declared type cannot represent exactly is refused
+/// when it arrives (`TypeError: InvalidArgumentValue`, a `Type` error).
+#[tokio::test]
+async fn positional_argument_types_follow_the_plugin_boundary_contract() -> anyhow::Result<()> {
+    let db = setup().await?;
+    for (cypher, needle) in [
         (
             "CALL uni.search('Doc', 'content', 'zebra', null, 'two') YIELD node RETURN node",
-            "uni.search",
-            "k",
-        ),
-        (
-            "CALL uni.search('Doc', 'content', 'zebra', null, -1) YIELD node RETURN node",
-            "uni.search",
-            "k",
+            "(`k`)",
         ),
         (
             "CALL uni.search('Doc', 'content', 7, null, 2) YIELD node RETURN node",
-            "uni.search",
-            "query_text",
-        ),
-        (
-            "CALL uni.vector.query('Doc', 'embedding', [1.0, 0.0], 2.5) YIELD node RETURN node",
-            "uni.vector.query",
-            "k",
+            "(`query_text`)",
         ),
         (
             "CALL uni.fts.query(7, 'content', 'zebra', 2) YIELD node RETURN node",
-            "uni.fts.query",
-            "label",
+            "(`label`)",
         ),
     ] {
-        assert_refused(&db, cypher, arg, &[needle]).await;
+        match run(&db, cypher).await {
+            Err(UniError::Parse { message, .. }) => assert!(
+                message.contains("InvalidArgumentType") && message.contains(needle),
+                "{cypher}: {message}"
+            ),
+            other => panic!("{cypher}: expected a Parse refusal naming {needle}, got {other:?}"),
+        }
+    }
+    let cypher =
+        "CALL uni.vector.query('Doc', 'embedding', [1.0, 0.0], 2.5) YIELD node RETURN node";
+    match run(&db, cypher).await {
+        Err(UniError::Type { expected, .. }) => assert!(
+            expected.contains("InvalidArgumentValue") && expected.contains("`k`"),
+            "{cypher}: {expected}"
+        ),
+        other => panic!("{cypher}: expected a Type refusal naming `k`, got {other:?}"),
     }
     Ok(())
 }

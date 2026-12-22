@@ -69,12 +69,22 @@ async def test_async_search_unknown_key_is_invalid_argument():
         await session.query(SEARCH.replace("OPTS", "{over_fetch: 0}"))
 
 
-def test_search_positional_k_is_invalid_argument():
+def test_search_positional_k_of_the_wrong_type_is_refused_at_planning():
+    # A literal whose type never converts to the declared one is refused at
+    # planning under the plugin-boundary contract, as for every procedure.
     db = _db()
-    with pytest.raises(uni_db.UniInvalidArgumentError, match="'k'"):
+    with pytest.raises(uni_db.UniParseError, match=r"InvalidArgumentType.*\(`k`\)"):
         db.session().query(
             "CALL uni.search('Doc', 'content', 'zebra', null, 'five') "
             "YIELD node RETURN node"
+        )
+
+
+def test_search_positional_k_out_of_range_is_invalid_argument():
+    db = _db()
+    with pytest.raises(uni_db.UniInvalidArgumentError, match="'k'"):
+        db.session().query(
+            "CALL uni.search('Doc', 'content', 'zebra', null, -1) YIELD node RETURN node"
         )
 
 

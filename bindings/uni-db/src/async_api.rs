@@ -879,6 +879,23 @@ impl AsyncDatabase {
         }
     }
 
+    /// The triggers that did not fire for the commits this open recovered
+    /// from the write-ahead log, each as a dict with `trigger`, `reason` and
+    /// `recovered_commits`.
+    fn recovery_trigger_skips(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.inner
+            .recovery_trigger_skips()
+            .into_iter()
+            .map(|skip| {
+                let d = pyo3::types::PyDict::new(py);
+                d.set_item("trigger", skip.trigger)?;
+                d.set_item("reason", skip.reason)?;
+                d.set_item("recovered_commits", skip.recovered_commits)?;
+                Ok(d.into_any().unbind())
+            })
+            .collect()
+    }
+
     fn background_task_count(&self) -> usize {
         self.inner.background_task_count()
     }

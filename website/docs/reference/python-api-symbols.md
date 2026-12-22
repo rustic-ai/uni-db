@@ -612,6 +612,7 @@ The main asynchronous Uni database interface.
 | `config() -> dict[str, Any]` | — |
 | `write_lease() -> WriteLease | None` | — |
 | `async shutdown() -> None` | — |
+| `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
 | `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 
@@ -2435,6 +2436,7 @@ The main synchronous Uni database interface.
 | `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `__enter__() -> Uni` | — |
 | `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
+| `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
 | `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |

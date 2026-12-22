@@ -59,6 +59,7 @@ pub mod adapter_common;
 pub mod adapters;
 pub mod capability;
 pub mod circuit_breaker;
+pub mod convert;
 pub mod errors;
 pub mod fs_guard;
 pub mod hex;

@@ -153,7 +153,18 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
         &self.df_signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        // A zero-argument aggregate's one column is the row marker.
+        if !self.row_marker {
+            uni_plugin::convert::check_arg_types(
+                &uni_plugin::convert::Callee::new(
+                    uni_plugin::convert::CalleeKind::Aggregate,
+                    &self.name,
+                ),
+                &self.sig.args,
+                arg_types,
+            )?;
+        }
         arg_type_to_arrow(&self.sig.returns).ok_or_else(|| {
             DataFusionError::Execution(format!(
                 "PluginAggregateUdaf `{}`: non-Arrow return type",
@@ -167,6 +178,9 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
         Ok(Box::new(PluginAccumulatorAdapter {
             inner: Mutex::new(agg.create_accumulator()),
             row_marker: self.row_marker,
+            name: self.name.clone(),
+            args: self.sig.args.clone(),
+            returns: self.sig.returns.clone(),
         }))
     }
 
@@ -191,6 +205,12 @@ struct PluginAccumulatorAdapter {
     inner: Mutex<Box<dyn PluginAccumulator>>,
     /// The first column is the row marker of a zero-argument aggregate.
     row_marker: bool,
+    /// The aggregate's name, its declared argument types and its declared
+    /// result type: arguments and the result cross the plugin boundary under
+    /// [`uni_plugin::convert`].
+    name: String,
+    args: Vec<ArgType>,
+    returns: ArgType,
 }
 
 impl std::fmt::Debug for PluginAccumulatorAdapter {
@@ -201,6 +221,10 @@ impl std::fmt::Debug for PluginAccumulatorAdapter {
 }
 
 impl PluginAccumulatorAdapter {
+    fn callee(&self) -> uni_plugin::convert::Callee<'_> {
+        uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Aggregate, &self.name)
+    }
+
     fn with_inner<F, R>(&self, f: F) -> DFResult<R>
     where
         F: FnOnce(&mut dyn PluginAccumulator) -> Result<R, uni_plugin::FnError>,
@@ -221,7 +245,8 @@ impl DfAccumulator for PluginAccumulatorAdapter {
         } else {
             values
         };
-        self.with_inner(|acc| acc.update_rows(values, rows))
+        let values = uni_plugin::convert::convert_arg_arrays(values, &self.args, &self.callee())?;
+        self.with_inner(|acc| acc.update_rows(&values, rows))
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
@@ -229,7 +254,8 @@ impl DfAccumulator for PluginAccumulatorAdapter {
     }
 
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        self.with_inner(|acc| acc.evaluate())
+        let value = self.with_inner(|acc| acc.evaluate())?;
+        uni_plugin::convert::convert_result_scalar(value, &self.returns, &self.callee())
     }
 
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {

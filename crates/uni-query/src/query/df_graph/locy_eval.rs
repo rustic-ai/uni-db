@@ -454,6 +454,15 @@ fn invoke_locy_predicate(
 
     let columnar: Vec<datafusion::logical_expr::ColumnarValue> =
         args.iter().map(value_to_single_row_columnar).collect();
+    // Arguments cross the plugin boundary under `uni_plugin::convert`, as on
+    // the columnar path (`PluginPredicateUdf`).
+    let columnar = uni_plugin::convert::convert_args(
+        columnar,
+        &entry.signature.args,
+        1,
+        &uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Predicate, name),
+    )
+    .map_err(|e| LocyError::evaluation(e.to_string(), e))?;
 
     let err = |e: uni_plugin::FnError| {
         let message = format!("{name}: {e}");
@@ -997,10 +1006,16 @@ mod predicate_dispatch_tests {
             invoke_locy_predicate(&e, "is_positive", &[Value::Float(-1.0)]).unwrap(),
             Value::Bool(false)
         );
-        // Int coerces through the natural-type bridge only for Float here; an
-        // int arg would arrive as Int64Array and the predicate would reject it,
-        // surfacing a clean evaluation error rather than a silent wrong answer.
-        assert!(invoke_locy_predicate(&e, "is_positive", &[Value::Int(5)]).is_err());
+        // An integer converts to the declared `Float64` (the plugin-boundary
+        // contract); it used to arrive as an `Int64Array` the predicate
+        // rejected. A string never converts and is a typed error.
+        assert_eq!(
+            invoke_locy_predicate(&e, "is_positive", &[Value::Int(5)]).unwrap(),
+            Value::Bool(true)
+        );
+        let err = invoke_locy_predicate(&e, "is_positive", &[Value::String("5".into())])
+            .expect_err("a string is not a Float64");
+        assert!(err.to_string().contains("InvalidArgumentType"), "{err}");
     }
 
     #[test]

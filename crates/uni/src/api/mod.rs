@@ -72,6 +72,7 @@ pub mod sync;
 pub mod template;
 pub mod transaction;
 pub(crate) mod wal_recovery;
+pub use wal_recovery::RecoveryTriggerSkip;
 pub(crate) mod writer_lock;
 /// Trigger dispatch engine — moved to `uni-plugin-host`; re-exported to keep
 /// the `uni_db::api::triggers::*` path stable.
@@ -218,6 +219,9 @@ pub struct UniInner {
     pub(crate) total_commits: AtomicU64,
     /// Database-level registry of custom scalar functions.
     pub(crate) custom_functions: Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
+    /// The triggers that did not fire for the commits recovered from the WAL
+    /// at open ([`Uni::recovery_trigger_skips`]).
+    pub(crate) recovery_trigger_skips: parking_lot::Mutex<Vec<RecoveryTriggerSkip>>,
     /// DataFusion `SessionContext` template with all Cypher UDFs
     /// pre-registered. Cloned per query (O(1) Arc bump) when the executor
     /// has no custom UDFs installed, skipping the ~140 µs cost of building
@@ -655,6 +659,8 @@ impl UniInner {
             total_queries: AtomicU64::new(0),
             total_commits: AtomicU64::new(0),
             custom_functions: self.custom_functions.clone(),
+            // Recovery runs on the primary only.
+            recovery_trigger_skips: parking_lot::Mutex::new(Vec::new()),
             df_session_template: self.df_session_template.clone(),
             executor_template,
             fork_registry: self.fork_registry.clone(),
@@ -1749,6 +1755,23 @@ impl Uni {
         functions::Functions { inner: &self.inner }
     }
 
+    /// The triggers that did not fire for the commits this open recovered
+    /// from the write-ahead log, and why.
+    ///
+    /// The open announces the commits a crashed process made durable but
+    /// never announced, and fires their after-commit triggers. A trigger
+    /// whose `WHEN` predicate does not compile then (it calls a custom
+    /// function registered on the handle after the open, or a plugin function
+    /// loaded after it) cannot be routed: it does not fire for those commits,
+    /// while every other trigger does. Each such trigger is listed here, with
+    /// its compile error and the number of recovered commits it missed, and
+    /// logged at error level. Register the functions a predicate calls on the
+    /// builder ([`UniBuilder::function`]) so they exist during recovery.
+    #[must_use]
+    pub fn recovery_trigger_skips(&self) -> Vec<RecoveryTriggerSkip> {
+        self.inner.recovery_trigger_skips.lock().clone()
+    }
+
     /// Shutdown the database gracefully, flushing pending data and stopping background tasks.
     ///
     /// This method flushes any pending data and waits for all background tasks to complete
@@ -2285,6 +2308,8 @@ pub struct UniBuilder {
     /// When true, persisted Locy rules that no longer compile are skipped
     /// (with a warning) on open instead of failing the open.
     skip_invalid_locy_rules: bool,
+    /// Custom functions registered before the open ([`Self::function`]).
+    functions: Vec<(String, uni_query::CustomScalarFn)>,
 }
 
 impl UniBuilder {
@@ -2307,7 +2332,28 @@ impl UniBuilder {
             plugin_trust: Arc::new(plugin_trust::PluginTrustConfig::default()),
             temp_dir: None,
             skip_invalid_locy_rules: false,
+            functions: Vec::new(),
         }
+    }
+
+    /// Registers a custom Cypher scalar function before the database opens.
+    ///
+    /// The same registration as `db.functions().register(name, func)`, made
+    /// before anything the open runs compiles a function call: the open
+    /// replays the write-ahead log and announces the commits a crashed
+    /// process never announced, firing the after-commit triggers whose
+    /// predicates match them, and reactivates the declared triggers. A
+    /// trigger predicate that calls a custom function compiles there only if
+    /// the function is registered here; one registered on the open handle
+    /// comes too late for those commits, and the trigger does not fire for
+    /// them (the open logs each such trigger and reports it in
+    /// `Uni::recovery_trigger_skips`).
+    pub fn function<F>(mut self, name: &str, func: F) -> Self
+    where
+        F: Fn(&[uni_common::Value]) -> Result<uni_common::Value> + Send + Sync + 'static,
+    {
+        self.functions.push((name.to_owned(), Arc::new(func)));
+        self
     }
 
     /// Skips persisted Locy rules that no longer compile, instead of failing.
@@ -2515,6 +2561,7 @@ impl UniBuilder {
             plugin_trust,
             temp_dir,
             skip_invalid_locy_rules,
+            functions,
         } = self;
         config.warn_deprecated_options();
         if let Some((arg, message)) = config.unsupported_option() {
@@ -2791,9 +2838,15 @@ impl UniBuilder {
         let persistence_data_path: Option<std::path::PathBuf> = wal_fs_root.clone();
         // The `db.functions()` registry, shared by the query executors and
         // by every trigger-predicate compile (declaration and commit).
-        let custom_functions = Arc::new(std::sync::RwLock::new(
-            uni_query::CustomFunctionRegistry::new(),
-        ));
+        // Functions registered on the builder are in place before WAL
+        // recovery and declared-trigger reactivation compile any predicate.
+        let custom_functions = Arc::new(std::sync::RwLock::new({
+            let mut registry = uni_query::CustomFunctionRegistry::new();
+            for (name, func) in functions {
+                registry.register(name, func);
+            }
+            registry
+        }));
         let builtin_install = register_builtin_plugins(
             &plugin_registry,
             persistence_data_path.as_deref(),
@@ -3962,6 +4015,7 @@ impl UniBuilder {
                 total_queries: AtomicU64::new(0),
                 total_commits: AtomicU64::new(0),
                 custom_functions,
+                recovery_trigger_skips: parking_lot::Mutex::new(Vec::new()),
                 df_session_template,
                 executor_template,
                 fork_registry,

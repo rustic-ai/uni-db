@@ -472,6 +472,16 @@ the process dies in between, the next open announces it:
 - only to consumers that exist during the open: built-in triggers and triggers
   declared with `uni.plugin.declareTrigger`. Before-phase triggers do not run;
   the commit is already durable.
+- a declared trigger whose `WHEN` predicate calls a function that does not
+  exist during the open (a custom function registered with
+  `db.functions().register(...)` on the opened handle, or a plugin function
+  loaded after the open) cannot be evaluated for those commits. It does not
+  fire for them; every other trigger does. Each such trigger is logged at
+  error level and listed, with the predicate's compile error and the number
+  of recovered commits it missed, by `db.recovery_trigger_skips()` (Rust and
+  Python). Register the custom functions a predicate calls on the builder,
+  `Uni::open(path).function("gate", |args| ...)`, so they exist during
+  recovery.
 
 Delivery is at least once: a crash just after a commit was announced can
 announce it again at the next open. A database closed normally, by

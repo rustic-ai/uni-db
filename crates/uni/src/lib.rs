@@ -88,7 +88,7 @@ pub use uni_bulk::{
 pub use uni_plugin::traits::connector::{Credentials, Principal};
 
 // Fork diff/promote value types, re-exported from `uni-fork`.
-pub use api::{DatabaseMetrics, ThrottlePressure, Uni, UniBuilder};
+pub use api::{DatabaseMetrics, RecoveryTriggerSkip, ThrottlePressure, Uni, UniBuilder};
 pub use uni_fork::{
     ConflictPolicy, DiffEdge, DiffVertex, EdgeDiff, EdgePropertyChange, ForkDiff, PromoteBaseline,
     PromoteOptions, PromotePattern, PromoteReport, PropertyChange, VertexDiff,

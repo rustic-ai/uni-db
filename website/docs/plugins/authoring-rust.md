@@ -198,8 +198,10 @@ Two more carry restrictions:
   physical `ExecutionPlan` tree itself (`HybridPhysicalPlanner`); no DataFusion logical or physical
   optimizer pass runs, so a logical rule would never be applied. Registered physical rules run on
   every finished physical plan (the statement plan, every execution-time sub-plan such as a
-  correlated subquery body or a Locy clause body, and PROFILE's plan; EXPLAIN renders the logical
-  plan and builds no physical plan, so it runs none), in ascending `precedence()`
+  correlated subquery body or a Locy clause body, PROFILE's plan, and EXPLAIN's: EXPLAIN builds
+  the physical plan to refuse what running would refuse and drops it, so a rule runs there, and a
+  rule that breaks the schema fails EXPLAIN too, but EXPLAIN renders the logical plan, which no
+  rule changes), in ascending `precedence()`
   (registration order among equals), before deadline guards and fetch pushdown. A rule may not
   change the plan's column names or types; when its `schema_check()` is `true` it may not change
   the schema at all. A violation fails the query with an error naming the rule. An operator a rule

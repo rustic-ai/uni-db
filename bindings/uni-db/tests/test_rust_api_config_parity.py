@@ -218,6 +218,8 @@ def test_transaction_builders_bulk_params_and_session_retry():
     session.set_replacement_scans(False)
     assert session.replacement_scans_enabled() is False
     assert db.background_task_count() >= 0
+    # Nothing was recovered from the WAL, so no trigger was skipped.
+    assert db.recovery_trigger_skips() == []
     db.shutdown()
 
 
@@ -227,6 +229,7 @@ async def test_async_session_new_methods_and_params():
     await session.execute_with_retry("CREATE (:N {v: 1})")
     await session.set_replacement_scans(False)
     assert await session.replacement_scans_enabled() is False
+    assert db.recovery_trigger_skips() == []
     await session.compile_locy_with_config(
         "CREATE RULE r AS MATCH (n:N) YIELD KEY n",
         uni_db.LocyConfig(classifier_cache_max=17),

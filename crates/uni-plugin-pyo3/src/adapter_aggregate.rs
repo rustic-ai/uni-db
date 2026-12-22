@@ -313,7 +313,15 @@ impl PluginAccumulator for PyAccumulator {
             let result = bound
                 .call1((state_obj,))
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
-            crate::adapter_scalar_helpers::py_to_scalar(&result, &return_dt)
+            crate::adapter_scalar_helpers::py_to_declared(
+                &result,
+                &return_dt,
+                &uni_plugin::convert::Callee::new(
+                    uni_plugin::convert::CalleeKind::Aggregate,
+                    local_name.as_str(),
+                ),
+                uni_plugin::convert::Slot::Result,
+            )
         })
     }
 

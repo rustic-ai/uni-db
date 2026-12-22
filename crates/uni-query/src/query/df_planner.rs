@@ -3302,6 +3302,31 @@ impl HybridPhysicalPlanner {
             }
         }
 
+        // An argument the constant evaluator does not cover (a `CASE`, a list
+        // comprehension, `reduce`, a predicate) is compiled here as a `RETURN`
+        // expression is, and evaluated over one empty row when the call runs,
+        // so a call's arguments accept what `RETURN` accepts on this engine
+        // too. Arguments that read the input row were hoisted into a
+        // projection by the logical planner, so what is left reads no row.
+        let compiled_arguments = {
+            let session = self.session_ctx.read();
+            let state = session.state();
+            let ctx = self.translation_context_for_plan(&LogicalPlan::Empty);
+            let compiler = self.expr_compiler(&state, Some(&ctx));
+            let empty = arrow_schema::Schema::empty();
+            arguments
+                .iter()
+                .map(|arg| {
+                    if matches!(arg, Expr::Variable(_))
+                        || crate::query::df_graph::common::is_simple_evaluable(arg)
+                    {
+                        Ok(None)
+                    } else {
+                        compiler.compile(arg, &empty).map(Some)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let exec = GraphProcedureCallExec::new(
             self.graph_ctx.clone(),
             procedure_name.to_string(),
@@ -3310,7 +3335,8 @@ impl HybridPhysicalPlanner {
             self.params.clone(),
             self.outer_values.clone(),
             target_properties.clone(),
-        );
+        )
+        .with_compiled_arguments(compiled_arguments);
 
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         for output_name in structural_yields {
@@ -7192,7 +7218,8 @@ impl HybridPhysicalPlanner {
         let physical_args = args
             .iter()
             .zip(&signature.args)
-            .map(|(arg, declared)| {
+            .enumerate()
+            .map(|(arg_index, (arg, declared))| {
                 let expr = compiler.compile(arg, &schema)?;
                 let actual = expr.data_type(schema.as_ref())?;
                 Ok(match declared {
@@ -7201,8 +7228,24 @@ impl HybridPhysicalPlanner {
                     {
                         crate::query::df_graph::expr_compiler::to_cypher_value_expr(expr)
                     }
-                    uni_plugin::traits::scalar::ArgType::Primitive(dt) if actual != *dt => {
-                        coerce_physical_expr(expr, &actual, dt, schema.as_ref())
+                    // Converted when the batch arrives, under the
+                    // plugin-boundary contract (`LocyGenerateExec`); a type
+                    // that never converts is refused here.
+                    uni_plugin::traits::scalar::ArgType::Primitive(dt)
+                        if uni_plugin::convert::conversion(dt, &actual)
+                            == uni_plugin::convert::Conversion::Refused =>
+                    {
+                        return Err(anyhow::Error::new(uni_plugin::convert::refusal(
+                            uni_plugin::convert::inconvertible_arg_message(
+                                &uni_plugin::convert::Callee::new(
+                                    uni_plugin::convert::CalleeKind::Generator,
+                                    name,
+                                ),
+                                uni_plugin::convert::Slot::Arg(arg_index),
+                                dt,
+                                &actual,
+                            ),
+                        )));
                     }
                     _ => expr,
                 })

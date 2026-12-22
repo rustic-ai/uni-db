@@ -144,12 +144,12 @@ impl ProjectProcedure {
                 ),
                 arg(
                     "graphRef",
-                    ArgType::Primitive(DataType::LargeBinary),
+                    ArgType::CypherValue,
                     "Native or Cypher projection descriptor (Map).",
                 ),
                 arg_with_default(
                     "config",
-                    ArgType::Primitive(DataType::LargeBinary),
+                    ArgType::CypherValue,
                     ScalarValue::LargeBinary(Some(b"{}".to_vec())),
                     "Materialisation options; none are defined yet, so the map must be empty.",
                 ),

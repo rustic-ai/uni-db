@@ -108,10 +108,20 @@ fn generate_batch(
     args: &[Arc<dyn PhysicalExpr>],
     schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
+    let callee = uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Generator, name);
     let values = args
         .iter()
         .map(|arg| arg.evaluate(batch))
         .collect::<DFResult<Vec<_>>>()?;
+    // Arguments and outputs cross the plugin boundary under
+    // `uni_plugin::convert`: exact conversion or a `TypeError`, never a
+    // truncating cast.
+    let values = uni_plugin::convert::convert_args(
+        values,
+        &generator.signature().args,
+        batch.num_rows(),
+        &callee,
+    )?;
     let output = generator
         .generate(&values, batch.num_rows())
         .map_err(|e| crate::typed_error::df_error_with(format!("generator '{name}': {e}"), e))?;
@@ -155,7 +165,12 @@ fn generate_batch(
         let column = if column.data_type() == field.data_type() {
             column
         } else {
-            arrow::compute::cast(&column, field.data_type())?
+            uni_plugin::convert::convert_output_array(
+                &column,
+                field.data_type(),
+                field.name(),
+                &callee,
+            )?
         };
         columns.push(column);
     }

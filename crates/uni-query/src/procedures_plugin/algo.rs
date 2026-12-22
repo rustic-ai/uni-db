@@ -816,10 +816,37 @@ fn build_algo_record_batch(
             .collect();
 
         let values_iter = uni_values.iter().map(Some);
-        columns.push(build_typed_column(values_iter, num_rows, field.data_type()));
+        columns.push(build_typed_column(
+            "uni.algo",
+            field.name(),
+            values_iter,
+            num_rows,
+            field.data_type(),
+        )?);
     }
 
     RecordBatch::try_new(out_schema, columns).map_err(crate::query::df_graph::common::arrow_err)
+}
+
+/// The declared type of an algorithm argument of type `vt`.
+///
+/// A scalar argument declares its Arrow type, so the plugin-boundary contract
+/// converts it (an integer passed for a float widens, 2.5 for an integer is a
+/// `TypeError`). A list, map, node, relationship, path or untyped argument is
+/// a dynamic value (`CypherValue`): callers pass label lists, configuration
+/// maps and node ids there, which a `Utf8` declaration would refuse.
+fn algo_arg_type(vt: &ValueType) -> ArgType {
+    match vt {
+        ValueType::Int | ValueType::Float | ValueType::String | ValueType::Bool => {
+            ArgType::Primitive(value_type_to_arrow(vt))
+        }
+        ValueType::List
+        | ValueType::Map
+        | ValueType::Node
+        | ValueType::Relationship
+        | ValueType::Path
+        | ValueType::Any => ArgType::CypherValue,
+    }
 }
 
 /// Build a `uni-plugin` `ProcedureSignature` from an algorithm's
@@ -832,12 +859,12 @@ fn build_plugin_signature(
     let mut args: Vec<NamedArgType> =
         Vec::with_capacity(algo_sig.args.len() + algo_sig.optional_args.len());
     for (name, vt) in &algo_sig.args {
-        args.push(arg(name, ArgType::Primitive(value_type_to_arrow(vt)), ""));
+        args.push(arg(name, algo_arg_type(vt), ""));
     }
     for (name, vt, default) in &algo_sig.optional_args {
         args.push(NamedArgType {
             name: smol_str::SmolStr::new(*name),
-            ty: ArgType::Primitive(value_type_to_arrow(vt)),
+            ty: algo_arg_type(vt),
             default: serde_json_to_scalar(default, vt),
             doc: String::new(),
         });

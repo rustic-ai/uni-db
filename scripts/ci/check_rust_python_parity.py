@@ -154,6 +154,7 @@ BUILDER_NOT_BOUND = {
     'Uni.storage': 'feature-gated storage internals',
     'Uni.writer': 'native storage writer reference',
     'UniBuilder.build_sync': 'Python build() is the blocking adapter',
+    'UniBuilder.function': 'registers a Rust closure in the db.functions() registry, which Python does not bind (Uni.functions)',
     'UniBuilder.new': 'Python UniBuilder.open/create/temporary choose the open mode',
     'UniBuilder.plugin_trust': 'native trust-policy trait; Python plugin grants are per loader',
     'UniBuilder.remote_storage': 'Python hybrid(remote_url).cloud_config(dict)',

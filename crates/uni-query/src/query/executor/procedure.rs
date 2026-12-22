@@ -272,8 +272,6 @@ impl ProcedureRegistry {
     }
 }
 
-use crate::query::df_graph::procedure_call::value_to_columnar;
-
 /// Convert one row of an Arrow array column into a [`uni_common::Value`].
 /// Used when draining a plugin's output `RecordBatch` back to the legacy
 /// row-shaped `Vec<HashMap<String, Value>>` the Executor returns.
@@ -1052,18 +1050,22 @@ impl Executor {
         // Evaluate each arg expression to a Value, then map to a
         // ColumnarValue scalar for the plugin's invoke signature.
         let empty_row: HashMap<String, Value> = HashMap::new();
-        let mut columnar_args: Vec<ColumnarValue> = Vec::with_capacity(args.len());
+        let mut values: Vec<Value> = Vec::with_capacity(args.len());
         for arg in args {
-            let v = self
-                .evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
-                .await?;
-            columnar_args.push(value_to_columnar(&v).map_err(|e| {
-                crate::typed_error::anyhow_with(
-                    format!("Procedure '{name}': argument conversion failed: {e}"),
-                    e,
-                )
-            })?);
+            values.push(
+                self.evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
+                    .await?,
+            );
         }
+        // The same conversion to the declared argument types as the
+        // vectorized engine's (`procedure_args_to_columnar`).
+        let columnar_args: Vec<ColumnarValue> =
+            crate::query::df_graph::procedure_call::procedure_args_to_columnar(
+                &entry.signature,
+                &values,
+                name,
+            )
+            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
 
         // The version-pinned storage inside a transaction, as the outer
         // query's own scans use: the live manager let a declared procedure's
@@ -1131,6 +1133,14 @@ impl Executor {
             let batch = item.map_err(|e| {
                 crate::typed_error::anyhow_with(format!("Procedure '{name}' stream error: {e}"), e)
             })?;
+            // Each declared yield at its declared type, as on the vectorized
+            // engine (`convert_procedure_batch`).
+            let batch = crate::query::df_graph::procedure_call::convert_procedure_batch(
+                batch,
+                &entry.signature,
+                name,
+            )
+            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();

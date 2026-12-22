@@ -503,6 +503,8 @@ impl<'a> RuleRegistry<'a> {
 
 `.register(name, |&[Value]| -> Result<Value>)`, `.remove(name)`, `.list()`.
 
+`UniBuilder::function(name, f)` registers one before the open, so trigger predicates calling it compile during WAL recovery; `db.recovery_trigger_skips()` lists the triggers that did not fire for the recovered commits.
+
 ### UniXervo (`db.xervo()`)
 
 `.is_available()`, `.embed(alias, texts)` -> `Vec<Vec<f32>>`, `.generate(alias, messages, options)`, `.generate_text(alias, messages, options)`.

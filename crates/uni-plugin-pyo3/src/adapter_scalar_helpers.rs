@@ -82,6 +82,61 @@ pub fn scalar_to_py<'py>(
     }
 }
 
+/// The Arrow scalar a Python `bool`, `int`, `float` or `str` is, by its own
+/// type; `None` for any other object.
+///
+/// `bool` is tested before `int` (it is a subclass), so `True` is a boolean
+/// and is not read as 1.
+///
+/// # Errors
+///
+/// Returns [`FnError`] for an `int` outside the `i64` range.
+fn py_natural_scalar(obj: &Bound<'_, PyAny>) -> Result<Option<ScalarValue>, FnError> {
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
+    let bad = |e: PyErr| FnError::new(0x83, format!("py value: {e}"));
+    Ok(Some(if obj.is_instance_of::<PyBool>() {
+        ScalarValue::Boolean(Some(obj.extract().map_err(bad)?))
+    } else if obj.is_instance_of::<PyInt>() {
+        ScalarValue::Int64(Some(obj.extract().map_err(bad)?))
+    } else if obj.is_instance_of::<PyFloat>() {
+        ScalarValue::Float64(Some(obj.extract().map_err(bad)?))
+    } else if obj.is_instance_of::<PyString>() {
+        ScalarValue::Utf8(Some(obj.extract().map_err(bad)?))
+    } else {
+        return Ok(None);
+    }))
+}
+
+/// Convert a value a Python function returned into a [`ScalarValue`] of its
+/// declared type `dt`, under the plugin-boundary contract
+/// ([`uni_plugin::convert`]).
+///
+/// A Python `bool`, `int`, `float` or `str` converts exactly or is a
+/// `TypeError` naming `qname` and the slot: an `int` above 2^53 where a float
+/// is declared is not rounded, a fractional `float` where an integer is
+/// declared is refused, a `bool` is never read as 0 or 1. Another object (a
+/// NumPy scalar, say) is extracted as the declared type, which it must
+/// support.
+///
+/// # Errors
+///
+/// Returns [`FnError`] when the value does not convert to `dt`.
+pub fn py_to_declared(
+    obj: &Bound<'_, PyAny>,
+    dt: &DataType,
+    callee: &uni_plugin::convert::Callee<'_>,
+    slot: uni_plugin::convert::Slot<'_>,
+) -> Result<ScalarValue, FnError> {
+    if obj.is_none() {
+        return ScalarValue::try_from(dt).map_err(|e| FnError::new(0x83, e.to_string()));
+    }
+    match py_natural_scalar(obj)? {
+        Some(natural) => uni_plugin::convert::scalar_to_declared(natural, dt, callee, slot)
+            .map_err(|e| FnError::new(0x83, e.to_string()).with_cause(e)),
+        None => py_to_scalar(obj, dt),
+    }
+}
+
 /// Decode a Python value into a [`ScalarValue`] typed by `dt`.
 ///
 /// `None` Python values become typed-null scalars
@@ -232,19 +287,34 @@ impl PrimitiveColumnBuilder {
             self.push_null();
             return Ok(());
         }
+        // A number crosses into a numeric column under the plugin-boundary
+        // contract (`py_to_declared`): no `int` above 2^53 rounded into a
+        // float, no `bool` read as 0 or 1.
+        let numeric = |dt: DataType| {
+            let kind = if label.starts_with("procedure") {
+                uni_plugin::convert::CalleeKind::Procedure
+            } else if label.starts_with("aggregate") {
+                uni_plugin::convert::CalleeKind::Aggregate
+            } else {
+                uni_plugin::convert::CalleeKind::Function
+            };
+            py_to_declared(
+                value,
+                &dt,
+                &uni_plugin::convert::Callee::new(kind, qname),
+                uni_plugin::convert::Slot::Result,
+            )
+            .map_err(|e| FnError::new(code, e.message))
+        };
         match self {
-            Self::Float64(b) => {
-                let v: f64 = value
-                    .extract()
-                    .map_err(|e| classify_pyerr(code, label, qname, e))?;
-                b.append_value(v);
-            }
-            Self::Int64(b) => {
-                let v: i64 = value
-                    .extract()
-                    .map_err(|e| classify_pyerr(code, label, qname, e))?;
-                b.append_value(v);
-            }
+            Self::Float64(b) => match numeric(DataType::Float64)? {
+                ScalarValue::Float64(Some(v)) => b.append_value(v),
+                _ => b.append_null(),
+            },
+            Self::Int64(b) => match numeric(DataType::Int64)? {
+                ScalarValue::Int64(Some(v)) => b.append_value(v),
+                _ => b.append_null(),
+            },
             Self::Utf8(b) => {
                 let v: String = value
                     .extract()
@@ -269,6 +339,55 @@ impl PrimitiveColumnBuilder {
             Self::Int64(mut b) => Arc::new(b.finish()),
             Self::Utf8(mut b) => Arc::new(b.finish()),
             Self::Boolean(mut b) => Arc::new(b.finish()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uni_plugin::convert::{Callee, CalleeKind, Slot};
+
+    fn convert(src: &str, dt: &DataType) -> Result<ScalarValue, FnError> {
+        Python::initialize();
+        Python::attach(|py| {
+            let code = std::ffi::CString::new(src).unwrap();
+            let value = py.eval(code.as_c_str(), None, None).unwrap();
+            py_to_declared(
+                &value,
+                dt,
+                &Callee::new(CalleeKind::Function, "py.f"),
+                Slot::Result,
+            )
+        })
+    }
+
+    /// A Python result converts to its declared type exactly or is a typed
+    /// error: an `int` above 2^53 is not rounded into a float, `True` is not
+    /// read as 1, a fractional float is not an integer.
+    #[test]
+    fn python_results_convert_exactly_or_fail() {
+        assert_eq!(
+            convert("3", &DataType::Float64).unwrap(),
+            ScalarValue::Float64(Some(3.0))
+        );
+        assert_eq!(
+            convert("4.0", &DataType::Int64).unwrap(),
+            ScalarValue::Int64(Some(4))
+        );
+        assert_eq!(
+            convert("None", &DataType::Int64).unwrap(),
+            ScalarValue::Int64(None)
+        );
+        for (src, dt, code) in [
+            ("2**53 + 1", DataType::Float64, "InvalidReturnValue"),
+            ("2.5", DataType::Int64, "InvalidReturnValue"),
+            ("True", DataType::Int64, "InvalidReturnType"),
+            ("True", DataType::Float64, "InvalidReturnType"),
+            ("'x'", DataType::Int64, "InvalidReturnType"),
+        ] {
+            let err = convert(src, &dt).expect_err(src).to_string();
+            assert!(err.contains(code) && err.contains("py.f"), "{src}: {err}");
         }
     }
 }

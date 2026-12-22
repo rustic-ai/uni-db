@@ -14,10 +14,12 @@
 mod aggregate_routing_scope;
 mod call_argument_functions;
 mod copy_backup_options;
+mod explain_function_names;
 mod fulltext_tokenizer_options;
 mod index_options;
 mod locy_session_plugins;
 mod open_create;
+mod plugin_boundary_conversion;
 mod plugin_scalar_argument_widening;
 mod prepared_session_plugins;
 mod row_evaluated_function_names;

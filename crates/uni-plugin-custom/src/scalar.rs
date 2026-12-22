@@ -12,7 +12,6 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_schema::DataType;
 use datafusion::logical_expr::{ColumnarValue, Volatility};
 use uni_common::Value;
@@ -20,7 +19,7 @@ use uni_cypher::ast::Expr;
 use uni_plugin::FnError;
 use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPluginFn};
 
-use crate::decode::{array_value_at, eval_err_to_fn, stringify};
+use crate::decode::{array_value_at, eval_err_to_fn};
 use crate::eval::eval_expr;
 
 /// A scalar function declared from Cypher via
@@ -30,6 +29,8 @@ use crate::eval::eval_expr;
 /// positional order — same order as the columns passed to
 /// [`ScalarPluginFn::invoke`]), and a precomputed [`FnSignature`].
 pub struct DeclaredScalarFn {
+    /// The qualified name it was declared under, for error messages.
+    name: String,
     body: Expr,
     arg_names: Vec<String>,
     signature: FnSignature,
@@ -53,10 +54,18 @@ impl DeclaredScalarFn {
     #[must_use]
     pub fn new(body: Expr, arg_names: Vec<String>, signature: FnSignature) -> Self {
         Self {
+            name: "declared function".to_owned(),
             body,
             arg_names,
             signature,
         }
+    }
+
+    /// Name the function (its declared qualified name) in error messages.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
     }
 
     /// The signature of a function declared with `uni.plugin.declareFunction`:
@@ -129,7 +138,7 @@ impl ScalarPluginFn for DeclaredScalarFn {
             }
         };
 
-        let out = build_output(&return_dt, row_count, |row| {
+        let out = build_output(&self.name, &return_dt, row_count, |row| {
             let mut bindings = std::collections::HashMap::with_capacity(columns.len());
             for (i, col) in columns.iter().enumerate() {
                 bindings.insert(self.arg_names[i].clone(), array_value_at(col, row)?);
@@ -151,77 +160,30 @@ fn columnar_to_array(cv: &ColumnarValue, rows: usize) -> Result<ArrayRef, FnErro
 }
 
 fn build_output(
+    name: &str,
     dt: &DataType,
     rows: usize,
     mut row_value: impl FnMut(usize) -> Result<Value, FnError>,
 ) -> Result<ArrayRef, FnError> {
-    match dt {
-        DataType::Utf8 => {
-            let mut b = StringBuilder::with_capacity(rows, rows * 8);
-            for row in 0..rows {
-                match row_value(row)? {
-                    Value::Null => b.append_null(),
-                    Value::String(s) => b.append_value(s),
-                    other => b.append_value(stringify(&other)),
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Int64 => {
-            let mut b = Int64Builder::with_capacity(rows);
-            for row in 0..rows {
-                match row_value(row)? {
-                    Value::Null => b.append_null(),
-                    Value::Int(i) => b.append_value(i),
-                    Value::Float(f) => b.append_value(f as i64),
-                    other => {
-                        return Err(FnError::new(
-                            FnError::CODE_TYPE_COERCION,
-                            format!("expected Int64, got {other:?}"),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Float64 => {
-            let mut b = Float64Builder::with_capacity(rows);
-            for row in 0..rows {
-                match row_value(row)? {
-                    Value::Null => b.append_null(),
-                    Value::Int(i) => b.append_value(i as f64),
-                    Value::Float(f) => b.append_value(f),
-                    other => {
-                        return Err(FnError::new(
-                            FnError::CODE_TYPE_COERCION,
-                            format!("expected Float64, got {other:?}"),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Boolean => {
-            let mut b = BooleanBuilder::with_capacity(rows);
-            for row in 0..rows {
-                match row_value(row)? {
-                    Value::Null => b.append_null(),
-                    Value::Bool(v) => b.append_value(v),
-                    other => {
-                        return Err(FnError::new(
-                            FnError::CODE_TYPE_COERCION,
-                            format!("expected Boolean, got {other:?}"),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        other => Err(FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            format!("declared fn return type {other:?} not supported"),
-        )),
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, value_to_declared};
+
+    // Each row's result crosses into the declared type under the
+    // plugin-boundary contract: exactly, or a `TypeError` (a fractional float
+    // where `int` is declared is never truncated, a number where `string` is
+    // declared is never stringified).
+    let callee = Callee::new(CalleeKind::DeclaredFunction, name);
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let value = row_value(row)?;
+        let scalar = value_to_declared(&value, dt, &callee, Slot::Result)
+            .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()).with_cause(e))?;
+        out.push(scalar);
     }
+    if out.is_empty() {
+        return Ok(arrow_array::new_empty_array(dt));
+    }
+    datafusion::scalar::ScalarValue::iter_to_array(out)
+        .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()))
 }
 
 #[cfg(test)]

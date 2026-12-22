@@ -137,19 +137,39 @@ is the planner-side echo of `determinism: "pure"`, and
 `null_handling: "propagate"` means a null in any argument yields a null
 result without the plugin being called.
 
-Each argument reaches the function in the Arrow type it declares, wherever
-the function is called (a query, a trigger predicate, a procedure argument,
-a Locy rule). A value of another type is converted when the declared type
-holds it exactly: any integer or float width to a declared numeric type (an
-`Int32` property or the `UInt8` trigger column `event_kind` to `int64`, an
-integer literal to `float64`, an integral `2.0` to `int64`), any string type
-to `utf8`, and a schemaless property value (decoded from its stored form).
-A value the declared type cannot hold exactly (`2.5` or `3000000000` where
-`int32` is declared, an integer above 2^53 where `float64` is) fails the
-query with `TypeError: InvalidArgumentValue`, and an argument whose type
-never converts (a string where `int64` is declared) is refused when the
-query is planned, with `InvalidArgumentType`. Declare `CypherValue` for an
-argument that takes any value as it arrives.
+Every value that crosses into or out of a plugin follows one conversion
+contract, on every surface (scalar function, aggregate, window function,
+procedure, Locy predicate and generator, a function or aggregate declared
+from Cypher) and for every loader (Rust, WASM, Extism, Python, Rhai):
+
+- **Arguments** reach the plugin in the Arrow type each declares, wherever
+  it is called (a query, a trigger predicate, a procedure argument, a Locy
+  rule). A value of another type is converted when the declared type holds it
+  exactly: any integer or float width to a declared numeric type (an `Int32`
+  property or the `UInt8` trigger column `event_kind` to `int64`, an integer
+  literal to `float64`, an integral `2.0` to `int64`), any string type to
+  `utf8`, a NULL, and a schemaless property value (decoded from its stored
+  form). `CALL p.echo(2)` on a procedure declaring `float64` receives `2.0`.
+- **Results** (a function's value, an aggregate's final value, a window
+  function's column, a procedure's yield columns, a generator's outputs, a
+  declared function's body value) reach the query in the type the plugin
+  declares for them, under the same rule: an `Int32` column under a declared
+  `int64` result is widened, an integral `5.0` converted.
+- A value the declared type cannot hold exactly (`2.5` or `3000000000` where
+  `int32` is declared, an integer above 2^53 where `float64` is) is a
+  `TypeError`: `InvalidArgumentValue` for an argument, `InvalidReturnValue`
+  for a result, naming the function, the position and the value. Nothing is
+  truncated, rounded, stringified or turned into NULL: a function declared
+  `int` whose body computes `5 / 2.0` fails instead of returning `2`.
+- A type that never converts (a string where `int64` is declared, a number
+  where `utf8` is, a list where `float64` is) is `InvalidArgumentType` /
+  `InvalidReturnType`. For arguments it is refused when the query is planned,
+  wherever the argument types are known then (a function, aggregate, window
+  function or predicate argument, a literal procedure argument), and when the
+  value arrives otherwise.
+
+Declare `CypherValue` for an argument that takes any value as it arrives, or
+a result whose type varies.
 
 ### Declared vs granted: effective capabilities
 

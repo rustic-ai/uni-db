@@ -164,13 +164,13 @@ impl VNodeProcedure {
             args: vec![
                 arg_with_default(
                     "labels",
-                    ArgType::Primitive(DataType::LargeBinary),
+                    ArgType::CypherValue,
                     ScalarValue::LargeBinary(Some(b"[]".to_vec())),
                     "List of label names (JSON-encoded array).",
                 ),
                 arg_with_default(
                     "props",
-                    ArgType::Primitive(DataType::LargeBinary),
+                    ArgType::CypherValue,
                     ScalarValue::LargeBinary(Some(b"{}".to_vec())),
                     "Property map (JSON-encoded object).",
                 ),
@@ -365,7 +365,7 @@ impl VEdgeProcedure {
                 ),
                 arg_with_default(
                     "props",
-                    ArgType::Primitive(DataType::LargeBinary),
+                    ArgType::CypherValue,
                     ScalarValue::LargeBinary(Some(b"{}".to_vec())),
                     "Property map (JSON-encoded object).",
                 ),

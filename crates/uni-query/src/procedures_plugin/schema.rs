@@ -73,7 +73,10 @@ fn rows_to_batch(
     for field in schema.fields() {
         let name = field.name();
         let values_iter = rows.iter().map(|row| row.get(name));
-        columns.push(build_typed_column(values_iter, num_rows, field.data_type()));
+        columns.push(
+            build_typed_column("uni.schema", name, values_iter, num_rows, field.data_type())
+                .map_err(|e| FnError::new(0x600, e.to_string()))?,
+        );
     }
     RecordBatch::try_new(schema, columns)
         .map_err(|e| FnError::new(0x600, format!("uni.schema.*: build batch: {e}")))

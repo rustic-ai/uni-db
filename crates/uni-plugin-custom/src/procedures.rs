@@ -494,7 +494,8 @@ pub fn install_function_into_registry(
         CustomError::BodyParse(format!("unknown return type `{return_type_str}`"))
     })?;
     let signature = DeclaredScalarFn::untyped_signature(return_dt, arg_names.len());
-    let scalar_fn = DeclaredScalarFn::new(parsed_body, arg_names, signature.clone());
+    let scalar_fn =
+        DeclaredScalarFn::new(parsed_body, arg_names, signature.clone()).named(&record.qname);
 
     // Cypher canonicalizes function names to lowercase at
     // lookup time; mirror that here so user-declared camelCase

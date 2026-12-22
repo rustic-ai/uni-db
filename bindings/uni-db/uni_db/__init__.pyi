@@ -2615,6 +2615,14 @@ class Uni:
         # Async API — Uni Builder
         # =============================================================================
 
+    def recovery_trigger_skips(self) -> list[dict[str, Any]]:
+        """Triggers that did not fire for the commits this open recovered from the WAL.
+
+        Each entry has ``trigger``, ``reason`` (the predicate's compile error)
+        and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
+        function registered only after the open cannot be routed for them.
+        """
+        ...
     def background_task_count(self) -> int: ...
     def load_python_plugin(
         self, module_src: str, module_name: str, grants: list[str] | None = None
@@ -2791,6 +2799,14 @@ class AsyncUni:
         # Async API — Session
         # =============================================================================
 
+    def recovery_trigger_skips(self) -> list[dict[str, Any]]:
+        """Triggers that did not fire for the commits this open recovered from the WAL.
+
+        Each entry has ``trigger``, ``reason`` (the predicate's compile error)
+        and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
+        function registered only after the open cannot be routed for them.
+        """
+        ...
     def background_task_count(self) -> int: ...
     async def load_python_plugin(
         self, module_src: str, module_name: str, grants: list[str] | None = None

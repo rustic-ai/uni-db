@@ -441,8 +441,9 @@ plan, and Uni builds the DataFusion physical `ExecutionPlan` tree itself:
   this planner makes as it builds the tree.
 - `HybridPhysicalPlanner::finish_physical` then rewrites every finished physical
   plan (the statement plan and each execution-time sub-plan: correlated
-  subquery bodies, Locy clause bodies; PROFILE too. EXPLAIN shows the logical
-  plan and builds no physical plan, so it does not run them): first the physical
+  subquery bodies, Locy clause bodies; PROFILE too; and EXPLAIN's, which builds
+  the physical plan to refuse what running would refuse, then drops it and shows
+  the logical plan, so the rules run there but do not change its output): first the physical
   optimizer rules registered by plugins, in ascending precedence; then deadline
   guards (`deadline_guard::insert_deadline_guards`,
   `crates/uni-query/src/query/df_graph/deadline_guard.rs`); then fetch pushdown

@@ -44,7 +44,7 @@ use uni_plugin::{
 };
 
 use crate::decode::{
-    array_value_at, declared_plugin_id, eval_err_to_fn, local_part, map_plugin_error, stringify,
+    array_value_at, declared_plugin_id, eval_err_to_fn, local_part, map_plugin_error,
     type_str_to_arrow,
 };
 use crate::eval::eval_expr;
@@ -60,6 +60,8 @@ const STATE_PARAM: &str = "state";
 /// `finalize`), the positional argument names of the `update` body,
 /// the declared return type, and a precomputed [`AggSignature`].
 pub struct DeclaredAggregateFn {
+    /// The qualified name it was declared under, for error messages.
+    name: String,
     init_expr: Arc<Expr>,
     update_expr: Arc<Expr>,
     finalize_expr: Arc<Expr>,
@@ -89,6 +91,7 @@ impl DeclaredAggregateFn {
     ) -> Self {
         let signature = Self::build_signature(return_dt.clone(), &arg_names);
         Self {
+            name: "declared aggregate".to_owned(),
             init_expr: Arc::new(init_expr),
             update_expr: Arc::new(update_expr),
             finalize_expr: Arc::new(finalize_expr),
@@ -98,19 +101,26 @@ impl DeclaredAggregateFn {
         }
     }
 
+    /// Name the aggregate (its declared qualified name) in error messages.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
     /// Build a default [`AggSignature`] for a declared aggregate.
     ///
-    /// All `update` args are declared `Utf8` (the M9 declared-scalar
-    /// convention — promotions happen at row-decode time). The returned
-    /// signature disables partial aggregation: `state_fields` is empty
-    /// and `supports_partial = false`.
+    /// A declaration names the `update` arguments but not their types, and
+    /// the body reads each as whatever value it holds, so every argument is
+    /// declared `CypherValue` (any value, passed as it arrives). Declaring
+    /// them `Utf8` claimed a type nothing enforced; the aggregate adapter now
+    /// converts every argument to its declared type, which would refuse a
+    /// number. The returned signature disables partial aggregation:
+    /// `state_fields` is empty and `supports_partial = false`.
     #[must_use]
     pub fn build_signature(returns: DataType, arg_names: &[String]) -> AggSignature {
         AggSignature {
-            args: arg_names
-                .iter()
-                .map(|_| ArgType::Primitive(DataType::Utf8))
-                .collect(),
+            args: arg_names.iter().map(|_| ArgType::CypherValue).collect(),
             returns: ArgType::Primitive(returns),
             state_fields: Vec::new(),
             volatility: Volatility::Volatile,
@@ -137,6 +147,7 @@ impl AggregatePluginFn for DeclaredAggregateFn {
             finalize_expr: Arc::clone(&self.finalize_expr),
             arg_names: self.arg_names.clone(),
             return_dt: self.return_dt.clone(),
+            name: self.name.clone(),
             state: None,
         })
     }
@@ -150,6 +161,7 @@ struct DeclaredAccumulator {
     finalize_expr: Arc<Expr>,
     arg_names: Vec<String>,
     return_dt: DataType,
+    name: String,
     state: Option<Value>,
 }
 
@@ -222,7 +234,7 @@ impl PluginAccumulator for DeclaredAccumulator {
         let mut bindings: HashMap<String, Value> = HashMap::with_capacity(1);
         bindings.insert(STATE_PARAM.to_owned(), st);
         let out = eval_expr(&self.finalize_expr, &bindings).map_err(eval_err_to_fn)?;
-        value_to_scalar(&out, &self.return_dt)
+        value_to_scalar(&self.name, &out, &self.return_dt)
     }
 
     fn size(&self) -> usize {
@@ -230,39 +242,28 @@ impl PluginAccumulator for DeclaredAccumulator {
     }
 }
 
-/// Convert a [`uni_common::Value`] to a [`ScalarValue`] of the requested
-/// Arrow type.
+/// Convert the finalized value `v` of the declared aggregate `name` to its
+/// declared result type, under the plugin-boundary contract
+/// ([`uni_plugin::convert`]): exactly, or a `TypeError`. A fractional float
+/// where `int` is declared is never truncated, a boolean is never read as 0
+/// or 1, a non-string is never stringified where `string` is declared.
 ///
 /// # Errors
 ///
-/// Returns [`FnError`] when the value cannot be coerced to `target`.
-pub(crate) fn value_to_scalar(v: &Value, target: &DataType) -> Result<ScalarValue, FnError> {
-    match (target, v) {
-        (DataType::Utf8, Value::Null) => Ok(ScalarValue::Utf8(None)),
-        (DataType::Int64, Value::Null) => Ok(ScalarValue::Int64(None)),
-        (DataType::Float64, Value::Null) => Ok(ScalarValue::Float64(None)),
-        (DataType::Boolean, Value::Null) => Ok(ScalarValue::Boolean(None)),
-        (DataType::Utf8, Value::String(s)) => Ok(ScalarValue::Utf8(Some(s.clone()))),
-        (DataType::Utf8, other) => Ok(ScalarValue::Utf8(Some(stringify(other)))),
-        (DataType::Int64, Value::Int(i)) => Ok(ScalarValue::Int64(Some(*i))),
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "explicit narrowing on user request"
-        )]
-        (DataType::Int64, Value::Float(f)) => Ok(ScalarValue::Int64(Some(*f as i64))),
-        (DataType::Int64, Value::Bool(b)) => Ok(ScalarValue::Int64(Some(i64::from(*b)))),
-        (DataType::Float64, Value::Float(f)) => Ok(ScalarValue::Float64(Some(*f))),
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "i64→f64 widening at user request"
-        )]
-        (DataType::Float64, Value::Int(i)) => Ok(ScalarValue::Float64(Some(*i as f64))),
-        (DataType::Boolean, Value::Bool(b)) => Ok(ScalarValue::Boolean(Some(*b))),
-        (dt, other) => Err(FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            format!("declared aggregate cannot coerce {other:?} to {dt:?}"),
-        )),
-    }
+/// Returns [`FnError`] when the value does not convert to `target`.
+pub(crate) fn value_to_scalar(
+    name: &str,
+    v: &Value,
+    target: &DataType,
+) -> Result<ScalarValue, FnError> {
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, value_to_declared};
+    value_to_declared(
+        v,
+        target,
+        &Callee::new(CalleeKind::DeclaredAggregate, name),
+        Slot::Result,
+    )
+    .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()).with_cause(e))
 }
 
 // ---------------------------------------------------------------
@@ -337,7 +338,8 @@ pub fn install_aggregate_into_registry(
     let finalize = parse_expression(finalize_src)
         .map_err(|e| CustomError::BodyParse(format!("finalize: {e:?}")))?;
 
-    let agg = DeclaredAggregateFn::new(init, update, finalize, arg_names, return_dt);
+    let agg =
+        DeclaredAggregateFn::new(init, update, finalize, arg_names, return_dt).named(&record.qname);
     let signature = agg.signature().clone();
 
     let qname = QName::new(
@@ -480,7 +482,28 @@ mod tests {
 
     #[test]
     fn value_to_scalar_coerces_int_to_float() {
-        let sv = value_to_scalar(&Value::Int(7), &DataType::Float64).unwrap();
+        let sv = value_to_scalar("t.agg", &Value::Int(7), &DataType::Float64).unwrap();
         assert_eq!(sv, ScalarValue::Float64(Some(7.0)));
+    }
+
+    #[test]
+    fn value_to_scalar_refuses_what_the_declared_type_cannot_hold() {
+        for (value, target, code) in [
+            (Value::Float(2.5), DataType::Int64, "InvalidReturnValue"),
+            (Value::Bool(true), DataType::Int64, "InvalidReturnType"),
+            (Value::Int(3), DataType::Utf8, "InvalidReturnType"),
+        ] {
+            let err = value_to_scalar("t.agg", &value, &target)
+                .expect_err("not representable")
+                .to_string();
+            assert!(
+                err.contains(code) && err.contains("t.agg"),
+                "{value:?}: {err}"
+            );
+        }
+        assert_eq!(
+            value_to_scalar("t.agg", &Value::Float(4.0), &DataType::Int64).unwrap(),
+            ScalarValue::Int64(Some(4))
+        );
     }
 }

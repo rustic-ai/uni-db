@@ -213,7 +213,7 @@ impl PluginAccumulator for RhaiAccumulator {
                 (self.state.clone(),),
             )
             .map_err(|e| FnError::new(0x722, format!("Rhai finalize: {e}")))?;
-        dynamic_to_scalar_typed(result, &self.return_type)
+        dynamic_to_scalar_typed(self.name.as_str(), result, &self.return_type)
     }
 
     fn size(&self) -> usize {
@@ -345,11 +345,11 @@ fn dynamic_to_scalar_loose(d: Dynamic) -> Result<ScalarValue, FnError> {
 ///
 /// # Errors
 /// Returns [`FnError`] if the value cannot be coerced to the declared type.
-fn dynamic_to_scalar_typed(d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnError> {
+fn dynamic_to_scalar_typed(name: &str, d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnError> {
     let ArgType::Primitive(dt) = ret else {
         return dynamic_to_scalar_loose(d);
     };
-    coerce_dynamic_to_datatype(d, dt)
+    coerce_dynamic_to_datatype(name, d, dt)
 }
 
 /// Build a `ScalarValue` of Arrow type `dt` from a Rhai `Dynamic`.
@@ -357,7 +357,11 @@ fn dynamic_to_scalar_typed(d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnE
 /// # Errors
 /// Returns [`FnError`] when a typed null cannot be constructed or the value
 /// cannot be coerced into the requested primitive type.
-fn coerce_dynamic_to_datatype(d: Dynamic, dt: &DataType) -> Result<ScalarValue, FnError> {
+fn coerce_dynamic_to_datatype(
+    name: &str,
+    d: Dynamic,
+    dt: &DataType,
+) -> Result<ScalarValue, FnError> {
     // A unit finalize maps to a typed null of the declared type rather than
     // an untyped ScalarValue::Null (whose DataType is DataType::Null).
     if d.is_unit() {
@@ -378,30 +382,30 @@ fn coerce_dynamic_to_datatype(d: Dynamic, dt: &DataType) -> Result<ScalarValue, 
             .as_bool()
             .map(|b| ScalarValue::Boolean(Some(b)))
             .map_err(|_| type_err("bool")),
-        DataType::Int64 => {
-            if let Ok(i) = d.as_int() {
-                Ok(ScalarValue::Int64(Some(i)))
+        // A number converts under the plugin-boundary contract
+        // (`uni_plugin::convert`): an integral float to a declared integer, an
+        // integer of at most 53 bits to a declared float; any other value
+        // (2.5, NaN, an infinity or an out-of-range float for an integer) is a
+        // `TypeError`, never truncated or turned into NULL.
+        DataType::Int64 | DataType::Float64 => {
+            let natural = if let Ok(i) = d.as_int() {
+                ScalarValue::Int64(Some(i))
             } else if let Ok(f) = d.as_float() {
-                // Truncate a finite, in-range float; a non-finite or
-                // out-of-range float becomes a typed null rather than a
-                // silently-saturated `as i64` cast.
-                if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-                    Ok(ScalarValue::Int64(Some(f as i64)))
+                ScalarValue::Float64(Some(f))
+            } else {
+                return Err(type_err(if *dt == DataType::Int64 {
+                    "int"
                 } else {
-                    Ok(ScalarValue::Int64(None))
-                }
-            } else {
-                Err(type_err("int"))
-            }
-        }
-        DataType::Float64 => {
-            if let Ok(f) = d.as_float() {
-                Ok(ScalarValue::Float64(Some(f)))
-            } else if let Ok(i) = d.as_int() {
-                Ok(ScalarValue::Float64(Some(i as f64)))
-            } else {
-                Err(type_err("float"))
-            }
+                    "float"
+                }));
+            };
+            uni_plugin::convert::scalar_to_declared(
+                natural,
+                dt,
+                &uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Aggregate, name),
+                uni_plugin::convert::Slot::Result,
+            )
+            .map_err(|e| FnError::new(0x13, e.to_string()).with_cause(e))
         }
         DataType::Utf8 => d
             .into_string()

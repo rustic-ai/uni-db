@@ -105,11 +105,24 @@ pub(crate) async fn replay_wal(
     };
     // The consumers the events are built for: those registered now, which are
     // the ones the open reactivates (declared triggers) before this runs.
+    // A trigger whose predicate does not compile here (one calling a function
+    // registered only after the open) is left out, not the whole router:
+    // `deliver_recovered_commits` records it, and the other triggers fire.
     let router = {
         let custom = custom_functions.read().map_err(|_| {
             UniError::Internal(anyhow::anyhow!("custom function registry poisoned"))
         })?;
-        TriggerRouter::from_registry_with_functions(registry, &custom)
+        TriggerRouter::for_recovered_commits(
+            registry,
+            &custom,
+            None,
+            uni_plugin_host::triggers::EcQueue::new(
+                None,
+                std::time::Duration::from_secs(1),
+                10_000,
+            ),
+        )
+        .map(|(router, _skipped)| router)
     }
     .or_else(|e| {
         tracing::error!(
@@ -255,12 +268,15 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
     if commits.is_empty() {
         return;
     }
-    let triggers = inner.writer.as_ref().and_then(|writer| {
-        match crate::api::bulk_events::router(inner) {
-            Ok(router) if !router.is_empty() => {
-                Some((router, crate::api::bulk_events::trigger_host(inner, writer)))
+    let triggers = inner
+        .writer
+        .as_ref()
+        .and_then(|writer| match recovery_router(inner) {
+            Ok((router, skipped)) => {
+                record_skipped_triggers(inner, skipped, commits.len());
+                (!router.is_empty())
+                    .then(|| (router, crate::api::bulk_events::trigger_host(inner, writer)))
             }
-            Ok(_) => None,
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -269,8 +285,7 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
                 );
                 None
             }
-        }
-    });
+        });
     let runtime = tokio::runtime::Handle::current();
     for commit in commits {
         let RecoveredCommit {
@@ -335,6 +350,75 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
             router.dispatch_after(ctx, events, &runtime);
         }
     }
+}
+
+/// The after-trigger router for the recovered commits, and the triggers left
+/// out of it ([`TriggerRouter::for_recovered_commits`]).
+fn recovery_router(
+    inner: &UniInner,
+) -> Result<
+    (
+        TriggerRouter,
+        Vec<uni_plugin_host::triggers::SkippedTrigger>,
+    ),
+    UniError,
+> {
+    let custom = inner.custom_functions.read().map_err(|_| {
+        UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+    })?;
+    let (router, skipped) = TriggerRouter::for_recovered_commits(
+        &inner.plugin_registry,
+        &custom,
+        Some(Arc::clone(&inner.defer_queue)),
+        Arc::clone(&inner.ec_queue),
+    )?;
+    Ok((
+        router.with_task_tracker(crate::shutdown::ShutdownHandle::clone(
+            &inner.shutdown_handle,
+        )),
+        skipped,
+    ))
+}
+
+/// Log and record each trigger that does not fire for the `commits`
+/// recovered commits because its predicate does not compile at open.
+fn record_skipped_triggers(
+    inner: &UniInner,
+    skipped: Vec<uni_plugin_host::triggers::SkippedTrigger>,
+    commits: usize,
+) {
+    if skipped.is_empty() {
+        return;
+    }
+    let mut record = inner.recovery_trigger_skips.lock();
+    for skip in skipped {
+        tracing::error!(
+            trigger = %skip.trigger,
+            reason = %skip.reason,
+            recovered_commits = commits,
+            "WAL recovery: this trigger does not fire for the commits recovered at open, \
+             because its predicate does not compile before the open completes. Register the \
+             functions it calls on the builder (`UniBuilder::function`) so they exist during \
+             recovery; `Uni::recovery_trigger_skips` lists every trigger skipped",
+        );
+        record.push(RecoveryTriggerSkip {
+            trigger: skip.trigger,
+            reason: skip.reason,
+            recovered_commits: commits,
+        });
+    }
+}
+
+/// A trigger that did not fire for the commits recovered from the WAL at open
+/// (see [`crate::api::Uni::recovery_trigger_skips`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTriggerSkip {
+    /// The trigger's name.
+    pub trigger: String,
+    /// Why it could not be routed: its predicate's compile error.
+    pub reason: String,
+    /// How many recovered commits it did not see.
+    pub recovered_commits: usize,
 }
 
 // Rust guideline compliant

@@ -91,12 +91,16 @@ impl ProcedurePlugin for RhaiProcedure {
             .map_err(|e| FnError::new(0x730, format!("Rhai procedure `{}`: {e}", self.name)))?;
 
         let yield_schema = Arc::new(Schema::new(self.signature.yields.clone()));
-        let batch = dynamic_to_record_batch(result, &yield_schema)?;
+        let batch = dynamic_to_record_batch(self.name.as_str(), result, &yield_schema)?;
         Ok(batch_into_stream(batch))
     }
 }
 
-fn dynamic_to_record_batch(d: Dynamic, schema: &SchemaRef) -> Result<RecordBatch, FnError> {
+fn dynamic_to_record_batch(
+    procedure: &str,
+    d: Dynamic,
+    schema: &SchemaRef,
+) -> Result<RecordBatch, FnError> {
     let rows: rhai::Array = d.try_cast().ok_or_else(|| {
         FnError::new(
             0x12,
@@ -137,7 +141,7 @@ fn dynamic_to_record_batch(d: Dynamic, schema: &SchemaRef) -> Result<RecordBatch
             });
             // Coerce numeric types — Rhai often returns INT for fields
             // declared as Float (and vice versa for cross-int sizes).
-            let value = coerce_for(field.data_type(), value)?;
+            let value = coerce_for(procedure, key, field.data_type(), value)?;
             builders[field_idx]
                 .push(value)
                 .map_err(|e| FnError::new(0x14, e.to_string()))?;
@@ -151,27 +155,40 @@ fn dynamic_to_record_batch(d: Dynamic, schema: &SchemaRef) -> Result<RecordBatch
         .map_err(|e| FnError::new(0x15, format!("procedure batch: {e}")))
 }
 
-fn coerce_for(target: &DataType, value: Dynamic) -> Result<Dynamic, FnError> {
+/// Convert a yield value to the declared numeric type under the
+/// plugin-boundary contract ([`uni_plugin::convert`]): an integer where a
+/// float is declared, or an integral float where an integer is, converts
+/// exactly; a value the declared type cannot hold (3.9, NaN or an infinity
+/// for an integer, an integer past 2^53 for a float) is a `TypeError` naming
+/// the procedure and the yield, never truncated or turned into NULL. Every
+/// other value passes through to the column builder, which checks its type.
+fn coerce_for(
+    procedure: &str,
+    field: &str,
+    target: &DataType,
+    value: Dynamic,
+) -> Result<Dynamic, FnError> {
+    use datafusion::scalar::ScalarValue;
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, scalar_to_declared};
+
     if value.is_unit() {
         return Ok(value);
     }
-    match target {
-        // Rhai often returns INT for a Float-declared field (and vice versa
-        // for Int-declared fields); coerce the mismatched numeric type and
-        // pass everything else through unchanged.
-        DataType::Float64 => Ok(value.as_int().map_or(value, |i| Dynamic::from(i as f64))),
-        DataType::Int64 => Ok(match value.as_float() {
-            // Coerce a finite, in-range float (truncating). NaN/±inf/out-of-range
-            // must NOT silently become 0 or saturate via `as i64`; map them to
-            // NULL so the Int64 column gets a null rather than corrupt data.
-            Ok(f) if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 => {
-                Dynamic::from(f as i64)
-            }
-            Ok(_) => Dynamic::UNIT,
-            // Not a float (e.g. already an Int) — pass through unchanged.
-            Err(_) => value,
-        }),
-        _ => Ok(value),
+    let natural = match target {
+        DataType::Float64 => value.as_int().ok().map(|i| ScalarValue::Int64(Some(i))),
+        DataType::Int64 => value.as_float().ok().map(|f| ScalarValue::Float64(Some(f))),
+        _ => None,
+    };
+    let Some(natural) = natural else {
+        return Ok(value);
+    };
+    let callee = Callee::new(CalleeKind::Procedure, procedure);
+    match scalar_to_declared(natural, target, &callee, Slot::Output(field))
+        .map_err(|e| FnError::new(0x14, e.to_string()).with_cause(e))?
+    {
+        ScalarValue::Float64(Some(f)) => Ok(Dynamic::from(f)),
+        ScalarValue::Int64(Some(i)) => Ok(Dynamic::from(i)),
+        _ => Ok(Dynamic::UNIT),
     }
 }
 
@@ -225,17 +242,34 @@ mod tests {
     }
 
     #[test]
-    fn coerce_int64_guards_nonfinite_and_out_of_range_floats() {
-        // A finite, in-range float coerces (truncating) to Int64.
-        let ok = coerce_for(&DataType::Int64, Dynamic::from(3.9_f64)).unwrap();
+    fn coerce_converts_exactly_or_refuses() {
+        // An integral float converts to a declared Int64, an integer to a
+        // declared Float64.
+        let ok = coerce_for("p", "n", &DataType::Int64, Dynamic::from(3.0_f64)).unwrap();
         assert_eq!(ok.as_int().unwrap(), 3);
+        let ok = coerce_for("p", "x", &DataType::Float64, Dynamic::from(3_i64)).unwrap();
+        assert!((ok.as_float().unwrap() - 3.0).abs() < f64::EPSILON);
 
-        // NaN must NOT become 0 — it maps to UNIT (NULL).
-        let nan = coerce_for(&DataType::Int64, Dynamic::from(f64::NAN)).unwrap();
-        assert!(nan.is_unit(), "NaN must map to NULL, not coerce to 0");
-
-        // +inf / out-of-range must NOT saturate to i64::MAX — also NULL.
-        let inf = coerce_for(&DataType::Int64, Dynamic::from(f64::INFINITY)).unwrap();
-        assert!(inf.is_unit(), "inf must map to NULL, not saturate");
+        // A fractional, non-finite or out-of-range float is refused: never
+        // truncated (3.9 used to become 3) and never NULLed (NaN and the
+        // infinities used to become NULL).
+        for f in [3.9_f64, f64::NAN, f64::INFINITY, 1e300] {
+            let err = coerce_for("p", "n", &DataType::Int64, Dynamic::from(f))
+                .expect_err("not an Int64")
+                .to_string();
+            assert!(
+                err.contains("InvalidReturnValue") && err.contains("`n`"),
+                "{f}: {err}"
+            );
+        }
+        let err = coerce_for(
+            "p",
+            "x",
+            &DataType::Float64,
+            Dynamic::from((1_i64 << 53) + 1),
+        )
+        .expect_err("not exact as a Float64")
+        .to_string();
+        assert!(err.contains("InvalidReturnValue"), "{err}");
     }
 }

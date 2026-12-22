@@ -207,8 +207,55 @@ async fn physical_rule_runs_on_locy_clause_body() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// PROFILE executes the physical plan, so the rules run there too. (EXPLAIN
-/// renders the logical plan and builds no physical plan.)
+/// EXPLAIN builds the physical plan to refuse what running the statement
+/// would refuse (`Executor::check_plan`) and then drops it: the rules run on
+/// that plan, and EXPLAIN still renders the logical plan, unchanged by them.
+#[tokio::test]
+async fn physical_rule_runs_on_explain_without_changing_its_output() -> anyhow::Result<()> {
+    let db = seeded_db().await?;
+    let cypher = "MATCH (n:Opt) RETURN n.x AS x";
+    let plain = db.session().query_with(cypher).explain().await?.plan_text;
+    let (p, probe) = provider("count_explain", OptimizerPhase::Physical, 0, Action::Keep);
+    db.add_plugin(RulePlugin::new("optx", vec![p]))?;
+    let with_rule = db.session().query_with(cypher).explain().await?.plan_text;
+    assert!(
+        probe.runs.load(Ordering::SeqCst) > 0,
+        "EXPLAIN builds the physical plan, so the rule runs"
+    );
+    assert_eq!(plain, with_rule, "EXPLAIN renders the logical plan");
+    Ok(())
+}
+
+/// A rule that breaks the schema fails EXPLAIN as it fails running the
+/// statement: EXPLAIN builds the same physical plan.
+#[tokio::test]
+async fn a_schema_changing_rule_fails_explain_as_it_fails_the_query() -> anyhow::Result<()> {
+    let db = seeded_db().await?;
+    let (p, _probe) = provider(
+        "drop_explain",
+        OptimizerPhase::Physical,
+        0,
+        Action::DropColumns,
+    );
+    db.add_plugin(RulePlugin::new("optd", vec![p]))?;
+    let cypher = "MATCH (n:Opt) RETURN n.x AS x, n.y AS y";
+    let run = db
+        .session()
+        .query(cypher)
+        .await
+        .expect_err("the rule breaks the schema");
+    let explain = db
+        .session()
+        .query_with(cypher)
+        .explain()
+        .await
+        .expect_err("EXPLAIN builds the same physical plan");
+    assert!(run.to_string().contains("drop_explain"), "{run}");
+    assert!(explain.to_string().contains("drop_explain"), "{explain}");
+    Ok(())
+}
+
+/// PROFILE executes the physical plan, so the rules run there too.
 #[tokio::test]
 async fn physical_rule_runs_on_profile() -> anyhow::Result<()> {
     let db = seeded_db().await?;

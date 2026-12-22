@@ -360,7 +360,9 @@ impl<'a> PluginRegistrar<'a> {
     ///
     /// The host runs every registered physical rule on each finished
     /// physical plan (Cypher statements and sub-plans, Locy clause bodies,
-    /// PROFILE; EXPLAIN builds no physical plan), in ascending
+    /// PROFILE, and EXPLAIN, which builds the physical plan to refuse what
+    /// running would refuse and drops it, rendering the logical plan), in
+    /// ascending
     /// [`OptimizerRuleProvider::precedence`], before deadline guards and
     /// fetch pushdown. A rule that changes the plan's schema fails the query.
     ///
