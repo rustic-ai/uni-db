@@ -39,16 +39,6 @@ NodeT = TypeVar("NodeT", bound=UniNode)
 T = TypeVar("T")
 
 
-def _edge_pattern(edge_type: str, direction: str) -> str:
-    """Build a Cypher edge pattern from an edge type and direction."""
-    if direction == "outgoing":
-        return f"-[:{edge_type}]->"
-    elif direction == "incoming":
-        return f"<-[:{edge_type}]-"
-    else:  # both
-        return f"-[:{edge_type}]-"
-
-
 def _node_return_clause(var: str, *, distinct: bool = False) -> str:
     """Build a RETURN clause that returns node properties, id, and labels.
 

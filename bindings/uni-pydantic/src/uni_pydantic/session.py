@@ -156,9 +156,12 @@ class UniTransaction:
         edge_type: str,
         target: UniNode,
         properties: UniEdge | None = None,
-        **kwargs: Any,
     ) -> None:
-        """Create an edge between two nodes in this transaction."""
+        """Create an edge between two nodes in this transaction.
+
+        Edge properties go in ``properties`` (a ``UniEdge`` instance); there
+        are no keyword properties.
+        """
         validate_identifier(edge_type, "edge type")
         for node in (source, target):
             if not node.is_persisted and not self._is_pending(node):

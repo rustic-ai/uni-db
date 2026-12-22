@@ -274,3 +274,20 @@ class TestAsyncEdgeNamesAreIdentifiers:
         with pytest.raises(CypherInjectionError, match="not defined"):
             await s.update_edge(a, "A_VOUCHES", b, {"undeclared": 1})
         assert await s.update_edge(a, "A_VOUCHES", b, {"weight": 5}) == 1
+
+
+class TestAsyncTransactionCreateEdgeTakesNoStrayKeywords:
+    async def test_keyword_properties_are_refused(self, async_db):
+        s = AsyncUniSession(async_db)
+        s.register(APeer)
+        await s.sync_schema()
+        a, b = APeer(name="a"), APeer(name="b")
+        s.add_all([a, b])
+        await s.commit()
+        async with await s.transaction() as tx:
+            with pytest.raises(TypeError, match="since"):
+                tx.create_edge(a, "KNOWS", b, since=2020)
+        rows = await async_db.session().query(
+            "MATCH ()-[r:KNOWS]->() RETURN count(r) AS c"
+        )
+        assert rows[0]["c"] == 0

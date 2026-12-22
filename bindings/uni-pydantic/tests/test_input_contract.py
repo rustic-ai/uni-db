@@ -932,3 +932,19 @@ class TestBuilderTextIsNotInjectable:
             s.query(HDoc).hybrid_search(
                 vector=("v", [1.0, 0.0]), fts="body", query_text="q", **kwargs
             )
+
+
+class TestTransactionCreateEdgeTakesNoStrayKeywords:
+    """``tx.create_edge`` used to accept ``**kwargs`` and drop them."""
+
+    def test_keyword_properties_are_refused(self, db):
+        s = UniSession(db)
+        s.register(Peer)
+        s.sync_schema()
+        a, b = Peer(name="a"), Peer(name="b")
+        s.add_all([a, b])
+        s.commit()
+        with s.transaction() as tx:
+            with pytest.raises(TypeError, match="since"):
+                tx.create_edge(a, "KNOWS", b, since=2020)
+        assert _rows(db, "MATCH ()-[r:KNOWS]->() RETURN count(r) AS c") == [{"c": 0}]
