@@ -8,7 +8,29 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**209 classes.**
+**209 classes, 6 module functions.**
+
+---
+
+## Module `uni_db`
+
+Functions and constants importable from `uni_db` itself.
+
+| Signature | Description |
+|---|---|
+| `transact_with_retry(session: Session, fn: Callable[[Transaction], _T], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> _T` | — |
+| `execute_with_retry(session: Session, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
+| `async async_transact_with_retry(session: AsyncSession, fn: Callable[[AsyncTransaction], Awaitable[_T]], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> _T` | — |
+| `async async_execute_with_retry(session: AsyncSession, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
+| `probe() -> dict[str, Any]` | Report the installed wheel variant and its host runtime checks. |
+| `recommend() -> str` | Name the published uni-db wheel best suited to this host. |
+
+**Constants**
+
+| Name | Type |
+|---|---|
+| `RETRIABLE_EXCEPTIONS` | `tuple[type[BaseException], ...]` |
+| `VARIANT` | `str` |
 
 ---
 
@@ -362,7 +384,7 @@ Async fluent builder for parameterized read queries on a session.
 | `max_memory(bytes: int) -> AsyncSessionQueryBuilder` | — |
 | `cancellation_token(token: CancellationToken) -> AsyncSessionQueryBuilder` | — |
 | `async fetch_all() -> QueryResult` | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
+| `async fetch_one() -> Row | None` | — |
 | `async cursor() -> AsyncQueryCursor` | — |
 | `async explain() -> ExplainOutput` | — |
 | `async profile() -> tuple[QueryResult, ProfileOutput]` | — |
@@ -421,7 +443,7 @@ An async database transaction with context manager support.
 | `async locy(program: str, params: dict[str, Any] | None=None) -> LocyResult` | — |
 | `locy_with(program: str) -> AsyncTxLocyBuilder` | — |
 | `async apply(derived: DerivedFactSet, require_fresh: bool=True, max_version_gap: int | None=None) -> ApplyResult` | — |
-| `async apply_with(derived: DerivedFactSet) -> AsyncApplyBuilder` | — |
+| `apply_with(derived: DerivedFactSet) -> AsyncApplyBuilder` | — |
 | `rules() -> RuleRegistry` | — |
 | `async prepare(cypher: str) -> PreparedQuery` | — |
 | `async prepare_locy(program: str) -> PreparedLocy` | — |
@@ -530,7 +552,7 @@ Async fluent builder for read queries within a transaction.
 | `cancellation_token(token: CancellationToken) -> AsyncTxQueryBuilder` | — |
 | `async profile() -> tuple[QueryResult, ProfileOutput]` | — |
 | `async fetch_all() -> QueryResult` | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
+| `async fetch_one() -> Row | None` | — |
 | `async execute() -> ExecuteResult` | — |
 | `async cursor() -> AsyncQueryCursor` | — |
 
@@ -873,9 +895,13 @@ A compiled Locy program ready for evaluation.
 
 ---
 
-## `ConflictPolicy` — extends `Enum`
+## `ConflictPolicy`
 
 How a baseline-aware promote resolves concurrent divergent edits.
+
+**Members**
+
+`ConflictPolicy.Skip`, `ConflictPolicy.Overwrite`
 
 ---
 
@@ -1332,9 +1358,13 @@ Sync builder returned by `Session.fork_schema()`. Drive via `.apply()`.
 
 ---
 
-## `ForkStatus` — extends `Enum`
+## `ForkStatus`
 
 Lifecycle status of a fork in the registry.
+
+**Members**
+
+`ForkStatus.Pending`, `ForkStatus.Active`, `ForkStatus.Tombstoned`, `ForkStatus.Unknown`
 
 ---
 
@@ -1482,7 +1512,7 @@ Configuration for Locy program evaluation.
 | `top_k_proofs() -> int` *(property)* | — |
 | `goal_directed() -> Literal['auto', 'off', 'on', 'shadow']` *(property)* | — |
 | `returned_rules() -> Literal['all', 'none'] | list[str]` *(property)* | — |
-| `classifier_aliases() -> list[str]` *(property)* | — |
+| `classifier_aliases() -> list[str]` | — |
 | `register_classifier(alias: str, callable: Callable[..., Any], calibrator: Calibrator | None=None) -> None` | — |
 | `semiring() -> str | dict[str, int]` *(property)* | — |
 | `neural_predicates_preview() -> bool` *(property)* | — |
@@ -1539,7 +1569,7 @@ Result of a Locy program evaluation.
 | `columns() -> list[str] | None` | — |
 | `iterations() -> int` *(property)* | — |
 | `timed_out() -> bool` *(property)* | — |
-| `incomplete() -> bool` *(property)* | — |
+| `incomplete() -> dict[str, Any] | None` *(property)* | — |
 
 **Attributes**
 
@@ -1884,6 +1914,7 @@ Rich query result with rows, metrics, warnings, and column names.
 |---|---|
 | `rows() -> list[Row]` *(property)* | — |
 | `__getitem__(idx: int) -> Row` | — |
+| `__getitem__(idx: slice) -> list[Row]` | — |
 
 **Attributes**
 
@@ -1927,7 +1958,7 @@ A query result row with named columns.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `get(column: str) -> Any` | — |
+| `get(column: str, default: Any=None) -> Any` | — |
 | `to_dict() -> dict[str, Any]` | — |
 | `__getitem__(key: str | int) -> Any` | — |
 
@@ -2130,7 +2161,7 @@ Fluent builder for parameterized read queries on a session.
 | `max_memory(bytes: int) -> SessionQueryBuilder` | — |
 | `cancellation_token(token: CancellationToken) -> SessionQueryBuilder` | — |
 | `fetch_all() -> QueryResult` | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
+| `fetch_one() -> Row | None` | — |
 | `cursor() -> QueryCursor` | — |
 | `explain() -> ExplainOutput` | — |
 | `profile() -> tuple[QueryResult, ProfileOutput]` | — |
@@ -2344,7 +2375,7 @@ Fluent builder for read queries within a transaction.
 | `cancellation_token(token: CancellationToken) -> TxQueryBuilder` | — |
 | `profile() -> tuple[QueryResult, ProfileOutput]` | — |
 | `fetch_all() -> QueryResult` | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
+| `fetch_one() -> Row | None` | — |
 | `execute() -> ExecuteResult` | — |
 | `cursor() -> QueryCursor` | — |
 

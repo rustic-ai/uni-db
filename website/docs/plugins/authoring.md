@@ -302,7 +302,10 @@ across both example crates — only the *export plumbing* differs.
     ```
 
     `WithReturnCode` attaches the plugin-defined error code to the host
-    boundary, the Extism analogue of the Component Model's `FnError.code`.
+    boundary, the Extism analogue of the Component Model's `FnError.code`: a
+    plugin code (`0x100` and above) becomes the caller's `FnError.code`, and a
+    reserved one, a trap or a fuel or time limit becomes
+    `FnError::CODE_GUEST_FAILED` (`0x06`).
     Full source: `examples/example-extism-geo/src/lib.rs`.
 
 Both example crates trim Arrow to just the IPC feature

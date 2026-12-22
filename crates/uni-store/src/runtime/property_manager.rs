@@ -1911,12 +1911,12 @@ impl PropertyManager {
             .downcast_ref::<LargeBinaryArray>()
             .ok_or_else(|| anyhow!("overflow_json is not LargeBinaryArray"))?;
 
-        let jsonb_bytes = binary_array.value(row);
+        let encoded = binary_array.value(row);
 
         // Decode the CypherValue blob directly to `Value`. Routing through
         // `serde_json` would stringify temporal values (and is unnecessary —
         // the blob already decodes to a `Value::Map`).
-        match uni_common::cypher_value_codec::decode(jsonb_bytes)
+        match uni_common::cypher_value_codec::decode(encoded)
             .map_err(|e| anyhow!("Failed to decode CypherValue: {}", e))?
         {
             Value::Map(map) => Ok(Some(map)),

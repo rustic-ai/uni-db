@@ -255,11 +255,11 @@ class UniSession:
     def load_schema(self, path: str) -> None
 ```
 
-**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes. `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
+**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry). `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
 
 ### AsyncUniSession
 
-Same API as `UniSession` minus `begin()`, `update_edge()` and `get_edge()` (sync-only). `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**; everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
+Same API as `UniSession` (`begin()`, `update_edge()` and `get_edge()` included, awaited). `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**; everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
 
 `transaction()` is a plain `async def` that returns the transaction, so await it before entering the context: `async with await session.transaction() as tx:`. On `AsyncUniTransaction`, `add()` and `create_edge()` are sync; `commit()` / `rollback()` are awaited.
 

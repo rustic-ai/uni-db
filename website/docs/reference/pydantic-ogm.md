@@ -340,6 +340,14 @@ session.commit()
 session.refresh(alice)
 ```
 
+`commit()` writes every pending insert, update and delete in one database
+transaction: all of them are applied or none is. The `before_*` hooks of every
+pending entity run before anything is written, and the `after_*` hooks only once
+the transaction has committed. If a hook, a write (a UNIQUE violation, say) or the
+commit fails, the transaction is rolled back, the error is raised unchanged, and the
+session keeps its pending changes: new entities stay unsaved, dirty ones stay dirty,
+deletions stay pending, so you can fix the cause and call `commit()` again.
+
 ### Creating Edges
 
 ```python
@@ -603,11 +611,11 @@ class Person(UniNode):
 | Hook | Timing |
 |------|--------|
 | `@before_create` | Before insert |
-| `@after_create` | After insert |
+| `@after_create` | After the insert's transaction commits |
 | `@before_update` | Before update |
-| `@after_update` | After update |
+| `@after_update` | After the update's transaction commits |
 | `@before_delete` | Before delete |
-| `@after_delete` | After delete |
+| `@after_delete` | After the delete's transaction commits |
 | `@before_load` | Before hydration from DB |
 | `@after_load` | After hydration from DB |
 

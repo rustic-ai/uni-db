@@ -4,6 +4,8 @@
 # Smoke test for the Python binding exposing NeuralProvenance details
 # on derivations returned by EXPLAIN RULE.
 
+import pytest
+
 import uni_db
 
 PROGRAM = """
@@ -264,3 +266,73 @@ EXPLAIN RULE friendship WHERE e.since = 2020
         else e_val.get("since")
     )
     assert since == 2020, f"expected since=2020, got {since!r}"
+
+
+def _stateful_scorer():
+    """A classifier whose every call returns a new value (0.11, 0.22, ...).
+
+    EXPLAIN must report the value the derivation was computed from, which only
+    the evaluation's provenance store has: re-invoking the classifier to
+    reconstruct it would report a later value.
+    """
+    calls = {"n": 0}
+
+    def scorer(inputs):
+        out = []
+        for _ in inputs:
+            calls["n"] += 1
+            out.append(round(0.11 * calls["n"], 2))
+        return out
+
+    return scorer
+
+
+@pytest.mark.parametrize("config_form", ["object", "dict"])
+def test_explain_reports_the_probability_the_derivation_used(config_form):
+    """`with_config(LocyConfig)` and `with_config({...})` report the same provenance.
+
+    The dict form installed a provenance store in the binding and the object
+    form did not, which read as if the object form had none. Both rely on the
+    per-evaluation store the engine installs when the config carries none, so
+    the raw probability EXPLAIN reports is the one the derived fact holds.
+    """
+    db = uni_db.Uni.temporary()
+    db.schema().label("Asset").property("name", "string").property(
+        "score", "float"
+    ).apply()
+    session = db.session()
+    tx = session.tx()
+    tx.execute("CREATE (:Asset {name: 'a1', score: 0.5})")
+    tx.commit()
+
+    if config_form == "object":
+        config = uni_db.LocyConfig()
+        config.register_classifier("risk_scorer", _stateful_scorer())
+    else:
+        config = {"classifier_registry": {"risk_scorer": _stateful_scorer()}}
+
+    program = PROGRAM + "\nEXPLAIN RULE risky WHERE n.name = 'a1'\n"
+    result = session.locy_with(program).with_config(config).run()
+
+    derived = result.derived["risky"]
+    assert len(derived) == 1
+    used = derived[0]["risk"]
+
+    calls = []
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        calls.extend(node.get("neural_calls", []))
+        for child in node.get("children", []):
+            visit(child)
+
+    for cmd in result.command_results:
+        tree = getattr(cmd, "tree", None)
+        for t in tree if isinstance(tree, list) else [tree]:
+            visit(t)
+    reported = [c["raw_probability"] for c in calls if c["model_name"] == "risk_scorer"]
+    assert reported, f"no neural_calls for risk_scorer: {calls!r}"
+    assert reported == [used], (
+        f"EXPLAIN reported {reported}, but the derived fact used {used}"
+    )

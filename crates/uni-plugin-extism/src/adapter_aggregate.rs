@@ -34,7 +34,7 @@ use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{acquire, call_export, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batch, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -107,16 +107,7 @@ impl ExtismAggregateFn {
 
     fn call_new(&self) -> Result<Vec<u8>, FnError> {
         let mut leased = acquire(&self.pool)?;
-        let bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.new_export, &[])
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.new_export),
-                )
-            })?
-            .to_vec();
+        let bytes = call_export(leased.get_mut(), &self.new_export, &[])?;
         drop(leased);
         Ok(bytes)
     }
@@ -187,16 +178,7 @@ impl ExtismAggregateAccumulator {
         let buf = build_envelope(&self.state, &ipc);
 
         let mut leased = acquire(&self.pool)?;
-        let out: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(export, &buf)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{export}` failed: {e}"),
-                )
-            })?
-            .to_vec();
+        let out = call_export(leased.get_mut(), export, &buf)?;
         drop(leased);
         Ok(out)
     }
@@ -252,16 +234,7 @@ impl PluginAccumulator for ExtismAggregateAccumulator {
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         self.surface_init_err()?;
         let mut leased = acquire(&self.pool)?;
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.evaluate_export, &self.state)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.evaluate_export),
-                )
-            })?
-            .to_vec();
+        let out_bytes = call_export(leased.get_mut(), &self.evaluate_export, &self.state)?;
         drop(leased);
 
         let batch = decode_batch(&out_bytes)

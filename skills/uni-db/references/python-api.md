@@ -261,7 +261,7 @@ class Transaction:
 | `.max_memory(bytes)` | self | |
 | `.cancellation_token(token)` | self | |
 | `.fetch_all()` | `QueryResult` | yes |
-| `.fetch_one()` | `dict \| None` | yes |
+| `.fetch_one()` | `Row \| None` | yes |
 | `.cursor()` | `QueryCursor` | yes |
 
 ### TxQueryBuilder (`tx.query_with(cypher)`)
@@ -271,7 +271,7 @@ class Transaction:
 | `.param(name, value)` | self | |
 | `.timeout(seconds)` | self | |
 | `.fetch_all()` | `QueryResult` | yes |
-| `.fetch_one()` | `dict \| None` | yes |
+| `.fetch_one()` | `Row \| None` | yes |
 | `.execute()` | `ExecuteResult` | yes |
 | `.cursor()` | `QueryCursor` | yes |
 

@@ -25,7 +25,7 @@ use uni_plugin::QName;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{acquire, call_export, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batch, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -124,16 +124,7 @@ impl ScalarPluginFn for ExtismScalarFn {
 
         let mut leased = acquire(&self.pool)?;
         // Copy out of the plugin's borrow before releasing the lease.
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.export_name, bytes.as_slice())
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.export_name),
-                )
-            })?
-            .to_vec();
+        let out_bytes = call_export(leased.get_mut(), &self.export_name, bytes.as_slice())?;
         drop(leased);
 
         let out_batch = decode_batch(&out_bytes)

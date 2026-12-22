@@ -589,11 +589,14 @@ pub struct UniConfig {
     /// Default query execution timeout (default: 30s)
     pub query_timeout: Duration,
 
-    /// Maximum wall time a transaction commit may take before it is aborted with
-    /// `CommitTimeout` (default: 5s). This guards against a commit blocking on the
-    /// writer/flush lock, but it also bounds the commit's own compute time — so
-    /// workloads that commit very large transactions in a single shot (bulk-history
-    /// backfills, or unoptimized debug builds) may need to raise it.
+    /// Maximum time a transaction commit waits for the writer's flush lock
+    /// (contention with another in-progress commit) before failing with the
+    /// retriable `CommitTimeout` (default: 5s).
+    ///
+    /// Only that wait is bounded. Once the lock is held, the commit's own work
+    /// (validation, the WAL write, merging into L0) runs to completion however
+    /// long it takes: cancelling it past the durable point would report a
+    /// timeout for a transaction that is already durable and visible.
     pub commit_timeout: Duration,
 
     /// Default maximum memory per query (default: 1GB)

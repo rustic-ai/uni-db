@@ -451,6 +451,8 @@ ON EACH [p.title, p.abstract]
 
 The default is `standard`. Choose another tokenizer and analyzer through `OPTIONS`: `tokenizer` (or `analyzer`), `language`, `stemmer` (bool), `stopwords` (bool or list of words), `lower_case`, `ascii_folding`, `max_token_length`, `ngram_min`, `ngram_max`, and `with_positions` (bool, default `true`: store term positions, which phrase queries need; an `ngram` tokenizer never stores them). Any other key is refused with an error naming it; `normalize` and `max_terms_per_doc` belong to `CREATE INVERTED INDEX`.
 
+A tokenizer name means one index, whether Cypher's `OPTIONS {tokenizer: ...}` or the Python schema builder's `{"type": "fulltext", "tokenizer": ...}` declares it. Unset filters take that tokenizer's defaults: `standard` and `whitespace` lowercase, fold accents to ASCII, stem (English) and drop English stop words; `ngram` (3-grams unless `ngram_min`/`ngram_max` say otherwise) lowercases and folds but neither stems nor drops stop words, so `'the'` still matches `theory`. Tokens longer than 40 bytes are not indexed unless `max_token_length` raises the limit. An explicit option overrides the default.
+
 ```cypher
 CREATE FULLTEXT INDEX paper_title_ngram
 FOR (p:Paper)

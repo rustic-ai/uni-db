@@ -105,11 +105,14 @@ pub enum Capability {
     LocyPredicate,
     /// Register Locy generator predicates (table-valued, 1:N).
     LocyGenerator,
-    /// Register physical operators / optimizer rules.
+    /// Register physical optimizer rules
+    /// ([`PluginRegistrar::optimizer_rule`](crate::PluginRegistrar::optimizer_rule)).
     Operator,
-    /// Register index kinds.
+    /// Gates [`PluginRegistrar::index_kind`](crate::PluginRegistrar::index_kind),
+    /// which is always refused: the engine consults no index kind provider.
     Index,
-    /// Register storage backends by URI scheme.
+    /// Register a per-label plugin storage that serves that label's scans
+    /// ([`PluginRegistrar::label_storage`](crate::PluginRegistrar::label_storage)).
     Storage,
     /// Register graph algorithms.
     Algorithm,

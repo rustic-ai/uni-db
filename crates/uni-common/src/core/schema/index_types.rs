@@ -550,6 +550,28 @@ impl Default for AnalyzerConfig {
     }
 }
 
+impl AnalyzerConfig {
+    /// The analyzer a base tokenizer means when no filter is given.
+    ///
+    /// Every filter is on (English stemming, stop words, lowercasing, ASCII
+    /// folding), except that an n-gram tokenizer neither stems nor removes
+    /// stop words: a gram is not a word. `max_token_length` is unset, which
+    /// keeps the backend's default. These are exactly the filters the plain
+    /// [`TokenizerConfig::Standard`], [`TokenizerConfig::Whitespace`] and
+    /// [`TokenizerConfig::Ngram`] build, so one tokenizer name means one index
+    /// whichever form declares it.
+    #[must_use]
+    pub fn defaults_for(base: &BaseTokenizer) -> Self {
+        let words = !matches!(base, BaseTokenizer::Ngram { .. });
+        Self {
+            base: base.clone(),
+            stem: words,
+            remove_stop_words: words,
+            ..Self::default()
+        }
+    }
+}
+
 /// Base tokenizer that produces the initial token stream.
 ///
 /// `Custom` is a passthrough for backend-native tokenizers such as

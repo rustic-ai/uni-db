@@ -931,7 +931,7 @@ WITH u, [x IN summed | x / count] AS avg_embedding
 
 CALL uni.vector.query('Product', 'desc_embedding', avg_embedding, 20)
 YIELD node AS product, distance
-WHERE NOT EXISTS((u)-[:VIEWED]->(product))  // Exclude already viewed
+WHERE NOT EXISTS { (u)-[:VIEWED]->(product) }  // Exclude already viewed
 RETURN product.name, product.price, distance
 LIMIT 10
 ```

@@ -783,7 +783,10 @@ builder.index("content", {
 ```
 
 `"tokenizer"` is one of `"standard"` (default), `"whitespace"`, `"ngram"` or `"custom"`
-(with `"custom_name"`); any other name raises `ValueError`.
+(with `"custom_name"`); any other name raises `ValueError`. `ngram_min` defaults to 3 and
+`ngram_max` to `max(ngram_min, 3)`. Each name builds the same index as Cypher's
+`OPTIONS {tokenizer: ...}` with no other option (see
+[Full-text tokenizers](../concepts/indexing.md#tokenizers)).
 
 ### EdgeTypeBuilder
 

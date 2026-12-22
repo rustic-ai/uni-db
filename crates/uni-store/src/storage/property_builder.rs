@@ -211,8 +211,9 @@ fn zeroed_data(data_type: &arrow_schema::DataType, len: usize) -> Result<arrow::
 
 /// Builds an `overflow_json` column (LargeBinary) for properties not defined in the schema.
 ///
-/// Properties present in the schema are stored as typed columns; remaining properties
-/// are serialized into a JSONB binary blob per row. Rows with no overflow properties
+/// Properties present in the schema are stored as typed columns; remaining
+/// properties are serialized into one `uni_common::cypher_value_codec` blob (a
+/// type tag byte plus MessagePack) per row. Rows with no overflow properties
 /// produce a null entry.
 ///
 /// # Arguments
@@ -256,8 +257,8 @@ where
             // `serde_json::to_value` would use `Value`'s untagged Serialize and
             // turn a temporal into its tagged-struct form (`{"Date": {..}}`),
             // which then round-trips back as a `Value::Map`, losing the type.
-            let jsonb = uni_common::cypher_value_codec::encode(&Value::Map(overflow_props));
-            builder.append_value(&jsonb);
+            let encoded = uni_common::cypher_value_codec::encode(&Value::Map(overflow_props));
+            builder.append_value(&encoded);
         }
     }
 

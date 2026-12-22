@@ -427,17 +427,25 @@ pub enum LocyCompileError {
     )]
     WhereModelInvocationNotYetSupported { rule: String, model: String },
 
-    /// A neural-model invocation's feature expression is not a plain
-    /// variable or a single `node.property` access. Today's runtime
-    /// reads features either from match-bound variables (e.g.
-    /// `scorer(s)`) or from materialized property columns (e.g.
-    /// `scorer(s.tier)`); arithmetic (`scorer(s.tier + 1)`) and nested
-    /// calls (`scorer(normalize(s.revenue))`) are deferred to a
-    /// follow-up slice.
+    /// A neural-model invocation's argument is not one of the accepted
+    /// shapes: a variable (`scorer(s)`), a property of a variable
+    /// (`scorer(s.tier)`), one of the graph-structural functions
+    /// (`degree_centrality`, `pagerank_score`, `closeness_centrality`,
+    /// `betweenness_centrality`, `eigenvector_centrality`,
+    /// `harmonic_centrality`, `katz_centrality` over a variable;
+    /// `avg_neighbor` / `max_neighbor` / `sum_neighbor` over a variable, a
+    /// relationship type, a property and an optional direction), or
+    /// `similar_to` / `semantic_match` over variables, properties, literals
+    /// or lists. Arithmetic (`scorer(s.tier + 1)`), parameters and other
+    /// nested calls (`scorer(normalize(s.revenue))`) are refused.
     #[error(
         "rule '{rule}': neural model '{model}' feature expression \
-         {expr} is unsupported — only plain variables and direct \
-         property access (`var.prop`) are accepted today"
+         {expr} is unsupported — a model argument must be a variable, \
+         `var.prop`, a graph-structural function (degree_centrality, \
+         pagerank_score, closeness_centrality, betweenness_centrality, \
+         eigenvector_centrality, harmonic_centrality, katz_centrality, \
+         avg_neighbor, max_neighbor, sum_neighbor) or \
+         similar_to/semantic_match over variables, properties or literals"
     )]
     UnsupportedFeatureExpression {
         rule: String,

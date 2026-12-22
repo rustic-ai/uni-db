@@ -56,6 +56,50 @@ pub fn acquire(
     })
 }
 
+/// Call `export` on a leased guest and return its output bytes.
+///
+/// A guest signals failure the Extism PDK way: it sets an error message and
+/// returns a non-zero code (`WithReturnCode::new(e, 0x101)`). A code in the
+/// plugin range (`0x100` and above) becomes the [`FnError`]'s code, with the
+/// guest's message; every other failure (a trap, exhausted fuel or time, a
+/// missing export, or a guest returning a reserved code `1..=0xFF`) is
+/// [`FnError::CODE_GUEST_FAILED`].
+///
+/// # Errors
+///
+/// Returns the [`FnError`] described above when the call fails.
+pub fn call_export(
+    plugin: &mut extism::Plugin,
+    export: &str,
+    input: &[u8],
+) -> Result<Vec<u8>, FnError> {
+    match plugin.call_get_error_code::<&[u8], &[u8]>(export, input) {
+        Ok(out) => Ok(out.to_vec()),
+        Err((e, rc)) => Err(guest_failure(export, &e, rc)),
+    }
+}
+
+/// The [`FnError`] for a failed call of `export` that returned `rc`.
+fn guest_failure(export: &str, e: &extism::Error, rc: i32) -> FnError {
+    const PLUGIN_CODES: std::ops::RangeFrom<i64> = 0x100..;
+    if PLUGIN_CODES.contains(&i64::from(rc)) {
+        // `rc >= 0x100`, so the cast is lossless.
+        return FnError::new(rc as u32, format!("extism call `{export}` failed: {e}"));
+    }
+    let detail = if (1..0x100).contains(&rc) {
+        format!(
+            "returned reserved code {rc:#x} (codes below 0x100 belong to the framework; \
+             return a plugin code of 0x100 or more)"
+        )
+    } else {
+        "trapped or could not run".to_string()
+    };
+    FnError::new(
+        FnError::CODE_GUEST_FAILED,
+        format!("extism call `{export}` failed: {detail}: {e:#}"),
+    )
+}
+
 /// Map an Arrow-IPC boundary error to a [`FnError`] carrying
 /// [`FnError::CODE_TYPE_COERCION`].
 #[must_use]

@@ -9,6 +9,7 @@ pub mod knn_limit_semantics;
 pub mod option_refusal;
 pub mod similar_to_integration;
 pub mod similarity_fast_path;
+pub mod vector_doc_examples;
 pub mod vector_index_options_test;
 pub mod vector_index_slice;
 pub mod vector_predicate_exactness;

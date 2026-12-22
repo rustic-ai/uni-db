@@ -636,11 +636,11 @@ Index is built automatically on creation over existing data. No manual `rebuild_
 
 | Option | Values | Default |
 |---|---|---|
-| `analyzer` (alias `tokenizer`) | `'standard'`/`'simple'`, `'whitespace'`, `'raw'`/`'keyword'`, `'ngram'` (with `ngram_min`, `ngram_max`), or a backend-native tokenizer name | standard |
+| `analyzer` (alias `tokenizer`) | `'standard'`/`'simple'`, `'whitespace'`, `'raw'`/`'keyword'`, `'ngram'` (with `ngram_min`, `ngram_max`; default 3-grams), or a backend-native tokenizer name. A name means the same index as the Python schema builder's `{"tokenizer": ...}` | standard |
 | `language` | `'english'`, `'french'`, `'german'`, ... | `'english'` |
-| `stemmer` (alias `stem`), `lower_case`, `ascii_folding` | Boolean | `true` |
-| `stopwords` (alias `stop_words`) | Boolean, or a list of stop words | `true` |
-| `max_token_length` | Integer | none |
+| `stemmer` (alias `stem`), `lower_case`, `ascii_folding` | Boolean | `true` (`stemmer` is `false` for `ngram`) |
+| `stopwords` (alias `stop_words`) | Boolean, or a list of stop words | `true` (`false` for `ngram`) |
+| `max_token_length` | Integer | 40 (longer tokens are not indexed) |
 | `with_positions` | Boolean (needed for phrase queries) | `true` |
 
 ```cypher

@@ -9,7 +9,8 @@
 //! - `_uid`: Content-addressed unique ID (SHA3-256 hash)
 //! - `ext_id`: Optional external/user-provided ID (globally unique)
 //! - `labels`: List of label names (OpenCypher multi-label)
-//! - `props_json`: All properties as JSONB blob
+//! - `props_json`: All properties as one `uni_common::cypher_value_codec`
+//!   blob (a type tag byte plus MessagePack)
 //! - `_deleted`: Soft-delete flag
 //! - `_version`: MVCC version
 //! - `_created_at`: Creation timestamp
@@ -222,7 +223,7 @@ impl MainVertexDataset {
         }
         columns.push(Arc::new(labels_builder.finish()));
 
-        // props_json column (JSONB binary encoding).
+        // props_json column (`uni_common::cypher_value_codec` encoding).
         //
         // Encoded straight from the property map, for the reasons on the edge
         // sibling in `main_edge.rs` (#228): the previous

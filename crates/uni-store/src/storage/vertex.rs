@@ -281,7 +281,7 @@ impl VertexDataset {
             }
         }
 
-        // Add overflow_json column for non-schema properties (JSONB binary format)
+        // Add overflow_json column for non-schema properties (`uni_common::cypher_value_codec` binary)
         fields.push(Field::new(
             "overflow_json",
             arrow_schema::DataType::LargeBinary,

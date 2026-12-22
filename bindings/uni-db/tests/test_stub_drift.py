@@ -293,6 +293,242 @@ def test_stub_has_no_phantom_members() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Shape: name alone is not enough
+# ---------------------------------------------------------------------------
+#
+# The four checks above compare *names*. A member can exist on both sides and
+# still be wrong in the stub: declared ``@property`` where the runtime has a
+# method (``LocyConfig.classifier_aliases``: ``config.classifier_aliases`` was a
+# bound method, not a list), ``async def`` where the runtime returns its result
+# directly (``AsyncTransaction.apply_with``: awaiting the builder raised), or a
+# return type the runtime never produces (builder ``fetch_one`` typed ``dict``
+# but returning ``Row``; ``LocyResult.incomplete`` typed ``bool`` but holding a
+# dict or ``None``). The checks below compare the member's *kind* everywhere,
+# and its awaitability and return type on real values.
+
+
+def _stub_classdefs() -> dict[str, ast.ClassDef]:
+    tree = ast.parse(STUB_PATH.read_text(), filename=str(STUB_PATH))
+    return {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+
+def _decorator_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names = set()
+    for d in fn.decorator_list:
+        if isinstance(d, ast.Name):
+            names.add(d.id)
+        elif isinstance(d, ast.Attribute):
+            names.add(d.attr)
+    return names
+
+
+def _stub_defs(
+    cls_name: str, member: str
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Every stub ``def`` of ``cls_name.member`` (several for an ``@overload``)."""
+    cls = _stub_classdefs()[cls_name]
+    return [
+        n
+        for n in cls.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == member
+    ]
+
+
+def _is_data_descriptor(obj: object) -> bool:
+    """A ``#[getter]`` / ``#[pyo3(get)]`` attribute, as opposed to a method."""
+    return inspect.isdatadescriptor(obj) and not callable(obj)
+
+
+def test_stub_member_kind_matches_runtime() -> None:
+    """A stub ``@property`` must be a runtime attribute, and a stub method a method."""
+    runtime = _runtime_classes()
+    wrong: dict[str, list[str]] = {}
+    for name, cls_def in _stub_classdefs().items():
+        cls = runtime.get(name)
+        if cls is None or name in IGNORED_CLASSES:
+            continue
+        attrs = vars(cls)
+        for item in cls_def.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not _public(item.name) or item.name not in attrs:
+                continue
+            decorators = _decorator_names(item)
+            if "overload" in decorators or "setter" in decorators:
+                continue
+            stub_is_property = "property" in decorators
+            runtime_is_property = _is_data_descriptor(attrs[item.name])
+            if stub_is_property != runtime_is_property:
+                kind = "attribute" if runtime_is_property else "method"
+                wrong.setdefault(name, []).append(f"{item.name} (runtime: {kind})")
+    assert not wrong, (
+        "Stub members declared with the wrong kind (property vs method):\n"
+        f"{_format(wrong)}\n"
+        "Add or drop `@property` in the stub so it matches the runtime."
+    )
+
+
+def _matches(value: object, annotation: ast.expr) -> bool:
+    """Whether ``value`` inhabits the stub ``annotation`` (the subset the stub uses)."""
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return _matches(value, annotation.left) or _matches(value, annotation.right)
+    if isinstance(annotation, ast.Constant) and annotation.value is None:
+        return value is None
+    if isinstance(annotation, ast.Name):
+        if annotation.id == "Any":
+            return True
+        if annotation.id == "None":
+            return value is None
+        builtin = {
+            "bool": bool,
+            "int": int,
+            "float": float,
+            "str": str,
+            "slice": slice,
+        }
+        if annotation.id in builtin:
+            if annotation.id == "int" and isinstance(value, bool):
+                return False
+            return isinstance(value, builtin[annotation.id])
+        if annotation.id in ("dict", "list"):
+            return isinstance(value, dict if annotation.id == "dict" else list)
+        target = getattr(uni_db, annotation.id, None)
+        assert inspect.isclass(target), f"unresolvable annotation {annotation.id!r}"
+        return isinstance(value, target)
+    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
+        outer = annotation.value.id
+        if outer == "list":
+            return isinstance(value, list) and all(
+                _matches(v, annotation.slice) for v in value
+            )
+        if outer == "dict":
+            return isinstance(value, dict)
+    raise AssertionError(f"annotation not understood: {ast.unparse(annotation)}")
+
+
+def _check_value(
+    cls_name: str, member: str, value: object, *, arg: object = None
+) -> None:
+    """Assert ``value`` (returned by ``cls_name.member``) matches the stub.
+
+    For an ``@overload``ed member, the overload whose first parameter accepts
+    ``arg`` is the one checked.
+    """
+    defs = _stub_defs(cls_name, member)
+    assert defs, f"{cls_name}.{member} is not in the stub"
+    if len(defs) > 1:
+        defs = [
+            d
+            for d in defs
+            if d.args.args[1:] and _matches(arg, d.args.args[1].annotation)
+        ]
+        assert len(defs) == 1, f"no single {cls_name}.{member} overload for {arg!r}"
+    (fn,) = defs
+    assert fn.returns is not None, f"{cls_name}.{member} has no return annotation"
+    assert _matches(value, fn.returns), (
+        f"{cls_name}.{member} is typed `{ast.unparse(fn.returns)}` in the stub, "
+        f"but returned {type(value).__name__}: {value!r}"
+    )
+
+
+def _is_async_in_stub(cls_name: str, member: str) -> bool:
+    defs = _stub_defs(cls_name, member)
+    assert defs, f"{cls_name}.{member} is not in the stub"
+    return isinstance(defs[0], ast.AsyncFunctionDef)
+
+
+_DERIVE = """
+CREATE RULE link AS
+  MATCH (a:X)-[:R]->(b:X)
+  DERIVE (a)-[:LINKED]->(b)
+DERIVE link
+"""
+
+
+def test_stub_return_types_match_sync_runtime() -> None:
+    db = uni_db.Uni.temporary()
+    session = db.session()
+    tx = session.tx()
+    tx.execute("CREATE (:X {n: 1})-[:R]->(:X {n: 2})")
+
+    _check_value(
+        "TxQueryBuilder",
+        "fetch_one",
+        tx.query_with("RETURN 1 AS x").fetch_one(),
+    )
+    tx.commit()
+
+    _check_value(
+        "SessionQueryBuilder",
+        "fetch_one",
+        session.query_with("RETURN 1 AS x").fetch_one(),
+    )
+    _check_value(
+        "QueryCursor",
+        "fetch_one",
+        session.query_with("RETURN 1 AS x").cursor().fetch_one(),
+    )
+
+    result = session.query("UNWIND [1, 2, 3] AS x RETURN x")
+    _check_value("QueryResult", "__getitem__", result[0], arg=0)
+    window = slice(0, 2)
+    _check_value("QueryResult", "__getitem__", result[window], arg=window)
+
+    row = result[0]
+    assert row.get("absent", 7) == 7
+    assert any(a.arg == "default" for a in _stub_defs("Row", "get")[0].args.args)
+
+    locy = session.locy(_DERIVE)
+    _check_value("LocyResult", "incomplete", locy.incomplete)
+
+    assert not _is_async_in_stub("Transaction", "apply_with")
+    _check_value(
+        "Transaction", "apply_with", session.tx().apply_with(locy.derived_fact_set)
+    )
+
+    config = uni_db.LocyConfig()
+    config.register_classifier("scorer", lambda inputs: [0.5 for _ in inputs])
+    _check_value("LocyConfig", "classifier_aliases", config.classifier_aliases())
+
+
+async def test_stub_return_types_match_async_runtime() -> None:
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+    tx = await session.tx()
+    await tx.execute("CREATE (:X {n: 1})-[:R]->(:X {n: 2})")
+
+    assert _is_async_in_stub("AsyncTxQueryBuilder", "fetch_one")
+    _check_value(
+        "AsyncTxQueryBuilder",
+        "fetch_one",
+        await tx.query_with("RETURN 1 AS x").fetch_one(),
+    )
+    await tx.commit()
+
+    assert _is_async_in_stub("AsyncSessionQueryBuilder", "fetch_one")
+    _check_value(
+        "AsyncSessionQueryBuilder",
+        "fetch_one",
+        await session.query_with("RETURN 1 AS x").fetch_one(),
+    )
+
+    locy = await session.locy(_DERIVE)
+    _check_value("LocyResult", "incomplete", locy.incomplete)
+
+    # A stub `async def` must return an awaitable, and a plain `def` must not.
+    apply_tx = await session.tx()
+    builder = apply_tx.apply_with(locy.derived_fact_set)
+    assert inspect.isawaitable(builder) == _is_async_in_stub(
+        "AsyncTransaction", "apply_with"
+    ), (
+        "AsyncTransaction.apply_with: the stub's async-ness does not match the "
+        f"runtime, which returned {type(builder).__name__}"
+    )
+    _check_value("AsyncTransaction", "apply_with", builder)
+    await apply_tx.rollback()
+
+
 if __name__ == "__main__":
     # Allow `python tests/test_stub_drift.py` as a standalone drift check.
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -540,7 +540,9 @@ pub struct PromoteReport {
     /// Number of edges inserted into primary.
     pub edges_inserted: usize,
     /// Number of fork edges skipped because primary already has an
-    /// edge of the same type between the resolved endpoints.
+    /// identical edge: the same type between the resolved endpoints with
+    /// the same properties (the same content UID). An edge that differs
+    /// only in its properties is inserted, not skipped.
     pub edges_skipped_duplicate: usize,
     /// Number of fork edges skipped because at least one endpoint had
     /// no UID match on primary. To insert these edges, promote the

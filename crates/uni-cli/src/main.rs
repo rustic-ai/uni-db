@@ -20,7 +20,7 @@ pub mod demo;
 pub mod repl;
 
 #[derive(Parser)]
-#[command(name = "uni")]
+#[command(name = "uni", version)]
 #[command(about = "Uni Graph Database", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -445,5 +445,35 @@ mod storage_option_tests {
     fn a_malformed_option_is_rejected() {
         assert!(parse_storage_option("no-equals").is_err());
         assert!(parse_storage_option("=value").is_err());
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `uni --version` prints the crate version and exits, instead of failing
+    /// as an unknown argument.
+    #[test]
+    fn version_flag_prints_the_crate_version() {
+        let err = match Cli::try_parse_from(["uni", "--version"]) {
+            Ok(_) => panic!("--version must stop parsing and print the version"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string().trim(),
+            format!("uni {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn short_version_flag_matches_the_long_one() {
+        let err = match Cli::try_parse_from(["uni", "-V"]) {
+            Ok(_) => panic!("-V must stop parsing and print the version"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 }

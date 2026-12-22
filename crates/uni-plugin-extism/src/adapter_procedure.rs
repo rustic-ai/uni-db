@@ -26,7 +26,7 @@ use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{acquire, call_export, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batches, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -126,16 +126,7 @@ impl ProcedurePlugin for ExtismProcedure {
         let ipc = encode_batch(&args_batch).map_err(extism_err_to_fn_err)?;
 
         let mut leased = acquire(&self.pool)?;
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.invoke_export, &ipc)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.invoke_export),
-                )
-            })?
-            .to_vec();
+        let out_bytes = call_export(leased.get_mut(), &self.invoke_export, &ipc)?;
         drop(leased);
 
         let batches = decode_batches(&out_bytes).map_err(extism_err_to_fn_err)?;

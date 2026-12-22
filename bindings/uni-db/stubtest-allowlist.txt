@@ -171,7 +171,7 @@ uni_db.AsyncUni.load_wasm_extism
 uni_db.Uni.load_wasm_component
 uni_db.Uni.load_wasm_extism
 
-# 3. Signature drift (34 entries) -- REAL but lower severity.
+# 3. Signature drift (32 entries) -- REAL but lower severity.
 # Missing parameters, invented parameters, and defaults the stub records as
 # required. Mostly __exit__/__aexit__ triples and #[new] constructors where the
 # stub was hand-written against an older signature. Wrong enough to mislead a
@@ -191,13 +191,11 @@ uni_db.Eid.__init__
 uni_db.Eid.__new__
 uni_db.LocyConfig.__init__
 uni_db.LocyConfig.__new__
-uni_db.LocyConfig.classifier_aliases
 uni_db.Message.__init__
 uni_db.Message.__new__
 uni_db.PromoteOptions.__init__
 uni_db.PromoteOptions.__new__
 uni_db.QueryCursor.__exit__
-uni_db.Row.get
 uni_db.Session.__exit__
 uni_db.SparseVector.__init__
 uni_db.SparseVector.__new__

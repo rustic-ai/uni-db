@@ -6,6 +6,8 @@
 mod example_extism_geo_e2e;
 #[path = "it/example_extism_net_e2e.rs"]
 mod example_extism_net_e2e;
+#[path = "it/guest_error_codes.rs"]
+mod guest_error_codes;
 #[path = "it/host_svc.rs"]
 mod host_svc;
 #[path = "it/instantiate_with_minimal_wasm.rs"]

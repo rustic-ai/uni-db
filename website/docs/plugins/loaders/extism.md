@@ -134,14 +134,20 @@ encodes the result batch back to Arrow IPC bytes:
 ```rust
 #[plugin_fn]
 pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
-    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     let out_batch =
-        compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     let out_bytes =
-        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     Ok(out_bytes)
 }
 ```
+
+A failing call reaches the caller as an `FnError` whose `code` is the guest's
+return code when it is a plugin code (`0x100` and above) and whose message is
+the guest's error text. Codes `0..=0xFF` are reserved for the framework: a guest
+that returns one, traps, or runs out of fuel or time is reported with
+`FnError::CODE_GUEST_FAILED` (`0x06`) and the guest's message.
 
 `decode_input` reads the four `Float64` input columns with an
 `arrow::ipc::reader::StreamReader`; `encode_output` writes the single

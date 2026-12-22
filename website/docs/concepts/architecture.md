@@ -194,7 +194,11 @@ flowchart TB
 - **Predicate Pushdown**: Push filters to storage layer (Lance)
 - **Projection Pruning**: Only load required columns
 - **Index Selection**: Choose optimal indexes for scans
-- **Join Ordering**: Optimize multi-pattern queries
+- **Anchored pattern order**: No cost-based join ordering. Comma-separated
+  paths in one `MATCH` are reordered greedily, without statistics, so each path
+  starts from a variable already in scope, and a path whose far end is bound
+  (or equality-filtered) is walked from that end. Between several connected
+  candidates the leftmost is taken, so write the most selective path first.
 
 ### Vectorized Executor
 

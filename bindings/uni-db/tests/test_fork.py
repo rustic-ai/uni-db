@@ -573,3 +573,34 @@ def test_fork_matches_target_endpoint_label_schemaless():
 
     del fork
     db.drop_fork("scn")
+
+
+def test_drop_fork_pending_flush_timeout_is_a_timeout_error():
+    """A drop whose fork flush does not drain in time raises UniTimeoutError.
+
+    `UniError::PendingFlushTimeout` fell through the binding's catch-all to the
+    bare `UniError`, so `except UniTimeoutError` never saw it.
+
+    The drain budget is zero and the fork session is still open with a flush in
+    flight: the commit below rotates the fork's buffer (threshold 1) and hands
+    a 20k-row flush to the background, and `drop_fork` runs immediately after
+    the commit returns. A zero budget fails as soon as one pending flush has
+    made no progress, so the test needs only that the flush is still running
+    when the drop starts, not any particular duration.
+    """
+    db = (
+        uni_db.Uni.builder()
+        .disable_fork_sweeper(True)
+        .config({"drop_fork_drain_timeout": 0.0, "auto_flush_threshold": 1})
+        .build()
+    )
+    primary = _seed_person_schema(db)
+    fork = primary.fork("draining").build()
+    tx = fork.tx()
+    tx.execute("UNWIND range(1, 20000) AS i CREATE (:Person {name: toString(i)})")
+    tx.commit()
+
+    with pytest.raises(uni_db.UniTimeoutError) as excinfo:
+        db.drop_fork("draining")
+    assert "draining" in str(excinfo.value)
+    assert "pending flushes" in str(excinfo.value)

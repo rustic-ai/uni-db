@@ -87,8 +87,9 @@ pub struct UniConfig {
     /// Default query execution timeout (default: 30s)
     pub query_timeout: Duration,
 
-    /// Maximum wall time a transaction commit may take before it is aborted
-    /// with `CommitTimeout` (default: 5s).
+    /// Maximum time a commit waits for the writer's flush lock before failing
+    /// with the retriable `CommitTimeout` (default: 5s). Only that wait is
+    /// bounded; the commit's own work runs to completion.
     pub commit_timeout: Duration,
 
     /// Default maximum memory per query (default: 1GB)
@@ -230,7 +231,7 @@ pub struct UniConfig {
 | `wal_enabled` | bool | true | Enable write-ahead logging |
 | `flush_drain_timeout` | duration | 900s | Max time `flush()` waits for in-flight async flushes to drain. Exceeding it is an **error**, never a silent partial flush |
 | `query_timeout` | duration | 30s | Default query execution timeout. An exact (`Flat`) scan over ~1M vectors runs past this — raise it for brute-force vector work |
-| `commit_timeout` | duration | 5s | Max wall time a commit may take before `CommitTimeout` abort |
+| `commit_timeout` | duration | 5s | Max wait for the writer's flush lock (another commit in progress) before the retriable `CommitTimeout`; the commit's own work is not time-bounded |
 | `max_query_memory` | bytes | 1 GB | Maximum memory per query |
 | `regex_backtrack_limit` | steps | 10,000,000 | Backtracking steps one `=~` match may take on the backtracking matcher (patterns with look-around, backreferences, atomic groups, possessive quantifiers, `\b`, `\X`, `\b{g}`, `(?c)`, a quantified `\R` or an anchor away from the pattern's ends or under `(?m)`). Past it the query fails with `UniError::RegexBacktrackLimit`. Also settable from Python: `config({"regex_backtrack_limit": 5_000_000})` |
 | `max_transaction_memory` | bytes | 1 GB | Maximum memory per transaction |

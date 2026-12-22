@@ -9,7 +9,8 @@
 //! - `src_vid`: Source vertex ID
 //! - `dst_vid`: Destination vertex ID
 //! - `type`: Edge type name
-//! - `props_json`: All properties as JSONB blob
+//! - `props_json`: All properties as one `uni_common::cypher_value_codec`
+//!   blob (a type tag byte plus MessagePack)
 //! - `_deleted`: Soft-delete flag
 //! - `_version`: MVCC version
 //! - `_created_at`: Creation timestamp
@@ -250,7 +251,7 @@ impl MainEdgeDataset {
         }
         columns.push(Arc::new(type_builder.finish()));
 
-        // props_json column (JSONB binary encoding).
+        // props_json column (`uni_common::cypher_value_codec` encoding).
         //
         // Encoded straight from the property map. This used to serialize to a
         // `serde_json::Value` and convert that back before encoding, which is
@@ -508,7 +509,6 @@ impl MainEdgeDataset {
         Ok(best_props)
     }
 
-    /// Parse props_json from a LargeBinaryArray (JSONB) at the given index.
     /// Properties for many edges by EID, resolved in one scan per chunk.
     ///
     /// The batched counterpart of [`MainEdgeDataset::find_props_by_eid`]. Any

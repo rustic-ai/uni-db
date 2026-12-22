@@ -2397,7 +2397,7 @@ impl From<Vec<f32>> for Value {
 }
 
 // ---------------------------------------------------------------------------
-// serde_json::Value ↔ Value conversions (JSONB boundary)
+// serde_json::Value ↔ Value conversions (JSON boundary)
 // ---------------------------------------------------------------------------
 
 impl From<serde_json::Value> for Value {

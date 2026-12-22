@@ -204,6 +204,10 @@ impl FnError {
     pub const CODE_RESOURCE_LIMIT: u32 = 0x04;
     /// Framework-reserved code for "plugin attempted forbidden side effect".
     pub const CODE_FORBIDDEN: u32 = 0x05;
+    /// Framework-reserved code for "the guest call failed without a plugin
+    /// code": it trapped, ran out of fuel or time, or returned a code in the
+    /// reserved range `0..=0xFF`, which only the framework may use.
+    pub const CODE_GUEST_FAILED: u32 = 0x06;
 
     /// Convenience constructor for "unknown function" errors.
     #[must_use]

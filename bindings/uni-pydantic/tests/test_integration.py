@@ -17,7 +17,9 @@ from uni_pydantic import (
     UniNode,
     UniSession,
     Vector,
+    after_create,
     before_create,
+    before_delete,
 )
 
 # Skip all tests if uni_db is not available
@@ -1154,3 +1156,96 @@ class TestTransactionEdges:
         assert not bob.is_persisted
         assert not any(v is alice or v is bob for v in session._identity_map.values())
         assert session.get(Person, email="alice@test.com") is None
+
+
+class Guarded(UniNode):
+    """A node whose deletion can be refused, to fail a commit part-way."""
+
+    __label__ = "Guarded"
+
+    name: str
+    score: int = 0
+
+    @before_delete
+    def refuse_protected(self):
+        if self.name == "protected":
+            raise RuntimeError("deletion refused")
+
+
+class TestAtomicCommit:
+    """`UniSession.commit()` applies every pending change, or none."""
+
+    def test_a_failing_change_leaves_nothing_written(self, session):
+        session.register(Guarded)
+        session.sync_schema()
+        kept = Guarded(name="kept")
+        protected = Guarded(name="protected")
+        session.add_all([kept, protected])
+        session.commit()
+
+        # One insert, one update and a deletion that its hook refuses.
+        fresh = Guarded(name="fresh")
+        session.add(fresh)
+        kept.score = 5
+        session.delete(protected)
+        with pytest.raises(RuntimeError, match="deletion refused"):
+            session.commit()
+
+        rows = session.cypher(
+            "MATCH (g:Guarded) RETURN g.name AS name, g.score AS score ORDER BY name"
+        )
+        assert rows == [
+            {"name": "kept", "score": 0},
+            {"name": "protected", "score": 0},
+        ]
+        # The session still holds every change, for another commit.
+        assert not fresh.is_persisted
+        assert kept.is_dirty
+        assert protected.is_persisted
+
+    def test_a_failing_write_leaves_nothing_written(self, session):
+        """The engine refusing one write (a unique violation) rolls back all."""
+        session.register(Person)
+        session.sync_schema()
+        bob = Person(name="Bob", email="bob@test.com")
+        session.add(bob)
+        session.commit()
+
+        alice = Person(name="Alice", email="alice@test.com")
+        clash = Person(name="Clash", email="bob@test.com")
+        session.add_all([alice, clash])
+        bob.age = 41
+        with pytest.raises(Exception):
+            session.commit()
+
+        rows = session.cypher(
+            "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name"
+        )
+        assert rows == [{"name": "Bob", "age": None}]
+        assert not alice.is_persisted
+        assert not clash.is_persisted
+
+    def test_after_hooks_run_only_once_committed(self, session):
+        """A rolled-back commit runs no `after_create` hook."""
+        seen: list[str] = []
+
+        class Hooked(UniNode):
+            __label__ = "Hooked"
+
+            name: str
+
+            @after_create
+            def record(self):
+                seen.append(self.name)
+
+        session.register(Guarded, Hooked)
+        session.sync_schema()
+        protected = Guarded(name="protected")
+        session.add(protected)
+        session.commit()
+
+        session.add(Hooked(name="h"))
+        session.delete(protected)
+        with pytest.raises(RuntimeError):
+            session.commit()
+        assert seen == []

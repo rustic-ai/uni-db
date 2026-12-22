@@ -182,8 +182,14 @@ fn analyzer_to_params(a: &AnalyzerConfig, with_positions: bool) -> Result<Invert
         .stem(a.stem)
         .remove_stop_words(remove_stop_words)
         .custom_stop_words(a.custom_stop_words.clone())
-        .ascii_folding(a.ascii_folding)
-        .max_token_length(a.max_token_length.map(|n| n as usize));
+        .ascii_folding(a.ascii_folding);
+    // An unset limit keeps the backend default, as the field documents and as
+    // the plain `Standard` / `Whitespace` / `Ngram` tokenizers do; overriding
+    // it with "no limit" made `tokenizer: 'standard'` index tokens the plain
+    // standard tokenizer drops.
+    if let Some(limit) = a.max_token_length {
+        params = params.max_token_length(Some(limit as usize));
+    }
 
     // Positions: forced off for ngram, otherwise honor the request.
     params = params.with_position(if is_ngram { false } else { with_positions });
@@ -194,6 +200,37 @@ fn analyzer_to_params(a: &AnalyzerConfig, with_positions: bool) -> Result<Invert
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tokenizer name means one index: the plain configuration and the
+    /// analyzer a name alone builds (`OPTIONS {tokenizer: ...}`) map onto the
+    /// same backend parameters.
+    #[test]
+    fn a_plain_tokenizer_equals_its_default_analyzer() {
+        use uni_common::core::schema::{AnalyzerConfig, BaseTokenizer};
+        let pairs = [
+            (TokenizerConfig::Standard, BaseTokenizer::Simple),
+            (TokenizerConfig::Whitespace, BaseTokenizer::Whitespace),
+            (
+                TokenizerConfig::Ngram { min: 3, max: 3 },
+                BaseTokenizer::Ngram { min: 3, max: 3 },
+            ),
+            (
+                TokenizerConfig::Ngram { min: 2, max: 4 },
+                BaseTokenizer::Ngram { min: 2, max: 4 },
+            ),
+        ];
+        for (plain, base) in pairs {
+            for positions in [true, false] {
+                let analyzer = TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&base));
+                let plain_json =
+                    serde_json::to_value(to_inverted_params(&plain, positions).unwrap()).unwrap();
+                let analyzer_json =
+                    serde_json::to_value(to_inverted_params(&analyzer, positions).unwrap())
+                        .unwrap();
+                assert_eq!(plain_json, analyzer_json, "{plain:?} vs {base:?}");
+            }
+        }
+    }
 
     #[test]
     fn standard_maps_to_simple() {

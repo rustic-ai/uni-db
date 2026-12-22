@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 
     import uni_db
 
+    from .async_session import AsyncUniSession
+
 NodeT = TypeVar("NodeT", bound=UniNode)
 EdgeT = TypeVar("EdgeT", bound=UniEdge)
 
@@ -194,16 +196,18 @@ class UniTransaction:
 
             self._tx.commit()
             self._committed = True
-            # Committed: a later rollback has nothing to undo.
-            self._created_nodes.clear()
-
-            # Mark nodes as clean
-            for node in self._pending_nodes:
-                node._mark_clean()
-
         except Exception as e:
             self.rollback()
             raise TransactionError(f"Commit failed: {e}") from e
+
+        # Committed: a later rollback has nothing to undo, and the creates are
+        # final, so their `after_create` hooks run now and not before.
+        created = self._created_nodes
+        self._created_nodes = []
+        for node in created:
+            run_hooks(node, _AFTER_CREATE)
+        for node in self._pending_nodes:
+            node._mark_clean()
 
     def rollback(self) -> None:
         """Rollback the transaction.
@@ -440,30 +444,67 @@ class UniSession:
 
     def commit(self) -> None:
         """
-        Commit all pending changes to the database.
+        Commit all pending changes as one database transaction.
 
-        This persists new entities, updates dirty entities,
-        and deletes marked entities.
+        New entities are inserted, dirty tracked entities updated and marked
+        entities deleted in a single transaction: every change is applied, or
+        none is. ``before_*`` hooks run before anything is written, and
+        ``after_*`` hooks only once the transaction has committed.
+
+        If a hook, a write or the commit itself fails, the transaction is
+        rolled back and the error propagates unchanged. The session keeps its
+        pending changes -- new entities stay unpersisted, dirty entities stay
+        dirty, deletions stay pending -- so the cause can be fixed and
+        ``commit()`` called again.
         """
-        # Insert new entities
-        for entity in self._pending_new:
-            self._create_node(entity)
+        to_create = list(self._pending_new)
+        to_update = [
+            entity
+            for entity in self._identity_map.values()
+            if entity.is_dirty and entity.is_persisted
+        ]
+        to_delete = list(self._pending_delete)
 
-        # Update dirty entities in identity map
-        for (label, vid), entity in list(self._identity_map.items()):
-            if entity.is_dirty and entity.is_persisted:
-                self._update_node(entity)
+        for entity in to_create:
+            run_hooks(entity, _BEFORE_CREATE)
+        for entity in to_update:
+            run_hooks(entity, _BEFORE_UPDATE)
+        for entity in to_delete:
+            run_hooks(entity, _BEFORE_DELETE)
 
-        # Delete marked entities
-        for entity in self._pending_delete:
-            self._delete_node(entity)
+        created: list[tuple[UniNode, int | None]] = []
+        tx = self._db_session.tx()
+        try:
+            for entity in to_create:
+                created.append((entity, self._insert_node(entity, tx)))
+            for entity in to_update:
+                self._write_update(entity, tx)
+            for entity in to_delete:
+                self._write_delete(entity, tx)
+            tx.commit()
+        except BaseException:
+            if not tx.is_completed():
+                tx.rollback()
+            raise
+
+        for entity, vid in created:
+            if vid is not None:
+                entity._attach_session(self, vid)
+                self._identity_map[(entity.__class__.__label__, vid)] = entity
+            run_hooks(entity, _AFTER_CREATE)
+            entity._mark_clean()
+        for entity in to_update:
+            run_hooks(entity, _AFTER_UPDATE)
+            entity._mark_clean()
+        for entity in to_delete:
+            self._forget_deleted(entity)
+            run_hooks(entity, _AFTER_DELETE)
+
+        self._pending_new.clear()
+        self._pending_delete.clear()
 
         # Flush to storage
         self._db.flush()
-
-        # Clear pending lists
-        self._pending_new.clear()
-        self._pending_delete.clear()
 
     def rollback(self) -> None:
         """Discard all pending changes."""
@@ -658,8 +699,19 @@ class UniSession:
             f"RETURN properties(r) AS _props, id(r) AS _eid"
         )
         results = self._db_session.query(cypher, {"src": src_vid, "dst": dst_vid})
-        rows = [r.to_dict() for r in results]
+        return self._edges_from_rows(
+            [r.to_dict() for r in results], src_vid, dst_vid, edge_model, self
+        )
 
+    @staticmethod
+    def _edges_from_rows(
+        rows: list[dict[str, Any]],
+        src_vid: int,
+        dst_vid: int,
+        edge_model: type[EdgeT] | None,
+        session: UniSession | AsyncUniSession,
+    ) -> list[dict[str, Any]] | list[EdgeT]:
+        """Turn ``get_edge`` rows into dicts, or ``edge_model`` instances."""
         if edge_model is None:
             edge_dicts: list[dict[str, Any]] = []
             for row in rows:
@@ -678,7 +730,7 @@ class UniSession:
                     r_data,
                     src_vid=src_vid,
                     dst_vid=dst_vid,
-                    session=self,
+                    session=session,
                 )
                 edges.append(edge)
         return edges
@@ -773,49 +825,28 @@ class UniSession:
     # Internal Methods
     # -------------------------------------------------------------------------
 
-    def _create_node(self, entity: UniNode) -> None:
-        """Create a node in the database."""
-        # Run before_create hooks
-        run_hooks(entity, _BEFORE_CREATE)
-
+    @staticmethod
+    def _insert_node(entity: UniNode, tx: uni_db.Transaction) -> int | None:
+        """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
         props = entity.to_properties()
-
-        # Build CREATE query
         props_str = ", ".join(f"{k}: ${k}" for k in props)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-
-        with self._db_session.tx() as tx:
-            results = tx.query(cypher, props)
-            tx.commit()
-        if results:
-            vid = results[0]["vid"]
-            entity._attach_session(self, vid)
-
-            # Add to identity map
-            self._identity_map[(label, vid)] = entity
-
-        # Run after_create hooks
-        run_hooks(entity, _AFTER_CREATE)
-        entity._mark_clean()
+        results = tx.query(cypher, props)
+        return cast(int, results[0]["vid"]) if results else None
 
     def _create_node_in_tx(self, entity: UniNode, tx: uni_db.Transaction) -> None:
-        """Create a node within a transaction."""
+        """Create a node within a transaction and attach its id.
+
+        The id is attached at once so edges later in the same transaction can
+        name the node; the caller detaches it again if the transaction rolls
+        back, and runs the ``after_create`` hooks once it commits.
+        """
         run_hooks(entity, _BEFORE_CREATE)
-
-        label = entity.__class__.__label__
-        props = entity.to_properties()
-
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-
-        results = tx.query(cypher, props)
-        if results:
-            vid = results[0]["vid"]
+        vid = self._insert_node(entity, tx)
+        if vid is not None:
             entity._attach_session(self, vid)
-            self._identity_map[(label, vid)] = entity
-
-        run_hooks(entity, _AFTER_CREATE)
+            self._identity_map[(entity.__class__.__label__, vid)] = entity
 
     def _create_edge_in_tx(
         self,
@@ -839,10 +870,9 @@ class UniSession:
         params = {"src": source._vid, "dst": target._vid, **props}
         tx.query(cypher, params)
 
-    def _update_node(self, entity: UniNode) -> None:
-        """Update a node in the database."""
-        run_hooks(entity, _BEFORE_UPDATE)
-
+    @staticmethod
+    def _write_update(entity: UniNode, tx: uni_db.Transaction) -> None:
+        """Write ``entity``'s dirty properties in ``tx``."""
         label = entity.__class__.__label__
 
         # Convert dirty prop values via python_to_db_value
@@ -860,38 +890,25 @@ class UniSession:
 
         set_clause = ", ".join(f"n.{k} = ${k}" for k in dirty_props)
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        params = {"vid": entity._vid, **dirty_props}
+        tx.execute(cypher, {"vid": entity._vid, **dirty_props})
 
-        with self._db_session.tx() as tx:
-            tx.execute(cypher, params)
-            tx.commit()
-
-        run_hooks(entity, _AFTER_UPDATE)
-        entity._mark_clean()
-
-    def _delete_node(self, entity: UniNode) -> None:
-        """Delete a node from the database."""
-        run_hooks(entity, _BEFORE_DELETE)
-
+    @staticmethod
+    def _write_delete(entity: UniNode, tx: uni_db.Transaction) -> None:
+        """Delete ``entity`` (and its edges) in ``tx``."""
         label = entity.__class__.__label__
-        vid = entity._vid
-
         # DETACH DELETE to also remove connected edges
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
-        with self._db_session.tx() as tx:
-            tx.execute(cypher, {"vid": vid})
-            tx.commit()
+        tx.execute(cypher, {"vid": entity._vid})
 
-        # Remove from identity map
+    def _forget_deleted(self, entity: UniNode) -> None:
+        """Drop a committed deletion's identity-map entry and database ids."""
+        label = entity.__class__.__label__
+        vid = entity._vid
         if vid is not None and (label, vid) in self._identity_map:
             del self._identity_map[(label, vid)]
-
-        # Clear entity IDs
         entity._vid = None
         entity._uid = None
         entity._session = None
-
-        run_hooks(entity, _AFTER_DELETE)
 
     def _result_to_model(
         self,

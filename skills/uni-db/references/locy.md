@@ -783,7 +783,7 @@ session.rules().clear().await?;
 | `compile_warnings` | `Vec<CompilerWarning>` | Compile-time warnings carried onto the result (Python: list of dicts) |
 | `approximate_groups` | `HashMap<String, Vec<String>>` | Approximate BDD groups |
 | `derived_fact_set` | `Option<DerivedFactSet>` | Collected session-level writes, including DERIVE and Cypher, in program order |
-| `incomplete` | `Option<LocyIncomplete>` | Set only on the `allow_partial` path: `reason`, `incomplete_rules`, `skipped_rules`, ... (Python: `result.incomplete` is a `bool`) |
+| `incomplete` | `Option<LocyIncomplete>` | Set only on the `allow_partial` path: `reason`, `incomplete_rules`, `skipped_rules`, ... (Python: `result.incomplete` is the same diagnostics as a `dict`, or `None` for a complete evaluation) |
 
 Convenience: `result.warnings()`, `result.has_warning(code)`.
 

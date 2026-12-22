@@ -5630,6 +5630,8 @@ CREATE FULLTEXT INDEX article_fts FOR (a:Article) ON EACH [a.content] OPTIONS {
 
 `stemmer` is a bool and `stopwords` a bool or a list of stop words; the language comes from `language`. 18-language stemming and stop-words plus ngram tokenization (default `ngram_min` 3) are supported (`TokenizerConfig::Analyzer`); CJK requires dictionary files under `LANCE_LANGUAGE_MODEL_HOME`.
 
+One name, one index: unset options take `AnalyzerConfig::defaults_for(base)` (all filters on, except no stemming or stop words for n-grams; `max_token_length` unset keeps Lance's 40-byte default, `fts_analyzer::analyzer_to_params` no longer overrides it with "no limit"). Those are exactly the parameters the plain `TokenizerConfig::{Standard, Whitespace, Ngram}` build, so `OPTIONS {tokenizer: 'ngram'}` and the Python schema builder's `{"tokenizer": "ngram"}` (default 3..3 grams too) store different `TokenizerConfig` variants but the same Lance index (`fts_analyzer::tests::a_plain_tokenizer_equals_its_default_analyzer`).
+
 ### Unflushed rows in a search
 
 A vector or full-text search asks the backend about flushed rows and merges the
@@ -7788,9 +7790,11 @@ Deletion retires owned keys through reverse maps; graph edge deletion updates
 adjacency positions with swap removal rather than repeatedly filtering a hub's
 whole vector. Neighbor iteration order is unspecified.
 
-The whole step (lock acquisition included) is bounded by
-`UniConfig.commit_timeout` (default 5 s); exceeding it returns
-`UniError::CommitTimeout`. If a concurrent snapshot pins the current L0
+Only the wait for the writer's `flush_lock` is bounded, by
+`UniConfig.commit_timeout` (default 5 s); exceeding it returns the retriable
+`UniError::CommitTimeout`. Once the lock is held the step runs to completion:
+timing it out past the durable point would report a commit that is already
+visible. If a concurrent snapshot pins the current L0
 generation, the committer clones it aside ("clone-on-freeze") rather than
 mutating the pinned view.
 
@@ -9566,7 +9570,7 @@ graph TB
 | `execution_batch_size` | `Option<usize>` | `None` (8,192) | DataFusion `batch_size`: rows per batch inside the engine. Result-neutral; smaller values bound per-batch memory and LIMIT granularity at some throughput cost |
 | `max_frontier_size` | `usize` | 1,000,000 | Max vertices in one variable-length BFS frontier; past it the search stops with an "incomplete" warning (was hard-coded at 500,000 and the field ignored) |
 | `query_timeout` | `Duration` | 30s | Per-query timeout |
-| `commit_timeout` | `Duration` | 5s | Max wall time of one commit before it aborts with `CommitTimeout` |
+| `commit_timeout` | `Duration` | 5s | Max wait for the writer's flush lock before a commit fails with the retriable `CommitTimeout`; the commit's own work is not time-bounded |
 | `ssi_enabled` | `bool` | `true` | Serializable snapshot isolation and OCC; `false` reverts to last-writer-wins |
 | `read_cut_refresh` | `Option<Duration>` | `None` (0 locally, 1s on an object store) | How often a read-only handle re-reads `catalog/latest` at query start |
 | `max_query_memory` | `usize` | 1 GB | Per-query memory limit |

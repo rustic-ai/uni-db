@@ -13189,8 +13189,12 @@ impl QueryPlanner {
             Some(s) => Self::parse_fts_language(s)?,
         };
 
-        // Filters default to the analyzer's own defaults (all enabled).
-        let defaults = AnalyzerConfig::default();
+        // Unset filters take the base tokenizer's defaults, so a tokenizer
+        // named alone builds the same index as the plain `TokenizerConfig`
+        // of that name (the schema builder's `{"tokenizer": ...}`): all
+        // filters on, except that n-grams are neither stemmed nor
+        // stop-word filtered.
+        let defaults = AnalyzerConfig::defaults_for(&base);
         let lower_case = options
             .get("lower_case")
             .and_then(|v| v.as_bool())
@@ -17381,7 +17385,7 @@ mod pushdown_tests {
 mod fts_tokenizer_option_tests {
     use super::*;
     use uni_common::Value;
-    use uni_common::core::schema::{BaseTokenizer, FtsLanguage, TokenizerConfig};
+    use uni_common::core::schema::{AnalyzerConfig, BaseTokenizer, FtsLanguage, TokenizerConfig};
 
     fn opts(pairs: &[(&str, Value)]) -> std::collections::HashMap<String, Value> {
         pairs
@@ -17445,6 +17449,40 @@ mod fts_tokenizer_option_tests {
             TokenizerConfig::Analyzer(a) => {
                 assert_eq!(a.base, BaseTokenizer::Ngram { min: 2, max: 4 })
             }
+            other => panic!("expected Analyzer, got {other:?}"),
+        }
+    }
+
+    /// A tokenizer named alone takes that tokenizer's own filter defaults:
+    /// n-grams are neither stemmed nor stop-word filtered.
+    #[test]
+    fn a_tokenizer_named_alone_takes_its_own_defaults() {
+        let o = opts(&[("tokenizer", Value::String("ngram".into()))]);
+        assert_eq!(
+            QueryPlanner::parse_tokenizer_options(&o).unwrap(),
+            TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&BaseTokenizer::Ngram {
+                min: 3,
+                max: 3
+            }))
+        );
+        for (name, base) in [
+            ("standard", BaseTokenizer::Simple),
+            ("whitespace", BaseTokenizer::Whitespace),
+        ] {
+            let o = opts(&[("tokenizer", Value::String(name.into()))]);
+            assert_eq!(
+                QueryPlanner::parse_tokenizer_options(&o).unwrap(),
+                TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&base)),
+                "{name}"
+            );
+        }
+        // An explicit filter still wins over the tokenizer's default.
+        let o = opts(&[
+            ("tokenizer", Value::String("ngram".into())),
+            ("stopwords", Value::Bool(true)),
+        ]);
+        match QueryPlanner::parse_tokenizer_options(&o).unwrap() {
+            TokenizerConfig::Analyzer(a) => assert!(a.remove_stop_words && !a.stem),
             other => panic!("expected Analyzer, got {other:?}"),
         }
     }

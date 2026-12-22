@@ -1040,8 +1040,10 @@ fn parse_embedding_config(value: &serde_json::Value) -> Result<EmbeddingConfig, 
 ///   MUVERA defaults (`k_sim=4, reps=20, d_proj=16`) are starting points, not
 ///   corpus-validated; tune per corpus.
 /// - `"fulltext"`: optional `tokenizer` (`standard` (default), `whitespace`,
-///   `ngram`, `custom`), `ngram_min` / `ngram_max` (ngram only), `custom_name`
-///   (custom only), `with_positions`.
+///   `ngram`, `custom`), `ngram_min` / `ngram_max` (ngram only; default 3 and
+///   `max(ngram_min, 3)`), `custom_name` (custom only), `with_positions`. A
+///   tokenizer name builds the same index as Cypher's
+///   `OPTIONS {tokenizer: ...}` with no other option.
 /// - `"sparse"`: optional `dimensions`, `quantize` (default true), `idf`.
 /// - `"btree"`, `"scalar"`, `"hash"`, `"bitmap"`, `"label_list"`,
 ///   `"inverted"`: no other key.
@@ -1133,8 +1135,13 @@ fn index_definition_from_options(
                 "standard" => TokenizerConfig::Standard,
                 "whitespace" => TokenizerConfig::Whitespace,
                 "ngram" => {
-                    let min = opts.take_in::<u8, _>("ngram_min", 1..)?.unwrap_or(2);
-                    let max = opts.take_in::<u8, _>("ngram_max", 1..)?.unwrap_or(4);
+                    // The same defaults as Cypher's `OPTIONS {tokenizer: 'ngram'}`
+                    // (and the storage default): 3-grams, a lone `ngram_min`
+                    // above 3 widening `ngram_max` to it.
+                    let min = opts.take_in::<u8, _>("ngram_min", 1..)?.unwrap_or(3);
+                    let max = opts
+                        .take_in::<u8, _>("ngram_max", 1..)?
+                        .unwrap_or_else(|| min.max(3));
                     if min > max {
                         return Err(opts.invalid(
                             "ngram_min",

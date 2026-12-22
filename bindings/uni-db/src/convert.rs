@@ -1118,12 +1118,12 @@ pub fn extract_locy_config(
     if let Some(v) = config.get("classifier_cache_max") {
         locy_config.classifier_cache_max = v.extract(py)?;
     }
-    // Always-on NeuralProvenance side-channel store. Without it, EXPLAIN's
-    // neural_calls list comes back empty for Python-registered classifiers
-    // (the fallback re-invocation path in collect_neural_calls_for_row only
-    // populates entries when the planner's pre-rewrite model_invocations
-    // survive into the executed clause; the store side-channel is what
-    // apply_model_invocations actually writes into).
+    // NeuralProvenance side-channel store for this config. Not required for
+    // EXPLAIN's `neural_calls`: the engine installs a store for every
+    // evaluation whose config carries none (`LocyEngine::
+    // evaluate_compiled_capturing_inner`), which is what a `LocyConfig`
+    // object passed to `with_config` relies on. Kept so a dict-built config
+    // run more than once shares one store, as before.
     locy_config.classifier_provenance_store =
         Some(std::sync::Arc::new(::uni_locy::NeuralProvenanceStore::new()));
     Ok(locy_config)

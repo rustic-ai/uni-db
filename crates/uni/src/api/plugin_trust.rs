@@ -37,6 +37,9 @@ use uni_plugin::verify::{SignaturePolicy, TrustRoot};
 /// let trust = PluginTrustConfig {
 ///     signature_policy: SignaturePolicy::RequireSigned,
 ///     trust_root: Arc::new(root),
+///     // Blake3 hex digests of the artifacts this instance may load; empty
+///     // disables artifact pinning.
+///     pinned_artifacts: Default::default(),
 /// };
 /// // let db = Uni::open("./db").plugin_trust(trust).build().await?;
 /// # let _ = trust;

@@ -524,6 +524,9 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         }
         DatabaseLocked => UniDatabaseLockedError::new_err(msg),
         Timeout { .. } => UniTimeoutError::new_err(msg),
+        // A fork drop whose pending flushes did not drain within
+        // `drop_fork_drain_timeout`: a timeout, retriable once they finish.
+        PendingFlushTimeout { .. } => UniTimeoutError::new_err(msg),
         LocyIncomplete { detail } => {
             fork_err_with(UniLocyIncompleteError::new_err(msg), |py, val| {
                 val.setattr("reason", detail.reason.as_str())?;

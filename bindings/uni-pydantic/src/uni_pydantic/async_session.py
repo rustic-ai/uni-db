@@ -133,13 +133,17 @@ class AsyncUniTransaction:
                 )
             await self._tx.commit()
             self._committed = True
-            # Committed: a later rollback has nothing to undo.
-            self._created_nodes.clear()
-            for node in self._pending_nodes:
-                node._mark_clean()
         except Exception as e:
             await self.rollback()
             raise TransactionError(f"Commit failed: {e}") from e
+
+        # As `UniTransaction.commit`: `after_create` hooks run once committed.
+        created = self._created_nodes
+        self._created_nodes = []
+        for node in created:
+            run_hooks(node, _AFTER_CREATE)
+        for node in self._pending_nodes:
+            node._mark_clean()
 
     async def rollback(self) -> None:
         """Rollback the transaction.
@@ -335,20 +339,60 @@ class AsyncUniSession:
         entity._mark_clean()
 
     async def commit(self) -> None:
-        """Commit all pending changes."""
-        for entity in self._pending_new:
-            await self._create_node(entity)
+        """Commit all pending changes as one database transaction.
 
-        for (label, vid), entity in list(self._identity_map.items()):
-            if entity.is_dirty and entity.is_persisted:
-                await self._update_node(entity)
+        As ``UniSession.commit``: every change is applied or none is,
+        ``before_*`` hooks run before anything is written, ``after_*`` hooks
+        once the transaction has committed, and on failure the transaction is
+        rolled back, the error propagates unchanged and the pending changes are
+        kept for another ``commit()``.
+        """
+        to_create = list(self._pending_new)
+        to_update = [
+            entity
+            for entity in self._identity_map.values()
+            if entity.is_dirty and entity.is_persisted
+        ]
+        to_delete = list(self._pending_delete)
 
-        for entity in self._pending_delete:
-            await self._delete_node(entity)
+        for entity in to_create:
+            run_hooks(entity, _BEFORE_CREATE)
+        for entity in to_update:
+            run_hooks(entity, _BEFORE_UPDATE)
+        for entity in to_delete:
+            run_hooks(entity, _BEFORE_DELETE)
 
-        await self._db.flush()
+        created: list[tuple[UniNode, int | None]] = []
+        tx = await self._db_session.tx()
+        try:
+            for entity in to_create:
+                created.append((entity, await self._insert_node(entity, tx)))
+            for entity in to_update:
+                await self._write_update(entity, tx)
+            for entity in to_delete:
+                await self._write_delete(entity, tx)
+            await tx.commit()
+        except BaseException:
+            if not await tx.is_completed():
+                await tx.rollback()
+            raise
+
+        for entity, vid in created:
+            if vid is not None:
+                entity._attach_session(self, vid)
+                self._identity_map[(entity.__class__.__label__, vid)] = entity
+            run_hooks(entity, _AFTER_CREATE)
+            entity._mark_clean()
+        for entity in to_update:
+            run_hooks(entity, _AFTER_UPDATE)
+            entity._mark_clean()
+        for entity in to_delete:
+            self._forget_deleted(entity)
+            run_hooks(entity, _AFTER_DELETE)
+
         self._pending_new.clear()
         self._pending_delete.clear()
+        await self._db.flush()
 
     async def rollback(self) -> None:
         """Discard all pending changes."""
@@ -361,8 +405,19 @@ class AsyncUniSession:
                 await self.refresh(entity)
 
     async def transaction(self) -> AsyncUniTransaction:
-        """Create an async transaction. Use as `async with session.transaction() as tx:`."""
+        """Create an async transaction.
+
+        Use as ``async with await session.transaction() as tx:``; the database
+        transaction starts on entry.
+        """
         return AsyncUniTransaction(self)
+
+    async def begin(self) -> AsyncUniTransaction:
+        """Begin a new transaction, already started; finish it with ``commit()``
+        or ``rollback()``."""
+        tx = AsyncUniTransaction(self)
+        tx._tx = await self._db_session.tx()
+        return tx
 
     async def cypher(
         self,
@@ -438,6 +493,51 @@ class AsyncUniSession:
             await tx.commit()
         return cast(int, results[0]["count"]) if results else 0
 
+    async def update_edge(
+        self,
+        source: UniNode,
+        edge_type: str,
+        target: UniNode,
+        properties: dict[str, Any],
+    ) -> int:
+        """Update properties on edges between two nodes. Returns the number of updated edges."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target
+        )
+        set_parts = [f"r.{k} = ${k}" for k in properties]
+        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **properties}
+        cypher = (
+            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
+            f"WHERE a._vid = $src AND b._vid = $dst "
+            f"SET {', '.join(set_parts)} "
+            f"RETURN count(r) as count"
+        )
+        async with await self._db_session.tx() as tx:
+            results = await tx.query(cypher, params)
+            await tx.commit()
+        return cast(int, results[0]["count"]) if results else 0
+
+    async def get_edge(
+        self,
+        source: UniNode,
+        edge_type: str,
+        target: UniNode,
+        edge_model: type[EdgeT] | None = None,
+    ) -> list[dict[str, Any]] | list[EdgeT]:
+        """Get edges between two nodes. Returns dicts or edge model instances."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target
+        )
+        cypher = (
+            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
+            f"WHERE a._vid = $src AND b._vid = $dst "
+            f"RETURN properties(r) AS _props, id(r) AS _eid"
+        )
+        results = await self._db_session.query(cypher, {"src": src_vid, "dst": dst_vid})
+        return UniSession._edges_from_rows(
+            [r.to_dict() for r in results], src_vid, dst_vid, edge_model, self
+        )
+
     async def bulk_add(self, entities: Sequence[UniNode]) -> list[int]:
         """Bulk-add entities using bulk_writer.
 
@@ -508,36 +608,25 @@ class AsyncUniSession:
 
     # ---- Internal methods ----
 
-    async def _create_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_CREATE)
-        label = entity.__class__.__label__
-        props = entity.to_properties()
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-        async with await self._db_session.tx() as tx:
-            results = await tx.query(cypher, props)
-            await tx.commit()
-        if results:
-            vid = results[0]["vid"]
-            entity._attach_session(self, vid)
-            self._identity_map[(label, vid)] = entity
-        run_hooks(entity, _AFTER_CREATE)
-        entity._mark_clean()
-
-    async def _create_node_in_tx(
-        self, entity: UniNode, tx: uni_db.AsyncTransaction
-    ) -> None:
-        run_hooks(entity, _BEFORE_CREATE)
+    @staticmethod
+    async def _insert_node(entity: UniNode, tx: uni_db.AsyncTransaction) -> int | None:
+        """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
         props = entity.to_properties()
         props_str = ", ".join(f"{k}: ${k}" for k in props)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
         results = await tx.query(cypher, props)
-        if results:
-            vid = results[0]["vid"]
+        return cast(int, results[0]["vid"]) if results else None
+
+    async def _create_node_in_tx(
+        self, entity: UniNode, tx: uni_db.AsyncTransaction
+    ) -> None:
+        """As ``UniSession._create_node_in_tx``."""
+        run_hooks(entity, _BEFORE_CREATE)
+        vid = await self._insert_node(entity, tx)
+        if vid is not None:
             entity._attach_session(self, vid)
-            self._identity_map[(label, vid)] = entity
-        run_hooks(entity, _AFTER_CREATE)
+            self._identity_map[(entity.__class__.__label__, vid)] = entity
 
     async def _create_edge_in_tx(
         self,
@@ -558,8 +647,9 @@ class AsyncUniSession:
         params = {"src": source._vid, "dst": target._vid, **props}
         await tx.query(cypher, params)
 
-    async def _update_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_UPDATE)
+    @staticmethod
+    async def _write_update(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
+        """Write ``entity``'s dirty properties in ``tx``."""
         label = entity.__class__.__label__
         hints = _resolve_type_hints(type(entity))
         dirty_props = {}
@@ -572,27 +662,24 @@ class AsyncUniSession:
             return
         set_clause = ", ".join(f"n.{k} = ${k}" for k in dirty_props)
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        params = {"vid": entity._vid, **dirty_props}
-        async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, params)
-            await tx.commit()
-        run_hooks(entity, _AFTER_UPDATE)
-        entity._mark_clean()
+        await tx.execute(cypher, {"vid": entity._vid, **dirty_props})
 
-    async def _delete_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_DELETE)
+    @staticmethod
+    async def _write_delete(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
+        """Delete ``entity`` (and its edges) in ``tx``."""
+        label = entity.__class__.__label__
+        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
+        await tx.execute(cypher, {"vid": entity._vid})
+
+    def _forget_deleted(self, entity: UniNode) -> None:
+        """Drop a committed deletion's identity-map entry and database ids."""
         label = entity.__class__.__label__
         vid = entity._vid
-        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
-        async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, {"vid": vid})
-            await tx.commit()
         if vid is not None and (label, vid) in self._identity_map:
             del self._identity_map[(label, vid)]
         entity._vid = None
         entity._uid = None
         entity._session = None
-        run_hooks(entity, _AFTER_DELETE)
 
     def _result_to_model(
         self,

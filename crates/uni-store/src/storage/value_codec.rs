@@ -631,7 +631,7 @@ mod tests {
     fn test_decode_json() {
         use arrow_array::builder::LargeBinaryBuilder;
 
-        // Encode JSON values as JSONB binary (matching the LargeBinary storage format)
+        // Encode JSON values with the CypherValue codec (the LargeBinary storage format)
         let mut builder = LargeBinaryBuilder::new();
 
         let obj_cv = {

@@ -1315,18 +1315,19 @@ impl Uni {
     ///
     /// # Examples
     ///
-    /// ```ignore
-    /// use uni_plugin::traits::connector::Credentials;
+    /// ```no_run
+    /// # fn demo(db: &uni_db::Uni) -> uni_db::Result<()> {
+    /// use uni_db::Credentials;
     /// let creds = Credentials::Basic {
     ///     username: "alice".into(),
     ///     password: "hunter2".into(),
     /// };
     /// let session = db.session_with_credentials(creds)?;
+    /// # let _ = session;
+    /// # Ok(())
+    /// # }
     /// ```
-    pub fn session_with_credentials(
-        &self,
-        creds: uni_plugin::traits::connector::Credentials,
-    ) -> Result<session::Session> {
+    pub fn session_with_credentials(&self, creds: crate::Credentials) -> Result<session::Session> {
         let scheme = match &creds {
             uni_plugin::traits::connector::Credentials::Basic { .. } => "basic",
             uni_plugin::traits::connector::Credentials::Bearer(_) => "bearer",

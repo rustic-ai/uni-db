@@ -83,6 +83,9 @@ pub use uni_bulk::{AppenderBuilder, StreamingAppender};
 pub use uni_bulk::{
     BulkPhase, BulkProgress, BulkStats, BulkWriter, BulkWriterBuilder, EdgeData, IntoArrow,
 };
+/// Credentials for [`Uni::session_with_credentials`] and the identity an
+/// authenticated [`Session`] carries ([`Session::principal`]).
+pub use uni_plugin::traits::connector::{Credentials, Principal};
 
 // Fork diff/promote value types, re-exported from `uni-fork`.
 pub use api::{DatabaseMetrics, ThrottlePressure, Uni, UniBuilder};
