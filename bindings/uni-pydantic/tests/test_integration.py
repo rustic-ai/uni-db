@@ -769,7 +769,9 @@ class TestHydrationDoesNotDropRows:
         with pytest.raises(RuntimeError, match="hydration bug"):
             session.query(BuggyThing).all()
 
-    def test_validation_failure_warns_instead_of_vanishing(self, session):
+    def test_validation_failure_raises_instead_of_vanishing(self, session):
+        from uni_pydantic import ValidationError as UniValidationError
+
         session.register(PickyThing)
         session.sync_schema()
 
@@ -778,13 +780,12 @@ class TestHydrationDoesNotDropRows:
             "CREATE (:PickyThing {name: 'good'}) CREATE (:PickyThing {name: 'bad'})",
         )
 
-        # Genuinely invalid stored data is still skipped -- but it must say so,
-        # naming the label and vid, rather than shrinking the result set in
-        # silence.
-        with pytest.warns(UserWarning, match="PickyThing"):
-            found = session.query(PickyThing).all()
-
-        assert [p.name for p in found] == ["good"]
+        # Genuinely invalid stored data fails the query, naming the label and
+        # vid: skipping it shrank the result set (all() shorter than count()).
+        with pytest.raises(UniValidationError, match="PickyThing") as exc:
+            session.query(PickyThing).all()
+        assert exc.value.vid is not None
+        assert exc.value.__cause__ is not None
 
     def test_valid_rows_are_unaffected(self, session):
         """Inverse guard: narrowing the except must not break ordinary loads."""

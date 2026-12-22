@@ -102,6 +102,8 @@ class SchemaGenerator:
         self,
         model: type[UniNode] | type[UniEdge],
         field_name: str,
+        *,
+        for_edge: bool = False,
     ) -> PropertySchema:
         """Generate schema for a single property field."""
         field_info = model.model_fields[field_name]
@@ -137,13 +139,41 @@ class SchemaGenerator:
         tokenizer = config.tokenizer if config else None
         metric = config.metric if config else None
 
-        # Auto-create vector index for Vector fields (regardless of Field config)
-        if vec_dims and not index_type:
-            index_type = "vector"
+        if metric is not None and index_type is None and not vec_dims:
+            # Checked at class definition too, unless the annotation was a
+            # forward reference then.
+            raise SchemaError(
+                f"{model.__name__}.{field_name}: metric={metric!r} applies only "
+                "to a vector index, and the field is neither a Vector[N] nor "
+                "declared with index='vector'.",
+                model,
+            )
 
-        # Auto-create sparse index for SparseVector fields
-        if sparse_dims and not index_type:
-            index_type = "sparse"
+        if index_type == "vector" and not (
+            vec_dims or data_type.startswith("list:vector:")
+        ):
+            raise SchemaError(
+                f"{model.__name__}.{field_name}: index='vector' needs a Vector[N] "
+                f"(or list[Vector[N]]) field, not {data_type}.",
+                model,
+            )
+        if index_type == "sparse" and not sparse_dims:
+            raise SchemaError(
+                f"{model.__name__}.{field_name}: index='sparse' needs a "
+                f"SparseVector[N] field, not {data_type}.",
+                model,
+            )
+
+        # Vertex labels only: uni-db builds no indexes on edge properties, and
+        # UniEdge refuses explicit index options at class definition.
+        if not for_edge:
+            # Auto-create vector index for Vector fields
+            if vec_dims and not index_type:
+                index_type = "vector"
+
+            # Auto-create sparse index for SparseVector fields
+            if sparse_dims and not index_type:
+                index_type = "sparse"
 
         return PropertySchema(
             name=field_name,
@@ -183,7 +213,9 @@ class SchemaGenerator:
 
         properties = {}
         for field_name in model.get_property_fields():
-            prop_schema = self._generate_property_schema(model, field_name)
+            prop_schema = self._generate_property_schema(
+                model, field_name, for_edge=True
+            )
             properties[field_name] = prop_schema
 
         return EdgeTypeSchema(
@@ -242,10 +274,21 @@ class SchemaGenerator:
 
                 existing = schema.edge_types.get(edge_type)
                 if existing is None:
+                    # An `edge_model=` on the field declares the edge's
+                    # properties even when the model itself is not registered.
+                    edge_props: dict[str, PropertySchema] = {}
+                    if rel_config.edge_model is not None:
+                        edge_props = {
+                            f: self._generate_property_schema(
+                                rel_config.edge_model, f, for_edge=True
+                            )
+                            for f in rel_config.edge_model.get_property_fields()
+                        }
                     schema.edge_types[edge_type] = EdgeTypeSchema(
                         name=edge_type,
                         from_labels=sorted(src),
                         to_labels=sorted(dst),
+                        properties=edge_props,
                     )
                 else:
                     # Several models may declare the same edge type; the
@@ -283,155 +326,169 @@ class SchemaGenerator:
             return None
         return getattr(target, "__label__", None)
 
-    def apply_to_database(self, db: uni_db.Uni) -> None:
-        """Apply the generated schema to a database using SchemaBuilder.
+    def _edge_endpoints(
+        self,
+        edge_schema: EdgeTypeSchema,
+        stored: tuple[list[str], list[str]] | None,
+    ) -> tuple[list[str], list[str]]:
+        """Endpoints to declare an edge type with, given what is stored.
 
-        Uses db.schema() for atomic schema application with additive-only
-        semantics. Creates labels, edge types, properties, and indexes.
+        A new edge type gets the models' endpoints. An existing one keeps its
+        stored lists when they already admit every endpoint the models name
+        (re-declaring them is then a no-op); uni-db cannot widen an edge
+        type's endpoints in place, so a model that adds one is refused.
         """
-        schema = self.generate()
+        if stored is None:
+            return edge_schema.from_labels, edge_schema.to_labels
+        stored_from, stored_to = stored
+        missing_from = sorted(set(edge_schema.from_labels) - set(stored_from))
+        missing_to = sorted(set(edge_schema.to_labels) - set(stored_to))
+        if missing_from or missing_to:
+            model = self._edge_models.get(edge_schema.name)
+            raise SchemaError(
+                f"sync_schema: edge type {edge_schema.name!r} is stored with "
+                f"from={stored_from} to={stored_to}; the registered models also "
+                f"connect from={missing_from} to={missing_to}. uni-db cannot add "
+                "endpoints to an existing edge type: drop the edge type and "
+                "sync again, or use another edge type name.",
+                model,
+            )
+        return list(stored_from), list(stored_to)
 
-        # Build the full schema using SchemaBuilder, skipping existing labels/edge types
-        builder = db.schema()
-        has_changes = False
+    def _declare(
+        self,
+        builder: Any,
+        schema: DatabaseSchema,
+        stored_edges: dict[str, tuple[list[str], list[str]]],
+    ) -> Any:
+        """Stage every label, edge type, property, index and constraint.
 
+        Existing labels and edge types are declared too: an unchanged
+        declaration is a no-op in the engine, and a new property, index or
+        constraint on an existing label is added. Returns the builder to
+        ``apply()`` once, so the whole sync is one atomic schema change.
+        """
         for label, label_schema in schema.labels.items():
-            if db.label_exists(label):
-                continue  # Additive-only: skip existing labels
             lb = builder.label(label)
             for prop in label_schema.properties.values():
-                # property()/property_nullable() parse "vector:N", so a
-                # `Vector[N] | None` field becomes a nullable vector column.
-                if prop.nullable:
-                    lb = lb.property_nullable(prop.name, prop.data_type)
-                else:
-                    lb = lb.property(prop.name, prop.data_type)
-
-                # Add scalar indexes (vector/sparse/fulltext ones are built below)
-                if prop.index_type and prop.index_type in ("btree", "hash"):
-                    lb = lb.index(prop.name, prop.index_type)
+                where = f"{label}.{prop.name}"
+                model = self._node_models.get(label)
+                try:
+                    # property()/property_nullable() parse "vector:N", so a
+                    # `Vector[N] | None` field becomes a nullable vector column.
+                    if prop.nullable:
+                        lb = lb.property_nullable(prop.name, prop.data_type)
+                    else:
+                        lb = lb.property(prop.name, prop.data_type)
+                    cfg = _index_config(prop)
+                    if cfg is not None:
+                        lb = lb.index(prop.name, cfg)
+                    if prop.unique:
+                        lb = lb.unique([prop.name])
+                except Exception as e:
+                    raise SchemaError(
+                        f"sync_schema: cannot declare {where}: {e}", model
+                    ) from e
             builder = lb.done()
-            has_changes = True
 
         for edge_type, edge_schema in schema.edge_types.items():
-            if db.edge_type_exists(edge_type):
-                continue  # Skip existing edge types
-            eb = builder.edge_type(
-                edge_type, edge_schema.from_labels, edge_schema.to_labels
+            from_labels, to_labels = self._edge_endpoints(
+                edge_schema, stored_edges.get(edge_type)
             )
+            eb = builder.edge_type(edge_type, from_labels, to_labels)
             for prop in edge_schema.properties.values():
-                if prop.nullable:
-                    eb = eb.property_nullable(prop.name, prop.data_type)
-                else:
-                    eb = eb.property(prop.name, prop.data_type)
+                try:
+                    if prop.nullable:
+                        eb = eb.property_nullable(prop.name, prop.data_type)
+                    else:
+                        eb = eb.property(prop.name, prop.data_type)
+                    if prop.unique:
+                        eb = eb.unique([prop.name])
+                except Exception as e:
+                    raise SchemaError(
+                        f"sync_schema: cannot declare {edge_type}.{prop.name}: {e}",
+                        self._edge_models.get(edge_type),
+                    ) from e
             builder = eb.done()
-            has_changes = True
+        return builder
 
-        if has_changes:
+    def _apply_failed(self, schema: DatabaseSchema, e: Exception) -> SchemaError:
+        names = sorted(schema.labels) + sorted(schema.edge_types)
+        models = list(self._node_models.values()) + list(self._edge_models.values())
+        return SchemaError(
+            f"sync_schema failed; nothing was applied (labels and edge types: "
+            f"{', '.join(names)}): {e}",
+            models[0] if len(models) == 1 else None,
+        )
+
+    def apply_to_database(self, db: uni_db.Uni) -> None:
+        """Apply the generated schema to a database in one atomic change.
+
+        Declares every registered label and edge type, new or existing, with
+        all of their properties, indexes (btree, hash, bitmap, inverted,
+        fulltext, vector, sparse) and UNIQUE constraints, then applies once.
+        Re-syncing an unchanged model changes nothing. Additive only: it
+        never drops anything.
+
+        Raises:
+            SchemaError: The schema could not be applied (a type conflict
+                with the stored schema, an index the column cannot hold, a
+                UNIQUE constraint existing rows already break, a read-only
+                database, ...). Nothing of the sync is applied; the uni-db
+                exception is chained as ``__cause__``.
+        """
+        schema = self.generate()
+        stored: dict[str, tuple[list[str], list[str]]] = {}
+        for edge_type in schema.edge_types:
+            info = db.get_edge_type_info(edge_type)
+            if info is not None:
+                stored[edge_type] = (
+                    list(info.source_labels),
+                    list(info.target_labels),
+                )
+        builder = self._declare(db.schema(), schema, stored)
+        try:
             builder.apply()
-
-        # Create vector and fulltext indexes via schema builder
-        for label, label_schema in schema.labels.items():
-            for prop in label_schema.properties.values():
-                if prop.index_type == "vector":
-                    metric = prop.metric or "l2"
-                    try:
-                        db.schema().label(label).index(
-                            prop.name, {"type": "vector", "metric": metric}
-                        ).apply()
-                    except Exception:
-                        pass  # Index may already exist
-                elif prop.index_type == "sparse":
-                    try:
-                        cfg: dict[str, Any] = {"type": "sparse"}
-                        if prop.data_type.startswith("sparse_vector:"):
-                            cfg["dimensions"] = int(prop.data_type.split(":")[1])
-                        db.schema().label(label).index(prop.name, cfg).apply()
-                    except Exception:
-                        pass  # Index may already exist
-                elif prop.index_type == "fulltext":
-                    try:
-                        db.schema().label(label).index(prop.name, "fulltext").apply()
-                    except Exception:
-                        pass  # Index may already exist
+        except Exception as e:
+            raise self._apply_failed(schema, e) from e
 
     async def async_apply_to_database(self, db: uni_db.AsyncUni) -> None:
         """Apply the generated schema to an async database.
 
-        Async variant of apply_to_database using AsyncSchemaBuilder.
+        Async variant of :meth:`apply_to_database`, with the same contract.
         """
         schema = self.generate()
-
-        # Build the full schema using AsyncSchemaBuilder, skipping existing labels/edge types
-        builder = db.schema()
-        has_changes = False
-
-        for label, label_schema in schema.labels.items():
-            if await db.label_exists(label):
-                continue
-            lb = builder.label(label)
-            for prop in label_schema.properties.values():
-                # property()/property_nullable() parse "vector:N", so a
-                # `Vector[N] | None` field becomes a nullable vector column.
-                if prop.nullable:
-                    lb = lb.property_nullable(prop.name, prop.data_type)
-                else:
-                    lb = lb.property(prop.name, prop.data_type)
-
-                if prop.index_type and prop.index_type in ("btree", "hash"):
-                    lb = lb.index(prop.name, prop.index_type)
-            builder = lb.done()
-            has_changes = True
-
-        for edge_type, edge_schema in schema.edge_types.items():
-            if await db.edge_type_exists(edge_type):
-                continue
-            eb = builder.edge_type(
-                edge_type, edge_schema.from_labels, edge_schema.to_labels
-            )
-            for prop in edge_schema.properties.values():
-                if prop.nullable:
-                    eb = eb.property_nullable(prop.name, prop.data_type)
-                else:
-                    eb = eb.property(prop.name, prop.data_type)
-            builder = eb.done()
-            has_changes = True
-
-        if has_changes:
+        stored: dict[str, tuple[list[str], list[str]]] = {}
+        for edge_type in schema.edge_types:
+            info = await db.get_edge_type_info(edge_type)
+            if info is not None:
+                stored[edge_type] = (
+                    list(info.source_labels),
+                    list(info.target_labels),
+                )
+        builder = self._declare(db.schema(), schema, stored)
+        try:
             await builder.apply()
+        except Exception as e:
+            raise self._apply_failed(schema, e) from e
 
-        # Create vector and fulltext indexes via schema builder
-        for label, label_schema in schema.labels.items():
-            for prop in label_schema.properties.values():
-                if prop.index_type == "vector":
-                    metric = prop.metric or "l2"
-                    try:
-                        await (
-                            db.schema()
-                            .label(label)
-                            .index(prop.name, {"type": "vector", "metric": metric})
-                            .apply()
-                        )
-                    except Exception:
-                        pass  # Index may already exist
-                elif prop.index_type == "sparse":
-                    try:
-                        cfg: dict[str, Any] = {"type": "sparse"}
-                        if prop.data_type.startswith("sparse_vector:"):
-                            cfg["dimensions"] = int(prop.data_type.split(":")[1])
-                        await db.schema().label(label).index(prop.name, cfg).apply()
-                    except Exception:
-                        pass  # Index may already exist
-                elif prop.index_type == "fulltext":
-                    try:
-                        await (
-                            db.schema()
-                            .label(label)
-                            .index(prop.name, "fulltext")
-                            .apply()
-                        )
-                    except Exception:
-                        pass  # Index may already exist
+
+def _index_config(prop: PropertySchema) -> str | dict[str, Any] | None:
+    """The ``LabelBuilder.index`` argument for a property's index, if any."""
+    kind = prop.index_type
+    if kind is None:
+        return None
+    if kind == "vector":
+        return {"type": "vector", "metric": prop.metric or "l2"}
+    if kind == "sparse":
+        cfg: dict[str, Any] = {"type": "sparse"}
+        if prop.data_type.startswith("sparse_vector:"):
+            cfg["dimensions"] = int(prop.data_type.split(":")[1])
+        return cfg
+    if kind == "fulltext":
+        return {"type": "fulltext", "tokenizer": prop.tokenizer or "standard"}
+    # btree / hash / bitmap / inverted: the plain string form.
+    return kind
 
 
 def generate_schema(*models: type[UniNode] | type[UniEdge]) -> DatabaseSchema:

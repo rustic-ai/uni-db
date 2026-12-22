@@ -37,7 +37,7 @@ class Person(UniNode):
     # Optional property with default
     age: int | None = None
 
-    # Indexed property
+    # Indexed property with an enforced UNIQUE constraint
     email: str = Field(index="btree", unique=True)
 
     # Fulltext searchable
@@ -89,6 +89,27 @@ class Person(UniNode):
     employer: "Company | None" = Relationship("WORKS_AT")
 ```
 
+Relationships load lazily on first access. `eager=True` loads one with every query or
+`session.get()` that returns the model (one level), which is how an `AsyncUniSession`, where
+lazy access raises, reads relationships without calling `eager_load()`. With
+`edge_model=`, a relationship returns `(node, edge)` pairs:
+
+```python
+class Member(UniNode):
+    __label__ = "Person"
+    name: str
+    # Loaded with every query / get that returns a Member
+    employer: "Company | None" = Relationship("WORKS_AT", eager=True)
+    # (friend, FriendshipEdge) pairs: the edge's since / strength come along
+    friendships: list[tuple["Member", FriendshipEdge]] = Relationship(
+        "FRIEND_OF", direction="both", edge_model=FriendshipEdge
+    )
+```
+
+Deleting a node always removes its relationships. The relationship target model must be
+registered with the session; loading a relationship to an unregistered model raises
+`NotRegisteredError`.
+
 ## Setting Up a Session
 
 Connect to the database and register your models:
@@ -106,9 +127,15 @@ session = UniSession(db)
 # Register all models
 session.register(Person, Company, FriendshipEdge)
 
-# Create schema in database (labels, properties, indexes)
+# Create schema in database (labels, properties, indexes, constraints)
 session.sync_schema()
 ```
+
+`sync_schema()` applies every registered model in one atomic schema change, including
+models whose label already exists: a new field, index or `unique=True` on an existing model
+is added. Re-running it on unchanged models changes nothing. If anything cannot be applied
+(for example a field type that conflicts with the stored one, or `unique=True` over rows
+that already share a value) it raises `SchemaError` and applies nothing.
 
 ## CRUD Operations
 
@@ -247,7 +274,13 @@ updated_count = (
     .filter(Person.age.is_null())
     .update(age=0)
 )
+
+# order_by / skip / limit choose which matches are written: this deletes one node
+session.query(Person).order_by(Person.age).limit(1).delete()
 ```
+
+`delete()` and `update()` refuse a builder with a search or a `traverse()` (`QueryError`):
+run the query with `all()` and act on the returned instances instead.
 
 ### Vector, Sparse & Hybrid Search
 

@@ -118,16 +118,16 @@ def Field(
 
 | Parameter | Type | Description |
 |---|---|---|
-| `index` | `"btree" \| "hash" \| "fulltext" \| "vector" \| "sparse"` | Index type to create. `"vector"` needs a `Vector[N]` field (the only type that maps to `VECTOR(N)`), `"sparse"` a `SparseVector[N]` field; on any other type the engine refuses the index and `sync_schema()` swallows the error, so no index is created |
-| `unique` | `bool` | Unique constraint (recorded, not yet enforced) |
-| `tokenizer` | `str` | Tokenizer for fulltext index |
-| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index |
-| `generated` | `str` | Computed property expression (recorded, not yet applied) |
+| `index` | `"btree" \| "hash" \| "bitmap" \| "inverted" \| "fulltext" \| "vector" \| "sparse"` | Index type to create; any other value raises `SchemaError` in `Field()`. `"vector"` needs a `Vector[N]` field (the only type that maps to `VECTOR(N)`), `"sparse"` a `SparseVector[N]` field; on any other type the engine refuses the index and `sync_schema()` raises `SchemaError`. Refused on `UniEdge` fields |
+| `unique` | `bool` | Enforced UNIQUE constraint `{Label}_{field}_unique` (node and edge fields). Duplicate writes fail with `uni_db.UniConstraintError`; `sync_schema()` raises `SchemaError` if existing rows already share a value |
+| `tokenizer` | `"standard" \| "whitespace" \| "ngram"` | Fulltext tokenizer (default `"standard"`); requires `index="fulltext"`, else `SchemaError` |
+| `metric` | `"l2" \| "cosine" \| "dot"` | Vector-index metric (default `"l2"`); requires `index="vector"` or a `Vector[N]` field, else `SchemaError` |
+| `generated` | `str` | Not supported: raises `SchemaError` (compute the value in a `@before_create` / `@before_update` hook) |
 
 ### Type Aliases
 
 ```python
-IndexType  = Literal["btree", "hash", "fulltext", "vector", "sparse"]
+IndexType  = Literal["btree", "hash", "bitmap", "inverted", "fulltext", "vector", "sparse"]
 Direction  = Literal["outgoing", "incoming", "both"]
 VectorMetric = Literal["l2", "cosine", "dot"]
 ```
@@ -144,17 +144,20 @@ def Relationship(
     direction: Direction = "outgoing",
     edge_model: type[UniEdge] | None = None,
     eager: bool = False,
-    cascade_delete: bool = False,
+    cascade_delete: bool = <unset>,   # deprecated
 ) -> Any
 ```
 
 | Parameter | Type | Description |
 |---|---|---|
 | `edge_type` | `str` | Edge type name |
-| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction |
-| `edge_model` | `type[UniEdge] \| None` | Edge model for typed properties |
-| `eager` | `bool` | Eager-load by default |
-| `cascade_delete` | `bool` | Delete edges when node deleted |
+| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction; anything else raises `SchemaError` |
+| `edge_model` | `type[UniEdge] \| None` | Edge model (an explicit `__edge_type__` must match); annotate the field `list[tuple[Target, Edge]]` / `tuple[Target, Edge] \| None`; loads `(node, edge)` pairs |
+| `eager` | `bool` | Load with every `all()`/`first()`/`one()`/`get()` returning the model (one level, sync and async) |
+| `cascade_delete` | `bool` | Deprecated: deletes always remove relationships. `True` warns (`DeprecationWarning`), `False` raises `SchemaError` |
+
+`Relationship()` on a `UniEdge` raises `SchemaError`. Loading a relationship whose target model
+is not registered raises `NotRegisteredError`.
 
 **Example:**
 
@@ -342,10 +345,16 @@ FTS and dense auto-embed. `method="weighted"` takes `weights=[vector, fts, spars
 | `all()` | `list[NodeT]` | All matching results |
 | `first()` | `NodeT \| None` | First result or None |
 | `one()` | `NodeT` | Exactly one result; raises `QueryError` if != 1 |
-| `count()` | `int` | Count of matching results |
-| `exists()` | `bool` | Whether any match exists |
-| `delete()` | `int` | DETACH DELETE, returns count |
-| `update(**kwargs)` | `int` | SET properties, returns count |
+| `count()` | `int` | Count of the rows `all()` returns (honours distinct/skip/limit; search rows for a search) |
+| `exists()` | `bool` | Whether `all()` returns any row |
+| `delete()` | `int` | DETACH DELETE of the scoped matches (order_by/skip/limit/timeout/max_memory honoured), returns count; `QueryError` with a search or traverse |
+| `update(**kwargs)` | `int` | SET on the scoped matches, as `delete()`, returns count |
+
+Refusals (`QueryError`): a second search call on one builder, a search combined with
+`traverse()`. In a search, `order_by()` replaces the score order and `skip()`/`limit()` page
+(`limit(0)` returns nothing). `eager_load("typo")` raises `RelationshipError`. `traverse()`
+results hydrate as `target_model` or the relationship's target model. A row that does not
+fit its model raises `uni_pydantic.ValidationError` (never dropped).
 
 ### Search Scores
 
@@ -457,14 +466,15 @@ class SchemaGenerator:
 def generate_schema(*models) -> DatabaseSchema   # convenience
 ```
 
-Schema sync flow: `generate()` -> iterate labels/edges (skip existing, create new) -> `builder.apply()` -> second pass for vector/fulltext indexes.
+Schema sync flow: `generate()` -> one builder declaring every label and edge type (new and
+existing) with all properties, indexes and UNIQUE constraints -> `builder.apply()` once (atomic).
 
 ### Gotchas
 
-- **Additive-only** -- existing labels/edge types are skipped entirely (no new properties added)
-- **Unique constraints** -- recorded in `FieldConfig` but **not created** in `apply_to_database()`
-- **Generated properties** -- `Field(generated=...)` stored but **not applied**
-- **Fulltext/vector index errors** -- silently swallowed (`try/except pass`)
+- **Additive-only** -- never drops; new fields/indexes/constraints on existing labels are added; an unchanged re-sync is a no-op
+- **Failures raise `SchemaError`** (uni-db error as `__cause__`), and nothing of the sync applies: type conflicts, impossible indexes, UNIQUE over duplicate rows, read-only databases
+- **Edge endpoints cannot be widened** -- an existing edge type whose stored endpoints lack one the models add raises `SchemaError` (drop the edge type first)
+- **No edge-property indexes** -- `index=`/`metric=`/`tokenizer=` on `UniEdge` fields raise at class definition (`unique=` works)
 
 **Preferred usage:** `session.register(...)` then `session.sync_schema()` (calls `SchemaGenerator` internally).
 
@@ -472,7 +482,7 @@ Schema sync flow: `generate()` -> iterate labels/edges (skip existing, create ne
 
 ## 12. Lifecycle Hooks
 
-Decorators for model lifecycle events on `UniNode` subclasses. The session runs them on node paths only; hooks declared on a `UniEdge` are never called.
+Decorators for model lifecycle events on `UniNode` subclasses. The session runs them on node paths only; a hook declared on a `UniEdge` raises `SchemaError` at class definition, as does a `@before_load` that is not a classmethod.
 
 | Decorator | When |
 |---|---|
@@ -650,10 +660,11 @@ All inherit from `UniPydanticError`.
 |---|---|
 | `SchemaError` | Model missing `__label__` or `__edge_type__` |
 | `TypeMappingError` | Unsupported Python type in model field |
-| `ValidationError` | Defined and exported but not raised today; model validation failures surface as pydantic's own `pydantic.ValidationError` |
-| `NotRegisteredError` | Defined and exported but not raised today |
+| `ValidationError` | A stored row does not satisfy its model while hydrating (query, `get`, relationships, `cypher(result_type=)`); pydantic error chained; constructing a model directly still raises pydantic's own `pydantic.ValidationError` |
+| `NotRegisteredError` | Loading a relationship whose target model is not registered |
 | `NotPersisted` | `refresh()` or edge op on entity without VID (a node `add`-ed to the same transaction is accepted by `tx.create_edge`) |
-| `NotTrackedError` | Defined and exported but not raised today |
+| `NotTrackedError` | Deprecated, never raised; accessing it warns; removed next release |
+| `RelationshipError` | `eager_load()` names a field that is not a relationship |
 | `TransactionError` | Transaction state violation (double commit, etc.) |
 | `QueryError` | Query failure or `one()` with != 1 result |
 | `CypherInjectionError` | Property name fails validation |

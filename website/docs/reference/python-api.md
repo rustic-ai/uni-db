@@ -778,6 +778,9 @@ builder.index("content", {
 })
 ```
 
+`"tokenizer"` is one of `"standard"` (default), `"whitespace"`, `"ngram"` or `"custom"`
+(with `"custom_name"`); any other name raises `ValueError`.
+
 ### EdgeTypeBuilder
 
 Returned by `schema.edge_type(name, from_labels, to_labels)`.

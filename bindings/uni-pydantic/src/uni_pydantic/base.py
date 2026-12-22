@@ -15,19 +15,27 @@ from typing import (
     ClassVar,
     ForwardRef,
     TypeVar,
+    cast,
+    get_args,
+    get_origin,
     get_type_hints,
 )
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 from pydantic.fields import FieldInfo
 
+from .exceptions import SchemaError
 from .fields import (
     RelationshipConfig,
     RelationshipDescriptor,
     _RelationshipMarker,
+    get_field_config,
 )
+from .hooks import _ALL_HOOKS, _BEFORE_LOAD, get_hooks
 from .types import (
     db_to_python_value,
+    get_sparse_vector_dimensions,
+    get_vector_dimensions,
     is_list_type,
     is_optional,
     python_to_db_value,
@@ -246,6 +254,143 @@ def _relationship_shape(annotation: Any) -> tuple[bool, Any]:
     return False, annotation
 
 
+def _pair_target(target: Any) -> tuple[bool, Any]:
+    """Split a ``tuple[Node, Edge]`` relationship target into its node part.
+
+    ``Relationship(edge_model=...)`` fields are annotated with ``(node, edge)``
+    pairs: ``list[tuple[Person, Friendship]]``. Returns ``(True, Person)`` for
+    such a target -- as a class, or as source text when the annotation was
+    not evaluated -- and ``(False, target)`` for anything else.
+    """
+    if isinstance(target, ForwardRef):
+        target = target.__forward_arg__
+    if isinstance(target, str):
+        try:
+            node = ast.parse(target.strip(), mode="eval").body
+        except SyntaxError:
+            return False, target
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, (ast.Name, ast.Attribute))
+            and (node.value.id if isinstance(node.value, ast.Name) else node.value.attr)
+            in ("tuple", "Tuple")
+            and isinstance(node.slice, ast.Tuple)
+            and len(node.slice.elts) == 2
+        ):
+            first = node.slice.elts[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                return True, first.value
+            return True, ast.unparse(first)
+        return False, target
+    if get_origin(target) is tuple:
+        args = get_args(target)
+        if len(args) == 2:
+            node_part = args[0]
+            if isinstance(node_part, ForwardRef):
+                node_part = node_part.__forward_arg__
+            return True, node_part
+    return False, target
+
+
+def _refuse(cls_name: str, message: str) -> SchemaError:
+    return SchemaError(f"{cls_name}: {message}")
+
+
+def _check_model_definition(
+    cls: type[BaseModel], relationships: dict[str, RelationshipConfig]
+) -> None:
+    """Refuse model options the database cannot honour, at class definition.
+
+    Runs once per ``UniNode`` / ``UniEdge`` subclass, after pydantic built its
+    fields. Each refusal names the class, the field and what to do instead.
+    """
+    is_edge = _UniEdge is not None and issubclass(cls, _UniEdge)
+    name = cls.__name__
+    model = cast("type[UniNode] | type[UniEdge]", cls)
+    if is_edge and relationships:
+        raise _refuse(
+            name,
+            f"Relationship() fields ({', '.join(sorted(relationships))}) are not "
+            "supported on a UniEdge: an edge has no relationships of its own. "
+            "Declare them on the UniNode models it connects.",
+        )
+    for field_name, info in cls.model_fields.items():
+        cfg = get_field_config(info)
+        if cfg is None:
+            continue
+        if is_edge and (cfg.index is not None or cfg.metric is not None):
+            raise _refuse(
+                name,
+                f"field {field_name!r}: index options (index=, metric=, "
+                "tokenizer=) are not supported on UniEdge fields; uni-db builds "
+                "indexes on vertex labels only. unique=True is supported.",
+            )
+        if is_edge:
+            continue
+        annotation = info.annotation
+        opt, inner = is_optional(annotation)
+        if opt:
+            annotation = inner
+        if isinstance(annotation, (str, ForwardRef)):
+            # Not evaluated yet; schema generation checks it again.
+            continue
+        is_lst, elem = is_list_type(annotation)
+        is_vector = get_vector_dimensions(annotation) is not None or (
+            is_lst and get_vector_dimensions(elem) is not None
+        )
+        if cfg.index == "vector" and not is_vector:
+            raise _refuse(
+                name,
+                f"field {field_name!r}: index='vector' needs a Vector[N] (or "
+                f"list[Vector[N]]) field, not {annotation!r}.",
+            )
+        if cfg.index == "sparse" and get_sparse_vector_dimensions(annotation) is None:
+            raise _refuse(
+                name,
+                f"field {field_name!r}: index='sparse' needs a SparseVector[N] "
+                f"field, not {annotation!r}.",
+            )
+        if cfg.metric is not None and cfg.index is None:
+            if get_vector_dimensions(annotation) is None:
+                raise _refuse(
+                    name,
+                    f"field {field_name!r}: metric={cfg.metric!r} applies only to "
+                    "a vector index, and the field is neither a Vector[N] nor "
+                    "declared with index='vector'.",
+                )
+    if is_edge:
+        hooked = sorted(
+            {
+                str(getattr(getattr(h, "__func__", h), "__name__", h))
+                for hook_type in _ALL_HOOKS
+                for h in get_hooks(model, hook_type)
+            }
+        )
+        if hooked:
+            raise _refuse(
+                name,
+                f"lifecycle hook(s) {', '.join(hooked)} are not supported on a "
+                "UniEdge: edge writes run no hooks. Move the logic to the code "
+                "that creates the edge, or to a hook on a node model.",
+            )
+    else:
+        for hook in get_hooks(model, _BEFORE_LOAD):
+            if not isinstance(hook, classmethod):
+                hook_name = getattr(
+                    getattr(hook, "__func__", hook), "__name__", repr(hook)
+                )
+                raise _refuse(
+                    name,
+                    f"@before_load hook {hook_name!r} must be a classmethod "
+                    "(it runs before an instance exists and receives the raw "
+                    "property dict). Add @classmethod.",
+                )
+
+
+# Set once UniEdge is defined (the metaclass runs for UniEdge itself first).
+_UniEdge: type[Any] | None = None
+
+
 def _model_to_properties(
     model_instance: BaseModel,
     property_fields: dict[str, Any],
@@ -285,6 +430,23 @@ def _convert_db_values(
     }
 
 
+def _by_alias(data: dict[str, Any], model_class: type[BaseModel]) -> dict[str, Any]:
+    """Re-key stored properties from field names to the fields' aliases.
+
+    Properties are stored under field names (``to_properties``, the schema and
+    query filters all use them), while validation reads a field with an alias
+    by that alias only. Without this a ``Field(alias=...)`` field never loaded
+    back.
+    """
+    fields = model_class.model_fields
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        info = fields.get(key)
+        alias = info.validation_alias if info is not None else None
+        out[alias if isinstance(alias, str) else key] = value
+    return out
+
+
 class UniModelMeta(ModelMetaclass):
     """Metaclass for UniNode and UniEdge that processes relationship fields."""
 
@@ -314,7 +476,23 @@ class UniModelMeta(ModelMetaclass):
             default = namespace.get(field_name)
             if isinstance(default, _RelationshipMarker):
                 # Determine if it's a list or single relationship
-                rel_shapes[field_name] = _relationship_shape(annotation)
+                is_lst, target = _relationship_shape(annotation)
+                is_pair, node_target = _pair_target(target)
+                if default.config.edge_model is not None and not is_pair:
+                    raise SchemaError(
+                        f"{name}.{field_name}: Relationship(edge_model="
+                        f"{default.config.edge_model.__name__}) loads (node, edge) "
+                        f"pairs, so annotate the field as "
+                        f"list[tuple[Target, {default.config.edge_model.__name__}]] "
+                        f"or tuple[Target, {default.config.edge_model.__name__}] | None."
+                    )
+                if is_pair and default.config.edge_model is None:
+                    raise SchemaError(
+                        f"{name}.{field_name}: a tuple annotation loads (node, "
+                        "edge) pairs and needs Relationship(edge_model=...) to "
+                        "say which UniEdge model the edge hydrates as."
+                    )
+                rel_shapes[field_name] = (is_lst, node_target)
 
                 # Store relationship config
                 relationships[field_name] = default.config
@@ -355,6 +533,9 @@ class UniModelMeta(ModelMetaclass):
             )
             setattr(cls, field_name, descriptor)
 
+        if bases:
+            # Skip the root classes (UniNode / UniEdge themselves).
+            _check_model_definition(cls, relationships)
         return cls
 
     def __getattr__(cls, name: str) -> PropertyProxy[Any] | Any:
@@ -571,7 +752,7 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
             vid = int(raw_id) if not isinstance(raw_id, int) else raw_id
         data.pop("_label", None)
 
-        converted = _convert_db_values(data, cls)
+        converted = _by_alias(_convert_db_values(data, cls), cls)
 
         instance = cls.model_validate(converted)
         if vid is not None:
@@ -732,7 +913,7 @@ class UniEdge(BaseModel, metaclass=UniModelMeta):
         if raw_dst is not None and dst_vid is None:
             dst_vid = int(raw_dst) if not isinstance(raw_dst, int) else raw_dst
 
-        converted = _convert_db_values(data, cls)
+        converted = _by_alias(_convert_db_values(data, cls), cls)
 
         instance = cls.model_validate(converted)
         if eid is not None:
@@ -762,3 +943,6 @@ class UniEdge(BaseModel, metaclass=UniModelMeta):
     def __repr__(self) -> str:
         eid_str = f"eid={self._eid}" if self._eid is not None else "unsaved"
         return f"{self.__class__.__name__}({eid_str}, {super().__repr__()})"
+
+
+_UniEdge = UniEdge

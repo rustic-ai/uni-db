@@ -51,17 +51,19 @@ class AsyncQueryBuilder(_QueryBuilderBase[NodeT]):
         return [row.to_dict() for row in result]
 
     async def all(self) -> list[NodeT]:
-        """Execute the query and return all results."""
+        """Execute the query and return all results.
+
+        Relationships named in ``eager_load()`` and those declared
+        ``eager=True`` are loaded for every result (one level).
+        """
         cypher, params = self._build_cypher()
         results = await self._execute_query(cypher, params)
         if self._is_search():
             instances = self._rows_to_scored_instances(results)
         else:
             instances = self._rows_to_instances(results)
-        if self._eager_load and instances:
-            await self._session._async_eager_load_relationships(
-                instances, self._eager_load
-            )
+        for members, names in self._eager_plan(instances):
+            await self._session._async_eager_load_relationships(members, names)
         return instances
 
     async def first(self) -> NodeT | None:
@@ -86,29 +88,30 @@ class AsyncQueryBuilder(_QueryBuilderBase[NodeT]):
         return results[0]
 
     async def count(self) -> int:
-        """Execute the query and return the count of results."""
+        """Count the results ``all()`` would return (see ``QueryBuilder.count``)."""
+        if self._is_search():
+            cypher, params = self._build_cypher()
+            return len(await self._execute_query(cypher, params))
         cypher, params = self._build_count_cypher()
         results = await self._execute_query(cypher, params)
         return cast(int, results[0]["count"]) if results else 0
 
     async def exists(self) -> bool:
-        """Check if any matching records exist."""
-        cypher, params = self._build_exists_cypher()
-        results = await self._execute_query(cypher, params)
-        return len(results) > 0
+        """Whether ``all()`` would return at least one result."""
+        return await self._exists_builder().count() > 0
 
     async def delete(self) -> int:
-        """Delete all matching records (DETACH DELETE)."""
+        """Delete the matching records (see ``QueryBuilder.delete``)."""
         cypher, params = self._build_delete_cypher()
         async with await self._session._db_session.tx() as tx:
-            results = await tx.query(cypher, params)
+            results = await self._tx_query(tx, cypher, params)
             await tx.commit()
         return results[0].to_dict()["count"] if results else 0
 
     async def update(self, **kwargs: Any) -> int:
-        """Update all matching records."""
+        """Set properties on the matching records (see ``QueryBuilder.update``)."""
         cypher, params = self._build_update_cypher(**kwargs)
         async with await self._session._db_session.tx() as tx:
-            results = await tx.query(cypher, params)
+            results = await self._tx_query(tx, cypher, params)
             await tx.commit()
         return results[0].to_dict()["count"] if results else 0

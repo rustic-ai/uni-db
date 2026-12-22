@@ -14,7 +14,7 @@ from typing import (
 )
 from weakref import WeakValueDictionary
 
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 
 from .async_query import AsyncQueryBuilder
 from .base import UniEdge, UniNode, _resolve_type_hints
@@ -38,13 +38,16 @@ from .hooks import (
     run_hooks,
 )
 from .query import (
-    _edge_pattern,
     _row_to_node_dict,
+    _unhydratable,
     _validate_property,
-    _warn_unhydratable,
+    check_relationship_names,
+    eager_relationship_names,
+    hydrate_relationship_rows,
+    relationship_query,
 )
 from .schema import SchemaGenerator
-from .session import _NODE_RETURN, UniSession, _cypher_node_target
+from .session import _NODE_RETURN, UniSession, _cache_related, _cypher_node_target
 from .types import db_to_python_value, python_to_db_value
 
 if TYPE_CHECKING:
@@ -263,7 +266,11 @@ class AsyncUniSession:
         uid: str | None = None,
         **kwargs: Any,
     ) -> NodeT | None:
-        """Get an entity by ID or unique properties."""
+        """Get an entity by ID or unique properties.
+
+        Relationships declared ``eager=True`` are loaded on the result (one
+        level).
+        """
         if vid is not None:
             cached = self._identity_map.get((model.__label__, vid))
             if cached is not None:
@@ -294,7 +301,12 @@ class AsyncUniSession:
         node_data = _row_to_node_dict(results[0].to_dict())
         if node_data is None:
             return None
-        return self._result_to_model(node_data, model)
+        instance = self._result_to_model(node_data, model)
+        if instance is not None:
+            eager = eager_relationship_names(model, [])
+            if eager:
+                await self._async_eager_load_relationships([instance], eager)
+        return instance
 
     async def refresh(self, entity: UniNode) -> None:
         """Refresh an entity's properties from the database."""
@@ -605,9 +617,8 @@ class AsyncUniSession:
 
         try:
             instance = model.from_properties(data, vid=vid, session=self)
-        except ValidationError as exc:
-            _warn_unhydratable(model, vid, exc)
-            return None
+        except PydanticValidationError as exc:
+            raise _unhydratable(model, vid, exc) from exc
 
         if vid is not None:
             existing = self._identity_map.get((model.__label__, vid))
@@ -635,60 +646,31 @@ class AsyncUniSession:
         entities: list[NodeT],
         relationships: list[str],
     ) -> None:
-        """Eager load relationships for a list of entities (async)."""
+        """Eager load relationships for a list of entities of one class (async).
+
+        The only relationship path an async session has: lazy access raises.
+
+        Raises:
+            RelationshipError: a name is not a relationship of the class.
+            NotRegisteredError: a relationship's target model is not
+                registered with this session.
+        """
         if not entities:
             return
 
         model = type(entities[0])
+        check_relationship_names(model, relationships)
         rel_configs = model.get_relationship_fields()
+        vids = [e._vid for e in entities if e._vid is not None]
 
         for rel_name in relationships:
-            if rel_name not in rel_configs:
-                continue
-
             config = rel_configs[rel_name]
-            label = model.__label__
-            vids = [e._vid for e in entities if e._vid is not None]
-
-            if not vids:
-                continue
-
-            pattern = _edge_pattern(config.edge_type, config.direction)
-            cypher = (
-                f"MATCH (a:{label}){pattern}(b) WHERE id(a) IN $vids "
-                f"RETURN id(a) as src_vid, properties(b) AS _props, id(b) AS _vid, labels(b) AS _labels"
-            )
-            results = await self._db_session.query(cypher, {"vids": vids})
-
-            # Hydrate, mirroring the sync session. This matters more here:
-            # `_load_relationship` raises on an async session and tells the
-            # caller to use `eager_load()`, so this is the *only* relationship
-            # path async has -- and it was the broken one.
-            descriptor = getattr(model, rel_name, None)
-            is_list = getattr(descriptor, "is_list", True)
-
             by_source: dict[int, list[Any]] = {}
-            for raw_row in results:
-                row = raw_row.to_dict()
-                src_vid = row["src_vid"]
-                node_data = _row_to_node_dict(row)
-                if node_data is None:
-                    continue
-                node_label = node_data.get("_label")
-                if not node_label or node_label not in self._schema_gen._node_models:
-                    continue
-                target_model = self._schema_gen._node_models[node_label]
-                instance = self._result_to_model(node_data, target_model)
-                if instance is None:
-                    continue
-                by_source.setdefault(src_vid, []).append(instance)
-
-            cache_attr = f"_rel_cache_{rel_name}"
-            for entity in entities:
-                related = (
-                    by_source.get(entity._vid, []) if entity._vid is not None else []
+            if vids:
+                cypher = relationship_query(model.__label__, config, batch=True)
+                result = await self._db_session.query(cypher, {"vids": vids})
+                rows = [r.to_dict() for r in result]
+                by_source = hydrate_relationship_rows(
+                    self, model, rel_name, config, rows
                 )
-                if is_list:
-                    setattr(entity, cache_attr, related)
-                else:
-                    setattr(entity, cache_attr, related[0] if related else None)
+            _cache_related(model, rel_name, entities, by_source)

@@ -34,6 +34,7 @@ Example:
 """
 
 from pathlib import Path
+from typing import Any
 
 # Base classes
 # Async support
@@ -51,7 +52,6 @@ from .exceptions import (
     LazyLoadError,
     NotPersisted,
     NotRegisteredError,
-    NotTrackedError,
     QueryError,
     RelationshipError,
     SchemaError,
@@ -240,7 +240,6 @@ __all__ = [
     "SessionError",
     "NotRegisteredError",
     "NotPersisted",
-    "NotTrackedError",
     "TransactionError",
     "QueryError",
     "RelationshipError",
@@ -248,3 +247,13 @@ __all__ = [
     "BulkLoadError",
     "CypherInjectionError",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # Deprecated names, resolved lazily so that only code still using them
+    # sees the DeprecationWarning (raised by ``exceptions.__getattr__``).
+    if name == "NotTrackedError":
+        from .exceptions import _deprecated_not_tracked
+
+        return _deprecated_not_tracked(2)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

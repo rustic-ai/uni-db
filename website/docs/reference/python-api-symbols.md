@@ -175,6 +175,7 @@ Async builder for defining an edge type.
 |---|---|
 | `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
+| `unique(properties: str | builtins.list[str]) -> AsyncEdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
 | `async apply() -> None` | — |
 
@@ -227,6 +228,7 @@ Async builder for defining a vertex label.
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncLabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> AsyncLabelBuilder` | — |
 | `index(property: str, index_type: str | dict[str, Any]) -> AsyncLabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `unique(properties: str | builtins.list[str]) -> AsyncLabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
 | `async apply() -> None` | — |
 
@@ -1105,6 +1107,7 @@ Builder for defining an edge type.
 |---|---|
 | `property(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
+| `unique(properties: str | builtins.list[str]) -> EdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |
 | `apply() -> None` | — |
 
@@ -1426,6 +1429,7 @@ Builder for defining a vertex label.
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> LabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> LabelBuilder` | — |
 | `index(property: str, index_type: str | dict[str, Any]) -> LabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `unique(properties: str | builtins.list[str]) -> LabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |
 | `apply() -> None` | — |
 

@@ -1036,7 +1036,9 @@ fn parse_embedding_config(value: &serde_json::Value) -> Result<EmbeddingConfig, 
 ///   defaults (`k_sim=4, reps=20, d_proj=16`) are starting points, not corpus-validated;
 ///   recall is corpus-dependent, so tune per corpus (the exact MaxSim re-rank keeps results
 ///   precise — a weak FDE only costs recall).
-/// - `"fulltext"`: optional `tokenizer`, `ngram_min`, `ngram_max`
+/// - `"fulltext"`: optional `tokenizer` (`standard` (default), `whitespace`,
+///   `ngram`, `custom` with `custom_name`; any other name is an error),
+///   `ngram_min`, `ngram_max`
 /// - `"inverted"`: no extra options
 /// - `"btree"`, `"hash"`, `"scalar"`: no extra options
 pub fn create_index_definition_from_config(
@@ -1100,13 +1102,13 @@ pub fn create_index_definition_from_config(
         }
 
         "fulltext" => {
-            let tokenizer = match config
+            let tokenizer_name = config
                 .get("tokenizer")
                 .and_then(|v| v.as_str())
                 .unwrap_or("standard")
-                .to_lowercase()
-                .as_str()
-            {
+                .to_lowercase();
+            let tokenizer = match tokenizer_name.as_str() {
+                "standard" => TokenizerConfig::Standard,
                 "whitespace" => TokenizerConfig::Whitespace,
                 "ngram" => {
                     let min = config
@@ -1127,7 +1129,15 @@ pub fn create_index_definition_from_config(
                         .to_string();
                     TokenizerConfig::Custom { name }
                 }
-                _ => TokenizerConfig::Standard,
+                // An unknown name used to build the standard tokenizer, so a
+                // typo or an unsupported tokenizer was silently replaced.
+                other => {
+                    return Err(format!(
+                        "unknown fulltext tokenizer '{other}' for index on \
+                         {label}.{property}; accepted: standard, whitespace, \
+                         ngram, custom"
+                    ));
+                }
             };
 
             Ok(IndexDefinition::FullText(FullTextIndexConfig {

@@ -15,7 +15,7 @@ from typing import (
 )
 from weakref import WeakValueDictionary
 
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 
 from .base import UniEdge, UniNode, _resolve_type_hints
 from .exceptions import (
@@ -39,10 +39,13 @@ from .hooks import (
 )
 from .query import (
     QueryBuilder,
-    _edge_pattern,
     _row_to_node_dict,
+    _unhydratable,
     _validate_property,
-    _warn_unhydratable,
+    check_relationship_names,
+    eager_relationship_names,
+    hydrate_relationship_rows,
+    relationship_query,
 )
 from .schema import SchemaGenerator
 from .types import db_to_python_value, python_to_db_value
@@ -365,7 +368,8 @@ class UniSession:
             **kwargs: Property equality filters.
 
         Returns:
-            The model instance or None if not found.
+            The model instance or None if not found. Relationships declared
+            ``eager=True`` are loaded on it (one level).
         """
         # Check identity map first
         if vid is not None:
@@ -400,7 +404,12 @@ class UniSession:
         node_data = _row_to_node_dict(results[0].to_dict())
         if node_data is None:
             return None
-        return self._result_to_model(node_data, model)
+        instance = self._result_to_model(node_data, model)
+        if instance is not None:
+            eager = eager_relationship_names(model, [])
+            if eager:
+                self._eager_load_relationships([instance], eager)
+        return instance
 
     def refresh(self, entity: UniNode) -> None:
         """Refresh an entity's properties from the database."""
@@ -916,9 +925,8 @@ class UniSession:
 
         try:
             instance = model.from_properties(data, vid=vid, session=self)
-        except ValidationError as exc:
-            _warn_unhydratable(model, vid, exc)
-            return None
+        except PydanticValidationError as exc:
+            raise _unhydratable(model, vid, exc) from exc
 
         # Add to identity map if we have a vid
         if vid is not None:
@@ -936,105 +944,87 @@ class UniSession:
         self,
         entity: UniNode,
         descriptor: RelationshipDescriptor[Any],
-    ) -> list[UniNode] | UniNode | None:
-        """Load a relationship for an entity."""
+    ) -> list[Any] | Any | None:
+        """Load a relationship for an entity.
+
+        Returns target model instances, or ``(node, edge)`` pairs when the
+        relationship declares an ``edge_model``.
+
+        Raises:
+            NotRegisteredError: the relationship's target model is not
+                registered with this session.
+        """
         if not entity.is_persisted:
             raise NotPersisted(entity)
 
         config = descriptor.config
-        label = entity.__class__.__label__
-        pattern = _edge_pattern(config.edge_type, config.direction)
-
-        cypher = (
-            f"MATCH (a:{label}){pattern}(b) WHERE id(a) = $vid "
-            f"RETURN properties(b) AS _props, id(b) AS _vid, labels(b) AS _labels"
-        )
-        results = self._db_session.query(cypher, {"vid": entity._vid})
-
-        nodes = []
-        for raw_row in results:
-            row = raw_row.to_dict()
-            node_data = _row_to_node_dict(row)
-            if node_data is None:
-                continue
-            # Try to find the model for this node
-            node_label = node_data.get("_label")
-            if node_label and node_label in self._schema_gen._node_models:
-                model = self._schema_gen._node_models[node_label]
-                instance = self._result_to_model(node_data, model)
-                if instance is not None:
-                    nodes.append(instance)
+        owner = type(entity)
+        cypher = relationship_query(owner.__label__, config, batch=False)
+        rows = [
+            r.to_dict() for r in self._db_session.query(cypher, {"vid": entity._vid})
+        ]
+        related = hydrate_relationship_rows(
+            self, owner, descriptor.field_name, config, rows
+        ).get(entity._vid, [])  # type: ignore[arg-type]
 
         if not descriptor.is_list:
-            return nodes[0] if nodes else None
-        return nodes
+            return related[0] if related else None
+        return related
 
     def _eager_load_relationships(
         self,
         entities: list[NodeT],
         relationships: list[str],
     ) -> None:
-        """Eager load relationships for a list of entities."""
+        """Eager load relationships for a list of entities of one class.
+
+        Raises:
+            RelationshipError: a name is not a relationship of the class.
+            NotRegisteredError: a relationship's target model is not
+                registered with this session.
+        """
         if not entities:
             return
 
         model = type(entities[0])
+        check_relationship_names(model, relationships)
         rel_configs = model.get_relationship_fields()
+        vids = [e._vid for e in entities if e._vid is not None]
 
         for rel_name in relationships:
-            if rel_name not in rel_configs:
-                continue
-
             config = rel_configs[rel_name]
-            label = model.__label__
-            vids = [e._vid for e in entities if e._vid is not None]
-
-            if not vids:
-                continue
-
-            pattern = _edge_pattern(config.edge_type, config.direction)
-            cypher = (
-                f"MATCH (a:{label}){pattern}(b) WHERE id(a) IN $vids "
-                f"RETURN id(a) as src_vid, properties(b) AS _props, id(b) AS _vid, labels(b) AS _labels"
-            )
-            results = self._db_session.query(cypher, {"vids": vids})
-
-            # Hydrate, exactly as the lazy path does.
-            #
-            # These rows used to be cached as raw result dicts.
-            # `RelationshipDescriptor.__get__` returns the cache verbatim, so
-            # eager loading handed back `list[dict]` where lazy loading hands
-            # back `list[Model]` -- `user.posts[0].title` raised where the same
-            # access worked without `.eager_load()`.
-            descriptor = getattr(model, rel_name, None)
-            is_list = getattr(descriptor, "is_list", True)
-
             by_source: dict[int, list[Any]] = {}
-            for raw_row in results:
-                row = raw_row.to_dict()
-                src_vid = row["src_vid"]
-                node_data = _row_to_node_dict(row)
-                if node_data is None:
-                    continue
-                node_label = node_data.get("_label")
-                if not node_label or node_label not in self._schema_gen._node_models:
-                    continue
-                target_model = self._schema_gen._node_models[node_label]
-                instance = self._result_to_model(node_data, target_model)
-                if instance is None:
-                    continue
-                by_source.setdefault(src_vid, []).append(instance)
-
-            # Every entity gets a cache entry, including the ones with nothing
-            # attached. Leaving those unset sends the descriptor down the lazy
-            # path on first access -- which on an async session raises, telling
-            # the caller to use the `eager_load()` they already used.
-            cache_attr = f"_rel_cache_{rel_name}"
-            for entity in entities:
-                related = (
-                    by_source.get(entity._vid, []) if entity._vid is not None else []
+            if vids:
+                cypher = relationship_query(model.__label__, config, batch=True)
+                rows = [
+                    r.to_dict() for r in self._db_session.query(cypher, {"vids": vids})
+                ]
+                # Hydrated exactly as the lazy path does.
+                by_source = hydrate_relationship_rows(
+                    self, model, rel_name, config, rows
                 )
-                if is_list:
-                    setattr(entity, cache_attr, related)
-                else:
-                    setattr(entity, cache_attr, related[0] if related else None)
+            _cache_related(model, rel_name, entities, by_source)
+
+
+def _cache_related(
+    model: type[Any],
+    rel_name: str,
+    entities: list[Any],
+    by_source: dict[int, list[Any]],
+) -> None:
+    """Cache loaded relationship results on every entity.
+
+    Every entity gets a cache entry, including the ones with nothing attached.
+    Leaving those unset sends the descriptor down the lazy path on first
+    access -- which on an async session raises, telling the caller to use the
+    ``eager_load()`` they already used.
+    """
+    descriptor = getattr(model, rel_name, None)
+    is_list = getattr(descriptor, "is_list", True)
+    cache_attr = f"_rel_cache_{rel_name}"
+    for entity in entities:
+        related = by_source.get(entity._vid, []) if entity._vid is not None else []
+        if is_list:
+            setattr(entity, cache_attr, related)
+        else:
+            setattr(entity, cache_attr, related[0] if related else None)

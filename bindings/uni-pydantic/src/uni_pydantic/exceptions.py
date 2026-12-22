@@ -33,7 +33,23 @@ class TypeMappingError(SchemaError):
 
 
 class ValidationError(UniPydanticError):
-    """Validation error for model instances."""
+    """A stored row does not satisfy the model it is loaded as.
+
+    Raised while hydrating query, ``get`` and relationship results. The
+    pydantic error is chained as ``__cause__``; ``label`` and ``vid`` name the
+    offending row so it can be found and fixed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: type | None = None,
+        vid: int | None = None,
+    ) -> None:
+        self.model = model
+        self.vid = vid
+        super().__init__(message)
 
 
 class SessionError(UniPydanticError):
@@ -41,13 +57,23 @@ class SessionError(UniPydanticError):
 
 
 class NotRegisteredError(SessionError):
-    """Model type not registered with session."""
+    """Model type not registered with session.
 
-    def __init__(self, model: type[UniNode] | type[UniEdge]) -> None:
+    Raised when a relationship is loaded whose target model was never passed
+    to ``session.register(...)`` (or whose annotation names no registered
+    model). ``model`` is the class, or the target's name when only a name is
+    known.
+    """
+
+    def __init__(
+        self, model: type[UniNode] | type[UniEdge] | str, detail: str = ""
+    ) -> None:
         self.model = model
+        name = model if isinstance(model, str) else model.__name__
+        suffix = f" ({detail})" if detail else ""
         super().__init__(
-            f"Model {model.__name__!r} is not registered with this session. "
-            f"Call session.register({model.__name__}) first."
+            f"Model {name!r} is not registered with this session{suffix}. "
+            f"Call session.register({name}) first."
         )
 
 
@@ -61,8 +87,8 @@ class NotPersisted(SessionError):
         )
 
 
-class NotTrackedError(SessionError):
-    """Entity is not tracked by this session."""
+class _NotTrackedError(SessionError):
+    """Deprecated: never raised. Accessing the name warns; removed next release."""
 
 
 class TransactionError(SessionError):
@@ -103,3 +129,21 @@ class CypherInjectionError(QueryError):
         self.name = name
         msg = reason or f"Invalid property name {name!r}: possible Cypher injection"
         super().__init__(msg)
+
+
+def _deprecated_not_tracked(stacklevel: int) -> type[SessionError]:
+    import warnings
+
+    warnings.warn(
+        "uni_pydantic.NotTrackedError is deprecated: no operation raises it. "
+        "Remove references to it; it will be removed in the next release.",
+        DeprecationWarning,
+        stacklevel=stacklevel + 1,
+    )
+    return _NotTrackedError
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NotTrackedError":
+        return _deprecated_not_tracked(2)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

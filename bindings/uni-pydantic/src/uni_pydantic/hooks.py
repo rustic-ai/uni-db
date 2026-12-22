@@ -25,6 +25,17 @@ _AFTER_DELETE = "_uni_after_delete"
 _BEFORE_LOAD = "_uni_before_load"
 _AFTER_LOAD = "_uni_after_load"
 
+_ALL_HOOKS = (
+    _BEFORE_CREATE,
+    _AFTER_CREATE,
+    _BEFORE_UPDATE,
+    _AFTER_UPDATE,
+    _BEFORE_DELETE,
+    _AFTER_DELETE,
+    _BEFORE_LOAD,
+    _AFTER_LOAD,
+)
+
 
 def _mark_hook(attr: str) -> Callable[[F], F]:
     """Create a decorator that marks a method as a lifecycle hook."""
@@ -153,7 +164,9 @@ def before_load(func: F) -> F:
     Mark a method to be called before the entity is loaded from the database.
 
     This is a class method that receives the raw property dictionary.
-    Can be used to transform data before model instantiation.
+    Can be used to transform data before model instantiation. The hook must
+    be a ``classmethod`` (in either decorator order); a plain method is
+    refused at class definition with ``SchemaError``.
 
     Example:
         >>> class Person(UniNode):
@@ -208,11 +221,13 @@ def get_hooks(
         if raw is None:
             continue
 
-        # Unwrap classmethod/staticmethod descriptors to check for hook marker
+        # The marker sits on the function when the hook decorator is applied
+        # first (``@classmethod`` outermost) and on the classmethod /
+        # staticmethod object when it is applied last; accept either order.
         unwrapped = raw
         if isinstance(raw, (classmethod, staticmethod)):
             unwrapped = raw.__func__
-        if getattr(unwrapped, hook_type, False):
+        if getattr(unwrapped, hook_type, False) or getattr(raw, hook_type, False):
             hooks.append(raw)
     return hooks
 
