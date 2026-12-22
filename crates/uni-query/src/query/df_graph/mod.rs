@@ -973,7 +973,7 @@ impl GraphExecutionContext {
         let am = self.adjacency_manager();
         let mut out = std::collections::HashSet::new();
         for &edge_type in edge_type_ids {
-            am.collect_source_vids(edge_type, direction, pinned, &mut out);
+            am.collect_source_vids(edge_type, direction, pinned, &mut out, &*self.csr_leases);
         }
         // `neighbors_for_vid` overlays the transaction L0 on top.
         if let Some(tx_l0) = &self.l0_context.transaction_l0 {
@@ -1218,7 +1218,11 @@ impl GraphExecutionContext {
     ) -> Vec<(Vid, Eid)> {
         // Main CSR + overlay (dual-write), filtered to what this view sees
         // when it is pinned — a time-travel snapshot or a transaction.
-        let mut neighbors = self.storage.neighbors(vid, edge_type, direction);
+        // The query's own leases go with the read: debug builds check that
+        // one of them covers the CSR read.
+        let mut neighbors = self
+            .storage
+            .neighbors(vid, edge_type, direction, &*self.csr_leases);
 
         // Overlay the transaction's own writes (they bypass Writer/AM), which
         // it always sees whatever its pin.

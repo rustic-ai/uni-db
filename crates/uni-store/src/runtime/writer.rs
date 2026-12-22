@@ -4183,8 +4183,9 @@ impl Writer {
 
     /// Prepare a vertex for upsert by merging CRDT properties with existing values.
     ///
-    /// When `label` is provided, uses it directly to look up property metadata.
-    /// Otherwise falls back to discovering the label from L0 buffers and storage.
+    /// A property is merged when any of the vertex's `labels` declares it a
+    /// CRDT; with no `labels` given, they are discovered from the L0 buffers
+    /// and storage.
     ///
     /// # Errors
     ///
@@ -4193,7 +4194,7 @@ impl Writer {
         &self,
         vid: Vid,
         properties: &mut Properties,
-        label: Option<&str>,
+        labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let Some(pm) = &self.property_manager else {
@@ -4202,32 +4203,22 @@ impl Writer {
 
         let schema = self.schema_manager.schema();
 
-        // Resolve label: use provided label or discover from L0/storage
-        let discovered_labels;
-        let label_name = if let Some(l) = label {
-            Some(l)
+        let discovered;
+        let labels = if labels.is_empty() {
+            discovered = self
+                .get_vertex_labels(vid, tx_l0)
+                .await?
+                .unwrap_or_default();
+            discovered.as_slice()
         } else {
-            discovered_labels = self.get_vertex_labels(vid, tx_l0).await?;
-            discovered_labels
-                .as_ref()
-                .and_then(|l| l.first().map(|s| s.as_str()))
+            labels
         };
 
-        let Some(label_str) = label_name else {
-            return Ok(());
-        };
-        let Some(props_meta) = schema.properties.get(label_str) else {
-            return Ok(());
-        };
-
-        // Identify CRDT properties in the insert data
+        // A CRDT declared on any label of the vertex merges; checking only
+        // the first label overwrote one declared on another.
         let crdt_keys: Vec<String> = properties
             .keys()
-            .filter(|key| {
-                props_meta.get(*key).is_some_and(|meta| {
-                    matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                })
-            })
+            .filter(|key| Self::is_declared_crdt(&schema, labels, key))
             .cloned()
             .collect();
 
@@ -4250,6 +4241,23 @@ impl Writer {
         }
 
         Ok(())
+    }
+
+    /// Whether any of `labels` declares `key` as a CRDT property.
+    fn is_declared_crdt(
+        schema: &uni_common::core::schema::Schema,
+        labels: &[String],
+        key: &str,
+    ) -> bool {
+        labels.iter().any(|label| {
+            schema
+                .properties
+                .get(label.as_str())
+                .and_then(|props| props.get(key))
+                .is_some_and(|meta| {
+                    matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
+                })
+        })
     }
 
     async fn prepare_edge_upsert(
@@ -4425,13 +4433,8 @@ impl Writer {
         }
         self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
             .await?;
-        self.prepare_vertex_upsert(
-            vid,
-            &mut properties,
-            labels.first().map(|s| s.as_str()),
-            tx_l0,
-        )
-        .await?;
+        self.prepare_vertex_upsert(vid, &mut properties, labels, tx_l0)
+            .await?;
 
         // An update keeps the vertex's creation stamp: a flushed vertex's comes
         // from storage, since no buffer holds it.
@@ -4780,60 +4783,58 @@ impl Writer {
             self.validate_vertex_batch_constraints(&vids, &properties_batch, label, tx_l0)
                 .await?;
 
-            // Batch prepare (CRDT merging if needed)
-            // Check schema once: skip entirely if no CRDT properties for this label.
-            // For new vertices (freshly allocated VIDs), there are no existing CRDT
-            // values to merge, so the per-vertex lookup is unnecessary in that case.
-            let has_crdt_fields = {
+            // Batch prepare (CRDT merging if needed): every CRDT property any of
+            // the labels declares, read through the first label declaring it.
+            // For new vertices (freshly allocated VIDs) there are no existing
+            // CRDT values to merge, and the lookup finds none.
+            //
+            // The reader has to be the CRDT-aware batched one. The generic
+            // `get_batch_vertex_props_for_label` lets an L0 overlay win a key
+            // outright where the singular reader merges it with storage, so on
+            // a partial overlay it answers with storage's replica dropped —
+            // and merging the incoming value against *that* writes a counter
+            // that has gone backwards. Pinned by
+            // `bugs::issue_220_crdt_reader_equivalence` (#220 site 4).
+            // Variant enforcement (G3) ran above, with the declared-form
+            // rewrite, on every row (`put_in_declared_form`).
+            let crdt_keys_by_label: Vec<(String, Vec<String>)> = {
                 let schema = self.schema_manager.schema();
-                schema
-                    .properties
-                    .get(label.as_str())
-                    .is_some_and(|props_meta| {
-                        props_meta.values().any(|meta| {
-                            matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                        })
+                let mut seen: HashSet<String> = HashSet::new();
+                labels
+                    .iter()
+                    .filter_map(|label| {
+                        let keys: Vec<String> = schema
+                            .properties
+                            .get(label.as_str())
+                            .map(|props_meta| {
+                                props_meta
+                                    .iter()
+                                    .filter(|(key, meta)| {
+                                        matches!(
+                                            meta.r#type,
+                                            uni_common::core::schema::DataType::Crdt(_)
+                                        ) && !seen.contains(key.as_str())
+                                    })
+                                    .map(|(key, _)| key.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        seen.extend(keys.iter().cloned());
+                        (!keys.is_empty()).then(|| (label.clone(), keys))
                     })
+                    .collect()
             };
 
-            if has_crdt_fields {
-                // Variant enforcement (G3) ran above, with the declared-form
-                // rewrite, on every row (`put_in_declared_form`).
-
-                // Batch fetch existing CRDT values: collect VIDs that need merging,
-                // then query once via PropertyManager instead of per-vertex lookups.
-                //
-                // The reader has to be the CRDT-aware batched one. The generic
-                // `get_batch_vertex_props_for_label` lets an L0 overlay win a key
-                // outright where the singular reader merges it with storage, so on
-                // a partial overlay it answers with storage's replica dropped —
-                // and merging the incoming value against *that* writes a counter
-                // that has gone backwards. Pinned by
-                // `bugs::issue_220_crdt_reader_equivalence` (#220 site 4).
-                let schema = self.schema_manager.schema();
-                let crdt_keys: Vec<String> = schema
-                    .properties
-                    .get(label.as_str())
-                    .map(|props_meta| {
-                        props_meta
-                            .iter()
-                            .filter(|(_, meta)| {
-                                matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                            })
-                            .map(|(key, _)| key.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if let Some(pm) = &self.property_manager
-                    && !crdt_keys.is_empty()
-                {
-                    let ctx = self.get_query_context(tx_l0).await;
+            if let Some(pm) = &self.property_manager
+                && !crdt_keys_by_label.is_empty()
+            {
+                let ctx = self.get_query_context(tx_l0).await;
+                for (label, crdt_keys) in &crdt_keys_by_label {
                     let existing_by_vid = pm
-                        .get_batch_vertex_crdt_props(&vids, label, &crdt_keys, ctx.as_ref())
+                        .get_batch_vertex_crdt_props(&vids, label, crdt_keys, ctx.as_ref())
                         .await?;
                     for (vid, props) in vids.iter().zip(&mut properties_batch) {
-                        for key in &crdt_keys {
+                        for key in crdt_keys {
                             if props.contains_key(key) {
                                 // Absent means the same thing the singular
                                 // reader's null did: nothing to merge against.
@@ -5370,7 +5371,7 @@ impl Writer {
             return Ok(None);
         }
         // Held across the read below, so the CSR is not evicted in between.
-        let _lease = match self.adjacency_manager.lease(edge_type, Direction::Outgoing) {
+        let lease = match self.adjacency_manager.lease(edge_type, Direction::Outgoing) {
             Some(lease) => lease,
             None => {
                 let reads = l0
@@ -5392,9 +5393,9 @@ impl Writer {
                     .await?
             }
         };
-        let neighbors = self
-            .adjacency_manager
-            .get_neighbors(src, edge_type, Direction::Outgoing);
+        let neighbors =
+            self.adjacency_manager
+                .get_neighbors(src, edge_type, Direction::Outgoing, &lease);
         let mut guard = l0.write();
         let memo = &mut guard.edge_identity_memo;
         let (identities, scanned) = (memo.identities.len(), memo.scanned.len());
@@ -8370,12 +8371,10 @@ impl Writer {
         // drive `l1_runs` past the hard limit, and the next write — a
         // transaction's first `SET` — stalled until compaction caught up:
         // ~10 s for a 250 ms statement (`bugs::issue_311_tx_index_rekey`).
+        // Reaching `compaction.max_l1_runs` starts a compaction pass now,
+        // not at the background task's next tick.
         if old_l0_arc.read().holds_flushable_data() {
-            let mut status = uni_common::sync::acquire_mutex(
-                &shared.storage.compaction_status,
-                "compaction_status",
-            )?;
-            status.l1_runs += 1;
+            shared.storage.note_flush_generation()?;
         }
 
         // Q. Trigger CSR compaction if enough frozen segments have accumulated.

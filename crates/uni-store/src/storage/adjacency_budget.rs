@@ -335,10 +335,13 @@ impl SlotTable {
     }
 
     /// Whether `key` has a slot that a reader holds a lease on.
-    pub(crate) fn is_leased(&self, key: CsrKey) -> bool {
+    /// The identity of the slot for `key`, if one is installed. A slot
+    /// keeps it while any lease is held on it (its lease counter survives a
+    /// replacement of the CSR, and a leased slot is never removed).
+    pub(crate) fn slot_id(&self, key: CsrKey) -> Option<CsrSlotId> {
         self.map
             .get(&key)
-            .is_some_and(|slot| slot.leases.load(Ordering::Acquire) > 0)
+            .map(|slot| CsrSlotId(Arc::as_ptr(&slot.leases) as usize))
     }
 
     /// Removes the slot for `key` when no lease is held on it.
@@ -410,6 +413,14 @@ pub struct CsrLease {
     budget: Arc<AdjacencyBudget>,
 }
 
+impl CsrLease {
+    /// The slot this lease is on.
+    #[must_use]
+    pub fn slot_id(&self) -> CsrSlotId {
+        CsrSlotId(Arc::as_ptr(&self.leases) as usize)
+    }
+}
+
 impl Drop for CsrLease {
     fn drop(&mut self) {
         if self.leases.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -459,5 +470,71 @@ impl CsrLeaseSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.leases.is_empty()
+    }
+}
+
+/// Identity of one cached CSR slot, for checking that a reader leases what it
+/// reads. Opaque; compared only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CsrSlotId(usize);
+
+/// Holds [`CsrLease`]s, and is shown with every read of a Main CSR.
+///
+/// A neighbor read takes the reader's leases (`AdjacencyManager::get_neighbors`
+/// and the other strict reads, `StorageManager::neighbors`), and debug builds
+/// assert that one of them is on the slot the read uses: holding a lease on a
+/// key is not enough, it has to be the reader's own, or another query's lease
+/// could hide a reader that never warmed and lose its edges to an eviction.
+/// Release builds never call [`Self::holds`]; the argument is a reference.
+pub trait CsrLeaseHolder: Send + Sync {
+    /// Whether one of the held leases is on `slot`.
+    fn holds(&self, slot: CsrSlotId) -> bool;
+}
+
+/// No lease: for an adjacency manager built with `AdjacencyManager::new`,
+/// whose reads need none. A manager a `StorageManager` builds asserts on it
+/// in debug builds, like any reader that does not lease what it reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCsrLease;
+
+impl CsrLeaseHolder for NoCsrLease {
+    fn holds(&self, _slot: CsrSlotId) -> bool {
+        false
+    }
+}
+
+impl CsrLeaseHolder for CsrLease {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.slot_id() == slot
+    }
+}
+
+impl CsrLeaseHolder for CsrLeaseSet {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.leases.iter().any(|lease| lease.holds(slot))
+    }
+}
+
+impl CsrLeaseHolder for [CsrLease] {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.iter().any(|lease| lease.holds(slot))
+    }
+}
+
+impl CsrLeaseHolder for Vec<CsrLease> {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.as_slice().holds(slot)
+    }
+}
+
+impl<K: Send + Sync, S: Send + Sync> CsrLeaseHolder for std::collections::HashMap<K, CsrLease, S> {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.values().any(|lease| lease.holds(slot))
+    }
+}
+
+impl<T: CsrLeaseHolder + ?Sized> CsrLeaseHolder for parking_lot::Mutex<T> {
+    fn holds(&self, slot: CsrSlotId) -> bool {
+        self.lock().holds(slot)
     }
 }

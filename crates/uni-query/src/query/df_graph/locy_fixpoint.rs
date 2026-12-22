@@ -5038,9 +5038,9 @@ async fn precompute_neighbor_feature_maps(
         // The leases are held until the walk below is done, so no CSR it reads
         // is evicted under it.
         let edge_ver = storage.get_edge_version_by_id(edge_type_id);
-        let mut _csr_leases = Vec::new();
+        let mut csr_leases = Vec::new();
         for dir in direction.store_directions() {
-            _csr_leases.push(
+            csr_leases.push(
                 storage
                     .warm_adjacency(edge_type_id, *dir, edge_ver)
                     .await
@@ -5092,6 +5092,7 @@ async fn precompute_neighbor_feature_maps(
                             uni_common::core::id::Vid::from(subject_vid),
                             edge_type_id,
                             *dir,
+                            &csr_leases,
                         )
                         .into_iter()
                         .map(|(neighbor_vid, _eid)| neighbor_vid),

@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! A writable primary open registers in the `UidIndex` every stored vertex
+//! the index lacks, once.
+//!
+//! The bulk writer used not to register its rows in the label's `UidIndex`.
+//! Fork promote finds a primary vertex by its content UID through that index
+//! (`batch_resolve_primary_vids`), and a bulk-loaded row is not in L0 for its
+//! content-scan fallback to find, so promote took every such vertex for absent
+//! and inserted a duplicate. The bulk writer registers its rows now, but a
+//! store loaded before that still lacks them.
+//!
+//! The pre-fix store is reproduced exactly: a bulk load whose label had no
+//! `UidIndex` dataset before it, after which the dataset is removed together
+//! with its entry in the latest manifest, and the manifest's writer features
+//! are those of a binary without the fix.
+//!
+//! Run with:
+//!   cargo nextest run -p uni-db --test integration -E 'test(uid_index_backfill_at_open)'
+
+// Rust guideline compliant
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use uni_db::api::fork_diff::PromotePattern;
+use uni_db::{DataType, Uni, UniConfig, Value};
+
+fn config() -> UniConfig {
+    UniConfig {
+        disable_fork_sweeper: true,
+        ..Default::default()
+    }
+}
+
+async fn open(path: &Path) -> Result<Uni> {
+    Ok(Uni::open(path.to_str().context("utf-8 path")?)
+        .config(config())
+        .build()
+        .await?)
+}
+
+fn doc(title: &str) -> HashMap<String, Value> {
+    HashMap::from([("title".to_string(), Value::String(title.to_string()))])
+}
+
+/// The directory named `name` under `root`, searched depth-first.
+fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+            if let Some(found) = find_dir(&path, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The latest manifest's path and body.
+fn latest_manifest(path: &Path) -> Result<(PathBuf, serde_json::Value)> {
+    let catalog = find_dir(path, "manifests")
+        .ok_or_else(|| anyhow!("no manifests"))?
+        .parent()
+        .ok_or_else(|| anyhow!("manifests has no parent"))?
+        .to_path_buf();
+    let latest = std::fs::read_to_string(catalog.join("latest"))?;
+    let manifest_path = catalog
+        .join("manifests")
+        .join(format!("{}.json", latest.trim()));
+    let body = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
+    Ok((manifest_path, body))
+}
+
+/// Whether the latest manifest records the bulk writer's UID registration.
+fn latest_manifest_registers_bulk_uids(path: &Path) -> Result<bool> {
+    Ok(latest_manifest(path)?
+        .1
+        .get("writer_features")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("bulk_uid_index"))))
+}
+
+/// Turns the store at `path` into one the pre-fix binary would have left:
+/// no `Doc` UID index, and a latest manifest without the fix's writer
+/// feature or a read-cut entry for the index.
+fn strip_to_pre_fix(path: &Path) -> Result<()> {
+    let uid_root = find_dir(path, "uni_id_to_vid").ok_or_else(|| anyhow!("no UID indexes"))?;
+    let doc_index = uid_root.join("Doc");
+    anyhow::ensure!(doc_index.is_dir(), "premise: the bulk load registered Doc");
+    std::fs::remove_dir_all(&doc_index)?;
+
+    let (manifest_path, mut manifest) = latest_manifest(path)?;
+    if let Some(tables) = manifest
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        tables.retain(|name, _| !name.contains("uni_id_to_vid/Doc"));
+    }
+    if let Some(features) = manifest
+        .get_mut("writer_features")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        features.retain(|f| f.as_str() != Some("bulk_uid_index"));
+    }
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    Ok(())
+}
+
+/// A fork of a pre-fix bulk-loaded store links a new vertex to a loaded one;
+/// promote inserts only the new vertex, also after a second reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uid_index_backfill_at_open_keeps_promote_from_duplicating() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let db = open(dir.path()).await?;
+        db.schema()
+            .label("Doc")
+            .property("title", DataType::String)
+            .edge_type("CITES", &["Doc"], &["Doc"])
+            .apply()
+            .await?;
+        let tx = db.session().tx().await?;
+        let mut bulk = tx.bulk_writer().build()?;
+        bulk.insert_vertices("Doc", vec![doc("a"), doc("c")])
+            .await?;
+        bulk.commit().await?;
+        tx.commit().await?;
+        db.flush().await?;
+        db.shutdown().await?;
+    }
+    strip_to_pre_fix(dir.path())?;
+    assert!(!latest_manifest_registers_bulk_uids(dir.path())?, "premise");
+
+    for round in 0..2 {
+        let db = open(dir.path()).await?;
+        assert!(
+            latest_manifest_registers_bulk_uids(dir.path())?,
+            "round {round}: the open records the registration, so later opens skip it"
+        );
+        let fork_name = format!("f{round}");
+        {
+            let fork = db.session().fork(&fork_name).await?;
+            let tx = fork.tx().await?;
+            tx.execute(&format!(
+                "MATCH (a:Doc {{title: 'a'}}) CREATE (a)-[:CITES]->(:Doc {{title: 'b{round}'}})"
+            ))
+            .await?;
+            tx.commit().await?;
+        }
+        let report = db
+            .promote_from_fork(
+                &fork_name,
+                &[
+                    PromotePattern::label("Doc"),
+                    PromotePattern::edge_type("CITES"),
+                ],
+            )
+            .await?;
+        assert_eq!(
+            report.vertices_inserted, 1,
+            "round {round}: promote inserted a copy of a bulk-loaded vertex"
+        );
+        assert_eq!(report.edges_inserted, 1, "round {round}");
+        let titles = db
+            .session()
+            .query("MATCH (d:Doc) RETURN d.title AS t ORDER BY t")
+            .await?;
+        let titles: Vec<String> = titles
+            .rows()
+            .iter()
+            .map(|r| r.get::<String>("t"))
+            .collect::<std::result::Result<_, _>>()?;
+        let mut want = vec!["a".to_string(), "c".to_string()];
+        want.extend((0..=round).map(|r| format!("b{r}")));
+        want.sort();
+        assert_eq!(titles, want, "round {round}");
+        db.shutdown().await?;
+    }
+    Ok(())
+}

@@ -116,6 +116,7 @@ async fn test_transaction_edge_versions_preserved_in_adjacency() -> Result<()> {
             edge_type_id,
             Direction::Outgoing,
             version_after_first,
+            &_lease,
         );
 
         // Should see at most the first edge at this version
@@ -134,6 +135,7 @@ async fn test_transaction_edge_versions_preserved_in_adjacency() -> Result<()> {
         edge_type_id,
         Direction::Outgoing,
         version_after_second,
+        &_lease,
     );
     assert_eq!(
         neighbors_at_v2.len(),
@@ -144,7 +146,7 @@ async fn test_transaction_edge_versions_preserved_in_adjacency() -> Result<()> {
     );
 
     // Query without version filter - should see all edges
-    let neighbors_all = am.get_neighbors(vid_src, edge_type_id, Direction::Outgoing);
+    let neighbors_all = am.get_neighbors(vid_src, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(
         neighbors_all.len(),
         2,
@@ -267,6 +269,7 @@ async fn test_multiple_transactions_preserve_edge_versions() -> Result<()> {
         edge_type_id,
         Direction::Outgoing,
         version_after_tx1,
+        &_lease,
     );
     assert!(
         !neighbors_v1.is_empty(),
@@ -281,6 +284,7 @@ async fn test_multiple_transactions_preserve_edge_versions() -> Result<()> {
         edge_type_id,
         Direction::Outgoing,
         version_after_tx2,
+        &_lease,
     );
     assert!(
         neighbors_v2.len() >= 2,
@@ -290,7 +294,7 @@ async fn test_multiple_transactions_preserve_edge_versions() -> Result<()> {
     );
 
     // Query without version filter - should see all three edges
-    let neighbors_all = am.get_neighbors(vid_src, edge_type_id, Direction::Outgoing);
+    let neighbors_all = am.get_neighbors(vid_src, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(
         neighbors_all.len(),
         3,

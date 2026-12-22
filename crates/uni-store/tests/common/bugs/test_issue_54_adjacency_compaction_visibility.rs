@@ -77,7 +77,7 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
         .await?;
 
     // Verify edges are readable before compaction
-    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(
         neighbors_before.len(),
         1,
@@ -86,6 +86,10 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
 
     // Setup concurrent reader that runs during compaction
     let am_clone = am.clone();
+    // The reader task leases the CSR it reads itself.
+    let reader_lease = am
+        .lease(edge_type_id, Direction::Outgoing)
+        .expect("warmed above");
     let barrier = Arc::new(Barrier::new(2));
     let barrier_clone = barrier.clone();
 
@@ -95,7 +99,8 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
 
         // Read continuously during compaction (should never see zero edges)
         for _ in 0..100 {
-            let neighbors = am_clone.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+            let neighbors =
+                am_clone.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &reader_lease);
             assert!(
                 !neighbors.is_empty(),
                 "Visibility gap detected: zero edges during compaction"
@@ -116,7 +121,7 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
     compact_handle.await?;
 
     // Verify edges are still readable after compaction
-    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(neighbors_after.len(), 1, "Expected 1 edge after compaction");
 
     Ok(())
@@ -179,7 +184,7 @@ async fn test_rewarm_after_storage_compaction() -> Result<()> {
         .await?;
 
     // Verify data is readable before compaction
-    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease_1);
     assert_eq!(
         neighbors_before.len(),
         1,
@@ -201,7 +206,7 @@ async fn test_rewarm_after_storage_compaction() -> Result<()> {
         .await?;
 
     // Verify data is still readable after re-warm
-    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease_3);
     assert_eq!(
         neighbors_after.len(),
         1,
@@ -325,7 +330,7 @@ async fn test_frozen_segments_readable_until_csr_installed() -> Result<()> {
     );
 
     // Verify data is still accessible via Main CSR
-    let neighbors = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_out);
     assert_eq!(
         neighbors.len(),
         1,

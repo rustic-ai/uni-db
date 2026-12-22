@@ -1002,8 +1002,21 @@ pub enum EndpointConformance {
 /// records no longer hold (see [`SchemaManager::distrust_all_conformance`]).
 pub const WRITER_FEATURE_ENDPOINT_ENFORCEMENT: &str = "endpoint_enforcement";
 
+/// Writer feature: every vertex the bulk writer stores is registered in its
+/// label's UID index, as a flush registers the rows it writes.
+///
+/// A latest snapshot manifest without it may cover vertices an older binary
+/// bulk-loaded without registering them, which fork promote would take for
+/// absent and insert again. A writable primary open then registers every
+/// stored vertex the index lacks and publishes a manifest that carries the
+/// feature (`StorageManager::register_missing_uids`).
+pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
+
 /// The writer features this binary records on what it writes.
-pub const WRITER_FEATURES: &[&str] = &[WRITER_FEATURE_ENDPOINT_ENFORCEMENT];
+pub const WRITER_FEATURES: &[&str] = &[
+    WRITER_FEATURE_ENDPOINT_ENFORCEMENT,
+    WRITER_FEATURE_BULK_UID_INDEX,
+];
 
 /// The writer features this binary records, as owned strings.
 #[must_use]
@@ -1018,6 +1031,13 @@ pub fn writer_enforces_endpoints(features: &[String]) -> bool {
     features
         .iter()
         .any(|f| f == WRITER_FEATURE_ENDPOINT_ENFORCEMENT)
+}
+
+/// `true` when `features` (read from a snapshot manifest) says its writer
+/// registered every bulk-loaded vertex in its label's UID index.
+#[must_use]
+pub fn writer_registers_bulk_uids(features: &[String]) -> bool {
+    features.iter().any(|f| f == WRITER_FEATURE_BULK_UID_INDEX)
 }
 
 impl EndpointConformance {

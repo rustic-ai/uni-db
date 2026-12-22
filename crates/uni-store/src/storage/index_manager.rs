@@ -669,28 +669,13 @@ impl IndexManager {
         mut config: VectorIndexConfig,
         fill: Fill,
     ) -> Result<bool> {
-        // An ANN index is built over a fixed width; without one every build
-        // and every query would fail later, far from the declaration.
-        match index_build_dim(&self.schema_manager.schema(), &config) {
-            Some(dim) if dim > 0 => {}
-            Some(_) => {
-                return Err(anyhow!(
-                    "vector index '{}': {}.{} is declared VECTOR with no dimension; \
-                     declare it as VECTOR(N), for example VECTOR(384)",
-                    config.name,
-                    config.label,
-                    config.property
-                ));
-            }
-            None => {
-                return Err(anyhow!(
-                    "vector index '{}': {}.{} is not a declared VECTOR(N) property",
-                    config.name,
-                    config.label,
-                    config.property
-                ));
-            }
-        }
+        // Refused here as at the declaration (`check_index_declaration`): an
+        // ANN index is built over a fixed width with a metric that has an ANN
+        // backend; otherwise every build and every query would fail later.
+        check_index_declaration(
+            &self.schema_manager.schema(),
+            &IndexDefinition::Vector(config.clone()),
+        )?;
         let mut rewrote = false;
         let outcome = if let VectorIndexType::Muvera { inner, .. } = &config.index_type {
             // Register + backfill the derived FDE column (forced on a full rebuild).
@@ -1050,6 +1035,11 @@ impl IndexManager {
         mut config: ScalarIndexConfig,
         fill: Fill,
     ) -> Result<bool> {
+        // Test-only seam (no-op without `failpoints`): a build that fails
+        // after its declaration was published.
+        fail::fail_point!("index_manager::scalar-build", |_| Err(anyhow!(
+            "scalar index build failed (failpoint)"
+        )));
         // Recorded without the key its type now has: an upgrade, which
         // re-derives the key whatever is registered.
         let recorded_keyed = config.key.is_some();
@@ -1582,6 +1572,48 @@ impl IndexManager {
                 .all(|c| props.is_some_and(|p| p.contains_key(c)))
     }
 
+    /// Records each index of `names` that no build has completed `FAILED`,
+    /// after its build failed with `error` once the catalog already held it.
+    ///
+    /// For the declaration paths that publish the catalog and then build
+    /// (`SchemaBuilder::apply`, `uni.schema.createIndex`,
+    /// `uni.schema.createLabel`): left alone, the index would read `ONLINE`
+    /// with nothing built. An index a completed build recorded (it carries
+    /// `last_built_at`) keeps its status. A failure to record is logged, since
+    /// the build's error is the one the caller reports.
+    pub async fn record_failed_builds(
+        &self,
+        names: &[&str],
+        error: &(dyn std::fmt::Display + Send + Sync),
+    ) {
+        use uni_common::core::schema::IndexStatus;
+        let mut recorded = false;
+        for name in names {
+            let unbuilt = self
+                .schema_manager
+                .get_index(name)
+                .is_some_and(|idx| idx.metadata().last_built_at.is_none());
+            if !unbuilt {
+                continue;
+            }
+            match self
+                .schema_manager
+                .update_index_metadata(name, |meta| meta.status = IndexStatus::Failed)
+            {
+                Ok(()) => {
+                    recorded = true;
+                    tracing::warn!(index = %name, error = %error, "index build failed; recorded FAILED");
+                }
+                Err(e) => {
+                    tracing::warn!(index = %name, error = %e, "could not record the failed index build");
+                }
+            }
+        }
+        if recorded && let Err(e) = self.schema_manager.save().await {
+            tracing::warn!(error = %e, "could not save the FAILED index status");
+        }
+    }
+
     /// Upgrade every scalar index whose key needs a table rewrite (see
     /// `needs_key_upgrade`): re-derive the key over the label's
     /// flushed rows, build it, and restore the label's other indexes, which
@@ -1637,10 +1669,12 @@ impl IndexManager {
             config.name, label, config.properties
         );
 
-        let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
-        }
+        // An unknown label or an invalid analyzer is refused whether or not
+        // the label has rows yet, as at the declaration.
+        check_index_declaration(
+            &self.schema_manager.schema(),
+            &IndexDefinition::FullText(config.clone()),
+        )?;
 
         let columns: Vec<&str> = config.properties.iter().map(|s| s.as_str()).collect();
         let table = table_names::vertex_table_name(label);
@@ -1651,19 +1685,6 @@ impl IndexManager {
                     "Building physical FTS index '{}' on '{}'",
                     config.name, table
                 );
-                // Validate the tokenizer config up front so an invalid analyzer
-                // is surfaced as a hard error rather than being swallowed by the
-                // downgrade below.
-                if let Err(e) = crate::backend::fts_analyzer::to_inverted_params(
-                    &config.tokenizer,
-                    config.with_positions,
-                ) {
-                    return Err(anyhow!(
-                        "Invalid tokenizer/analyzer config for FTS index '{}': {}",
-                        config.name,
-                        e
-                    ));
-                }
                 if let Err(e) = backend
                     .create_fts_index(
                         &table,
@@ -2434,6 +2455,123 @@ pub fn resolve_vector_index_defaults(
         };
         config.default_refine_factor = default_refine_factor(&config.index_type, effective_dim);
     }
+}
+
+/// Refuses an index declaration its build would refuse for a reason the
+/// schema alone decides.
+///
+/// Every declaration path calls this on the schema the index is declared in,
+/// before that schema is published: `SchemaBuilder::apply`, the
+/// `uni.schema.createIndex` / `createLabel` procedures, and each
+/// `IndexManager::create_*` build. A refusal found only by the build, after
+/// the catalog had been published, left the batch's labels behind and the
+/// index recorded `ONLINE` with no artifact on disk.
+///
+/// Checks: the label is declared; a vector index is on a declared
+/// `VECTOR(N)` property with `N > 0`, its metric and algorithm have an ANN
+/// backend (an L1 index needs none: it is searched exactly), and its PQ
+/// sub-vectors divide the dimension; a full-text index's analyzer is valid.
+///
+/// # Errors
+///
+/// Names the index, what is wrong and what to declare instead.
+#[cfg(feature = "lance-backend")]
+pub fn check_index_declaration(
+    schema: &uni_common::core::schema::Schema,
+    def: &IndexDefinition,
+) -> Result<()> {
+    let label = def.label();
+    if !schema.labels.contains_key(label) {
+        return Err(anyhow!(
+            "index '{}': label '{}' is not declared; declare the label before its index",
+            def.name(),
+            label
+        ));
+    }
+    match def {
+        IndexDefinition::Vector(config) => check_vector_declaration(schema, config),
+        IndexDefinition::FullText(config) => crate::backend::fts_analyzer::to_inverted_params(
+            &config.tokenizer,
+            config.with_positions,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            anyhow!(
+                "Invalid tokenizer/analyzer config for FTS index '{}': {}",
+                config.name,
+                e
+            )
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The vector part of [`check_index_declaration`].
+#[cfg(feature = "lance-backend")]
+fn check_vector_declaration(
+    schema: &uni_common::core::schema::Schema,
+    config: &VectorIndexConfig,
+) -> Result<()> {
+    let dim = match index_build_dim(schema, config) {
+        Some(dim) if dim > 0 => dim,
+        Some(_) => {
+            return Err(anyhow!(
+                "vector index '{}': {}.{} is declared VECTOR with no dimension; \
+                 declare it as VECTOR(N), for example VECTOR(384)",
+                config.name,
+                config.label,
+                config.property
+            ));
+        }
+        None => {
+            return Err(anyhow!(
+                "vector index '{}': {}.{} is not a declared VECTOR(N) property; declare \
+                 the property as VECTOR(N) (or a list of VECTOR(N) for a multi-vector \
+                 index) before indexing it",
+                config.name,
+                config.label,
+                config.property
+            ));
+        }
+    };
+    // A MUVERA index builds its inner index over the derived FDE column with
+    // the dot metric; any other is built as declared. L1 has no ANN backend
+    // and is searched exactly, so it needs no physical index.
+    let (metric, index_type) = match &config.index_type {
+        VectorIndexType::Muvera { inner, .. } => (DistanceMetric::Dot, (**inner).clone()),
+        other => (config.metric.clone(), other.clone()),
+    };
+    if matches!(metric, DistanceMetric::L1) {
+        return Ok(());
+    }
+    to_backend_vector_params(metric, &index_type)
+        .map_err(|e| anyhow!("vector index '{}': {e}", config.name))?;
+    let pq_sub = match &config.index_type {
+        VectorIndexType::IvfPq {
+            num_sub_vectors, ..
+        }
+        | VectorIndexType::HnswPq {
+            num_sub_vectors, ..
+        } => Some(*num_sub_vectors as usize),
+        _ => None,
+    };
+    // Only the realistic misconfiguration (sub-vectors that don't divide a
+    // dimension at least as large) is refused. The degenerate `sub > dim`
+    // case (e.g. the default 16 on a dim-2 column) is left to Lance, which
+    // clamps or defers it, so an index can be declared on an empty table.
+    if let Some(sub) = pq_sub
+        && sub != 0
+        && dim >= sub
+        && dim % sub != 0
+    {
+        return Err(anyhow!(
+            "Vector index '{}': PQ num_sub_vectors ({}) must divide the embedding dimension ({})",
+            config.name,
+            sub,
+            dim
+        ));
+    }
+    Ok(())
 }
 
 /// Dimensionality the index is built over, from the schema's declared type.

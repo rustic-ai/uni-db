@@ -92,7 +92,7 @@ impl AlgoProcedure for ShortestPathProcedure {
                 );
             }
 
-            let traversal = DirectTraversal::new(&ctx.storage, edge_type_ids);
+            let traversal = DirectTraversal::new(&ctx.storage, edge_type_ids, &csr_leases);
 
             if let Some(path) = traversal.shortest_path(source_vid, target_vid, Direction::Outgoing)
             {

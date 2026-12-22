@@ -190,7 +190,8 @@ impl TraverseOperator {
         let mut dst_vids = Vec::new();
         let mut src_indices = Vec::new();
         for (idx, vid) in src_vids.iter().enumerate() {
-            for (dst, _eid) in self.adjacency.get_neighbors(vid, self.edge_type, self.direction) {
+            // `self.leases`: the CSR leases taken when the edge type was warmed
+            for (dst, _eid) in self.adjacency.get_neighbors(vid, self.edge_type, self.direction, &self.leases) {
                 dst_vids.push(dst);
                 src_indices.push(idx as u32);
             }
@@ -365,8 +366,11 @@ See [Adjacency Cache](../guides/performance-tuning.md#adjacency-cache).
 ### Neighbor Lookup
 
 ```rust
-// One vertex: Main CSR, merged with the L0 overlay and minus tombstones
-let neighbors: Vec<(Vid, Eid)> = adjacency.get_neighbors(vid, edge_type, Direction::Outgoing);
+// One vertex: Main CSR, merged with the L0 overlay and minus tombstones.
+// `lease` comes from warming the edge type; the read passes the reader's own
+// leases, and debug builds check that one covers the CSR read.
+let neighbors: Vec<(Vid, Eid)> =
+    adjacency.get_neighbors(vid, edge_type, Direction::Outgoing, &lease);
 ```
 
 A batch traversal calls this per source row and records which input row

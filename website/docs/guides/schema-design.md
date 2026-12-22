@@ -643,6 +643,18 @@ DDL `OPTIONS` also set the metric and tuning parameters (`metric`, `m`, `ef_cons
 
 Scalar indexes also work on `DATETIME`, `TIME`, `BTIC` and point properties, and on a key of a typed map (`ON (p.scores.recall)`); list, vector and JSON properties take their own index kinds. See [Indexing — Property Types](../concepts/indexing.md#property-types).
 
+### Declaring indexes with the schema builder or procedures
+
+`db.schema()...apply()`, `uni.schema.createIndex` and `uni.schema.createLabel`
+check each new index against the schema before anything is recorded: a vector
+index on a property that is not a declared `VECTOR(N)`, a vector metric or
+algorithm that has no ANN index, PQ `sub_vectors` that do not divide the
+dimension, or an invalid full-text analyzer refuses the whole call, and none of
+its labels, properties or indexes is declared. A build that fails after the
+declaration was recorded (an I/O error, for example) returns the error and
+leaves the index listed as `FAILED` (`uni.schema.indexes`, `get_label_info`);
+rebuild it with `db.indexes().rebuild(label)` once the cause is fixed.
+
 ### Index Selection Guidelines
 
 | Query Pattern | Index Type | Example |

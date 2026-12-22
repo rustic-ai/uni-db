@@ -10,7 +10,12 @@ pub struct CompactionConfig {
     /// Enable background compaction (default: true)
     pub enabled: bool,
 
-    /// Max uncompacted flush generations before triggering compaction (default: 8)
+    /// Max uncompacted flush generations before triggering compaction (default: 8).
+    ///
+    /// The flush that reaches it starts a pass at once rather than at the
+    /// next `check_interval` tick: the write throttle holds writes from
+    /// `throttle.soft_limit` generations on until a pass folds them, so keep
+    /// this below `throttle.soft_limit`.
     pub max_l1_runs: usize,
 
     /// Max L1 size in bytes before compaction (default: 256MB)
@@ -19,7 +24,7 @@ pub struct CompactionConfig {
     /// Max age of oldest L1 run before compaction (default: 1 hour)
     pub max_l1_age: Duration,
 
-    /// Background check interval (default: 10s)
+    /// Background check interval for the size and age triggers (default: 10s).
     pub check_interval: Duration,
 
     /// Deprecated, and only `1` is accepted: compaction runs as a single

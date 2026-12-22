@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use uni_common::core::id::{Eid, Vid};
+use uni_store::storage::adjacency_budget::CsrLeaseHolder;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
 
@@ -17,15 +18,24 @@ use uni_store::storage::manager::StorageManager;
 pub struct DirectTraversal<'a> {
     storage: &'a StorageManager,
     edge_types: Vec<u32>,
+    leases: &'a dyn CsrLeaseHolder,
 }
 
 impl<'a> DirectTraversal<'a> {
     /// Create a new direct traversal context over `storage`'s adjacency, as
     /// `storage` sees it ([`StorageManager::neighbors`]).
-    pub fn new(storage: &'a StorageManager, edge_types: Vec<u32>) -> Self {
+    ///
+    /// `leases` are the caller's leases from warming every type of
+    /// `edge_types` in each direction it traverses; they go with every read.
+    pub fn new(
+        storage: &'a StorageManager,
+        edge_types: Vec<u32>,
+        leases: &'a dyn CsrLeaseHolder,
+    ) -> Self {
         Self {
             storage,
             edge_types,
+            leases,
         }
     }
 
@@ -34,7 +44,9 @@ impl<'a> DirectTraversal<'a> {
         let mut result = Vec::new();
 
         for &edge_type in &self.edge_types {
-            let neighbors = self.storage.neighbors(vid, edge_type, direction);
+            let neighbors = self
+                .storage
+                .neighbors(vid, edge_type, direction, self.leases);
             result.extend(neighbors);
         }
 

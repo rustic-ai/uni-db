@@ -10,6 +10,7 @@ pub mod compaction_edge_cases;
 pub mod compaction_granular_test;
 pub mod compaction_out_of_order_test;
 pub mod compaction_test;
+pub mod compaction_wakes_on_run_count;
 pub mod created_updated_at_test;
 pub mod delta_test;
 pub mod embedding_stack_overflow_test;

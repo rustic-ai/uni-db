@@ -288,7 +288,8 @@ pub struct CompactionConfig {
     /// Enable background compaction (default: true)
     pub enabled: bool,
 
-    /// Max uncompacted flush generations before triggering compaction (default: 8)
+    /// Max uncompacted flush generations before triggering compaction (default: 8).
+    /// The flush that reaches it starts a pass at once.
     pub max_l1_runs: usize,
 
     /// Max L1 size in bytes before compaction (default: 256MB)

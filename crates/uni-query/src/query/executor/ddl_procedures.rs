@@ -346,6 +346,9 @@ pub async fn create_label(
                 .into());
             }
             let def = index_definition(check.schema(), name, idx)?;
+            // What the build would refuse from the schema alone is refused
+            // before the label is published.
+            uni_store::storage::index_manager::check_index_declaration(check.schema(), &def)?;
             check.add_index(def)?;
         }
         Ok(())
@@ -567,19 +570,31 @@ async fn create_index_internal(
     label: &str,
     config: &IndexConfig,
 ) -> Result<()> {
-    // As registered: a scalar index's key is resolved there.
+    // As registered: a scalar index's key is resolved there. What the build
+    // would refuse from the schema alone is refused before it is recorded.
     let def = storage
         .schema_manager()
         .transact(
             |draft| {
                 let def = index_definition(draft.schema(), label, config)?;
+                uni_store::storage::index_manager::check_index_declaration(draft.schema(), &def)?;
                 draft.add_index(def.clone())?;
                 Ok(draft.get_index(def.name()).unwrap_or(def))
             },
             no_widening,
         )
         .await?;
-    build_index(storage, label, def).await
+    // The catalog holds the index now: a failed build records it FAILED, not
+    // the ONLINE of the declaration.
+    let name = def.name().to_string();
+    if let Err(e) = build_index(storage, label, def).await {
+        storage
+            .index_manager()
+            .record_failed_builds(&[name.as_str()], &e)
+            .await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The definition of the index `config` describes on `label`, as `schema`

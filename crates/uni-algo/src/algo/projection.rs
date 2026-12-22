@@ -346,7 +346,7 @@ impl ProjectionBuilder {
 
         // 2. Warm cache for all requested edge types
         // Held until the projection is built: it reads neighbors below.
-        let _csr_leases = self.warm_caches(&label_ids, &edge_type_ids).await?;
+        let csr_leases = self.warm_caches(&label_ids, &edge_type_ids).await?;
 
         // 3. Collect VIDs from storage and the pinned L0 view
         let all_vids = self
@@ -364,7 +364,7 @@ impl ProjectionBuilder {
         //    overlay committed-but-unflushed L0 (G12) exactly as the structure
         //    read above already does.
         let (out_edges, in_edges, out_edge_props, weight_resolved) = self
-            .collect_edges(&id_map, &edge_type_ids, l0_snapshot.as_ref())
+            .collect_edges(&id_map, &edge_type_ids, l0_snapshot.as_ref(), &csr_leases)
             .await?;
 
         // 5. Materialize requested per-vertex property columns in slot order.
@@ -644,12 +644,14 @@ impl ProjectionBuilder {
         Ok(all_vids)
     }
 
-    /// Collect edges from adjacency manager.
+    /// Collect edges from adjacency manager; `csr_leases` are the leases
+    /// [`Self::warm_caches`] took, shown with each neighbor read.
     async fn collect_edges(
         &self,
         id_map: &IdMap,
         edge_type_ids: &[u32],
         l0_snapshot: Option<&uni_store::runtime::l0_manager::SnapshotView>,
+        csr_leases: &uni_store::storage::adjacency_budget::CsrLeaseSet,
     ) -> Result<(
         WeightedEdgeList,
         WeightedEdgeList,
@@ -669,7 +671,7 @@ impl ProjectionBuilder {
                 .and_then(|snap| snap.transaction.as_ref())
                 .map(|tx| tx.read());
             let neighbors_of = |vid: Vid, type_id: u32, dir: CacheDir| {
-                let mut neighbors = self.storage.neighbors(vid, type_id, dir);
+                let mut neighbors = self.storage.neighbors(vid, type_id, dir, csr_leases);
                 if let Some(tx) = tx_guard.as_deref() {
                     uni_store::runtime::l0_visibility::overlay_l0_neighbors(
                         vid,

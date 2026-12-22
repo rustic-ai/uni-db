@@ -175,6 +175,10 @@ pub struct StorageManager {
     /// Cancels compaction on this manager at its next safe point. Cancelled
     /// once, at shutdown; it is never reset. See [`Self::cancel_compaction`].
     compaction_cancel: tokio_util::sync::CancellationToken,
+    /// Wakes the background compaction task before its next tick: a flush
+    /// that brings `l1_runs` to `compaction.max_l1_runs` notifies it
+    /// ([`Self::note_flush_generation`]).
+    compaction_wake: Arc<tokio::sync::Notify>,
     /// Counter of in-flight `flush_to_l1` operations. Compaction skips
     /// delta-clear when this is non-zero to avoid wiping rows a flush is
     /// about to append. Counter (not bool) so multiple async flushes can
@@ -1066,6 +1070,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: None,
@@ -1831,6 +1836,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             // Registered with the live manager's pins, so semantic compaction
             // keeps the rows this view reads (`Self::begin_compaction_merge`).
@@ -1945,6 +1951,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: Some(hwm),
@@ -2034,6 +2041,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: None,
@@ -3207,20 +3215,28 @@ impl StorageManager {
     ///
     /// Excludes a transaction's own uncommitted edges, which live in its
     /// private L0 buffer; callers holding one overlay it on top.
+    ///
+    /// `reader` is the caller's leases from warming `edge_type` along
+    /// `direction`; debug builds assert one covers the CSR read (see
+    /// [`crate::storage::adjacency_budget::CsrLeaseHolder`]).
     pub fn neighbors(
         &self,
         vid: uni_common::core::id::Vid,
         edge_type: u32,
         direction: crate::storage::direction::Direction,
+        reader: &dyn crate::storage::adjacency_budget::CsrLeaseHolder,
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         match self.edge_visibility() {
-            Some(visibility) => {
-                self.adjacency_manager
-                    .get_neighbors_visible(vid, edge_type, direction, &visibility)
-            }
+            Some(visibility) => self.adjacency_manager.get_neighbors_visible(
+                vid,
+                edge_type,
+                direction,
+                &visibility,
+                reader,
+            ),
             None => self
                 .adjacency_manager
-                .get_neighbors(vid, edge_type, direction),
+                .get_neighbors(vid, edge_type, direction, reader),
         }
     }
 
@@ -3628,26 +3644,58 @@ impl StorageManager {
                         log::info!("Background compaction cancelled");
                         break;
                     }
-                    _ = interval.tick() => {
-                        if let Err(e) = self.update_compaction_status().await {
-                            log::error!("Failed to update compaction status: {}", e);
-                            continue;
-                        }
-
-                        if let Some(task) = self.pick_compaction_task() {
-                            log::info!("Triggering background compaction: {:?}", task);
-                            match Self::execute_compaction(Arc::clone(&self), task).await {
-                                Ok(_) => {}
-                                Err(e) if is_compaction_cancelled(&e) => {
-                                    log::info!("{e}");
-                                }
-                                Err(e) => log::error!("Compaction failed: {}", e),
-                            }
-                        }
-                    }
+                    _ = interval.tick() => self.run_scheduled_compaction().await,
+                    // A flush reached `max_l1_runs`: the throttle may be
+                    // holding writes for this pass, so it does not wait for
+                    // the next tick.
+                    () = self.compaction_wake.notified() => self.run_scheduled_compaction().await,
                 }
             }
         })
+    }
+
+    /// One check of the background compaction task: refresh the status and
+    /// run the pass it calls for, if any.
+    async fn run_scheduled_compaction(self: &Arc<Self>) {
+        if let Err(e) = self.update_compaction_status().await {
+            log::error!("Failed to update compaction status: {}", e);
+            return;
+        }
+        if let Some(task) = self.pick_compaction_task() {
+            log::info!("Triggering background compaction: {:?}", task);
+            match Self::execute_compaction(Arc::clone(self), task).await {
+                Ok(_) => {}
+                Err(e) if is_compaction_cancelled(&e) => {
+                    log::info!("{e}");
+                }
+                Err(e) => log::error!("Compaction failed: {}", e),
+            }
+        }
+    }
+
+    /// Counts one more flush generation (`l1_runs`) and, when that reaches
+    /// `compaction.max_l1_runs`, wakes the background compaction task at
+    /// once.
+    ///
+    /// The write throttle delays writes from `throttle.soft_limit`
+    /// generations on and stops them at `throttle.hard_limit` until a pass
+    /// folds the generations. Left to the task's `check_interval` timer
+    /// (10 s by default), frequent flushes crossed both limits long before
+    /// the next tick and every write waited for it.
+    ///
+    /// # Errors
+    ///
+    /// The compaction status lock is poisoned.
+    pub fn note_flush_generation(&self) -> Result<()> {
+        let runs = {
+            let mut status = acquire_mutex(&self.compaction_status, "compaction_status")?;
+            status.l1_runs += 1;
+            status.l1_runs
+        };
+        if self.config.compaction.enabled && runs >= self.config.compaction.max_l1_runs {
+            self.compaction_wake.notify_one();
+        }
+        Ok(())
     }
 
     async fn update_compaction_status(&self) -> Result<()> {
@@ -4009,16 +4057,18 @@ impl StorageManager {
         self.adjacency_manager.has_csr(edge_type_id, direction)
     }
 
-    /// Get neighbors at a specific version for snapshot queries.
+    /// Get neighbors at a specific version for snapshot queries; `reader`
+    /// as for [`Self::neighbors`].
     pub fn get_neighbors_at_version(
         &self,
         vid: uni_common::core::id::Vid,
         edge_type: u32,
         direction: crate::storage::direction::Direction,
         version: u64,
+        reader: &dyn crate::storage::adjacency_budget::CsrLeaseHolder,
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         self.adjacency_manager
-            .get_neighbors_at_version(vid, edge_type, direction, version)
+            .get_neighbors_at_version(vid, edge_type, direction, version, reader)
     }
 
     /// Get the storage backend.
@@ -4364,7 +4414,7 @@ impl StorageManager {
                     }
 
                     // Get neighbors from AdjacencyManager (Main CSR + overlay)
-                    let edges = self.neighbors(vid, etype_id, dir);
+                    let edges = self.neighbors(vid, etype_id, dir, &leases);
 
                     for (neighbor_vid, eid) in edges {
                         graph.add_vertex(neighbor_vid);
@@ -5449,6 +5499,166 @@ impl StorageManager {
     /// enabling fast ID-based lookups without knowing the edge type.
     pub fn main_edge_dataset(&self) -> MainEdgeDataset {
         MainEdgeDataset::new(&self.base_uri)
+    }
+
+    /// Registers in each declared label's [`UidIndex`] every stored vertex the
+    /// index lacks, once per store; returns the number of mappings written.
+    ///
+    /// The bulk writer used not to register its rows, and fork promote finds a
+    /// primary vertex by its content UID through this index, so a vertex
+    /// loaded before that fix was promoted again as a duplicate. The latest
+    /// snapshot manifest says whether the pass is needed: one whose writer
+    /// lacks [`uni_common::core::schema::WRITER_FEATURE_BULK_UID_INDEX`] may
+    /// cover rows such a binary loaded. Each label table's newest live row per
+    /// vertex is read at the head ([`Self::head_backend`]), its stored `_uid`
+    /// compared with what the index holds, and every missing pair appended at
+    /// the row's own version. The appends go through the index's read cut and
+    /// are published with a manifest that carries the feature, so the next
+    /// open skips the pass; a store whose latest manifest an older binary
+    /// writes again is checked again. Idempotent: a pair the index holds is
+    /// never written twice.
+    ///
+    /// Run at a writable primary open, after recovery and before the store
+    /// serves. A fork shares primary's index and promote resolves against
+    /// primary only, so a fork never runs it.
+    ///
+    /// # Errors
+    ///
+    /// Reading the latest manifest, a label table or an index, appending to
+    /// an index, or publishing the read cut failed.
+    #[cfg(feature = "lance-backend")]
+    pub async fn register_missing_uids(&self) -> Result<usize> {
+        if self.fork_scope.is_some() || self.pinned_snapshot.is_some() {
+            return Ok(0);
+        }
+        let Some(latest) = self.snapshot_manager.load_latest_snapshot().await? else {
+            return Ok(0);
+        };
+        if uni_common::core::schema::writer_registers_bulk_uids(&latest.writer_features) {
+            return Ok(0);
+        }
+        let labels: Vec<String> = self
+            .schema_manager
+            .schema()
+            .labels
+            .keys()
+            .cloned()
+            .collect();
+        let mut written = 0usize;
+        for label in labels {
+            written += self.register_missing_uids_of(&label).await?;
+        }
+        self.publish_cut().await?;
+        // Nothing to append still needs a manifest that records the pass.
+        let still_unmarked = self
+            .snapshot_manager
+            .load_latest_snapshot()
+            .await?
+            .is_some_and(|m| {
+                !uni_common::core::schema::writer_registers_bulk_uids(&m.writer_features)
+            });
+        if still_unmarked {
+            self.snapshot_manager.publish_successor().await?;
+        }
+        if written > 0 {
+            tracing::info!(
+                mappings = written,
+                "registered stored vertices missing from the UID index"
+            );
+        }
+        Ok(written)
+    }
+
+    /// [`Self::register_missing_uids`] for one label.
+    #[cfg(feature = "lance-backend")]
+    async fn register_missing_uids_of(&self, label: &str) -> Result<usize> {
+        use arrow_array::{Array, BooleanArray, FixedSizeBinaryArray, UInt64Array};
+        use futures::TryStreamExt;
+        let table = table_names::vertex_table_name(label);
+        let backend = self.head.as_ref();
+        if !backend.table_exists(&table).await? {
+            return Ok(0);
+        }
+        let request = ScanRequest::all(&table).with_columns(vec![
+            "_vid".to_string(),
+            "_uid".to_string(),
+            "_version".to_string(),
+            "_deleted".to_string(),
+        ]);
+        // Newest row per vertex: (version, uid, deleted).
+        let mut newest: HashMap<Vid, (u64, Option<UniId>, bool)> = HashMap::new();
+        let mut stream = backend.scan_stream(request).await?;
+        while let Some(batch) = stream.try_next().await? {
+            let column = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .ok_or_else(|| anyhow!("{table} has no `{name}` column"))
+            };
+            let vids = column("_vid")?
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| anyhow!("{table}: `_vid` is not UInt64"))?;
+            let uids = column("_uid")?
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or_else(|| anyhow!("{table}: `_uid` is not FixedSizeBinary"))?;
+            let versions = column("_version")?
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| anyhow!("{table}: `_version` is not UInt64"))?;
+            let deleted = column("_deleted")?
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| anyhow!("{table}: `_deleted` is not Boolean"))?;
+            for i in 0..batch.num_rows() {
+                let version = versions.value(i);
+                let uid = if uids.is_null(i) {
+                    None
+                } else {
+                    let bytes: [u8; 32] = uids
+                        .value(i)
+                        .try_into()
+                        .map_err(|_| anyhow!("{table}: `_uid` is not 32 bytes"))?;
+                    Some(UniId::from_bytes(bytes))
+                };
+                let gone = !deleted.is_null(i) && deleted.value(i);
+                let entry = newest
+                    .entry(Vid::new(vids.value(i)))
+                    .or_insert((version, uid, gone));
+                if version >= entry.0 {
+                    *entry = (version, uid, gone);
+                }
+            }
+        }
+        let live: Vec<(UniId, Vid, u64)> = newest
+            .into_iter()
+            .filter_map(|(vid, (version, uid, gone))| {
+                if gone {
+                    None
+                } else {
+                    uid.map(|uid| (uid, vid, version))
+                }
+            })
+            .collect();
+        if live.is_empty() {
+            return Ok(0);
+        }
+        let index = self.uid_index(label)?;
+        let registered = index.registered_pairs().await?;
+        let missing: Vec<(UniId, Vid, u64)> = live
+            .into_iter()
+            .filter(|(uid, vid, _)| !registered.contains(&(*uid, *vid)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        index.write_mappings_at_versions(&missing).await?;
+        tracing::info!(
+            label,
+            mappings = missing.len(),
+            "registered stored vertices missing from the label's UID index"
+        );
+        Ok(missing.len())
     }
 
     #[cfg(feature = "lance-backend")]

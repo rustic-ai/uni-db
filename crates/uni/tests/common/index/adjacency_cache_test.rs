@@ -69,7 +69,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
     let _lease = storage
         .warm_adjacency_coalesced(knows_type, Direction::Outgoing, None)
         .await?;
-    let neighbors = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
+    let neighbors = am.get_neighbors(vid0, knows_type, Direction::Outgoing, &_lease);
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].0, vid1);
     assert_eq!(neighbors[0].1, eid01);
@@ -77,7 +77,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
     // 4. Flush to L1 — edges should STILL be visible via overlay
     writer.flush_to_l1(None).await?;
 
-    let neighbors_after_flush = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
+    let neighbors_after_flush = am.get_neighbors(vid0, knows_type, Direction::Outgoing, &_lease);
     assert_eq!(neighbors_after_flush.len(), 1, "Edges must survive flush");
 
     // 5. Insert another edge
@@ -92,7 +92,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
         .await?;
 
     // Should see both neighbors immediately
-    let neighbors_both = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
+    let neighbors_both = am.get_neighbors(vid0, knows_type, Direction::Outgoing, &_lease);
     assert_eq!(neighbors_both.len(), 2);
     let n_vids: Vec<Vid> = neighbors_both.iter().map(|(v, _)| *v).collect();
     assert!(n_vids.contains(&vid1));
@@ -101,7 +101,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
     // 6. Flush again — both edges still visible
     writer.flush_to_l1(None).await?;
 
-    let neighbors_final = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
+    let neighbors_final = am.get_neighbors(vid0, knows_type, Direction::Outgoing, &_lease);
     assert_eq!(
         neighbors_final.len(),
         2,
@@ -113,7 +113,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
         .warm_adjacency(knows_type, Direction::Outgoing, None)
         .await?;
 
-    let neighbors_warmed = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
+    let neighbors_warmed = am.get_neighbors(vid0, knows_type, Direction::Outgoing, &_csr_lease_1);
     assert_eq!(
         neighbors_warmed.len(),
         2,

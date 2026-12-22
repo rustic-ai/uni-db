@@ -62,6 +62,7 @@ fork::drop-after-artifacts bare
 fork::drop-after-begin bare
 fork::drop-before-finish bare
 fork::drop-mid-delete-loop bare
+index_manager::scalar-build error
 index_manager::scalar-built bare
 index_rebuild::execute error
 index_rebuild::save-state bare

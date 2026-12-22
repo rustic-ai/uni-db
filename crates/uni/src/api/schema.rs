@@ -406,7 +406,7 @@ impl<'a> SchemaBuilder<'a> {
                     .map(move |(name, _)| (entity.as_str(), name.as_str()))
             })
             .collect();
-        let mut indexes_to_build = manager
+        let indexes_to_build = manager
             .transact(
                 |draft| build_draft(draft, pending, &new_nullability),
                 |changes| async move { changes.ensure_widened(widened) },
@@ -451,17 +451,28 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        // Trigger index builds for affected labels
-        // We use a set to avoid rebuilding same label multiple times if multiple indexes added
-        indexes_to_build.sort();
-        indexes_to_build.dedup();
-        for label in indexes_to_build {
-            // Trigger async rebuild
-            // Note: If synchronous behavior is desired, pass false.
-            // But usually schema changes should be fast, so async build is better?
-            // The prompt says "Indexes Not Built During Schema Changes", implying they should be.
-            // Let's do it synchronously to ensure they are ready, matching user expectation.
-            self.db.indexes().rebuild(&label, false).await?;
+        // Build the new indexes, label by label. The catalog already holds
+        // them, so a build that fails here records each of them it did not
+        // build `FAILED` (not the `ONLINE` of the declaration) before the
+        // error is returned.
+        let mut labels: Vec<&str> = indexes_to_build.iter().map(|(l, _)| l.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        for label in labels {
+            if let Err(e) = self.db.indexes().rebuild(label, false).await {
+                let names: Vec<&str> = indexes_to_build
+                    .iter()
+                    .filter(|(l, _)| l == label)
+                    .map(|(_, n)| n.as_str())
+                    .collect();
+                self.db
+                    .inner
+                    .storage
+                    .index_manager()
+                    .record_failed_builds(&names, &e)
+                    .await;
+                return Err(e);
+            }
         }
 
         Ok(())
@@ -482,13 +493,13 @@ fn schema_error(e: anyhow::Error) -> UniError {
 /// Applies `pending` to `draft`, in order, for [`SchemaBuilder::apply`].
 ///
 /// `new_nullability[i]` is the nullability decided for `pending[i]` when it
-/// adds a property the live catalog lacked. Returns the labels whose new
-/// indexes must be built once the draft is live.
+/// adds a property the live catalog lacked. Returns the `(label, index name)`
+/// of each index the batch adds, to be built once the draft is live.
 fn build_draft(
     draft: &mut uni_common::core::schema::SchemaDraft<'_>,
     pending: &[SchemaChange],
     new_nullability: &[Option<bool>],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<(String, String)>> {
     let schema_err = |e: anyhow::Error| -> anyhow::Error {
         UniError::Schema {
             message: e.to_string(),
@@ -646,9 +657,16 @@ fn build_draft(
                     .get_index(idx.name())
                     .is_some_and(|existing| existing.same_config_as(&idx));
                 if !already_present {
-                    let label = idx.label().to_string();
+                    // What the build would refuse from the schema alone is
+                    // refused here, before the batch is published.
+                    uni_store::storage::index_manager::check_index_declaration(
+                        draft.schema(),
+                        &idx,
+                    )
+                    .map_err(schema_err)?;
+                    let added = (idx.label().to_string(), idx.name().to_string());
                     draft.add_index(idx).map_err(schema_err)?;
-                    indexes_to_build.push(label);
+                    indexes_to_build.push(added);
                 }
             }
             SchemaChange::AddEdgeType {

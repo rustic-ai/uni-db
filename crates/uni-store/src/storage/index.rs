@@ -379,6 +379,51 @@ impl UidIndex {
         Ok(rows)
     }
 
+    /// Every `(uid, vid)` pair the index holds, at any version.
+    ///
+    /// A full scan of the index, for the one-time registration of stored
+    /// vertices it lacks (`StorageManager::register_missing_uids`). A missing
+    /// dataset holds no pair; a scan failure propagates.
+    ///
+    /// # Errors
+    ///
+    /// Opening (other than a missing dataset) or scanning the index failed.
+    pub async fn registered_pairs(&self) -> Result<std::collections::HashSet<(UniId, Vid)>> {
+        use arrow_array::FixedSizeBinaryArray;
+        let ds = match self.open().await {
+            Ok(ds) => ds,
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut scanner = ds.scan();
+        scanner.project(&["_uid", "_vid"])?;
+        let mut stream = scanner.try_into_stream().await?;
+        let mut pairs = std::collections::HashSet::new();
+        while let Some(batch) = stream.try_next().await? {
+            let uids = batch
+                .column_by_name("_uid")
+                .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+                .ok_or(anyhow!("UID index has no FixedSizeBinary `_uid` column"))?;
+            let vids = batch
+                .column_by_name("_vid")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or(anyhow!("UID index has no UInt64 `_vid` column"))?;
+            for i in 0..batch.num_rows() {
+                if uids.is_null(i) || vids.is_null(i) {
+                    continue;
+                }
+                let bytes: [u8; 32] = uids
+                    .value(i)
+                    .try_into()
+                    .map_err(|_| anyhow!("UID index `_uid` is not 32 bytes"))?;
+                pairs.insert((UniId::from_bytes(bytes), Vid::new(vids.value(i))));
+            }
+        }
+        Ok(pairs)
+    }
+
     /// The single best vid per UID: highest `_version` wins.
     ///
     /// A missing index dataset resolves to "nothing registered" rather than an

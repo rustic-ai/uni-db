@@ -109,7 +109,7 @@ async fn repro_empty_output_compaction_resurrects_deleted_edge() {
         .warm(&storage2, edge_type_id, Direction::Outgoing, None)
         .await
         .unwrap();
-    let neighbors = am2.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors = am2.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease_1);
 
     // Fixed (compaction.rs:511): 0 neighbors — the empty-output compaction now
     // overwrites the stale L2 row before clearing the delete tombstone, so the

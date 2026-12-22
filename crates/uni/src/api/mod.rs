@@ -3403,6 +3403,14 @@ impl UniBuilder {
             if !upgraded.is_empty() {
                 storage.publish_cut().await.map_err(UniError::Internal)?;
             }
+            // Vertices an older binary bulk-loaded without registering them
+            // in their label's UID index are registered once, so fork promote
+            // finds them. After the conformance check above, which reads the
+            // latest manifest's writer features before this publishes one.
+            storage
+                .register_missing_uids()
+                .await
+                .map_err(UniError::Internal)?;
         }
 
         // Wire up IndexRebuildManager for post-flush automatic rebuild scheduling

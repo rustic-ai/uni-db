@@ -53,7 +53,7 @@ async fn test_warm_from_delta_storage() -> anyhow::Result<()> {
 
     // Check neighbors via AM
     let am = storage.adjacency_manager();
-    let neighbors = am.get_neighbors(Vid::new(0), type_id, Direction::Outgoing);
+    let neighbors = am.get_neighbors(Vid::new(0), type_id, Direction::Outgoing, &_csr_lease_1);
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].0, Vid::new(1));
 

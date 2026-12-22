@@ -60,3 +60,4 @@ pub mod fork_watch;
 pub mod fork_writes;
 pub mod fork_writes_soak;
 pub mod session_clone_test;
+pub mod uid_index_backfill_at_open;

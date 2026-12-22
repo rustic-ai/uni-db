@@ -367,7 +367,7 @@ let config = UniConfig {
 
 ### Compaction
 
-Compaction is fully automatic. A background loop runs every `check_interval` (default 10s) and triggers compaction when any threshold is exceeded:
+Compaction is fully automatic. A background loop runs every `check_interval` (default 10s) and triggers compaction when any threshold is exceeded. The run-count trigger does not wait for the loop: the flush that brings the count to `max_l1_runs` starts a pass at once, because the write throttle (`throttle.soft_limit` / `hard_limit`, defaults 16 / 32 flush generations) holds writes until a pass folds the runs. Keep `max_l1_runs` below `throttle.soft_limit`, or writes are throttled before compaction is triggered.
 
 | Trigger | Condition | Default |
 |---------|-----------|---------|
@@ -397,10 +397,10 @@ config.compaction.check_interval = Duration::from_secs(10);// Check every 10s (d
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable background compaction |
-| `max_l1_runs` | `8` | Max uncompacted flush generations before triggering |
+| `max_l1_runs` | `8` | Max uncompacted flush generations before triggering; checked by every flush |
 | `max_l1_size_bytes` | `256 MB` | Max aggregate L1 size before triggering |
 | `max_l1_age` | `1 hour` | Max age of oldest L1 run before triggering |
-| `check_interval` | `10s` | How often the background loop checks |
+| `check_interval` | `10s` | How often the background loop checks the size and age triggers (the run-count trigger also fires from the flush that reaches it) |
 
 #### Manual Compaction (Optional)
 
