@@ -151,8 +151,15 @@ A `TriggerSubscription` selects events with:
   - `n.<prop>` reads the post-mutation value and `old.<prop>` the pre-image.
   - The event columns (`event_kind`, `vid_or_eid`, `label`, ...) are also in
     scope.
-  - The predicate may call built-in functions and the database's plugin
-    scalar functions (instance plugins, not session-scoped ones).
+  - The predicate may call built-in functions, the database's plugin
+    scalar functions (instance plugins, not session-scoped ones) and the
+    custom functions registered with `db.functions().register(...)`, the
+    same functions a query may call.
+  - A plugin scalar receives each argument in the type it declares, as in a
+    query: `event_kind` (`UInt8`) passed to a function declaring `Int64` is
+    widened to `Int64`. An argument whose type never converts to the
+    declared one (`label`, a string, where `Int64` is declared) is refused
+    when the predicate is compiled.
   - The predicate is compiled when the trigger is installed: `add_plugin`,
     `reload` and the plugin loaders refuse a plugin whose trigger predicate
     does not compile (a syntax error, a reference outside the event row, a
@@ -260,19 +267,30 @@ optional fourth `deps_json` (default `'[]'`). The procedure yields
 `registered`. The event filter grammar is:
 
 ```text
-VERB ('|' VERB)*  [ON :Label | ON -[:Type]-]  [WHEN <boolean expr>]  [[ASYNC]]
+[VERB ('|' VERB)*]  [ON :Label | ON -[:Type]-]  [WHEN <boolean expr>]  [[ASYNC]]
 ```
 
 - Verbs are `CREATE` (or `INSERT`), `UPDATE` (or `SET`) and `DELETE` (or
-  `REMOVE`). Keywords are case-insensitive.
+  `REMOVE`). Keywords are case-insensitive. With no verbs every verb
+  matches: `ON :Person` fires on every create, update and delete of a
+  `:Person`, and the empty filter `''` on every node and edge create, update
+  and delete.
 - `ON :Label` restricts the trigger to node events and `ON -[:Type]-` to
   edge events. With no `ON`, both match.
 - `WHEN` takes the same predicate language as `predicate_source` above. It
   is compiled when the trigger is declared: a predicate that does not compile
   (for example one calling an unknown function) is refused, naming the
   trigger and the reason, and nothing is stored.
-- An empty filter, or one with no recognised verb, matches every node and
-  edge create, update and delete, and logs a warning.
+- A malformed filter is refused at declaration, naming the trigger and the
+  offending part, and nothing is stored: a word in the verb list that is not
+  a verb (`CRAETE ON :Person`, `CREATE|FROB`), an empty verb (`CREATE|`), an
+  `ON` with no target or a target naming no label or edge type (`ON`,
+  `ON -[:]-`), a `WHEN` with no predicate, and a bracketed marker other than
+  `[ASYNC]`. Earlier releases matched every event for an unrecognised verb
+  and logged a warning. A declaration stored by such a release whose filter
+  no longer parses is not installed when the database is reopened:
+  `uni.plugin.listDeclared()` reports it with `active = false`, and
+  `uni.plugin.dropDeclared(qname)` removes it so it can be declared again.
 
 How a declared trigger behaves:
 

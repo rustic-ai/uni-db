@@ -215,6 +215,11 @@ PLUGIN_SCOPE_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "registers the session registry's scalars as DataFusion UDFs (session last, so it wins)",
     ),
+    ("crates/uni-query/src/query/executor/function_names.rs", "current_session_plugin_registry"): (
+        1,
+        "registers the session registry's scalars on the session that confirms an unknown "
+        "function name before a row-evaluated statement runs, as read.rs does for execution",
+    ),
     ("crates/uni-query/src/query/df_planner.rs", "current_session_plugin_registry"): (
         1,
         "physical optimizer rules apply from both registries (a union, not a lookup)",

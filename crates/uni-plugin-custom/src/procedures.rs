@@ -493,11 +493,7 @@ pub fn install_function_into_registry(
     let return_dt = type_str_to_arrow(return_type_str).ok_or_else(|| {
         CustomError::BodyParse(format!("unknown return type `{return_type_str}`"))
     })?;
-    let arg_pairs: Vec<(String, DataType)> = arg_names
-        .iter()
-        .map(|n| (n.clone(), DataType::Utf8))
-        .collect();
-    let signature = DeclaredScalarFn::build_signature(return_dt, &arg_pairs);
+    let signature = DeclaredScalarFn::untyped_signature(return_dt, arg_names.len());
     let scalar_fn = DeclaredScalarFn::new(parsed_body, arg_names, signature.clone());
 
     // Cypher canonicalizes function names to lowercase at
@@ -590,9 +586,12 @@ pub(super) fn install_synthesized_trigger(
     record: &DeclaredPlugin,
     synthesizer: &dyn crate::TriggerBodySynthesizer,
 ) -> Result<(), CustomError> {
+    // A declaration the synthesizer cannot read (its event filter does not
+    // parse) is a body failure, which a restart's replay downgrades to
+    // inactive instead of failing the open.
     let plugin = synthesizer
         .synthesize(record)
-        .map_err(CustomError::Registration)?;
+        .map_err(CustomError::BodyParse)?;
     let mut caps = uni_plugin::CapabilitySet::new();
     caps.insert(uni_plugin::Capability::Trigger);
     let plugin_id = uni_plugin::PluginId::new(declared_plugin_id(&record.qname));

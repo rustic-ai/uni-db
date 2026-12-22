@@ -386,6 +386,29 @@ impl CustomPlugin {
             let mut record = record;
             match install_result {
                 Ok(()) => {}
+                // A stored trigger declaration that no longer parses (an event
+                // filter an earlier release accepted and ignored, such as a
+                // misspelt verb) is not installed: it is marked inactive,
+                // which `uni.plugin.listDeclared()` reports, and the open
+                // continues. Failing the open would leave no way to drop it.
+                Err(CustomError::BodyParse(reason)) if record.kind == "trigger" => {
+                    tracing::error!(
+                        trigger = %record.qname,
+                        %reason,
+                        "a declared trigger no longer parses and was not installed; it is \
+                         listed as inactive by uni.plugin.listDeclared(). Drop it with \
+                         uni.plugin.dropDeclared() and declare it again with a valid filter",
+                    );
+                    record.active = false;
+                    self.store.replace(record.clone());
+                    if let Err(e) = self.persistence.save(&record) {
+                        tracing::error!(
+                            error = %e,
+                            "could not persist an inactive declared trigger during \
+                             reactivation; it will be re-derived on the next restart",
+                        );
+                    }
+                }
                 Err(CustomError::NativeShadow(_)) => {
                     record.active = false;
                     self.store.replace(record.clone());

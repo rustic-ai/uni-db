@@ -146,6 +146,56 @@ pub(crate) fn array_value_at(arr: &ArrayRef, row: usize) -> Result<Value, FnErro
                 .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Float32 downcast"))?;
             Ok(Value::Float(f64::from(a.value(row))))
         }
+        DataType::Null => Ok(Value::Null),
+        // Every other integer and float width converts to the `Value` it
+        // holds exactly (a `UInt64` past `i64::MAX` is refused).
+        DataType::Int8
+        | DataType::Int16
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => {
+            let widened = arrow::compute::cast_with_options(
+                &arr.slice(row, 1),
+                &DataType::Int64,
+                &arrow::compute::CastOptions {
+                    safe: false,
+                    ..arrow::compute::CastOptions::default()
+                },
+            )
+            .map_err(|e| {
+                FnError::new(
+                    FnError::CODE_TYPE_COERCION,
+                    format!("{} value does not fit Int64: {e}", arr.data_type()),
+                )
+            })?;
+            let a = widened
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Int64 downcast"))?;
+            Ok(Value::Int(a.value(0)))
+        }
+        DataType::Float16 => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<arrow_array::Float16Array>()
+                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Float16 downcast"))?;
+            Ok(Value::Float(f64::from(a.value(row))))
+        }
+        DataType::LargeUtf8 => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<arrow_array::LargeStringArray>()
+                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "LargeUtf8 downcast"))?;
+            Ok(Value::String(a.value(row).to_owned()))
+        }
+        DataType::Utf8View => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Utf8View downcast"))?;
+            Ok(Value::String(a.value(row).to_owned()))
+        }
         DataType::Boolean => {
             let a = arr
                 .as_any()

@@ -91,8 +91,13 @@ fn concurrent_deferrals_are_all_persisted() {
     let queue = DeferralQueue::with_persistence(dir.path().to_path_buf());
     let ec_queue = EcQueue::new(Some(Arc::clone(&queue)), Duration::from_secs(1), 10_000);
     let router = Arc::new(
-        TriggerRouter::from_registry_with_queue(&registry, Some(Arc::clone(&queue)), ec_queue)
-            .unwrap(),
+        TriggerRouter::from_registry_with_queue(
+            &registry,
+            &uni_query::CustomFunctionRegistry::new(),
+            Some(Arc::clone(&queue)),
+            ec_queue,
+        )
+        .unwrap(),
     );
 
     let mut l0 = L0Buffer::new(0, None);

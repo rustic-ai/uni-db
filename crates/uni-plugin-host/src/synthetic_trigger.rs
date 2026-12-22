@@ -86,16 +86,21 @@ impl SyntheticTriggerPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error string when the signature JSON is malformed or
-    /// the `event_filter` requests the unsupported synchronous mode
-    /// (`[SYNC]`).
+    /// Returns an error string when the signature JSON is malformed or has
+    /// no `event_filter`, or the filter does not parse
+    /// ([`parse_event_filter`]).
     pub fn from_declaration(decl: &DeclaredPlugin) -> Result<Self, String> {
         let sig_meta: serde_json::Value = serde_json::from_str(&decl.signature_json)
             .map_err(|e| format!("signature_json parse: {e}"))?;
         let event_filter = sig_meta
             .get("event_filter")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .ok_or_else(|| {
+                format!(
+                    "declared trigger `{}` has no event_filter in its signature",
+                    decl.qname
+                )
+            })?;
         let parsed = parse_event_filter(event_filter, &decl.qname)?;
         let subscription = TriggerSubscription {
             // v1 pins phase + fire mode — before-commit synchronous
@@ -249,37 +254,44 @@ impl TriggerPlugin for SyntheticTriggerPlugin {
 /// # Grammar (v1)
 ///
 /// ```text
-/// filter := verbs on_clause? when_clause? mode_clause?
+/// filter := verbs? on_clause? when_clause? mode_clause?
 /// verbs  := VERB ('|' VERB)*                  (VERB = CREATE|UPDATE|DELETE)
-/// on_clause   := 'ON' (':' Label | '-[:' Type ']-')
+/// on_clause   := 'ON' (':' Label | '-[:' Type ']-' | Label)
 /// when_clause := 'WHEN' <predicate…>          (raw Cypher boolean expr)
-/// mode_clause := '[' ('ASYNC' | 'SYNC') ']'
+/// mode_clause := '[' 'ASYNC' ']'
 /// ```
 ///
 /// Keywords are case-insensitive; the label / edge type / predicate keep
-/// their original casing. An `ON :Label` restricts to node events; an
-/// `ON -[:Type]-` restricts to edge events; no `ON` means both node and
-/// edge events. `[SYNC]` is rejected (v1 supports only async
-/// after-commit actions). An empty or otherwise unrecognized filter
-/// falls back to "all node + edge CREATE/UPDATE/DELETE events" with a
-/// warning (does not fail the declaration).
+/// their original casing. `INSERT` is a synonym of `CREATE`, `SET` of
+/// `UPDATE` and `REMOVE` of `DELETE`. With no verbs every verb matches, so
+/// the empty filter matches every node and edge create, update and delete.
+/// An `ON :Label` restricts to node events; an `ON -[:Type]-` restricts to
+/// edge events; no `ON` means both node and edge events.
 ///
 /// # Errors
 ///
-/// Returns an error string only for the explicit `[SYNC]` mode marker.
+/// Returns an error naming the offending part for: a word in the verb list
+/// that is not a verb (or an empty one, `CREATE|`); an `ON` with no target, or
+/// a target naming no label or edge type; a `WHEN` with no predicate; the
+/// `[SYNC]` marker (v1 runs declared actions asynchronously after commit) or
+/// any other bracketed marker outside the predicate.
 fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        warn!(trigger = %qname, "declared trigger has empty event_filter; \
-            defaulting to all node+edge CREATE/UPDATE/DELETE events");
-        return Ok(fallback_all_events());
-    }
+    let refuse = |why: String| {
+        format!(
+            "event filter `{raw}` of trigger `{qname}`: {why}. The filter is \
+             `[VERB('|'VERB)*] [ON :Label | ON -[:Type]-] [WHEN <predicate>] [[ASYNC]]`, \
+             VERB one of CREATE, UPDATE, DELETE"
+        )
+    };
 
     let mut rest = trimmed.to_owned();
 
-    // 1. Strip a trailing `[ASYNC]` / `[SYNC]` mode marker.
+    // 1. Strip a trailing `[ASYNC]` mode marker; refuse `[SYNC]` and any
+    //    other bracketed marker that is not part of a WHEN predicate.
     if let Some(open) = rest.rfind('[') {
         let tail = rest[open..].trim();
+        let inside_predicate = find_keyword(&rest, "WHEN").is_some_and(|w| w < open);
         if tail.ends_with(']') {
             let mode = tail
                 .trim_start_matches('[')
@@ -298,9 +310,14 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
                 "ASYNC" => {
                     rest.truncate(open);
                 }
-                // Not a mode marker (e.g. a `[...]` inside a predicate).
-                // Leave it in `rest` for the WHEN clause to keep.
-                _ => {}
+                // A list or index inside the WHEN predicate, or the
+                // `[:Type]` of an `ON [:Type]` target.
+                _ if inside_predicate || mode.starts_with(':') => {}
+                _ => {
+                    return Err(refuse(format!(
+                        "`{tail}` is not a mode marker (the only one is `[ASYNC]`)"
+                    )));
+                }
             }
         }
     }
@@ -311,8 +328,12 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
         Some(idx) => {
             let before = rest[..idx].trim().to_owned();
             let after = rest[idx + "WHEN".len()..].trim().to_owned();
-            let pred = if after.is_empty() { None } else { Some(after) };
-            (before, pred)
+            if after.is_empty() {
+                return Err(refuse(
+                    "`WHEN` has no predicate; write one after it, or drop `WHEN`".to_owned(),
+                ));
+            }
+            (before, Some(after))
         }
         None => (rest, None),
     };
@@ -328,10 +349,26 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
     };
 
     // 4. Resolve node vs edge scope from the ON target.
+    let named = |name: &str, what: &str| -> Result<SmolStr, String> {
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            Err(refuse(format!(
+                "`ON {}` names no {what}",
+                on_target.as_deref().unwrap_or_default()
+            )))
+        } else {
+            Ok(SmolStr::new(name))
+        }
+    };
     let (labels, edge_types, node_scoped, edge_scoped) = match on_target.as_deref() {
+        None => (None, None, true, true),
+        Some("") => {
+            return Err(refuse(
+                "`ON` has no target; write `ON :Label` or `ON -[:Type]-`, or drop `ON`".to_owned(),
+            ));
+        }
         Some(t) if t.starts_with(':') => {
-            let label = t.trim_start_matches(':').trim();
-            (Some(vec![SmolStr::new(label)]), None, true, false)
+            let label = named(t.trim_start_matches(':').trim(), "label")?;
+            (Some(vec![label]), None, true, false)
         }
         Some(t) if t.contains("-[:") || t.starts_with("[:") || t.starts_with("-[") => {
             // Extract the type between `-[:` and `]`.
@@ -343,67 +380,43 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
                 .next()
                 .unwrap_or("")
                 .trim();
-            (None, Some(vec![SmolStr::new(etype)]), false, true)
+            let etype = named(etype, "edge type")?;
+            (None, Some(vec![etype]), false, true)
         }
-        Some(t) if !t.is_empty() => {
-            // Bare identifier after ON — treat as a node label.
-            (Some(vec![SmolStr::new(t.trim())]), None, true, false)
-        }
-        // No ON clause (or empty target) — both node and edge events.
-        _ => (None, None, true, true),
+        // Bare identifier after ON — a node label.
+        Some(t) => (Some(vec![named(t, "label")?]), None, true, false),
     };
 
-    // 5. Fold the verbs into an event mask.
+    // 5. Fold the verbs into an event mask; no verbs means every verb.
+    let verbs: Vec<&str> = if verbs_part.is_empty() {
+        vec!["CREATE", "UPDATE", "DELETE"]
+    } else {
+        verbs_part.split('|').map(str::trim).collect()
+    };
     let mut mask = TriggerEventMask::default();
-    let mut recognized = false;
-    for verb in verbs_part.split('|') {
-        let v = verb.trim().to_ascii_uppercase();
-        let (node_bit, edge_bit) = match v.as_str() {
+    for verb in verbs {
+        let (node_bit, edge_bit) = match verb.to_ascii_uppercase().as_str() {
             "CREATE" | "INSERT" => (TriggerEventMask::NODE_CREATE, TriggerEventMask::EDGE_CREATE),
             "UPDATE" | "SET" => (TriggerEventMask::NODE_UPDATE, TriggerEventMask::EDGE_UPDATE),
             "DELETE" | "REMOVE" => (TriggerEventMask::NODE_DELETE, TriggerEventMask::EDGE_DELETE),
-            _ => continue,
+            "" => {
+                return Err(refuse(
+                    "the verb list has an empty entry (a stray `|`)".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "`{verb}` is not a verb; use CREATE, UPDATE or DELETE (or omit the \
+                     verbs to match all three)"
+                )));
+            }
         };
-        recognized = true;
         if node_scoped {
             mask = mask.union(node_bit);
         }
         if edge_scoped {
             mask = mask.union(edge_bit);
         }
-    }
-
-    if !recognized {
-        warn!(trigger = %qname, filter = %raw, "declared trigger event_filter \
-            names no recognized verb (CREATE|UPDATE|DELETE); defaulting to \
-            all node+edge events");
-        // Keep any ON / WHEN scoping the user did provide.
-        let fb = fallback_all_events();
-        let mut mask = fb.events;
-        if !node_scoped {
-            mask = TriggerEventMask(
-                mask.0
-                    & !(TriggerEventMask::NODE_CREATE
-                        .union(TriggerEventMask::NODE_UPDATE)
-                        .union(TriggerEventMask::NODE_DELETE)
-                        .0),
-            );
-        }
-        if !edge_scoped {
-            mask = TriggerEventMask(
-                mask.0
-                    & !(TriggerEventMask::EDGE_CREATE
-                        .union(TriggerEventMask::EDGE_UPDATE)
-                        .union(TriggerEventMask::EDGE_DELETE)
-                        .0),
-            );
-        }
-        return Ok(ParsedFilter {
-            events: mask,
-            labels,
-            edge_types,
-            predicate_source,
-        });
     }
 
     Ok(ParsedFilter {
@@ -414,8 +427,9 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
     })
 }
 
-/// The "match everything" fallback subscription mask: node + edge
-/// CREATE / UPDATE / DELETE.
+/// The mask of every node and edge CREATE / UPDATE / DELETE (the empty
+/// filter's meaning).
+#[cfg(test)]
 fn fallback_all_events() -> ParsedFilter {
     let events = TriggerEventMask::NODE_CREATE
         .union(TriggerEventMask::NODE_UPDATE)
@@ -461,14 +475,33 @@ fn find_keyword(haystack: &str, keyword: &str) -> Option<usize> {
 /// record. Installed on the host's [`uni_plugin_custom::CustomPlugin`]
 /// via [`uni_plugin_custom::CustomPlugin::with_trigger_synthesizer`]
 /// during `Uni::build`.
+///
+/// A `WHEN` predicate is checked against the plugin registry the declaration
+/// procedure passes and against the `db.functions()` registry handed to
+/// [`Self::with_custom_functions`], the same functions the commit path
+/// compiles it against.
 #[derive(Debug, Default)]
-pub struct CypherTriggerSynthesizer;
+pub struct CypherTriggerSynthesizer {
+    custom_functions: Option<Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>>,
+}
 
 impl CypherTriggerSynthesizer {
-    /// Construct.
+    /// Construct, with no custom functions: a `WHEN` predicate calling one
+    /// is refused as calling an unknown function.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Check `WHEN` predicates against the database's `db.functions()`
+    /// registry too.
+    #[must_use]
+    pub fn with_custom_functions(
+        mut self,
+        custom: Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
+    ) -> Self {
+        self.custom_functions = Some(custom);
+        self
     }
 }
 
@@ -478,8 +511,9 @@ impl TriggerBodySynthesizer for CypherTriggerSynthesizer {
         Ok(Arc::new(plugin))
     }
 
-    /// Compiles the declaration's `WHEN` predicate against `registry` as the
-    /// commit path will ([`crate::triggers::check_predicate`]).
+    /// Compiles the declaration's `WHEN` predicate against `registry` and the
+    /// custom functions as the commit path will
+    /// ([`crate::triggers::check_predicate`]).
     fn check(
         &self,
         decl: &DeclaredPlugin,
@@ -487,8 +521,19 @@ impl TriggerBodySynthesizer for CypherTriggerSynthesizer {
     ) -> Result<(), String> {
         let plugin = SyntheticTriggerPlugin::from_declaration(decl)?;
         match plugin.subscription.predicate_source.as_deref() {
-            Some(source) => crate::triggers::check_predicate(source, registry)
-                .map_err(|e| format!("WHEN predicate `{source}` does not compile: {e}")),
+            Some(source) => {
+                let empty = uni_query::CustomFunctionRegistry::new();
+                let guard =
+                    match &self.custom_functions {
+                        Some(lock) => Some(lock.read().map_err(|_| {
+                            "the custom function registry lock is poisoned".to_owned()
+                        })?),
+                        None => None,
+                    };
+                let custom = guard.as_deref().unwrap_or(&empty);
+                crate::triggers::check_predicate(source, registry, custom)
+                    .map_err(|e| format!("WHEN predicate `{source}` does not compile: {e}"))
+            }
             None => Ok(()),
         }
     }
@@ -583,20 +628,62 @@ mod tests {
     }
 
     #[test]
-    fn empty_filter_falls_back_to_all_events() {
+    fn empty_filter_matches_every_event() {
         let p = parse_event_filter("", "q").expect("parse");
         assert_eq!(p.events.0, fallback_all_events().events.0);
         assert!(p.labels.is_none());
     }
 
     #[test]
-    fn unrecognized_verb_falls_back_but_keeps_scope() {
-        // Node-scoped (`ON :Person`) but no valid verb → node events only.
-        let p = parse_event_filter("FROBNICATE ON :Person", "q").expect("parse");
+    fn omitted_verbs_match_every_verb_in_scope() {
+        let p = parse_event_filter("ON :Person WHEN n.age > 1", "q").expect("parse");
         assert_eq!(p.events.0, node_mask());
         assert_eq!(
             p.labels.as_deref().map(|v| v.to_vec()),
             Some(vec![SmolStr::new("Person")])
+        );
+        assert_eq!(p.predicate_source.as_deref(), Some("n.age > 1"));
+    }
+
+    #[test]
+    fn unrecognized_verb_is_refused() {
+        // A misspelt verb used to fall back to every event in scope.
+        for (filter, needle) in [
+            ("FROBNICATE ON :Person", "`FROBNICATE` is not a verb"),
+            ("CREATE|FROB", "`FROB` is not a verb"),
+            ("CREATE|", "empty entry"),
+        ] {
+            let err = parse_event_filter(filter, "q").expect_err(filter);
+            assert!(
+                err.contains(needle) && err.contains("`q`"),
+                "{filter}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_clauses_are_refused() {
+        for (filter, needle) in [
+            ("CREATE ON :Person WHEN", "`WHEN` has no predicate"),
+            ("CREATE ON", "`ON` has no target"),
+            ("CREATE ON :", "names no label"),
+            ("CREATE ON -[:]-", "names no edge type"),
+            ("CREATE ON :Per son", "names no label"),
+            ("CREATE ON :Person [LATER]", "not a mode marker"),
+        ] {
+            let err = parse_event_filter(filter, "q").expect_err(filter);
+            assert!(err.contains(needle), "{filter}: {err}");
+        }
+    }
+
+    #[test]
+    fn brackets_inside_a_predicate_or_a_type_target_are_kept() {
+        let p = parse_event_filter("CREATE ON :Person WHEN n.tags[0] = 'a'", "q").expect("parse");
+        assert_eq!(p.predicate_source.as_deref(), Some("n.tags[0] = 'a'"));
+        let p = parse_event_filter("CREATE ON [:KNOWS]", "q").expect("parse");
+        assert_eq!(
+            p.edge_types.as_deref().map(|v| v.to_vec()),
+            Some(vec![SmolStr::new("KNOWS")])
         );
     }
 

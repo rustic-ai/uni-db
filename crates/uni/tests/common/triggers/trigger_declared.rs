@@ -370,3 +370,154 @@ async fn declared_trigger_predicate_calls_a_plugin_function() -> Result<()> {
     assert_eq!(count_label(&db, "PredLog").await?, 1);
     Ok(())
 }
+
+/// A `WHEN` predicate may call a function registered with `db.functions()`,
+/// as a query may. The trigger compile registered only the plugin scalars, so
+/// such a predicate was refused as calling an unknown function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_predicate_calls_a_custom_function() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.functions()
+        .register("doubleAge", |args| match args.first() {
+            Some(uni_db::Value::Int(n)) => Ok(uni_db::Value::Int(n * 2)),
+            _ => Ok(uni_db::Value::Null),
+        })?;
+    declare_trigger(
+        &db,
+        "mycorp.custom_gate",
+        "CREATE ON :Person WHEN doubleAge(n.age) > 50",
+    )
+    .await?;
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 10})").await?;
+    tx.commit().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 40})").await?;
+    tx.commit().await?;
+
+    let n = wait_for_count(&db, "PredLog", 1, Duration::from_secs(5)).await;
+    assert_eq!(n, 1, "the predicate fired for the matching row only");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count_label(&db, "PredLog").await?, 1);
+    Ok(())
+}
+
+/// An event filter is `[VERB ('|' VERB)*] [ON target] [WHEN predicate]`:
+/// a word in the verb list that is not a verb, an `ON` with no target and a
+/// `WHEN` with no predicate are refused at declaration, naming the trigger
+/// and the offending part. They used to fall back to "every event" (a
+/// misspelt `CRAETE ON :Person` fired on every update and delete too) or to
+/// drop the clause, with a log warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_with_a_malformed_filter_is_refused() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let baseline = db.plugin_registry().triggers().len();
+    for (filter, needle) in [
+        ("CRAETE ON :Person", "CRAETE"),
+        ("CREATE|FROB ON :Person", "FROB"),
+        ("CREATE ON :Person WHEN", "WHEN"),
+        ("CREATE ON", "ON"),
+        ("CREATE ON -[:]-", "edge type"),
+    ] {
+        let err = declare_trigger(&db, "mycorp.malformed", filter)
+            .await
+            .expect_err(filter);
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("mycorp.malformed") && msg.contains(needle),
+            "{filter}: {msg}"
+        );
+    }
+    assert_eq!(
+        db.plugin_registry().triggers().len(),
+        baseline,
+        "a refused declaration must not register a trigger"
+    );
+    Ok(())
+}
+
+/// An empty event filter, or one with no verb list, means every verb: the
+/// documented meaning, with no warning. `''` fires on node and edge creates,
+/// updates and deletes; `ON :Person` on every `:Person` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_with_no_verbs_fires_on_every_verb() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    declare_trigger(&db, "mycorp.everything", "").await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Item {v: 1})-[:REL]->(:Item {v: 2})")
+        .await?;
+    tx.commit().await?;
+    // Two node creates and one edge create.
+    let n = wait_for_count(&db, "PredLog", 3, Duration::from_secs(5)).await;
+    assert!(n >= 3, "creates: {n}");
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (i:Item {v: 1}) SET i.v = 3").await?;
+    tx.commit().await?;
+    let n = wait_for_count(&db, "PredLog", 4, Duration::from_secs(5)).await;
+    assert!(n >= 4, "update: {n}");
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (i:Item) DETACH DELETE i").await?;
+    tx.commit().await?;
+    let n = wait_for_count(&db, "PredLog", 7, Duration::from_secs(5)).await;
+    assert!(n >= 7, "deletes: {n}");
+    Ok(())
+}
+
+/// Find the declared-plugin sidecar under `root`.
+fn find_sidecar(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.ends_with("_system/declared_plugins.json") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// A trigger declaration stored by an earlier release with a filter that no
+/// longer parses (a misspelt verb that used to fall back to every event) does
+/// not stop the database from opening: it is not installed, and
+/// `listDeclared` reports it inactive so it can be dropped and declared again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_trigger_whose_filter_no_longer_parses_is_inactive_after_reopen() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("meta").to_string_lossy().to_string();
+    let baseline;
+    {
+        let db = Uni::open(path.clone()).build().await?;
+        baseline = db.plugin_registry().triggers().len();
+        declare_trigger(&db, "mycorp.legacy", "CREATE ON :Person").await?;
+        db.shutdown().await?;
+    }
+    let sidecar = find_sidecar(tmp.path()).expect("declared-plugin sidecar");
+    let stored = std::fs::read_to_string(&sidecar)?;
+    assert!(stored.contains("CREATE ON :Person"), "{stored}");
+    std::fs::write(
+        &sidecar,
+        stored.replace("CREATE ON :Person", "CRAETE ON :Person"),
+    )?;
+
+    let db = Uni::open(path).build().await?;
+    assert_eq!(
+        db.plugin_registry().triggers().len(),
+        baseline,
+        "a declaration whose filter does not parse must not be installed"
+    );
+    let rows = db
+        .session()
+        .query("CALL uni.plugin.listDeclared() YIELD qname, active RETURN qname, active")
+        .await?;
+    let legacy = rows
+        .rows()
+        .iter()
+        .find(|r| r.get::<String>("qname").ok().as_deref() == Some("mycorp.legacy"))
+        .expect("the declaration is still listed");
+    assert!(!legacy.get::<bool>("active")?, "it is listed as inactive");
+    Ok(())
+}

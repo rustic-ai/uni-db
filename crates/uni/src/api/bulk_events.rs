@@ -38,8 +38,12 @@ impl DbBulkEventSink {
 }
 
 pub(crate) fn router(inner: &UniInner) -> Result<TriggerRouter, uni_common::UniError> {
+    let custom = inner.custom_functions.read().map_err(|_| {
+        uni_common::UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+    })?;
     Ok(TriggerRouter::from_registry_with_queue(
         &inner.plugin_registry,
+        &custom,
         Some(Arc::clone(&inner.defer_queue)),
         Arc::clone(&inner.ec_queue),
     )?

@@ -115,9 +115,13 @@ fn deferred_trigger_fires_for_aborted_transaction() {
         std::time::Duration::from_secs(1),
         10_000,
     );
-    let router =
-        TriggerRouter::from_registry_with_queue(&registry, Some(Arc::clone(&queue)), ec_queue)
-            .unwrap();
+    let router = TriggerRouter::from_registry_with_queue(
+        &registry,
+        &uni_query::CustomFunctionRegistry::new(),
+        Some(Arc::clone(&queue)),
+        ec_queue,
+    )
+    .unwrap();
 
     // Build a mutation-event log with one vertex write (→ NODE_UPDATE).
     let mut l0 = L0Buffer::new(0, None);

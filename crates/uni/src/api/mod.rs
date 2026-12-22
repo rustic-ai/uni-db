@@ -929,6 +929,7 @@ impl UniInner {
             &forked_storage,
             &prop_manager,
             &self.plugin_registry,
+            &self.custom_functions,
             fork_wal_hwm,
             true,
         )
@@ -2788,10 +2789,17 @@ impl UniBuilder {
         // sidecar root — for those, persistence falls back to
         // `NullPersistence`.
         let persistence_data_path: Option<std::path::PathBuf> = wal_fs_root.clone();
-        let builtin_install =
-            register_builtin_plugins(&plugin_registry, persistence_data_path.as_deref()).expect(
-                "BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry",
-            );
+        // The `db.functions()` registry, shared by the query executors and
+        // by every trigger-predicate compile (declaration and commit).
+        let custom_functions = Arc::new(std::sync::RwLock::new(
+            uni_query::CustomFunctionRegistry::new(),
+        ));
+        let builtin_install = register_builtin_plugins(
+            &plugin_registry,
+            persistence_data_path.as_deref(),
+            &custom_functions,
+        )
+        .expect("BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry");
         let custom_persistence_sink = builtin_install.cypher_sink;
         let builtin_plugins = builtin_install.plugins;
 
@@ -3398,6 +3406,7 @@ impl UniBuilder {
                 &storage,
                 &prop_manager,
                 &plugin_registry,
+                &custom_functions,
                 wal_high_water_mark,
                 !read_only,
             )
@@ -3952,9 +3961,7 @@ impl UniBuilder {
                 active_session_count: AtomicUsize::new(0),
                 total_queries: AtomicU64::new(0),
                 total_commits: AtomicU64::new(0),
-                custom_functions: Arc::new(std::sync::RwLock::new(
-                    uni_query::CustomFunctionRegistry::new(),
-                )),
+                custom_functions,
                 df_session_template,
                 executor_template,
                 fork_registry,

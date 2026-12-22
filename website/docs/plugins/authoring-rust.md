@@ -239,7 +239,9 @@ fn register(&self, r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
 A scalar implementation is an `Arc<dyn ScalarPluginFn>` that exposes its `FnSignature` and an
 invoke method over Arrow batches. See the built-in `identity` scalar in
 `crates/uni-plugin-builtin/src/scalar_fns/mod.rs` for the full shape, including `FnSignature`
-(`ArgType` / `NullHandling`) and error reporting via `FnError`.
+(`ArgType` / `NullHandling`) and error reporting via `FnError`. The host converts each argument
+to the `ArgType::Primitive` type the signature declares before `invoke` is called (see
+[argument conversion](authoring.md#the-registered-qname-and-signature)), so `invoke` may downcast to it.
 
 Build an `FnError` with `FnError::new(code, message)` (or `FnError::retryable`). When the failure
 comes from another error, attach it with `.with_cause(err)`: a typed engine error behind it (a

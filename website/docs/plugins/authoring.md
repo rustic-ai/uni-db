@@ -137,6 +137,20 @@ is the planner-side echo of `determinism: "pure"`, and
 `null_handling: "propagate"` means a null in any argument yields a null
 result without the plugin being called.
 
+Each argument reaches the function in the Arrow type it declares, wherever
+the function is called (a query, a trigger predicate, a procedure argument,
+a Locy rule). A value of another type is converted when the declared type
+holds it exactly: any integer or float width to a declared numeric type (an
+`Int32` property or the `UInt8` trigger column `event_kind` to `int64`, an
+integer literal to `float64`, an integral `2.0` to `int64`), any string type
+to `utf8`, and a schemaless property value (decoded from its stored form).
+A value the declared type cannot hold exactly (`2.5` or `3000000000` where
+`int32` is declared, an integer above 2^53 where `float64` is) fails the
+query with `TypeError: InvalidArgumentValue`, and an argument whose type
+never converts (a string where `int64` is declared) is refused when the
+query is planned, with `InvalidArgumentType`. Declare `CypherValue` for an
+argument that takes any value as it arrives.
+
 ### Declared vs granted: effective capabilities
 
 A capability the plugin **declares** is only useful if the host **grants** it

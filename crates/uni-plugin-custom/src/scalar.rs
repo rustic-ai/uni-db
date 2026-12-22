@@ -59,6 +59,24 @@ impl DeclaredScalarFn {
         }
     }
 
+    /// The signature of a function declared with `uni.plugin.declareFunction`:
+    /// `arity` untyped arguments (`ArgType::CypherValue`, any Cypher value,
+    /// passed through as it arrives) returning `returns`.
+    ///
+    /// A declaration names its arguments but not their types, and the body
+    /// reads each argument as whatever value it holds. Declaring them `Utf8`
+    /// claimed a type nothing enforced; the plugin-scalar adapter now converts
+    /// every argument to its declared type, which would have refused a number.
+    #[must_use]
+    pub fn untyped_signature(returns: DataType, arity: usize) -> FnSignature {
+        FnSignature {
+            args: vec![ArgType::CypherValue; arity],
+            returns: ArgType::Primitive(returns),
+            volatility: Volatility::Volatile,
+            null_handling: NullHandling::UserHandled,
+        }
+    }
+
     /// Construct a default [`FnSignature`] given an Arrow return type
     /// and a list of `(name, type)` pairs for arguments.
     #[must_use]

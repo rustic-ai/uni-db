@@ -406,35 +406,11 @@ impl Executor {
                 Arc::clone(&df_runtime),
             );
             crate::query::df_udfs::register_cypher_udfs(&session)?;
-            // Instance-scope, legacy `CustomFunctionRegistry` shadow path
-            // (db.register_function() entries + apoc-core mirrors). Routed
-            // through the plugin-registry adapter (plugin-fw).
-            if let Some(ref registry) = self.custom_function_registry {
-                crate::query::df_udfs_plugin::register_custom_functions_as_plugin_scalars(
-                    &session, registry,
-                )?;
-            }
-            // Instance-scope, **host** plugin registry (M8.6 follow-up):
-            // `Uni::load_python_plugin` / `Uni::load_rhai_plugin` /
-            // `Uni::load_wasm_*` and other host-level plugin-load paths
-            // register into `UniInner.plugin_registry`. The executor
-            // reaches that registry via the procedure-registry's
-            // attached handle (set by `Uni::build` at construction time).
-            // Without this branch, scalars added through
-            // `Uni::load_*_plugin` were invisible to Cypher's UDF
-            // resolution despite being directly invokable via
-            // `db.plugin_registry().scalar_fn(...)`.
-            if let Some(ref host_pr) = host_plugin_registry {
-                crate::query::df_udfs_plugin::register_plugin_scalar_udfs(&session, host_pr)?;
-            }
-            // Session-scope (M8.6): when the call is inside a
-            // `scoped_with_session_plugin_registry` scope (set by a host
-            // crate's per-query execution path), register the session's
-            // local plugin scalars *last* so they shadow instance entries
-            // by name (DataFusion's `register_udf` is last-write-wins).
-            if let Some(ref session_local) = session_local_registry {
-                crate::query::df_udfs_plugin::register_plugin_scalar_udfs(&session, session_local)?;
-            }
+            self.register_statement_functions(
+                &session,
+                host_plugin_registry.as_ref(),
+                session_local_registry.as_ref(),
+            )?;
             session
         };
         let session_ctx = Arc::new(SyncRwLock::new(session));
@@ -1323,6 +1299,9 @@ impl Executor {
     ) -> BoxFuture<'a, Result<Vec<HashMap<String, Value>>>> {
         Box::pin(async move {
             let query_type = Self::get_plan_type(&plan);
+            // A function nothing registers in a row-evaluated position is
+            // refused here, before any of the statement runs.
+            self.check_row_evaluated_functions(&plan)?;
             let ctx = self.get_context().await;
             let start = Instant::now();
 
@@ -1580,6 +1559,13 @@ impl Executor {
                 let this = this.clone();
                 let prop_manager = prop_manager.clone();
                 let params = params.clone();
+
+                // A function nothing registers in a row-evaluated position is
+                // refused before any of the statement runs. Checked when the
+                // stream is first polled, inside the caller's session scope.
+                if let Err(e) = this.check_row_evaluated_functions(&plan) {
+                    return stream::once(async move { Err(e) }).boxed();
+                }
 
                 if this.is_ddl_or_admin(&plan) {
                     let fut = async move {

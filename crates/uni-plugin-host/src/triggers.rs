@@ -77,6 +77,7 @@ use uni_plugin::traits::trigger::{
     FireMode, MutationBatch, TriggerContext, TriggerEventMask, TriggerOutcome, TriggerPhase,
     TriggerPlugin, TriggerSubscription,
 };
+use uni_query::CustomFunctionRegistry;
 use uni_store::runtime::L0Manager;
 use uni_store::runtime::l0::L0Buffer;
 
@@ -134,6 +135,7 @@ pub fn event_row_schema() -> SchemaRef {
 fn compile_predicate(
     source: &str,
     plugins: &PluginRegistry,
+    custom: &CustomFunctionRegistry,
 ) -> Result<(Arc<dyn PhysicalExpr>, HashSet<String>), String> {
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::LogicalPlanBuilder;
@@ -161,8 +163,12 @@ fn compile_predicate(
     // invoke them at evaluation time.
     uni_query::query::df_udfs::register_cypher_udfs(&ctx)
         .map_err(|e| format!("udf-register: {e}"))?;
-    // The database's plugin scalar functions, as a query's planner registers
-    // them, so a predicate may call one.
+    // The database's functions, registered in the order a query's planner
+    // registers them (`db.functions()` custom functions, then plugin scalars,
+    // which shadow a custom function of the same name), so a predicate may
+    // call any function a query may.
+    uni_query::query::df_udfs_plugin::register_custom_functions_as_plugin_scalars(&ctx, custom)
+        .map_err(|e| format!("udf-register: {e}"))?;
     uni_query::query::df_udfs_plugin::register_plugin_scalar_udfs(&ctx, plugins)
         .map_err(|e| format!("udf-register: {e}"))?;
     let state = ctx.state();
@@ -217,8 +223,9 @@ fn compile_predicate(
     Ok((physical, props_referenced))
 }
 
-/// Compile a trigger's `predicate_source` against `plugins`, as the commit
-/// path will, and report why it does not compile.
+/// Compile a trigger's `predicate_source` against `plugins` and the
+/// `db.functions()` registry `custom`, as the commit path will, and report
+/// why it does not compile.
 ///
 /// Hosts call this where a trigger is declared or registered, so a predicate
 /// that would fail (a syntax error, a reference outside the event row, a call
@@ -229,8 +236,12 @@ fn compile_predicate(
 ///
 /// Returns the reason the predicate does not compile; an unknown function is
 /// reported as `SyntaxError: UnknownFunction - Unknown function '<name>' ...`.
-pub fn check_predicate(source: &str, plugins: &PluginRegistry) -> Result<(), String> {
-    compile_predicate(source, plugins).map(|_| ())
+pub fn check_predicate(
+    source: &str,
+    plugins: &PluginRegistry,
+    custom: &CustomFunctionRegistry,
+) -> Result<(), String> {
+    compile_predicate(source, plugins, custom).map(|_| ())
 }
 
 /// Walk `expr` and replace every `ScalarFunction` whose name matches a
@@ -518,9 +529,29 @@ impl TriggerRouter {
     pub fn from_registry(reg: &PluginRegistry) -> Result<Self, UniError> {
         // No wired queues: deferrals warn-and-drop and EventualConsistency
         // buffers into an unwired `EcQueue` (a no-op on flush). Matches the
-        // legacy read-only / test fallback for the deferral queue.
+        // legacy read-only / test fallback for the deferral queue. No custom
+        // functions: a predicate calling one does not compile here.
         Self::from_registry_with_queue(
             reg,
+            &CustomFunctionRegistry::new(),
+            None,
+            EcQueue::new(None, Duration::from_secs(1), 10_000),
+        )
+    }
+
+    /// [`Self::from_registry`], compiling predicates against the database's
+    /// `db.functions()` registry `custom` as well as `reg`'s plugin scalars.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::from_registry`].
+    pub fn from_registry_with_functions(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+    ) -> Result<Self, UniError> {
+        Self::from_registry_with_queue(
+            reg,
+            custom,
             None,
             EcQueue::new(None, Duration::from_secs(1), 10_000),
         )
@@ -528,13 +559,16 @@ impl TriggerRouter {
 
     /// Variant that wires in a per-`Uni` deferral queue so
     /// `TriggerOutcome::Defer` enqueues for re-firing instead of
-    /// being warned and dropped.
+    /// being warned and dropped, and compiles predicates against the
+    /// database's `db.functions()` registry `custom` as well as `reg`'s
+    /// plugin scalars.
     ///
     /// # Errors
     ///
     /// Same as [`Self::from_registry`].
     pub fn from_registry_with_queue(
         reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
         defer_queue: Option<Arc<DeferralQueue>>,
         ec_queue: Arc<EcQueue>,
     ) -> Result<Self, UniError> {
@@ -558,8 +592,8 @@ impl TriggerRouter {
             let (compiled_predicate, properties_referenced) = match sub.predicate_source.as_deref()
             {
                 Some(src) => {
-                    let (expr, refs) =
-                        compile_predicate(src, reg).map_err(|e| UniError::TriggerRejected {
+                    let (expr, refs) = compile_predicate(src, reg, custom).map_err(|e| {
+                        UniError::TriggerRejected {
                             trigger: name.clone(),
                             reason: format!(
                                 "predicate_source compile failed: {e}. \
@@ -569,7 +603,8 @@ impl TriggerRouter {
                                  references `n.<prop>` (post-mutation) / \
                                  `old.<prop>` (pre-image)."
                             ),
-                        })?;
+                        }
+                    })?;
                     (Some(expr), refs)
                 }
                 None => (None, HashSet::new()),

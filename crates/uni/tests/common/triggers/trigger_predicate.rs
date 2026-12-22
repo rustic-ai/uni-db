@@ -394,3 +394,55 @@ async fn a_trigger_predicate_calls_its_plugins_own_scalar() -> Result<()> {
     );
     Ok(())
 }
+
+/// A trigger predicate passing the `UInt8` column `event_kind` to a scalar
+/// declaring `Int64` fires: the argument widens to the declared type. It was
+/// handed over as `UInt8`, the function's downcast failed, and the
+/// after-commit trigger silently never fired.
+#[tokio::test]
+async fn a_trigger_predicate_widens_event_kind_to_the_declared_type() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let plugin = TriggerPluginWithPredicate::new("tp.wide", "tp.wide.twice(event_kind) = 2", true);
+    let counter = Arc::clone(&plugin.counter);
+    db.add_plugin(plugin)?;
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:_AuditMe {x: 1})").await?;
+    tx.commit().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (n:_AuditMe {x: 1}) SET n.x = 2").await?;
+    tx.commit().await?;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "the create (event_kind 1, doubled to 2) fires; the update does not"
+    );
+    Ok(())
+}
+
+/// A trigger predicate passing a column whose type never converts to the
+/// scalar's declared type is refused at install, naming the argument.
+#[tokio::test]
+async fn add_plugin_refuses_a_predicate_argument_of_an_inconvertible_type() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let err = db
+        .add_plugin(TriggerPluginWithPredicate::new(
+            "tp.mistyped",
+            "tp.mistyped.twice(label) = 2",
+            true,
+        ))
+        .expect_err("a Utf8 column passed where Int64 is declared must be refused");
+    match err {
+        UniError::PluginRefused {
+            reason, message, ..
+        } => {
+            assert_eq!(reason, uni_db::PluginRefusal::TriggerPredicate);
+            assert!(
+                message.contains("InvalidArgumentType") && message.contains("argument 1"),
+                "{message}"
+            );
+        }
+        other => panic!("expected PluginRefused, got {other:?}"),
+    }
+    Ok(())
+}

@@ -92,6 +92,7 @@ pub(crate) async fn replay_wal(
     storage: &Arc<StorageManager>,
     properties: &PropertyManager,
     registry: &PluginRegistry,
+    custom_functions: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
     wal_high_water_mark: u64,
     announce: bool,
 ) -> Result<(usize, Vec<RecoveredCommit>), UniError> {
@@ -104,7 +105,13 @@ pub(crate) async fn replay_wal(
     };
     // The consumers the events are built for: those registered now, which are
     // the ones the open reactivates (declared triggers) before this runs.
-    let router = TriggerRouter::from_registry(registry).or_else(|e| {
+    let router = {
+        let custom = custom_functions.read().map_err(|_| {
+            UniError::Internal(anyhow::anyhow!("custom function registry poisoned"))
+        })?;
+        TriggerRouter::from_registry_with_functions(registry, &custom)
+    }
+    .or_else(|e| {
         tracing::error!(
             error = %e,
             "WAL recovery: the trigger registry could not be read; no trigger fires for the \

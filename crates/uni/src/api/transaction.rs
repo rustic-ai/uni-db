@@ -1388,6 +1388,9 @@ impl Transaction {
         // are registered (zero overhead on the hot path).
         let trigger_router = TriggerRouter::from_registry_with_queue(
             &self.db.plugin_registry,
+            &*self.db.custom_functions.read().map_err(|_| {
+                UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+            })?,
             Some(Arc::clone(&self.db.defer_queue)),
             Arc::clone(&self.db.ec_queue),
         )?

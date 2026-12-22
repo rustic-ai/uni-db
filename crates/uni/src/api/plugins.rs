@@ -102,6 +102,7 @@ pub(crate) fn py_plugin_err_to_uni(
 /// under.
 pub(crate) fn with_loading_registrar<T>(
     registry: &Arc<uni_plugin::PluginRegistry>,
+    custom: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
     placeholder: &str,
     caps: &uni_plugin::CapabilitySet,
     f: impl FnOnce(&mut uni_plugin::PluginRegistrar) -> Result<T>,
@@ -114,7 +115,7 @@ pub(crate) fn with_loading_registrar<T>(
     before_commit(&plugin_id)?;
     let triggers = r.staged_triggers().to_vec();
     r.commit_to_registry().map_err(plugin_err_to_uni)?;
-    if let Err(e) = check_committed_triggers(&plugin_id, &triggers, registry) {
+    if let Err(e) = check_committed_triggers(&plugin_id, &triggers, registry, custom) {
         registry.remove_plugin(&plugin_id);
         return Err(e);
     }
@@ -122,8 +123,9 @@ pub(crate) fn with_loading_registrar<T>(
 }
 
 /// Compile the predicate of every trigger in `triggers` (those a registrar
-/// staged for `plugin`, now committed) against `registry`, as the commit
-/// path's trigger router will.
+/// staged for `plugin`, now committed) against `registry` and the
+/// `db.functions()` registry `custom`, as the commit path's trigger router
+/// will.
 ///
 /// Every install path (the dynamic loaders and native `add_plugin` /
 /// `reload`) calls this right after its commit and takes the plugin back out
@@ -138,24 +140,36 @@ fn check_committed_triggers(
     plugin: &uni_plugin::PluginId,
     triggers: &[Arc<dyn uni_plugin::traits::trigger::TriggerPlugin>],
     registry: &uni_plugin::PluginRegistry,
+    custom: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
 ) -> Result<()> {
+    if triggers
+        .iter()
+        .all(|t| t.subscription().predicate_source.is_none())
+    {
+        return Ok(());
+    }
+    let custom = custom.read().map_err(|_| {
+        UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+    })?;
     for trigger in triggers {
         let subscription = trigger.subscription();
         let Some(source) = subscription.predicate_source.as_deref() else {
             continue;
         };
-        uni_plugin_host::triggers::check_predicate(source, registry).map_err(|reason| {
-            let trigger = subscription.docs.lines().next().unwrap_or_default();
-            UniError::PluginRefused {
-                plugin: plugin.to_string(),
-                reason: PluginRefusal::TriggerPredicate,
-                message: format!(
-                    "plugin `{plugin}` was not installed: its trigger `{trigger}` has a \
+        uni_plugin_host::triggers::check_predicate(source, registry, &custom).map_err(
+            |reason| {
+                let trigger = subscription.docs.lines().next().unwrap_or_default();
+                UniError::PluginRefused {
+                    plugin: plugin.to_string(),
+                    reason: PluginRefusal::TriggerPredicate,
+                    message: format!(
+                        "plugin `{plugin}` was not installed: its trigger `{trigger}` has a \
                      predicate_source `{source}` that does not compile: {reason}. Fix the \
                      predicate, or register the function it calls first"
-                ),
-            }
-        })?;
+                    ),
+                }
+            },
+        )?;
     }
     Ok(())
 }
@@ -273,6 +287,7 @@ pub(crate) fn scoped_procedure_mode(
 pub(crate) fn register_builtin_plugins(
     registry: &Arc<uni_plugin::PluginRegistry>,
     data_path: Option<&std::path::Path>,
+    custom_functions: &Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
 ) -> std::result::Result<BuiltinInstall, uni_plugin::PluginError> {
     use uni_plugin::{Plugin, PluginRegistrar};
 
@@ -365,8 +380,10 @@ pub(crate) fn register_builtin_plugins(
             Arc::new(crate::synthetic_procedure::CypherProcedureSynthesizer::new());
         // WS-A — trigger synthesizer so `declareTrigger` installs a real
         // `TriggerPlugin` that fires on the commit path.
-        let trigger_synthesizer: Arc<dyn uni_plugin_custom::TriggerBodySynthesizer> =
-            Arc::new(crate::synthetic_trigger::CypherTriggerSynthesizer::new());
+        let trigger_synthesizer: Arc<dyn uni_plugin_custom::TriggerBodySynthesizer> = Arc::new(
+            crate::synthetic_trigger::CypherTriggerSynthesizer::new()
+                .with_custom_functions(Arc::clone(custom_functions)),
+        );
         let plugin = uni_plugin_custom::CustomPlugin::new(Arc::clone(registry), persistence)
             .map_err(|e| uni_plugin::PluginError::internal(format!("uni-plugin-custom: {e}")))?
             .with_procedure_synthesizer(synthesizer)
@@ -803,9 +820,12 @@ impl Uni {
             shutdown_contained(plugin.as_ref());
             return Err(plugin_err_to_uni(e));
         }
-        if let Err(e) =
-            check_committed_triggers(&manifest.id, &triggers, &self.inner.plugin_registry)
-        {
+        if let Err(e) = check_committed_triggers(
+            &manifest.id,
+            &triggers,
+            &self.inner.plugin_registry,
+            &self.inner.custom_functions,
+        ) {
             self.inner.plugin_registry.remove_plugin(&manifest.id);
             shutdown_contained(plugin.as_ref());
             return Err(e);
@@ -1021,9 +1041,12 @@ impl Uni {
                 restore(false);
                 return Err(plugin_err_to_uni(e));
             }
-            if let Err(e) =
-                check_committed_triggers(&plugin_id, &triggers, &self.inner.plugin_registry)
-            {
+            if let Err(e) = check_committed_triggers(
+                &plugin_id,
+                &triggers,
+                &self.inner.plugin_registry,
+                &self.inner.custom_functions,
+            ) {
                 restore(true);
                 return Err(e);
             }
@@ -1195,10 +1218,14 @@ impl Uni {
     ) -> Result<T> {
         use uni_plugin::lifecycle::{LifecycleState, PluginLifecycle};
         let _admin = self.inner.plugin_admin.lock.lock();
-        let (outcome, plugin_id) =
-            with_loading_registrar(&self.inner.plugin_registry, placeholder, caps, load, |id| {
-                self.check_id_free(id)
-            })?;
+        let (outcome, plugin_id) = with_loading_registrar(
+            &self.inner.plugin_registry,
+            &self.inner.custom_functions,
+            placeholder,
+            caps,
+            load,
+            |id| self.check_id_free(id),
+        )?;
         let plugin: Arc<dyn uni_plugin::Plugin> = Arc::new(GuestPlugin::new(
             plugin_id.clone(),
             &version_of(&outcome),

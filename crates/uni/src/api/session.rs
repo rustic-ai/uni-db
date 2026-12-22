@@ -546,6 +546,7 @@ impl Session {
             .map_err(crate::api::plugins::plugin_err_to_uni)?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
+            &self.db.custom_functions,
             "pyo3.session.loading",
             registrar_caps,
             |r| {
@@ -581,6 +582,7 @@ impl Session {
     ) -> Result<uni_plugin_pyo3::LoadOutcome> {
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
+            &self.db.custom_functions,
             "pyo3.session.loading",
             registrar_caps,
             |r| {
