@@ -21,11 +21,11 @@ use uni_common::core::schema::{
 };
 use uni_cypher::ast::{
     AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
-    CreateLabel, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
-    MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement, Query,
-    RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem,
-    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
-    WithRecursiveClause,
+    CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CypherLiteral,
+    Direction, DropConstraint, DropEdgeType, DropLabel, Expr, MatchClause, MergeClause,
+    NodePattern, PathPattern, Pattern, PatternElement, Query, RelationshipPattern, RemoveItem,
+    ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem, ShortestPathMode, ShowConstraints,
+    SortItem, Statement, UnaryOp, WindowSpec, WithClause, WithRecursiveClause,
 };
 
 /// Sentinel column name inserted into a variable's property set to request
@@ -12876,10 +12876,16 @@ impl QueryPlanner {
                     if_not_exists: c.if_not_exists,
                 })
             }
-            SchemaCommand::CreateFullTextIndex(cfg) => {
-                reject_unknown_index_options("FULLTEXT", &cfg.options, FULLTEXT_INDEX_OPTIONS)?;
-                let tokenizer = Self::parse_tokenizer_options(&cfg.options)?;
-                let with_positions = match cfg.options.get("with_positions") {
+            SchemaCommand::CreateFullTextIndex(CreateFullTextIndex {
+                name,
+                label,
+                properties,
+                options,
+                if_not_exists,
+            }) => {
+                reject_unknown_index_options("FULLTEXT", &options, FULLTEXT_INDEX_OPTIONS)?;
+                let tokenizer = Self::parse_tokenizer_options(&options)?;
+                let with_positions = match options.get("with_positions") {
                     None => true,
                     Some(v) => v.as_bool().ok_or_else(|| {
                         anyhow!("FULLTEXT index option `with_positions` must be a boolean")
@@ -12887,25 +12893,31 @@ impl QueryPlanner {
                 };
                 Ok(LogicalPlan::CreateFullTextIndex {
                     config: FullTextIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        properties: cfg.properties,
+                        name,
+                        label,
+                        properties,
                         tokenizer,
                         with_positions,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
-            SchemaCommand::CreateInvertedIndex(cfg) => {
-                reject_unknown_index_options("INVERTED", &cfg.options, INVERTED_INDEX_OPTIONS)?;
-                let normalize = match cfg.options.get("normalize") {
+            SchemaCommand::CreateInvertedIndex(CreateInvertedIndex {
+                name,
+                label,
+                property,
+                options,
+                if_not_exists,
+            }) => {
+                reject_unknown_index_options("INVERTED", &options, INVERTED_INDEX_OPTIONS)?;
+                let normalize = match options.get("normalize") {
                     None => true,
                     Some(v) => v.as_bool().ok_or_else(|| {
                         anyhow!("INVERTED index option `normalize` must be a boolean")
                     })?,
                 };
-                let max_terms_per_doc = match cfg.options.get("max_terms_per_doc") {
+                let max_terms_per_doc = match options.get("max_terms_per_doc") {
                     None => 10_000,
                     Some(v) => v
                         .as_i64()
@@ -12919,14 +12931,14 @@ impl QueryPlanner {
                 };
                 Ok(LogicalPlan::CreateInvertedIndex {
                     config: InvertedIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        property: cfg.property,
+                        name,
+                        label,
+                        property,
                         normalize,
                         max_terms_per_doc,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
             SchemaCommand::CreateScalarIndex(cfg) => {
@@ -12950,18 +12962,23 @@ impl QueryPlanner {
                     if_not_exists: cfg.if_not_exists,
                 })
             }
-            SchemaCommand::CreateJsonFtsIndex(cfg) => {
+            SchemaCommand::CreateJsonFtsIndex(CreateJsonFtsIndex {
+                name,
+                label,
+                column,
+                options,
+                if_not_exists,
+            }) => {
                 reject_unknown_index_options(
                     "JSON FULLTEXT",
-                    &cfg.options,
+                    &options,
                     &["with_positions", "paths"],
                 )?;
-                let with_positions = cfg
-                    .options
+                let with_positions = options
                     .get("with_positions")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let paths: Vec<String> = match cfg.options.get("paths") {
+                let paths: Vec<String> = match options.get("paths") {
                     None => Vec::new(),
                     Some(Value::List(items)) => items
                         .iter()
@@ -12978,14 +12995,14 @@ impl QueryPlanner {
                 };
                 Ok(LogicalPlan::CreateJsonFtsIndex {
                     config: JsonFtsIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        column: cfg.column,
+                        name,
+                        label,
+                        column,
                         paths,
                         with_positions,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
             SchemaCommand::DropIndex(drop) => Ok(LogicalPlan::DropIndex {

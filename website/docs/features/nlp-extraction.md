@@ -155,10 +155,18 @@ the procedures refuse it with an error naming the alias.
 | `top_per_pair` | int | model's calibrated value | Facts kept per entity pair. |
 | `rel_offsets` | map | — | Relation → keep-threshold offset. A fact is kept when its raw margin exceeds `-offset`, so a **lower** offset is a **higher** bar. |
 
-Unknown keys are rejected. `options` may be omitted for `uni.nlp.entities`,
-which takes `alias`, `entity_types` and `schema` only and skips the relation
-pass entirely. Under `schema`, `uni.nlp.entities` reads only the labels; an
-`edge_types` slice is rejected there.
+Unknown keys are rejected, including misspelled keys inside a `schema` map
+or a `{name, description}` entry. `options` may be omitted for
+`uni.nlp.entities`, which takes `alias`, `entity_types` and `schema` only and
+skips the relation pass entirely: `relations`, `top_per_pair` and
+`rel_offsets` are rejected there even when `null` or empty. Under `schema`,
+`uni.nlp.entities` reads only the labels; an `edge_types` slice is rejected
+there. Values are checked strictly: `top_per_pair` must be a positive integer,
+and each `rel_offsets` value a finite number within 32-bit float range. A
+rejected option raises `UniError::InvalidArgument` (Python:
+`UniInvalidArgumentError`), with a message that starts with
+`InvalidOption: uni.nlp.extract:` (or `uni.nlp.entities:`) and lists the keys
+accepted.
 
 Write relation descriptions that say which side is the head (`"the place
 where the head resides"`), avoid near-synonyms in one schema (they split the

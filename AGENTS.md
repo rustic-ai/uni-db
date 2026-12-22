@@ -99,6 +99,24 @@
   from scratch dropped the plugin registry, parameters, statistics, the L0
   manager or the config at ~19 sites (#362-#365 class K3).
 
+## Inputs are consumed or refused — invariant
+- **Every input is honoured completely or refused with a typed error; never
+  accepted and ignored.** Read an option map (procedure options, DDL `OPTIONS`,
+  `WITH {..}`, a Python dict converted to `Value`) through
+  `uni_common::options::OptionMap`: `take` / `take_in` / `take_enum` / `require`
+  each key, then `finish()`, which refuses every key not taken. Never
+  `map.get("k")` with a fallback. Its `OptionError` (prefix
+  `INVALID_OPTION_TAG`) becomes `UniError::InvalidArgument`
+  (`UniInvalidArgumentError` in Python).
+- **A single-consumer input is destructured with every field named** (no `..`,
+  no `field: _` without a registered reason), so a new field fails to compile
+  until it is consumed.
+- `check_source_patterns.py` (rule `consumed-inputs`) enforces both at the sites
+  listed in `scripts/ci/consumed_inputs.txt`, and checks that every field of the
+  wide config structs listed there is read somewhere; a dead field is listed
+  `dead` with the workstream that removes or wires it. Register a new option
+  parser or single-consumer site there when you add one.
+
 ## PROFILE metrics — invariant
 - **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
   builds a `uni_plugin::metered::OperatorMeter`, passes every child stream through

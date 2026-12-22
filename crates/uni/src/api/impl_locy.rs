@@ -4281,6 +4281,9 @@ fn map_native_df_error(e: impl std::fmt::Display, limits: LocyLimits) -> UniErro
     if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
         return missing;
     }
+    if let Some(refused) = UniError::invalid_option_from_message(&msg) {
+        return refused;
+    }
     UniError::Query {
         message: format!("LocyRuntimeError: {msg}"),
         query: None,

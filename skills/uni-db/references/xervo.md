@@ -371,8 +371,10 @@ YIELD sentence, text, speaker, sentiment, acts, act_scores, whole RETURN *
 - **Options:** `alias`, `relations`, `entity_types`, `schema` (`'graph'` or
   `{labels, edge_types}`, exclusive with the previous two), `top_per_pair`,
   `rel_offsets` (relation → offset; lower is a higher bar). Unknown keys are
-  rejected. `uni.nlp.extract` needs `relations` or `schema`; `options` may be
-  omitted for `uni.nlp.entities`. A `null` input yields no rows.
+  rejected (`UniInvalidArgumentError`, message `InvalidOption: ...`).
+  `uni.nlp.extract` needs `relations` or `schema`; `options` may be omitted for
+  `uni.nlp.entities`, which rejects `relations`, `top_per_pair` and
+  `rel_offsets` even when null or empty. A `null` input yields no rows.
 - **Only `asserted` / `reported` facts are claims about the world**; `planned`,
   `desired`, `questioned`, `hypothetical` are not. `negative` polarity is
   evidence against the same triple.

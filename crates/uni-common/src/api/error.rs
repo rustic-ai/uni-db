@@ -603,6 +603,13 @@ pub struct DeclaredTypeConflict {
     pub example_value: String,
 }
 
+/// Display prefix of a refused option ([`crate::options::OptionError`]), so
+/// the refusal survives the string boundary between the executor and the API
+/// layer as [`UniError::InvalidArgument`] (see
+/// [`UniError::invalid_option_from_message`]). Stable: the text after it is
+/// `<context>: <detail>`.
+pub const INVALID_OPTION_TAG: &str = "InvalidOption: ";
+
 /// Display prefix of [`UniError::DeclaredTypeConflict`] (see
 /// [`UniError::declared_type_conflict_from_message`]).
 pub const DECLARED_TYPE_CONFLICT_TAG: &str = "DeclaredTypeConflict: ";
@@ -751,6 +758,37 @@ impl UniError {
         Some(Self::WriteStalled {
             l1_runs: runs.parse().ok()?,
             hard_limit: hard.parse().ok()?,
+        })
+    }
+
+    /// Recovers the [`Self::InvalidArgument`] an
+    /// [`OptionError`](crate::options::OptionError) converts into from its
+    /// display text, wherever it sits in `msg` (upstream layers may prefix it).
+    ///
+    /// `arg` is the option map's context and `message` the refusal after it,
+    /// exactly as `UniError::from(option_error)` builds them.
+    ///
+    /// # Examples
+    /// ```
+    /// use uni_common::UniError;
+    /// use uni_common::options::OptionMap;
+    ///
+    /// let given = [("methd".to_owned(), uni_common::Value::Int(1))].into_iter().collect();
+    /// let err = OptionMap::from_map("uni.search", &given).finish().unwrap_err();
+    /// let back = UniError::invalid_option_from_message(&format!("Execution error: {err}"));
+    /// assert!(matches!(
+    ///     back,
+    ///     Some(UniError::InvalidArgument { arg, message })
+    ///         if arg == "uni.search" && message.starts_with("unknown option 'methd'")
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn invalid_option_from_message(msg: &str) -> Option<Self> {
+        let tail = &msg[msg.find(INVALID_OPTION_TAG)? + INVALID_OPTION_TAG.len()..];
+        let (context, detail) = tail.split_once(": ")?;
+        Some(Self::InvalidArgument {
+            arg: context.to_owned(),
+            message: detail.to_owned(),
         })
     }
 

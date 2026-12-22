@@ -610,6 +610,35 @@ async fn error_of(db: &Uni, cypher: &str) -> String {
     }
 }
 
+/// A refused option reaches the caller as `UniError::InvalidArgument`
+/// (Python: `UniInvalidArgumentError`), and options that only
+/// `uni.nlp.extract` reads are refused by `uni.nlp.entities` instead of being
+/// dropped, even when empty.
+#[tokio::test]
+async fn refused_options_are_invalid_argument_errors() -> Result<()> {
+    let (db, _) = db_with_mock().await?;
+    for cypher in [
+        "CALL uni.nlp.extract('x', {relations: ['r'], min_confidence: 0.5}) YIELD relation \
+         RETURN relation",
+        "CALL uni.nlp.entities('x', {rel_offsets: {}}) YIELD text RETURN text",
+        "CALL uni.nlp.entities('x', {top_per_pair: null}) YIELD text RETURN text",
+    ] {
+        match db.session().query(cypher).await {
+            Err(uni_db::UniError::InvalidArgument { arg, message }) => {
+                assert!(arg.starts_with("uni.nlp."), "{arg}: {message}");
+                assert!(
+                    message.contains("unknown option 'min_confidence'")
+                        || message.contains("applies only to uni.nlp.extract"),
+                    "{message}"
+                );
+            }
+            Err(other) => panic!("{cypher}: expected InvalidArgument, got {other:?}"),
+            Ok(_) => panic!("{cypher}: expected a refusal"),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn bad_options_and_models_fail_with_clear_errors() -> Result<()> {
     let (db, _) = db_with_mock().await?;

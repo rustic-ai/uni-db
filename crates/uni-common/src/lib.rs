@@ -11,6 +11,7 @@ pub mod cypher_value_codec;
 pub mod datetime;
 pub mod locy;
 pub mod muvera;
+pub mod options;
 pub mod sync;
 pub mod value;
 pub mod vector_index_opts;
@@ -32,8 +33,8 @@ pub mod graph {
 // Re-exports for convenience
 pub use api::error::{
     DeclaredTypeConflict, GRAPH_COMPUTE_INCOMPLETE_TAG, GraphComputeIncomplete,
-    GraphComputeIncompleteReason, LocyIncomplete, LocyIncompleteReason, PARAMETER_MISSING_TAG,
-    RESERVED_PROPERTY_TAG, Result, UNCOMMITTED_WRITES_TAG, UniError,
+    GraphComputeIncompleteReason, INVALID_OPTION_TAG, LocyIncomplete, LocyIncompleteReason,
+    PARAMETER_MISSING_TAG, RESERVED_PROPERTY_TAG, Result, UNCOMMITTED_WRITES_TAG, UniError,
 };
 pub use config::{CloudStorageConfig, CrdtDecodeMode, UniConfig};
 pub use core::edge_type::EdgeTypeId;

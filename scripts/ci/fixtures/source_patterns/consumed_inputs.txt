@@ -1,0 +1,21 @@
+# Fixture registry for the consumed-inputs negative control.
+destructure crates/demo/src/consumed.rs build_rest DemoBuilder -- trips: `..`
+destructure crates/demo/src/consumed.rs build_hidden DemoBuilder -- trips: `b: _`
+destructure crates/demo/src/consumed.rs build_ok DemoBuilder -- clean
+destructure crates/demo/src/consumed.rs build_ignored DemoBuilder -- clean through its ignore entry
+ignore crates/demo/src/consumed.rs build_ignored DemoBuilder.b -- fixture reason
+destructure crates/demo/src/consumed.rs build_missing DemoBuilder -- trips: a struct literal is not a destructure
+destructure crates/demo/src/consumed.rs plan DemoBuilder -- clean: a pattern inside a tuple variant
+destructure crates/demo/src/consumed.rs vanished DemoBuilder -- trips: the function is gone
+pending crates/demo/src/consumed.rs build_rest DemoBuilder -- W9: clean, names its workstream
+pending crates/demo/src/consumed.rs build_hidden DemoBuilder -- trips: names no workstream
+options crates/demo/src/consumed.rs Parser::parse_ok -- clean
+options crates/demo/src/consumed.rs parse_raw -- trips: no OptionMap
+options crates/demo/src/consumed.rs parse_no_finish -- trips: no finish()
+options crates/demo/src/consumed.rs parse_early -- trips: return Ok before finish()
+options crates/demo/src/consumed.rs parse_get -- trips: raw .get("extra")
+live crates/demo/src/consumed.rs DemoConfig -- fixture struct
+dead DemoConfig.owned_dead -- removed or wired by workstream W9
+dead DemoConfig.revived -- trips: listed dead but read
+dead DemoConfig.dead_no_owner -- trips: names no live field
+dead DemoConfig.unowned -- trips: names no owner

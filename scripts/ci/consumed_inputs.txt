@@ -1,0 +1,69 @@
+# Inputs are consumed or refused. check_source_patterns.py's `consumed-inputs`
+# rule reads this file; see its docstring for what each kind checks.
+#
+#   destructure FILE FN STRUCT       FN destructures STRUCT naming every field
+#   ignore FILE FN STRUCT.FIELD      one `_` binding allowed in that pattern
+#   pending FILE FN STRUCT           not exhaustive yet; the reason names the
+#                                    workstream that makes it so
+#   options FILE FN                  FN reads its option map through OptionMap
+#                                    and calls finish()
+#   live FILE STRUCT                 every pub field of STRUCT is read somewhere
+#   dead STRUCT.FIELD                a known-dead field and its owner workstream
+#
+# Every line ends with ` -- reason`. A `pending` or `dead` reason names a
+# workstream (W1..W7, from the Step 4 plan); the rule refuses one that does not.
+
+# --- Single-consumer sites: exhaustive destructure ---------------------------
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateFullTextIndex -- the only consumer of the FULLTEXT DDL node; a new field must reach the index config
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateInvertedIndex -- the only consumer of the INVERTED DDL node
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateJsonFtsIndex -- the only consumer of the JSON FULLTEXT DDL node
+destructure crates/uni-bulk/src/appender.rs AppenderBuilder::build AppenderBuilder -- every appender option must reach the bulk writer it builds
+
+pending crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- W7: `schema_file` is never read; W7 implements it and destructures the builder
+pending crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- W7: `options` (index type) and `where_clause` (partial index) are dropped; W7 implements `type` and refuses WHERE
+pending crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- W7: options are read with raw `.get`, unknown keys and values fall back; W7 moves them to OptionMap
+pending crates/uni-query/src/query/executor/write.rs execute_create_constraint CreateConstraint -- W7: IF NOT EXISTS is dropped at the walker and unnamed constraints share one name; W1 enforces edge EXISTS/CHECK
+pending crates/uni-query/src/query/executor/write.rs execute_drop_constraint DropConstraint -- W7: `if_exists` is passed as false
+pending crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition -- W1: `unique` on an edge-type property is dropped
+pending crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- W2: `return_clause` is never read; W2 refuses it and removes the field
+pending crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- W2: `return_clause` is never read; W2 refuses it and removes the field
+pending bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- W7: sync Python explain drops params and config
+pending bindings/uni-db/src/builders.rs SessionLocyBuilder::explain SessionLocyBuilder -- W7: sync Python Locy explain drops params and config
+pending bindings/uni-db/src/async_api.rs AsyncSessionQueryBuilder::explain AsyncSessionQueryBuilder -- W7: async Python explain drops params and config
+pending bindings/uni-db/src/async_api.rs AsyncSessionLocyBuilder::explain AsyncSessionLocyBuilder -- W7: async Python Locy explain drops params and config
+
+# --- Option maps read through uni_common::options::OptionMap -----------------
+options crates/uni-query/src/nlp.rs ExtractOptions::from_value -- uni.nlp.extract / uni.nlp.entities options and the Python extract_facts / extract_entities keywords
+
+# --- Wide shared structs: every field is read somewhere ----------------------
+live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict
+live crates/uni-common/src/config.rs CompactionConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs IndexRebuildConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs WriteThrottleConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs WriterLeaseConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs ObjectStoreConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs FileSandboxConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs ServerConfig -- public configuration type
+live crates/uni-locy/src/config.rs LocyConfig -- Locy evaluation configuration, Rust and Python
+live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature and pinning policy
+live crates/uni-bulk/src/bulk.rs BulkConfig -- bulk loader options, Rust and Python
+live crates/uni-plugin-host/src/observability.rs OtelConfig -- plugin tracing export
+live crates/uni-plugin/src/circuit_breaker.rs BreakerConfig -- plugin circuit breaker
+live crates/uni-store/src/runtime/writer.rs WriterConfig -- public writer configuration type
+live crates/uni-common/src/core/schema/index_types.rs VectorIndexConfig -- vector index definition (DDL, procedures, Python)
+live crates/uni-common/src/core/schema/index_types.rs SparseVectorIndexConfig -- sparse index definition
+live crates/uni-common/src/core/schema/index_types.rs FullTextIndexConfig -- full-text index definition
+live crates/uni-common/src/core/schema/index_types.rs InvertedIndexConfig -- inverted index definition
+live crates/uni-common/src/core/schema/index_types.rs JsonFtsIndexConfig -- JSON full-text index definition
+live crates/uni-common/src/core/schema/index_types.rs ScalarIndexConfig -- scalar index definition
+live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-embedding definition
+live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
+live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status
+
+dead UniConfig.max_frontier_size -- removed or wired by workstream W6b: read it in the shortest-path frontier check (hard-coded MAX_FRONTIER_SIZE = 500_000 today)
+dead CompactionConfig.worker_threads -- removed or wired by workstream W6b: compaction is one task; refuse values other than 1 and deprecate
+dead LocyConfig.top_k_proofs_training -- removed or wired by workstream W2: there is no training mode; deprecate, refuse Some(_), remove
+dead ServerConfig.allowed_origins -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
+dead ServerConfig.api_key -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
+dead ServerConfig.require_auth_for_metrics -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
+dead WriterConfig.max_mutations -- removed or wired by workstream W7: WriterConfig is never constructed outside its Default; deprecate, then remove it

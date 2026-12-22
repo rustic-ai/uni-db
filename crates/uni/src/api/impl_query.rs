@@ -114,6 +114,8 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
         }
     } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
         missing
+    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
+        refused
     } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
         reserved
     } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
@@ -157,6 +159,8 @@ fn into_execution_error(
         }
     } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
         missing
+    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
+        refused
     } else if let Some(refused) = UniError::uncommitted_writes_from_message(&msg) {
         refused
     } else if let Some(refusal) = classify_limit_refusal(&msg, timeout, max_mem) {
@@ -213,6 +217,8 @@ fn into_stream_error(
         }
     } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
         missing
+    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
+        refused
     } else if let Some(refused) = UniError::uncommitted_writes_from_message(&msg) {
         refused
     } else if let Some(refusal) = classify_limit_refusal(&msg, timeout, max_mem) {

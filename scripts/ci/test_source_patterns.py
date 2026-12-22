@@ -39,6 +39,24 @@ MUST_REPORT = [
     "crdt-decode: `: Crdt = serde_json::from_` at crates/demo/src/crdt.rs:22",
     "metered-operator: `NoMetrics` (crates/demo/src/exec.rs:5) implements ExecutionPlan without",
     "metered-operator: `HandTimed` (crates/demo/src/unmetered.rs:6) is in a file that builds no",
+    # consumed-inputs (a): exhaustive destructure.
+    "`build_rest` (crates/demo/src/consumed.rs:9) destructures `DemoBuilder` but uses `..`",
+    "`build_hidden` (crates/demo/src/consumed.rs:14) destructures `DemoBuilder` but binds `b` to `_`",
+    "`build_missing` (crates/demo/src/consumed.rs:28) does not destructure `DemoBuilder`",
+    "consumed-inputs: `vanished` is no longer defined in crates/demo/src/consumed.rs",
+    "pending entry for `build_hidden` / `DemoBuilder` (line 11) must name the workstream",
+    # consumed-inputs (b): option maps.
+    "`parse_raw` (crates/demo/src/consumed.rs:61) builds no `OptionMap`",
+    "`parse_no_finish` (crates/demo/src/consumed.rs:66) never calls `.finish()`",
+    "`parse_early` (crates/demo/src/consumed.rs:72) returns Ok at crates/demo/src/consumed.rs:75",
+    "`parse_get` (crates/demo/src/consumed.rs:82) reads key \"extra\" at crates/demo/src/consumed.rs:86",
+    # consumed-inputs (c): field liveness.
+    "`DemoConfig.dead` (crates/demo/src/consumed.rs) is never read",
+    "`DemoConfig.echoed` (crates/demo/src/consumed.rs) is never read",
+    "`DemoConfig.cloned` (crates/demo/src/consumed.rs) is never read",
+    "`DemoConfig.revived` is listed as dead (line 19) but is read at crates/demo/src/consumed.rs:",
+    "dead entry `DemoConfig.unowned` (line 21) must name the workstream",
+    "dead entry `DemoConfig.dead_no_owner` names no field of a `live` struct",
 ]
 MUST_NOT_REPORT = [
     "demo::registered",
@@ -63,6 +81,21 @@ MUST_NOT_REPORT = [
     "`InComment`",
     "`InUnitTest`",
     "`NoMetrics` (crates/demo/src/exec.rs:5) is in a file that builds no",
+    # consumed-inputs: a full destructure, an `ignore`d `_` binding, a pattern
+    # inside a tuple variant, a pending entry naming its workstream, a clean
+    # option parser (raw reads in a comment, a string or a same-named function
+    # outside its impl do not count), a field read once, a field read through
+    # a called method, a deprecated field and an owned dead field all pass.
+    "`build_ok`",
+    "`build_ignored`",
+    "`plan`",
+    "pending entry for `build_rest`",
+    "`Parser::parse_ok`",
+    "`parse_ok`",
+    "DemoConfig.used",
+    "DemoConfig.retired",
+    "DemoConfig.owned_dead",
+    "`DemoConfig.revived` (crates/demo/src/consumed.rs) is never read",
 ]
 
 
@@ -70,7 +103,8 @@ def main() -> int:
     done = subprocess.run(
         [sys.executable, str(HERE / "check_source_patterns.py"), "--root", str(FIXTURE),
          "--registry", str(FIXTURE / "failpoints.txt"),
-         "--exhaustive", str(FIXTURE / "exhaustive_fns.txt")],
+         "--exhaustive", str(FIXTURE / "exhaustive_fns.txt"),
+         "--consumed", str(FIXTURE / "consumed_inputs.txt")],
         capture_output=True,
         text=True,
     )

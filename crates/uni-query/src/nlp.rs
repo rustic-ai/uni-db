@@ -23,12 +23,14 @@
 
 // Rust guideline compliant
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use uni_common::Value;
 use uni_common::core::schema::{Schema, SchemaElementState};
+use uni_common::options::{OptionError, OptionMap};
 use uni_xervo::runtime::ModelRuntime;
 use uni_xervo::traits::{
     ExtractionSchema, LabelSpec, NlpCalibrationOverrides, NlpModel, NlpRequest, NlpResult,
@@ -68,6 +70,12 @@ impl fmt::Display for NlpExtractError {
 }
 
 impl std::error::Error for NlpExtractError {}
+
+impl From<OptionError> for NlpExtractError {
+    fn from(err: OptionError) -> Self {
+        NlpExtractError::InvalidArgument(err.to_string())
+    }
+}
 
 fn invalid(msg: impl Into<String>) -> NlpExtractError {
     NlpExtractError::InvalidArgument(msg.into())
@@ -248,71 +256,52 @@ impl ExtractOptions {
 
     /// Parse the Cypher `options` map. `Null` means all defaults.
     ///
+    /// Every key is read through an [`OptionMap`]: `uni.nlp.entities` reads
+    /// only `alias`, `entity_types` and `schema`, so a relation option given
+    /// to it (even `null` or empty) is refused rather than dropped.
+    ///
     /// # Errors
     ///
-    /// [`NlpExtractError::InvalidArgument`] for an unknown key, a value of the
-    /// wrong type, or a combination [`ExtractOptions::validate`] rejects.
+    /// [`NlpExtractError::InvalidArgument`] for an unknown key, a key the
+    /// procedure does not read, a value of the wrong type or out of range
+    /// (an offset that is not a finite `f32`), or a combination
+    /// [`ExtractOptions::validate`] rejects. Option refusals carry the
+    /// `InvalidOption:` prefix, which the API maps to
+    /// `UniError::InvalidArgument`.
     pub fn from_value(value: &Value, kind: ExtractKind) -> Result<Self, NlpExtractError> {
-        const KEYS: &[&str] = &[
-            "alias",
-            "relations",
-            "entity_types",
-            "schema",
-            "top_per_pair",
-            "rel_offsets",
-        ];
+        let mut map = OptionMap::from_value(kind.procedure(), value)?;
         let mut opts = Self::default();
-        let map = match value {
-            Value::Null => {
-                opts.validate(kind)?;
-                return Ok(opts);
+        if let Some(alias) = map.take::<String>("alias")? {
+            opts.alias = alias;
+        }
+        if kind == ExtractKind::Facts
+            && let Some(v) = map.take_value("relations")
+        {
+            opts.relations = parse_label_specs(&map, "relations", &v)?;
+        }
+        if let Some(v) = map.take_value("entity_types") {
+            opts.entity_types = Some(parse_label_specs(&map, "entity_types", &v)?);
+        }
+        if let Some(v) = map.take_value("schema") {
+            opts.schema = Some(parse_schema_source(&map, v)?);
+        }
+        match kind {
+            ExtractKind::Facts => {
+                opts.top_per_pair = map.take_in::<usize, _>("top_per_pair", 1..)?;
+                if let Some(offsets) = map.take::<HashMap<String, Value>>("rel_offsets")? {
+                    for (rel, off) in offsets {
+                        let off = map.read::<f32>(&format!("rel_offsets.{rel}"), &off)?;
+                        opts.rel_offsets.insert(rel, off);
+                    }
+                }
             }
-            Value::Map(m) => m,
-            _ => return Err(invalid("options must be a map")),
-        };
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        for key in keys {
-            if !KEYS.contains(&key.as_str()) {
-                return Err(invalid(format!(
-                    "unknown option '{key}' (accepted: {})",
-                    KEYS.join(", ")
-                )));
-            }
-        }
-        if let Some(v) = map.get("alias").filter(|v| !v.is_null()) {
-            opts.alias = v
-                .as_str()
-                .ok_or_else(|| invalid("option 'alias' must be a string"))?
-                .to_owned();
-        }
-        if let Some(v) = map.get("relations").filter(|v| !v.is_null()) {
-            opts.relations = parse_label_specs(v, "relations")?;
-        }
-        if let Some(v) = map.get("entity_types").filter(|v| !v.is_null()) {
-            opts.entity_types = Some(parse_label_specs(v, "entity_types")?);
-        }
-        if let Some(v) = map.get("schema").filter(|v| !v.is_null()) {
-            opts.schema = Some(parse_schema_source(v)?);
-        }
-        if let Some(v) = map.get("top_per_pair").filter(|v| !v.is_null()) {
-            let n = v
-                .as_i64()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| invalid("option 'top_per_pair' must be a positive integer"))?;
-            opts.top_per_pair = Some(usize::try_from(n).unwrap_or(usize::MAX));
-        }
-        if let Some(v) = map.get("rel_offsets").filter(|v| !v.is_null()) {
-            let m = v
-                .as_object()
-                .ok_or_else(|| invalid("option 'rel_offsets' must be a map"))?;
-            for (rel, off) in m {
-                let off = off.as_f64().ok_or_else(|| {
-                    invalid(format!("option 'rel_offsets': '{rel}' must be a number"))
-                })?;
-                opts.rel_offsets.insert(rel.clone(), off as f32);
+            ExtractKind::Entities => {
+                for key in ["relations", "top_per_pair", "rel_offsets"] {
+                    map = map.with_other_mode_key(key, ExtractKind::Facts.procedure());
+                }
             }
         }
+        map.finish()?;
         opts.validate(kind)?;
         Ok(opts)
     }
@@ -370,107 +359,63 @@ impl ExtractOptions {
     }
 }
 
-fn parse_label_specs(value: &Value, key: &str) -> Result<Vec<LabelSpec>, NlpExtractError> {
-    let items = value.as_array().ok_or_else(|| {
-        invalid(format!(
-            "option '{key}' must be a list of names or {{name, description}} maps"
-        ))
-    })?;
+fn parse_label_specs(
+    map: &OptionMap<'_>,
+    key: &str,
+    value: &Value,
+) -> Result<Vec<LabelSpec>, NlpExtractError> {
+    const SHAPE: &str = "must be a list of names or {name, description} maps";
+    let items = value.as_array().ok_or_else(|| map.invalid(key, SHAPE))?;
     let mut specs = Vec::with_capacity(items.len());
-    for item in items {
+    for (i, item) in items.iter().enumerate() {
         match item {
             Value::String(name) if !name.trim().is_empty() => specs.push(LabelSpec {
                 name: name.clone(),
                 description: None,
             }),
-            Value::Map(m) => {
-                for k in m.keys() {
-                    if k != "name" && k != "description" {
-                        return Err(invalid(format!(
-                            "option '{key}': unknown key '{k}' (expected name, description)"
-                        )));
-                    }
-                }
-                let name = m
-                    .get("name")
-                    .and_then(Value::as_str)
+            Value::Map(_) => {
+                let entry_key = format!("{key}[{i}]");
+                let mut entry = map.sub_map(&entry_key, Cow::Borrowed(item))?;
+                let name = entry
+                    .take::<String>("name")?
                     .filter(|n| !n.trim().is_empty())
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "option '{key}': each entry needs a non-empty 'name'"
-                        ))
-                    })?;
-                let description = match m.get("description") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(d)) => Some(d.clone()),
-                    Some(_) => {
-                        return Err(invalid(format!(
-                            "option '{key}': 'description' must be a string"
-                        )));
-                    }
-                };
-                specs.push(LabelSpec {
-                    name: name.to_owned(),
-                    description,
-                });
+                    .ok_or_else(|| map.invalid(&entry_key, "needs a non-empty 'name'"))?;
+                let description = entry.take::<String>("description")?;
+                entry.finish()?;
+                specs.push(LabelSpec { name, description });
             }
-            _ => {
-                return Err(invalid(format!(
-                    "option '{key}' must be a list of names or {{name, description}} maps"
-                )));
-            }
+            _ => return Err(map.invalid(key, SHAPE).into()),
         }
     }
     if specs.is_empty() {
-        return Err(invalid(format!("option '{key}' must not be empty")));
+        return Err(map.invalid(key, "must not be empty").into());
     }
     let mut seen = HashSet::new();
     for spec in &specs {
         if !seen.insert(spec.name.as_str()) {
-            return Err(invalid(format!(
-                "option '{key}': '{}' is listed twice",
-                spec.name
-            )));
+            return Err(map
+                .invalid(key, format!("has '{}' listed twice", spec.name))
+                .into());
         }
     }
     Ok(specs)
 }
 
-fn parse_schema_source(value: &Value) -> Result<SchemaSource, NlpExtractError> {
-    const SHAPE: &str = "option 'schema' must be 'graph' or a {labels, edge_types} map";
-    match value {
+fn parse_schema_source(
+    map: &OptionMap<'_>,
+    value: Cow<'_, Value>,
+) -> Result<SchemaSource, NlpExtractError> {
+    const SHAPE: &str = "must be 'graph' or a {labels, edge_types} map";
+    match value.as_ref() {
         Value::String(s) if s == "graph" => Ok(SchemaSource::Graph),
-        Value::Map(m) => {
-            for k in m.keys() {
-                if k != "labels" && k != "edge_types" {
-                    return Err(invalid(format!(
-                        "option 'schema': unknown key '{k}' (expected labels, edge_types)"
-                    )));
-                }
-            }
-            let names = |k: &str| -> Result<Option<Vec<String>>, NlpExtractError> {
-                match m.get(k) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::List(items)) => items
-                        .iter()
-                        .map(|v| {
-                            v.as_str().map(str::to_owned).ok_or_else(|| {
-                                invalid(format!("option 'schema': '{k}' must be a list of names"))
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(Some),
-                    Some(_) => Err(invalid(format!(
-                        "option 'schema': '{k}' must be a list of names"
-                    ))),
-                }
-            };
-            Ok(SchemaSource::Subset {
-                labels: names("labels")?,
-                edge_types: names("edge_types")?,
-            })
+        Value::Map(_) => {
+            let mut subset = map.sub_map("schema", value)?;
+            let labels = subset.take::<Vec<String>>("labels")?;
+            let edge_types = subset.take::<Vec<String>>("edge_types")?;
+            subset.finish()?;
+            Ok(SchemaSource::Subset { labels, edge_types })
         }
-        _ => Err(invalid(SHAPE)),
+        _ => Err(map.invalid("schema", SHAPE).into()),
     }
 }
 
@@ -1301,6 +1246,85 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown option 'min_confidence'"));
+    }
+
+    /// Inputs the hand-written parser accepted and then ignored are refused,
+    /// and every refusal carries the shared `InvalidOption` tag.
+    #[test]
+    fn options_refuse_inputs_that_were_ignored() {
+        let refused = |v: Value, kind: ExtractKind| -> String {
+            ExtractOptions::from_value(&v, kind)
+                .expect_err("expected a refusal")
+                .to_string()
+        };
+        // Relation-only keys mean nothing to uni.nlp.entities, even when null
+        // or empty: they were accepted and dropped.
+        for (key, value) in [
+            ("top_per_pair", Value::Null),
+            ("rel_offsets", map(&[])),
+            ("rel_offsets", Value::Null),
+            ("relations", Value::Null),
+        ] {
+            let err = refused(map(&[(key, value)]), ExtractKind::Entities);
+            assert!(
+                err.contains(&format!("option '{key}' applies only to uni.nlp.extract")),
+                "{key}: {err}"
+            );
+            assert!(
+                err.contains("accepted: alias, entity_types, schema"),
+                "{err}"
+            );
+        }
+        // An offset outside f32 range became infinity, and a NaN offset
+        // passed through; both are refused now.
+        for off in [Value::Float(1e39), Value::Float(f64::NAN)] {
+            let v = map(&[
+                ("relations", Value::List(vec![s("r")])),
+                ("rel_offsets", map(&[("r", off)])),
+            ]);
+            let err = refused(v, ExtractKind::Facts);
+            assert!(err.contains("option 'rel_offsets.r' must be"), "{err}");
+        }
+        // Unknown keys, nested unknown keys and bad types share one prefix.
+        let err = refused(
+            map(&[
+                ("relations", Value::List(vec![s("r")])),
+                ("min_confidence", Value::Float(0.5)),
+            ]),
+            ExtractKind::Facts,
+        );
+        assert!(
+            err.starts_with(
+                "InvalidOption: uni.nlp.extract: unknown option 'min_confidence'; accepted: "
+            ),
+            "{err}"
+        );
+        let err = refused(
+            map(&[("schema", map(&[("lables", Value::List(vec![s("L")]))]))]),
+            ExtractKind::Facts,
+        );
+        assert!(
+            err.contains("unknown option 'schema.lables'; accepted: schema.labels"),
+            "{err}"
+        );
+        let err = refused(
+            map(&[(
+                "relations",
+                Value::List(vec![map(&[("name", s("r")), ("descr", s("d"))])]),
+            )]),
+            ExtractKind::Facts,
+        );
+        assert!(err.contains("unknown option 'relations[0].descr'"), "{err}");
+        let err = refused(map(&[("top_per_pair", Value::Int(0))]), ExtractKind::Facts);
+        assert!(
+            err.starts_with("InvalidOption: uni.nlp.extract: option 'top_per_pair' must be"),
+            "{err}"
+        );
+        let err = refused(s("graph"), ExtractKind::Entities);
+        assert!(
+            err.starts_with("InvalidOption: uni.nlp.entities: options must be a map"),
+            "{err}"
+        );
     }
 
     #[test]

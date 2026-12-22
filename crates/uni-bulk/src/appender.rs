@@ -79,20 +79,30 @@ impl AppenderBuilder {
     /// The owning Transaction already holds the session write guard, so the
     /// appender layers over an unguarded [`BulkWriter`].
     pub fn build(self) -> Result<StreamingAppender> {
-        let mut bulk_builder = BulkWriterBuilder::new_unguarded(self.backend)
-            .batch_size(self.batch_size)
-            .defer_vector_indexes(self.defer_vector_indexes)
-            .skip_before_triggers(self.skip_before_triggers);
-        if let Some(max_buf) = self.max_buffer_size_bytes {
+        // Every field is named, so a new builder option fails to compile
+        // until it is consumed here (`consumed-inputs` rule).
+        let AppenderBuilder {
+            backend,
+            label,
+            batch_size,
+            defer_vector_indexes,
+            max_buffer_size_bytes,
+            skip_before_triggers,
+        } = self;
+        let mut bulk_builder = BulkWriterBuilder::new_unguarded(backend)
+            .batch_size(batch_size)
+            .defer_vector_indexes(defer_vector_indexes)
+            .skip_before_triggers(skip_before_triggers);
+        if let Some(max_buf) = max_buffer_size_bytes {
             bulk_builder = bulk_builder.max_buffer_size_bytes(max_buf);
         }
         let writer = bulk_builder.build()?;
 
         Ok(StreamingAppender {
             writer: Some(writer),
-            label: self.label,
-            batch_size: self.batch_size,
-            buffer: Vec::with_capacity(self.batch_size),
+            label,
+            batch_size,
+            buffer: Vec::with_capacity(batch_size),
         })
     }
 }
