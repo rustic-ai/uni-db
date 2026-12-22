@@ -3385,11 +3385,14 @@ fn transient_features(
                     let value =
                         arrow_to_value(batch.column(i).as_ref(), row, type_hint_for_field(field))
                             .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "rule '{}': feature column `{}` failed to decode: {e}",
-                                rule.name,
-                                field.name()
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!(
+                                    "rule '{}': feature column `{}` failed to decode: {e}",
+                                    rule.name,
+                                    field.name()
+                                ),
+                                e,
+                            )
                         })?;
                     Ok((field.name().clone(), value.canonical_entity()))
                 })
@@ -3938,7 +3941,7 @@ pub(crate) async fn apply_model_invocations(
                 let pairs = classifier
                     .raw_and_calibrated(&miss_inputs)
                     .await
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                    .map_err(crate::typed_error::df_error)?;
                 if pairs.len() != miss_inputs.len() {
                     return Err(datafusion::error::DataFusionError::Execution(format!(
                         "classifier '{}' raw_and_calibrated returned {} outputs for {} inputs",
@@ -3954,7 +3957,7 @@ pub(crate) async fn apply_model_invocations(
                 let r = classifier
                     .classify(&miss_inputs)
                     .await
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                    .map_err(crate::typed_error::df_error)?;
                 if r.len() != miss_inputs.len() {
                     return Err(datafusion::error::DataFusionError::Execution(format!(
                         "classifier '{}' returned {} outputs for {} inputs",
@@ -3996,9 +3999,7 @@ pub(crate) async fn apply_model_invocations(
                     let pairs = classifier
                         .raw_and_calibrated(&unknown_inputs)
                         .await
-                        .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(e.to_string())
-                        })?;
+                        .map_err(crate::typed_error::df_error)?;
                     if pairs.len() != unknown_inputs.len() {
                         return Err(datafusion::error::DataFusionError::Execution(format!(
                             "classifier '{}' raw_and_calibrated returned {} outputs for {} inputs",
@@ -4214,9 +4215,10 @@ impl FeatureResolver {
                 match crate::query::similar_to::eval_similar_to_pure(&lv, &rv) {
                     Ok(uni_common::Value::Float(f)) => Ok(uni_locy::FeatureValue::Float(f)),
                     Ok(_) => Ok(uni_locy::FeatureValue::Null),
-                    Err(e) => Err(datafusion::error::DataFusionError::Execution(format!(
-                        "similar_to UDF failed: {e}"
-                    ))),
+                    Err(e) => Err(crate::typed_error::df_error_with(
+                        format!("similar_to UDF failed: {e}"),
+                        e,
+                    )),
                 }
             }
             FeatureResolverKind::PathContext {
@@ -4658,20 +4660,24 @@ async fn pre_embed_semantic_match_queries(
     let mut out: HashMap<String, Vec<f32>> = HashMap::new();
     for (alias, texts) in by_alias {
         let embedder = runtime.embedding(&alias).await.map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "semantic_match: failed to obtain embedder for alias '{alias}': {e}. \
+            crate::typed_error::df_error_with(
+                format!(
+                    "semantic_match: failed to obtain embedder for alias '{alias}': {e}. \
                  Register an embedder under that alias in your Uni-Xervo runtime, or \
                  pre-compute the query embedding and pass via similar_to."
-            ))
+                ),
+                e,
+            )
         })?;
         let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
         let embeddings = embedder
             .embed(&text_refs)
             .await
             .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "semantic_match: embedder '{alias}' call failed: {e}"
-                ))
+                crate::typed_error::df_error_with(
+                    format!("semantic_match: embedder '{alias}' call failed: {e}"),
+                    e,
+                )
             })?
             .vectors;
         if embeddings.len() != texts.len() {
@@ -4802,9 +4808,12 @@ async fn precompute_graph_feature_maps(
             .signature()
             .validate_args(procedure.name(), args.clone())
             .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "graph-structural FEATURE '{fn_name}': argument validation failed: {e}"
-                ))
+                crate::typed_error::df_error_with(
+                    format!(
+                        "graph-structural FEATURE '{fn_name}': argument validation failed: {e}"
+                    ),
+                    e,
+                )
             })?;
         let projection = uni_algo::algo::procedure_template::build_projection_from_direct_args(
             procedure.as_ref(),
@@ -4813,9 +4822,10 @@ async fn precompute_graph_feature_maps(
         )
         .await
         .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "graph-structural FEATURE '{fn_name}': projection build failed: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("graph-structural FEATURE '{fn_name}': projection build failed: {e}"),
+                e,
+            )
         })?;
         let mut stream = procedure.execute_with_projection(algo_ctx, args, projection);
         let mut score_map: HashMap<u64, f64> = HashMap::new();
@@ -4845,9 +4855,12 @@ async fn precompute_graph_feature_maps(
             })?;
         while let Some(row_res) = stream.next().await {
             let row = row_res.map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "graph-structural FEATURE '{fn_name}': procedure '{proc_name}' failed: {e}"
-                ))
+                crate::typed_error::df_error_with(
+                    format!(
+                        "graph-structural FEATURE '{fn_name}': procedure '{proc_name}' failed: {e}"
+                    ),
+                    e,
+                )
             })?;
             let vid_v = row.values.get(node_idx);
             let score_v = row.values.get(score_idx);
@@ -5005,9 +5018,9 @@ async fn precompute_neighbor_feature_maps(
                     .warm_adjacency(edge_type_id, *dir, edge_ver)
                     .await
                     .map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!(
+                        crate::typed_error::df_error_with(format!(
                             "neighbor-aggregator warm_adjacency for '{rel_type}' / {dir:?} failed: {e}"
-                        ))
+                        ), e)
                     })?,
             );
         }
@@ -5068,11 +5081,14 @@ async fn precompute_neighbor_feature_maps(
             .get_batch_vertex_props(&all_neighbors, &[prop_name.as_str()], query_ctx.as_ref())
             .await
             .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "neighbor-aggregator: failed to read property '{prop_name}' \
+                crate::typed_error::df_error_with(
+                    format!(
+                        "neighbor-aggregator: failed to read property '{prop_name}' \
                      across {} neighbours: {e}",
-                    all_neighbors.len()
-                ))
+                        all_neighbors.len()
+                    ),
+                    e,
+                )
             })?;
 
         for (subject_vid, neighbors) in neighbors_by_subject {

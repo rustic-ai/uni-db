@@ -1950,7 +1950,16 @@ impl ScalarUDFImpl for TemporalUdf {
         let output_type = self.return_type(&[])?;
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::datetime::eval_datetime_function(&func_name, val_args).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("{}(): {}", self.name, e))
+                // Keeps a typed refusal (an unknown or contradictory map
+                // key is an `InvalidArgument`) as the source of the text.
+                match uni_common::carry(format!("{}(): {}", self.name, e), e) {
+                    uni_common::Carried::Typed(c) => {
+                        datafusion::error::DataFusionError::External(Box::new(c))
+                    }
+                    uni_common::Carried::Text(m) => {
+                        datafusion::error::DataFusionError::Execution(m)
+                    }
+                }
             })
         })
     }
@@ -2010,7 +2019,16 @@ impl ScalarUDFImpl for SpatialUdf {
         let output_type = self.return_type(&[])?;
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::spatial::eval_spatial_function(&func_name, val_args).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("{}(): {}", self.name, e))
+                // Keeps a typed refusal (an unknown or contradictory map
+                // key is an `InvalidArgument`) as the source of the text.
+                match uni_common::carry(format!("{}(): {}", self.name, e), e) {
+                    uni_common::Carried::Typed(c) => {
+                        datafusion::error::DataFusionError::External(Box::new(c))
+                    }
+                    uni_common::Carried::Text(m) => {
+                        datafusion::error::DataFusionError::Execution(m)
+                    }
+                }
             })
         })
     }

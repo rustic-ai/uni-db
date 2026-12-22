@@ -187,9 +187,7 @@ async fn carry_created_at(
     writer
         .carry_stored_created_at(&vids, tx_l0)
         .await
-        .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("created_at read failed: {e}"))
-        })
+        .map_err(|e| crate::typed_error::df_error_with(format!("created_at read failed: {e}"), e))
 }
 
 /// Inspect a property-access expr (e.g. `n.prop` or `n[expr]`) and return
@@ -771,9 +769,7 @@ async fn execute_mutation_inner(
     let mut footprint = crate::query::df_graph::common::BatchFootprint::new();
     reservation.try_grow(input_batches.iter().map(|b| footprint.add(b)).sum())?;
     let mut rows = batches_to_rows(&input_batches).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "Failed to convert batches to rows: {e}"
-        ))
+        crate::typed_error::df_error_with(format!("Failed to convert batches to rows: {e}"), e)
     })?;
 
     // 3. Apply mutations.
@@ -804,9 +800,7 @@ async fn execute_mutation_inner(
                 mutation_ctx.tx_l0_override.as_ref(),
             )
             .await
-            .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("MERGE failed: {e}"))
-            })?;
+            .map_err(|e| crate::typed_error::df_error_with(format!("MERGE failed: {e}"), e))?;
 
         tracing::debug!(
             mutation = mutation_label,
@@ -824,9 +818,10 @@ async fn execute_mutation_inner(
         sync_all_props_in_maps(&mut result_rows);
         sync_dotted_columns(&mut result_rows, &output_schema);
         let result_batches = rows_to_batches(&result_rows, &output_schema).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to reconstruct MERGE batches: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Failed to reconstruct MERGE batches: {e}"),
+                e,
+            )
         })?;
         let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
         return Ok(futures::stream::iter(results));
@@ -866,7 +861,7 @@ async fn execute_mutation_inner(
     sync_all_props_in_maps(&mut rows);
     sync_dotted_columns(&mut rows, &output_schema);
     let result_batches = rows_to_batches(&rows, &output_schema).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Failed to reconstruct batches: {e}"))
+        crate::typed_error::df_error_with(format!("Failed to reconstruct batches: {e}"), e)
     })?;
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
@@ -891,9 +886,7 @@ async fn refresh_after_write(
         mutation_ctx.query_ctx.as_ref(),
     )
     .await
-    .map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("refreshing written entities: {e}"))
-    })
+    .map_err(|e| crate::typed_error::df_error_with(format!("refreshing written entities: {e}"), e))
 }
 
 /// Collects and classifies DELETE targets into nodes and edges.
@@ -1244,9 +1237,7 @@ impl WriteMark {
         ctx: Option<&QueryContext>,
     ) -> DFResult<RecordBatch> {
         let df_err = |e: anyhow::Error| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "refreshing written entities: {e}"
-            ))
+            crate::typed_error::df_error_with(format!("refreshing written entities: {e}"), e)
         };
         if batch.num_rows() == 0 {
             return Ok(batch.clone());
@@ -1340,9 +1331,8 @@ async fn apply_mutations(
     let params = &mutation_ctx.params;
     let ctx = mutation_ctx.query_ctx.as_ref();
 
-    let df_err = |msg: &str, e: anyhow::Error| {
-        datafusion::error::DataFusionError::Execution(format!("{msg}: {e}"))
-    };
+    let df_err =
+        |msg: &str, e: anyhow::Error| crate::typed_error::df_error_with(format!("{msg}: {e}"), e);
 
     match mutation_kind {
         MutationKind::Create { pattern } => {

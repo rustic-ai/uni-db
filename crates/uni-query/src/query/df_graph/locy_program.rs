@@ -846,9 +846,9 @@ async fn execute_cypher_inline(
         .with_schema(Arc::clone(schema_info))
         .with_params(crate::query::planner::ParamBinding::bound(params.clone()))
         .planner();
-    let logical_plan = planner.plan(query.clone()).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Cypher plan error: {e}"))
-    })?;
+    let logical_plan = planner
+        .plan(query.clone())
+        .map_err(|e| crate::typed_error::df_error_with(format!("Cypher plan error: {e}"), e))?;
     let batches = execute_subplan(
         &logical_plan,
         params,
@@ -1572,7 +1572,7 @@ async fn run_program(
                     target_rows,
                 )
                 .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!("VALIDATE error: {e}"))
+                    crate::typed_error::df_error_with(format!("VALIDATE error: {e}"), e)
                 })?;
                 inline_results.push((cmd_idx, CommandResult::Validate(result)));
             }
@@ -1627,7 +1627,7 @@ async fn run_program(
                 )
                 .await
                 .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!("CALIBRATE error: {e}"))
+                    crate::typed_error::df_error_with(format!("CALIBRATE error: {e}"), e)
                 })?;
                 inline_results.push((cmd_idx, CommandResult::Calibrate(result)));
             }

@@ -880,7 +880,7 @@ fn single_row_typed_column(val: &Value, data_type: &DataType) -> DFResult<ArrayR
         SLOT,
         data_type,
     )
-    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+    .map_err(crate::typed_error::df_error)?;
     if column.data_type() != data_type {
         return Err(datafusion::error::DataFusionError::Internal(format!(
             "value_to_single_row_array: built {:?} for declared {data_type:?}",

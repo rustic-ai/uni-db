@@ -71,6 +71,16 @@ allowlist entry carrying its reason. The rules:
                       instance registry), and a lookup that read the task-local
                       itself picked its own order (aggregates and window
                       functions resolved instance-first).
+  text-classifier     no `fn <name>_from_message(` in non-test code: a typed
+                      error is never re-parsed from its text. A layer that
+                      adds context keeps the error as the source of what it
+                      returns (`uni_common::carry`, `FnError::with_cause`,
+                      `LocyError::Engine`), and the API reads the variant
+                      from the source chain (`UniError::recover`). Twelve
+                      such classifiers recovered only the variants whose
+                      display carried a parseable tag; every other variant
+                      (`AuthorizationDenied` among them) reached the caller
+                      as `Query` (w13).
 
   consumed-inputs     every input is consumed by name or refused. Driven by
                       scripts/ci/consumed_inputs.txt, one entry per line:
@@ -323,6 +333,22 @@ def check_plugin_scope(root: Path) -> list[str]:
             problems.append(
                 f"plugin-scope: `{name}(` appears {len(lines)} times in {rel} ({where}); "
                 f"the allowlist permits {allowed}"
+            )
+    return problems
+
+
+TEXT_CLASSIFIER = re.compile(r"\bfn\s+(\w+_from_message)\s*[<(]")
+
+
+def check_text_classifiers(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, line in production_matches(text, TEXT_CLASSIFIER):
+            problems.append(
+                f"text-classifier: `{name}` at {rel}:{line} parses a typed error back out of "
+                "its message"
             )
     return problems
 
@@ -901,6 +927,7 @@ def main() -> int:
     metered_problems = check_metered_operators(root)
     consumed_problems = check_consumed_inputs(root, consumed)
     plugin_scope_problems = check_plugin_scope(root)
+    classifier_problems = check_text_classifiers(root)
     problems = (
         failpoint_problems
         + construction_problems
@@ -909,6 +936,7 @@ def main() -> int:
         + metered_problems
         + consumed_problems
         + plugin_scope_problems
+        + classifier_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -941,6 +969,12 @@ def main() -> int:
                 "child stream through `meter.input(..)`, return `meter.output(..)`, and return "
                 "the operator's metrics set from `fn metrics()`; an operator that cannot goes "
                 "in METERED_ALLOWLIST with its reason"
+            )
+        if classifier_problems:
+            print(
+                "\nfix: keep the typed error as the source of the error that wraps it "
+                "(`uni_common::carry`, `uni_query::typed_error`, `FnError::with_cause`) and "
+                "read it with `UniError::recover` instead of parsing the message"
             )
         if consumed_problems:
             print(

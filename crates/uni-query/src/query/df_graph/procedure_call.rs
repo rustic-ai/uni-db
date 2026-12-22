@@ -885,9 +885,7 @@ fn run_algorithm_provider_raw(
         &config_json,
         resolver,
     )
-    .map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Algorithm '{procedure_name}': {e}"))
-    })
+    .map_err(|e| crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e))
 }
 
 /// Streams an [`AlgorithmProvider`]'s batches **incrementally** (proposal §6,
@@ -955,9 +953,10 @@ async fn execute_plugin_procedure(
     let mut columnar_args: Vec<ColumnarValue> = Vec::with_capacity(args.len());
     for v in args {
         columnar_args.push(value_to_columnar(v).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Procedure '{procedure_name}': argument conversion failed: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Procedure '{procedure_name}': argument conversion failed: {e}"),
+                e,
+            )
         })?);
     }
 
@@ -987,7 +986,7 @@ async fn execute_plugin_procedure(
         graph_ctx.deadline_for_host(),
     );
     let stream = entry.procedure.invoke(ctx, &columnar_args).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Procedure '{procedure_name}': {e}"))
+        crate::typed_error::df_error_with(format!("Procedure '{procedure_name}': {e}"), e)
     })?;
 
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
@@ -1046,9 +1045,10 @@ async fn finalize_procedure_stream(
     let mut footprint = crate::query::df_graph::common::BatchFootprint::new();
     while let Some(item) = stream.next().await {
         let batch = item.map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Procedure '{procedure_name}' stream error: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Procedure '{procedure_name}' stream error: {e}"),
+                e,
+            )
         })?;
         reservation.try_grow(footprint.add(&batch))?;
         batches.push(batch);
@@ -1525,7 +1525,7 @@ pub(crate) fn positional_arg_error(
             index + 1
         ),
     );
-    datafusion::error::DataFusionError::Execution(err.to_string())
+    crate::typed_error::df_error(err)
 }
 
 /// Extract an optional filter string from the argument list.

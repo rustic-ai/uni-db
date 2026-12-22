@@ -1346,9 +1346,9 @@ fn eval_const_numeric_expr(
             )),
             // A parameter the caller did not supply is a missing parameter,
             // not a malformed expression: openCypher's `ParameterMissing`.
-            None => Err(anyhow!(uni_common::UniError::parameter_missing_message([
-                name
-            ]))),
+            None => Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![name.to_string()],
+            })),
         },
         Expr::UnaryOp {
             op: uni_cypher::ast::UnaryOp::Neg,
@@ -3736,7 +3736,12 @@ impl QueryPlanner {
         };
         let id = registry
             .register_virtual_label(name, Arc::clone(&table))
-            .map_err(|e| anyhow!("virtual label registration failed for `{name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("virtual label registration failed for `{name}`: {e}"),
+                    e,
+                )
+            })?;
         Ok(Some((id, table)))
     }
 
@@ -3779,7 +3784,12 @@ impl QueryPlanner {
         };
         let id = registry
             .register_virtual_edge_type(name, Arc::clone(&table))
-            .map_err(|e| anyhow!("virtual edge-type registration failed for `{name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("virtual edge-type registration failed for `{name}`: {e}"),
+                    e,
+                )
+            })?;
         Ok(Some((id, table)))
     }
 

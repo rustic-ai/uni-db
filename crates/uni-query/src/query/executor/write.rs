@@ -959,22 +959,24 @@ impl Executor {
             .evaluate_expr(expr, &HashMap::new(), &prop_manager, &HashMap::new(), None)
             .await
             .map_err(|e| {
-                anyhow!(
-                    "DEFAULT for property '{}.{}' could not be evaluated: {}",
-                    entity,
-                    prop_name,
-                    e
+                crate::typed_error::anyhow_with(
+                    format!(
+                        "DEFAULT for property '{}.{}' could not be evaluated: {}",
+                        entity, prop_name, e
+                    ),
+                    e,
                 )
             })?;
         if value.is_null() {
             return Ok(None);
         }
         let value = Self::coerce_to_declared_type(prop_name, dt, value).map_err(|e| {
-            anyhow!(
-                "DEFAULT for property '{}.{}' does not fit its type: {}",
-                entity,
-                prop_name,
-                e
+            crate::typed_error::anyhow_with(
+                format!(
+                    "DEFAULT for property '{}.{}' does not fit its type: {}",
+                    entity, prop_name, e
+                ),
+                e,
             )
         })?;
         Ok(Some(value))
@@ -1168,8 +1170,12 @@ impl Executor {
                 let expr = match expr {
                     Some(e) => e,
                     None => {
-                        let parsed = uni_cypher::parse_expression(&expr_str)
-                            .map_err(|e| anyhow!("Failed to parse generation expression: {}", e))?;
+                        let parsed = uni_cypher::parse_expression(&expr_str).map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("Failed to parse generation expression: {}", e),
+                                e,
+                            )
+                        })?;
                         let mut cache = self.gen_expr_cache.write().await;
                         cache.insert(cache_key, parsed.clone());
                         parsed
@@ -2633,9 +2639,12 @@ impl Executor {
             // A row without properties matches only an all-Null key tuple.
             let props = match props_col {
                 Some(arr) if !arrow_array::Array::is_null(arr, row) => {
-                    match uni_common::cypher_value_codec::decode(arr.value(row))
-                        .map_err(|e| anyhow!("schemaless MERGE lookup: props decode: {e}"))?
-                    {
+                    match uni_common::cypher_value_codec::decode(arr.value(row)).map_err(|e| {
+                        crate::typed_error::anyhow_with(
+                            format!("schemaless MERGE lookup: props decode: {e}"),
+                            e,
+                        )
+                    })? {
                         Value::Map(m) => m,
                         _ => HashMap::new(),
                     }
@@ -4111,13 +4120,13 @@ impl Executor {
                     std::slice::from_ref(&val),
                 )
                 .map_err(|e| {
-                    anyhow!(
-                        "TypeError: property '{}' is declared {:?} but the string value could \
+                    crate::typed_error::anyhow_with(
+                        format!(
+                            "TypeError: property '{}' is declared {:?} but the string value could \
                          not be parsed as a {} literal: {}",
-                        prop_name,
-                        dt,
-                        name,
-                        e
+                            prop_name, dt, name, e
+                        ),
+                        e,
                     )
                 });
             }
@@ -4166,10 +4175,12 @@ impl Executor {
         }
         let pairs: Vec<(u32, f32)> = indices.into_iter().zip(values).collect();
         let sv = uni_sparse_vector::SparseVector::from_pairs(pairs).map_err(|e| {
-            anyhow!(
-                "TypeError: property '{}' has an invalid sparse vector: {}",
-                prop_name,
-                e
+            crate::typed_error::anyhow_with(
+                format!(
+                    "TypeError: property '{}' has an invalid sparse vector: {}",
+                    prop_name, e
+                ),
+                e,
             )
         })?;
         // `dimensions` is the term-space cardinality (max term id + 1); the largest

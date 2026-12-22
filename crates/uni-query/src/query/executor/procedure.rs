@@ -671,10 +671,12 @@ impl Executor {
                     .collect())
             }
             "uni.admin.compactionStatus" => {
-                let status = self
-                    .storage
-                    .compaction_status()
-                    .map_err(|e| anyhow::anyhow!("Failed to get compaction status: {}", e))?;
+                let status = self.storage.compaction_status().map_err(|e| {
+                    crate::typed_error::anyhow_with(
+                        format!("Failed to get compaction status: {}", e),
+                        e,
+                    )
+                })?;
                 let full_result = HashMap::from([
                     ("l1_runs".to_string(), Value::Int(status.l1_runs as i64)),
                     ("l1_rows".to_string(), Value::Int(status.l1_rows as i64)),
@@ -1055,10 +1057,12 @@ impl Executor {
             let v = self
                 .evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
                 .await?;
-            columnar_args.push(
-                value_to_columnar(&v)
-                    .map_err(|e| anyhow!("Procedure '{name}': argument conversion failed: {e}"))?,
-            );
+            columnar_args.push(value_to_columnar(&v).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("Procedure '{name}': argument conversion failed: {e}"),
+                    e,
+                )
+            })?);
         }
 
         // The version-pinned storage inside a transaction, as the outer
@@ -1118,21 +1122,27 @@ impl Executor {
         let mut stream = entry
             .procedure
             .invoke(pctx, &columnar_args)
-            .map_err(|e| anyhow!("Procedure '{name}': {e}"))?;
+            .map_err(|e| crate::typed_error::anyhow_with(format!("Procedure '{name}': {e}"), e))?;
 
         // Collect every batch the plugin yields and convert to row-shaped
         // Value maps. Schema comes from the plugin signature's yields.
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         while let Some(item) = stream.next().await {
-            let batch = item.map_err(|e| anyhow!("Procedure '{name}' stream error: {e}"))?;
+            let batch = item.map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Procedure '{name}' stream error: {e}"), e)
+            })?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field)
-                        .map_err(|e| anyhow!("Procedure '{name}': output decode: {e}"))?;
+                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field).map_err(|e| {
+                        crate::typed_error::anyhow_with(
+                            format!("Procedure '{name}': output decode: {e}"),
+                            e,
+                        )
+                    })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));
@@ -1226,19 +1236,25 @@ impl Executor {
             &config_json,
             Some(resolver),
         )
-        .map_err(|e| anyhow!("Algorithm '{name}': {e}"))?;
+        .map_err(|e| crate::typed_error::anyhow_with(format!("Algorithm '{name}': {e}"), e))?;
 
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         while let Some(item) = stream.next().await {
-            let batch = item.map_err(|e| anyhow!("Algorithm '{name}' stream error: {e}"))?;
+            let batch = item.map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Algorithm '{name}' stream error: {e}"), e)
+            })?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field)
-                        .map_err(|e| anyhow!("Algorithm '{name}': output decode: {e}"))?;
+                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field).map_err(|e| {
+                        crate::typed_error::anyhow_with(
+                            format!("Algorithm '{name}': output decode: {e}"),
+                            e,
+                        )
+                    })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));

@@ -710,6 +710,16 @@ auto-embedded `NOT NULL` column is satisfied by its embedding, also with
 `defer_embeddings`, when the row has source text. Use `property_nullable()` to say so explicitly and skip the
 warning.
 
+**Catalogs saved by earlier releases.** Before this rule, a `NOT NULL` declared
+on a populated label or edge type was recorded as a plain nullable property,
+and nothing else recorded the declaration. Such a catalog cannot tell those
+properties from ones declared nullable, so they are not enforced on writes and
+the declaration cannot be recovered from it. The first open of such a catalog
+logs one warning naming every nullable property as a candidate (a writable
+open then records that it has warned; a read-only open warns each time).
+Re-apply your schema, with the builder's `apply()` or `load_schema`, to record
+the declarations again: from then on they hold every new write.
+
 **`NOT NULL` is enforced on edge types exactly as on labels.** A relationship
 written without a `NOT NULL` property of its type, or with it set to null, is
 refused (`UniError::Constraint`, Python `UniConstraintError`) on every write

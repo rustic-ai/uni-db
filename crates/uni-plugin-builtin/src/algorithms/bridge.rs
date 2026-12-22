@@ -806,6 +806,7 @@ impl ProjectionPlan {
                 crate::algorithms::graph_compute::error::ARG_VALIDATION,
                 e.to_string(),
             )
+            .with_cause(e)
         })?;
         Ok(Self {
             primary,
@@ -842,6 +843,7 @@ pub(crate) fn read_provider_config<T>(
             crate::algorithms::graph_compute::error::ARG_VALIDATION,
             e.to_string(),
         )
+        .with_cause(e)
     };
     let empty = serde_json::Map::new();
     let cfg = match config {

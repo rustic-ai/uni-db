@@ -581,10 +581,10 @@ impl ScalarUDFImpl for PluginPredicateUdf {
             .predicate
             .evaluate(&args.args, rows)
             .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "plugin predicate `{}` failed: {e}",
-                    self.name
-                ))
+                crate::typed_error::df_error_with(
+                    format!("plugin predicate `{}` failed: {e}", self.name),
+                    e,
+                )
             })?;
         Ok(ColumnarValue::Array(Arc::new(arr)))
     }
@@ -892,10 +892,10 @@ impl ScalarUDFImpl for PluginScalarUdf {
             })
             .collect::<DFResult<Vec<_>>>()?;
         entry.function.invoke(&cols, rows).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "plugin `{}` fn `{}` failed: {e}",
-                entry.plugin, self.name
-            ))
+            crate::typed_error::df_error_with(
+                format!("plugin `{}` fn `{}` failed: {e}", entry.plugin, self.name),
+                e,
+            )
         })
     }
 }

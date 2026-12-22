@@ -172,9 +172,12 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                 })
             })
             .map_err(|e| {
-                FnError::new(
+                // The body's typed error (a constraint violation, a policy
+                // denial) stays the cause, so the caller gets its variant.
+                uni_query::typed_error::fn_error_with(
                     0xD03,
                     format!("declared procedure `{qname}` execution: {e}"),
+                    e,
                 )
             })?;
 

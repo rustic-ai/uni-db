@@ -139,9 +139,8 @@ impl PhysicalExpr for ReduceExecExpr {
         // Normalize to LargeList
         let list_array = if let DataType::List(field) = list_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Cast failed: {}", e))
-            })?
+            cast(&list_array, &target_type)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {}", e), e))?
         } else {
             list_array
         };

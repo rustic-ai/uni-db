@@ -369,15 +369,14 @@ impl PhysicalExpr for SimilarToExecExpr {
                 )));
             }
             parse_options(&opts_val).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("similar_to options: {}", e))
+                crate::typed_error::df_error_with(format!("similar_to options: {}", e), e)
             })?
         } else {
             SimilarToOptions::default()
         };
 
-        validate_options(&opts, num_sources).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("similar_to: {}", e))
-        })?;
+        validate_options(&opts, num_sources)
+            .map_err(|e| crate::typed_error::df_error_with(format!("similar_to: {}", e), e))?;
 
         // 3. Determine scoring mode per source.
         if num_rows == 0 {
@@ -421,16 +420,14 @@ impl PhysicalExpr for SimilarToExecExpr {
                 determine_scoring_mode(s, q, self.source_metrics.get(i).and_then(|m| m.as_ref()))
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("similar_to: {}", e))
-            })?;
+            .map_err(|e| crate::typed_error::df_error_with(format!("similar_to: {}", e), e))?;
 
         // `fts_k` tunes BM25 only. Refuse it when every source's mode is known
         // and none is full-text (an all-NULL source leaves its mode unknown).
         if !scoring_modes.iter().any(|m| matches!(m, ScoringMode::Null)) {
             let has_fts = scoring_modes.iter().any(|m| matches!(m, ScoringMode::Fts));
             check_fts_k_applies(&opts, has_fts).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("similar_to options: {e}"))
+                crate::typed_error::df_error_with(format!("similar_to options: {e}"), e)
             })?;
         }
 
@@ -481,9 +478,10 @@ impl PhysicalExpr for SimilarToExecExpr {
                 // work first creates (Lance index readers and their I/O loop)
                 // is cached beyond the call and bound to its runtime (#290).
                 let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "Failed to get runtime for similar_to: {e}"
-                    ))
+                    crate::typed_error::df_error_with(
+                        format!("Failed to get runtime for similar_to: {e}"),
+                        e,
+                    )
                 })?;
 
                 let mut embed_vectors = vec![None; num_sources];
@@ -569,24 +567,23 @@ impl PhysicalExpr for SimilarToExecExpr {
                         let sv = row_source;
                         let qv = row_query;
                         score_vectors_from_values(&sv, &qv, metric).map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "similar_to vector: {}",
-                                e
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("similar_to vector: {}", e),
+                                e,
+                            )
                         })?
                     }
                     ScoringMode::Sparse => score_sparse_from_values(&row_source, &row_query)
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "similar_to sparse: {e}"
-                            ))
+                            crate::typed_error::df_error_with(format!("similar_to sparse: {e}"), e)
                         })?,
                     ScoringMode::MultiVector(metric) => {
                         score_multivector_from_values(&row_source, &row_query, metric).map_err(
                             |e| {
-                                datafusion::error::DataFusionError::Execution(format!(
-                                    "similar_to multi-vector: {e}"
-                                ))
+                                crate::typed_error::df_error_with(
+                                    format!("similar_to multi-vector: {e}"),
+                                    e,
+                                )
                             },
                         )?
                     }
@@ -596,10 +593,10 @@ impl PhysicalExpr for SimilarToExecExpr {
                             .as_ref()
                             .expect("auto-embed should have been precomputed");
                         score_vectors_precomputed(&sv, embed_vec, metric).map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "similar_to auto-embed: {}",
-                                e
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("similar_to auto-embed: {}", e),
+                                e,
+                            )
                         })?
                     }
                     ScoringMode::Fts => {
@@ -628,7 +625,7 @@ impl PhysicalExpr for SimilarToExecExpr {
             }
 
             let fused = fuse_scores(&scores, &opts).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("similar_to fusion: {}", e))
+                crate::typed_error::df_error_with(format!("similar_to fusion: {}", e), e)
             })?;
             builder.append_value(fused as f64);
         }
@@ -778,9 +775,10 @@ fn score_fixed_size_lists(
             (Some(a), Some(b)) => match score_vectors(a, b, &metric) {
                 Ok(score) => builder.append_value(score as f64),
                 Err(e) => {
-                    return Some(Err(datafusion::error::DataFusionError::Execution(format!(
-                        "similar_to vector: {e}"
-                    ))));
+                    return Some(Err(crate::typed_error::df_error_with(
+                        format!("similar_to vector: {e}"),
+                        e,
+                    )));
                 }
             },
             _ => builder.append_null(),
@@ -863,10 +861,7 @@ async fn auto_embed_query(
     })?;
 
     let embedder = runtime.embedding(&alias).await.map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "similar_to: failed to get embedder: {}",
-            e
-        ))
+        crate::typed_error::df_error_with(format!("similar_to: failed to get embedder: {}", e), e)
     })?;
 
     let prefixed_query = match &query_prefix {
@@ -878,10 +873,7 @@ async fn auto_embed_query(
         .embed(&[prefixed_query.as_str()])
         .await
         .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "similar_to: embedding failed: {}",
-                e
-            ))
+            crate::typed_error::df_error_with(format!("similar_to: embedding failed: {}", e), e)
         })?
         .vectors;
 
@@ -905,10 +897,7 @@ async fn fts_search_batch(
         .fts_search(label, property, query_text, 1000, None, Some(&query_ctx))
         .await
         .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "similar_to: FTS search failed: {}",
-                e
-            ))
+            crate::typed_error::df_error_with(format!("similar_to: FTS search failed: {}", e), e)
         })?;
 
     // Normalize BM25 scores and build VID lookup map

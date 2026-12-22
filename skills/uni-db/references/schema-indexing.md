@@ -432,6 +432,7 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 - The Rust builder's `.property()` declares `NOT NULL`; use `.property_nullable()` for optional fields
 - `NOT NULL` is enforced on edge types exactly as on labels: a relationship missing (or nulling) a `NOT NULL` property is refused with `UniError::Constraint` / `UniConstraintError` on every write path (Cypher, COPY FROM, bulk, forks, promote). Builder edge properties are `NOT NULL` unless declared with `.property_nullable()`
 - A `NOT NULL` property added to a label or edge type that already has rows applies to **new writes**: existing rows keep reading NULL (they have no value), while every later write is held to it -- a new row without it is refused, and so is an update that leaves an old row without it (supply the value in the same `SET`). It persists across reopen and introspection reports it as not nullable. This applies to the builder, `ALTER ... ADD PROPERTY`, `load_schema`, and `CREATE LABEL` / `CREATE EDGE TYPE` over schemaless data
+- A catalog saved by a release before this rule recorded such a declaration as plain nullable and kept nothing else: those properties are not enforced and cannot be identified. Its first open warns once, listing every nullable property as a candidate; re-apply the schema (builder `apply()` or `load_schema`) to restore enforcement on new writes
 
 ### Naming Conventions
 

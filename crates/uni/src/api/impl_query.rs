@@ -96,9 +96,18 @@ pub(crate) fn check_parameters(names: &[String], params: &HashMap<String, ApiVal
 
 /// Convert a planner/compile-time error into the appropriate `UniError` type.
 ///
-/// Errors starting with "SyntaxError:" are treated as parse/syntax errors.
-/// All other errors are query/semantic errors (CompileTime).
-pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniError {
+/// A typed engine error behind `e` (raised as a `UniError` or an option
+/// refusal and carried as an error source through every layer that added
+/// context) is returned as its own variant. Otherwise the text decides:
+/// errors starting with "SyntaxError:" are parse/syntax errors, all others
+/// query/semantic errors (CompileTime).
+pub(crate) fn into_query_error<E>(e: E, cypher: &str) -> UniError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    if let Some(typed) = uni_query::typed_error::recover(&e) {
+        return typed;
+    }
     let msg = normalize_error_message(&e.to_string(), cypher);
     // Errors containing "SyntaxError:" prefix should be treated as syntax errors
     // This covers validation errors like VariableTypeConflict, UndefinedVariable, etc.
@@ -110,30 +119,6 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
             column: None,
             context: Some(cypher.to_string()),
         }
-    } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
-        missing
-    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
-        refused
-    } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
-        reserved
-    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
-        refused
-    } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
-        stalled
-    } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
-        conflict
-    } else if let Some(endpoint) = UniError::edge_endpoint_from_message(&msg) {
-        endpoint
-    } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
-        identity
-    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
-        ephemeral
-    } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
-        blocked
-    } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
-        missing
-    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
-        violation
     } else {
         UniError::Query {
             message: msg,
@@ -143,65 +128,31 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
 }
 
 /// Convert an executor/runtime error into the appropriate `UniError` type.
-/// TypeError messages from UDF execution become `UniError::Type` (Runtime phase).
-/// ConstraintVerificationFailed messages become `UniError::Constraint` (Runtime phase).
-/// All other executor errors remain `UniError::Query`.
+///
+/// A typed engine error behind `e` is returned as its own variant (see
+/// [`into_query_error`]). The rest are conditions the operators raise as
+/// text, classified here: a GraphCompute guest's tagged incompleteness (a
+/// guest plugin can return only a code and a message), a cooperative abort
+/// or resource refusal ([`classify_limit_refusal`]), a `TypeError:` from
+/// expression evaluation, and a `ConstraintVerificationFailed:` report. All
+/// other executor errors remain `UniError::Query`.
 ///
 /// `timeout` is the effective `query_timeout` for the statement. The lower
 /// layers signal an elapsed deadline with a bare `anyhow!("Query timed out")`
 /// and cannot know the budget they blew, so it is reattached here.
-fn into_execution_error(
-    e: impl std::fmt::Display,
+fn into_execution_error<E>(
+    e: E,
     cypher: &str,
     timeout: std::time::Duration,
     max_mem: usize,
-) -> UniError {
-    let msg = normalize_error_message(&e.to_string(), cypher);
-    if let Some(detail) = uni_common::GraphComputeIncomplete::from_tagged_message(&msg) {
-        UniError::GraphComputeIncomplete {
-            detail: Box::new(detail),
-        }
-    } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
-        missing
-    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
-        refused
-    } else if let Some(refused) = UniError::uncommitted_writes_from_message(&msg) {
-        refused
-    } else if let Some(refusal) = classify_limit_refusal(&msg, timeout, max_mem) {
-        refusal
-    } else if msg.contains("TypeError:") {
-        UniError::Type {
-            expected: msg,
-            actual: String::new(),
-        }
-    } else if msg.starts_with("ConstraintVerificationFailed:") {
-        UniError::Constraint { message: msg }
-    } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
-        reserved
-    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
-        refused
-    } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
-        stalled
-    } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
-        conflict
-    } else if let Some(endpoint) = UniError::edge_endpoint_from_message(&msg) {
-        endpoint
-    } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
-        identity
-    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
-        ephemeral
-    } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
-        blocked
-    } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
-        missing
-    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
-        violation
-    } else {
-        UniError::Query {
-            message: msg,
-            query: Some(cypher.to_string()),
-        }
+) -> UniError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    if let Some(typed) = uni_query::typed_error::recover(&e) {
+        return typed;
     }
+    classify_execution_text(&e.to_string(), cypher, timeout, max_mem)
 }
 
 /// Map a streaming-execution error into the appropriate `UniError`.
@@ -213,31 +164,33 @@ fn into_execution_error(
 /// `GraphExecutionContext` carried no deadline or token, so no operator-level
 /// `check_timeout` could fire; once #207 plumbed them through, an operator
 /// aborting mid-stream reached this function and was reported as a generic
-/// `UniError::Query`. Keep the two classifications in step.
-fn into_stream_error(
-    e: impl std::fmt::Display,
+/// `UniError::Query`. Both now share [`classify_execution_text`].
+fn into_stream_error<E>(
+    e: E,
+    cypher: &str,
+    timeout: std::time::Duration,
+    max_mem: usize,
+) -> UniError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    into_execution_error(e, cypher, timeout, max_mem)
+}
+
+/// The text classification of [`into_execution_error`], for an error with no
+/// typed engine error behind it.
+fn classify_execution_text(
+    raw: &str,
     cypher: &str,
     timeout: std::time::Duration,
     max_mem: usize,
 ) -> UniError {
-    let msg = normalize_error_message(&e.to_string(), cypher);
+    let msg = normalize_error_message(raw, cypher);
     if let Some(detail) = uni_common::GraphComputeIncomplete::from_tagged_message(&msg) {
         UniError::GraphComputeIncomplete {
             detail: Box::new(detail),
         }
-    } else if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
-        missing
-    } else if let Some(refused) = UniError::invalid_option_from_message(&msg) {
-        refused
-    } else if let Some(refused) = UniError::uncommitted_writes_from_message(&msg) {
-        refused
     } else if let Some(refusal) = classify_limit_refusal(&msg, timeout, max_mem) {
-        // Reachable only since #207: before the deadline and token were plumbed
-        // into `GraphExecutionContext`, no operator-level check could fire, so a
-        // streamed abort always came from the outer `timeout_at`/`cancelled`
-        // race below and arrived already typed. An operator raising it now must
-        // land on the same variants, or the cursor reports a cooperative abort
-        // as a generic `Query` error.
         refusal
     } else if msg.contains("TypeError:") {
         UniError::Type {
@@ -246,26 +199,6 @@ fn into_stream_error(
         }
     } else if msg.starts_with("ConstraintVerificationFailed:") {
         UniError::Constraint { message: msg }
-    } else if let Some(reserved) = UniError::reserved_property_from_message(&msg) {
-        reserved
-    } else if let Some(refused) = UniError::plugin_storage_write_from_message(&msg) {
-        refused
-    } else if let Some(stalled) = UniError::write_stalled_from_message(&msg) {
-        stalled
-    } else if let Some(conflict) = UniError::declared_type_conflict_from_message(&msg) {
-        conflict
-    } else if let Some(endpoint) = UniError::edge_endpoint_from_message(&msg) {
-        endpoint
-    } else if let Some(identity) = UniError::edge_identity_from_message(&msg) {
-        identity
-    } else if let Some(ephemeral) = UniError::ephemeral_write_from_message(&msg) {
-        ephemeral
-    } else if let Some(blocked) = UniError::restore_blocked_by_forks_from_message(&msg) {
-        blocked
-    } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
-        missing
-    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
-        violation
     } else {
         UniError::Query {
             message: msg,

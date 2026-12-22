@@ -228,8 +228,9 @@ impl ProcedurePlugin for ProjectProcedure {
             .transpose()?
             .ok_or_else(|| FnError::new(0x824, "uni.graph.project: graphRef (Map) required"))?;
         let projection_input = parse_graph_ref_in("uni.graph.project graphRef", &graph_ref)
-            .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?;
-        project_options(args.get(2)).map_err(|e| FnError::new(0x820, e.to_string()))?;
+            .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")).with_cause(e))?;
+        project_options(args.get(2))
+            .map_err(|e| FnError::new(0x820, e.to_string()).with_cause(e))?;
 
         // The projection catalog is shared by every session and is not undone
         // by a rollback (as in GDS), so a projection built over a
@@ -242,14 +243,13 @@ impl ProcedurePlugin for ProjectProcedure {
             .as_ref()
             .is_some_and(|tx_l0| tx_l0.read().mutation_count > 0)
         {
-            return Err(FnError::new(
-                0x824,
-                uni_common::UniError::uncommitted_writes_message(
-                    "uni.graph.project",
-                    "the projection catalog is not transactional, so the projection would \
-                     publish the transaction's uncommitted writes",
-                ),
-            ));
+            let refusal = uni_common::UniError::UncommittedWritesInTransaction {
+                operation: "uni.graph.project".to_owned(),
+                reason: "the projection catalog is not transactional, so the projection would \
+                         publish the transaction's uncommitted writes"
+                    .to_owned(),
+            };
+            return Err(FnError::new(0x824, refusal.to_string()).with_cause(refusal));
         }
 
         // Pre-check duplicates eagerly so the caller sees the error
@@ -296,9 +296,10 @@ impl ProcedurePlugin for ProjectProcedure {
                         builder = builder.weight_property(&wp);
                     }
                     let projection = builder.build().await.map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "uni.graph.project (Native): {e}"
-                        ))
+                        crate::typed_error::df_error_with(
+                            format!("uni.graph.project (Native): {e}"),
+                            e,
+                        )
                     })?;
                     (projection, ProjectionSourceKind::Native)
                 }
@@ -317,9 +318,10 @@ impl ProcedurePlugin for ProjectProcedure {
                         )
                         .await
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "uni.graph.project node query: {e}"
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("uni.graph.project node query: {e}"),
+                                e,
+                            )
                         })?;
                     let edge_rows = host
                         .execute_inner_query(
@@ -329,9 +331,10 @@ impl ProcedurePlugin for ProjectProcedure {
                         )
                         .await
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "uni.graph.project edge query: {e}"
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("uni.graph.project edge query: {e}"),
+                                e,
+                            )
                         })?;
                     let projection = uni_algo::algo::projection::GraphProjection::from_rows(
                         &node_rows,
@@ -340,9 +343,10 @@ impl ProcedurePlugin for ProjectProcedure {
                         include_reverse.unwrap_or(true),
                     )
                     .map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "uni.graph.project (Cypher): {e}"
-                        ))
+                        crate::typed_error::df_error_with(
+                            format!("uni.graph.project (Cypher): {e}"),
+                            e,
+                        )
                     })?;
                     (projection, ProjectionSourceKind::Cypher)
                 }
@@ -373,9 +377,8 @@ impl ProcedurePlugin for ProjectProcedure {
                 Arc::new(Int64Array::from(vec![edge_count as i64])),
                 Arc::new(Int64Array::from(vec![bytes as i64])),
             ];
-            RecordBatch::try_new(schema_in_fut, cols).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("RecordBatch: {e}"))
-            })
+            RecordBatch::try_new(schema_in_fut, cols)
+                .map_err(|e| crate::typed_error::df_error_with(format!("RecordBatch: {e}"), e))
         };
         let stream = futures::stream::once(fut);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))

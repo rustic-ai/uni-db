@@ -253,15 +253,15 @@ fn guest_failure(py: Python<'_>, name: &str, e: &PyErr) -> FnError {
         .ok()
         .and_then(|c| c.extract::<i64>().ok());
     match code.map(u32::try_from) {
-        Some(Ok(code)) if code >= 0x100 => FnError {
-            code,
-            message: format!("python algorithm `{name}`: {message}"),
-            retryable: value
+        Some(Ok(code)) if code >= 0x100 => {
+            let mut err = FnError::new(code, format!("python algorithm `{name}`: {message}"));
+            err.retryable = value
                 .getattr("retryable")
                 .ok()
                 .and_then(|r| r.extract::<bool>().ok())
-                .unwrap_or(false),
-        },
+                .unwrap_or(false);
+            err
+        }
         Some(_) => FnError::new(
             FnError::CODE_GUEST_FAILED,
             format!(

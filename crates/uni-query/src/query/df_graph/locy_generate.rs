@@ -114,7 +114,7 @@ fn generate_batch(
         .collect::<DFResult<Vec<_>>>()?;
     let output = generator
         .generate(&values, batch.num_rows())
-        .map_err(|e| DataFusionError::Execution(format!("generator '{name}': {e}")))?;
+        .map_err(|e| crate::typed_error::df_error_with(format!("generator '{name}': {e}"), e))?;
     let input_columns = batch.num_columns();
     let declared = schema.fields().len() - input_columns;
     if output.columns.len() != declared {

@@ -107,10 +107,10 @@ pub(crate) fn extract_vector_list(val: &Value) -> DFResult<Vec<Vec<f32>>> {
 
 /// Turns an option refusal into the executor's error type.
 ///
-/// The text keeps the `InvalidOption:` tag, which the API classifies into
+/// The refusal travels as the error's source, which the API reports as
 /// `UniError::InvalidArgument` (Python: `UniInvalidArgumentError`).
 fn option_err(e: OptionError) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.to_string())
+    crate::typed_error::df_error(e)
 }
 
 /// What an absent `options` argument reads as: an empty map.
@@ -429,7 +429,7 @@ async fn rerank_candidates(
     let reranker = runtime.reranker(&config.alias).await.map_err(exec_err)?;
     let doc_refs: Vec<&str> = doc_texts.iter().map(|s| s.as_str()).collect();
     let scored = reranker.rerank(query_text, &doc_refs).await.map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Reranker inference failed: {e}"))
+        crate::typed_error::df_error_with(format!("Reranker inference failed: {e}"), e)
     })?;
 
     let mut reranked: Vec<(Vid, f32)> = scored
@@ -1165,9 +1165,10 @@ async fn auto_embed_sparse_text(
             )
         })?;
     uni_sparse_vector::SparseVector::from_pairs(pairs).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "Sparse embedding produced an invalid vector: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("Sparse embedding produced an invalid vector: {e}"),
+            e,
+        )
     })
 }
 

@@ -73,14 +73,17 @@ pub enum ProjectionInput {
 /// decoded as exactly one [`ProjectionInput`] variant.
 ///
 /// `message` is the display text of an
-/// [`OptionError`](uni_common::options::OptionError): it starts with the
-/// `InvalidOption:` tag, so a host that carries it as text still reports
-/// `UniError::InvalidArgument`.
-#[derive(Debug, Clone, PartialEq)]
+/// [`OptionError`] (it starts with the
+/// `InvalidOption:` tag), and that error is the source, so a host that
+/// keeps this error as a cause reports `UniError::InvalidArgument`.
+#[derive(Debug, Clone)]
 pub struct GraphRefParseError {
     /// Human-readable message — flagged through to the caller's
     /// `FnError::new(0x820, ...)` site.
     pub message: String,
+    /// The option refusal this error reports, kept as its source so the API
+    /// reports `UniError::InvalidArgument` for it.
+    option: Option<std::sync::Arc<OptionError>>,
 }
 
 impl std::fmt::Display for GraphRefParseError {
@@ -89,12 +92,25 @@ impl std::fmt::Display for GraphRefParseError {
     }
 }
 
-impl std::error::Error for GraphRefParseError {}
+impl PartialEq for GraphRefParseError {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl std::error::Error for GraphRefParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.option
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<OptionError> for GraphRefParseError {
     fn from(e: OptionError) -> Self {
         Self {
             message: e.to_string(),
+            option: Some(std::sync::Arc::new(e)),
         }
     }
 }

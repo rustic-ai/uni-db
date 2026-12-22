@@ -641,7 +641,8 @@ fn distinct_value_groups(
 /// Map a plugin [`FnError`](uni_plugin::FnError) to a DataFusion error,
 /// preserving the message so strict-domain text survives to the caller.
 fn fn_error_to_df(e: uni_plugin::FnError) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.message)
+    let message = e.message.clone();
+    uni_plugin::errors::fn_error_to_datafusion(message, e)
 }
 
 // ---------------------------------------------------------------------------

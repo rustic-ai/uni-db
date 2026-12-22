@@ -41,9 +41,11 @@ pub enum SimilarToError {
 
     /// A refused option: unknown, outside the chosen method, mistyped, or
     /// inconsistent with the sources (weights per source, `fts_k` without a
-    /// full-text source). Its text carries the `InvalidOption:` tag, so the
+    /// full-text source). The option error is this error's source, so the
     /// API reports it as `UniError::InvalidArgument { arg: "similar_to" }`.
-    #[error(transparent)]
+    /// (Not `transparent`: that would hide the option error from the source
+    /// chain the API reads.)
+    #[error("{0}")]
     Option(#[from] OptionError),
 
     #[error("similar_to: {message}")]

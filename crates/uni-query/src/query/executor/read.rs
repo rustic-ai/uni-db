@@ -1636,14 +1636,24 @@ impl Executor {
                     let vars_in_scope: Vec<String> = row.keys().cloned().collect();
                     let plan = planner
                         .plan_with_scope(*query.clone(), vars_in_scope)
-                        .map_err(|e| anyhow!("COLLECT subquery planning failed: {e}"))?;
+                        .map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("COLLECT subquery planning failed: {e}"),
+                                e,
+                            )
+                        })?;
 
                     let mut sub_params = params.clone();
                     sub_params.extend(row.clone());
                     let results = this
                         .execute(plan, prop_manager, &sub_params)
                         .await
-                        .map_err(|e| anyhow!("COLLECT subquery execution failed: {e}"))?;
+                        .map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("COLLECT subquery execution failed: {e}"),
+                                e,
+                            )
+                        })?;
 
                     let mut collected = Vec::with_capacity(results.len());
                     for mut result_row in results {
@@ -1676,7 +1686,9 @@ impl Executor {
                 // A parameter the caller did not supply is an error, never a
                 // NULL: a write would store or overwrite with that NULL.
                 Expr::Parameter(name) => params.get(name).cloned().ok_or_else(|| {
-                    anyhow!(uni_common::UniError::parameter_missing_message([name]))
+                    anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                        names: vec![name.to_string()],
+                    })
                 }),
                 Expr::Property(var_expr, prop_name) => {
                     // Fast path: if the base is a Variable, try flat-key lookup first.
@@ -2088,10 +2100,16 @@ impl Executor {
 
                             match this.execute(plan, prop_manager, &sub_params).await {
                                 Ok(results) => Ok(Value::from(results.len() as i64)),
-                                Err(e) => Err(anyhow!("Subquery execution failed: {}", e)),
+                                Err(e) => Err(crate::typed_error::anyhow_with(
+                                    format!("Subquery execution failed: {}", e),
+                                    e,
+                                )),
                             }
                         }
-                        Err(e) => Err(anyhow!("Subquery planning failed: {}", e)),
+                        Err(e) => Err(crate::typed_error::anyhow_with(
+                            format!("Subquery planning failed: {}", e),
+                            e,
+                        )),
                     }
                 }
                 Expr::Quantifier {

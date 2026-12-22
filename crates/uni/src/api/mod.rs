@@ -3432,6 +3432,7 @@ impl UniBuilder {
             .distrust_conformance_after_unmarked_writes(!read_only)
             .await
             .map_err(UniError::Internal)?;
+        warn_unrecorded_not_null(&schema_manager, read_only).await?;
         // A bulk load completed by recovery above, before the WAL was
         // replayed, has its edges' declared endpoints checked now, when a
         // label removal still in the WAL is visible.
@@ -4084,6 +4085,41 @@ impl UniBuilder {
         let rt = uni_store::runtime::io_runtime::io_runtime().map_err(UniError::Io)?;
         rt.block_on(self.build())
     }
+}
+
+/// Warns once about `NOT NULL` declarations a catalog saved by an older
+/// binary may have lost, and stamps the catalog so later opens are quiet.
+///
+/// Such a binary recorded a `NOT NULL` declared over existing rows as a
+/// plain nullable property, with nothing else in the catalog, so the
+/// affected properties cannot be identified: every nullable property is
+/// listed as a candidate. Re-applying the schema records the declarations
+/// again (`PropertyMeta::required_for_writes`). A read-only handle cannot
+/// stamp the catalog, so it warns at every open until a writable one has.
+async fn warn_unrecorded_not_null(
+    schema_manager: &uni_common::core::schema::SchemaManager,
+    read_only: bool,
+) -> Result<()> {
+    let candidates = schema_manager
+        .unrecorded_not_null_candidates()
+        .map_err(UniError::Internal)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        writer_feature = uni_common::core::schema::WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
+        properties = %candidates.join(", "),
+        "this catalog was saved by a release that recorded a NOT NULL declared over existing \
+         rows as a nullable property and kept no record of the declaration, so which of these \
+         nullable properties were declared NOT NULL cannot be told, and none of them is \
+         enforced on writes; re-apply your schema (the schema builder's apply() or \
+         load_schema) to restore enforcement of its NOT NULL declarations on new writes"
+    );
+    if !read_only {
+        // Stamps the current writer features: the warning is not repeated.
+        schema_manager.save().await.map_err(UniError::Internal)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

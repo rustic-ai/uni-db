@@ -241,6 +241,16 @@ invoke method over Arrow batches. See the built-in `identity` scalar in
 `crates/uni-plugin-builtin/src/scalar_fns/mod.rs` for the full shape, including `FnSignature`
 (`ArgType` / `NullHandling`) and error reporting via `FnError`.
 
+Build an `FnError` with `FnError::new(code, message)` (or `FnError::retryable`). When the failure
+comes from another error, attach it with `.with_cause(err)`: a typed engine error behind it (a
+`UniError` from a statement your plugin ran, an option refusal) then reaches the caller as its own
+`UniError` variant and Python exception class instead of `UniQueryError` with your message.
+
+```rust
+let rows = run_statement(&host, cypher)
+    .map_err(|e| FnError::new(0x100, format!("my.proc: statement failed: {e}")).with_cause(e))?;
+```
+
 !!! note "Window functions"
     `WindowPluginFn` is implementable today, but no built-in window function ships as a reference
     yet — model it on the scalar/aggregate built-ins.

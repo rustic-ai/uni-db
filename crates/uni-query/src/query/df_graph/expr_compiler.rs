@@ -157,9 +157,7 @@ impl PhysicalExpr for LargeListToCypherValueExpr {
         let list_array = if let DataType::List(field) = child_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
             cast(&child_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "List to LargeList cast failed: {e}"
-                ))
+                crate::typed_error::df_error_with(format!("List to LargeList cast failed: {e}"), e)
             })?
         } else {
             child_array.clone()
@@ -292,7 +290,7 @@ impl PhysicalExpr for ToCypherValueExpr {
                         row,
                         None,
                     )
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                    .map_err(crate::typed_error::df_error)?;
                     builder.append_value(uni_common::cypher_value_codec::encode(&value));
                 }
                 Ok(ColumnarValue::Array(Arc::new(builder.finish())))
@@ -620,8 +618,16 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             Expr::IsNull(inner) => {
                 if Self::contains_custom_expr(inner) {
                     let inner_phy = self.compile(inner, input_schema)?;
-                    Ok(datafusion::physical_expr::expressions::is_null(inner_phy)
-                        .map_err(|e| anyhow!("Failed to create is_null: {}", e))?)
+                    Ok(
+                        datafusion::physical_expr::expressions::is_null(inner_phy).map_err(
+                            |e| {
+                                crate::typed_error::anyhow_with(
+                                    format!("Failed to create is_null: {}", e),
+                                    e,
+                                )
+                            },
+                        )?,
+                    )
                 } else {
                     self.compile_standard(expr, input_schema)
                 }
@@ -630,8 +636,14 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 if Self::contains_custom_expr(inner) {
                     let inner_phy = self.compile(inner, input_schema)?;
                     Ok(
-                        datafusion::physical_expr::expressions::is_not_null(inner_phy)
-                            .map_err(|e| anyhow!("Failed to create is_not_null: {}", e))?,
+                        datafusion::physical_expr::expressions::is_not_null(inner_phy).map_err(
+                            |e| {
+                                crate::typed_error::anyhow_with(
+                                    format!("Failed to create is_not_null: {}", e),
+                                    e,
+                                )
+                            },
+                        )?,
                     )
                 } else {
                     self.compile_standard(expr, input_schema)
@@ -1578,7 +1590,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::default();
         planner
             .create_physical_expr(&coerced_expr, &df_schema, self.state)
-            .map_err(|e| anyhow!("DataFusion planning failed: {}", e))
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(format!("DataFusion planning failed: {}", e), e)
+            })
     }
 
     /// Whether `var` is one column holding a whole node or edge value — an
@@ -1866,7 +1880,10 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 {
                     anyhow::anyhow!(message)
                 }
-                other => anyhow::anyhow!("Failed to resolve UDFs: {other}"),
+                other => crate::typed_error::anyhow_with(
+                    format!("Failed to resolve UDFs: {other}"),
+                    other,
+                ),
             })?;
         Ok(result.data)
     }
@@ -2534,7 +2551,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             when_then_phy,
             else_phy,
         )
-        .map_err(|e| anyhow!("Failed to create CASE expression: {}", e))?;
+        .map_err(|e| {
+            crate::typed_error::anyhow_with(format!("Failed to create CASE expression: {}", e), e)
+        })?;
 
         Ok(Arc::new(case_expr))
     }
@@ -2654,8 +2673,12 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             };
             let left = as_bool(left, &left_type)?;
             let right = as_bool(right, &right_type)?;
-            return binary(left, df_op, right, input_schema)
-                .map_err(|e| anyhow!("Failed to create binary expression: {}", e));
+            return binary(left, df_op, right, input_schema).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("Failed to create binary expression: {}", e),
+                    e,
+                )
+            });
         }
 
         // `=~` always goes through `_cypher_regex`: DataFusion's `~` operator
@@ -2765,8 +2788,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         };
 
         // Use DataFusion's binary physical expression creator
-        binary(left, df_op, right, input_schema)
-            .map_err(|e| anyhow!("Failed to create binary expression: {}", e))
+        binary(left, df_op, right, input_schema).map_err(|e| {
+            crate::typed_error::anyhow_with(format!("Failed to create binary expression: {}", e), e)
+        })
     }
 
     /// Compile CypherValue comparison using Cypher UDFs.
@@ -2883,10 +2907,18 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::default();
         let udf_phy = planner
             .create_physical_expr(udf_expr, &df_schema, self.state)
-            .map_err(|e| anyhow!("Failed to create {} expr: {}", error_context, e))?;
-        udf_phy
-            .with_new_children(children)
-            .map_err(|e| anyhow!("Failed to rebind {} children: {}", error_context, e))
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("Failed to create {} expr: {}", error_context, e),
+                    e,
+                )
+            })?;
+        udf_phy.with_new_children(children).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("Failed to rebind {} children: {}", error_context, e),
+                e,
+            )
+        })
     }
 
     /// Wrap a LargeBinary (CypherValue) expression with `_cv_to_bool` conversion.
@@ -2962,7 +2994,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             UnaryOp::Not => datafusion::physical_expr::expressions::not(expr),
             UnaryOp::Neg => datafusion::physical_expr::expressions::negative(expr, input_schema),
         }
-        .map_err(|e| anyhow!("Failed to create unary expression: {}", e))
+        .map_err(|e| {
+            crate::typed_error::anyhow_with(format!("Failed to create unary expression: {}", e), e)
+        })
     }
 }
 
@@ -3546,10 +3580,10 @@ impl ExistsExecExpr {
         let logical_plan = match planner.plan_with_typed_scope(self.query.clone(), typed_scope) {
             Ok(plan) => plan,
             Err(e) => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "EXISTS subquery planning failed: {}",
-                    e
-                )));
+                return Err(crate::typed_error::df_error_with(
+                    format!("EXISTS subquery planning failed: {}", e),
+                    e,
+                ));
             }
         };
         // The body's node and relationship imports are the outer row's own
@@ -3660,9 +3694,10 @@ impl PhysicalExpr for ExistsExecExpr {
                 // work first creates (Lance index readers and their I/O loop)
                 // is cached beyond the call and bound to its runtime (#290).
                 let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "Failed to get runtime for EXISTS: {e}"
-                    ))
+                    crate::typed_error::df_error_with(
+                        format!("Failed to get runtime for EXISTS: {e}"),
+                        e,
+                    )
                 })?;
 
                 // Merge stored outer entity vars with batch-extracted vars
@@ -3721,9 +3756,9 @@ impl PhysicalExpr for ExistsExecExpr {
                     // the end of the batch can be preempted. Checking per row
                     // caps the overrun at one evaluation instead of `num_rows`
                     // of them. See #207.
-                    graph_ctx.check_timeout().map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?;
+                    graph_ctx
+                        .check_timeout()
+                        .map_err(crate::typed_error::df_error)?;
 
                     if let Some(g) = grouping.as_ref().filter(|_| grouping_usable)
                         && let Some((key, target)) = g.row(row_idx)
@@ -3808,10 +3843,10 @@ impl PhysicalExpr for ExistsExecExpr {
         });
 
         if let Err(e) = result {
-            return Err(datafusion::error::DataFusionError::Execution(format!(
-                "EXISTS subquery execution failed: {}",
-                e
-            )));
+            return Err(crate::typed_error::df_error_with(
+                format!("EXISTS subquery execution failed: {}", e),
+                e,
+            ));
         }
 
         let array: arrow_array::ArrayRef = match self.mode {
@@ -4234,9 +4269,10 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
                 crate::query::planner::outer_row_scope(vars_in_scope, &schema),
             )
             .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "pattern comprehension subquery planning failed: {e}"
-                ))
+                crate::typed_error::df_error_with(
+                    format!("pattern comprehension subquery planning failed: {e}"),
+                    e,
+                )
             })?;
         // See `ExistsExecExpr::evaluate`.
         let logical_plan = crate::query::planner::bind_outer_row(&logical_plan, &schema);
@@ -4260,9 +4296,10 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
                 // work first creates (Lance index readers and their I/O loop)
                 // is cached beyond the call and bound to its runtime (#290).
                 let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "Failed to get runtime for pattern comprehension: {e}"
-                    ))
+                    crate::typed_error::df_error_with(
+                        format!("Failed to get runtime for pattern comprehension: {e}"),
+                        e,
+                    )
                 })?;
 
                 let mut combined_entity_vars = self.outer_entity_vars.clone();
@@ -4279,9 +4316,9 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
                     // Same shape as `ExistsExecExpr` above: a whole sub-plan per
                     // outer row inside one `poll_next`. This is the site #207
                     // names, and the checkpoint is what bounds IC14's overrun.
-                    graph_ctx.check_timeout().map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?;
+                    graph_ctx
+                        .check_timeout()
+                        .map_err(crate::typed_error::df_error)?;
 
                     // An uncorrelated comprehension's value does not depend on
                     // the outer row, so one execution answers all of them (#206).

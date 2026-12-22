@@ -807,9 +807,7 @@ async fn retrieve_vid_scores(
                 RecordBatch::try_new(query_schema, vec![Arc::new(fsl)]).map_err(arrow_err)?;
 
             let result = handle.probe(&query_batch, k).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "IndexHandle::probe failed: {e:?}"
-                ))
+                crate::typed_error::df_error_with(format!("IndexHandle::probe failed: {e:?}"), e)
             })?;
 
             // Result schema is `[vid: Int64, distance: Float32]` per the

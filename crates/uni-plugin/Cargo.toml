@@ -67,6 +67,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 otel = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 
 [dev-dependencies]
+anyhow = { workspace = true }
 proptest = { workspace = true }
 serde_test = "1.0"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "rand_core"] }

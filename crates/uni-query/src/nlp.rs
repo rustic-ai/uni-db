@@ -51,6 +51,15 @@ pub const DEFAULT_NLP_ALIAS: &str = "nlp/default";
 pub enum NlpExtractError {
     /// The input or options are malformed; nothing was sent to the model.
     InvalidArgument(String),
+    /// An option the procedure refused (unknown, mistyped, out of range):
+    /// `context` names the option map, `detail` the refusal. Reaches the
+    /// caller as `UniError::InvalidArgument { arg: context, message: detail }`.
+    InvalidOption {
+        /// The option map's name (the procedure).
+        context: String,
+        /// The refusal, after the context.
+        detail: String,
+    },
     /// No Uni-Xervo runtime is attached to the database.
     NotConfigured,
     /// The model could not be loaded, is not a kniv v7 model, or failed.
@@ -61,6 +70,9 @@ impl fmt::Display for NlpExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidArgument(msg) | Self::Model(msg) => f.write_str(msg),
+            Self::InvalidOption { context, detail } => {
+                write!(f, "{}{context}: {detail}", uni_common::INVALID_OPTION_TAG)
+            }
             Self::NotConfigured => f.write_str(
                 "Uni-Xervo runtime is not configured; attach a catalog with an `nlp` \
                  alias to use NLP extraction",
@@ -73,7 +85,10 @@ impl std::error::Error for NlpExtractError {}
 
 impl From<OptionError> for NlpExtractError {
     fn from(err: OptionError) -> Self {
-        NlpExtractError::InvalidArgument(err.to_string())
+        NlpExtractError::InvalidOption {
+            context: err.context().to_owned(),
+            detail: err.detail().to_owned(),
+        }
     }
 }
 
@@ -265,8 +280,8 @@ impl ExtractOptions {
     /// [`NlpExtractError::InvalidArgument`] for an unknown key, a key the
     /// procedure does not read, a value of the wrong type or out of range
     /// (an offset that is not a finite `f32`), or a combination
-    /// [`ExtractOptions::validate`] rejects. Option refusals carry the
-    /// `InvalidOption:` prefix, which the API maps to
+    /// [`ExtractOptions::validate`] rejects ([`NlpExtractError::InvalidOption`]
+    /// for an option refusal). Both reach the caller as
     /// `UniError::InvalidArgument`.
     pub fn from_value(value: &Value, kind: ExtractKind) -> Result<Self, NlpExtractError> {
         let mut map = OptionMap::from_value(kind.procedure(), value)?;

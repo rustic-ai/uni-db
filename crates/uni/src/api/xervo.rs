@@ -38,6 +38,10 @@ fn nlp_error(err: NlpExtractError) -> UniError {
             arg: "nlp".to_owned(),
             message,
         },
+        NlpExtractError::InvalidOption { context, detail } => UniError::InvalidArgument {
+            arg: context,
+            message: detail,
+        },
         NlpExtractError::NotConfigured => not_configured(),
         NlpExtractError::Model(message) => UniError::Internal(anyhow::anyhow!(message)),
     }

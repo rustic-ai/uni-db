@@ -241,7 +241,7 @@ impl EndpointHydrateStream {
         for row in 0..batch.num_rows() {
             let value =
                 uni_store::storage::arrow_convert::arrow_to_value(column.as_ref(), row, hint)
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?
+                    .map_err(crate::typed_error::df_error)?
                     .canonical_entity();
             out.push(match &value {
                 Value::List(items) => items

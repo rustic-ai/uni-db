@@ -33,11 +33,11 @@ pub(crate) fn guest_call_to_fn_err(call: &str, e: WasmError) -> FnError {
             message,
             retryable,
             ..
-        } if code >= FIRST_PLUGIN_CODE => FnError {
-            code,
-            message: format!("wasm {call}: {message}"),
-            retryable,
-        },
+        } if code >= FIRST_PLUGIN_CODE => {
+            let mut err = FnError::new(code, format!("wasm {call}: {message}"));
+            err.retryable = retryable;
+            err
+        }
         WasmError::Guest { code, message, .. } => FnError::new(
             FnError::CODE_GUEST_FAILED,
             format!(

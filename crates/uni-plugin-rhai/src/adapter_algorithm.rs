@@ -267,14 +267,14 @@ fn thrown_failure(name: &str, thrown: &Dynamic) -> Option<FnError> {
         .get("message")
         .map_or_else(|| thrown.to_string(), ToString::to_string);
     match u32::try_from(code) {
-        Ok(code) if code >= 0x100 => Some(FnError {
-            code,
-            message: format!("rhai algorithm `{name}`: {message}"),
-            retryable: map
+        Ok(code) if code >= 0x100 => {
+            let mut err = FnError::new(code, format!("rhai algorithm `{name}`: {message}"));
+            err.retryable = map
                 .get("retryable")
                 .and_then(|r| r.as_bool().ok())
-                .unwrap_or(false),
-        }),
+                .unwrap_or(false);
+            Some(err)
+        }
         _ => Some(FnError::new(
             FnError::CODE_GUEST_FAILED,
             format!(

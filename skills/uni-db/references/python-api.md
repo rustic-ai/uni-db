@@ -718,6 +718,13 @@ UniError (base)
         +-- UniPluginInitError / UniPluginInUseError / UniPluginDependencyError / UniPluginAbiError
 ```
 
+An error raised behind a boundary raises the class of the error itself, not
+`UniQueryError`: a constraint violation inside a `CALL { }` subquery, a
+procedure, a batch of `uni.periodic.iterate` or a Locy program's Cypher
+command raises `UniConstraintError`, an option a nested procedure refuses
+raises `UniInvalidArgumentError`, and so on. `UniQueryError` is for errors
+with no more specific class.
+
 ---
 
 ## 16. Examples

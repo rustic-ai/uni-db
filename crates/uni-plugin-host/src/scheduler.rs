@@ -201,7 +201,9 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         // path (`JobHost::execute_write_cypher`) is the database's own work.
         self.wired_executor(0xD21)?
             .execute_write_cypher(caller, cypher)
-            .map_err(|e| uni_plugin::FnError::new(0xD21, format!("submit_cypher: {e}")))
+            .map_err(|e| {
+                uni_plugin::FnError::new(0xD21, format!("submit_cypher: {e}")).with_cause(e)
+            })
     }
 
     fn query_rows(
@@ -212,7 +214,7 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
     ) -> Result<uni_plugin::scheduler::QueryRows, uni_plugin::FnError> {
         self.wired_executor(0xD25)?
             .query_read_cypher(caller, cypher, params)
-            .map_err(|e| uni_plugin::FnError::new(0xD25, e))
+            .map_err(|e| uni_plugin::FnError::new(0xD25, e.to_string()).with_cause(e))
     }
 
     fn submit_cypher_with_params(
@@ -223,7 +225,7 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
     ) -> Result<(), uni_plugin::FnError> {
         self.wired_executor(0xD26)?
             .execute_write_cypher_with_params(caller, cypher, params)
-            .map_err(|e| uni_plugin::FnError::new(0xD26, e))
+            .map_err(|e| uni_plugin::FnError::new(0xD26, e.to_string()).with_cause(e))
     }
 
     fn flush_checkpoint(&self) -> Result<(), uni_plugin::FnError> {
@@ -251,6 +253,16 @@ impl JobHost for SchedulerJobHost {
         .map_err(|e| uni_plugin::FnError::new(0xD11, format!("compact_storage: {e}")))
     }
 
+    fn refresh_statistics(&self) -> Result<usize, uni_plugin::FnError> {
+        // Same sync->async bridge as `compact_storage`.
+        let storage = Arc::clone(&self.storage);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(async move { storage.refresh_missing_row_counts().await })
+        })
+        .map_err(|e| uni_plugin::FnError::new(0xD16, format!("refresh_statistics: {e}")))
+    }
+
     fn execute_write_cypher(&self, cypher: &str) -> Result<(), uni_plugin::FnError> {
         // The host executor is set after `Uni::build`. Without it nothing
         // runs, and the job is told so: reporting success here made a
@@ -267,7 +279,9 @@ impl JobHost for SchedulerJobHost {
         })?;
         // A scheduled job is the database's own work, not a caller's.
         exec.execute_write_cypher(&uni_plugin::scheduler::CallerContext::system(), cypher)
-            .map_err(|e| uni_plugin::FnError::new(0xD12, format!("execute_write_cypher: {e}")))
+            .map_err(|e| {
+                uni_plugin::FnError::new(0xD12, format!("execute_write_cypher: {e}")).with_cause(e)
+            })
     }
 }
 

@@ -21,9 +21,9 @@
 //!
 //! Every refusal is an [`OptionError`]. Its `Display` starts with
 //! [`INVALID_OPTION_TAG`], and it converts into
-//! [`UniError::InvalidArgument`]; a message that crossed a string boundary
-//! (an executor error, say) is recovered with
-//! [`UniError::invalid_option_from_message`]. The Python bindings raise
+//! [`UniError::InvalidArgument`]. A layer that wraps it keeps it as the
+//! error's source (see [`crate::CarriedError`]), and the API recovers the
+//! variant from there ([`UniError::recover`]). The Python bindings raise
 //! `UniInvalidArgumentError` for that variant.
 //!
 //! # Map types
@@ -733,7 +733,7 @@ impl<'a> OptionMap<'a> {
         self.error(key, m.kind, detail)
     }
 
-    /// An [`OptionErrorKind::Invalid`] error for `key`: "option 'key' <reason>".
+    /// An [`OptionErrorKind::Invalid`] error for `key`: `option 'key' <reason>`.
     ///
     /// Use it for refusals the typed readers cannot express (a duplicate list
     /// entry, an empty name).
@@ -1456,10 +1456,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_into_invalid_argument_and_round_trips_through_text() {
+    fn converts_into_invalid_argument_and_is_recovered_from_a_source_chain() {
         let m = map(&[("x", Value::Int(1))]);
         let e = err_of(OptionMap::from_map("uni.search", &m).finish());
-        let text = format!("Execution error: {e}");
+        let wrapped = anyhow::Error::new(err_of(OptionMap::from_map("uni.search", &m).finish()))
+            .context("Execution error");
         let uni: UniError = e.into();
         match &uni {
             UniError::InvalidArgument { arg, message } => {
@@ -1468,8 +1469,8 @@ mod tests {
             }
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
-        let recovered = UniError::invalid_option_from_message(&text).expect("tagged message");
+        let recovered = UniError::recover_anyhow(&wrapped).expect("option error in the chain");
         assert_eq!(recovered.to_string(), uni.to_string());
-        assert!(UniError::invalid_option_from_message("plain failure").is_none());
+        assert!(UniError::recover_anyhow(&anyhow::anyhow!("plain failure")).is_none());
     }
 }

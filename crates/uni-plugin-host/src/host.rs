@@ -16,7 +16,10 @@ use uni_plugin::scheduler::CallerContext;
 ///
 /// Implemented by the `uni-db` API crate. Best-effort callers (the persistence
 /// mirror) log and swallow the `Err`; the scheduler maps it to a plugin
-/// `FnError`. The current-thread-runtime guard / `block_in_place` handling
+/// `FnError` that keeps the `UniError` as its cause
+/// ([`uni_plugin::FnError::with_cause`]), so a statement's typed error (an
+/// `AuthorizationDenied`, a constraint violation) reaches the caller of
+/// `uni.periodic.*` as the same variant. The current-thread-runtime guard / `block_in_place` handling
 /// lives in the host's implementation, not here.
 ///
 /// Every statement runs as a [`CallerContext`]: the calling session's
@@ -25,24 +28,40 @@ use uni_plugin::scheduler::CallerContext;
 /// database's own work.
 pub trait HostCypherExecutor: Send + Sync + std::fmt::Debug {
     /// Execute a write-mode Cypher statement as `caller`, and commit it.
-    fn execute_write_cypher(&self, caller: &CallerContext, cypher: &str) -> Result<(), String>;
+    ///
+    /// # Errors
+    ///
+    /// The statement's own error, or why it could not run.
+    fn execute_write_cypher(
+        &self,
+        caller: &CallerContext,
+        cypher: &str,
+    ) -> Result<(), uni_common::UniError>;
 
     /// Execute a write-mode Cypher statement with `params` as `caller` in its
     /// own transaction, and commit it. On an error the transaction is rolled
     /// back.
+    ///
+    /// # Errors
+    ///
+    /// The statement's own error, or why it could not run.
     fn execute_write_cypher_with_params(
         &self,
         caller: &CallerContext,
         cypher: &str,
         params: &std::collections::HashMap<String, uni_common::Value>,
-    ) -> Result<(), String>;
+    ) -> Result<(), uni_common::UniError>;
 
     /// Run a read-only Cypher query with `params` as `caller` in a fresh
     /// session and return its rows. A statement that writes is refused.
+    ///
+    /// # Errors
+    ///
+    /// The query's own error, or why it could not run.
     fn query_read_cypher(
         &self,
         caller: &CallerContext,
         cypher: &str,
         params: &std::collections::HashMap<String, uni_common::Value>,
-    ) -> Result<uni_plugin::scheduler::QueryRows, String>;
+    ) -> Result<uni_plugin::scheduler::QueryRows, uni_common::UniError>;
 }

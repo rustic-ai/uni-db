@@ -108,14 +108,12 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
             }
             eval_function(name, &evaluated_args)
         }
-        Expr::Parameter(name) => {
-            bindings
-                .get(name)
-                .cloned()
-                .ok_or_else(|| LocyError::EvaluationError {
-                    message: uni_common::UniError::parameter_missing_message([name]),
-                })
-        }
+        Expr::Parameter(name) => bindings.get(name).cloned().ok_or_else(|| {
+            let missing = uni_common::UniError::ParameterMissing {
+                names: vec![name.clone()],
+            };
+            LocyError::executor(missing.to_string(), missing)
+        }),
         Expr::IsNull(inner) => {
             let v = eval_expr(inner, bindings)?;
             Ok(Value::Bool(v.is_null()))
@@ -185,13 +183,8 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
                 // allowed to evaluate to null — a missing property, an unset
                 // parameter — and Cypher propagates rather than failing.
                 Value::Null => Ok(Value::Null),
-                haystack => {
-                    uni_query_functions::expr_eval::eval_in_op(&needle, &haystack).map_err(|e| {
-                        LocyError::EvaluationError {
-                            message: e.to_string(),
-                        }
-                    })
-                }
+                haystack => uni_query_functions::expr_eval::eval_in_op(&needle, &haystack)
+                    .map_err(|e| LocyError::evaluation(e.to_string(), e)),
             }
         }
         _ => Err(LocyError::EvaluationError {
@@ -296,11 +289,8 @@ fn eval_locy_binary_op(left: &Value, op: &LocyBinaryOp, right: &Value) -> Result
 /// which `+` was numeric only (`'a' + 'b'` failed with "numeric op requires
 /// number"), integer arithmetic wrapped, and `=~` was unsupported.
 fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, LocyError> {
-    crate::query::expr_eval::eval_binary_op(left, op, right).map_err(|e| {
-        LocyError::EvaluationError {
-            message: e.to_string(),
-        }
-    })
+    crate::query::expr_eval::eval_binary_op(left, op, right)
+        .map_err(|e| LocyError::evaluation(e.to_string(), e))
 }
 
 /// `startNode(e)` / `endNode(e)`: the endpoint as the row binds it, or a node
@@ -408,9 +398,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             } else {
                 crate::query::similar_to::eval_similar_to_pure_args(args)
             };
-            scored.map_err(|e| LocyError::EvaluationError {
-                message: e.to_string(),
-            })
+            scored.map_err(|e| LocyError::evaluation(e.to_string(), e))
         }
         // A registered third-party Locy predicate (filter/fuzzy) takes priority
         // over the generic scalar path — otherwise a plugin predicate name would
@@ -432,9 +420,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
                 })
             };
             crate::query::expr_eval::eval_scalar_function_with(name, args, None, &plugin_fallback)
-                .map_err(|e| LocyError::EvaluationError {
-                    message: e.to_string(),
-                })
+                .map_err(|e| LocyError::evaluation(e.to_string(), e))
         }
     }
 }
@@ -469,8 +455,12 @@ fn invoke_locy_predicate(
     let columnar: Vec<datafusion::logical_expr::ColumnarValue> =
         args.iter().map(value_to_single_row_columnar).collect();
 
-    let err = |e: uni_plugin::FnError| LocyError::EvaluationError {
-        message: format!("{name}: {e}"),
+    let err = |e: uni_plugin::FnError| {
+        let message = format!("{name}: {e}");
+        LocyError::evaluation(
+            message,
+            Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+        )
     };
 
     // Fuzzy predicates return a per-row score; plain filters a boolean.

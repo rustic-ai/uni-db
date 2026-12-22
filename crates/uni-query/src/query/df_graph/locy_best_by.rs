@@ -58,10 +58,13 @@ pub(crate) fn order_column(column: &ArrayRef, field: &Field) -> DFResult<ArrayRe
                     uni_common::cypher_value_codec::decode(b)
                         .map(|v| uni_query_functions::df_udfs::encode_cypher_sort_key(&v))
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "BEST BY: undecodable value in column '{}': {e}",
-                                field.name()
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!(
+                                    "BEST BY: undecodable value in column '{}': {e}",
+                                    field.name()
+                                ),
+                                e,
+                            )
                         })
                 })
                 .transpose()

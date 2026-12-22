@@ -230,7 +230,13 @@ impl TriggerPlugin for SyntheticTriggerPlugin {
                         .await
                 })
             })
-            .map_err(|e| FnError::new(0xD12, format!("declared trigger `{qname}` action: {e}")))?;
+            .map_err(|e| {
+                uni_query::typed_error::fn_error_with(
+                    0xD12,
+                    format!("declared trigger `{qname}` action: {e}"),
+                    e,
+                )
+            })?;
         }
 
         Ok(TriggerOutcome::Continue)

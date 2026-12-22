@@ -1039,10 +1039,21 @@ pub const WRITER_FEATURE_ENDPOINT_ENFORCEMENT: &str = "endpoint_enforcement";
 /// feature (`StorageManager::register_missing_uids`).
 pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
 
+/// Writer feature: a `NOT NULL` declared over existing rows is recorded
+/// ([`PropertyMeta::required_for_writes`]) and enforced on new writes.
+///
+/// Older binaries recorded such a declaration as a plain nullable property,
+/// so a catalog saved without this feature cannot tell those properties from
+/// ones declared nullable. Its first writable open warns once, listing every
+/// nullable property as a candidate, and saves the catalog with the feature
+/// ([`SchemaManager::unrecorded_not_null_candidates`]).
+pub const WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED: &str = "not_null_declarations_recorded";
+
 /// The writer features this binary records on what it writes.
 pub const WRITER_FEATURES: &[&str] = &[
     WRITER_FEATURE_ENDPOINT_ENFORCEMENT,
     WRITER_FEATURE_BULK_UID_INDEX,
+    WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
 ];
 
 /// The writer features this binary records, as owned strings.
@@ -2972,6 +2983,45 @@ impl SchemaManager {
     #[must_use]
     pub fn loaded_writer_features(&self) -> &[String] {
         &self.loaded_writer_features
+    }
+
+    /// The properties that may have lost a `NOT NULL` declaration, as
+    /// `Entity.property`, sorted: every active nullable property, when the
+    /// catalog as loaded was saved by a binary without
+    /// [`WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED`]; empty otherwise.
+    ///
+    /// Such a binary recorded a `NOT NULL` declared over existing rows as a
+    /// nullable property and kept nothing else, so which of these were
+    /// declared `NOT NULL` cannot be told from the catalog. None of them is
+    /// enforced on writes until the schema is applied again.
+    ///
+    /// # Errors
+    /// When the schema lock is poisoned.
+    pub fn unrecorded_not_null_candidates(&self) -> Result<Vec<String>> {
+        if self
+            .loaded_writer_features
+            .iter()
+            .any(|f| f == WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED)
+        {
+            return Ok(Vec::new());
+        }
+        let schema = acquire_read(&self.schema, "schema")?;
+        let mut candidates: Vec<String> = schema
+            .properties
+            .iter()
+            .flat_map(|(entity, props)| {
+                props
+                    .iter()
+                    .filter(|(_, meta)| {
+                        meta.nullable
+                            && !meta.required_for_writes
+                            && meta.state == SchemaElementState::Active
+                    })
+                    .map(move |(name, _)| format!("{entity}.{name}"))
+            })
+            .collect();
+        candidates.sort();
+        Ok(candidates)
     }
 
     /// The accepted pre-existing unmarked manifest, when the catalog on disk

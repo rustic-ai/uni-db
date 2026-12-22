@@ -581,7 +581,7 @@ pub fn calibrator_fingerprint(classifier: &dyn NeuralClassifier) -> u64 {
 ///
 /// # Errors
 ///
-/// [`LocyError::ModelCalibrationNotRegistered`] for the first offending model
+/// [`crate::LocyError::ModelCalibrationNotRegistered`] for the first offending model
 /// in name order: no classifier is registered under its name, or the one
 /// registered carries no calibrator, or a calibrator of another method or
 /// alpha.

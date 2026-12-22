@@ -14,15 +14,13 @@
 //! - **`uni.system.compaction`** — triggers Lance-level background
 //!   compaction so old fragments are coalesced.
 //!
-//! Each is implemented as a thin `BackgroundJobProvider` whose
-//! `execute()` body is currently a tracing-only stub. The real work
-//! lands progressively as the supporting host services come online
-//! (the M9 cutover unlocks write-mode Cypher for `ttl_sweep`; the
-//! planner statistics refresh is gated on the M5 statistics surface;
-//! Lance compaction is triggered through the storage manager). The
-//! registrations exist today so the scheduler driver wires them up
-//! end-to-end and so operators can `CALL uni.periodic.list()` and see
-//! the built-ins enumerated.
+//! Each is a thin `BackgroundJobProvider` that dispatches one host hook
+//! ([`JobHost`](uni_plugin::traits::background::JobHost)):
+//! `execute_write_cypher` for `ttl_sweep`, `refresh_statistics` for
+//! `statistics_refresh` (it counts every declared label and edge type whose
+//! cached row count a flush invalidated) and `compact_storage` for
+//! `compaction`. Without a host a run does nothing and reports a retryable
+//! failure, never `Done`.
 
 // Rust guideline compliant
 
@@ -161,9 +159,31 @@ fn no_host(job: &str) -> JobOutcome {
     }
 }
 
-fn stats_refresh_execute(_ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
+fn stats_refresh_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     tracing::debug!(job = "uni.system.statistics_refresh", "fire");
-    Ok(JobOutcome::Done)
+    // The planner's statistics are the cached flushed row counts (EXPLAIN's
+    // estimates, scan sizing); every flush invalidates them. Without a host
+    // nothing can be counted, and the run reports that.
+    let Some(host) = ctx.host else {
+        return Ok(no_host("statistics_refresh"));
+    };
+    match host.refresh_statistics() {
+        Ok(counted) => {
+            tracing::debug!(job = "uni.system.statistics_refresh", counted, "refreshed");
+            Ok(JobOutcome::Done)
+        }
+        Err(e) => {
+            tracing::warn!(
+                job = "uni.system.statistics_refresh",
+                error = %e,
+                "refresh_statistics failed",
+            );
+            Ok(JobOutcome::Failed {
+                reason: format!("refresh_statistics: {e}"),
+                retry: true,
+            })
+        }
+    }
 }
 
 fn compaction_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
@@ -233,6 +253,20 @@ mod tests {
         let j = BuiltinJob::Compaction;
         assert_eq!(j.definition().id.namespace(), "uni");
         assert_eq!(j.definition().id.local(), "system.compaction");
+    }
+
+    /// Without a host nothing is counted, and the outcome says so.
+    #[test]
+    fn stats_refresh_without_host_reports_failure() {
+        let j = BuiltinJob::StatsRefresh;
+        let cancel = uni_plugin::traits::background::CancellationToken::new();
+        let out = j
+            .execute(JobContext::new(cancel, None))
+            .expect("execute returns Ok");
+        assert!(
+            matches!(&out, JobOutcome::Failed { reason, retry: true } if reason.contains("no JobHost")),
+            "{out:?}"
+        );
     }
 
     /// Without a host nothing runs, and the outcome says so.

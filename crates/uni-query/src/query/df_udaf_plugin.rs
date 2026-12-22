@@ -245,7 +245,7 @@ impl DfAccumulator for PluginAccumulatorAdapter {
 }
 
 fn fn_err_to_df(e: uni_plugin::FnError) -> DataFusionError {
-    DataFusionError::Execution(format!("plugin aggregate: {e}"))
+    crate::typed_error::df_error_with(format!("plugin aggregate: {e}"), e)
 }
 
 /// Map a plugin [`ArgType`] to a concrete Arrow [`DataType`]. Returns

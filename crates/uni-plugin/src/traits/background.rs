@@ -228,6 +228,25 @@ pub trait JobHost: Send + Sync + std::any::Any + std::fmt::Debug {
         ))
     }
 
+    /// Refresh the planner's statistics: count every declared label and
+    /// edge type whose cached row count a write invalidated.
+    ///
+    /// The built-in `uni.system.statistics_refresh` job calls this. Returns
+    /// how many counts were taken. The default impl returns an error, as
+    /// [`Self::compact_storage`]'s does: a host without storage access must
+    /// not report a refresh that never ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FnError`] if the host has no storage access (default) or a
+    /// count cannot be read.
+    fn refresh_statistics(&self) -> Result<usize, FnError> {
+        Err(FnError::new(
+            0xD15,
+            "JobHost: statistics refresh not supported by this host; nothing ran",
+        ))
+    }
+
     /// Execute a write-mode Cypher statement against the host.
     ///
     /// The built-in `uni.system.ttl_sweep` job calls this with a

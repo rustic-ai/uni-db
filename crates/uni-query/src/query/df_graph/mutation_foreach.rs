@@ -187,13 +187,16 @@ async fn execute_foreach_inner(
         "Executing FOREACH"
     );
 
-    let df_err = |msg: &str, e: &dyn std::fmt::Display| {
-        datafusion::error::DataFusionError::Execution(format!("FOREACH: {msg}: {e}"))
-    };
+    fn df_err<E>(msg: &str, e: E) -> datafusion::error::DataFusionError
+    where
+        E: std::fmt::Display + Send + Sync + 'static,
+    {
+        crate::typed_error::df_error_with(format!("FOREACH: {msg}: {e}"), e)
+    }
 
     // 2. Convert to rows for expression evaluation
     let rows = batches_to_rows(&input_batches)
-        .map_err(|e| df_err("failed to convert batches to rows", &e))?;
+        .map_err(|e| df_err("failed to convert batches to rows", e))?;
 
     // 3. Execute FOREACH body per row, per list item
     let exec = &mutation_ctx.executor;
@@ -214,13 +217,13 @@ async fn execute_foreach_inner(
         let mut row = row.clone();
         mark.refresh_rows(std::slice::from_mut(&mut row), 1, writer, pm, ctx)
             .await
-            .map_err(|e| df_err("refreshing written entities", &e))?;
+            .map_err(|e| df_err("refreshing written entities", e))?;
         let row = &row;
         // Evaluate the list expression
         let list_val = exec
             .evaluate_expr(&list_expr, row, pm, params, ctx)
             .await
-            .map_err(|e| df_err("list evaluation failed", &e))?;
+            .map_err(|e| df_err("list evaluation failed", e))?;
 
         let items = match list_val {
             Value::List(arr) => arr,
@@ -252,7 +255,7 @@ async fn execute_foreach_inner(
             if i > 0 {
                 mark.refresh_rows(std::slice::from_mut(&mut scope), 1, writer, pm, ctx)
                     .await
-                    .map_err(|e| df_err("refreshing written entities", &e))?;
+                    .map_err(|e| df_err("refreshing written entities", e))?;
             }
 
             exec.execute_foreach_body(
@@ -265,7 +268,7 @@ async fn execute_foreach_inner(
                 mutation_ctx.tx_l0_override.as_ref(),
             )
             .await
-            .map_err(|e| df_err("body execution failed", &e))?;
+            .map_err(|e| df_err("body execution failed", e))?;
         }
     }
 

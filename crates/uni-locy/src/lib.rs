@@ -43,7 +43,7 @@ pub use compiler::{
 };
 pub use config::{ClassifierRegistry, ConfigError, LocyConfig, ReturnedRules};
 pub use dependency_dnf::{BaseRv, BaseRvSet, DependencyDnf};
-pub use errors::LocyError;
+pub use errors::{EngineError, LocyError};
 #[doc(inline)]
 pub use magic::{AutoFallback, GoalDirected, GoalDirectedReport, rewrite_goal_directed};
 pub use neural::{

@@ -232,3 +232,13 @@ mod xervo_provider_registration;
 
 #[path = "common/review_regressions.rs"]
 mod review_regressions;
+// A typed error crosses the executor, plugin-host and Locy boundaries as
+// the same `UniError` variant.
+#[path = "common/typed_error_boundaries.rs"]
+mod typed_error_boundaries;
+// `uni.system.statistics_refresh` refreshes the planner's row counts.
+#[path = "common/statistics_refresh_job.rs"]
+mod statistics_refresh_job;
+// A catalog saved before `required_for_writes` warns once at open.
+#[path = "common/not_null_unrecorded_catalog.rs"]
+mod not_null_unrecorded_catalog;

@@ -409,9 +409,9 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             {
                 return value_to_scalar(value).map(lit);
             }
-            Err(anyhow!(uni_common::UniError::parameter_missing_message([
-                name
-            ])))
+            Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![name.to_string()],
+            }))
         }
 
         Expr::Literal(value) => {
@@ -843,9 +843,9 @@ fn translate_property_access(
                 }
                 return Ok(lit(ScalarValue::Null));
             }
-            return Err(anyhow!(uni_common::UniError::parameter_missing_message([
-                param_name
-            ])));
+            return Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![param_name.to_string()],
+            }));
         }
 
         let base_expr = cypher_expr_to_df(base, context)?;

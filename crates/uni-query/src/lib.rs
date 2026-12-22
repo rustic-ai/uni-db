@@ -26,6 +26,7 @@ pub mod nlp;
 pub mod procedures_plugin;
 pub mod projection_store;
 pub mod query;
+pub mod typed_error;
 pub mod types;
 
 pub use query::df_graph::locy_profile::{

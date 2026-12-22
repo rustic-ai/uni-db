@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Weak;
 
-use uni_common::Value;
+use uni_common::{UniError, Value};
 use uni_plugin::scheduler::{CallerContext, QueryRows};
 
 use uni_plugin_host::host::HostCypherExecutor;
@@ -51,37 +51,43 @@ impl UniInnerCypherExecutor {
     /// `block_in_place` panics on a current-thread tokio runtime, which
     /// `#[tokio::test]` uses by default, so that flavor is refused with a
     /// stable `Err`.
-    fn block_on_session<T, F, Fut>(&self, caller: &CallerContext, work: F) -> Result<T, String>
+    fn block_on_session<T, F, Fut>(&self, caller: &CallerContext, work: F) -> Result<T, UniError>
     where
         F: FnOnce(crate::api::session::Session) -> Fut,
-        Fut: std::future::Future<Output = Result<T, String>>,
+        Fut: std::future::Future<Output = Result<T, UniError>>,
     {
+        // No statement ran: reported as text (`Query`), as before, since no
+        // typed variant names these conditions.
+        let unavailable = |reason: String| UniError::Query {
+            message: reason,
+            query: None,
+        };
         let inner = self
             .inner
             .upgrade()
-            .ok_or_else(|| "UniInnerCypherExecutor: host inner dropped".to_owned())?;
+            .ok_or_else(|| unavailable("UniInnerCypherExecutor: host inner dropped".to_owned()))?;
         let remaining = match caller.deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return Err(
+                    return Err(unavailable(
                         "the calling statement's deadline has passed; the statement did not run"
                             .to_owned(),
-                    );
+                    ));
                 }
                 Some(left.min(inner.config.query_timeout))
             }
             None => None,
         };
         let handle = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("UniInnerCypherExecutor: no tokio handle: {e}"))?;
+            .map_err(|e| unavailable(format!("UniInnerCypherExecutor: no tokio handle: {e}")))?;
         if !matches!(
             handle.runtime_flavor(),
             tokio::runtime::RuntimeFlavor::MultiThread
         ) {
-            return Err(
+            return Err(unavailable(
                 "UniInnerCypherExecutor: current-thread runtime cannot block_in_place".to_owned(),
-            );
+            ));
         }
         let mut session = crate::api::session::Session::new(inner);
         if let Some(principal) = &caller.principal {
@@ -99,7 +105,7 @@ impl UniInnerCypherExecutor {
 }
 
 impl HostCypherExecutor for UniInnerCypherExecutor {
-    fn execute_write_cypher(&self, caller: &CallerContext, cypher: &str) -> Result<(), String> {
+    fn execute_write_cypher(&self, caller: &CallerContext, cypher: &str) -> Result<(), UniError> {
         self.execute_write_cypher_with_params(caller, cypher, &HashMap::new())
     }
 
@@ -108,17 +114,18 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
         caller: &CallerContext,
         cypher: &str,
         params: &HashMap<String, Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(), UniError> {
         let cypher = cypher.to_owned();
         let params = params.clone();
         self.block_on_session(caller, |session| async move {
-            let tx = session.tx().await.map_err(|e| format!("open tx: {e}"))?;
+            // Errors go back as they are: the caller (`uni.periodic.*`)
+            // reports the statement's own variant.
+            let tx = session.tx().await?;
             tx.execute_with(&cypher)
                 .params(params.iter().map(|(k, v)| (k.as_str(), v.clone())))
                 .run()
-                .await
-                .map_err(|e| format!("execute: {e}"))?;
-            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+                .await?;
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -128,7 +135,7 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
         caller: &CallerContext,
         cypher: &str,
         params: &HashMap<String, Value>,
-    ) -> Result<QueryRows, String> {
+    ) -> Result<QueryRows, UniError> {
         let cypher = cypher.to_owned();
         let params = params.clone();
         self.block_on_session(caller, |session| async move {
@@ -136,8 +143,7 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
                 .query_with(&cypher)
                 .params(params.iter().map(|(k, v)| (k.as_str(), v.clone())))
                 .fetch_all()
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
             let columns = result.columns().to_vec();
             let rows = result
                 .into_rows()

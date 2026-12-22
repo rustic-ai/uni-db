@@ -64,4 +64,90 @@ pub enum LocyError {
     Incomplete {
         detail: Box<uni_common::LocyIncomplete>,
     },
+
+    /// A typed engine error raised under the program (a command's
+    /// statement, a rule body's query, a write), kept as its source so the
+    /// caller gets its `UniError` variant. Built by [`LocyError::executor`];
+    /// an error without a typed engine error behind it stays
+    /// [`LocyError::ExecutorError`].
+    #[error("executor error: {0}")]
+    Engine(#[source] EngineError),
+}
+
+impl LocyError {
+    /// An executor failure reported as `message`, raised by `cause`.
+    ///
+    /// [`LocyError::Engine`] when `cause` carries a typed engine error
+    /// (`uni_common::carry`), [`LocyError::ExecutorError`] with `message`
+    /// otherwise.
+    #[must_use]
+    pub fn executor<E>(message: impl Into<String>, cause: E) -> Self
+    where
+        E: Send + Sync + 'static,
+    {
+        match uni_common::carry(message, cause) {
+            uni_common::Carried::Typed(c) => Self::Engine(EngineError(std::sync::Arc::new(c))),
+            uni_common::Carried::Text(message) => Self::ExecutorError { message },
+        }
+    }
+
+    /// An evaluation failure reported as `message`, raised by `cause`:
+    /// [`LocyError::Engine`] when `cause` carries a typed engine error,
+    /// [`LocyError::EvaluationError`] with `message` otherwise.
+    #[must_use]
+    pub fn evaluation<E>(message: impl Into<String>, cause: E) -> Self
+    where
+        E: Send + Sync + 'static,
+    {
+        match uni_common::carry(message, cause) {
+            uni_common::Carried::Typed(c) => Self::Engine(EngineError(std::sync::Arc::new(c))),
+            uni_common::Carried::Text(message) => Self::EvaluationError { message },
+        }
+    }
+
+    /// [`Self::executor`] for an error already boxed (a DataFusion error, a
+    /// plugin error).
+    #[must_use]
+    pub fn executor_boxed(
+        message: impl Into<String>,
+        cause: Box<dyn std::error::Error + Send + Sync + 'static>,
+    ) -> Self {
+        match uni_common::carry_boxed(message, cause) {
+            uni_common::Carried::Typed(c) => Self::Engine(EngineError(std::sync::Arc::new(c))),
+            uni_common::Carried::Text(message) => Self::ExecutorError { message },
+        }
+    }
+}
+
+/// The typed engine error behind a [`LocyError::Engine`].
+///
+/// Shared, so [`LocyError`] stays `Clone`; two are equal when they are the
+/// same error or read the same.
+#[derive(Clone, Debug)]
+pub struct EngineError(std::sync::Arc<uni_common::CarriedError>);
+
+impl EngineError {
+    /// The carried error; `uni_common::UniError::recover` takes its variant.
+    #[must_use]
+    pub fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        &*self.0
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+impl PartialEq for EngineError {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.to_string() == other.0.to_string()
+    }
 }

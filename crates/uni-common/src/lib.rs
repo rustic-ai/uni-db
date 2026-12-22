@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 pub mod api {
+    pub mod carrier;
     pub mod error;
 }
 
@@ -31,6 +32,7 @@ pub mod graph {
 }
 
 // Re-exports for convenience
+pub use api::carrier::{Carried, CarriedError, carry, carry_boxed, into_error_box};
 pub use api::error::{
     DeclaredTypeConflict, GRAPH_COMPUTE_INCOMPLETE_TAG, GraphComputeIncomplete,
     GraphComputeIncompleteReason, INVALID_OPTION_TAG, LocyIncomplete, LocyIncompleteReason,

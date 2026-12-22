@@ -144,7 +144,7 @@ impl Stream for DeadlineGuardStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Err(e) = check_deadline(self.token.as_ref(), self.deadline.effective()) {
-            return Poll::Ready(Some(Err(DataFusionError::Execution(e.to_string()))));
+            return Poll::Ready(Some(Err(crate::typed_error::df_error(e))));
         }
         Pin::new(&mut self.input).poll_next(cx)
     }

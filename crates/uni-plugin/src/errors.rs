@@ -183,6 +183,13 @@ pub struct FnError {
     /// Whether the caller should retry the operation (e.g., transient
     /// network failure).
     pub retryable: bool,
+    /// The error this one reports, when it has one: kept as the
+    /// [`std::error::Error::source`] so a typed engine error (an
+    /// `AuthorizationDenied` from a statement the plugin ran, an
+    /// `InvalidArgument` from an option map) reaches the caller as its own
+    /// `UniError` variant instead of this error's text. Set with
+    /// [`FnError::with_cause`].
+    cause: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl FnError {
@@ -193,6 +200,7 @@ impl FnError {
             code,
             message: message.into(),
             retryable: false,
+            cause: None,
         }
     }
 
@@ -203,7 +211,48 @@ impl FnError {
             code,
             message: message.into(),
             retryable: true,
+            cause: None,
         }
+    }
+
+    /// Keeps `cause` as this error's source.
+    ///
+    /// The message stays what it was; the cause is what the API inspects to
+    /// report a typed engine error behind it with its own `UniError` variant
+    /// (`UniError::recover`). Pass the error the message was built from.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::UniError;
+    /// use uni_plugin::FnError;
+    ///
+    /// let inner = UniError::AuthorizationDenied { reason: "no".into() };
+    /// let err = FnError::new(0x100, format!("statement failed: {inner}")).with_cause(inner);
+    /// assert!(matches!(
+    ///     UniError::recover(&err),
+    ///     Some(UniError::AuthorizationDenied { .. })
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn with_cause<E>(mut self, cause: E) -> Self
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync + 'static>> + Send + Sync + 'static,
+    {
+        // An `anyhow::Error` goes through `uni_common::into_error_box`:
+        // anyhow's own boxing hides its object from the source chain.
+        let boxed = match uni_common::into_error_box(cause) {
+            Ok(boxed) => boxed,
+            Err(cause) => cause.into(),
+        };
+        self.cause = Some(std::sync::Arc::from(boxed));
+        self
+    }
+
+    /// The error this one reports, if [`Self::with_cause`] set one.
+    #[must_use]
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        self.cause.as_deref()
     }
 
     /// Framework-reserved code for "unknown function name at dispatch site".
@@ -241,7 +290,30 @@ impl fmt::Display for FnError {
     }
 }
 
-impl std::error::Error for FnError {}
+impl std::error::Error for FnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// A plugin error as a DataFusion error, under `message`.
+///
+/// When the error carries a typed engine error ([`FnError::with_cause`]) it
+/// is kept as the source (`DataFusionError::External`), so the API reports
+/// its `UniError` variant; otherwise this is `DataFusionError::Execution`
+/// with `message`, as before.
+#[must_use]
+pub fn fn_error_to_datafusion(
+    message: impl Into<String>,
+    err: FnError,
+) -> datafusion::error::DataFusionError {
+    match uni_common::carry_boxed(message, Box::new(err)) {
+        uni_common::Carried::Typed(c) => datafusion::error::DataFusionError::External(Box::new(c)),
+        uni_common::Carried::Text(m) => datafusion::error::DataFusionError::Execution(m),
+    }
+}
 
 /// Errors produced by the hot-reload pipeline.
 ///
@@ -342,6 +414,24 @@ mod tests {
         let e = FnError::unknown_function("nope");
         assert_eq!(e.code, FnError::CODE_UNKNOWN_FUNCTION);
         assert!(e.message.contains("nope"));
+    }
+
+    /// A typed engine error kept as the cause is found through the
+    /// `FnError`, also when it arrives inside an `anyhow::Error`.
+    #[test]
+    fn fn_error_cause_keeps_the_typed_error() {
+        let denied = || uni_common::UniError::AuthorizationDenied {
+            reason: "no".into(),
+        };
+        let direct = FnError::new(0x100, "x").with_cause(denied());
+        let via_anyhow = FnError::new(0x100, "x").with_cause(anyhow::Error::new(denied()));
+        for e in [direct, via_anyhow] {
+            assert!(matches!(
+                uni_common::UniError::recover(&e),
+                Some(uni_common::UniError::AuthorizationDenied { .. })
+            ));
+        }
+        assert!(uni_common::UniError::recover(&FnError::new(0x100, "x")).is_none());
     }
 
     #[test]

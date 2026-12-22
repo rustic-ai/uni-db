@@ -1093,10 +1093,13 @@ pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Val
     // to an `EXISTS { }` body as an outer value, so `vector_similarity(a.emb,
     // q)` on an outer `a` was always NULL there.
     uni_store::storage::arrow_convert::arrow_to_value(array, row, None).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "cannot decode a {} value at row {row}: {e}",
-            array.data_type()
-        ))
+        crate::typed_error::df_error_with(
+            format!(
+                "cannot decode a {} value at row {row}: {e}",
+                array.data_type()
+            ),
+            e,
+        )
     })
 }
 

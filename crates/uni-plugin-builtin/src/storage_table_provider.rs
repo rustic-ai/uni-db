@@ -435,10 +435,11 @@ fn local_filter_stream(
 }
 
 fn fn_err_to_df(e: uni_plugin::errors::FnError) -> DataFusionError {
-    DataFusionError::Execution(format!(
+    let message = format!(
         "plugin Storage::read_batch failed (code 0x{:x}): {}",
         e.code, e.message
-    ))
+    );
+    uni_plugin::errors::fn_error_to_datafusion(message, e)
 }
 
 type BatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, DataFusionError>> + Send>>;
@@ -617,11 +618,10 @@ mod tests {
             predicate: Option<&Expr>,
         ) -> Result<SendableRecordBatchStream, uni_plugin::errors::FnError> {
             if predicate.is_some() {
-                return Err(uni_plugin::errors::FnError {
-                    code: STORAGE_FILTER_UNENCODABLE,
-                    message: "test backend encodes no predicates".to_owned(),
-                    retryable: false,
-                });
+                return Err(uni_plugin::errors::FnError::new(
+                    STORAGE_FILTER_UNENCODABLE,
+                    "test backend encodes no predicates",
+                ));
             }
             self.0.read_batch(table, None).await
         }

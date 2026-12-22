@@ -2945,7 +2945,7 @@ fn map_to_schemaless_output_schema(
                     prop,
                     l0_ctx,
                 )
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                .map_err(crate::typed_error::df_error)?;
                 columns.push(col);
             } else {
                 // Decode CypherValue to the expected type via build_property_column_static.
@@ -2955,24 +2955,22 @@ fn map_to_schemaless_output_schema(
                     // A corrupt overflow blob used to make the property simply
                     // absent, which downstream reads as NULL — indistinguishable
                     // from a property this row genuinely lacks (#233 class).
-                    let resolved =
-                        match resolve_l0_property(&vid, prop, l0_ctx).flatten() {
-                            Some(v) => Some(v),
-                            None => match extract_from_overflow_blob(props_arr, i, prop).map_err(
-                                |e| datafusion::error::DataFusionError::Execution(e.to_string()),
-                            )? {
-                                Some(bytes) => {
-                                    Some(uni_common::cypher_value_codec::decode(&bytes).map_err(
-                                        |e| {
-                                            datafusion::error::DataFusionError::Execution(format!(
-                                                "overflow property `{prop}` failed to decode: {e}"
-                                            ))
-                                        },
-                                    )?)
-                                }
-                                None => None,
-                            },
-                        };
+                    let resolved = match resolve_l0_property(&vid, prop, l0_ctx).flatten() {
+                        Some(v) => Some(v),
+                        None => match extract_from_overflow_blob(props_arr, i, prop)
+                            .map_err(crate::typed_error::df_error)?
+                        {
+                            Some(bytes) => Some(
+                                uni_common::cypher_value_codec::decode(&bytes).map_err(|e| {
+                                    crate::typed_error::df_error_with(
+                                        format!("overflow property `{prop}` failed to decode: {e}"),
+                                        e,
+                                    )
+                                })?,
+                            ),
+                            None => None,
+                        },
+                    };
                     if let Some(val) = resolved {
                         prop_values.insert(vid, HashMap::from([(prop.to_string(), val)]));
                     }
@@ -2987,9 +2985,10 @@ fn map_to_schemaless_output_schema(
                 // `DFResult`, so the failure has somewhere to go.
                 let col = build_property_column_static(&vids, &prop_values, prop, &expected_type)
                     .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "building column for property '{prop}': {e}"
-                    ))
+                    crate::typed_error::df_error_with(
+                        format!("building column for property '{prop}': {e}"),
+                        e,
+                    )
                 })?;
                 columns.push(col);
             }

@@ -27,7 +27,7 @@
 //! - `uni.periodic.iterate(query, mutating_query, options_json)` — run
 //!   the read-only driver `query`, then the mutating query once per batch
 //!   of `batchSize` driver rows, each batch in its own transaction; see
-//!   [`iterate_invoke`] for the options and binding rules.
+//!   `iterate_invoke` for the options and binding rules.
 //! - `uni.periodic.commit()` — sync sentinel; v1 no-op.
 
 // Rust guideline compliant
@@ -530,8 +530,8 @@ fn iterate_invoke(
     let query = extract_utf8(args, 0, "query")?;
     let mutating_query = extract_utf8(args, 1, "mutating_query")?;
     let options_json = extract_utf8(args, 2, "options_json")?;
-    let options =
-        parse_iterate_options(&options_json).map_err(|e| FnError::new(0xB38, e.to_string()))?;
+    let options = parse_iterate_options(&options_json)
+        .map_err(|e| FnError::new(0xB38, e.to_string()).with_cause(e))?;
 
     let driver = scheduler
         .query_rows(caller, &query, &options.params)
@@ -543,6 +543,7 @@ fn iterate_invoke(
                     e.message
                 ),
             )
+            .with_cause(e)
         })?;
     let total = driver.rows.len();
     let statement = batch_statement(&driver.columns, &mutating_query);
@@ -567,6 +568,16 @@ fn iterate_invoke(
         scheduler
             .submit_cypher_with_params(caller, &statement, &params)
             .map_err(|e| {
+                // A typed error reaches the caller as its own variant, which
+                // cannot say how far the run got; the log does.
+                tracing::warn!(
+                    batch = index + 1,
+                    batches = batch_count,
+                    committed,
+                    error = %e,
+                    "uni.periodic.iterate: a batch failed and was rolled back; earlier batches \
+                     stay committed and later ones did not run"
+                );
                 FnError::new(
                     0xB3A,
                     format!(
@@ -578,6 +589,7 @@ fn iterate_invoke(
                         e.message
                     ),
                 )
+                .with_cause(e)
             })?;
         committed += 1;
     }

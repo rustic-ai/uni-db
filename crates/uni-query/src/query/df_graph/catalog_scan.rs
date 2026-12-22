@@ -127,7 +127,7 @@ fn scan_table(
         Some(projection)
     };
     table.scan(projection_opt, filters, limit).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("CatalogTable::scan failed: {e}"))
+        crate::typed_error::df_error_with(format!("CatalogTable::scan failed: {e}"), e)
     })
 }
 
@@ -398,9 +398,10 @@ fn adapt_vertex_batch(
         columns.push(col);
     }
     RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "CatalogVertexScanExec: failed to assemble adapted batch: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("CatalogVertexScanExec: failed to assemble adapted batch: {e}"),
+            e,
+        )
     })
 }
 
@@ -686,8 +687,9 @@ fn adapt_edge_batch(
         columns.push(col);
     }
     RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "CatalogEdgeScanExec: failed to assemble adapted batch: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("CatalogEdgeScanExec: failed to assemble adapted batch: {e}"),
+            e,
+        )
     })
 }

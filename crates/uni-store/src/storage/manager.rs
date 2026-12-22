@@ -4620,6 +4620,48 @@ impl StorageManager {
         Ok(Some(rows))
     }
 
+    /// Count every declared label and edge type whose cached row count is
+    /// missing (a flush or compaction invalidated it), so plan-time readers
+    /// find it again (#260). Returns how many counts were taken.
+    ///
+    /// This is what `uni.system.statistics_refresh` runs. A count still
+    /// cached is current (every write that changes flushed rows invalidates
+    /// the whole cache), so it is not taken again. On a fork or a pinned view
+    /// [`Self::refresh_row_count`] declines, and nothing is counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a count cannot be read.
+    pub async fn refresh_missing_row_counts(&self) -> Result<usize> {
+        use crate::storage::cardinality::CardinalityKey;
+        use uni_common::core::schema::SchemaElementState;
+
+        let schema = self.schema_manager.schema();
+        let mut keys: Vec<CardinalityKey> = schema
+            .labels
+            .iter()
+            .filter(|(_, meta)| meta.state == SchemaElementState::Active)
+            .map(|(name, _)| CardinalityKey::Vertex(name.clone()))
+            .collect();
+        keys.extend(
+            schema
+                .edge_types
+                .iter()
+                .filter(|(_, meta)| meta.state == SchemaElementState::Active)
+                .map(|(name, _)| CardinalityKey::EdgeType(name.clone())),
+        );
+        let mut counted = 0;
+        for key in keys {
+            if self.cardinality.get(&key).is_some() {
+                continue;
+            }
+            if self.refresh_row_count(&key).await?.is_some() {
+                counted += 1;
+            }
+        }
+        Ok(counted)
+    }
+
     pub async fn vertex_row_count(&self, label: &str) -> Result<Option<usize>> {
         self.table_row_count(&table_names::vertex_table_name(label))
             .await

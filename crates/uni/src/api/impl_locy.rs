@@ -2156,9 +2156,9 @@ fn uni_error_to_locy(e: UniError) -> LocyError {
                 limit,
             }
         }
-        other => LocyError::ExecutorError {
-            message: other.to_string(),
-        },
+        // Kept typed (`LocyError::Engine`) so the caller gets the variant
+        // back; a generic `Query` stays text.
+        other => LocyError::executor(other.to_string(), other),
     }
 }
 
@@ -2523,9 +2523,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
             .with_schema(self.db.schema.schema().clone())
             .planner()
             .plan(query)
-            .map_err(|e| LocyError::ExecutorError {
-                message: e.to_string(),
-            })?;
+            .map_err(|e| LocyError::executor(e.to_string(), e))?;
 
         // Storage pinned to the transaction's snapshot version (C2) when a read
         // snapshot is installed, else live storage.
@@ -2547,9 +2545,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
             None, // Locy fixpoint path is read-only
         )
         .await
-        .map_err(|e| LocyError::ExecutorError {
-            message: e.to_string(),
-        })
+        .map_err(|e| LocyError::executor(e.to_string(), e))
     }
 
     async fn lookup_nodes_by_vids(
@@ -2671,9 +2667,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                 )
                 .await
         }
-        .map_err(|e| LocyError::ExecutorError {
-            message: e.to_string(),
-        })?;
+        .map_err(|e| LocyError::executor(e.to_string(), e))?;
         Ok(result
             .into_rows()
             .into_iter()
@@ -2706,9 +2700,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                     self.cancel.clone(),
                 )
                 .await
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
+                .map_err(|e| LocyError::executor(e.to_string(), e))?;
             let after = l0.read().mutation_count;
             return Ok(after.saturating_sub(before));
         }
@@ -2724,9 +2716,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                     self.cancel.clone(),
                 )
                 .await
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
+                .map_err(|e| LocyError::executor(e.to_string(), e))?;
             let after = tx_l0.read().mutation_count;
             return Ok(after.saturating_sub(before));
         }
@@ -2742,9 +2732,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
                 false,
             )
             .await
-            .map_err(|e| LocyError::ExecutorError {
-                message: e.to_string(),
-            })?;
+            .map_err(|e| LocyError::executor(e.to_string(), e))?;
         let after = self.db.get_mutation_count().await;
         Ok(after.saturating_sub(before))
     }
@@ -4285,19 +4273,31 @@ fn map_runtime_error(e: LocyError, limits: LocyLimits) -> UniError {
         // cut-short run gives.
         LocyError::Incomplete { detail } => UniError::LocyIncomplete { detail },
         e @ LocyError::ModelCalibrationNotRegistered { .. } => calibration_contract_error(e),
+        // A typed engine error raised under the program: its own variant.
+        LocyError::Engine(engine) => match UniError::recover(engine.as_error()) {
+            Some(typed) => typed,
+            None => map_native_df_error(LocyError::Engine(engine), limits),
+        },
         other => map_native_df_error(other, limits),
     }
 }
 
 /// Map an error from the Locy executor to a `UniError`.
 ///
-/// A program refused for cost — deadline, cancellation, the operator memory
-/// pool, a derived relation's `max_derived_bytes` — gets the typed variant the
-/// Cypher path raises for the same condition. Everything else is a failed
-/// program and stays `UniError::Query`. This used to wrap every error as
-/// `Query`, so a caller could tell "too expensive" from "wrong" only by
-/// matching the message (#289).
-fn map_native_df_error(e: impl std::fmt::Display, limits: LocyLimits) -> UniError {
+/// A typed engine error behind `e` (a write's constraint violation, an option
+/// refusal, a policy denial) is returned as its own variant. A program
+/// refused for cost — deadline, cancellation, the operator memory pool, a
+/// derived relation's `max_derived_bytes` — gets the typed variant the
+/// Cypher path raises for the same condition; those conditions are raised as
+/// text by the operators. Everything else is a failed program and stays
+/// `UniError::Query` (#289).
+fn map_native_df_error<E>(e: E, limits: LocyLimits) -> UniError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    if let Some(typed) = uni_query::typed_error::recover(&e) {
+        return typed;
+    }
     let msg = e.to_string();
     if msg.contains(uni_query::query::df_graph::locy_errors::DERIVED_BYTES_LIMIT_MARKER) {
         return UniError::MemoryLimitExceeded {
@@ -4311,12 +4311,6 @@ fn map_native_df_error(e: impl std::fmt::Display, limits: LocyLimits) -> UniErro
         limits.max_query_memory,
     ) {
         return refusal;
-    }
-    if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
-        return missing;
-    }
-    if let Some(refused) = UniError::invalid_option_from_message(&msg) {
-        return refused;
     }
     UniError::Query {
         message: format!("LocyRuntimeError: {msg}"),

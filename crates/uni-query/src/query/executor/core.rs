@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -705,10 +705,9 @@ impl Executor {
     /// `set_file_sandbox` wrote and nothing in the database called, so
     /// `UniConfig::file_sandbox` was never enforced.
     pub(crate) fn validate_path(&self, path: &str) -> Result<std::path::PathBuf> {
-        self.config
-            .file_sandbox
-            .validate_path(path)
-            .map_err(|e| anyhow!("Path validation failed: {}", e))
+        self.config.file_sandbox.validate_path(path).map_err(|e| {
+            crate::typed_error::anyhow_with(format!("Path validation failed: {}", e), e)
+        })
     }
 
     /// Attach a `Writer` after construction, enabling write operations.

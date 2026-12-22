@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
-use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{PartitionEvaluator, Signature, TypeSignature, WindowUDFImpl};
 use uni_plugin::registry::WindowEntry;
@@ -118,8 +118,9 @@ impl PartitionEvaluator for PluginPartitionEvaluator {
             .map(|(i, a)| Field::new(format!("arg{i}"), a.data_type().clone(), true))
             .collect();
         let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), values.to_vec())
-            .map_err(|e| DataFusionError::Execution(format!("window partition batch: {e}")))?;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), values.to_vec()).map_err(|e| {
+            crate::typed_error::df_error_with(format!("window partition batch: {e}"), e)
+        })?;
 
         // v1: each row's frame is the entire partition.
         let frame = WindowFrame {
@@ -130,8 +131,8 @@ impl PartitionEvaluator for PluginPartitionEvaluator {
             partition_by_indices: Vec::new(),
         };
 
-        self.window
-            .evaluate(&batch, frame)
-            .map_err(|e| DataFusionError::Execution(format!("plugin window fn failed: {e}")))
+        self.window.evaluate(&batch, frame).map_err(|e| {
+            crate::typed_error::df_error_with(format!("plugin window fn failed: {e}"), e)
+        })
     }
 }

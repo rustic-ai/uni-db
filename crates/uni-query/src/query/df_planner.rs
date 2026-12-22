@@ -1163,9 +1163,12 @@ impl HybridPhysicalPlanner {
             };
             let before = plan.schema();
             plan = rule.optimize(plan, &config).map_err(|e| {
-                anyhow!(
-                    "plugin physical optimizer rule '{}' failed: {e}",
-                    rule.name()
+                crate::typed_error::anyhow_with(
+                    format!(
+                        "plugin physical optimizer rule '{}' failed: {e}",
+                        rule.name()
+                    ),
+                    e,
                 )
             })?;
             let after = plan.schema();
@@ -3578,7 +3581,7 @@ impl HybridPhysicalPlanner {
                     uni_store::backend::types::Scalar::Str(ext_id),
                 )
                 .to_sql()
-                .map_err(|e| anyhow!("ext_id pushdown: {e}"))
+                .map_err(|e| crate::typed_error::anyhow_with(format!("ext_id pushdown: {e}"), e))
             })
             .transpose()?;
         match (indexed, ext_id_lance) {
@@ -4088,7 +4091,9 @@ impl HybridPhysicalPlanner {
         if scans.len() == 1 {
             Ok(scans.pop().expect("len == 1 implies non-empty"))
         } else {
-            UnionExec::try_new(scans).map_err(|e| anyhow!("UnionExec construction failed: {e}"))
+            UnionExec::try_new(scans).map_err(|e| {
+                crate::typed_error::anyhow_with(format!("UnionExec construction failed: {e}"), e)
+            })
         }
     }
 
@@ -4106,14 +4111,18 @@ impl HybridPhysicalPlanner {
         use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 
         let vid_col = format!("{variable}._vid");
-        let left_idx = left
-            .schema()
-            .index_of(&vid_col)
-            .map_err(|e| anyhow!("virtual scan output missing `{vid_col}`: {e}"))?;
-        let right_idx = right
-            .schema()
-            .index_of(&vid_col)
-            .map_err(|e| anyhow!("native scan output missing `{vid_col}`: {e}"))?;
+        let left_idx = left.schema().index_of(&vid_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("virtual scan output missing `{vid_col}`: {e}"),
+                e,
+            )
+        })?;
+        let right_idx = right.schema().index_of(&vid_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("native scan output missing `{vid_col}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -4195,11 +4204,18 @@ impl HybridPhysicalPlanner {
         let left_idx = traverse_plan
             .schema()
             .index_of(&vid_col_name)
-            .map_err(|e| anyhow!("traverse plan missing `{vid_col_name}` for hydration: {e}"))?;
-        let right_idx = catalog_plan
-            .schema()
-            .index_of(&vid_col_name)
-            .map_err(|e| anyhow!("catalog scan missing `{vid_col_name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("traverse plan missing `{vid_col_name}` for hydration: {e}"),
+                    e,
+                )
+            })?;
+        let right_idx = catalog_plan.schema().index_of(&vid_col_name).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("catalog scan missing `{vid_col_name}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -4247,12 +4263,20 @@ impl HybridPhysicalPlanner {
                 }
                 seen_vid = true;
             }
-            let expr = col_expr(field.name(), &join_schema)
-                .map_err(|e| anyhow!("hydrate_virtual_target_from_catalog projection: {e}"))?;
+            let expr = col_expr(field.name(), &join_schema).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("hydrate_virtual_target_from_catalog projection: {e}"),
+                    e,
+                )
+            })?;
             projection_exprs.push((expr, field.name().clone()));
         }
-        let projected = ProjectionExec::try_new(projection_exprs, join_plan)
-            .map_err(|e| anyhow!("hydrate_virtual_target_from_catalog projection: {e}"))?;
+        let projected = ProjectionExec::try_new(projection_exprs, join_plan).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("hydrate_virtual_target_from_catalog projection: {e}"),
+                e,
+            )
+        })?;
         Ok(Arc::new(projected))
     }
 
@@ -4341,14 +4365,18 @@ impl HybridPhysicalPlanner {
             AstDirection::Both => (edge_src_col.clone(), edge_dst_col.clone()),
         };
 
-        let left_idx = input_plan
-            .schema()
-            .index_of(&source_col)
-            .map_err(|e| anyhow!("input plan missing source vid column `{source_col}`: {e}"))?;
-        let right_idx = catalog_plan
-            .schema()
-            .index_of(&right_key)
-            .map_err(|e| anyhow!("CatalogEdgeScanExec missing `{right_key}`: {e}"))?;
+        let left_idx = input_plan.schema().index_of(&source_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("input plan missing source vid column `{source_col}`: {e}"),
+                e,
+            )
+        })?;
+        let right_idx = catalog_plan.schema().index_of(&right_key).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("CatalogEdgeScanExec missing `{right_key}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -4378,8 +4406,12 @@ impl HybridPhysicalPlanner {
             if name == &right_key {
                 continue;
             }
-            let expr = col_expr(name, &join_schema)
-                .map_err(|e| anyhow!("plan_traverse_virtual_edge projection: {e}"))?;
+            let expr = col_expr(name, &join_schema).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("plan_traverse_virtual_edge projection: {e}"),
+                    e,
+                )
+            })?;
             let out_name = if name == &target_src_col {
                 target_vid_name.clone()
             } else {
@@ -4388,8 +4420,12 @@ impl HybridPhysicalPlanner {
             projection_exprs.push((expr, out_name));
         }
         let projected: Arc<dyn ExecutionPlan> = Arc::new(
-            ProjectionExec::try_new(projection_exprs, join_plan)
-                .map_err(|e| anyhow!("plan_traverse_virtual_edge projection: {e}"))?,
+            ProjectionExec::try_new(projection_exprs, join_plan).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("plan_traverse_virtual_edge projection: {e}"),
+                    e,
+                )
+            })?,
         );
 
         let mut plan = if uni_common::core::schema::is_virtual_label_id(target_label_id) {
@@ -4506,7 +4542,7 @@ impl HybridPhysicalPlanner {
                 uni_store::backend::types::Scalar::Str(ext_id),
             )
             .to_sql()
-            .map_err(|e| anyhow!("ext_id pushdown: {e}"))?;
+            .map_err(|e| crate::typed_error::anyhow_with(format!("ext_id pushdown: {e}"), e))?;
             scan_exec = scan_exec.with_extra_lance_filter(lance);
         }
         let mut scan_plan: Arc<dyn ExecutionPlan> = Arc::new(scan_exec);
@@ -7673,7 +7709,10 @@ impl HybridPhysicalPlanner {
                 }
                 df_agg => {
                     use datafusion::prelude::ExprFunctionExt;
-                    df_agg.distinct().build().map_err(|e| anyhow!("{}", e))?
+                    df_agg
+                        .distinct()
+                        .build()
+                        .map_err(|e| crate::typed_error::anyhow_with(format!("{}", e), e))?
                 }
             };
 
@@ -8413,7 +8452,12 @@ impl HybridPhysicalPlanner {
                             }
 
                             create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| anyhow!("Failed to create physical expr: {}", e))
+                                .map_err(|e| {
+                                    crate::typed_error::anyhow_with(
+                                        format!("Failed to create physical expr: {}", e),
+                                        e,
+                                    )
+                                })
                         })
                         .collect::<Result<Vec<_>>>()?
                 };
@@ -8425,8 +8469,14 @@ impl HybridPhysicalPlanner {
                     .iter()
                     .map(|e| {
                         let df_expr = cypher_expr_to_df(e, tx_ctx.as_ref())?;
-                        create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                            .map_err(|e| anyhow!("Failed to create physical expr: {}", e))
+                        create_physical_expr(&df_expr, &df_schema, state.execution_props()).map_err(
+                            |e| {
+                                crate::typed_error::anyhow_with(
+                                    format!("Failed to create physical expr: {}", e),
+                                    e,
+                                )
+                            },
+                        )
                     })
                     .collect::<Result<Vec<_>>>()?;
 
@@ -8439,7 +8489,12 @@ impl HybridPhysicalPlanner {
                         let df_expr = cypher_expr_to_df(&sort_item.expr, tx_ctx.as_ref())?;
                         let physical_expr =
                             create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| anyhow!("Failed to create physical expr: {}", e))?;
+                                .map_err(|e| {
+                                    crate::typed_error::anyhow_with(
+                                        format!("Failed to create physical expr: {}", e),
+                                        e,
+                                    )
+                                })?;
                         Ok(datafusion::physical_expr::PhysicalSortExpr {
                             expr: physical_expr,
                             options: datafusion::arrow::compute::SortOptions {
@@ -8859,7 +8914,10 @@ impl HybridPhysicalPlanner {
                 {
                     anyhow::anyhow!(message)
                 }
-                other => anyhow::anyhow!("Failed to resolve UDFs: {other}"),
+                other => crate::typed_error::anyhow_with(
+                    format!("Failed to resolve UDFs: {other}"),
+                    other,
+                ),
             })?;
 
         Ok(result.data)

@@ -7617,7 +7617,8 @@ mod tests {
 
     /// Compiles `src` and plans it with an empty graph schema.
     fn plan_source(src: &str) -> Result<(CompiledProgram, LogicalPlan)> {
-        let ast = uni_cypher::parse_locy(src).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let ast = uni_cypher::parse_locy(src)
+            .map_err(|e| crate::typed_error::anyhow_with(format!("{e:?}"), e))?;
         let program = uni_locy::compile(&ast)?;
         let planner = test_planner();
         let builder = LocyPlanBuilder::new(&planner);

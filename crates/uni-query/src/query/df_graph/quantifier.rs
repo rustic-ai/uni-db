@@ -184,9 +184,8 @@ impl PhysicalExpr for QuantifierExecExpr {
         // --- Step 3: Normalize List → LargeList ---
         let list_array = if let DataType::List(field) = list_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Cast failed: {e}"))
-            })?
+            cast(&list_array, &target_type)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {e}"), e))?
         } else {
             list_array
         };
@@ -241,9 +240,8 @@ impl PhysicalExpr for QuantifierExecExpr {
 
         let mut inner_columns = Vec::with_capacity(batch.num_columns() + 1);
         for col in batch.columns() {
-            let taken = datafusion::arrow::compute::take(col, &indices, None).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Take failed: {e}"))
-            })?;
+            let taken = datafusion::arrow::compute::take(col, &indices, None)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Take failed: {e}"), e))?;
             inner_columns.push(taken);
         }
 

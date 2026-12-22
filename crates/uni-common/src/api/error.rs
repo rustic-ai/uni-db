@@ -103,9 +103,9 @@ pub enum UniError {
 
     /// Snapshot not found.
     ///
-    /// The display carries a tag and the JSON-encoded id, so the typed error
-    /// survives the executor's string boundary (see
-    /// [`UniError::snapshot_not_found_from_message`]).
+    /// The display carries a tag and the JSON-encoded id (stable text; the
+    /// typed error itself crosses the executor as an error source, see
+    /// [`UniError::recover`]).
     #[error(
         "{SNAPSHOT_NOT_FOUND_TAG}{}: Snapshot '{snapshot_id}' not found",
         serde_json::to_string(snapshot_id).unwrap_or_default()
@@ -635,60 +635,49 @@ pub struct DeclaredTypeConflict {
     pub example_value: String,
 }
 
-/// Display prefix of a refused option ([`crate::options::OptionError`]), so
-/// the refusal survives the string boundary between the executor and the API
-/// layer as [`UniError::InvalidArgument`] (see
-/// [`UniError::invalid_option_from_message`]). Stable: the text after it is
-/// `<context>: <detail>`.
+// Display prefixes of variants and of refusals raised below the API. They
+// are stable text for people and logs; nothing parses them back: the typed
+// error crosses every boundary as an error source ([`UniError::recover`]).
+
+/// Display prefix of a refused option ([`crate::options::OptionError`]).
+/// Stable: the text after it is `<context>: <detail>`.
 pub const INVALID_OPTION_TAG: &str = "InvalidOption: ";
 
-/// Display prefix of [`UniError::DeclaredTypeConflict`] (see
-/// [`UniError::declared_type_conflict_from_message`]).
+/// Display prefix of [`UniError::DeclaredTypeConflict`].
 pub const DECLARED_TYPE_CONFLICT_TAG: &str = "DeclaredTypeConflict: ";
 
-/// Display prefix of [`UniError::RestoreBlockedByForks`] (see
-/// [`UniError::restore_blocked_by_forks_from_message`]).
+/// Display prefix of [`UniError::RestoreBlockedByForks`].
 pub const RESTORE_BLOCKED_BY_FORKS_TAG: &str = "RestoreBlockedByForks: ";
 
-/// Display prefix of [`UniError::SnapshotNotFound`] (see
-/// [`UniError::snapshot_not_found_from_message`]).
+/// Display prefix of [`UniError::SnapshotNotFound`].
 pub const SNAPSHOT_NOT_FOUND_TAG: &str = "SnapshotNotFound: ";
 
-/// Display prefix of [`UniError::WriteStalled`], so the typed error survives
-/// the string boundary between the executor and the API layer (see
-/// [`UniError::write_stalled_from_message`]).
+/// Display prefix of [`UniError::WriteStalled`].
 pub const WRITE_STALLED_TAG: &str = "WriteStalled: ";
 
-/// Display prefix of [`UniError::EdgeEndpointViolation`] (see
-/// [`UniError::edge_endpoint_from_message`]).
+/// Display prefix of [`UniError::EdgeEndpointViolation`].
 pub const EDGE_ENDPOINT_TAG: &str = "EdgeEndpointViolation: ";
 
-/// Prefix of [`UniError::Constraint`]'s display text, which
-/// [`UniError::constraint_from_message`] looks for.
+/// Prefix of [`UniError::Constraint`]'s display text.
 pub const CONSTRAINT_VIOLATION_TAG: &str = "Constraint violation: ";
 
-/// Display prefix of [`UniError::EdgeIdentityChange`] (see
-/// [`UniError::edge_identity_from_message`]).
+/// Display prefix of [`UniError::EdgeIdentityChange`].
 pub const EDGE_IDENTITY_TAG: &str = "EdgeIdentityChange: ";
 
-/// Display prefix of [`UniError::ParameterMissing`], also used verbatim by the
-/// query layers so the typed error survives their string boundary (see
-/// [`UniError::parameter_missing_from_message`]).
+/// Display prefix of [`UniError::ParameterMissing`] (openCypher's
+/// `ParameterMissing` code and message).
 pub const PARAMETER_MISSING_TAG: &str =
     "ParameterMissing: MissingParameter - Expected parameter(s): ";
 
-/// Tag carried in the message of an [`UniError::UncommittedWritesInTransaction`]
-/// refusal raised below the API layer.
+/// Display prefix of [`UniError::UncommittedWritesInTransaction`] text.
 pub const UNCOMMITTED_WRITES_TAG: &str = "UncommittedWritesInTransaction:";
 
-/// Tag carried in the reason of a reserved-property-name rejection, so the
-/// typed error survives the string boundary between the executor and the API
-/// layer (see [`UniError::reserved_property_from_message`]).
+/// Tag at the start of the reason of a reserved-property-name rejection
+/// ([`UniError::reserved_property_name`]).
 pub const RESERVED_PROPERTY_TAG: &str = "ReservedPropertyName";
 
-/// Tag carried in the message of a refused write to a plugin-storage label,
-/// so the typed error survives the string boundary between the executor and
-/// the API layer (see [`UniError::plugin_storage_write_from_message`]).
+/// Tag at the start of the message of a refused write to a plugin-storage
+/// label ([`UniError::plugin_storage_write`]).
 pub const PLUGIN_STORAGE_READ_ONLY_TAG: &str = "PluginStorageReadOnly";
 
 /// The message of [`UniError::ModelCalibrationNotRegistered`]: what was
@@ -746,367 +735,6 @@ impl UniError {
                  instead"
             ),
         }
-    }
-
-    /// Recovers a [`Self::plugin_storage_write`] refusal from its display
-    /// text, wherever it sits in `msg` (upstream layers may prefix it).
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let msg = format!("CREATE failed: {}", UniError::plugin_storage_write("P"));
-    /// assert!(matches!(
-    ///     UniError::plugin_storage_write_from_message(&msg),
-    ///     Some(UniError::InvalidArgument { arg, .. }) if arg == "label"
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn plugin_storage_write_from_message(msg: &str) -> Option<Self> {
-        let prefix = format!("{PLUGIN_STORAGE_READ_ONLY_TAG}: label '");
-        let tail = &msg[msg.find(&prefix)? + prefix.len()..];
-        let (label, _) = tail.split_once("' is served by plugin label storage")?;
-        Some(Self::plugin_storage_write(label))
-    }
-
-    /// Recovers a [`Self::reserved_property_name`] rejection from its display
-    /// text, wherever it sits in `msg` (upstream layers may prefix it).
-    #[must_use]
-    pub fn reserved_property_from_message(msg: &str) -> Option<Self> {
-        const PREFIX: &str = "Invalid identifier '";
-        let tail = &msg[msg.find(PREFIX)? + PREFIX.len()..];
-        let (name, rest) = tail.split_once("': ")?;
-        rest.starts_with(RESERVED_PROPERTY_TAG)
-            .then(|| Self::reserved_property_name(name))
-    }
-
-    /// The message the query layers raise for missing parameters.
-    ///
-    /// Parsed back into [`Self::ParameterMissing`] by
-    /// [`Self::parameter_missing_from_message`].
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let msg = UniError::parameter_missing_message(["x", "y"]);
-    /// assert!(matches!(
-    ///     UniError::parameter_missing_from_message(&msg),
-    ///     Some(UniError::ParameterMissing { names }) if names == ["x", "y"]
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn parameter_missing_message<I, S>(names: I) -> String
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let names: Vec<String> = names.into_iter().map(|n| n.as_ref().to_string()).collect();
-        format!("{PARAMETER_MISSING_TAG}{}", names.join(", "))
-    }
-
-    /// Recovers [`Self::ParameterMissing`] from a message produced by
-    /// [`Self::parameter_missing_message`], wherever it sits in `msg` (upstream
-    /// layers may prefix it, or append context after a `:`).
-    #[must_use]
-    pub fn parameter_missing_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(PARAMETER_MISSING_TAG)? + PARAMETER_MISSING_TAG.len()..];
-        let names: Vec<String> = tail
-            .split(", ")
-            .map_while(|part| {
-                let name: String = part
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                (!name.is_empty()).then_some(name)
-            })
-            .collect();
-        (!names.is_empty()).then_some(Self::ParameterMissing { names })
-    }
-
-    /// The tagged message an operation below the API layer raises when it
-    /// refuses to run over uncommitted transaction writes.
-    #[must_use]
-    pub fn uncommitted_writes_message(operation: &str, reason: &str) -> String {
-        format!("{UNCOMMITTED_WRITES_TAG}{operation}|{reason}")
-    }
-
-    /// Recovers [`Self::UncommittedWritesInTransaction`] from a message built by
-    /// [`Self::uncommitted_writes_message`], wherever it sits in `msg`.
-    #[must_use]
-    pub fn uncommitted_writes_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(UNCOMMITTED_WRITES_TAG)? + UNCOMMITTED_WRITES_TAG.len()..];
-        let (operation, reason) = tail.split_once('|')?;
-        Some(Self::UncommittedWritesInTransaction {
-            operation: operation.to_string(),
-            reason: reason.to_string(),
-        })
-    }
-
-    /// Recovers [`Self::WriteStalled`] from its display text, wherever it sits
-    /// in `msg` (upstream layers may prefix it).
-    #[must_use]
-    pub fn write_stalled_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(WRITE_STALLED_TAG)? + WRITE_STALLED_TAG.len()..];
-        let tail = tail.strip_prefix("l1_runs=")?;
-        let (runs, tail) = tail.split_once(' ')?;
-        let tail = tail.strip_prefix("hard_limit=")?;
-        let (hard, _) = tail.split_once(':')?;
-        Some(Self::WriteStalled {
-            l1_runs: runs.parse().ok()?,
-            hard_limit: hard.parse().ok()?,
-        })
-    }
-
-    /// Recovers the [`Self::InvalidArgument`] an
-    /// [`OptionError`](crate::options::OptionError) converts into from its
-    /// display text, wherever it sits in `msg` (upstream layers may prefix it).
-    ///
-    /// `arg` is the option map's context and `message` the refusal after it,
-    /// exactly as `UniError::from(option_error)` builds them.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    /// use uni_common::options::OptionMap;
-    ///
-    /// let given = [("methd".to_owned(), uni_common::Value::Int(1))].into_iter().collect();
-    /// let err = OptionMap::from_map("uni.search", &given).finish().unwrap_err();
-    /// let back = UniError::invalid_option_from_message(&format!("Execution error: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::InvalidArgument { arg, message })
-    ///         if arg == "uni.search" && message.starts_with("unknown option 'methd'")
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn invalid_option_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(INVALID_OPTION_TAG)? + INVALID_OPTION_TAG.len()..];
-        let (context, detail) = tail.split_once(": ")?;
-        Some(Self::InvalidArgument {
-            arg: context.to_owned(),
-            message: detail.to_owned(),
-        })
-    }
-
-    /// Recovers [`Self::SnapshotNotFound`] from its display text, wherever it
-    /// sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::SnapshotNotFound { snapshot_id: "it's: 1".into() };
-    /// let back = UniError::snapshot_not_found_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::SnapshotNotFound { snapshot_id }) if snapshot_id == "it's: 1"
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn snapshot_not_found_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(SNAPSHOT_NOT_FOUND_TAG)? + SNAPSHOT_NOT_FOUND_TAG.len()..];
-        // The id is a JSON string: it may hold `'` or `: `.
-        let snapshot_id: String = serde_json::Deserializer::from_str(tail)
-            .into_iter::<String>()
-            .next()?
-            .ok()?;
-        Some(Self::SnapshotNotFound { snapshot_id })
-    }
-
-    /// Recovers [`Self::Constraint`] from its display text
-    /// (`Constraint violation: <message>`), wherever it sits in `msg`.
-    ///
-    /// The query layer carries an engine error to the API as text, so a
-    /// constraint violation the writer raised typed comes back typed here,
-    /// as [`Self::edge_endpoint_from_message`] does for its variant.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::Constraint { message: "edge 3 lacks 'since'".into() };
-    /// let back = UniError::constraint_from_message(&format!("CREATE failed: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::Constraint { message }) if message == "edge 3 lacks 'since'"
-    /// ));
-    /// assert!(UniError::constraint_from_message("unrelated").is_none());
-    /// ```
-    #[must_use]
-    pub fn constraint_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(CONSTRAINT_VIOLATION_TAG)? + CONSTRAINT_VIOLATION_TAG.len()..];
-        Some(Self::Constraint {
-            message: tail.to_string(),
-        })
-    }
-
-    /// Recovers [`Self::EdgeEndpointViolation`] from its display text,
-    /// wherever it sits in `msg`.
-    #[must_use]
-    pub fn edge_endpoint_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(EDGE_ENDPOINT_TAG)? + EDGE_ENDPOINT_TAG.len()..];
-        let (head, _) = tail.split_once(": ")?;
-        let mut parts = head.split('|');
-        let edge_type = parts.next()?.to_string();
-        let endpoint = parts.next()?.to_string();
-        let split = |s: &str| -> Vec<String> {
-            s.split(',')
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        let labels = split(parts.next()?);
-        let allowed = split(parts.next()?);
-        Some(Self::EdgeEndpointViolation {
-            edge_type,
-            endpoint,
-            labels,
-            allowed,
-        })
-    }
-
-    /// Recovers [`Self::EdgeIdentityChange`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::EdgeIdentityChange {
-    ///     eid: 7,
-    ///     stored: "(1)-[:R]->(2)".into(),
-    ///     requested: "(3)-[:R]->(2)".into(),
-    /// };
-    /// let back = UniError::edge_identity_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(back, Some(UniError::EdgeIdentityChange { eid: 7, .. })));
-    /// ```
-    #[must_use]
-    pub fn edge_identity_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(EDGE_IDENTITY_TAG)? + EDGE_IDENTITY_TAG.len()..];
-        let (head, _) = tail.split_once(": ")?;
-        let mut parts = head.splitn(3, '|');
-        let eid = parts.next()?.parse().ok()?;
-        let stored = parts.next()?.to_string();
-        let requested = parts.next()?.to_string();
-        Some(Self::EdgeIdentityChange {
-            eid,
-            stored,
-            requested,
-        })
-    }
-
-    /// Recovers [`Self::EphemeralWriteAttempt`] from its display text,
-    /// wherever it sits in `msg` (the write executor wraps it in `SET failed:`
-    /// and the query layer in `Execution error:`).
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::EphemeralWriteAttempt { kind: "edge", id: 7 };
-    /// let back = UniError::ephemeral_write_from_message(&format!("SET failed: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::EphemeralWriteAttempt { kind: "edge", id: 7 })
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn ephemeral_write_from_message(msg: &str) -> Option<Self> {
-        const HEAD: &str = "Cannot mutate ephemeral ";
-        const TAIL: &str = ": ephemeral entities are return-only";
-        let tail = &msg[msg.find(HEAD)? + HEAD.len()..];
-        let (kind, tail) = tail.split_once(' ')?;
-        let kind = match kind {
-            "node" => "node",
-            "edge" => "edge",
-            _ => return None,
-        };
-        let (id, rest) = tail.split_once(':')?;
-        if !format!(":{rest}").starts_with(TAIL) {
-            return None;
-        }
-        Some(Self::EphemeralWriteAttempt {
-            kind,
-            id: id.parse().ok()?,
-        })
-    }
-
-    /// Recovers [`Self::RestoreBlockedByForks`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::RestoreBlockedByForks {
-    ///     forks: vec!["a, b: c".into(), "d".into()],
-    /// };
-    /// let back = UniError::restore_blocked_by_forks_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::RestoreBlockedByForks { forks }) if forks == ["a, b: c", "d"]
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn restore_blocked_by_forks_from_message(msg: &str) -> Option<Self> {
-        let tail =
-            &msg[msg.find(RESTORE_BLOCKED_BY_FORKS_TAG)? + RESTORE_BLOCKED_BY_FORKS_TAG.len()..];
-        // The names are a JSON array: a fork name may hold `,` or `: `.
-        let forks: Vec<String> = serde_json::Deserializer::from_str(tail)
-            .into_iter::<Vec<String>>()
-            .next()?
-            .ok()?;
-        (!forks.is_empty()).then_some(Self::RestoreBlockedByForks { forks })
-    }
-
-    /// Recovers [`Self::DeclaredTypeConflict`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::{DeclaredTypeConflict, UniError};
-    ///
-    /// let detail = DeclaredTypeConflict {
-    ///     entity: "L".into(),
-    ///     property: "p".into(),
-    ///     declared: "Int64".into(),
-    ///     count: 2,
-    ///     example_id: "vid 7".into(),
-    ///     example_value: "\"x: y\"".into(),
-    /// };
-    /// let err = UniError::DeclaredTypeConflict { detail: Box::new(detail.clone()) };
-    /// let back = UniError::declared_type_conflict_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::DeclaredTypeConflict { detail: ref d }) if **d == detail
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn declared_type_conflict_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(DECLARED_TYPE_CONFLICT_TAG)? + DECLARED_TYPE_CONFLICT_TAG.len()..];
-        // The fields are a JSON array: a value may hold `: ` or `|`.
-        let (entity, property, declared, count, example_id, example_value): (
-            String,
-            String,
-            String,
-            usize,
-            String,
-            String,
-        ) = serde_json::Deserializer::from_str(tail)
-            .into_iter()
-            .next()?
-            .ok()?;
-        Some(Self::DeclaredTypeConflict {
-            detail: Box::new(DeclaredTypeConflict {
-                entity,
-                property,
-                declared,
-                count,
-                example_id,
-                example_value,
-            }),
-        })
     }
 
     /// Returns `true` when retrying the failed operation from scratch may succeed.
@@ -1485,6 +1113,394 @@ impl GraphComputeIncomplete {
     }
 }
 
+/// A typed engine error found in an error's source chain.
+enum TypedRef<'a> {
+    Uni(&'a UniError),
+    Option(&'a crate::options::OptionError),
+}
+
+/// The first typed engine error among `layers`, outermost first.
+///
+/// `Query` and `Internal` are skipped: they are the generic buckets the
+/// text path produces too, so one deeper in the chain is more specific, and
+/// with none the caller's text classification keeps its old result.
+fn find_typed<'a>(
+    layers: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
+) -> Option<TypedRef<'a>> {
+    for layer in layers {
+        if let Some(uni) = layer.downcast_ref::<UniError>() {
+            if !matches!(uni, UniError::Query { .. } | UniError::Internal(_)) {
+                return Some(TypedRef::Uni(uni));
+            }
+        } else if let Some(opt) = layer.downcast_ref::<crate::options::OptionError>() {
+            return Some(TypedRef::Option(opt));
+        }
+    }
+    None
+}
+
+impl TypedRef<'_> {
+    fn to_owned_error(&self) -> UniError {
+        match self {
+            Self::Uni(e) => e.duplicate(),
+            Self::Option(e) => UniError::InvalidArgument {
+                arg: e.context().to_owned(),
+                message: e.detail().to_owned(),
+            },
+        }
+    }
+}
+
+/// An error that holds a message only: what a duplicated source becomes.
+#[derive(Debug)]
+struct SourceText(String);
+
+impl std::fmt::Display for SourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceText {}
+
+impl UniError {
+    /// The typed engine error behind `err`: `err` itself or the first error
+    /// in its source chain that is a [`UniError`] (other than the generic
+    /// `Query` and `Internal`) or an
+    /// [`OptionError`](crate::options::OptionError) (as `InvalidArgument`).
+    ///
+    /// Layers that add context keep the error they wrap as its source (see
+    /// [`crate::CarriedError`]), so the variant survives them; the API calls
+    /// this before it falls back to classifying the error's text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::UniError;
+    ///
+    /// let inner = UniError::Constraint { message: "x".into() };
+    /// let err = anyhow::Error::new(inner).context("CREATE failed");
+    /// let as_std: &(dyn std::error::Error + 'static) = err.as_ref();
+    /// assert!(matches!(
+    ///     UniError::recover(as_std),
+    ///     Some(UniError::Constraint { message }) if message == "x"
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn recover(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        find_typed(std::iter::successors(Some(err), |e| e.source())).map(|t| t.to_owned_error())
+    }
+
+    /// [`Self::recover`] for an `anyhow::Error`, walking its context layers
+    /// and their sources.
+    #[must_use]
+    pub fn recover_anyhow(err: &anyhow::Error) -> Option<Self> {
+        find_typed(err.chain()).map(|t| t.to_owned_error())
+    }
+
+    /// Whether [`Self::recover`] would find a typed error behind `err`.
+    #[must_use]
+    pub fn is_recoverable(err: &(dyn std::error::Error + 'static)) -> bool {
+        find_typed(std::iter::successors(Some(err), |e| e.source())).is_some()
+    }
+
+    /// An owned copy of this error, for one found by reference in a source
+    /// chain ([`Self::recover`]).
+    ///
+    /// Every field is kept, except that a wrapped source (`Io`, `Internal`,
+    /// `Storage`, `ForkLifecycle`) is kept as its text, since those sources
+    /// cannot be cloned. Exhaustive on purpose: a new variant must decide
+    /// here how it is copied.
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        let text = |e: &dyn std::error::Error| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(SourceText(e.to_string()))
+        };
+        match self {
+            Self::NotFound { path } => Self::NotFound { path: path.clone() },
+            Self::Schema { message } => Self::Schema {
+                message: message.clone(),
+            },
+            Self::Parse {
+                message,
+                position,
+                line,
+                column,
+                context,
+            } => Self::Parse {
+                message: message.clone(),
+                position: *position,
+                line: *line,
+                column: *column,
+                context: context.clone(),
+            },
+            Self::Query { message, query } => Self::Query {
+                message: message.clone(),
+                query: query.clone(),
+            },
+            Self::Transaction { message } => Self::Transaction {
+                message: message.clone(),
+            },
+            Self::TransactionConflict { message } => Self::TransactionConflict {
+                message: message.clone(),
+            },
+            Self::TransactionAlreadyCompleted => Self::TransactionAlreadyCompleted,
+            Self::TransactionRollbackOnly => Self::TransactionRollbackOnly,
+            Self::ReadOnly { operation } => Self::ReadOnly {
+                operation: operation.clone(),
+            },
+            Self::StoreLocked { store, holder } => Self::StoreLocked {
+                store: store.clone(),
+                holder: holder.clone(),
+            },
+            Self::StaleWal {
+                store,
+                wal,
+                segments,
+            } => Self::StaleWal {
+                store: store.clone(),
+                wal: wal.clone(),
+                segments: *segments,
+            },
+            Self::WriterFenced { reason } => Self::WriterFenced {
+                reason: reason.clone(),
+            },
+            Self::LabelNotFound { label } => Self::LabelNotFound {
+                label: label.clone(),
+            },
+            Self::EdgeTypeNotFound { edge_type } => Self::EdgeTypeNotFound {
+                edge_type: edge_type.clone(),
+            },
+            Self::PropertyNotFound {
+                property,
+                entity_type,
+                label,
+            } => Self::PropertyNotFound {
+                property: property.clone(),
+                entity_type: entity_type.clone(),
+                label: label.clone(),
+            },
+            Self::IndexNotFound { index } => Self::IndexNotFound {
+                index: index.clone(),
+            },
+            Self::SnapshotNotFound { snapshot_id } => Self::SnapshotNotFound {
+                snapshot_id: snapshot_id.clone(),
+            },
+            Self::MemoryLimitExceeded {
+                limit_bytes,
+                message,
+            } => Self::MemoryLimitExceeded {
+                limit_bytes: *limit_bytes,
+                message: message.clone(),
+            },
+            Self::DatabaseLocked => Self::DatabaseLocked,
+            Self::Timeout { timeout_ms } => Self::Timeout {
+                timeout_ms: *timeout_ms,
+            },
+            Self::RegexBacktrackLimit { pattern, limit } => Self::RegexBacktrackLimit {
+                pattern: pattern.clone(),
+                limit: *limit,
+            },
+            Self::LocyIncomplete { detail } => Self::LocyIncomplete {
+                detail: detail.clone(),
+            },
+            Self::ModelCalibrationNotRegistered {
+                model,
+                declared,
+                registered,
+            } => Self::ModelCalibrationNotRegistered {
+                model: model.clone(),
+                declared: declared.clone(),
+                registered: registered.clone(),
+            },
+            Self::GraphComputeIncomplete { detail } => Self::GraphComputeIncomplete {
+                detail: detail.clone(),
+            },
+            Self::Type { expected, actual } => Self::Type {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
+            Self::Constraint { message } => Self::Constraint {
+                message: message.clone(),
+            },
+            Self::SerializationConflict { message } => Self::SerializationConflict {
+                message: message.clone(),
+            },
+            Self::ConstraintConflict { message } => Self::ConstraintConflict {
+                message: message.clone(),
+            },
+            Self::Storage { message, source } => Self::Storage {
+                message: message.clone(),
+                source: source.as_deref().map(|s| text(s)),
+            },
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Internal(e) => Self::Internal(anyhow::anyhow!("{e:#}")),
+            Self::InvalidIdentifier { name, reason } => Self::InvalidIdentifier {
+                name: name.clone(),
+                reason: reason.clone(),
+            },
+            Self::LabelAlreadyExists { label } => Self::LabelAlreadyExists {
+                label: label.clone(),
+            },
+            Self::EdgeTypeAlreadyExists { edge_type } => Self::EdgeTypeAlreadyExists {
+                edge_type: edge_type.clone(),
+            },
+            Self::PermissionDenied { action } => Self::PermissionDenied {
+                action: action.clone(),
+            },
+            Self::InvalidArgument { arg, message } => Self::InvalidArgument {
+                arg: arg.clone(),
+                message: message.clone(),
+            },
+            Self::WriteContextAlreadyActive { session_id, hint } => {
+                Self::WriteContextAlreadyActive {
+                    session_id: session_id.clone(),
+                    hint,
+                }
+            }
+            Self::CommitTimeout { tx_id, hint } => Self::CommitTimeout {
+                tx_id: tx_id.clone(),
+                hint,
+            },
+            Self::LockTimeout { timeout_ms } => Self::LockTimeout {
+                timeout_ms: *timeout_ms,
+            },
+            Self::TransactionExpired { tx_id, hint } => Self::TransactionExpired {
+                tx_id: tx_id.clone(),
+                hint,
+            },
+            Self::Cancelled => Self::Cancelled,
+            Self::StaleDerivedFacts { version_gap } => Self::StaleDerivedFacts {
+                version_gap: *version_gap,
+            },
+            Self::RuleConflict { rule_name } => Self::RuleConflict {
+                rule_name: rule_name.clone(),
+            },
+            Self::HookRejected { message } => Self::HookRejected {
+                message: message.clone(),
+            },
+            Self::PluginRefused {
+                plugin,
+                reason,
+                message,
+            } => Self::PluginRefused {
+                plugin: plugin.clone(),
+                reason: *reason,
+                message: message.clone(),
+            },
+            Self::TriggerRejected { trigger, reason } => Self::TriggerRejected {
+                trigger: trigger.clone(),
+                reason: reason.clone(),
+            },
+            Self::AuthenticationFailed { reason } => Self::AuthenticationFailed {
+                reason: reason.clone(),
+            },
+            Self::AuthorizationDenied { reason } => Self::AuthorizationDenied {
+                reason: reason.clone(),
+            },
+            Self::EphemeralWriteAttempt { kind, id } => {
+                Self::EphemeralWriteAttempt { kind, id: *id }
+            }
+            Self::BulkCommitIncomplete { load_id, message } => Self::BulkCommitIncomplete {
+                load_id: load_id.clone(),
+                message: message.clone(),
+            },
+            Self::BulkCommitOutcomeUnknown { load_id, message } => Self::BulkCommitOutcomeUnknown {
+                load_id: load_id.clone(),
+                message: message.clone(),
+            },
+            Self::BulkLoadUnsupported { reason } => Self::BulkLoadUnsupported {
+                reason: reason.clone(),
+            },
+            Self::BulkLoadBlockedByTrigger { trigger, target } => Self::BulkLoadBlockedByTrigger {
+                trigger: trigger.clone(),
+                target: target.clone(),
+            },
+            Self::ForkNotFound { name } => Self::ForkNotFound { name: name.clone() },
+            Self::ForkAlreadyExists { name } => Self::ForkAlreadyExists { name: name.clone() },
+            Self::ForkNameInvalid { reason } => Self::ForkNameInvalid {
+                reason: reason.clone(),
+            },
+            Self::ForkWritesNotYetSupported => Self::ForkWritesNotYetSupported,
+            Self::ForkInUse { name, holder_count } => Self::ForkInUse {
+                name: name.clone(),
+                holder_count: *holder_count,
+            },
+            Self::ForkInflightTx { name } => Self::ForkInflightTx { name: name.clone() },
+            Self::PendingFlushTimeout { name } => Self::PendingFlushTimeout { name: name.clone() },
+            Self::ForkCorruptRegistry { message } => Self::ForkCorruptRegistry {
+                message: message.clone(),
+            },
+            Self::ForkHasChildren { name, children } => Self::ForkHasChildren {
+                name: name.clone(),
+                children: children.clone(),
+            },
+            Self::ForkTagged { name, tags } => Self::ForkTagged {
+                name: name.clone(),
+                tags: tags.clone(),
+            },
+            Self::ForkSubtreeInUse { blockers } => Self::ForkSubtreeInUse {
+                blockers: blockers.clone(),
+            },
+            Self::ForkBudgetExceeded { current, max } => Self::ForkBudgetExceeded {
+                current: *current,
+                max: *max,
+            },
+            Self::ForkLifecycle {
+                name,
+                stage,
+                source,
+            } => Self::ForkLifecycle {
+                name: name.clone(),
+                stage,
+                source: text(&**source),
+            },
+            Self::ParameterMissing { names } => Self::ParameterMissing {
+                names: names.clone(),
+            },
+            Self::UncommittedWritesInTransaction { operation, reason } => {
+                Self::UncommittedWritesInTransaction {
+                    operation: operation.clone(),
+                    reason: reason.clone(),
+                }
+            }
+            Self::WriteStalled {
+                l1_runs,
+                hard_limit,
+            } => Self::WriteStalled {
+                l1_runs: *l1_runs,
+                hard_limit: *hard_limit,
+            },
+            Self::EdgeEndpointViolation {
+                edge_type,
+                endpoint,
+                labels,
+                allowed,
+            } => Self::EdgeEndpointViolation {
+                edge_type: edge_type.clone(),
+                endpoint: endpoint.clone(),
+                labels: labels.clone(),
+                allowed: allowed.clone(),
+            },
+            Self::EdgeIdentityChange {
+                eid,
+                stored,
+                requested,
+            } => Self::EdgeIdentityChange {
+                eid: *eid,
+                stored: stored.clone(),
+                requested: requested.clone(),
+            },
+            Self::RestoreBlockedByForks { forks } => Self::RestoreBlockedByForks {
+                forks: forks.clone(),
+            },
+            Self::DeclaredTypeConflict { detail } => Self::DeclaredTypeConflict {
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1507,34 +1523,37 @@ mod tests {
         );
     }
 
+    /// A typed error behind context layers comes back with every field.
     #[test]
-    fn write_stalled_round_trips_through_its_message() {
+    fn write_stalled_is_recovered_through_context() {
         let e = UniError::WriteStalled {
             l1_runs: 32,
             hard_limit: 32,
         };
-        let msg = format!("Query error: CREATE failed: {e}");
-        assert!(msg.contains("uni.admin.compact()"));
+        assert!(e.to_string().contains("uni.admin.compact()"));
+        let wrapped = anyhow::Error::new(e).context("CREATE failed");
         assert!(matches!(
-            UniError::write_stalled_from_message(&msg),
+            UniError::recover_anyhow(&wrapped),
             Some(UniError::WriteStalled {
                 l1_runs: 32,
                 hard_limit: 32
             })
         ));
-        assert!(UniError::write_stalled_from_message("unrelated").is_none());
+        assert!(UniError::recover_anyhow(&anyhow::anyhow!("unrelated")).is_none());
     }
 
     #[test]
-    fn edge_endpoint_violation_round_trips_through_its_message() {
+    fn edge_endpoint_violation_is_recovered_through_a_carrier() {
         let e = UniError::EdgeEndpointViolation {
             edge_type: "R".into(),
             endpoint: "target".into(),
             labels: vec!["A".into(), "C".into()],
             allowed: vec!["B".into()],
         };
-        let msg = format!("Execution error: CREATE failed: {e}");
-        match UniError::edge_endpoint_from_message(&msg) {
+        let crate::Carried::Typed(carried) = crate::carry(format!("CREATE failed: {e}"), e) else {
+            panic!("a typed error is carried");
+        };
+        match UniError::recover(&carried) {
             Some(UniError::EdgeEndpointViolation {
                 edge_type,
                 endpoint,
@@ -1548,16 +1567,25 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let unlabeled = UniError::EdgeEndpointViolation {
-            edge_type: "R".into(),
-            endpoint: "source".into(),
-            labels: vec![],
-            allowed: vec!["A".into()],
+    }
+
+    /// `Query` and `Internal` are generic: one deeper in the chain wins, and
+    /// with none the caller classifies the text.
+    #[test]
+    fn generic_variants_are_not_recovered() {
+        let q = UniError::Query {
+            message: "q".into(),
+            query: None,
         };
-        match UniError::edge_endpoint_from_message(&unlabeled.to_string()) {
-            Some(UniError::EdgeEndpointViolation { labels, .. }) => assert!(labels.is_empty()),
-            other => panic!("{other:?}"),
-        }
+        assert!(UniError::recover(&q).is_none());
+        let inner = UniError::Constraint {
+            message: "c".into(),
+        };
+        let internal = UniError::Internal(anyhow::Error::new(inner));
+        assert!(matches!(
+            UniError::recover(&internal),
+            Some(UniError::Constraint { message }) if message == "c"
+        ));
     }
 
     #[test]

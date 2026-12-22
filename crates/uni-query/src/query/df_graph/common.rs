@@ -63,8 +63,7 @@ pub(crate) fn materialize_handles_in_batches(batches: &mut [RecordBatch]) -> DFR
                     out.push(None);
                     continue;
                 }
-                let bytes = materialize(lb.value(i))
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                let bytes = materialize(lb.value(i)).map_err(crate::typed_error::df_error)?;
                 out.push(Some(bytes.into_owned()));
             }
             let rebuilt: ArrayRef = Arc::new(LargeBinaryArray::from_iter(out));
@@ -94,13 +93,17 @@ pub fn arrow_err(e: arrow::error::ArrowError) -> datafusion::error::DataFusionEr
     datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
 }
 
-/// Convert any displayable error into `DataFusionError::Execution`.
+/// Convert an error raised under a physical operator into a `DataFusionError`.
 ///
-/// Shorthand for the ubiquitous
-/// `.map_err(|e| DataFusionError::Execution(e.to_string()))` closure used when
-/// bubbling storage/plugin errors out of a physical operator.
-pub(crate) fn exec_err<E: std::fmt::Display>(e: E) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.to_string())
+/// `DataFusionError::Execution` with the error's text, unless the error
+/// carries a typed engine error (a writer's constraint violation, an option
+/// refusal), which is kept as the source so the API reports its `UniError`
+/// variant (see [`crate::typed_error`]).
+pub(crate) fn exec_err<E>(e: E) -> datafusion::error::DataFusionError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    crate::typed_error::df_error(e)
 }
 
 /// Check a query's cancellation token and deadline.
@@ -154,11 +157,10 @@ where
     use uni_store::runtime::io_runtime::{BridgeError, block_on_io_runtime};
 
     match block_on_io_runtime(fut) {
-        Ok(r) => r.map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("{what} failed: {e}"))
-        }),
-        Err(BridgeError::Runtime(e)) => Err(datafusion::error::DataFusionError::Execution(
+        Ok(r) => r.map_err(|e| crate::typed_error::df_error_with(format!("{what} failed: {e}"), e)),
+        Err(BridgeError::Runtime(e)) => Err(crate::typed_error::df_error_with(
             format!("Runtime creation failed: {e}"),
+            e,
         )),
         Err(BridgeError::Panicked) => Err(datafusion::error::DataFusionError::Execution(format!(
             "{what} thread panicked"
@@ -862,9 +864,10 @@ impl EntityPropertyCache {
 
         let pm = graph_ctx.property_manager();
         let to_df = |e: anyhow::Error| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to pre-fetch path element properties: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Failed to pre-fetch path element properties: {e}"),
+                e,
+            )
         };
 
         let mut cache = Self::default();
@@ -1364,9 +1367,10 @@ pub fn large_list_of_cv_to_cv_array(
                 // A corrupt element is not a null element: pushing Null here
                 // made a list silently shorter in content than it looks (#233).
                 items.push(uni_common::cypher_value_codec::decode(blob).map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "list element {elem_idx} failed to decode: {e}"
-                    ))
+                    crate::typed_error::df_error_with(
+                        format!("list element {elem_idx} failed to decode: {e}"),
+                        e,
+                    )
                 })?);
             }
         }
@@ -1496,7 +1500,7 @@ pub fn typed_large_list_to_cv_array(
             let values = values.clone();
             Box::new(move |idx| {
                 uni_store::storage::arrow_convert::arrow_to_value(values.as_ref(), idx, None)
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                    .map_err(crate::typed_error::df_error)
             })
         }
     };
@@ -2113,7 +2117,7 @@ async fn execute_subplan_planned_with(
         Some(extra) => planner.plan_with_properties(plan, extra.clone()),
         None => planner.plan(plan),
     }
-    .map_err(|e| datafusion::error::DataFusionError::Execution(format!("Sub-plan error: {e}")))?;
+    .map_err(|e| crate::typed_error::df_error_with(format!("Sub-plan error: {e}"), e))?;
 
     let task_ctx = session_ctx.read().task_ctx();
     // #261. `execute_subplan` is how `RecursiveCTEExec` runs each iteration and
@@ -2577,7 +2581,7 @@ pub(crate) fn evaluate_simple_expr(
             let l = evaluate_simple_expr(left, params, outer_values)?;
             let r = evaluate_simple_expr(right, params, outer_values)?;
             uni_query_functions::expr_eval::eval_binary_op(&l, op, &r)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                .map_err(crate::typed_error::df_error)
         }
 
         Expr::FunctionCall {
@@ -2591,7 +2595,7 @@ pub(crate) fn evaluate_simple_expr(
                 .map(|arg| evaluate_simple_expr(arg, params, outer_values))
                 .collect::<DFResult<Vec<_>>>()?;
             uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                .map_err(crate::typed_error::df_error)
         }
 
         _ => Err(datafusion::error::DataFusionError::Execution(format!(

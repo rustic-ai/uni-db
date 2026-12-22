@@ -140,15 +140,14 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
         // gone — callers must use the map shape.
         let plan = match raw_args.first() {
             Some(v) if v.is_object() && self.proc.wants_native_terminals() => {
-                return Err(FnError::new(
-                    0x820,
-                    native_terminals_refusal(self.proc.name(), self.proc.as_ref()).to_string(),
-                ));
+                let refusal = native_terminals_refusal(self.proc.name(), self.proc.as_ref());
+                return Err(FnError::new(0x820, refusal.to_string()).with_cause(refusal));
             }
             Some(v) if v.is_object() => {
-                let projection =
-                    parse_graph_ref_in(&format!("{} graphRef", self.proc.name()), v)
-                        .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?;
+                let projection = parse_graph_ref_in(&format!("{} graphRef", self.proc.name()), v)
+                    .map_err(|e| {
+                    FnError::new(0x820, format!("graphRef parse: {e}")).with_cause(e)
+                })?;
                 let config = raw_args
                     .get(1)
                     .cloned()
@@ -202,9 +201,10 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                             )
                             .await
                             .map_err(|e| {
-                                datafusion::error::DataFusionError::Execution(format!(
-                                    "{algo_name}: Direct projection build failed: {e}"
-                                ))
+                                crate::typed_error::df_error_with(
+                                    format!("{algo_name}: Direct projection build failed: {e}"),
+                                    e,
+                                )
                             })?;
                         proc.execute_with_projection(algo_ctx, args, projection)
                     }
@@ -227,9 +227,10 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                         )
                         .await
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "{algo_name}: Cypher projection node query failed: {e}"
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("{algo_name}: Cypher projection node query failed: {e}"),
+                                e,
+                            )
                         })?;
                     let edge_rows = host
                         .execute_inner_query(
@@ -239,9 +240,10 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                         )
                         .await
                         .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "{algo_name}: Cypher projection edge query failed: {e}"
-                            ))
+                            crate::typed_error::df_error_with(
+                                format!("{algo_name}: Cypher projection edge query failed: {e}"),
+                                e,
+                            )
                         })?;
                     let projection = uni_algo::algo::projection::GraphProjection::from_rows(
                         &node_rows,
@@ -250,9 +252,10 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                         include_reverse,
                     )
                     .map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "{algo_name}: Cypher projection schema: {e}"
-                        ))
+                        crate::typed_error::df_error_with(
+                            format!("{algo_name}: Cypher projection schema: {e}"),
+                            e,
+                        )
                     })?;
                     proc.execute_with_projection(algo_ctx, args, projection)
                 }
@@ -329,7 +332,7 @@ impl V2Plan {
     ) -> Result<Self, FnError> {
         use serde_json::Value as J;
 
-        let refused = |e: OptionError| FnError::new(0x820, e.to_string());
+        let refused = |e: OptionError| FnError::new(0x820, e.to_string()).with_cause(e);
         let config_obj = match config {
             J::Object(m) => m,
             J::Null => serde_json::Map::new(),
@@ -914,7 +917,7 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
             // The guest's trailing config object carries its own options
             // beside the graphRef keys; the guest signature checks those.
             match parse_embedded_graph_ref("graphRef", &graph_ref)
-                .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?
+                .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")).with_cause(e))?
             {
                 ProjectionInput::Cypher {
                     node_query,
@@ -930,7 +933,13 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                             uni_plugin::traits::procedure::ProcedureMode::Read,
                         )
                         .await
-                        .map_err(|e| FnError::new(0x803, format!("Cypher node query: {e}")))?;
+                        .map_err(|e| {
+                            crate::typed_error::fn_error_with(
+                                0x803,
+                                format!("Cypher node query: {e}"),
+                                e,
+                            )
+                        })?;
                     let edge_rows = host
                         .execute_inner_query(
                             &edge_query,
@@ -938,14 +947,26 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                             uni_plugin::traits::procedure::ProcedureMode::Read,
                         )
                         .await
-                        .map_err(|e| FnError::new(0x803, format!("Cypher edge query: {e}")))?;
+                        .map_err(|e| {
+                            crate::typed_error::fn_error_with(
+                                0x803,
+                                format!("Cypher edge query: {e}"),
+                                e,
+                            )
+                        })?;
                     let projection = uni_algo::algo::projection::GraphProjection::from_rows(
                         &node_rows,
                         &edge_rows,
                         weight_column.as_deref(),
                         include_reverse.unwrap_or(true),
                     )
-                    .map_err(|e| FnError::new(0x803, format!("Cypher projection schema: {e}")))?;
+                    .map_err(|e| {
+                        crate::typed_error::fn_error_with(
+                            0x803,
+                            format!("Cypher projection schema: {e}"),
+                            e,
+                        )
+                    })?;
                     Ok(Arc::new(projection))
                 }
                 ProjectionInput::Named { name } => {

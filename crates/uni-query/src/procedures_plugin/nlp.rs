@@ -377,8 +377,27 @@ fn build_batch<R>(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
+/// An extraction error as a DataFusion error. Malformed input and refused
+/// options are typed `UniError::InvalidArgument`, kept as the source so the
+/// caller gets that variant; a missing runtime or a model failure is text.
 fn to_df_error(proc_name: &str, err: NlpExtractError) -> DataFusionError {
-    DataFusionError::Execution(format!("{proc_name}: {err}"))
+    let message = format!("{proc_name}: {err}");
+    let typed = match err {
+        NlpExtractError::InvalidOption { context, detail } => {
+            uni_common::UniError::InvalidArgument {
+                arg: context,
+                message: detail,
+            }
+        }
+        NlpExtractError::InvalidArgument(detail) => uni_common::UniError::InvalidArgument {
+            arg: proc_name.to_owned(),
+            message: detail,
+        },
+        NlpExtractError::NotConfigured | NlpExtractError::Model(_) => {
+            return DataFusionError::Execution(message);
+        }
+    };
+    crate::typed_error::df_error_with(message, typed)
 }
 
 async fn run(
