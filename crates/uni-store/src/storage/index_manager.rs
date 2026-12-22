@@ -197,6 +197,86 @@ pub enum IndexRebuildStatus {
     Failed,
 }
 
+/// Which kinds of a label's indexes an operation covers.
+///
+/// The vector kind is the approximate-nearest-neighbour family: dense and
+/// multi-vector (`IndexDefinition::Vector`, MUVERA included) and sparse-vector
+/// (`IndexDefinition::Sparse`) indexes. The scalar kind is every other index:
+/// scalar, full-text, JSON full-text and inverted indexes. A bulk load can
+/// defer each kind separately (`BulkWriterBuilder::defer_vector_indexes` /
+/// `defer_scalar_indexes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexKinds {
+    /// Vector, multi-vector and sparse-vector indexes.
+    pub vector: bool,
+    /// Every other index.
+    pub scalar: bool,
+}
+
+impl IndexKinds {
+    /// Every index kind.
+    pub const ALL: Self = Self {
+        vector: true,
+        scalar: true,
+    };
+
+    /// No index kind.
+    pub const NONE: Self = Self {
+        vector: false,
+        scalar: false,
+    };
+
+    /// Whether `index` is of the vector kind.
+    #[must_use]
+    pub fn is_vector_kind(index: &IndexDefinition) -> bool {
+        matches!(
+            index,
+            IndexDefinition::Vector(_) | IndexDefinition::Sparse(_)
+        )
+    }
+
+    /// Whether this set covers `index`'s kind.
+    #[must_use]
+    pub fn covers(&self, index: &IndexDefinition) -> bool {
+        if Self::is_vector_kind(index) {
+            self.vector
+        } else {
+            self.scalar
+        }
+    }
+
+    /// Whether this set covers no kind.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.vector && !self.scalar
+    }
+
+    /// The kinds in either set.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            vector: self.vector || other.vector,
+            scalar: self.scalar || other.scalar,
+        }
+    }
+
+    /// The kinds this set does not cover.
+    #[must_use]
+    pub fn complement(self) -> Self {
+        Self {
+            vector: !self.vector,
+            scalar: !self.scalar,
+        }
+    }
+}
+
+impl Default for IndexKinds {
+    /// Every kind: what a rebuild task persisted before kinds existed means.
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// A task representing an index rebuild operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexRebuildTask {
@@ -216,6 +296,10 @@ pub struct IndexRebuildTask {
     pub error: Option<String>,
     /// Number of retry attempts.
     pub retry_count: u32,
+    /// The kinds of the label's indexes the task rebuilds. A task persisted
+    /// before kinds existed rebuilds every kind.
+    #[serde(default)]
+    pub kinds: IndexKinds,
 }
 
 /// Resolves the embedding dimension of a vector or multi-vector property type.
@@ -553,8 +637,14 @@ impl IndexManager {
             .create_vector_index_inner(config, Fill::IfUnregistered)
             .await?
         {
-            self.restore_label_indexes(&label, &HashSet::new(), Some(&name), false)
-                .await?;
+            self.restore_label_indexes(
+                &label,
+                &HashSet::new(),
+                Some(&name),
+                false,
+                IndexKinds::ALL,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -937,8 +1027,14 @@ impl IndexManager {
             .create_scalar_index_inner(config, Fill::Rewrite)
             .await?
         {
-            self.restore_label_indexes(&label, &HashSet::new(), Some(&name), false)
-                .await?;
+            self.restore_label_indexes(
+                &label,
+                &HashSet::new(),
+                Some(&name),
+                false,
+                IndexKinds::ALL,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1627,8 +1723,14 @@ impl IndexManager {
             .create_json_fts_index_inner(config, Fill::Rewrite)
             .await?
         {
-            self.restore_label_indexes(&label, &HashSet::new(), Some(&name), false)
-                .await?;
+            self.restore_label_indexes(
+                &label,
+                &HashSet::new(),
+                Some(&name),
+                false,
+                IndexKinds::ALL,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1982,9 +2084,30 @@ impl IndexManager {
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
     pub async fn rebuild_indexes_for_label(&self, label: &str) -> Result<()> {
-        info!("Rebuilding all indexes for label '{}'", label);
+        self.rebuild_indexes_for_label_kinds(label, IndexKinds::ALL)
+            .await
+    }
+
+    /// [`Self::rebuild_indexes_for_label`], building only the declared
+    /// indexes of `kinds` in phase 3.
+    ///
+    /// Phases 1 and 2 run whatever `kinds` holds: they rewrite derived
+    /// columns and restore the default indexes, which every reader needs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rebuild_indexes_for_label`].
+    #[cfg(feature = "lance-backend")]
+    #[instrument(skip(self), level = "info")]
+    pub async fn rebuild_indexes_for_label_kinds(
+        &self,
+        label: &str,
+        kinds: IndexKinds,
+    ) -> Result<()> {
+        info!("Rebuilding {:?} indexes for label '{}'", kinds, label);
         let filled = self.fill_derived_columns(label, false).await?;
-        self.restore_label_indexes(label, &filled, None, true).await
+        self.restore_label_indexes(label, &filled, None, true, kinds)
+            .await
     }
 
     /// Restore `label`'s indexes after a vertex compaction replaced its table.
@@ -1998,7 +2121,8 @@ impl IndexManager {
     #[instrument(skip(self), level = "info")]
     pub async fn restore_indexes_after_compaction(&self, label: &str) -> Result<()> {
         let filled = self.fill_derived_columns(label, true).await?;
-        self.restore_label_indexes(label, &filled, None, true).await
+        self.restore_label_indexes(label, &filled, None, true, IndexKinds::ALL)
+            .await
     }
 
     /// Phase 1 of [`Self::rebuild_indexes_for_label`]: every table rewrite
@@ -2064,6 +2188,7 @@ impl IndexManager {
         filled: &HashSet<String>,
         skip: Option<&str>,
         all_kinds: bool,
+        kinds: IndexKinds,
     ) -> Result<()> {
         let (label_id, declared): (Option<u16>, Vec<IndexDefinition>) = {
             let schema = self.schema_manager.schema();
@@ -2072,7 +2197,9 @@ impl IndexManager {
                 schema
                     .indexes
                     .iter()
-                    .filter(|idx| idx.label() == label && Some(idx.name()) != skip)
+                    .filter(|idx| {
+                        idx.label() == label && Some(idx.name()) != skip && kinds.covers(idx)
+                    })
                     .cloned()
                     .collect(),
             )

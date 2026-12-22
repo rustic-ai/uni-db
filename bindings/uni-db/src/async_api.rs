@@ -1965,8 +1965,8 @@ impl AsyncTransaction {
     fn bulk_writer(&self) -> AsyncTxBulkWriterBuilder {
         AsyncTxBulkWriterBuilder {
             tx: self.inner.clone(),
-            defer_vector_indexes: true,
-            defer_scalar_indexes: true,
+            defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             batch_size: None,
             async_indexes: false,
             validate_constraints: None,
@@ -1999,6 +1999,7 @@ impl AsyncTransaction {
             label,
             batch_size: None,
             defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             max_buffer_size_bytes: None,
             skip_before_triggers: false,
         }
@@ -2040,8 +2041,8 @@ impl AsyncTransaction {
 #[pyclass(name = "AsyncTxBulkWriterBuilder")]
 pub struct AsyncTxBulkWriterBuilder {
     tx: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
-    defer_vector_indexes: bool,
-    defer_scalar_indexes: bool,
+    defer_vector_indexes: Option<bool>,
+    defer_scalar_indexes: Option<bool>,
     batch_size: Option<usize>,
     async_indexes: bool,
     validate_constraints: Option<bool>,
@@ -2052,13 +2053,17 @@ pub struct AsyncTxBulkWriterBuilder {
 
 #[pymethods]
 impl AsyncTxBulkWriterBuilder {
+    /// Defer the vector indexes of the loaded labels past commit (rebuilt
+    /// on the background worker), or with `False` rebuild them at commit.
+    /// Unset, follows `async_indexes`.
     fn defer_vector_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
-        slf.defer_vector_indexes = defer;
+        slf.defer_vector_indexes = Some(defer);
         slf
     }
 
+    /// As `defer_vector_indexes`, for every non-vector index.
     fn defer_scalar_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
-        slf.defer_scalar_indexes = defer;
+        slf.defer_scalar_indexes = Some(defer);
         slf
     }
 
@@ -2114,10 +2119,10 @@ impl AsyncTxBulkWriterBuilder {
             let tx_ref = active_tx(&guard)?;
             let mut builder = tx_ref
                 .bulk_writer()
-                .defer_vector_indexes(defer_vector)
-                .defer_scalar_indexes(defer_scalar)
                 .async_indexes(async_indexes)
                 .skip_before_triggers(skip_before_triggers);
+            crate::apply_opt!(builder, defer_vector, defer_vector_indexes);
+            crate::apply_opt!(builder, defer_scalar, defer_scalar_indexes);
             crate::apply_opt!(builder, batch_size, batch_size);
             crate::apply_opt!(builder, validate_constraints, validate_constraints);
             crate::apply_opt!(builder, max_buffer_size_bytes, max_buffer_size_bytes);
@@ -2321,6 +2326,7 @@ pub struct AsyncTxAppenderBuilder {
     label: String,
     batch_size: Option<usize>,
     defer_vector_indexes: Option<bool>,
+    defer_scalar_indexes: Option<bool>,
     max_buffer_size_bytes: Option<usize>,
     skip_before_triggers: bool,
 }
@@ -2332,8 +2338,16 @@ impl AsyncTxAppenderBuilder {
         slf
     }
 
+    /// Defer the label's vector indexes past `finish()`; unset, they are
+    /// rebuilt before `finish()` returns.
     fn defer_vector_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
         slf.defer_vector_indexes = Some(defer);
+        slf
+    }
+
+    /// As `defer_vector_indexes`, for every non-vector index.
+    fn defer_scalar_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
+        slf.defer_scalar_indexes = Some(defer);
         slf
     }
 
@@ -2360,6 +2374,7 @@ impl AsyncTxAppenderBuilder {
         let label = self.label.clone();
         let batch_size = self.batch_size;
         let defer_vector_indexes = self.defer_vector_indexes;
+        let defer_scalar_indexes = self.defer_scalar_indexes;
         let max_buffer_size_bytes = self.max_buffer_size_bytes;
         let skip_before_triggers = self.skip_before_triggers;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -2370,6 +2385,7 @@ impl AsyncTxAppenderBuilder {
                 .skip_before_triggers(skip_before_triggers);
             crate::apply_opt!(builder, batch_size, batch_size);
             crate::apply_opt!(builder, defer_vector_indexes, defer_vector_indexes);
+            crate::apply_opt!(builder, defer_scalar_indexes, defer_scalar_indexes);
             crate::apply_opt!(builder, max_buffer_size_bytes, max_buffer_size_bytes);
             let appender = builder
                 .build()

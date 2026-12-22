@@ -17,7 +17,8 @@ pub struct AppenderBuilder {
     backend: BulkBackend,
     label: String,
     batch_size: usize,
-    defer_vector_indexes: bool,
+    defer_vector_indexes: Option<bool>,
+    defer_scalar_indexes: Option<bool>,
     max_buffer_size_bytes: Option<usize>,
     skip_before_triggers: bool,
 }
@@ -33,7 +34,8 @@ impl AppenderBuilder {
             backend,
             label: label.to_string(),
             batch_size: 5000,
-            defer_vector_indexes: true,
+            defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             max_buffer_size_bytes: None,
             skip_before_triggers: false,
         }
@@ -47,11 +49,21 @@ impl AppenderBuilder {
         self
     }
 
-    /// Set whether to defer vector index building until commit.
+    /// Defer the label's vector indexes past `finish()`; see
+    /// [`BulkWriterBuilder::defer_vector_indexes`].
     ///
-    /// Default: `true`.
+    /// Default: unset, so they are rebuilt before `finish()` returns.
     pub fn defer_vector_indexes(mut self, defer: bool) -> Self {
-        self.defer_vector_indexes = defer;
+        self.defer_vector_indexes = Some(defer);
+        self
+    }
+
+    /// Defer the label's scalar (non-vector) indexes past `finish()`; see
+    /// [`BulkWriterBuilder::defer_scalar_indexes`].
+    ///
+    /// Default: unset, so they are rebuilt before `finish()` returns.
+    pub fn defer_scalar_indexes(mut self, defer: bool) -> Self {
+        self.defer_scalar_indexes = Some(defer);
         self
     }
 
@@ -86,13 +98,19 @@ impl AppenderBuilder {
             label,
             batch_size,
             defer_vector_indexes,
+            defer_scalar_indexes,
             max_buffer_size_bytes,
             skip_before_triggers,
         } = self;
         let mut bulk_builder = BulkWriterBuilder::new_unguarded(backend)
             .batch_size(batch_size)
-            .defer_vector_indexes(defer_vector_indexes)
             .skip_before_triggers(skip_before_triggers);
+        if let Some(defer) = defer_vector_indexes {
+            bulk_builder = bulk_builder.defer_vector_indexes(defer);
+        }
+        if let Some(defer) = defer_scalar_indexes {
+            bulk_builder = bulk_builder.defer_scalar_indexes(defer);
+        }
         if let Some(max_buf) = max_buffer_size_bytes {
             bulk_builder = bulk_builder.max_buffer_size_bytes(max_buf);
         }
@@ -127,7 +145,14 @@ impl StreamingAppender {
     /// Append a single row of properties.
     ///
     /// The row is buffered internally. When the buffer reaches `batch_size`,
-    /// it is automatically flushed to the underlying bulk writer.
+    /// it is automatically flushed to the underlying bulk writer, which puts
+    /// each row in its declared form and fills its auto-embedded columns
+    /// ([`BulkWriter::insert_vertices`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`BulkWriter::insert_vertices`], for the buffer this append
+    /// flushed: none of its rows is staged.
     pub async fn append(&mut self, properties: impl Into<HashMap<String, Value>>) -> Result<()> {
         self.buffer.push(properties.into());
         if self.buffer.len() >= self.batch_size {

@@ -46,7 +46,7 @@ use uni_store::storage::delta::{L1Entry, Op};
 use uni_store::storage::main_edge::MainEdgeDataset;
 use uni_store::storage::main_vertex::MainVertexDataset;
 use uni_store::storage::manager::StorageManager;
-use uni_store::storage::{IndexManager, IndexRebuildManager};
+use uni_store::storage::{IndexKinds, IndexManager, IndexRebuildManager};
 use uuid::Uuid;
 
 use crate::events::EventDelivery;
@@ -218,15 +218,29 @@ impl BulkWriterBuilder {
         }
     }
 
-    /// Set whether to defer vector index building until commit.
+    /// Defer the vector indexes of the labels this load writes past commit.
+    ///
+    /// The vector kind is dense, multi-vector and sparse-vector indexes
+    /// ([`IndexKinds`]). With `true`, `commit()` marks them `Stale` and
+    /// schedules their rebuild on the database's background index worker
+    /// (the task ids are in [`BulkStats::index_task_ids`]); queries do not use
+    /// them until the rebuild finishes. With `false` they are rebuilt before
+    /// `commit()` returns.
+    ///
+    /// Unset, the kind follows [`Self::async_indexes`]. An explicit value
+    /// wins over `async_indexes`, in whichever order the two are called.
     pub fn defer_vector_indexes(mut self, defer: bool) -> Self {
-        self.config.defer_vector_indexes = defer;
+        self.config.defer_vector_indexes = Some(defer);
         self
     }
 
-    /// Set whether to defer scalar index building until commit.
+    /// Defer the scalar indexes of the labels this load writes past commit.
+    ///
+    /// The scalar kind is every index that is not a vector index: scalar,
+    /// full-text, JSON full-text and inverted indexes ([`IndexKinds`]).
+    /// Otherwise as [`Self::defer_vector_indexes`].
     pub fn defer_scalar_indexes(mut self, defer: bool) -> Self {
-        self.config.defer_scalar_indexes = defer;
+        self.config.defer_scalar_indexes = Some(defer);
         self
     }
 
@@ -247,6 +261,10 @@ impl BulkWriterBuilder {
     /// When enabled, `commit()` returns immediately after data is written,
     /// and indexes are rebuilt in the background. The data is queryable
     /// immediately but queries may use full scans until indexes are ready.
+    ///
+    /// This is the default for each index kind whose own flag
+    /// ([`Self::defer_vector_indexes`], [`Self::defer_scalar_indexes`]) is
+    /// not set; a kind's own flag wins.
     ///
     /// Use `Uni::index_rebuild_status()` to check progress.
     ///
@@ -352,15 +370,47 @@ impl BulkWriterBuilder {
     }
 }
 
+/// The `(_uid, _vid)` pairs of a per-label vertex batch.
+fn uid_mappings_of(
+    batch: &arrow_array::RecordBatch,
+) -> Result<Vec<(uni_common::core::id::UniId, Vid)>> {
+    use arrow_array::{Array, FixedSizeBinaryArray, UInt64Array};
+    let uids = batch
+        .column_by_name("_uid")
+        .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+        .ok_or_else(|| anyhow!("vertex batch has no `_uid` column"))?;
+    let vids = batch
+        .column_by_name("_vid")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| anyhow!("vertex batch has no `_vid` column"))?;
+    (0..batch.num_rows())
+        .filter(|&i| !uids.is_null(i))
+        .map(|i| {
+            let bytes: [u8; 32] = uids
+                .value(i)
+                .try_into()
+                .map_err(|_| anyhow!("`_uid` is not 32 bytes"))?;
+            Ok((
+                uni_common::core::id::UniId::from_bytes(bytes),
+                Vid::new(vids.value(i)),
+            ))
+        })
+        .collect()
+}
+
 /// Configuration for bulk loading operations.
 pub struct BulkConfig {
-    /// Whether to defer vector index building until commit.
-    pub defer_vector_indexes: bool,
-    /// Whether to defer scalar index building until commit.
-    pub defer_scalar_indexes: bool,
+    /// Whether vector indexes are rebuilt in the background after commit
+    /// (`Some(true)`) or before `commit()` returns (`Some(false)`). `None`
+    /// follows [`Self::async_indexes`]. See
+    /// [`BulkWriterBuilder::defer_vector_indexes`].
+    pub defer_vector_indexes: Option<bool>,
+    /// As [`Self::defer_vector_indexes`], for every non-vector index.
+    pub defer_scalar_indexes: Option<bool>,
     /// Number of rows to buffer before flushing to storage.
     pub batch_size: usize,
-    /// Whether to build indexes asynchronously after commit.
+    /// Whether to build indexes asynchronously after commit: the default for
+    /// each index kind whose own flag is `None`.
     pub async_indexes: bool,
     /// Whether to validate constraints (NOT NULL, UNIQUE, CHECK) during bulk load.
     ///
@@ -377,11 +427,22 @@ pub struct BulkConfig {
     pub skip_before_triggers: bool,
 }
 
+impl BulkConfig {
+    /// The index kinds whose rebuild this load defers past commit.
+    #[must_use]
+    pub fn deferred_index_kinds(&self) -> IndexKinds {
+        IndexKinds {
+            vector: self.defer_vector_indexes.unwrap_or(self.async_indexes),
+            scalar: self.defer_scalar_indexes.unwrap_or(self.async_indexes),
+        }
+    }
+}
+
 impl Default for BulkConfig {
     fn default() -> Self {
         Self {
-            defer_vector_indexes: true,
-            defer_scalar_indexes: true,
+            defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             batch_size: 10_000,
             async_indexes: false,
             validate_constraints: true,
@@ -678,9 +739,21 @@ impl BulkWriter {
 
     /// Insert vertices in bulk.
     ///
-    /// The vertices are buffered until `batch_size` is reached, then written to storage.
-    /// When constraint validation is enabled, constraints are checked before each flush.
-    /// When the buffer size exceeds `max_buffer_size_bytes`, a checkpoint is triggered.
+    /// Each row gets the label's DDL defaults, is put in its declared form
+    /// (a float list in a `VECTOR` column becomes a vector, a CRDT the
+    /// validated CRDT), and has its auto-embedded columns filled by the
+    /// database's embedding runtime, as a Cypher `CREATE` of the row would;
+    /// a vector the row supplies is kept. Vector dimensions are checked on
+    /// every call; NOT NULL, UNIQUE and CHECK constraints when constraint
+    /// validation is on.
+    ///
+    /// The vertices are buffered until `batch_size` is reached, then written
+    /// to storage. When the buffer size exceeds `max_buffer_size_bytes`, a
+    /// checkpoint is triggered. Nothing is visible before
+    /// [`commit`](Self::commit).
+    ///
+    /// A failed call has no effect: no row of it is buffered and no id is
+    /// allocated. Rows of earlier successful calls stay staged.
     ///
     /// # Errors
     ///
@@ -689,6 +762,10 @@ impl BulkWriter {
     /// - A synchronous before-trigger subscribes to the label's creates
     ///   (`UniError::BulkLoadBlockedByTrigger`; see
     ///   [`BulkWriterBuilder::skip_before_triggers`])
+    /// - A declared CRDT property holds an invalid payload or another variant
+    /// - Auto-embedding fails: no embedding runtime is configured, the model
+    ///   fails, or its output width differs from the declared column
+    /// - A vector property has the wrong number of dimensions
     /// - Constraint validation fails (when enabled)
     /// - Storage write fails
     pub async fn insert_vertices(
@@ -737,6 +814,33 @@ impl BulkWriter {
             uni_common::core::schema::check_written_property_names(props.keys(), &schema)?;
         }
 
+        // Every declared value in the form a Cypher write stores (a float
+        // list in a vector column is a `Vector`, a CRDT the validated map),
+        // so the content UID the flush hashes matches the same row written
+        // any other way. Refuses an invalid CRDT.
+        for props in vertices.iter_mut() {
+            Writer::put_in_declared_form(&schema, [label], props)?;
+        }
+
+        // Auto-embedded columns the rows lack, before the type and
+        // constraint checks see the rows and before any id is allocated: a
+        // failure leaves this call without effect.
+        let writer = Arc::clone(
+            self.backend
+                .writer
+                .as_ref()
+                .expect("build() refuses a backend without a writer"),
+        );
+        writer
+            .fill_auto_embeddings(std::slice::from_ref(&label.to_string()), &mut vertices)
+            .await?;
+
+        // Vector dimensions are a type check, not a constraint: a
+        // wrong-length vector would be nulled by the Arrow converters at
+        // flush (issue #137), so it is refused whether or not constraint
+        // validation is on.
+        Self::check_vector_dims(&schema, label, vertices.iter())?;
+
         // Validate constraints before buffering (if enabled)
         if self.config.validate_constraints {
             self.validate_vertex_batch_constraints(label, &vertices)
@@ -744,13 +848,10 @@ impl BulkWriter {
         }
 
         // Allocate VIDs (batched for performance)
-        let vids = {
-            let writer = self.backend.writer.as_ref().unwrap();
-            writer
-                .allocate_vids(vertices.len())
-                .await
-                .map_err(UniError::Internal)?
-        };
+        let vids = writer
+            .allocate_vids(vertices.len())
+            .await
+            .map_err(UniError::Internal)?;
 
         // Track buffer size and add to buffer
         let added_size: usize = vertices.iter().map(Self::estimate_properties_size).sum();
@@ -811,6 +912,34 @@ impl BulkWriter {
         }
     }
 
+    /// Refuse a declared vector or multi-vector property of `owner` whose
+    /// value has the wrong number of dimensions.
+    ///
+    /// Runs on every insert, with or without constraint validation: the
+    /// Arrow converters would store such a value as NULL (issue #137).
+    fn check_vector_dims<'p>(
+        schema: &uni_common::core::schema::Schema,
+        owner: &str,
+        rows: impl Iterator<Item = &'p Properties>,
+    ) -> Result<()> {
+        let Some(props_meta) = schema.properties.get(owner) else {
+            return Ok(());
+        };
+        for (idx, props) in rows.enumerate() {
+            for (prop_name, meta) in props_meta {
+                if let Some(value) = props.get(prop_name)
+                    && let Err(e) = meta.r#type.check_vector_dims(value)
+                {
+                    return Err(anyhow!(
+                        "vector dimension mismatch at row {idx}: property '{prop_name}' of \
+                         '{owner}': {e}; supply a vector of the declared length"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate constraints for a batch of vertices before insertion.
     ///
     /// Checks NOT NULL, UNIQUE, and CHECK constraints. For UNIQUE constraints,
@@ -831,20 +960,6 @@ impl BulkWriter {
             for (idx, props) in vertices.iter().enumerate() {
                 // NOT NULL constraints
                 for (prop_name, meta) in props_meta {
-                    // Declared vector/multi-vector columns: enforce dimensions so a
-                    // wrong-length vector fails the bulk write instead of being nulled
-                    // by the Arrow converters at flush (issue #137).
-                    if let Some(value) = props.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch at row {}: property '{}' for label '{}': {}",
-                            idx,
-                            prop_name,
-                            label,
-                            e
-                        ));
-                    }
                     if !meta.nullable && props.get(prop_name).is_none_or(|v| v.is_null()) {
                         return Err(anyhow::Error::from(UniError::Constraint {
                             message: format!(
@@ -1343,6 +1458,24 @@ impl BulkWriter {
                 )
                 .map_err(UniError::Internal)?;
 
+            // Register each row's content UID, as a flush registers the rows
+            // it writes. Fork diff and promote find a primary vertex by its
+            // UID through this index (`batch_resolve_primary_vids`); a
+            // bulk-loaded row was never in it, so promote took it for absent
+            // and inserted a duplicate. The UIDs are the batch's own `_uid`
+            // column, the value the row is stored under. Written before the
+            // load is visible: a mapping to a row nobody can see yet (or ever,
+            // after an abort) is harmless, since every consumer checks that the
+            // vid is live and still hashes to the UID.
+            let uid_mappings = uid_mappings_of(&batch)?;
+            self.backend
+                .storage
+                .uid_index(label)
+                .map_err(UniError::Internal)?
+                .write_mapping_versioned(&uid_mappings, write_version)
+                .await
+                .map_err(UniError::Internal)?;
+
             self.write_rows(&table_name, batch).await?;
 
             // Dual-write to main vertices table, at the load's version like the
@@ -1453,13 +1586,18 @@ impl BulkWriter {
             return Ok(Vec::new());
         }
 
-        // Unconditional, as for vertices.
-        for edge in &edges {
+        // Unconditional, as for vertices: reserved names, the declared form
+        // and vector dimensions.
+        for edge in edges.iter_mut() {
             uni_common::core::schema::check_written_property_names(
                 edge.properties.keys(),
                 &schema,
             )?;
+            Writer::put_in_declared_form(&schema, [edge_type], &mut edge.properties)?;
         }
+        // Dimensions are checked on every load; the constraint check that
+        // follows sees the rows in their declared form.
+        Self::check_vector_dims(&schema, edge_type, edges.iter().map(|e| &e.properties))?;
         if self.config.validate_constraints {
             self.validate_edge_batch_constraints(edge_type, &edges)
                 .await?;
@@ -2092,75 +2230,114 @@ impl BulkWriter {
     /// builds the fixed _vid/_uid/ext_id indexes. So this must run regardless
     /// of the defer flags; gating it on `defer_* == true` meant a load with
     /// both flags false (build eagerly) silently built no user index at all.
-    /// The defer flags only select the BACKGROUND (deferred) path; an eager
-    /// load rebuilds synchronously at commit.
+    ///
+    /// Each index kind is deferred or built on its own
+    /// ([`BulkConfig::deferred_index_kinds`]): a deferred kind is marked
+    /// `Stale` and scheduled on the background worker, the other kind is
+    /// rebuilt before this returns. The two flags used to be OR'd and read
+    /// only under `async_indexes`, so `defer_vector_indexes(true)` alone did
+    /// nothing and also deferred scalar indexes under `async_indexes`.
     async fn rebuild_user_indexes(&mut self) -> Result<()> {
-        let labels_to_rebuild: Vec<String> = self.touched_labels.iter().cloned().collect();
-        let use_async = self.config.async_indexes
-            && (self.config.defer_vector_indexes || self.config.defer_scalar_indexes);
+        let mut labels_to_rebuild: Vec<String> = self.touched_labels.iter().cloned().collect();
+        labels_to_rebuild.sort();
+        let deferred = self.config.deferred_index_kinds();
+        let eager = deferred.complement();
 
-        if use_async && !labels_to_rebuild.is_empty() {
-            // Async mode: mark affected indexes as Stale before scheduling
-            let schema = self.backend.schema.schema();
-            for label in &labels_to_rebuild {
-                for idx in &schema.indexes {
-                    if idx.label() == label.as_str() {
-                        // #233 Tier 1: `let _ =` left the index reporting
-                        // `Online` while this load has just grown the table
-                        // and the rebuild is only SCHEDULED. The planner
-                        // trusts `Online`, consults the stale index, and rows
-                        // go missing from query results with no log and no
-                        // metric. Reported, as every step after the commit
-                        // point is; the commit marker is then kept, so the
-                        // next open marks the index Stale itself.
-                        self.backend
-                            .schema
-                            .update_index_metadata(idx.name(), |m| {
-                                m.status = uni_common::core::schema::IndexStatus::Stale;
-                            })
-                            .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "could not mark index `{}` Stale before scheduling its \
-                                     rebuild; leaving it Online would make the planner consult \
-                                     a stale index: {e}",
-                                    idx.name()
-                                )
-                            })?;
-                    }
-                }
-            }
-
-            let manager = match &self.backend.rebuild_manager {
-                Some(source) => source().await.map_err(UniError::Internal)?,
-                None => {
-                    let manager = Arc::new(
-                        IndexRebuildManager::new(
-                            self.backend.storage.clone(),
-                            self.backend.schema.clone(),
-                            self.backend.config.index_rebuild.clone(),
-                        )
-                        .await
-                        .map_err(UniError::Internal)?,
-                    );
-                    let handle = Arc::clone(&manager)
-                        .start_background_worker(self.backend.shutdown.subscribe());
-                    self.backend.shutdown.track_task(handle);
-                    manager
-                }
-            };
-
-            let task_ids = manager
-                .schedule(labels_to_rebuild)
-                .await
-                .map_err(UniError::Internal)?;
-
-            self.stats.index_task_ids = task_ids;
-            self.stats.indexes_pending = true;
+        if !deferred.is_empty() && !labels_to_rebuild.is_empty() {
+            self.schedule_deferred_indexes(&labels_to_rebuild, deferred)
+                .await?;
+        }
+        if eager.is_empty() {
             return Ok(());
         }
+        self.rebuild_indexes_now(&labels_to_rebuild, eager).await
+    }
 
+    /// Mark the `kinds` indexes of `labels` `Stale` and schedule their
+    /// rebuild on the background worker. A label with no index of `kinds`
+    /// schedules nothing when only some kinds are deferred.
+    async fn schedule_deferred_indexes(
+        &mut self,
+        labels: &[String],
+        kinds: IndexKinds,
+    ) -> Result<()> {
+        let schema = self.backend.schema.schema();
+        let scheduled: Vec<String> = labels
+            .iter()
+            .filter(|label| {
+                kinds == IndexKinds::ALL
+                    || schema
+                        .indexes
+                        .iter()
+                        .any(|idx| idx.label() == label.as_str() && kinds.covers(idx))
+            })
+            .cloned()
+            .collect();
+        if scheduled.is_empty() {
+            return Ok(());
+        }
+        for label in &scheduled {
+            for idx in &schema.indexes {
+                if idx.label() == label.as_str() && kinds.covers(idx) {
+                    // #233 Tier 1: `let _ =` left the index reporting
+                    // `Online` while this load has just grown the table
+                    // and the rebuild is only SCHEDULED. The planner
+                    // trusts `Online`, consults the stale index, and rows
+                    // go missing from query results with no log and no
+                    // metric. Reported, as every step after the commit
+                    // point is; the commit marker is then kept, so the
+                    // next open marks the index Stale itself.
+                    self.backend
+                        .schema
+                        .update_index_metadata(idx.name(), |m| {
+                            m.status = uni_common::core::schema::IndexStatus::Stale;
+                        })
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "could not mark index `{}` Stale before scheduling its \
+                                 rebuild; leaving it Online would make the planner consult \
+                                 a stale index: {e}",
+                                idx.name()
+                            )
+                        })?;
+                }
+            }
+        }
+
+        let manager = match &self.backend.rebuild_manager {
+            Some(source) => source().await.map_err(UniError::Internal)?,
+            None => {
+                let manager = Arc::new(
+                    IndexRebuildManager::new(
+                        self.backend.storage.clone(),
+                        self.backend.schema.clone(),
+                        self.backend.config.index_rebuild.clone(),
+                    )
+                    .await
+                    .map_err(UniError::Internal)?,
+                );
+                let handle =
+                    Arc::clone(&manager).start_background_worker(self.backend.shutdown.subscribe());
+                self.backend.shutdown.track_task(handle);
+                manager
+            }
+        };
+
+        let task_ids = manager
+            .schedule_kinds(scheduled, kinds)
+            .await
+            .map_err(UniError::Internal)?;
+
+        self.stats.index_task_ids = task_ids;
+        self.stats.indexes_pending = true;
+        Ok(())
+    }
+
+    /// Rebuild the `kinds` indexes of `labels` before returning, and record
+    /// them built.
+    async fn rebuild_indexes_now(&mut self, labels: &[String], kinds: IndexKinds) -> Result<()> {
         // Sync mode: rebuild indexes blocking
-        for label in &labels_to_rebuild {
+        for label in labels {
             self.report_progress(
                 BulkPhase::RebuildingIndexes {
                     label: label.clone(),
@@ -2174,11 +2351,11 @@ impl BulkWriter {
             )
             .with_backend(self.backend.storage.head_backend_arc())
             .with_read_cut(std::sync::Arc::clone(self.backend.storage.read_cut()));
-            if let Err(e) = idx_mgr.rebuild_indexes_for_label(label).await {
+            if let Err(e) = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await {
                 // The label's indexes do not cover the rows just published:
                 // keep the planner off them, and let the rebuild trigger pick
                 // them up.
-                self.mark_label_indexes_stale(label);
+                self.mark_label_indexes_stale(label, kinds);
                 return Err(e);
             }
             self.stats.indexes_rebuilt += 1;
@@ -2212,7 +2389,7 @@ impl BulkWriter {
 
             let schema = self.backend.schema.schema();
             for idx in &schema.indexes {
-                if idx.label() == label.as_str() {
+                if idx.label() == label.as_str() && kinds.covers(idx) {
                     // #233: unlike the Stale write above, failing to record a
                     // SUCCESSFUL build is conservative — the index stays
                     // `Stale` and the rebuild manager picks it up again — so
@@ -2240,11 +2417,16 @@ impl BulkWriter {
         Ok(())
     }
 
-    /// Mark every user index on `label` `Stale` in memory. A failure means the
-    /// index is gone, which leaves nothing to keep the planner off.
-    fn mark_label_indexes_stale(&self, label: &str) {
+    /// Mark every user index of `kinds` on `label` `Stale` in memory. A
+    /// failure means the index is gone, which leaves nothing to keep the
+    /// planner off.
+    fn mark_label_indexes_stale(&self, label: &str, kinds: IndexKinds) {
         let schema = self.backend.schema.schema();
-        for idx in schema.indexes.iter().filter(|i| i.label() == label) {
+        for idx in schema
+            .indexes
+            .iter()
+            .filter(|i| i.label() == label && kinds.covers(i))
+        {
             if let Err(e) = self.backend.schema.update_index_metadata(idx.name(), |m| {
                 m.status = uni_common::core::schema::IndexStatus::Stale;
             }) {

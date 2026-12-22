@@ -100,7 +100,7 @@ pub use direction::Direction;
 pub use edge::EdgeDataset;
 #[cfg(feature = "lance-backend")]
 pub use index::UidIndex;
-pub use index_manager::{IndexManager, IndexRebuildStatus, IndexRebuildTask};
+pub use index_manager::{IndexKinds, IndexManager, IndexRebuildStatus, IndexRebuildTask};
 pub use index_rebuild::IndexRebuildManager;
 #[cfg(feature = "lance-backend")]
 pub use inverted_index::InvertedIndex;

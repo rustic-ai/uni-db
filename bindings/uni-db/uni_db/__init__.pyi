@@ -1757,7 +1757,22 @@ class BulkWriter:
         ...
     def insert_vertices(
         self, label: str, vertices: list[dict[str, Any]]
-    ) -> list[int]: ...
+    ) -> list[int]:
+        """Stage ``vertices`` of ``label``; returns their vertex ids.
+
+        Each row gets the label's DDL defaults, is put in its declared form
+        (a float list in a vector column becomes a vector, a CRDT the
+        validated CRDT) and has its auto-embedded columns filled by the
+        database's embedding runtime, as a Cypher ``CREATE`` would; a vector
+        the row supplies is kept. Vector dimensions are always checked;
+        NOT NULL / UNIQUE / CHECK only with ``validate_constraints``.
+
+        A failed call stages nothing (earlier calls stay staged). Raises when
+        auto-embedding fails (no runtime configured, model error, wrong
+        output width), a CRDT is invalid, a vector has the wrong length, or
+        a constraint fails.
+        """
+        ...
     def insert_edges(
         self,
         edge_type: str,
@@ -1783,7 +1798,13 @@ class BulkWriter:
 class StreamingAppender:
     """Streaming data appender for a single label."""
 
-    def append(self, properties: dict[str, Any]) -> None: ...
+    def append(self, properties: dict[str, Any]) -> None:
+        """Buffer one row, staging the buffer once it is full.
+
+        A full buffer is staged as ``BulkWriter.insert_vertices`` stages rows
+        (declared form, auto-embedding, checks) and raises as it does; none of
+        a failed buffer's rows is staged."""
+        ...
     def write_batch(self, batch: Any) -> None: ...
     def finish(self) -> BulkStats: ...
     def abort(self) -> None: ...
@@ -2127,10 +2148,21 @@ class Transaction:
 
 class TxBulkWriterBuilder:
     """Builder for configuring bulk data loading within a transaction."""
-    def defer_vector_indexes(self, defer: bool) -> TxBulkWriterBuilder: ...
-    def defer_scalar_indexes(self, defer: bool) -> TxBulkWriterBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> TxBulkWriterBuilder:
+        """``True``: the loaded labels' vector, multi-vector and sparse-vector
+        indexes are marked stale at commit and rebuilt by the background
+        index worker. ``False``: rebuilt before ``commit`` returns. Unset:
+        follows ``async_indexes``."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> TxBulkWriterBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index (scalar,
+        full-text, JSON full-text, inverted)."""
+        ...
     def batch_size(self, size: int) -> TxBulkWriterBuilder: ...
-    def async_indexes(self, async_: bool) -> TxBulkWriterBuilder: ...
+    def async_indexes(self, async_: bool) -> TxBulkWriterBuilder:
+        """Rebuild indexes in the background after commit: the default for
+        each index kind whose own ``defer_*_indexes`` flag is unset."""
+        ...
     def validate_constraints(self, validate: bool) -> TxBulkWriterBuilder: ...
     def max_buffer_size_bytes(self, size: int) -> TxBulkWriterBuilder: ...
     def on_progress(
@@ -2142,7 +2174,14 @@ class TxBulkWriterBuilder:
 class TxAppenderBuilder:
     """Builder for configuring a StreamingAppender within a transaction."""
     def batch_size(self, size: int) -> TxAppenderBuilder: ...
-    def defer_vector_indexes(self, defer: bool) -> TxAppenderBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> TxAppenderBuilder:
+        """``True``: the label's vector indexes are rebuilt by the background
+        index worker after ``finish``; unset or ``False``: before ``finish``
+        returns."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> TxAppenderBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index."""
+        ...
     def max_buffer_size_bytes(self, size: int) -> TxAppenderBuilder: ...
     def skip_before_triggers(self, skip: bool) -> TxAppenderBuilder: ...
     def build(self) -> StreamingAppender: ...
@@ -2845,10 +2884,21 @@ class AsyncTransaction:
 
 class AsyncTxBulkWriterBuilder:
     """Async builder for configuring bulk data loading within a transaction."""
-    def defer_vector_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder: ...
-    def defer_scalar_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder:
+        """``True``: the loaded labels' vector, multi-vector and sparse-vector
+        indexes are marked stale at commit and rebuilt by the background
+        index worker. ``False``: rebuilt before ``commit`` returns. Unset:
+        follows ``async_indexes``."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index (scalar,
+        full-text, JSON full-text, inverted)."""
+        ...
     def batch_size(self, size: int) -> AsyncTxBulkWriterBuilder: ...
-    def async_indexes(self, async_: bool) -> AsyncTxBulkWriterBuilder: ...
+    def async_indexes(self, async_: bool) -> AsyncTxBulkWriterBuilder:
+        """Rebuild indexes in the background after commit: the default for
+        each index kind whose own ``defer_*_indexes`` flag is unset."""
+        ...
     def validate_constraints(self, validate: bool) -> AsyncTxBulkWriterBuilder: ...
     def max_buffer_size_bytes(self, size: int) -> AsyncTxBulkWriterBuilder: ...
     def on_progress(
@@ -2970,7 +3020,22 @@ class AsyncBulkWriter:
         ...
     async def insert_vertices(
         self, label: str, vertices: list[dict[str, Any]]
-    ) -> list[int]: ...
+    ) -> list[int]:
+        """Stage ``vertices`` of ``label``; returns their vertex ids.
+
+        Each row gets the label's DDL defaults, is put in its declared form
+        (a float list in a vector column becomes a vector, a CRDT the
+        validated CRDT) and has its auto-embedded columns filled by the
+        database's embedding runtime, as a Cypher ``CREATE`` would; a vector
+        the row supplies is kept. Vector dimensions are always checked;
+        NOT NULL / UNIQUE / CHECK only with ``validate_constraints``.
+
+        A failed call stages nothing (earlier calls stay staged). Raises when
+        auto-embedding fails (no runtime configured, model error, wrong
+        output width), a CRDT is invalid, a vector has the wrong length, or
+        a constraint fails.
+        """
+        ...
     async def insert_edges(
         self,
         edge_type: str,
@@ -2996,7 +3061,13 @@ class AsyncBulkWriter:
 class AsyncStreamingAppender:
     """Async streaming data appender for a single label."""
 
-    async def append(self, properties: dict[str, Any]) -> None: ...
+    async def append(self, properties: dict[str, Any]) -> None:
+        """Buffer one row, staging the buffer once it is full.
+
+        A full buffer is staged as ``BulkWriter.insert_vertices`` stages rows
+        (declared form, auto-embedding, checks) and raises as it does; none of
+        a failed buffer's rows is staged."""
+        ...
     async def write_batch(self, batch: Any) -> None: ...
     async def finish(self) -> BulkStats: ...
     async def abort(self) -> None: ...
@@ -3013,7 +3084,14 @@ class AsyncTxAppenderBuilder:
     """Async builder for a StreamingAppender within a transaction."""
 
     def batch_size(self, size: int) -> AsyncTxAppenderBuilder: ...
-    def defer_vector_indexes(self, defer: bool) -> AsyncTxAppenderBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> AsyncTxAppenderBuilder:
+        """``True``: the label's vector indexes are rebuilt by the background
+        index worker after ``finish``; unset or ``False``: before ``finish``
+        returns."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> AsyncTxAppenderBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index."""
+        ...
     def max_buffer_size_bytes(self, size: int) -> AsyncTxAppenderBuilder: ...
     def skip_before_triggers(self, skip: bool) -> AsyncTxAppenderBuilder: ...
     async def build(self) -> AsyncStreamingAppender: ...

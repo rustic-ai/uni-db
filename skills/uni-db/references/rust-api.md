@@ -412,11 +412,11 @@ pub enum SchemaChange {
 
 ```rust
 impl BulkWriterBuilder {
-    pub fn defer_vector_indexes(self, defer: bool) -> Self;   // default: true
-    pub fn defer_scalar_indexes(self, defer: bool) -> Self;
+    pub fn defer_vector_indexes(self, defer: bool) -> Self;   // true: background rebuild; unset follows async_indexes
+    pub fn defer_scalar_indexes(self, defer: bool) -> Self;   // same, for every non-vector index
     pub fn batch_size(self, size: usize) -> Self;             // default: 10,000
     pub fn on_progress<F: Fn(BulkProgress) + Send + 'static>(self, f: F) -> Self;
-    pub fn async_indexes(self, async_: bool) -> Self;
+    pub fn async_indexes(self, async_: bool) -> Self;         // default for unset defer_* flags; default false
     pub fn validate_constraints(self, validate: bool) -> Self;
     pub fn max_buffer_size_bytes(self, size: usize) -> Self;
     pub fn build(self) -> Result<BulkWriter>;
@@ -435,6 +435,8 @@ impl BulkWriter {
 }
 ```
 
+**Gotcha:** `insert_vertices` applies defaults, the declared form (float list -> `Vector`, CRDT validated) and **auto-embedding** as a Cypher `CREATE` does; with an `embedding` index config and no Xervo runtime it errors (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(false)`. A failed call stages nothing.
+
 **Gotcha:** BulkWriter rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. `load_id()` names the load; after a crash or an ambiguous commit, `db.bulk_load_applied(id)` says whether it was applied.
 
 ### StreamingAppender (`tx.appender(label)`)
@@ -442,7 +444,8 @@ impl BulkWriter {
 ```rust
 impl AppenderBuilder {
     pub fn batch_size(self, size: usize) -> Self;
-    pub fn defer_vector_indexes(self, defer: bool) -> Self;
+    pub fn defer_vector_indexes(self, defer: bool) -> Self;   // default: rebuilt before finish()
+    pub fn defer_scalar_indexes(self, defer: bool) -> Self;
     pub fn max_buffer_size_bytes(self, size: usize) -> Self;
     pub fn build(self) -> Result<StreamingAppender>;
 }

@@ -62,6 +62,20 @@ struct EmbedGroupSpec {
     sparse: Vec<String>,
 }
 
+/// Whether `props` holds a non-null value for `key`; an auto-embed target
+/// given as `null` is filled, as a Cypher property set to null is absent.
+fn has_value(props: &Properties, key: &str) -> bool {
+    props.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// Texts per auto-embed inference call.
+///
+/// [`Writer::fill_auto_embeddings`] sends a group's texts to the model in
+/// chunks of this size, so the model's batch tensor (a local model pads every
+/// text of a call to the longest one) is bounded by the chunk rather than by
+/// the size of the write.
+pub const AUTO_EMBED_CHUNK: usize = 256;
+
 /// Convert one xervo sparse embedding (`(term_id, weight)` pairs, possibly
 /// unsorted / with duplicate terms) into a `Value::SparseVector`. Sorting (via
 /// `BTreeMap`) and summing duplicates yields the sorted-unique invariant the
@@ -269,8 +283,8 @@ fn collect_embed_groups(
 
 /// On a `SET` write, when the write touches a *source* property of an
 /// auto-embed group, drop that group's target columns from `props` so the
-/// `!contains_key` guard in `process_embeddings_*` re-embeds them (otherwise the
-/// re-read old embedding is preserved → stale), and add the targets to
+/// missing-target check in `Writer::fill_auto_embeddings` re-embeds them (otherwise
+/// the re-read old embedding is preserved → stale), and add the targets to
 /// `touched_keys`. A target the caller set explicitly in the SAME write (already
 /// in `touched_keys`) is left intact.
 fn refresh_touched_embed_targets(
@@ -279,11 +293,11 @@ fn refresh_touched_embed_targets(
     touched_keys: &mut HashSet<String>,
     labels: &[String],
 ) {
-    let Some(label) = labels.first() else {
-        return;
-    };
     let user_touched = touched_keys.clone();
-    for (_key, group) in collect_embed_groups(schema, label) {
+    let groups = labels
+        .iter()
+        .flat_map(|label| collect_embed_groups(schema, label).into_values());
+    for group in groups {
         if !group
             .source_properties
             .iter()
@@ -4100,25 +4114,35 @@ impl Writer {
         ))
     }
 
-    /// Rewrites every declared CRDT property of `owners` in `properties` into
-    /// its declared form, refusing an invalid one.
+    /// Rewrites every declared property of `owners` in `properties` into its
+    /// declared form, refusing an invalid CRDT.
     ///
-    /// Shared by every vertex and edge write path; see [`crdt_declared_form`].
-    /// A CRDT written as JSON text (the Cypher form) used to be stored as the
-    /// text, so an unflushed row held a `String` where a flushed one holds
-    /// the CRDT map: a whole-node read changed type across a flush, and the
-    /// content UID the flush hashed from the buffered row never matched the
-    /// row read back.
+    /// Shared by every vertex and edge write path of this writer and by the
+    /// bulk writer, which stages rows without going through it. A CRDT goes
+    /// through [`crdt_declared_form`]; every other declared value through
+    /// [`DataType::declared_form`](uni_common::core::schema::DataType::declared_form)
+    /// (a float list in a `VECTOR` column becomes a `Vector`, an integer in a
+    /// float column a float), which is what a Cypher write stores.
     ///
-    /// The variant check matters for the merge: a mismatched variant makes the
-    /// commit-time merge overwrite instead of merge, and the OCC CRDT
+    /// The content UID is hashed from the row as written, and hashes a
+    /// `Vector` and a `List` (or a CRDT's JSON text and its map) differently:
+    /// a row written in another form had a UID no Cypher-written copy of it
+    /// matched, so fork diff and promote paired neither. A CRDT written as JSON
+    /// text used to be stored as the text, so an unflushed row held a `String`
+    /// where a flushed one holds the CRDT map.
+    ///
+    /// The CRDT variant check matters for the merge: a mismatched variant makes
+    /// the commit-time merge overwrite instead of merge, and the OCC CRDT
     /// carve-out (`occ::crdt_carveout_overwrite` / `WriteSet::from_l0`) would
     /// hide that as a lost update.
+    ///
+    /// A property declared by several owners is rewritten for each, in order;
+    /// the rewrite is idempotent.
     ///
     /// # Errors
     /// A declared CRDT property holds an invalid payload, another variant, or
     /// a value that is not a CRDT.
-    fn canonicalize_crdt_properties<'a>(
+    pub fn put_in_declared_form<'a>(
         schema: &uni_common::core::schema::Schema,
         owners: impl IntoIterator<Item = &'a str>,
         properties: &mut Properties,
@@ -4128,13 +4152,16 @@ impl Writer {
                 continue;
             };
             for (key, meta) in props_meta {
-                let uni_common::core::schema::DataType::Crdt(expected) = &meta.r#type else {
+                let Some(value) = properties.get_mut(key) else {
                     continue;
                 };
-                if let Some(value) = properties.get_mut(key) {
-                    *value =
-                        crdt_declared_form(key, expected, std::mem::replace(value, Value::Null))?;
-                }
+                let taken = std::mem::replace(value, Value::Null);
+                *value = match &meta.r#type {
+                    uni_common::core::schema::DataType::Crdt(expected) => {
+                        crdt_declared_form(key, expected, taken)?
+                    }
+                    other => other.declared_form(taken),
+                };
             }
         }
         Ok(())
@@ -4195,7 +4222,7 @@ impl Writer {
         }
 
         // The write path put every declared CRDT in its declared form before
-        // this (`canonicalize_crdt_properties`), so `merge_crdt_values` merges
+        // this (`put_in_declared_form`), so `merge_crdt_values` merges
         // validated values.
 
         let ctx = self.get_query_context(tx_l0).await;
@@ -4372,14 +4399,14 @@ impl Writer {
                 .apply_property_defaults(labels.iter().map(String::as_str), &mut properties);
         }
 
-        Self::canonicalize_crdt_properties(
+        Self::put_in_declared_form(
             &self.schema_manager.schema(),
             labels.iter().map(String::as_str),
             &mut properties,
         )?;
 
         if !self.try_defer_embedding(labels, &properties, vid, tx_l0) {
-            self.process_embeddings_for_labels(labels, &mut properties)
+            self.fill_auto_embeddings(labels, std::slice::from_mut(&mut properties))
                 .await?;
         }
         self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
@@ -4658,7 +4685,8 @@ impl Writer {
     /// # Performance Improvements
     /// - Batch VID allocation: 1 call instead of N calls
     /// - Batch constraint validation: O(N) instead of O(N²)
-    /// - Batch embedding generation: 1 API call per config instead of N calls
+    /// - Batch embedding generation: one model call per embedding config and
+    ///   chunk of [`AUTO_EMBED_CHUNK`] rows, for every label, instead of one per row
     /// - Transaction wrapping: Automatic flush deferral, atomicity
     ///
     /// # Arguments
@@ -4722,16 +4750,13 @@ impl Writer {
             {
                 let schema = self.schema_manager.schema();
                 for props in properties_batch.iter_mut() {
-                    Self::canonicalize_crdt_properties(
-                        &schema,
-                        labels.iter().map(String::as_str),
-                        props,
-                    )?;
+                    Self::put_in_declared_form(&schema, labels.iter().map(String::as_str), props)?;
                 }
             }
 
-            // Batch embedding generation (1 API call per config)
-            self.process_embeddings_for_batch(&labels, &mut properties_batch)
+            // Batch embedding generation: one inference per config and chunk,
+            // for every label.
+            self.fill_auto_embeddings(&labels, &mut properties_batch)
                 .await?;
 
             // Batch constraint validation (O(N) instead of O(N²))
@@ -4759,7 +4784,7 @@ impl Writer {
 
             if has_crdt_fields {
                 // Variant enforcement (G3) ran above, with the declared-form
-                // rewrite, on every row (`canonicalize_crdt_properties`).
+                // rewrite, on every row (`put_in_declared_form`).
 
                 // Batch fetch existing CRDT values: collect VIDs that need merging,
                 // then query once via PropertyManager instead of per-vertex lookups.
@@ -5483,7 +5508,7 @@ impl Writer {
                 .clone()
                 .or_else(|| schema.edge_type_name_by_id(edge_type).map(str::to_string));
             if let Some(type_name) = type_name.as_deref() {
-                Self::canonicalize_crdt_properties(&schema, [type_name], &mut properties)?;
+                Self::put_in_declared_form(&schema, [type_name], &mut properties)?;
             }
         }
         self.prepare_edge_upsert(eid, &mut properties, tx_l0)
@@ -5645,29 +5670,18 @@ impl Writer {
         Ok(())
     }
 
-    /// Process embeddings for a vertex using labels passed directly.
-    /// Use this when labels haven't been stored to L0 yet.
-    async fn process_embeddings_for_labels(
-        &self,
-        labels: &[String],
-        properties: &mut Properties,
-    ) -> Result<()> {
-        let label_name = labels.first().map(|s| s.as_str());
-        self.process_embeddings_impl(label_name, properties).await
-    }
-
     /// Phase B: if `defer_embeddings` is enabled in `UniConfig` and the
     /// vertex has an embedding config that hasn't been satisfied by the
     /// caller-provided properties, enqueue the VID in
     /// `L0Buffer::pending_embeddings` and return `true`. The caller then
-    /// skips `process_embeddings_for_labels` and the embedding is computed
+    /// skips [`Self::fill_auto_embeddings`] and the embedding is computed
     /// in a single batched call at flush time via
     /// `drain_pending_embeddings`.
     ///
     /// Returns `false` (caller falls back to today's per-row eager embed)
     /// if any of:
     ///  - the flag is off,
-    ///  - no label has an embedding config,
+    ///  - none of the vertex's labels has an embedding config,
     ///  - the user already provided the target property (matches the
     ///    existing skip-if-present semantics at writer.rs:2727).
     ///
@@ -5684,47 +5698,39 @@ impl Writer {
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> bool {
-        if !self.config.defer_embeddings {
+        if !self.config.defer_embeddings || labels.is_empty() {
             return false;
         }
-        let Some(label) = labels.first() else {
-            return false;
-        };
 
+        // Every label is checked: a later label's config counts as much as
+        // the first's.
         let schema = self.schema_manager.schema();
-        let mut has_unsatisfied_cfg = false;
-        for idx in &schema.indexes {
-            let unsatisfied = match idx {
-                IndexDefinition::Vector(v_cfg) => {
-                    v_cfg.label == *label
-                        && v_cfg.embedding_config.is_some()
-                        && !properties.contains_key(&v_cfg.property)
-                }
-                IndexDefinition::Sparse(s_cfg) => {
-                    s_cfg.label == *label
-                        && s_cfg.embedding_config.is_some()
-                        && !properties.contains_key(&s_cfg.property)
-                }
-                _ => false,
-            };
-            if unsatisfied {
-                has_unsatisfied_cfg = true;
-                break;
+        let has_unsatisfied_cfg = schema.indexes.iter().any(|idx| match idx {
+            IndexDefinition::Vector(v_cfg) => {
+                labels.contains(&v_cfg.label)
+                    && v_cfg.embedding_config.is_some()
+                    && !has_value(properties, &v_cfg.property)
             }
-        }
+            IndexDefinition::Sparse(s_cfg) => {
+                labels.contains(&s_cfg.label)
+                    && s_cfg.embedding_config.is_some()
+                    && !has_value(properties, &s_cfg.property)
+            }
+            _ => false,
+        });
         if !has_unsatisfied_cfg {
             return false;
         }
 
         let l0 = self.resolve_l0(tx_l0);
         let mut guard = l0.write();
-        guard.pending_embeddings.insert(vid, label.clone());
+        guard.pending_embeddings.insert(vid, labels.to_vec());
         true
     }
 
     /// Drain `pending_embeddings` from the rotated old-L0 right before
-    /// `flush_stream_l1` reads it. Groups by label, issues one batched
-    /// `process_embeddings_for_batch` call per label, and writes the
+    /// `flush_stream_l1` reads it. Groups by label set, issues one
+    /// [`Self::fill_auto_embeddings`] call per label set, and writes the
     /// resulting embedding vectors into each VID's `vertex_properties`
     /// map. After this returns, the flush proceeds against an L0 that
     /// looks no different from one whose embeddings were generated
@@ -5733,22 +5739,22 @@ impl Writer {
     /// Idempotent: a VID whose embedding was already materialized
     /// (e.g., by on-demand read paths in a future Phase B revision) is
     /// detected via `properties.contains_key(target_prop)` inside
-    /// `process_embeddings_for_batch` (writer.rs:~2650), so re-running
+    /// [`Self::fill_auto_embeddings`], so re-running
     /// the drain is safe.
     async fn drain_pending_embeddings(&self, old_l0_arc: &Arc<RwLock<L0Buffer>>) -> Result<()> {
-        let by_label: HashMap<String, Vec<Vid>> = {
+        let by_labels: HashMap<Vec<String>, Vec<Vid>> = {
             let guard = old_l0_arc.read();
             if guard.pending_embeddings.is_empty() {
                 return Ok(());
             }
-            let mut m: HashMap<String, Vec<Vid>> = HashMap::new();
-            for (vid, label) in &guard.pending_embeddings {
-                m.entry(label.clone()).or_default().push(*vid);
+            let mut m: HashMap<Vec<String>, Vec<Vid>> = HashMap::new();
+            for (vid, labels) in &guard.pending_embeddings {
+                m.entry(labels.clone()).or_default().push(*vid);
             }
             m
         };
 
-        for (label, vids) in by_label {
+        for (labels, vids) in by_labels {
             let mut properties_batch: Vec<Properties> = {
                 let guard = old_l0_arc.read();
                 vids.iter()
@@ -5762,7 +5768,7 @@ impl Writer {
                     .collect()
             };
 
-            self.process_embeddings_for_batch(std::slice::from_ref(&label), &mut properties_batch)
+            self.fill_auto_embeddings(&labels, &mut properties_batch)
                 .await?;
 
             let mut guard = old_l0_arc.write();
@@ -5921,81 +5927,113 @@ impl Writer {
         Ok(())
     }
 
-    /// Process embeddings for a batch of vertices efficiently.
+    /// Fills every auto-embedded column `rows` lacks, for every label in
+    /// `labels` that declares one.
     ///
-    /// Groups vertices by embedding config and makes batched API calls to the
-    /// embedding service instead of calling once per vertex.
+    /// For each label, the label's vector and sparse indexes with an embedding
+    /// config are grouped by `(alias, source properties)`. A row takes part in
+    /// a group when it has at least one source text and misses at least one of
+    /// the group's target columns; a target the caller supplied is never
+    /// overwritten. Each group's texts go to the model in chunks of
+    /// [`AUTO_EMBED_CHUNK`], so the model's batch is bounded by the chunk, not
+    /// by the caller's batch. A group with dense and multi-vector (or sparse)
+    /// targets is a single-pass hybrid source: one inference fills all of them.
     ///
-    /// # Performance
-    /// For N vertices with embedding config:
-    /// - Old approach: N API calls to embedding service
-    /// - New approach: 1 API call per embedding config (usually 1 total)
-    async fn process_embeddings_for_batch(
+    /// Every label is covered, not only the first: a `:Chunk:Doc` vertex is
+    /// embedded for `Doc`'s config. A later label whose targets an earlier one
+    /// already filled costs no inference.
+    ///
+    /// Values are stored in their declared form (`Value::Vector`, a list of
+    /// `Value::Vector`, `Value::SparseVector`), the form a Cypher write
+    /// stores, so the content UID of an auto-embedded row does not depend on
+    /// the path that wrote it.
+    ///
+    /// Used by every vertex write path of this writer, and by the bulk writer
+    /// before it allocates ids or checks constraints.
+    ///
+    /// # Errors
+    ///
+    /// The Uni-Xervo runtime is not configured while a row needs an embedding,
+    /// the model fails, or the model's output width does not match the
+    /// declared column. On error `rows` may hold some filled targets; callers
+    /// discard the rows (no write takes effect).
+    pub async fn fill_auto_embeddings(
         &self,
         labels: &[String],
-        properties_batch: &mut [Properties],
+        rows: &mut [Properties],
     ) -> Result<()> {
-        let Some(label) = labels.first().map(|s| s.as_str()) else {
+        if rows.is_empty() {
             return Ok(());
-        };
+        }
         let schema = self.schema_manager.schema();
+        for label in labels {
+            let groups = collect_embed_groups(&schema, label);
+            for (key, group) in groups {
+                self.fill_embed_group(&schema, label, &key.0, &group, rows)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 
-        // Group auto-embed targets by (alias, source). A group with both a dense Vector and a
-        // multi-vector List<Vector> column is a single-pass hybrid source: one inference fills
-        // both. Non-mixed groups use the dense / multi-vector embedder as before.
-        let groups = collect_embed_groups(&schema, label);
-        if groups.is_empty() {
+    /// One `(alias, sources)` group of [`Self::fill_auto_embeddings`].
+    async fn fill_embed_group(
+        &self,
+        schema: &uni_common::core::schema::Schema,
+        label: &str,
+        alias: &str,
+        group: &EmbedGroupSpec,
+        rows: &mut [Properties],
+    ) -> Result<()> {
+        let want_dense = !group.dense.is_empty();
+        let want_multi = !group.multi.is_empty();
+        let want_sparse = !group.sparse.is_empty();
+
+        // A row needs this group's inference if it has the source text and is
+        // still missing at least one of the group's target columns. A target
+        // given as `null` is missing, as a Cypher property set to null is.
+        let mut input_texts: Vec<String> = Vec::new();
+        let mut needs: Vec<usize> = Vec::new();
+        for (idx, properties) in rows.iter().enumerate() {
+            let all_present = group
+                .dense
+                .iter()
+                .chain(group.multi.iter())
+                .chain(group.sparse.iter())
+                .all(|t| has_value(properties, t));
+            if all_present {
+                continue;
+            }
+            let inputs: Vec<&str> = group
+                .source_properties
+                .iter()
+                .filter_map(|src| properties.get(src).and_then(Value::as_str))
+                .collect();
+            if inputs.is_empty() {
+                continue;
+            }
+            let text = inputs.join(" ");
+            let text = match &group.document_prefix {
+                Some(prefix) => format!("{prefix}{text}"),
+                None => text,
+            };
+            input_texts.push(text);
+            needs.push(idx);
+        }
+        if input_texts.is_empty() {
             return Ok(());
         }
 
-        for (key, group) in groups {
-            let alias = &key.0;
-            let want_dense = !group.dense.is_empty();
-            let want_multi = !group.multi.is_empty();
-            let want_sparse = !group.sparse.is_empty();
+        let runtime = self
+            .xervo_runtime
+            .get()
+            .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
 
-            // A row needs this group's inference if it has the source text and is still missing
-            // at least one of the group's target columns (user-supplied values are preserved).
-            let mut input_texts: Vec<String> = Vec::new();
-            let mut needs: Vec<usize> = Vec::new();
-            for (idx, properties) in properties_batch.iter().enumerate() {
-                let all_present = group
-                    .dense
-                    .iter()
-                    .chain(group.multi.iter())
-                    .chain(group.sparse.iter())
-                    .all(|t| properties.contains_key(t));
-                if all_present {
-                    continue;
-                }
-                let mut inputs = Vec::new();
-                for src in &group.source_properties {
-                    if let Some(val) = properties.get(src)
-                        && let Some(s) = val.as_str()
-                    {
-                        inputs.push(s.to_string());
-                    }
-                }
-                if inputs.is_empty() {
-                    continue;
-                }
-                let text = inputs.join(" ");
-                let text = match &group.document_prefix {
-                    Some(prefix) => format!("{prefix}{text}"),
-                    None => text,
-                };
-                input_texts.push(text);
-                needs.push(idx);
-            }
-            if input_texts.is_empty() {
-                continue;
-            }
-
-            let runtime = self
-                .xervo_runtime
-                .get()
-                .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
-            let input_refs: Vec<&str> = input_texts.iter().map(|s| s.as_str()).collect();
+        for (chunk_texts, chunk_rows) in input_texts
+            .chunks(AUTO_EMBED_CHUNK)
+            .zip(needs.chunks(AUTO_EMBED_CHUNK))
+        {
+            let input_refs: Vec<&str> = chunk_texts.iter().map(String::as_str).collect();
             let (dense, multi, sparse) = embed_group(
                 runtime,
                 alias,
@@ -6006,139 +6044,43 @@ impl Writer {
             )
             .await?;
 
-            // Reject a schema/model width mismatch before inserting anything — on the
-            // deferred (flush-time) path this is the only guard between the model output
-            // and the fail-closed column builders (issue #137).
+            // Reject a schema/model width mismatch before inserting anything:
+            // on the deferred (flush-time) path this is the only guard between
+            // the model output and the fail-closed column builders (#137).
             if let Some(d) = dense.as_ref() {
                 for vec in d {
-                    Self::check_dense_embed_dims(&schema, label, alias, &group.dense, vec.len())?;
+                    Self::check_dense_embed_dims(schema, label, alias, &group.dense, vec.len())?;
                 }
             }
             if let Some(m) = multi.as_ref() {
                 for tokens in m {
-                    Self::check_multi_embed_dims(&schema, label, alias, &group.multi, tokens)?;
+                    Self::check_multi_embed_dims(schema, label, alias, &group.multi, tokens)?;
                 }
             }
 
-            for (i, &row) in needs.iter().enumerate() {
+            for (i, &row) in chunk_rows.iter().enumerate() {
+                let props = &mut rows[row];
                 if let Some(vec) = dense.as_ref().and_then(|d| d.get(i)) {
                     for t in &group.dense {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), Value::Vector(vec.clone()));
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), Value::Vector(vec.clone()));
                         }
                     }
                 }
                 if let Some(tokens) = multi.as_ref().and_then(|m| m.get(i)) {
                     let mv = multivec_to_value(tokens);
                     for t in &group.multi {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), mv.clone());
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), mv.clone());
                         }
                     }
                 }
                 if let Some(pairs) = sparse.as_ref().and_then(|s| s.get(i)) {
                     let sv = sparse_pairs_to_value(pairs);
                     for t in &group.sparse {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), sv.clone());
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), sv.clone());
                         }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn process_embeddings_impl(
-        &self,
-        label_name: Option<&str>,
-        properties: &mut Properties,
-    ) -> Result<()> {
-        let schema = self.schema_manager.schema();
-
-        let Some(label) = label_name else {
-            return Ok(());
-        };
-
-        // Same (alias, source) grouping as the deferred path: a mixed dense + multi-vector
-        // group is a single-pass hybrid source (one inference fills both columns).
-        let groups = collect_embed_groups(&schema, label);
-        if groups.is_empty() {
-            log::info!("No embedding config found for label {}", label);
-            return Ok(());
-        }
-
-        for (key, group) in groups {
-            let alias = &key.0;
-            // Skip if every target already present (user-supplied values win).
-            if group
-                .dense
-                .iter()
-                .chain(group.multi.iter())
-                .chain(group.sparse.iter())
-                .all(|t| properties.contains_key(t))
-            {
-                continue;
-            }
-
-            let mut inputs = Vec::new();
-            for src in &group.source_properties {
-                if let Some(val) = properties.get(src)
-                    && let Some(s) = val.as_str()
-                {
-                    inputs.push(s.to_string());
-                }
-            }
-            if inputs.is_empty() {
-                continue;
-            }
-            let text = inputs.join(" ");
-            let text = match &group.document_prefix {
-                Some(prefix) => format!("{prefix}{text}"),
-                None => text,
-            };
-
-            let runtime = self
-                .xervo_runtime
-                .get()
-                .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
-            let want_dense = !group.dense.is_empty();
-            let want_multi = !group.multi.is_empty();
-            let want_sparse = !group.sparse.is_empty();
-            let (dense, multi, sparse) = embed_group(
-                runtime,
-                alias,
-                &[text.as_str()],
-                want_dense,
-                want_multi,
-                want_sparse,
-            )
-            .await?;
-
-            if let Some(vec) = dense.as_ref().and_then(|d| d.first()) {
-                // Alias-naming guard for the schema/model width mismatch (issue #137).
-                Self::check_dense_embed_dims(&schema, label, alias, &group.dense, vec.len())?;
-                for t in &group.dense {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), Value::Vector(vec.clone()));
-                    }
-                }
-            }
-            if let Some(tokens) = multi.as_ref().and_then(|m| m.first()) {
-                Self::check_multi_embed_dims(&schema, label, alias, &group.multi, tokens)?;
-                let mv = multivec_to_value(tokens);
-                for t in &group.multi {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), mv.clone());
-                    }
-                }
-            }
-            if let Some(pairs) = sparse.as_ref().and_then(|s| s.first()) {
-                let sv = sparse_pairs_to_value(pairs);
-                for t in &group.sparse {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), sv.clone());
                     }
                 }
             }

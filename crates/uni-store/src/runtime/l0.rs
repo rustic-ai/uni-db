@@ -393,12 +393,12 @@ pub struct L0Buffer {
     /// for writes into this buffer; transient, never merged or logged.
     pub edge_identity_memo: EdgeIdentityMemo,
     /// Phase B (UniConfig::defer_embeddings): VIDs whose auto-embedding
-    /// was skipped at insert time and is owed at flush. Value = primary
-    /// label name (the rest of the embedding config is looked up from the
-    /// schema at flush time). Drained by `flush_stream_l1` before column
+    /// was skipped at insert time and is owed at flush. Value = the vertex's
+    /// labels, every one of which may declare auto-embedding (the embedding
+    /// configs are looked up from the schema at flush time). Drained by `flush_stream_l1` before column
     /// extraction; entries are removed when the embedding lands in the
     /// vertex's L0 property map.
-    pub pending_embeddings: HashMap<Vid, String>,
+    pub pending_embeddings: HashMap<Vid, Vec<String>>,
     /// Optimistic-concurrency read sequence (SSI). Stamped on a transaction's
     /// private L0 at creation with the Writer's commit-sequence at that moment,
     /// and consulted at commit to detect intervening conflicting commits. `0`
@@ -1952,8 +1952,8 @@ impl L0Buffer {
         // just merged above). Without this, `defer_embeddings` auto-embed silently no-ops for
         // any transactional write — a pre-existing gap that also affects single-vector
         // deferral, surfaced while wiring multi-vector auto-embed (issue #104).
-        for (vid, label) in &other.pending_embeddings {
-            self.pending_embeddings.insert(*vid, label.clone());
+        for (vid, labels) in &other.pending_embeddings {
+            self.pending_embeddings.insert(*vid, labels.clone());
         }
 
         Ok(cascaded)

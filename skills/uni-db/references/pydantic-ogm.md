@@ -255,7 +255,7 @@ class UniSession:
     def load_schema(self, path: str) -> None
 ```
 
-**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes. `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput. `cypher(query, result_type=Person)` hydrates raw Cypher results.
+**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes. `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
 
 ### AsyncUniSession
 

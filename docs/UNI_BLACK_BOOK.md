@@ -387,8 +387,8 @@ sequenceDiagram
 
     App->>Writer: execute("CREATE (n:Person {name: 'Alice'})")
     Writer->>Writer: check_write_pressure()
+    Writer->>Writer: fill_auto_embeddings()
     Writer->>Writer: validate_constraints()
-    Writer->>Writer: process_embeddings()
     Writer->>WAL: append(InsertVertex{...})
     WAL->>WAL: buffer mutation
     Writer->>L0: insert_vertex(vid, props)
@@ -881,8 +881,9 @@ Where each path stands:
   remove. They also refuse another CRDT variant (in either form) and a value
   that is not a CRDT at all, and store the accepted value in its **declared
   form**: the validated CRDT's map (`writer::crdt_declared_form`, applied by
-  `Writer::canonicalize_crdt_properties` on every vertex and edge write and by
-  the Cypher executor's declared-type coercion). Stored as the JSON text it
+  `Writer::put_in_declared_form` on every vertex and edge write, by the bulk
+  writer's `insert_vertices` / `insert_edges`, and by the Cypher executor's
+  declared-type coercion). Stored as the JSON text it
   was written as, an unflushed node read back as a string where a flushed one
   read as a map (`RETURN n`, `collect`), and the flush hashed the text into the
   content UID while fork diff/promote hashed the map read back, so promote
@@ -2282,7 +2283,7 @@ of these caches.
 ### Regular Writer
 
 1. **Validate**: `check_write_pressure()` — enforce write throttle limits
-2. **Embed**: `process_embeddings_for_labels()` — auto-generate vector embeddings if configured
+2. **Declared form + embed**: `Writer::put_in_declared_form()` (CRDTs validated, float lists in `VECTOR` columns made `Vector`s, integers in float columns made floats), then `Writer::fill_auto_embeddings()` — fill every auto-embedded column the row lacks, for every label of the vertex that declares one, in model calls of at most `AUTO_EMBED_CHUNK` (256) texts (or defer it to the flush under `defer_embeddings`)
 3. **Constrain**: Validate constraints (NOT NULL, UNIQUE, EXISTS, CHECK, global ext_id uniqueness)
 4. **Merge**: `prepare_vertex_upsert()` — CRDT merge for CRDT properties, LWW for others
 5. **Log**: `WAL::append(mutation)` — buffer mutation for durability
@@ -2333,10 +2334,11 @@ Two refinements to this sequence:
 
 For large data loads, `BulkWriter` bypasses WAL for performance:
 
-- `insert_vertices(label, vertices)` — allocate VIDs, buffer by label, flush at `batch_size` (10k) or `max_buffer_size_bytes` (1GB)
-- `insert_edges(edge_type, edges)` — allocate EIDs, buffer, flush at thresholds
+- `insert_vertices(label, vertices)` — defaults, `Writer::put_in_declared_form`, `Writer::fill_auto_embeddings` (the database's writer, so a fork's writer on a fork, which has the Xervo runtime), the vector-dimension check (always), constraint validation (when `validate_constraints`), then allocate VIDs, buffer by label, flush at `batch_size` (10k) or `max_buffer_size_bytes` (1GB). Everything that can refuse runs before the VID allocation, so a failed call buffers nothing; rows of earlier calls stay staged. Filling the columns here, not at flush, keeps the error on the call that supplied the row and lets the NOT NULL check and the flush's content-UID hash see the filled, declared-form values (the UID of a bulk row equals that of the same row written by Cypher).
+- Each vertex flush also appends its rows' `(_uid, _vid)` pairs (the batch's own `_uid` column) to the label's `UidIndex`, stamped with the load's `write_version`, as a regular flush registers the rows it writes. Fork diff/promote resolve a primary vertex through that index (`batch_resolve_primary_vids`); bulk-loaded rows used to be missing from it, and since they are not in L0 either the unflushed-row scan did not find them, so promote inserted a duplicate of every bulk-loaded vertex it met. The mappings are written while the load is still invisible: every consumer verifies that a resolved vid is live and still hashes to the UID, so a mapping to a staged or aborted row resolves to nothing.
+- `insert_edges(edge_type, edges)` — defaults, declared form, vector dimensions, then allocate EIDs, buffer, flush at thresholds
 - No WAL; isolation by **staged writes** (below)
-- Deferred index rebuilds (sync or async) on `commit()`
+- User index rebuilds on `commit()`, per kind (`BulkConfig::deferred_index_kinds`, `IndexKinds`): a deferred kind (`defer_vector_indexes` / `defer_scalar_indexes`, unset following `async_indexes`) is marked `Stale` and scheduled on the view's `IndexRebuildManager` with `schedule_kinds`, whose task (`IndexRebuildTask::kinds`, serde default all) rebuilds and re-marks only that kind; the other kind is rebuilt synchronously (`IndexManager::rebuild_indexes_for_label_kinds`). The vector kind is `IndexDefinition::Vector` and `Sparse`; the scalar kind is every other index. The flags used to be OR'd under `async_indexes` only.
 
 **Staged writes — an open load is invisible.** On a backend whose
 `StorageBackend::stages_invisibly()` is true (Lance), a flush writes data files
@@ -6073,8 +6075,8 @@ two together. Its shape follows from Locy constraints worth knowing:
 ### Auto-embedding values are stored in declared form
 
 The writer fills an auto-embedded column as `Value::Vector` (dense) or a
-list of `Value::Vector` (multi-vector), the form `to_declared_form` gives a
-value written through Cypher. It used to insert lists of `Float`s. Reads
+list of `Value::Vector` (multi-vector), the form `DataType::declared_form`
+gives a value written through Cypher. It used to insert lists of `Float`s. Reads
 convert to the declared form, so nothing looked wrong, but the flush hashes
 the L0 property map into the content UID registered in the `UidIndex`
 (`compute_vertex_uid`, which renders a `Vector` as its width and a `List` as
@@ -6399,7 +6401,8 @@ enforced.
 **Declared values are stored in their column's form** (wave P1, VEC).
 `DataType::accepts` admits lossless widenings (`Int` into a float column, a
 numeric `List` into `VECTOR` or a multi-vector column); the write path
-(`Executor::coerce_and_validate_property_value` → `to_declared_form`) now
+(`Executor::coerce_and_validate_property_value` → `DataType::declared_form`;
+every non-Cypher writer path through `Writer::put_in_declared_form`) now
 converts them before they reach L0, so a row reads the same before and after a
 flush (`Float`, `Vector`). L0 used to hold the literal (`Int`, `List[Int]`)
 until the flush. The `index` UDF indexes a `Value::Vector` like a list
@@ -8866,7 +8869,6 @@ with session.tx() as tx:
     writer = tx.bulk_writer() \
         .batch_size(50000) \
         .defer_vector_indexes(True) \
-        .defer_scalar_indexes(True) \
         .build()
 
     # Insert vertices

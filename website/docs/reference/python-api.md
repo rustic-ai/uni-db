@@ -833,9 +833,9 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | Method | Description |
 |--------|-------------|
 | `.batch_size(n)` | Set batch size for writes |
-| `.defer_vector_indexes(bool)` | Defer vector index rebuilds (default `True`) |
-| `.defer_scalar_indexes(bool)` | Defer scalar index rebuilds (default `True`) |
-| `.async_indexes(bool)` | Build indexes asynchronously |
+| `.defer_vector_indexes(bool)` | `True`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `False`: rebuilt before `commit()` returns. Unset: follows `async_indexes` |
+| `.defer_scalar_indexes(bool)` | The same for every other index |
+| `.async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background (default `False`) |
 | `.validate_constraints(bool)` | Enable/disable constraint validation |
 | `.max_buffer_size_bytes(n)` | Maximum in-memory buffer size |
 | `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`) |
@@ -846,7 +846,7 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `.insert_vertices(label, props_list)` | `list[int]` | Insert vertices, returns VIDs |
+| `.insert_vertices(label, props_list)` | `list[int]` | Insert vertices, returns VIDs. Each row gets defaults, its declared form and its auto-embedded columns (as a Cypher `CREATE`); raises if auto-embedding fails (e.g. no embedding runtime), a CRDT is invalid or a vector has the wrong length |
 | `.insert_edges(edge_type, edges)` | `None` | Insert edges as `(src, dst, props)` tuples |
 | `.stats()` | `BulkStats` | Current load statistics |
 | `.touched_labels()` | `list[str]` | Labels written to |
@@ -905,7 +905,8 @@ Returned by `tx.appender_builder(label)`. Configurable variant of `tx.appender()
 | Method | Description |
 |--------|-------------|
 | `.batch_size(n)` | Set batch size |
-| `.defer_vector_indexes(bool)` | Defer vector index rebuilds |
+| `.defer_vector_indexes(bool)` | `True`: the label's vector indexes are rebuilt in the background after `finish()` (default: before `finish()` returns) |
+| `.defer_scalar_indexes(bool)` | The same for every other index |
 | `.max_buffer_size_bytes(n)` | Maximum buffer size |
 | `.skip_before_triggers(bool)` | As on `TxBulkWriterBuilder` |
 | `.build()` | Build the `StreamingAppender` |

@@ -136,7 +136,7 @@ Async bulk writer for high-throughput data ingestion.
 | Signature | Description |
 |---|---|
 | `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
-| `async insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | — |
+| `async insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `async insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
 | `touched_labels() -> list[str]` | — |
@@ -400,7 +400,7 @@ Async streaming data appender for a single label.
 
 | Signature | Description |
 |---|---|
-| `async append(properties: dict[str, Any]) -> None` | — |
+| `async append(properties: dict[str, Any]) -> None` | Buffer one row, staging the buffer once it is full. |
 | `async write_batch(batch: Any) -> None` | — |
 | `async finish() -> BulkStats` | — |
 | `async abort() -> None` | — |
@@ -458,7 +458,8 @@ Async builder for a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> AsyncTxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_scalar_indexes(defer: bool) -> AsyncTxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> AsyncTxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> AsyncTxAppenderBuilder` | — |
 | `async build() -> AsyncStreamingAppender` | — |
@@ -471,10 +472,10 @@ Async builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | — |
-| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
+| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
 | `batch_size(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | — |
+| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> AsyncTxBulkWriterBuilder` | — |
 | `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | — |
@@ -725,7 +726,7 @@ High-performance bulk data loader.
 | Signature | Description |
 |---|---|
 | `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
-| `insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | — |
+| `insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
 | `touched_labels() -> list[str]` | — |
@@ -2188,7 +2189,7 @@ Streaming data appender for a single label.
 
 | Signature | Description |
 |---|---|
-| `append(properties: dict[str, Any]) -> None` | — |
+| `append(properties: dict[str, Any]) -> None` | Buffer one row, staging the buffer once it is full. |
 | `write_batch(batch: Any) -> None` | — |
 | `finish() -> BulkStats` | — |
 | `abort() -> None` | — |
@@ -2264,7 +2265,8 @@ Builder for configuring a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> TxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_scalar_indexes(defer: bool) -> TxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> TxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> TxAppenderBuilder` | — |
 | `build() -> StreamingAppender` | — |
@@ -2277,10 +2279,10 @@ Builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | — |
-| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
+| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
 | `batch_size(size: int) -> TxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | — |
+| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> TxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> TxBulkWriterBuilder` | — |
 | `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | — |

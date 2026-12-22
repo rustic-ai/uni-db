@@ -359,10 +359,10 @@ class EdgeTypeBuilder:
 
 | Method | Returns |
 |---|---|
-| `.defer_vector_indexes(bool)` | self |
-| `.defer_scalar_indexes(bool)` | self |
+| `.defer_vector_indexes(bool)` | self (True: vector indexes rebuilt in background after commit; unset follows `async_indexes`) |
+| `.defer_scalar_indexes(bool)` | self (same, every non-vector index) |
 | `.batch_size(int)` | self |
-| `.async_indexes(bool)` | self |
+| `.async_indexes(bool)` | self (default for unset `defer_*`; default False) |
 | `.validate_constraints(bool)` | self |
 | `.max_buffer_size_bytes(int)` | self |
 | `.on_progress(Callable[[BulkProgress], None])` | self |
@@ -379,6 +379,8 @@ class BulkWriter:
     def abort(self) -> None: ...
     # Context manager: __enter__ / __exit__
 ```
+
+`insert_vertices` applies defaults, the declared form and **auto-embedding** like a Cypher `CREATE`: with an `embedding` index config and no Xervo runtime it raises (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(False)`. A failed call stages nothing. `TxAppenderBuilder` has the same `defer_vector_indexes` / `defer_scalar_indexes`.
 
 ### StreamingAppender (`tx.appender_builder(label).build()`)
 

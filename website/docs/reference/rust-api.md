@@ -856,9 +856,9 @@ tx.commit().await?;
 | Method | Description |
 |--------|-------------|
 | `batch_size(n)` | Rows to buffer before flush (default: 10,000). |
-| `defer_vector_indexes(bool)` | Defer vector index building until commit (default: true). |
-| `defer_scalar_indexes(bool)` | Defer scalar index building until commit (default: true). |
-| `async_indexes(bool)` | Build indexes asynchronously after commit (default: false). |
+| `defer_vector_indexes(bool)` | `true`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `false`: rebuilt before `commit()` returns. Unset: follows `async_indexes`. |
+| `defer_scalar_indexes(bool)` | The same for every other index (scalar, full-text, JSON full-text, inverted). |
+| `async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background after commit (default: false). |
 | `validate_constraints(bool)` | Validate NOT NULL, UNIQUE, CHECK constraints (default: true). |
 | `max_buffer_size_bytes(n)` | Trigger checkpoint when buffer exceeds this (default: 1 GB). |
 | `on_progress(callback)` | Set progress callback. |
@@ -868,7 +868,7 @@ tx.commit().await?;
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `insert_vertices(label, data)` | `Result<Vec<Vid>>` | Insert vertices. Accepts `Vec<HashMap>` or `RecordBatch`. |
+| `insert_vertices(label, data)` | `Result<Vec<Vid>>` | Insert vertices. Accepts `Vec<HashMap>` or `RecordBatch`. Applies defaults, the declared form and auto-embedding as a Cypher `CREATE` does; errors if auto-embedding fails (e.g. no Xervo runtime), a CRDT is invalid or a vector has the wrong length. A failed call stages nothing. |
 | `insert_edges(type, edges)` | `Result<Vec<Eid>>` | Insert edges via `Vec<EdgeData>`. |
 | `commit()` | `Result<BulkStats>` | Flush and commit. Rebuilds deferred indexes. |
 | `abort()` | `Result<()>` | Discard all changes and roll back. |
@@ -914,7 +914,8 @@ tx.commit().await?;
 | Method | Description |
 |--------|-------------|
 | `batch_size(n)` | Auto-flush threshold (default: 5000). |
-| `defer_vector_indexes(bool)` | Defer vector index building (default: true). |
+| `defer_vector_indexes(bool)` | `true`: the label's vector indexes are rebuilt in the background after `finish()` (default: before `finish()` returns). |
+| `defer_scalar_indexes(bool)` | The same for every other index. |
 | `max_buffer_size_bytes(n)` | Max buffer size before checkpoint. |
 | `build()` | Build the `StreamingAppender`. Returns `Result<StreamingAppender>`. |
 

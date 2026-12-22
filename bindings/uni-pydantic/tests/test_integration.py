@@ -317,6 +317,45 @@ class TestBulkAdd:
             session.bulk_add(people)
         assert not people[0].is_persisted
 
+    def test_bulk_add_runs_auto_embedding(self, db, session):
+        """bulk_add goes through the bulk writer, which auto-embeds as a
+        Cypher CREATE does: with no embedding runtime configured the load is
+        refused (it used to store a NULL vector) and nothing is applied."""
+
+        class EmbDoc(UniNode):
+            __label__ = "EmbDoc"
+            title: str
+            content: str
+            emb: Vector[4] | None = None
+
+        (
+            db.schema()
+            .label("EmbDoc")
+            .property("title", "string")
+            .property("content", "string")
+            .vector("emb", 4)
+            .index(
+                "emb",
+                {
+                    "type": "vector",
+                    "algorithm": "flat",
+                    "embedding": {
+                        "alias": "embed/missing",
+                        "source_properties": ["content"],
+                    },
+                },
+            )
+            .done()
+            .apply()
+        )
+        session.register(EmbDoc)
+        doc = EmbDoc(title="t", content="a b c")
+        with pytest.raises(BulkLoadError, match="runtime not configured"):
+            session.bulk_add([doc])
+        assert not doc.is_persisted
+        rows = db.session().query("MATCH (d:EmbDoc) RETURN count(d) AS n")
+        assert rows[0]["n"] == 0
+
     def test_bulk_add_failure_before_commit_point_is_bulk_load_error(self, session):
         """Any other failure means "not applied": BulkLoadError."""
         session.register(Person)

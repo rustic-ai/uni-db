@@ -68,6 +68,8 @@ mod session_tx;
 mod arch_entity_identity;
 #[path = "common/arch_fail_open.rs"]
 mod arch_fail_open;
+#[path = "common/bulk_autoembed.rs"]
+mod bulk_autoembed;
 #[path = "common/bulk_dual_write_resilience.rs"]
 mod bulk_dual_write_resilience;
 #[path = "common/bulk_isolation_resilience.rs"]

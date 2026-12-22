@@ -215,10 +215,10 @@ async fn main() -> Result<()> {
     // source id to the VID `insert_vertices` returned for it.
     let tx = session.tx().await?;
 
-    // Create a bulk writer with deferred indexing
+    // Create a bulk writer; the vector index is rebuilt in the background
+    // after commit, scalar indexes before commit returns
     let mut bulk = tx.bulk_writer()
-        .defer_vector_indexes(true)   // Defer vector index updates
-        .defer_scalar_indexes(true)   // Defer scalar index updates
+        .defer_vector_indexes(true)   // Vector indexes: background rebuild
         .batch_size(10_000)           // Flush every 10K records
         .on_progress(|progress| {
             println!("{:?}: {} rows processed",
@@ -266,10 +266,10 @@ async fn main() -> Result<()> {
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `defer_vector_indexes(bool)` | Defer vector index updates until commit | `true` |
-| `defer_scalar_indexes(bool)` | Defer scalar index updates until commit | `true` |
+| `defer_vector_indexes(bool)` | `true`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `false`: rebuilt before `commit()` returns | follows `async_indexes` |
+| `defer_scalar_indexes(bool)` | The same for every other index (scalar, full-text, JSON full-text, inverted) | follows `async_indexes` |
 | `batch_size(usize)` | Records per batch before flushing | `10_000` |
-| `async_indexes(bool)` | Build indexes in background after commit | `false` |
+| `async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background after commit | `false` |
 | `validate_constraints(bool)` | Enforce NOT NULL / UNIQUE / CHECK during bulk load | `true` |
 | `max_buffer_size_bytes(usize)` | Trigger checkpoint flush when buffer is large | `1_073_741_824` (1 GB) |
 | `skip_before_triggers(bool)` | Load even though a synchronous before-trigger watches what the load writes, without running it (see [Triggers and CDC](#triggers-cdc-and-the-enclosing-transaction)) | `false` |
@@ -468,10 +468,12 @@ delivers nothing and leaves the load to the next writable open.
 
 | Dataset Size | Recommended Settings |
 |--------------|---------------------|
-| < 100K | `batch_size: 5_000`, `defer_*: false` |
-| 100K - 1M | `batch_size: 10_000`, `defer_*: true` |
-| 1M - 10M | `batch_size: 50_000`, `defer_*: true` |
-| > 10M | `batch_size: 100_000`, `defer_*: true`, `async_indexes: true` |
+| < 100K | `batch_size: 5_000` (indexes rebuilt at commit) |
+| 100K - 1M | `batch_size: 10_000`, `defer_vector_indexes: true` |
+| 1M - 10M | `batch_size: 50_000`, `defer_vector_indexes: true` |
+| > 10M | `batch_size: 100_000`, `async_indexes: true` (every index rebuilt in the background) |
+
+A deferred index is stale until its background rebuild finishes; queries do not use it meanwhile (they scan), so results stay correct.
 
 ---
 

@@ -4025,7 +4025,7 @@ impl Executor {
         // `Temporal`→`Timestamp` widenings, declared composite columns (`Map`/`List`/
         // `Vector`) receiving their matching value, and `Null` (always accepted).
         if dt.accepts(&val) {
-            return Ok(Self::to_declared_form(dt, val));
+            return Ok(dt.declared_form(val));
         }
 
         // Known-safe coercion: a string into a temporal column is parsed as if it had
@@ -4066,53 +4066,6 @@ impl Executor {
             dt,
             value_type_name(&val)
         );
-    }
-
-    /// Rewrites an accepted value into the form a flushed row of the declared
-    /// column reads back as.
-    ///
-    /// [`DataType::accepts`](uni_common::core::schema::DataType::accepts)
-    /// admits lossless widenings: an `Int` into a float column, a numeric
-    /// `List` into a `VECTOR` (or a list of them into a multi-vector column).
-    /// Stored as given, L0 held `Int` / `List[Int]` while the flushed row held
-    /// `Float` / `Vector`, so `RETURN n` and `properties(n)` changed type
-    /// across a flush. Every other accepted value is returned unchanged.
-    fn to_declared_form(dt: &uni_common::core::schema::DataType, val: Value) -> Value {
-        use uni_common::core::schema::DataType;
-        fn as_vector(items: &[Value]) -> Option<Vec<f32>> {
-            items
-                .iter()
-                .map(|v| match v {
-                    Value::Int(i) => Some(*i as f32),
-                    Value::Float(f) => Some(*f as f32),
-                    _ => None,
-                })
-                .collect()
-        }
-        match (dt, val) {
-            (DataType::Float32 | DataType::Float64, Value::Int(i)) => Value::Float(i as f64),
-            (DataType::Vector { .. }, Value::List(items)) => match as_vector(&items) {
-                Some(v) => Value::Vector(v),
-                None => Value::List(items),
-            },
-            (DataType::List(inner), Value::List(tokens))
-                if matches!(inner.as_ref(), DataType::Vector { .. }) =>
-            {
-                Value::List(
-                    tokens
-                        .into_iter()
-                        .map(|t| match t {
-                            Value::List(items) => match as_vector(&items) {
-                                Some(v) => Value::Vector(v),
-                                None => Value::List(items),
-                            },
-                            other => other,
-                        })
-                        .collect(),
-                )
-            }
-            (_, val) => val,
-        }
     }
 
     /// Canonicalizes and validates a value destined for a `SparseVector` column.

@@ -5,7 +5,8 @@ Uni includes a bulk writer optimized for high-throughput ingestion. It batches w
 ## What It Provides
 
 - High-throughput vertex and edge insertion.
-- Deferred index rebuilding for faster loads.
+- Index rebuilding at commit, or deferred per index kind to a background worker.
+- Auto-embedding, defaults and declared-type handling, as for a Cypher `CREATE`.
 - Progress tracking and stats.
 
 ## Example
@@ -68,6 +69,30 @@ The bulk writer is strict: the labels and edge types it writes must be declared 
 
     print(stats)
     ```
+
+## What Each Insert Does
+
+A row goes through the same rules a Cypher `CREATE` of it would:
+
+- **Defaults.** Declared `DEFAULT`s fill properties the row does not name.
+- **Declared form.** A list of numbers written to a `VECTOR(n)` property is stored as a vector, a list of such lists in a multi-vector property as a list of vectors, an integer in a `FLOAT` property as a float, and a CRDT (JSON text or a map) as the validated CRDT. An invalid CRDT, or a CRDT of another type, is refused. A bulk-loaded row therefore has the same content identity as the same row created by Cypher, so fork diff and promote pair them.
+- **Auto-embedding.** If a vector or sparse index on the label has an `embedding` config, the writer fills the column from its source properties using the database's embedding runtime (see [Vector Search](../guides/vector-search.md#preparing-uni-xervo-for-auto-embedding)). A vector the row supplies is kept; a `null` (Python `None`) counts as not supplied and is filled. Texts go to the model in chunks of 256. Without a configured runtime the insert fails with `Uni-Xervo runtime not configured for auto-embedding`: configure one, supply the vectors, or remove the `embedding` config.
+- **Vector dimensions** are checked on every insert. **NOT NULL, UNIQUE and CHECK** constraints are checked when `validate_constraints` is on (the default).
+
+A failed `insert_vertices` call has no effect: none of its rows is staged and no id is allocated. Rows from earlier calls stay staged until `commit()`. The appender stages rows a buffer at a time (`batch_size`), so a failure there drops that buffer.
+
+## Index Rebuilds at Commit
+
+The bulk writer does not update user indexes while it loads; `commit()` rebuilds the indexes of every label the load wrote. Each kind of index can instead be deferred to the background index worker:
+
+| Builder call | Effect |
+|---|---|
+| `defer_vector_indexes(true)` | Vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt in the background. |
+| `defer_scalar_indexes(true)` | Every other index (scalar, full-text, JSON full-text, inverted) is marked stale at commit and rebuilt in the background. |
+| `defer_*_indexes(false)` | That kind is rebuilt before `commit()` returns. |
+| `async_indexes(true)` | Defers every kind whose own `defer_*` flag is not set. |
+
+The default is to rebuild every index before `commit()` returns. A stale index is not used by queries until its rebuild finishes, so results stay correct (queries scan instead). `stats.indexes_pending` and `stats.index_task_ids` report scheduled rebuilds; `db.indexes().rebuild_status()` (Rust and Python) tracks them. The appender takes the same two `defer_*` calls.
 
 ## Commit, Abort and Recovery
 

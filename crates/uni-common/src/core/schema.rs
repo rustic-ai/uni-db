@@ -583,6 +583,56 @@ impl DataType {
             _ => Ok(()),
         }
     }
+
+    /// Rewrites `value` into the form a flushed row of a column of this type
+    /// reads back as.
+    ///
+    /// [`DataType::accepts`] admits lossless widenings: an `Int` into a float
+    /// column, a numeric `List` into a `VECTOR` (or a list of them into a
+    /// multi-vector column). Every write path stores the widened form, so the
+    /// content UID (which hashes a `Vector` and a `List` differently) and the
+    /// value type of a row do not depend on the path that wrote it or on
+    /// whether it has been flushed. Every other value is returned unchanged,
+    /// including one this type does not accept: refusing it is the caller's
+    /// type check.
+    #[must_use]
+    pub fn declared_form(&self, value: crate::value::Value) -> crate::value::Value {
+        use crate::value::Value;
+        fn as_vector(items: &[Value]) -> Option<Vec<f32>> {
+            items
+                .iter()
+                .map(|v| match v {
+                    Value::Int(i) => Some(*i as f32),
+                    Value::Float(f) => Some(*f as f32),
+                    _ => None,
+                })
+                .collect()
+        }
+        match (self, value) {
+            (DataType::Float32 | DataType::Float64, Value::Int(i)) => Value::Float(i as f64),
+            (DataType::Vector { .. }, Value::List(items)) => match as_vector(&items) {
+                Some(v) => Value::Vector(v),
+                None => Value::List(items),
+            },
+            (DataType::List(inner), Value::List(tokens))
+                if matches!(inner.as_ref(), DataType::Vector { .. }) =>
+            {
+                Value::List(
+                    tokens
+                        .into_iter()
+                        .map(|t| match t {
+                            Value::List(items) => match as_vector(&items) {
+                                Some(v) => Value::Vector(v),
+                                None => Value::List(items),
+                            },
+                            other => other,
+                        })
+                        .collect(),
+                )
+            }
+            (_, value) => value,
+        }
+    }
 }
 
 /// Why a value cannot be stored in a declared `VECTOR(dim)` or multi-vector column.

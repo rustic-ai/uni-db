@@ -62,7 +62,7 @@ CREATE LABEL Product (
 
 Run each statement separately. The schema builder does the same from code: `.label("Paper").property("title", DataType::String).vector("embedding", 768)` in Rust, or `.label("Paper").property("title", "string").vector("embedding", 768)` in Python.
 
-Declared dimensions are **enforced** (since 2.5.0): writing a vector of the wrong length into a declared `VECTOR(dim)` property fails with a `TypeError` naming the declared and actual lengths — on Cypher `CREATE`/`SET`, the bulk insert APIs, and auto-embed output (a model whose output width differs from the declared dimension errors, naming the embedding alias). Multi-vector `LIST<VECTOR(dim)>` columns enforce the dimension of every token vector. Previously such values were silently accepted and nulled at flush.
+Declared dimensions are **enforced** (since 2.5.0): writing a vector of the wrong length into a declared `VECTOR(dim)` property fails with a `TypeError` naming the declared and actual lengths — on Cypher `CREATE`/`SET`, the bulk insert APIs (whether or not the bulk writer validates constraints), and auto-embed output (a model whose output width differs from the declared dimension errors, naming the embedding alias). Multi-vector `LIST<VECTOR(dim)>` columns enforce the dimension of every token vector. Previously such values were silently accepted and nulled at flush.
 
 **Dimension Guidelines:**
 
@@ -114,7 +114,7 @@ Your import data should include embedding vectors:
 
 ## Preparing Uni-Xervo for Auto Embedding
 
-Auto-embedding requires a Uni-Xervo catalog with an alias that matches the vector index configuration. Define that alias when you open the database (_e.g._, via `Uni::temporary().xervo_catalog(vec![ModelAliasSpec { alias: "embed/default", task: ModelTask::Embed, ... }])` in Rust or the equivalent JSON catalog in Cypher). Every vector index that sets `embedding.alias` must point to one of these catalog entries; when Uni writes nodes, the writer calls the alias, batches text inputs, and stores the returned embeddings in the indexed property.
+Auto-embedding requires a Uni-Xervo catalog with an alias that matches the vector index configuration. Define that alias when you open the database (_e.g._, via `Uni::temporary().xervo_catalog(vec![ModelAliasSpec { alias: "embed/default", task: ModelTask::Embed, ... }])` in Rust or the equivalent JSON catalog in Cypher). Every vector index that sets `embedding.alias` must point to one of these catalog entries; when Uni writes nodes (Cypher `CREATE`/`SET`, `bulk_insert_vertices`, the bulk writer, the streaming appender and the Python OGM's `bulk_add` alike), the writer calls the alias, batches text inputs (at most 256 per model call), and stores the returned embeddings in the indexed property. Every label of a multi-label node that declares an embedding config is embedded. A value the write supplies for the property is kept. A write that needs an embedding fails when no runtime is configured.
 
 ### Using the Uni-Xervo Runtime Directly
 
