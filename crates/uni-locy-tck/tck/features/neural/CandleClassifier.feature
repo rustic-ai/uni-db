@@ -26,7 +26,7 @@ Feature: Phase B A3 — safetensors linear classifier
         FEATURES s.score
         OUTPUT PROB risk
         USING xervo('classify/risk_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -49,7 +49,7 @@ Feature: Phase B A3 — safetensors linear classifier
         FEATURES s.score
         OUTPUT PROB risk
         USING xervo('classify/risk_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -74,7 +74,7 @@ Feature: Phase B A3 — safetensors linear classifier
         FEATURES s.score
         OUTPUT PROB risk
         USING xervo('classify/risk_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -101,7 +101,7 @@ Feature: Phase B A3 — safetensors linear classifier
         FEATURES s.score
         OUTPUT PROB risk
         USING xervo('classify/risk_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)

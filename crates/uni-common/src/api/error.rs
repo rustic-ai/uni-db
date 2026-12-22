@@ -153,6 +153,25 @@ pub enum UniError {
     #[error("Locy evaluation incomplete: {detail}")]
     LocyIncomplete { detail: Box<LocyIncomplete> },
 
+    /// A Locy model a rule invokes declares `CALIBRATION <method>` (not
+    /// `none`), and the classifier registered under its name carries no
+    /// calibrator of that method (or for `conformal(alpha)`, not that alpha),
+    /// or none is registered. Raised before any rule is evaluated: the
+    /// declaration promises calibrated probabilities, and a bare classifier
+    /// would ship raw ones.
+    #[error(
+        "{}",
+        model_calibration_not_registered_message(model, declared, registered)
+    )]
+    ModelCalibrationNotRegistered {
+        /// The `CREATE MODEL` name.
+        model: String,
+        /// The declared method, as written (`platt_scaling`, `conformal(0.1)`).
+        declared: String,
+        /// What the registry holds under the name instead.
+        registered: String,
+    },
+
     /// A GraphCompute invocation stopped before producing a complete result
     /// because it exceeded its wall-clock deadline, its convergence-iteration
     /// cap, or its native-work budget.
@@ -671,6 +690,24 @@ pub const RESERVED_PROPERTY_TAG: &str = "ReservedPropertyName";
 /// so the typed error survives the string boundary between the executor and
 /// the API layer (see [`UniError::plugin_storage_write_from_message`]).
 pub const PLUGIN_STORAGE_READ_ONLY_TAG: &str = "PluginStorageReadOnly";
+
+/// The message of [`UniError::ModelCalibrationNotRegistered`]: what was
+/// declared, what is registered, and how to fit and register a calibrator.
+#[must_use]
+pub fn model_calibration_not_registered_message(
+    model: &str,
+    declared: &str,
+    registered: &str,
+) -> String {
+    format!(
+        "model '{model}' declares CALIBRATION {declared}, but the registry holds {registered} \
+         under '{model}'. Fit a calibrator with `CALIBRATE {model} ON MATCH ... TARGET ... \
+         METHOD {declared}` (in a program that does not declare the method), then register the \
+         classifier wrapped with the result's calibrator (Rust: CalibratedClassifier::new; \
+         Python: register_classifier('{model}', fn, calibrator=...)); or remove the \
+         CALIBRATION clause to use raw outputs"
+    )
+}
 
 /// `Display` for [`UniError::Type`]: see that variant for the two shapes.
 fn type_error_display(expected: &str, actual: &str) -> String {

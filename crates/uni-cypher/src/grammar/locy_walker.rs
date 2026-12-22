@@ -425,15 +425,19 @@ fn build_model_definition(pair: Pair<LocyRule>) -> Result<ModelDefinition, Parse
                 for ann in child.into_inner() {
                     if ann.as_rule() == LocyRule::model_annotation {
                         // The annotation is `@` followed by INDEPENDENT or
-                        // an identifier. We only act on `@independent` in
-                        // Slice 1+2; other annotations parse and are ignored.
+                        // an identifier. `@independent` is the only one with
+                        // a meaning; any other would be dropped, so it is
+                        // refused.
                         let raw = ann.as_str();
-                        if raw
-                            .trim_start_matches('@')
-                            .trim()
-                            .eq_ignore_ascii_case("independent")
-                        {
+                        let name = raw.trim_start_matches('@').trim();
+                        if name.eq_ignore_ascii_case("independent") {
                             annotations.independent = true;
+                        } else {
+                            return Err(ParseError::new(format!(
+                                "unknown model annotation '@{name}': only @independent is \
+                                 recognised (it suppresses the shared-neural-input warnings). \
+                                 Remove '@{name}'"
+                            )));
                         }
                     }
                 }
@@ -1549,24 +1553,38 @@ struct RuleQueryHeader {
 }
 
 /// Extract the [`RuleQueryHeader`] from a GOAL/ABDUCE/EXPLAIN query pair.
-/// `return_rule` selects the command-specific return-clause rule
-/// (`goal_return_clause`, `abduce_return_clause`, `explain_rule_return_clause`).
-fn build_rule_query_header(
-    pair: Pair<LocyRule>,
-    return_rule: LocyRule,
-) -> Result<RuleQueryHeader, ParseError> {
+///
+/// Only `QUERY` takes a `RETURN`. The grammar still reads one after ABDUCE
+/// and EXPLAIN RULE (`abduce_return_clause`, `explain_rule_return_clause`)
+/// so it is refused here with a message naming the remedy; without those
+/// rules the trailing `RETURN ...` would fail with an opaque grammar error or
+/// be read as a separate Cypher statement.
+fn build_rule_query_header(pair: Pair<LocyRule>) -> Result<RuleQueryHeader, ParseError> {
     let mut rule_name = None;
     let mut negated = false;
     let mut where_expr = None;
     let mut return_clause = None;
 
     for child in pair.into_inner() {
-        let rule = child.as_rule();
-        if rule == return_rule {
-            return_clause = Some(build_locy_return_clause(child)?);
-            continue;
-        }
-        match rule {
+        match child.as_rule() {
+            LocyRule::goal_return_clause => {
+                return_clause = Some(build_locy_return_clause(child)?);
+            }
+            LocyRule::abduce_return_clause => {
+                return Err(ParseError::new(format!(
+                    "ABDUCE does not take a RETURN clause: its result is the list of candidate \
+                     modifications (AbductionResult), not rows. Remove \"{}\": narrow the goal \
+                     with WHERE and cap the list with max_abduce_results",
+                    child.as_str().trim()
+                )));
+            }
+            LocyRule::explain_rule_return_clause => {
+                return Err(ParseError::new(format!(
+                    "EXPLAIN RULE does not take a RETURN clause: its result is a derivation \
+                     tree, not rows. Remove \"{}\": narrow it with WHERE (and top_k_proofs)",
+                    child.as_str().trim()
+                )));
+            }
             LocyRule::NOT => {
                 negated = true;
             }
@@ -1590,7 +1608,7 @@ fn build_rule_query_header(
 }
 
 fn build_goal_query(pair: Pair<LocyRule>) -> Result<GoalQuery, ParseError> {
-    let header = build_rule_query_header(pair, LocyRule::goal_return_clause)?;
+    let header = build_rule_query_header(pair)?;
     Ok(GoalQuery {
         rule_name: header.rule_name,
         where_expr: header.where_expr,
@@ -1826,12 +1844,11 @@ fn build_assume_body(pair: Pair<LocyRule>) -> Result<Vec<LocyStatement>, ParseEr
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn build_abduce_query(pair: Pair<LocyRule>) -> Result<AbduceQuery, ParseError> {
-    let header = build_rule_query_header(pair, LocyRule::abduce_return_clause)?;
+    let header = build_rule_query_header(pair)?;
     Ok(AbduceQuery {
         negated: header.negated,
         rule_name: header.rule_name,
         where_expr: header.where_expr,
-        return_clause: header.return_clause,
     })
 }
 
@@ -1840,11 +1857,10 @@ fn build_abduce_query(pair: Pair<LocyRule>) -> Result<AbduceQuery, ParseError> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn build_explain_rule_query(pair: Pair<LocyRule>) -> Result<ExplainRule, ParseError> {
-    let header = build_rule_query_header(pair, LocyRule::explain_rule_return_clause)?;
+    let header = build_rule_query_header(pair)?;
     Ok(ExplainRule {
         rule_name: header.rule_name,
         where_expr: header.where_expr,
-        return_clause: header.return_clause,
     })
 }
 
@@ -1852,8 +1868,7 @@ fn build_explain_rule_query(pair: Pair<LocyRule>) -> Result<ExplainRule, ParseEr
 // SHARED RETURN CLAUSE
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Build a ReturnClause from goal_return_clause, abduce_return_clause,
-/// or explain_rule_return_clause (they all share the same structure).
+/// Build a ReturnClause from a `goal_return_clause` (QUERY's RETURN).
 fn build_locy_return_clause(pair: Pair<LocyRule>) -> Result<ast::ReturnClause, ParseError> {
     let mut distinct = false;
     let mut items = Vec::new();

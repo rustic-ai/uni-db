@@ -165,30 +165,93 @@ fn feature_value_to_py(py: Python<'_>, value: &FeatureValue) -> PyResult<Py<PyAn
     }
 }
 
-/// Convert a Python-side `{alias: callable}` mapping into the Rust
-/// classifier registry type that [`uni_locy::LocyConfig`] expects.
+/// Build one registry entry: the Python callable, wrapped in a
+/// [`uni_locy::CalibratedClassifier`] when a `Calibrator` is given.
 ///
-/// Each value must be callable; non-callables raise a `TypeError`. The
+/// `context` names the call site in error messages
+/// (`register_classifier('m')`, `classifier_registry['m']`).
+///
+/// # Errors
+///
+/// `TypeError` when `callable` is not callable or `calibrator` is not a
+/// `uni_db.Calibrator`.
+pub fn build_classifier(
+    py: Python<'_>,
+    alias: &str,
+    callable: Py<PyAny>,
+    calibrator: Option<&Bound<'_, PyAny>>,
+    context: &str,
+) -> PyResult<Arc<dyn NeuralClassifier>> {
+    let bound = callable.bind(py);
+    if !bound.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{context}: expected a callable, got {ty}",
+            ty = type_name(bound),
+        )));
+    }
+    let base: Arc<dyn NeuralClassifier> = Arc::new(PyClassifier::new(alias, callable));
+    let Some(calibrator) = calibrator.filter(|c| !c.is_none()) else {
+        return Ok(base);
+    };
+    let calibrator = calibrator
+        .cast::<crate::types::PyCalibrator>()
+        .map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "{context}: calibrator must be a uni_db.Calibrator (the \"calibrator\" of a \
+                 CALIBRATE result), got {ty}",
+                ty = type_name(calibrator),
+            ))
+        })?
+        .get()
+        .inner
+        .clone();
+    Ok(Arc::new(uni_locy::CalibratedClassifier::new(
+        alias, base, calibrator,
+    )))
+}
+
+fn type_name(value: &Bound<'_, PyAny>) -> String {
+    value
+        .get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string())
+}
+
+/// Build a classifier registry from a Python `dict[str, callable]` or
+/// `dict[str, (callable, Calibrator)]`.
+///
+/// Each value is a callable, or a `(callable, Calibrator)` pair that wraps
+/// the callable in the calibrator; anything else raises a `TypeError`. The
 /// returned `HashMap` is ready to assign to
 /// `LocyConfig::classifier_registry`.
+///
+/// # Errors
+///
+/// `TypeError` for a value that is neither form.
 pub fn build_classifier_registry(
     py: Python<'_>,
     raw: HashMap<String, Py<PyAny>>,
 ) -> PyResult<HashMap<String, Arc<dyn NeuralClassifier>>> {
     let mut out: HashMap<String, Arc<dyn NeuralClassifier>> = HashMap::with_capacity(raw.len());
-    for (alias, callable) in raw {
-        let bound = callable.bind(py);
-        if !bound.is_callable() {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "classifier_registry['{alias}'] must be callable; got {ty}",
-                ty = bound
-                    .get_type()
-                    .name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| "<unknown>".to_string()),
-            )));
-        }
-        out.insert(alias.clone(), Arc::new(PyClassifier::new(alias, callable)));
+    for (alias, value) in raw {
+        let context = format!("classifier_registry['{alias}']");
+        let bound = value.bind(py);
+        let classifier = if let Ok(pair) = bound.cast::<pyo3::types::PyTuple>() {
+            if pair.len() != 2 {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{context}: expected a callable or a (callable, Calibrator) pair, \
+                     got a tuple of {} items",
+                    pair.len()
+                )));
+            }
+            let callable = pair.get_item(0)?.unbind();
+            let calibrator = pair.get_item(1)?;
+            build_classifier(py, &alias, callable, Some(&calibrator), &context)?
+        } else {
+            build_classifier(py, &alias, value.clone_ref(py), None, &context)?
+        };
+        out.insert(alias, classifier);
     }
     Ok(out)
 }

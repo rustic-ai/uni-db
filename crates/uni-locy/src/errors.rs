@@ -39,6 +39,22 @@ pub enum LocyError {
     #[error("abduction error: {message}")]
     AbductionError { message: String },
 
+    /// A model a rule invokes declares `CALIBRATION <method>` (not `none`)
+    /// that the classifier registered under its name does not serve. Raised
+    /// by [`crate::check_declared_calibrations`] before any rule runs.
+    #[error(
+        "{}",
+        uni_common::model_calibration_not_registered_message(model, declared, registered)
+    )]
+    ModelCalibrationNotRegistered {
+        /// The `CREATE MODEL` name.
+        model: String,
+        /// The declared method, as written (`platt_scaling`, `conformal(0.1)`).
+        declared: String,
+        /// What the registry holds under the name instead.
+        registered: String,
+    },
+
     /// An evaluation the program needed was cut short (its budget ran out,
     /// or a recursive stratum hit `max_iterations`) and partial results
     /// were not allowed: a re-derivation after a write, or a hypothetical

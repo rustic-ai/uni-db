@@ -35,7 +35,7 @@ pub use api::error::{
     DeclaredTypeConflict, GRAPH_COMPUTE_INCOMPLETE_TAG, GraphComputeIncomplete,
     GraphComputeIncompleteReason, INVALID_OPTION_TAG, LocyIncomplete, LocyIncompleteReason,
     PARAMETER_MISSING_TAG, PLUGIN_STORAGE_READ_ONLY_TAG, PluginRefusal, RESERVED_PROPERTY_TAG,
-    Result, UNCOMMITTED_WRITES_TAG, UniError,
+    Result, UNCOMMITTED_WRITES_TAG, UniError, model_calibration_not_registered_message,
 };
 pub use config::{CloudStorageConfig, CrdtDecodeMode, UniConfig};
 pub use core::edge_type::EdgeTypeId;

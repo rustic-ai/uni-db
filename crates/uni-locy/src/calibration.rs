@@ -75,6 +75,21 @@ pub trait Calibrator: Send + Sync + std::fmt::Debug {
     fn confidence_band(&self, _p: f64) -> Option<crate::result::ConfidenceBand> {
         None
     }
+    /// Identity of this calibrator's fitted transform, for memo keys.
+    ///
+    /// Two calibrators with equal fingerprints must map every input to the
+    /// same output; the model-output memo (`ModelInvocationCache`) keys on
+    /// it so a value computed under one calibrator is never served under
+    /// another. Never `0`, which stands for "no calibrator". The default
+    /// hashes the method tag and the `Debug` rendering, which lists every
+    /// fitted parameter of the built-in calibrators; an implementation whose
+    /// `Debug` omits a parameter must override it.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}|{self:?}", self.method()).hash(&mut hasher);
+        hasher.finish().max(1)
+    }
 }
 
 /// Batch-time fitter — given `(preds, labels)`, produce a fitted

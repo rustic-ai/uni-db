@@ -49,7 +49,7 @@ pub use magic::{AutoFallback, GoalDirected, GoalDirectedReport, rewrite_goal_dir
 pub use neural::{
     CalibratedClassifier, CandleLinearClassifier, ClassifierError, ClassifierResult, ClassifyInput,
     FeatureValue, MockClassifier, ModelInvocationCache, NeuralClassifier, NeuralProvenanceRecord,
-    NeuralProvenanceStore,
+    NeuralProvenanceStore, calibrator_fingerprint, check_declared_calibrations,
 };
 pub use result::{
     AbductionResult, CalibrationResult, CommandResult, ConfidenceBand, ConfidenceSource,

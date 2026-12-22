@@ -681,6 +681,7 @@ fn derivation_node_to_py(py: Python, node: uni_locy::DerivationNode) -> PyResult
     for call in node.neural_calls {
         let call_dict = PyDict::new(py);
         call_dict.set_item("model_name", &call.model_name)?;
+        call_dict.set_item("model_version", &call.model_version)?;
         call_dict.set_item("raw_probability", call.raw_probability)?;
         call_dict.set_item("calibrated_probability", call.calibrated_probability)?;
         if let Some(band) = call.confidence_band {
@@ -977,7 +978,6 @@ pub const LOCY_CONFIG_KEYS: &[&str] = &[
     "exact_probability",
     "max_bdd_variables",
     "top_k_proofs",
-    "top_k_proofs_training",
     "goal_directed",
     "returned_rules",
     "params",
@@ -1093,9 +1093,6 @@ pub fn extract_locy_config(
     }
     if let Some(v) = config.get("top_k_proofs") {
         locy_config.top_k_proofs = v.extract::<usize>(py)?;
-    }
-    if let Some(v) = config.get("top_k_proofs_training") {
-        locy_config.top_k_proofs_training = Some(v.extract::<usize>(py)?);
     }
     if let Some(v) = config.get("goal_directed") {
         locy_config.goal_directed = parse_goal_directed(v.bind(py))?;

@@ -59,6 +59,8 @@ Locy has two warning channels. **Runtime warnings** (`RuntimeWarningCode`) surfa
 - `SharedRetrievalContext`: multiple `similar_to`/`semantic_match` features in the same rule share the same query embedding. The features are not independent of each other; the rule's joint composition may be biased.
 - `UncalibratedNeuralPredicate`: a rule invokes a PROB model declaring no `CALIBRATION` (or `CALIBRATION none`); the uncalibrated probability compounds miscalibration downstream.
 - `UncalibratedLLMLogprobs`: an uncalibrated `CREATE MODEL` whose `xervo_alias` looks like an LLM provider — raw logprobs are not calibrated probabilities.
+
+A model a rule invokes that declares `CALIBRATION <method>` (other than `none`) is checked before evaluation: when the classifier registered under its name carries no calibrator of that method, the evaluation fails with `ModelCalibrationNotRegistered` (Python `UniModelCalibrationNotRegisteredError`). `CALIBRATION dirichlet`, `METHOD dirichlet`, `OUTPUT LABEL` and `OUTPUT VECTOR` are compile errors; an unknown `@annotation` and a `RETURN` on `ABDUCE` / `EXPLAIN RULE` are parse errors.
 - `MsumNonNegativity`: an `MSUM` in a recursive rule takes an argument that is not a literal, so it may be negative; `MSUM` converges only over non-negative values.
 - `ProbabilityDomainViolation`: an `MNOR` or `MPROD` in a recursive rule takes a non-literal argument, which may fall outside `[0, 1]`. A static hint only: values are not inspected. At run time an out-of-range input is clamped, or rejected under `strict_probability_domain`.
 - `FoldInRecursivePath`: a clause has a recursive IS-ref and a FOLD aggregate but no ALONG. The rule rolls up per KEY, composing level by level; use `ALONG` if you meant to accumulate along each path.

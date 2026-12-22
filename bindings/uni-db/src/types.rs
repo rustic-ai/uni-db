@@ -3604,7 +3604,7 @@ impl PyLocyConfig {
         max_derived_bytes=None, deterministic_best_by=None,
         strict_probability_domain=None, probability_epsilon=None,
         exact_probability=None, max_bdd_variables=None,
-        top_k_proofs=None, top_k_proofs_training=None, goal_directed=None,
+        top_k_proofs=None, goal_directed=None,
         semiring=None, neural_predicates_preview=None, classifier_cache_max=None,
         returned_rules=None
     ))]
@@ -3625,7 +3625,6 @@ impl PyLocyConfig {
         exact_probability: Option<bool>,
         max_bdd_variables: Option<usize>,
         top_k_proofs: Option<usize>,
-        top_k_proofs_training: Option<usize>,
         goal_directed: Option<&Bound<'_, PyAny>>,
         semiring: Option<&Bound<'_, PyAny>>,
         neural_predicates_preview: Option<bool>,
@@ -3679,7 +3678,6 @@ impl PyLocyConfig {
         if let Some(v) = top_k_proofs {
             cfg.top_k_proofs = v;
         }
-        cfg.top_k_proofs_training = top_k_proofs_training;
         if let Some(v) = goal_directed {
             cfg.goal_directed = crate::convert::parse_goal_directed(v)?;
         }
@@ -3752,10 +3750,6 @@ impl PyLocyConfig {
     fn top_k_proofs(&self) -> usize {
         self.inner.top_k_proofs
     }
-    #[getter]
-    fn top_k_proofs_training(&self) -> Option<usize> {
-        self.inner.top_k_proofs_training
-    }
     /// Goal-directed `QUERY` evaluation mode: `"auto"` (the default), `"off"`,
     /// `"on"` or `"shadow"`.
     #[getter]
@@ -3782,28 +3776,31 @@ impl PyLocyConfig {
     /// the previous registration. The registry is keyed by alias, not
     /// by callable identity, so re-registering is the supported way to
     /// swap classifiers between runs.
-    #[pyo3(text_signature = "($self, alias, callable)")]
+    ///
+    /// `calibrator`, a `Calibrator` from a `CALIBRATE` result's
+    /// `"calibrator"`, wraps the callable so the model serves calibrated
+    /// probabilities (EXPLAIN reports both the raw and the calibrated
+    /// value). A model that declares `CALIBRATION <method>` requires one of
+    /// that method.
+    #[pyo3(signature = (alias, callable, calibrator=None))]
+    #[pyo3(text_signature = "($self, alias, callable, calibrator=None)")]
     fn register_classifier(
         &mut self,
         py: Python<'_>,
         alias: &str,
         callable: Py<PyAny>,
+        calibrator: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let bound = callable.bind(py);
-        if !bound.is_callable() {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "register_classifier('{alias}'): expected a callable, got {ty}",
-                ty = bound
-                    .get_type()
-                    .name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| "<unknown>".to_string()),
-            )));
-        }
-        self.inner.classifier_registry.insert(
-            alias.to_string(),
-            std::sync::Arc::new(crate::classifier::PyClassifier::new(alias, callable)),
-        );
+        let classifier = crate::classifier::build_classifier(
+            py,
+            alias,
+            callable,
+            calibrator,
+            &format!("register_classifier('{alias}')"),
+        )?;
+        self.inner
+            .classifier_registry
+            .insert(alias.to_string(), classifier);
         Ok(())
     }
 

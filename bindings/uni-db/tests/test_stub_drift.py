@@ -81,6 +81,7 @@ _EXC_INSTANCE_ATTRS: dict[str, set[str]] = {
     "UniEdgeEndpointError": {"edge_type", "endpoint", "labels", "allowed"},
     "UniEdgeIdentityError": {"eid", "stored", "requested"},
     "UniParameterMissingError": {"names"},
+    "UniModelCalibrationNotRegisteredError": {"model", "declared", "registered"},
     "UniUncommittedWritesError": {"operation", "reason"},
     "UniForkLifecycleError": {"name", "stage"},
     "UniStoreLockedError": {"store", "holder"},

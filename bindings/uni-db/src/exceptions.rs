@@ -113,6 +113,14 @@ create_exception!(
 create_exception!(_uni_db, UniQueryError, UniError, "Query execution error.");
 create_exception!(
     _uni_db,
+    UniModelCalibrationNotRegisteredError,
+    UniQueryError,
+    "A Locy model declares `CALIBRATION <method>` but the classifier registered \
+     under its name carries no calibrator of that method. Carries `model`, \
+     `declared` and `registered`."
+);
+create_exception!(
+    _uni_db,
     UniParameterMissingError,
     UniQueryError,
     "A query refers to a `$parameter` the call did not supply. Carries \
@@ -667,6 +675,19 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
             val.setattr("requested", requested)?;
             Ok(())
         }),
+        ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => fork_err_with(
+            UniModelCalibrationNotRegisteredError::new_err(msg),
+            |_py, val| {
+                val.setattr("model", model)?;
+                val.setattr("declared", declared)?;
+                val.setattr("registered", registered)?;
+                Ok(())
+            },
+        ),
         ParameterMissing { names } => {
             fork_err_with(UniParameterMissingError::new_err(msg), |py, val| {
                 val.setattr("names", pyo3::types::PyList::new(py, &names)?)?;
@@ -794,6 +815,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Query & parse
         UniParseError,
         UniQueryError,
+        UniModelCalibrationNotRegisteredError,
         UniParameterMissingError,
         UniTypeError,
         // Transaction

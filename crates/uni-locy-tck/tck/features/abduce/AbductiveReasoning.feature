@@ -11,9 +11,19 @@ Feature: Abductive Reasoning (ABDUCE)
   Scenario: ABDUCE positive syntax parses
     When parsing the following Locy program:
       """
-      ABDUCE reachable WHERE a.name = 'Alice' RETURN b
+      ABDUCE reachable WHERE a.name = 'Alice'
       """
     Then the program should parse successfully
+
+  Scenario: ABDUCE refuses a RETURN clause at parse time
+    # ABDUCE returns the list of candidate modifications, not rows, so a
+    # RETURN projection has nothing to act on.
+    When parsing the following Locy program:
+      """
+      ABDUCE reachable WHERE a.name = 'Alice' RETURN b
+      """
+    Then the program should fail to parse
+    And the parse error should mention "ABDUCE does not take a RETURN clause"
 
   Scenario: ABDUCE NOT syntax parses
     When parsing the following Locy program:

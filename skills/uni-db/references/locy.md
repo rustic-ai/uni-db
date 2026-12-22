@@ -567,7 +567,7 @@ Fallback: when a fact's formula needs more than `max_bdd_variables` (default 100
 
 `semiring = SemiringKind::TopKProofs { k }` (Rust: `uni_locy::SemiringKind`, not re-exported from `uni_db::locy`, so add `uni-locy` as a dependency; Python: `with_config({"semiring": {"top_k_proofs": k}})`): each MNOR fact is evaluated exactly over its `k` most probable rows (proofs), each row its own event AND the facts it references; with `k` at least a fact's row count it equals exact mode. A fact with at most `k` rows and no shared event keeps its default value.
 
-`top_k_proofs` bounds the provenance annotations retained per derivation for EXPLAIN (0 = unlimited). `top_k_proofs_training` optionally overrides during training.
+`top_k_proofs` bounds the provenance annotations retained per derivation for EXPLAIN (0 = unlimited).
 
 EXPLAIN RULE (recorded provenance) lists under each derivation the facts it references through a probabilistic `IS`, the same references exact mode and `TopKProofs` evaluate.
 
@@ -632,8 +632,10 @@ Execution: fork L0 buffer -> apply mutations -> re-evaluate strata -> execute bo
 ### ABDUCE (Abductive Reasoning)
 
 ```
-ABDUCE [NOT] rule_name [WHERE expr] [RETURN items [ORDER BY ...] [LIMIT n]]
+ABDUCE [NOT] rule_name [WHERE expr]
 ```
+
+ABDUCE takes no `RETURN` (refused at parse time): the result is the list of candidate modifications, not rows. Narrow with `WHERE`, cap with `max_abduce_results`.
 
 "What modifications would make this rule hold (or stop holding)?" Three-phase: generate candidates -> validate (ASSUME-style: fork L0, apply, re-evaluate) -> return sorted by cost. Returns `CommandResult::Abduce(AbductionResult)`.
 For negative goals, candidate collection includes the current rule's MATCH
@@ -654,14 +656,16 @@ edits can affect several paths at once; a validated edit still needs a separate
 check that it represents an allowed business action.
 
 ```
-ABDUCE NOT reachable WHERE a.name = 'A' AND b.name = 'C' RETURN modifications
+ABDUCE NOT reachable WHERE a.name = 'A' AND b.name = 'C'
 ```
 
 ### EXPLAIN RULE (Proof Traces)
 
 ```
-EXPLAIN RULE rule_name [WHERE expr] [RETURN items [ORDER BY ...] [LIMIT n]]
+EXPLAIN RULE rule_name [WHERE expr]
 ```
+
+EXPLAIN RULE takes no `RETURN` (refused at parse time): the result is a derivation tree, not rows. Narrow with `WHERE` and `top_k_proofs`.
 
 Returns the derivation tree showing which clauses and base facts produced a result. Returns `CommandResult::Explain(DerivationNode)`.
 
@@ -869,7 +873,6 @@ a.b.c.my_rule                // Deep nesting
 | `exact_probability` | `bool` | `false` | BDD-based exact inference for shared-proof groups |
 | `max_bdd_variables` | `usize` | `1000` | Per-group BDD variable cap before fallback |
 | `top_k_proofs` | `usize` | `0` | Retain at most k proofs per fact (0 = unlimited) |
-| `top_k_proofs_training` | `Option<usize>` | `None` | Override top_k_proofs during training |
 | `params` | `HashMap<String, Value>` | `{}` | Parameter bindings for `$name` references |
 | `goal_directed` | `GoalDirected` | `Auto` | Eligible bound goals use restricted evaluation with deferred full facts |
 | `returned_rules` | `ReturnedRules` | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(vec![names])` (Python: `"all"`, `"none"` or a list of names). Commands answer the same either way |
@@ -999,7 +1002,6 @@ THEN {
 }
 
 ABDUCE NOT reachable WHERE a.name = 'WebApp' AND b.name = 'DB'
-RETURN modifications
 ```
 
 ---

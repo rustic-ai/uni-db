@@ -747,12 +747,14 @@ mod locy_tests {
 
     #[test]
     fn test_locy_abduce_query() {
-        let program = parse_locy("ABDUCE NOT reachable WHERE a.name = 'Alice' RETURN b").unwrap();
+        // ABDUCE takes no RETURN (its result is the list of candidate
+        // modifications); `locy_command_trailing_clauses` covers the refusal.
+        let program = parse_locy("ABDUCE NOT reachable WHERE a.name = 'Alice'").unwrap();
         assert_eq!(program.statements.len(), 1);
         if let locy_ast::LocyStatement::AbduceQuery(aq) = &program.statements[0] {
             assert!(aq.negated);
             assert_eq!(aq.rule_name.parts, vec!["reachable"]);
-            assert!(aq.return_clause.is_some());
+            assert!(aq.where_expr.is_some());
         } else {
             panic!("Expected AbduceQuery, got: {:?}", program.statements[0]);
         }
@@ -763,7 +765,7 @@ mod locy_tests {
         let program = parse_locy("ABDUCE reachable WHERE a.name = 'Bob'").unwrap();
         if let locy_ast::LocyStatement::AbduceQuery(aq) = &program.statements[0] {
             assert!(!aq.negated);
-            assert!(aq.return_clause.is_none());
+            assert!(aq.where_expr.is_some());
         } else {
             panic!("Expected AbduceQuery");
         }
@@ -779,7 +781,7 @@ mod locy_tests {
         assert_eq!(program.statements.len(), 1);
         if let locy_ast::LocyStatement::ExplainRule(eq) = &program.statements[0] {
             assert_eq!(eq.rule_name.parts, vec!["reachable"]);
-            assert!(eq.return_clause.is_none());
+            assert!(eq.where_expr.is_some());
         } else {
             panic!("Expected ExplainRule, got: {:?}", program.statements[0]);
         }

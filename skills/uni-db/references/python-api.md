@@ -519,7 +519,6 @@ class LocyConfig:
         exact_probability: bool | None = None,
         max_bdd_variables: int | None = None,
         top_k_proofs: int | None = None,
-        top_k_proofs_training: int | None = None,
         goal_directed: str | None = None,        # "auto" | "off" | "on" | "shadow"
         semiring: str | dict[str, int] | None = None,  # e.g. {"top_k_proofs": 8}
         neural_predicates_preview: bool | None = None,

@@ -87,7 +87,6 @@ pub async fn evaluate_abduce_with(
     let explain_query = uni_cypher::locy_ast::ExplainRule {
         rule_name: query.rule_name.clone(),
         where_expr: query.where_expr.clone(),
-        return_clause: None,
     };
     // Without provenance, so the tree is built from the published facts with
     // its children (Mode B). Recorded provenance (Mode A) has no children, and

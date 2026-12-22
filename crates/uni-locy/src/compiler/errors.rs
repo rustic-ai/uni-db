@@ -356,6 +356,45 @@ pub enum LocyCompileError {
     )]
     CalibratePreviewDisabled { model_name: String },
 
+    /// `CALIBRATE ... METHOD <method>` names a method the statement cannot fit.
+    #[error(
+        "CALIBRATE {model_name} METHOD {method} cannot be fitted: {reason}. Use a binary \
+         method (platt_scaling, isotonic_regression, temperature_scaling, beta_calibration, \
+         conformal), or fit multi-class calibration from Rust with \
+         uni_locy::calibration::DirichletFitter"
+    )]
+    CalibrateMethodUnsupported {
+        model_name: String,
+        method: String,
+        reason: String,
+    },
+
+    /// `CREATE MODEL ... CALIBRATION <method>` names a method no registered
+    /// classifier can carry.
+    #[error(
+        "model '{model}' declares CALIBRATION {method}, which cannot be applied: {reason}. Use \
+         a binary method (platt_scaling, isotonic_regression, temperature_scaling, \
+         beta_calibration, conformal) or CALIBRATION none"
+    )]
+    ModelCalibrationUnsupported {
+        model: String,
+        method: String,
+        reason: String,
+    },
+
+    /// `CREATE MODEL ... OUTPUT <type>` names an output the classifier
+    /// contract cannot produce.
+    #[error(
+        "model '{model}' declares OUTPUT {declared} {output}, but a classifier returns one \
+         number per row, so {declared} cannot be honoured. Use OUTPUT PROB for a probability \
+         or OUTPUT SCORE for any other number"
+    )]
+    ModelOutputTypeUnsupported {
+        model: String,
+        declared: String,
+        output: String,
+    },
+
     // ─── Phase C C3: VALIDATE statement ─────────────────────────────────
     #[error(
         "VALIDATE references unknown rule '{name}'; declare it with \

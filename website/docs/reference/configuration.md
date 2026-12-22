@@ -481,7 +481,6 @@ pub struct LocyConfig {
 
     /// Override top_k_proofs during training. None uses top_k_proofs
     /// for both training and inference (default: None)
-    pub top_k_proofs_training: Option<usize>,
 
     /// When true, BEST BY applies secondary sort for deterministic
     /// tie-breaking (default: true)
@@ -540,7 +539,6 @@ pub struct LocyConfig {
 | `exact_probability` | bool | false | Use BDD-based exact probability for shared-dependency groups |
 | `max_bdd_variables` | count | 1,000 | Maximum BDD variables per aggregation group |
 | `top_k_proofs` | count | 0 (unlimited) | Retain at most k proofs per derived fact (0 = all) |
-| `top_k_proofs_training` | count | None | Override `top_k_proofs` during training |
 | `deterministic_best_by` | bool | true | Deterministic tie-breaking for BEST BY |
 | `params` | map | empty | Named parameters bound to `$name` references |
 | `semiring` | enum | `AddMultProb` | Probability semiring (`AddMultProb`, `MaxMinProb`, `BddExact`, `TopKProofs { k }`) |

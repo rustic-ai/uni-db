@@ -359,6 +359,8 @@ pub struct CalibrationResult {
 #[derive(Debug, Clone)]
 pub struct NeuralProvenance {
     pub model_name: String,
+    /// The model's `CREATE MODEL ... VERSION 'string'`, if declared.
+    pub model_version: Option<String>,
     pub raw_probability: f64,
     pub calibrated_probability: Option<f64>,
     pub confidence_band: Option<ConfidenceBand>,

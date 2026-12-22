@@ -111,10 +111,6 @@ pub struct LocyConfig {
     /// proofs per derived fact, ranked by proof probability. When 0 (default),
     /// all proofs are retained (unlimited mode).
     pub top_k_proofs: usize,
-    /// Override `top_k_proofs` during training. When `Some(k)`, training
-    /// evaluation uses this value instead of `top_k_proofs`. When `None`,
-    /// `top_k_proofs` is used for both training and inference.
-    pub top_k_proofs_training: Option<usize>,
     /// Active probability semiring (rollout decision D-7). Defaults to
     /// [`SemiringKind::AddMultProb`] which matches the Phase 1/2 noisy-OR
     /// and product behavior byte-for-byte. Opting into
@@ -303,7 +299,6 @@ impl Default for LocyConfig {
             exact_probability: false,
             max_bdd_variables: 1000,
             top_k_proofs: 0,
-            top_k_proofs_training: None,
             semiring: SemiringKind::AddMultProb,
             // Phase C gate-closure: neural stack is GA; default flag
             // flipped from false to true. Set to false for explicit

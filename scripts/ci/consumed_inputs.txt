@@ -23,12 +23,12 @@ destructure crates/uni-query/src/query/executor/write.rs execute_drop_constraint
 destructure crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition -- every edge-type property modifier (NOT NULL, UNIQUE, description) must reach the draft
 ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.data_type -- consumed by `prevalidate_property_definitions` into `types` before the draft closure
 ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.default -- consumed by `evaluate_property_defaults` into `defaults` before the draft closure
+destructure crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- the compiler is the only consumer of the EXPLAIN RULE node: every field must reach the compiled command
+destructure crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- the compiler is the only consumer of the ABDUCE node: every field must reach the compiled command
 
 pending crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- W7: `schema_file` is never read; W7 implements it and destructures the builder
 pending crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- W7: `options` (index type) and `where_clause` (partial index) are dropped; W7 implements `type` and refuses WHERE
 pending crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- W7: options are read with raw `.get`, unknown keys and values fall back; W7 moves them to OptionMap
-pending crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- W2: `return_clause` is never read; W2 refuses it and removes the field
-pending crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- W2: `return_clause` is never read; W2 refuses it and removes the field
 pending bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- W7: sync Python explain drops params and config
 pending bindings/uni-db/src/builders.rs SessionLocyBuilder::explain SessionLocyBuilder -- W7: sync Python Locy explain drops params and config
 pending bindings/uni-db/src/async_api.rs AsyncSessionQueryBuilder::explain AsyncSessionQueryBuilder -- W7: async Python explain drops params and config
@@ -62,7 +62,6 @@ live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-em
 live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
 live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status
 
-dead LocyConfig.top_k_proofs_training -- removed or wired by workstream W2: there is no training mode; deprecate, refuse Some(_), remove
 dead ServerConfig.allowed_origins -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
 dead ServerConfig.api_key -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
 dead ServerConfig.require_auth_for_metrics -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it

@@ -413,3 +413,134 @@ CREATE MODEL risk_scorer AS
 
     assert all(r["n"] is not None for r in calibrate_calls), calibrate_calls
     assert sorted(r["n"] for r in calibrate_calls) == sorted(r["n"] for r in rule_calls)
+
+
+# ---------------------------------------------------------------------------
+# CALIBRATION is a contract: the registered classifier must carry the
+# declared calibrator
+# ---------------------------------------------------------------------------
+
+
+CALIBRATED_RISK_PROGRAM = """
+CREATE MODEL risk_scorer AS
+  INPUT (n)
+  FEATURES n.score
+  OUTPUT PROB risk
+  USING xervo('classify/risk-v1')
+  CALIBRATION platt_scaling
+
+CREATE RULE risky AS
+  MATCH (n:Asset)
+  YIELD KEY n, risk_scorer(n.score) AS risk
+
+EXPLAIN RULE risky
+"""
+
+CALIBRATE_PROGRAM = """
+CREATE MODEL risk_scorer AS
+  INPUT (n)
+  FEATURES n.score
+  OUTPUT PROB risk
+  USING xervo('classify/risk-v1')
+
+CALIBRATE risk_scorer
+  ON MATCH (n:Asset)
+  TARGET n.bad
+  METHOD platt_scaling
+  HOLDOUT 0.4
+"""
+
+
+def _echo_score(inputs: list[dict[str, Any]]) -> list[float]:
+    return [max(0.0, min(1.0, float(r["n"]))) for r in inputs]
+
+
+def _fit_platt(session) -> Any:
+    tx = session.tx()
+    tx.execute("MATCH (n:Asset) SET n.bad = n.score > 0.5")
+    tx.commit()
+    config = uni_db.LocyConfig()
+    config.register_classifier("risk_scorer", _echo_score)
+    result = session.locy_with(CALIBRATE_PROGRAM).with_config(config).run()
+    (record,) = [
+        c
+        for c in result.command_results
+        if isinstance(c, dict) and c.get("type") == "calibrate"
+    ]
+    return record["calibrator"]
+
+
+def test_declared_calibration_without_calibrator_raises():
+    """A declared CALIBRATION with a bare classifier refuses to evaluate,
+    with a typed exception that says how to fit and register one."""
+    db = _populated_asset_db()
+    config = uni_db.LocyConfig()
+    config.register_classifier("risk_scorer", _echo_score)
+    with pytest.raises(uni_db.UniModelCalibrationNotRegisteredError) as exc_info:
+        db.session().locy_with(CALIBRATED_RISK_PROGRAM).with_config(config).run()
+    err = exc_info.value
+    assert isinstance(err, uni_db.UniQueryError)
+    assert err.model == "risk_scorer"
+    assert err.declared == "platt_scaling"
+    assert err.registered == "a classifier with no calibrator"
+    msg = str(err)
+    assert "CALIBRATE risk_scorer" in msg
+    assert "calibrator=" in msg
+
+
+def test_register_classifier_with_calibrator_feeds_prob():
+    """CALIBRATE fits a calibrator; registering the classifier with it makes
+    the PROB column carry calibrated values, and EXPLAIN shows both."""
+    db = _populated_asset_db()
+    session = db.session()
+    calibrator = _fit_platt(session)
+
+    config = uni_db.LocyConfig()
+    config.register_classifier("risk_scorer", _echo_score, calibrator=calibrator)
+    result = session.locy_with(CALIBRATED_RISK_PROGRAM).with_config(config).run()
+
+    rows = result.derived["risky"]
+    assert len(rows) == 5
+    risks = sorted(r["risk"] for r in rows)
+    expected = sorted(calibrator.apply(s) for s in [0.1, 0.4, 0.7, 0.9, 0.2])
+    assert risks == pytest.approx(expected)
+
+    explain = next(c for c in result.command_results if hasattr(c, "tree"))
+    calls = [
+        call for child in explain.tree["children"] for call in child["neural_calls"]
+    ]
+    assert calls, "EXPLAIN carried no neural calls"
+    for call in calls:
+        assert call["calibrated_probability"] == pytest.approx(
+            calibrator.apply(call["raw_probability"])
+        )
+
+
+def test_classifier_registry_dict_accepts_callable_calibrator_pair():
+    """The dict form takes (callable, Calibrator) pairs like the method."""
+    db = _populated_asset_db()
+    session = db.session()
+    calibrator = _fit_platt(session)
+    result = (
+        session.locy_with(CALIBRATED_RISK_PROGRAM)
+        .with_config(
+            {"classifier_registry": {"risk_scorer": (_echo_score, calibrator)}}
+        )
+        .run()
+    )
+    risks = sorted(r["risk"] for r in result.derived["risky"])
+    expected = sorted(calibrator.apply(s) for s in [0.1, 0.4, 0.7, 0.9, 0.2])
+    assert risks == pytest.approx(expected)
+
+
+def test_register_classifier_rejects_non_calibrator():
+    config = uni_db.LocyConfig()
+    with pytest.raises(TypeError, match="Calibrator"):
+        config.register_classifier("risk_scorer", _echo_score, calibrator=0.5)
+
+
+def test_top_k_proofs_training_is_gone():
+    """There is no training mode, so the option that configured it is gone."""
+    with pytest.raises(TypeError):
+        uni_db.LocyConfig(top_k_proofs_training=3)
+    assert not hasattr(uni_db.LocyConfig(), "top_k_proofs_training")

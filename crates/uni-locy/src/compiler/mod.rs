@@ -449,30 +449,42 @@ fn extract_commands(
                 }));
             }
             LocyStatement::ExplainRule(eq) => {
-                validate_rule(&eq.rule_name.to_string())?;
-                let resolved = modules::resolve_rule_name(module_ctx, &eq.rule_name.to_string());
+                // Destructured in full, so a field added to the AST is a
+                // compile error here until it is read (or refused).
+                let ExplainRule {
+                    rule_name,
+                    where_expr,
+                } = eq;
+                validate_rule(&rule_name.to_string())?;
+                let resolved = modules::resolve_rule_name(module_ctx, &rule_name.to_string());
                 if let Some(rule) = rule_catalog.get(&resolved) {
                     check_command_where(
                         &resolved,
                         rule,
-                        eq.where_expr.as_ref(),
+                        where_expr.as_ref(),
                         "EXPLAIN RULE WHERE",
                     )?;
                 }
                 commands.push(CompiledCommand::ExplainRule(ExplainRule {
                     rule_name: qualified_name(&resolved),
-                    ..eq.clone()
+                    where_expr: where_expr.clone(),
                 }));
             }
             LocyStatement::AbduceQuery(aq) => {
-                validate_rule(&aq.rule_name.to_string())?;
-                let resolved = modules::resolve_rule_name(module_ctx, &aq.rule_name.to_string());
+                let AbduceQuery {
+                    negated,
+                    rule_name,
+                    where_expr,
+                } = aq;
+                validate_rule(&rule_name.to_string())?;
+                let resolved = modules::resolve_rule_name(module_ctx, &rule_name.to_string());
                 if let Some(rule) = rule_catalog.get(&resolved) {
-                    check_command_where(&resolved, rule, aq.where_expr.as_ref(), "ABDUCE WHERE")?;
+                    check_command_where(&resolved, rule, where_expr.as_ref(), "ABDUCE WHERE")?;
                 }
                 commands.push(CompiledCommand::Abduce(AbduceQuery {
+                    negated: *negated,
                     rule_name: qualified_name(&resolved),
-                    ..aq.clone()
+                    where_expr: where_expr.clone(),
                 }));
             }
             LocyStatement::DeriveCommand(dc) => {
@@ -636,6 +648,13 @@ fn compile_calibrate(
             model_name: name,
             inputs: model.inputs.len(),
             features: model.features.len(),
+        });
+    }
+    if let method @ uni_cypher::locy_ast::CalibrationMethod::Dirichlet = cc.method {
+        return Err(LocyCompileError::CalibrateMethodUnsupported {
+            model_name: name,
+            method: method.to_string(),
+            reason: models::DIRICHLET_REASON.to_string(),
         });
     }
     let holdout = cc.holdout.unwrap_or(0.2);

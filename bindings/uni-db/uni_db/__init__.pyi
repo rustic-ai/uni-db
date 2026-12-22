@@ -120,6 +120,19 @@ class UniQueryError(UniError):
 
     ...
 
+class UniModelCalibrationNotRegisteredError(UniQueryError):
+    """A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
+    classifier registered under its name carries no calibrator of that
+    method (or none is registered). Raised before any rule is evaluated.
+
+    Fit one with ``CALIBRATE`` and register the classifier with
+    ``LocyConfig.register_classifier(name, fn, calibrator=...)``.
+    """
+
+    model: str
+    declared: str
+    registered: str
+
 class UniParameterMissingError(UniQueryError):
     """A query refers to a ``$parameter`` the call did not supply.
 
@@ -2230,7 +2243,6 @@ class LocyConfig:
         exact_probability: bool | None = None,
         max_bdd_variables: int | None = None,
         top_k_proofs: int | None = None,
-        top_k_proofs_training: int | None = None,
         # "auto" (the default) | "off" | "on" | "shadow", matched
         # case-insensitively; anything else raises ValueError.
         goal_directed: str | None = None,
@@ -2269,8 +2281,6 @@ class LocyConfig:
     @property
     def top_k_proofs(self) -> int: ...
     @property
-    def top_k_proofs_training(self) -> int | None: ...
-    @property
     def goal_directed(self) -> Literal["auto", "off", "on", "shadow"]: ...
     @property
     def returned_rules(self) -> Literal["all", "none"] | list[str]: ...
@@ -2279,7 +2289,15 @@ class LocyConfig:
     # Parameter is named `callable` at runtime (src/classifier.rs). It shadows
     # the builtin, which is presumably why the stub renamed it -- but the stub
     # does not get a vote: `register_classifier(classifier=...)` is a TypeError.
-    def register_classifier(self, alias: str, callable: Callable[..., Any]) -> None:
+    # `calibrator` (a CALIBRATE result's "calibrator") wraps the callable so
+    # the model serves calibrated probabilities; a model declaring
+    # `CALIBRATION <method>` requires one of that method.
+    def register_classifier(
+        self,
+        alias: str,
+        callable: Callable[..., Any],
+        calibrator: Calibrator | None = None,
+    ) -> None:
         ...
 
         # =============================================================================

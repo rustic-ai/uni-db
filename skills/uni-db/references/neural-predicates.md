@@ -29,9 +29,12 @@ CREATE MODEL model_name AS
   [VERSION 'string']
 ```
 
-`@independent` suppresses the `SharedNeuralInputArgument` / `SharedNeuralFeatureValue` warnings when every model involved carries it. Other `@identifier` annotations parse and are ignored. Several `INPUT` bindings are comma-separated, each in its own parentheses: `INPUT (s:Supplier), (p:Part)`; the call site then passes one argument per binding, in order.
+`@independent` suppresses the `SharedNeuralInputArgument` / `SharedNeuralFeatureValue` warnings when every model involved carries it. Any other `@identifier` annotation is a parse error. Several `INPUT` bindings are comma-separated, each in its own parentheses: `INPUT (s:Supplier), (p:Part)`; the call site then passes one argument per binding, in order.
 
-`output_type` ∈ `PROB | SCORE | LABEL | VECTOR`. `method` ∈ `platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | conformal | conformal(alpha) | dirichlet | none`.
+`output_type` ∈ `PROB | SCORE` (`LABEL` / `VECTOR` parse but are a compile error, `ModelOutputTypeUnsupported`: a classifier returns one number per row). `method` ∈ `platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | conformal | conformal(alpha) | none` (`dirichlet` is a compile error: multi-class).
+
+- **`CALIBRATION <method>` is enforced, not applied.** It asserts the classifier registered under the model's name carries a fitted calibrator of that method (same alpha for `conformal(alpha)`). Before any rule runs, every model a rule invokes that declares a method other than `none` is checked; otherwise evaluation fails with `ModelCalibrationNotRegistered` (Python `UniModelCalibrationNotRegisteredError`, a `UniQueryError`, attributes `model` / `declared` / `registered`). Fit with `CALIBRATE`, then register the wrapped classifier (section 7). `CALIBRATION none` or omitted = raw outputs; both raise an `UncalibratedNeuralPredicate` compile warning (the explicit `none` keeps the choice visible).
+- **`VERSION 'string'`** surfaces as `model_version` on EXPLAIN's `NeuralProvenance`.
 
 **Important** — the **classifier-registry key is `model_name`** (the `CREATE MODEL <name>`), NOT the `USING xervo('alias')` string. The xervo alias is a provider hint surfaced to EXPLAIN; registry lookup happens by model name.
 
@@ -94,6 +97,11 @@ config.register_classifier("model_name", my_scorer)
 session.locy_with(program).with_config(
     {"classifier_registry": {"model_name": my_scorer}}
 ).run()
+
+# With a fitted calibrator (from a CALIBRATE result's "calibrator"); required when
+# the model declares CALIBRATION <method>:
+config.register_classifier("model_name", my_scorer, calibrator=fit["calibrator"])
+# Dict form: {"classifier_registry": {"model_name": (my_scorer, fit["calibrator"])}}
 ```
 
 Callable contract:
@@ -144,7 +152,9 @@ CALIBRATE model_name ON MATCH pattern [WHERE expr] TARGET expr METHOD method [HO
 CALIBRATE scorer ON MATCH (s:Sample) TARGET s.label METHOD platt_scaling HOLDOUT 0.25
 ```
 
-`method` takes the same names as `CALIBRATION` in `CREATE MODEL`. `HOLDOUT` is the fraction held out (default 0.2).
+`method` takes the same names as `CALIBRATION` in `CREATE MODEL` (`dirichlet` is a compile error). `HOLDOUT` is the fraction held out (default 0.2).
+
+`CALIBRATE` fits and reports; it does **not** change later outputs. To serve calibrated probabilities, register the classifier wrapped with the returned calibrator for the next evaluation: Python `config.register_classifier(name, fn, calibrator=fit["calibrator"])`; Rust `CalibratedClassifier::new(name, base, result.calibrator)` inserted into `classifier_registry`. Over an already-wrapped classifier, CALIBRATE fits on the base classifier's raw outputs (`raw_brier` / `raw_ece` describe those). Run the fitting program without a `CALIBRATION <method>` declaration (or with `CALIBRATION none`): a declared method requires the calibrator to be registered already.
 
 The classifier receives the same inputs as at a call site: the model's `FEATURES` expressions supply its `INPUT` values by position, so `INPUT (s) FEATURES s.score` passes `{"s": <s.score>}`, exactly as `scorer(s.score)` does in a rule. A model without `FEATURES` passes the `INPUT` variables themselves (a node arrives as its vid, as `scorer(s)` passes it). A FEATURES count that differs from the INPUT count is a compile error (`CalibrateFeatureArity`), and a feature that is null on every collected row is a runtime error. `TARGET` reads booleans, numbers (non-zero is positive) and strings (`'false'`, `'0'` and the empty string are negative).
 
@@ -194,11 +204,12 @@ Derivation nodes that crossed a classifier carry a `NeuralProvenance` record:
 | Field | Notes |
 |---|---|
 | `model_name` | |
-| `raw_probability` | The classifier's direct output |
+| `model_version` | From `VERSION 'string'`; `None` if not set |
+| `raw_probability` | The base classifier's output, before any calibrator |
 | `calibrated_probability` | Post-calibration; `None` if no calibrator other than identity |
 | `confidence_band` | Optional `ConfidenceBand { lower, upper, source }` |
 
-`ConfidenceBand.source` is a `ConfidenceSource`: `Conformal { alpha }`, `EnsembleVariance { n_estimators }` or `Credal { lower_prior, upper_prior }`. In Python each derivation dict has a `neural_calls` list of dicts with these keys; `confidence_band` is `None` or `{"lower", "upper", "source": "conformal" | "ensemble_variance" | "credal", "source_params": {...}}`.
+`ConfidenceBand.source` is a `ConfidenceSource`: `Conformal { alpha }`, `EnsembleVariance { n_estimators }` or `Credal { lower_prior, upper_prior }`. In Python each derivation dict has a `neural_calls` list of dicts with these keys (`model_version` included); `confidence_band` is `None` or `{"lower", "upper", "source": "conformal" | "ensemble_variance" | "credal", "source_params": {...}}`.
 
 ## 10. Semiring Choice
 

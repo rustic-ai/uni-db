@@ -1092,7 +1092,7 @@ When a referenced fact is consumed by **different KEY groups** of one rule, per-
 
 **`TopKProofs { k }` semiring.** Each fact of an MNOR/MPROD rule is evaluated over its proofs as in §12.5, with each MNOR fact restricted to its `k` most probable rows (by row PROB value; ties by row order). The facts a kept row references keep all their rows. With `k` at least a fact's row count the value is the possible-worlds probability, shared events counted once; with fewer, it is the probability of the kept proofs, a lower bound. A fact with at most `k` rows and no shared event keeps its default value, which is already exact. On the `A … D` graph of §12.5, `TopKProofs(8)` gives `reach(A, D) = 0.264`, and `TopKProofs(1)` keeps `A → C, reach(C, D)` (0.18 against 0.12): `0.3 · 0.6 = 0.18`. A referenced fact of a rule without a PROB column is certain and contributes no event. The shared-proof warning is not raised under `TopKProofs`, which corrects the facts it names.
 
-**`top_k_proofs` (annotation retention).** `top_k_proofs` bounds the number of provenance annotations retained per derivation for EXPLAIN. When `top_k_proofs > 0`, only the k highest-probability annotations are kept (Scallop, Huang et al. 2021). `top_k_proofs_training` optionally overrides this during training mode.
+**`top_k_proofs` (annotation retention).** `top_k_proofs` bounds the number of provenance annotations retained per derivation for EXPLAIN. When `top_k_proofs > 0`, only the k highest-probability annotations are kept (Scallop, Huang et al. 2021).
 
 ```mermaid
 graph TD
@@ -1239,8 +1239,12 @@ THEN {
 ## 13.5 ABDUCE (Abductive Reasoning)
 
 ```
-ABDUCE [NOT] rule_name [WHERE expr] [RETURN items [ORDER BY ...] [LIMIT n]]
+ABDUCE [NOT] rule_name [WHERE expr]
 ```
+
+ABDUCE takes no `RETURN` clause: its result is the list of candidate modifications, not rows. A
+`RETURN` is refused at parse time; narrow the goal with `WHERE` and cap the list with
+`max_abduce_results`.
 
 Asks: "What graph modifications would make this rule hold (or stop holding)?"
 
@@ -1254,10 +1258,9 @@ Each candidate is a **single** modification, validated on its own; the search ne
 ```
 -- "What edges would we need to remove to disconnect A from C?"
 ABDUCE NOT reachable WHERE a.name = 'A' AND b.name = 'C'
-RETURN modifications
 
 -- "What would need to be true for this account to be flagged?"
-ABDUCE flagged WHERE account.id = 'ACC-999' RETURN assumptions
+ABDUCE flagged WHERE account.id = 'ACC-999'
 ```
 
 Returns `CommandResult::Abduce(AbductionResult)` containing `Vec<ValidatedModification>`.
@@ -1270,8 +1273,11 @@ Returns `CommandResult::Abduce(AbductionResult)` containing `Vec<ValidatedModifi
 ## 13.6 EXPLAIN RULE (Proof Traces)
 
 ```
-EXPLAIN RULE rule_name [WHERE expr] [RETURN items [ORDER BY ...] [LIMIT n]]
+EXPLAIN RULE rule_name [WHERE expr]
 ```
+
+EXPLAIN RULE takes no `RETURN` clause: its result is a derivation tree, not rows. A `RETURN` is
+refused at parse time; narrow the tree with `WHERE` (and `top_k_proofs`).
 
 Returns the **derivation tree** showing which clauses and base facts produced a result.
 
@@ -1289,7 +1295,6 @@ fact.
 
 ```
 EXPLAIN RULE reachable WHERE a.name = 'A' AND b.name = 'C'
-RETURN derivation
 ```
 
 Returns `CommandResult::Explain(DerivationNode)`.
@@ -1821,7 +1826,6 @@ LocyExplainOutput {
 | `exact_probability` | `bool` | `false` | Use BDD-based exact inference for shared-proof groups |
 | `max_bdd_variables` | `usize` | `1000` | Per-group BDD variable cap before fallback to independence |
 | `top_k_proofs` | `usize` | `0` | Retain at most k proofs per fact (0 = unlimited) |
-| `top_k_proofs_training` | `Option<usize>` | `None` | Override top_k_proofs during training |
 | `params` | `HashMap<String, Value>` | `{}` | Parameter bindings for `$name` references |
 
 ## 17.2 Setting Configuration
@@ -2136,7 +2140,6 @@ THEN {
 
 -- What edges must we remove to disconnect WebApp from DB?
 ABDUCE NOT reachable WHERE a.name = 'WebApp' AND b.name = 'DB'
-RETURN modifications
 ```
 
 ## 20.6 Graph Materialization (DERIVE + NEW Nodes)
@@ -2294,8 +2297,8 @@ locy_query = SOI ~ module_declaration? ~ use_declaration* ~ locy_union_query ~ E
 | `goal_query` | `QUERY rule [WHERE expr] [RETURN ...]` |
 | `derive_command` | `DERIVE rule [WHERE expr]` |
 | `assume_block` | `ASSUME { mutations } THEN { body }` |
-| `abduce_query` | `ABDUCE [NOT] rule [WHERE expr] [RETURN ...]` |
-| `explain_rule_query` | `EXPLAIN RULE rule [WHERE expr] [RETURN ...]` |
+| `abduce_query` | `ABDUCE [NOT] rule [WHERE expr]` (a trailing `RETURN` is refused) |
+| `explain_rule_query` | `EXPLAIN RULE rule [WHERE expr]` (a trailing `RETURN` is refused) |
 
 ### Reserved Keywords
 
@@ -2441,7 +2444,7 @@ struct ExplainRule { rule_name: QualifiedName, where_expr: Option<Expr>, return_
 
 ## Appendix D: TCK Coverage Map
 
-**76 feature files, 574 scenarios** covering all Locy features.
+**76 feature files, 579 scenarios** covering all Locy features.
 
 ### Core Evaluation
 

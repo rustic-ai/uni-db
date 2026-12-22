@@ -237,18 +237,13 @@ fn fit_method(
             Ok(Arc::new(IdentityCalibrator) as Arc<dyn uni_locy::Calibrator>)
         }
         CalibrationMethod::Dirichlet => {
-            // Phase D D-C1d surface: the grammar accepts the keyword,
-            // but the binary CALIBRATE pipeline can't drive a
-            // multi-class fit — the trait expects `labels: &[bool]`
-            // and `preds: &[f64]`, whereas Dirichlet needs
-            // `labels: &[u32]` + `preds: &[Vec<f64>]`. Pending a
-            // surface form for multi-class CALIBRATE, callers should
-            // instantiate `DirichletFitter` directly via the Rust
-            // library API.
+            // The compiler refuses `METHOD dirichlet` (`CalibrateMethodUnsupported`)
+            // before the classifier scores a row. Reached only by a
+            // hand-built `CompiledCalibrate`.
             Err(uni_locy::calibration::CalibrationError::NumericIssue(
                 "Dirichlet is multi-class; the binary CALIBRATE statement \
                  cannot fit it. Use `uni_locy::calibration::DirichletFitter` \
-                 directly until the multi-class CALIBRATE surface form ships.",
+                 directly.",
             ))
         }
     };
@@ -327,15 +322,21 @@ pub async fn run_calibrate(
             });
         }
     }
-    // Classify everything once — same primitive Slice 3 uses for rule-body invocation.
-    let predictions =
-        classifier
-            .classify(&inputs)
-            .await
-            .map_err(|e| CalibrateRuntimeError::FitFailure {
-                model_name: cmd.model_name.clone(),
-                message: e.to_string(),
-            })?;
+    // Classify everything once, on the base classifier's raw outputs: a
+    // classifier already wrapped in a calibrator would otherwise be fitted
+    // on its calibrated outputs, stacking the new calibrator on the old one
+    // and reporting calibrated values as `raw_*`. For a bare classifier
+    // `raw_and_calibrated(..).0` equals `classify`.
+    let predictions: Vec<f64> = classifier
+        .raw_and_calibrated(&inputs)
+        .await
+        .map_err(|e| CalibrateRuntimeError::FitFailure {
+            model_name: cmd.model_name.clone(),
+            message: e.to_string(),
+        })?
+        .into_iter()
+        .map(|(raw, _calibrated)| raw)
+        .collect();
     if predictions.len() != labels.len() {
         return Err(CalibrateRuntimeError::FitFailure {
             model_name: cmd.model_name.clone(),

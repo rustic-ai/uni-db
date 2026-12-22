@@ -319,7 +319,7 @@ Instead of asking *why is `db` flagged?*, ask *what's the smallest change that w
 
 ```python
 program = RULES + r'''
-ABDUCE NOT non_compliant WHERE s.name = 'db' RETURN s
+ABDUCE NOT non_compliant WHERE s.name = 'db'
 '''
 
 out = session.locy(program)
@@ -369,7 +369,7 @@ The engine searches backward from the goal (`NOT non_compliant`) and returns the
     '''
 
     program = RULES + r'''
-    ABDUCE NOT non_compliant WHERE s.name = 'db' RETURN s
+    ABDUCE NOT non_compliant WHERE s.name = 'db'
     '''
 
     out = session.locy(program)

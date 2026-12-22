@@ -95,7 +95,7 @@ ASSUME { <cypher mutations> } THEN { <locy/cypher body> }
 
 <!-- doc-check: skip reason="grammar notation, not a query" -->
 ```locy
-ABDUCE [NOT] name [WHERE ...] [RETURN ...]
+ABDUCE [NOT] name [WHERE ...]
 ```
 
 ## Neural Predicates
@@ -106,9 +106,9 @@ CREATE MODEL name AS
   INPUT (binding [: Label])
   [FEATURES feature_expr (, feature_expr)*]
   [FEATURES (subject, column) FROM source_rule]
-  OUTPUT (PROB | SCORE | LABEL | VECTOR) result_name
+  OUTPUT (PROB | SCORE) result_name
   USING xervo('provider_alias' [, embedder = 'embed_alias'])
-  [CALIBRATION (platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | dirichlet | conformal | conformal(alpha) | none)]
+  [CALIBRATION (platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | conformal | conformal(alpha) | none)]
   [VERSION 'string']
 
 CALIBRATE model_name ON MATCH pattern [WHERE expr] TARGET expr METHOD calibration_method [HOLDOUT fraction]

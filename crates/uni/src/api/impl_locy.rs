@@ -981,6 +981,13 @@ impl<'a> LocyEngine<'a> {
         refuse_undeferrable_procedures(&compiled.commands, self.collect_derive, false, |name| {
             self.registered_procedure_mode(name)
         })?;
+        // A declared `CALIBRATION <method>` promises calibrated
+        // probabilities: refuse before anything runs when the registered
+        // classifier does not carry that calibrator. Every evaluation (the
+        // session, transaction, prepared and lazy-derive paths) passes here,
+        // and ASSUME bodies and re-derivations run under this config.
+        uni_locy::check_declared_calibrations(&compiled, &config.classifier_registry)
+            .map_err(calibration_contract_error)?;
         if self.collect_derive
             && self.locy_l0.is_none()
             && let Some(writer) = self.db.writer.as_ref()
@@ -2121,6 +2128,25 @@ fn merge_incomplete(
     }
 }
 
+/// [`LocyError::ModelCalibrationNotRegistered`] as its typed `UniError`.
+fn calibration_contract_error(e: LocyError) -> UniError {
+    match e {
+        LocyError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => UniError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        },
+        other => UniError::Query {
+            message: format!("LocyRuntimeError: {other}"),
+            query: None,
+        },
+    }
+}
+
 /// A failed re-evaluation as the error its command fails with, keeping the
 /// typed cases typed: a cut-short run stays `LocyIncomplete` and a deadline
 /// stays `Timeout`, as the program's own run reports them, instead of
@@ -2128,6 +2154,15 @@ fn merge_incomplete(
 fn uni_error_to_locy(e: UniError) -> LocyError {
     match e {
         UniError::LocyIncomplete { detail } => LocyError::Incomplete { detail },
+        UniError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => LocyError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        },
         UniError::Timeout { timeout_ms } => {
             let limit = Duration::from_millis(timeout_ms);
             LocyError::Timeout {
@@ -4252,6 +4287,7 @@ fn map_runtime_error(e: LocyError, limits: LocyLimits) -> UniError {
         // A re-evaluation cut short: the same report the program's own
         // cut-short run gives.
         LocyError::Incomplete { detail } => UniError::LocyIncomplete { detail },
+        e @ LocyError::ModelCalibrationNotRegistered { .. } => calibration_contract_error(e),
         other => map_native_df_error(other, limits),
     }
 }

@@ -256,8 +256,11 @@ and nested `ASSUME`; each command runs against the hypothetical state. See
 ## Abductive Reasoning
 
 ```locy
-ABDUCE NOT reachable WHERE a.name = 'Alice' RETURN b
+ABDUCE NOT reachable WHERE a.name = 'Alice'
 ```
+
+`ABDUCE` and `EXPLAIN RULE` take no `RETURN` clause: ABDUCE returns the list of
+candidate modifications and EXPLAIN RULE a derivation tree, not rows.
 
 ## Explainability
 

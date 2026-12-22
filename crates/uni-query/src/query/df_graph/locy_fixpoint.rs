@@ -3134,6 +3134,7 @@ async fn collect_neural_calls_for_row(
         {
             out.push(uni_locy::NeuralProvenance {
                 model_name: invocation.model_name.clone(),
+                model_version: invocation.model_version.clone(),
                 raw_probability: record.raw_probability,
                 calibrated_probability: record.calibrated_probability,
                 confidence_band: record.confidence_band,
@@ -3148,27 +3149,33 @@ async fn collect_neural_calls_for_row(
         let Some(classifier) = classifier_registry.get(&invocation.model_name) else {
             continue;
         };
-        let raw = if let Some(v) =
-            classifier_cache.and_then(|c| c.get(&invocation.model_name, input_hash))
-        {
-            v
-        } else {
-            match classifier.classify(std::slice::from_ref(&input)).await {
-                Ok(probs) => {
-                    let v = probs.first().copied().unwrap_or(0.0);
-                    if let Some(c) = classifier_cache {
-                        c.insert(&invocation.model_name, input_hash, v);
-                    }
-                    v
-                }
-                Err(_) => continue,
-            }
+        // Re-invoked through `raw_and_calibrated`, never the memo: the memo
+        // holds only the final (calibrated) value, and the provenance must
+        // report the base classifier's raw output beside it.
+        let Ok(pairs) = classifier
+            .raw_and_calibrated(std::slice::from_ref(&input))
+            .await
+        else {
+            continue;
         };
+        let Some(&(raw, calibrated_probability)) = pairs.first() else {
+            continue;
+        };
+        if let Some(c) = classifier_cache {
+            c.insert(
+                &invocation.model_name,
+                uni_locy::calibrator_fingerprint(classifier.as_ref()),
+                input_hash,
+                calibrated_probability.unwrap_or(raw),
+            );
+        }
         let calibrator = classifier.get_calibrator();
-        let calibrated_probability = calibrator.as_ref().map(|_| raw);
-        let confidence_band = calibrator.as_ref().and_then(|c| c.confidence_band(raw));
+        let confidence_band = calibrator
+            .as_ref()
+            .and_then(|c| c.confidence_band(calibrated_probability.unwrap_or(raw)));
         out.push(uni_locy::NeuralProvenance {
             model_name: invocation.model_name.clone(),
+            model_version: invocation.model_version.clone(),
             raw_probability: raw,
             calibrated_probability,
             confidence_band,
@@ -3953,12 +3960,15 @@ pub(crate) async fn apply_model_invocations(
             // Slice 2: memoization. Split inputs into cache hits and
             // misses; only call `classify` on the misses, then weave
             // the cached values back in by original row index.
+            // Keyed on the calibrator too: a shared cache must not serve
+            // a value computed under another calibrator (or none).
+            let calibrator_key = uni_locy::calibrator_fingerprint(classifier.as_ref());
             let mut probs: Vec<f64> = vec![0.0; n_rows];
             let mut miss_inputs: Vec<ClassifyInput> = Vec::new();
             let mut miss_row_indices: Vec<usize> = Vec::new();
             if let Some(c) = cache {
                 for (row_idx, h) in input_hashes.iter().enumerate() {
-                    match c.get(&invocation.model_name, *h) {
+                    match c.get(&invocation.model_name, calibrator_key, *h) {
                         Some(v) => probs[row_idx] = v,
                         None => {
                             miss_row_indices.push(row_idx);
@@ -4030,6 +4040,7 @@ pub(crate) async fn apply_model_invocations(
                 if let Some(c) = cache {
                     c.insert(
                         &invocation.model_name,
+                        calibrator_key,
                         input_hashes[row_idx],
                         miss_calibrated[i],
                     );

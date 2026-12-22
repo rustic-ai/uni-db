@@ -7431,9 +7431,16 @@ Iterates over the named rule's facts in the current state, applies the WHERE fil
 "What facts would need to be true for this conclusion to hold?"
 
 ```locy
-ABDUCE compromised WHERE target.name = 'ServerA' RETURN assumptions
-ABDUCE NOT safe WHERE node.name = 'Gateway' RETURN required_conditions
+ABDUCE compromised WHERE target.name = 'ServerA'
+ABDUCE NOT safe WHERE node.name = 'Gateway'
 ```
+
+ABDUCE and EXPLAIN RULE take no `RETURN`. The grammar keeps `abduce_return_clause` and
+`explain_rule_return_clause` only so `locy_walker::build_rule_query_header` can recognise a
+trailing `RETURN ...` and refuse it with a `ParseError` naming the remedy; without the rule,
+`locy_statement_block`'s Cypher fallback would read the `RETURN` as a separate Cypher statement
+or fail with an opaque grammar error. `AbduceQuery` and `ExplainRule` have no `return_clause`
+field, since neither result (candidate modifications, a derivation tree) has rows.
 
 Three-phase pipeline: (1) build derivation tree via EXPLAIN, (2) extract candidate modifications (edge removals, property changes, edge additions), (3) validate each candidate by savepoint → mutate → re-evaluate the strata the candidate can affect (the rest reused, see *Incremental re-evaluation* under ASSUME) → check if conclusion holds → rollback. Each candidate is a single modification; the result lists them validated first, then by ascending cost, truncated to `max_abduce_results`.
 
@@ -7444,7 +7451,7 @@ Three-phase pipeline: (1) build derivation tree via EXPLAIN, (2) extract candida
 Show the inference chain:
 
 ```locy
-EXPLAIN RULE risk_score WHERE account.id = 'ACC-001' RETURN derivation
+EXPLAIN RULE risk_score WHERE account.id = 'ACC-001'
 ```
 
 **Proof weights and top-k retention (Wave P1).** Every recorded derivation (`ProvenanceAnnotation`) carries `proof_probability`, its weight: the row's own pre-fold PROB value (the `MNOR`/`MPROD` fold's input column, else the rule's PROB column; `locy_fixpoint::derivation_weight_column`), which is its local weight times every probability it referenced. A leaf, referencing nothing, weighs its own PROB value; a rule without a PROB column falls back to the product of its references' probabilities, each carried on its `ProofTerm::prob` (`RefTerm::prob`), or `None`. Before, the weight came from `ProvenanceStore::base_fact_probs`, keyed by each recorded row's provenance hash under a literal `"PROB"` column and looked up by the support terms' `base_fact_id` (a referenced fact's KEY hash): the keys never matched, so every weight was `None`. Under `top_k_proofs > 0` a derivation is recorded under its *fact* (`locy_explain::top_k_fact_hash`: rule + KEY hash), so the fact's derivations compete; `record_top_k` keeps the `k` heaviest (stable on ties) and replaces a derivation recorded again by a recursive refinement (`ProvenanceAnnotation::derivation`, the per-derivation row hash). It used to key by the derivation's own row hash, so `k = 1` kept every derivation of a fact. `TopKProofAccumulator` groups proofs by fact the same way, with base variables interned per referenced `(rule, fact)`, so `TopKPruningCrossedDependency` is computed on real weights over a fact's competing proofs. `ProvenanceStore::all_entries` returns every retained derivation (one per key outside top-k). The synthetic EXPLAIN root carries no weight. Guards: `locy_proof_probability` (hand-computed 0.9 / 0.4 / 0.3 / 0.7), TCK `monotonic/TopKProofs.feature`.
@@ -7530,7 +7537,6 @@ LocyConfig {
     strict_probability_domain: bool, // Error instead of clamp for values outside [0,1]
     probability_epsilon: f64,       // MPROD log-space threshold (default: 1e-15)
     top_k_proofs: usize,           // Top-k proof filtering (0 = unlimited)
-    top_k_proofs_training: Option<usize>, // Override top_k_proofs during training
     params: HashMap<String, Value>, // Parameters bound to $name references in rules/queries
     exact_probability: bool,        // Enable BDD-based exact evaluation for shared proofs
     max_bdd_variables: usize,       // Per-group BDD variable cap before fallback
@@ -7543,6 +7549,30 @@ LocyConfig {
     returned_rules: ReturnedRules,  // All (default) | Nothing | Only(names): facts the result carries
 }
 ```
+
+### Neural models: the calibration contract
+
+`CREATE MODEL ... CALIBRATION <method>` is checked, not applied. A method name carries no fitted
+parameters, so the declaration asserts that the classifier registered under the model's name is
+served through a fitted calibrator of that method (`NeuralClassifier::get_calibrator`, set by
+`CalibratedClassifier`). `uni_locy::check_declared_calibrations(&CompiledProgram, &ClassifierRegistry)`
+enforces it for every model a compiled rule invokes (the program's strata and every ASSUME
+body's), comparing `Calibrator::method()` with the declared method and, for `conformal(alpha)`,
+the alpha on the calibrator's `confidence_band` source. It runs in
+`LocyEngine::evaluate_compiled_capturing_inner`, before the goal-directed rewrite and the plan
+build: the session, transaction, prepared and lazy-derive paths all pass through it, and ASSUME
+bodies, ABDUCE validation and sequenced re-derivation run under the configuration it checked. It
+fails with
+`LocyError::ModelCalibrationNotRegistered`, mapped to `UniError::ModelCalibrationNotRegistered`
+(Python `UniModelCalibrationNotRegisteredError`). CALIBRATE-only use is exempt: `CALIBRATE` fits on
+the base classifier's raw outputs (`raw_and_calibrated().0`), so it needs no calibrator. `CALIBRATE`
+fits and reports; registering the wrapped classifier for a later evaluation is the caller's step, which
+keeps an evaluation reproducible from its configuration. `dirichlet` is refused at compile time in
+both places (multi-class; the classifier contract is one probability per row), and `OUTPUT LABEL` /
+`OUTPUT VECTOR` likewise (`ModelOutputTypeUnsupported`). `ModelInvocationCache` keys on
+`(model, Calibrator::fingerprint, input hash)`, so a shared cache never serves a value computed under
+another calibrator. `VERSION` is copied to `ModelInvocation::model_version` and onto every
+`NeuralProvenance` EXPLAIN reports.
 
 ### Runtime Diagnostics
 

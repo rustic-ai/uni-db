@@ -130,8 +130,7 @@ Apply a hypothetical mutation inside a transaction savepoint. All rules re-evalu
 
 ```locy
 ABDUCE compliant 
-WHERE system.name = 'ProductionCluster' 
-RETURN required_changes
+WHERE system.name = 'ProductionCluster'
 ```
 
 The system searches backward from a desired conclusion to the minimal set of world modifications that would make it true. The agent doesn't generate candidate plans and hope. The reasoning engine searches for the minimal intervention.
@@ -144,8 +143,7 @@ Every conclusion Uni reaches via Locy has a full derivation tree.
 
 ```locy
 EXPLAIN RULE flagged 
-WHERE account.id = 'ACC-001' 
-RETURN derivation
+WHERE account.id = 'ACC-001'
 ```
 
 "This account was flagged (rule: risk_chain, iteration 3) because it received a transfer from Account X (rule: risk_chain, iteration 2) which was flagged (rule: flagged, base case) because its fraud_score exceeded 0.8."

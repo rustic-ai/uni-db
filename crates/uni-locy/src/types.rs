@@ -122,7 +122,11 @@ pub struct CompiledModel {
     /// `USING xervo('classify/X', embedder='alias')`. When `None`,
     /// `semantic_match` query-text embedding falls back to `"default"`.
     pub embedder_alias: Option<String>,
+    /// `CALIBRATION <method>`: a contract that the registered classifier
+    /// carries a fitted calibrator of this method, checked by
+    /// [`crate::check_declared_calibrations`] before evaluation.
     pub calibration: Option<uni_cypher::locy_ast::CalibrationMethod>,
+    /// `VERSION 'string'`, reported on EXPLAIN's `NeuralProvenance`.
     pub version: Option<String>,
     pub annotations: uni_cypher::locy_ast::ModelAnnotations,
 }
@@ -320,6 +324,9 @@ pub struct ModelInvocation {
     /// `None`, the runtime falls back to alias `"default"` for
     /// `semantic_match` query-text embedding.
     pub embedder_alias: Option<String>,
+    /// The model's `VERSION 'string'`, copied onto every
+    /// [`crate::NeuralProvenance`] EXPLAIN reports for this invocation.
+    pub model_version: Option<String>,
 }
 
 /// A column in a rule's YIELD schema.
@@ -365,7 +372,9 @@ pub enum WarningCode {
     /// The fitted probability flows into the probabilistic stack
     /// (MNOR / MPROD / complement) — without calibration, the
     /// downstream aggregates compound the miscalibration. Run a
-    /// `CALIBRATE` statement to fit a transform, or explicitly mark
+    /// `CALIBRATE` statement to fit a transform, register the classifier
+    /// wrapped with it and declare `CALIBRATION <method>` (enforced by
+    /// [`crate::check_declared_calibrations`] before evaluation), or explicitly mark
     /// the choice with `CALIBRATION none` to acknowledge the risk
     /// (the warning still fires for the explicit-`none` case to keep
     /// the acknowledgement visible — same pattern as Phase A's

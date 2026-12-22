@@ -22,7 +22,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Item)
@@ -62,7 +62,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -92,7 +92,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -118,7 +118,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -143,7 +143,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -184,7 +184,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Item)

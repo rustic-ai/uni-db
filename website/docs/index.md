@@ -94,7 +94,6 @@ WHERE a.name = 'auth-service' AND b.name = 'payment-service'
 ```locy
 ABDUCE NOT reachable
 WHERE a.name = 'auth-service'
-RETURN b
 ```
 
 [Locy Overview](locy/index.md) | [Language Guide](locy/language-guide.md) | [ASSUME / ABDUCE / DERIVE](locy/advanced/derive-assume-abduce.md) | [Use Cases](locy/use-cases.md)

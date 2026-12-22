@@ -1452,8 +1452,10 @@ fn check_model_invocations(
                         "rule '{}' invokes neural model '{}' (PROB output) with no \
                          CALIBRATION; downstream MNOR/MPROD/complement compound any \
                          miscalibration. Run `CALIBRATE {} ON MATCH ... TARGET ... \
-                         METHOD platt_scaling` to fit a transform, or acknowledge the \
-                         risk with `CALIBRATION none` in the model declaration",
+                         METHOD platt_scaling` to fit a transform, register the classifier \
+                         wrapped with the fitted calibrator and declare `CALIBRATION \
+                         platt_scaling`; or acknowledge the risk with `CALIBRATION none` \
+                         in the model declaration",
                         rule_name, model.name, model.name
                     ),
                     rule_name: rule_name.to_string(),
@@ -2070,6 +2072,7 @@ impl<'a> InvocationLifter<'a> {
                     original_feature_exprs,
                     path_context: model.path_context.clone(),
                     embedder_alias: model.embedder_alias.clone(),
+                    model_version: model.version.clone(),
                 });
                 let _ = (distinct, window_spec);
                 Ok(Expr::Variable(synthetic))

@@ -185,6 +185,34 @@ fn register_calibrated_mock_classifier(
     world.classifier_registry.insert(name, arc);
 }
 
+/// Register a `CalibratedClassifier` that wraps a constant mock in a fitted
+/// Platt calibrator `sigmoid(slope * logit(p) + intercept)`. A model that
+/// declares `CALIBRATION platt_scaling` evaluates only with one of these.
+#[given(
+    regex = r#"^a registered Platt-calibrated mock classifier ['"](.+)['"] returning ([0-9]*\.?[0-9]+) with slope (-?[0-9]*\.?[0-9]+) and intercept (-?[0-9]*\.?[0-9]+)$"#
+)]
+fn register_platt_calibrated_mock_classifier(
+    world: &mut LocyWorld,
+    name: String,
+    value: f64,
+    slope: f64,
+    intercept: f64,
+) {
+    use uni_locy::calibration::PlattScaling;
+    use uni_locy::CalibratedClassifier;
+    let base: Arc<dyn NeuralClassifier> = Arc::new(MockClassifier::constant(
+        format!("mock/base-{}", name),
+        value,
+    ));
+    let calibrator: Arc<dyn uni_locy::calibration::Calibrator> = Arc::new(PlattScaling {
+        a: slope,
+        b: intercept,
+    });
+    let wrapped = CalibratedClassifier::new(name.clone(), base, calibrator);
+    let arc: Arc<dyn NeuralClassifier> = Arc::new(wrapped);
+    world.classifier_registry.insert(name, arc);
+}
+
 /// Register the historical Candle API's CPU linear classifier,
 /// `CandleLinearClassifier` with a deterministic single-feature
 /// logistic-regression fixture. Weights are chosen so that an input

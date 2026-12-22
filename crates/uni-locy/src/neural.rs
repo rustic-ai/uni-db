@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use uni_cypher::locy_ast::CalibrationMethod;
 
 /// A feature value passed to a neural classifier. Mirrors the value types
 /// the property graph emits; `Vector` carries embedding inputs.
@@ -267,7 +268,10 @@ impl NeuralClassifier for MockClassifier {
 /// Adapter wrapping a base classifier with a fitted [`crate::calibration::Calibrator`]
 /// (Phase C C2). After running `CALIBRATE`, users construct one of
 /// these and re-register it under the same model name to make
-/// subsequent invocations produce calibrated probabilities.
+/// subsequent invocations produce calibrated probabilities. A model that
+/// declares `CALIBRATION <method>` evaluates only when the classifier
+/// registered under its name is one of these with a calibrator of that
+/// method ([`check_declared_calibrations`]).
 ///
 /// ```ignore
 /// let result = locy_result.command_results().iter().find_map(|(_, r)| match r {
@@ -357,11 +361,11 @@ impl NeuralClassifier for CalibratedClassifier {
 /// accessors so each store only adds its domain-specific surface
 /// (eviction policy, record shape) on top.
 #[derive(Debug)]
-struct KeyedStore<V> {
-    inner: std::sync::RwLock<HashMap<(String, u64), V>>,
+struct KeyedStore<K, V> {
+    inner: std::sync::RwLock<HashMap<K, V>>,
 }
 
-impl<V> Default for KeyedStore<V> {
+impl<K, V> Default for KeyedStore<K, V> {
     fn default() -> Self {
         Self {
             inner: std::sync::RwLock::new(HashMap::new()),
@@ -369,19 +373,16 @@ impl<V> Default for KeyedStore<V> {
     }
 }
 
-impl<V: Clone> KeyedStore<V> {
-    fn get(&self, model: &str, input_hash: u64) -> Option<V> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|g| g.get(&(model.to_string(), input_hash)).cloned())
+impl<K: Eq + std::hash::Hash, V: Clone> KeyedStore<K, V> {
+    fn get(&self, key: &K) -> Option<V> {
+        self.inner.read().ok().and_then(|g| g.get(key).cloned())
     }
 }
 
-impl<V> KeyedStore<V> {
-    fn insert(&self, model: &str, input_hash: u64, value: V) {
+impl<K: Eq + std::hash::Hash, V> KeyedStore<K, V> {
+    fn insert(&self, key: K, value: V) {
         if let Ok(mut g) = self.inner.write() {
-            g.insert((model.to_string(), input_hash), value);
+            g.insert(key, value);
         }
     }
 
@@ -389,12 +390,12 @@ impl<V> KeyedStore<V> {
     /// `max_entries` (`max_entries == 0` disables the bound). The
     /// size check and insert happen under one write lock so the bound
     /// holds even under concurrent inserts.
-    fn insert_bounded(&self, model: &str, input_hash: u64, value: V, max_entries: usize) {
+    fn insert_bounded(&self, key: K, value: V, max_entries: usize) {
         if let Ok(mut g) = self.inner.write() {
             if max_entries > 0 && g.len() >= max_entries {
                 g.clear();
             }
-            g.insert((model.to_string(), input_hash), value);
+            g.insert(key, value);
         }
     }
 
@@ -411,7 +412,7 @@ impl<V> KeyedStore<V> {
 
 #[derive(Debug, Default)]
 pub struct NeuralProvenanceStore {
-    inner: KeyedStore<NeuralProvenanceRecord>,
+    inner: KeyedStore<(String, u64), NeuralProvenanceRecord>,
 }
 
 /// A single stored record. Matches the user-visible
@@ -440,11 +441,11 @@ impl NeuralProvenanceStore {
     }
 
     pub fn record(&self, model: &str, input_hash: u64, record: NeuralProvenanceRecord) {
-        self.inner.insert(model, input_hash, record);
+        self.inner.insert((model.to_string(), input_hash), record);
     }
 
     pub fn get(&self, model: &str, input_hash: u64) -> Option<NeuralProvenanceRecord> {
-        self.inner.get(model, input_hash)
+        self.inner.get(&(model.to_string(), input_hash))
     }
 
     pub fn clear(&self) {
@@ -463,7 +464,11 @@ impl NeuralProvenanceStore {
 /// Memoization cache for neural classifier outputs across a single
 /// query evaluation. Per impl plan §1.4 decision D-4: cache is scoped
 /// per-query (cleared at the start of evaluation); the key is
-/// `(model_name, ClassifyInput::stable_hash)`.
+/// `(model_name, calibrator fingerprint, ClassifyInput::stable_hash)`.
+/// The fingerprint ([`calibrator_fingerprint`]) matters for a cache shared
+/// across evaluations (`LocyConfig::classifier_cache`): a model
+/// re-registered with another calibrator (or none) gets fresh entries
+/// instead of values computed under the old one.
 ///
 /// Eviction policy: a naive "clear-when-full" heuristic — when the
 /// cache reaches `max_entries`, the entire map is dropped. This keeps
@@ -472,7 +477,7 @@ impl NeuralProvenanceStore {
 /// follow-up can swap the inner type without changing the public API.
 #[derive(Debug, Default)]
 pub struct ModelInvocationCache {
-    inner: KeyedStore<f64>,
+    inner: KeyedStore<(String, u64, u64), f64>,
     max_entries: usize,
 }
 
@@ -485,16 +490,25 @@ impl ModelInvocationCache {
     }
 
     /// Lookup. Returns `Some(prob)` on hit, `None` on miss.
-    pub fn get(&self, model: &str, input_hash: u64) -> Option<f64> {
-        self.inner.get(model, input_hash)
+    ///
+    /// `calibrator` is the [`calibrator_fingerprint`] of the classifier the
+    /// value would come from.
+    pub fn get(&self, model: &str, calibrator: u64, input_hash: u64) -> Option<f64> {
+        self.inner.get(&(model.to_string(), calibrator, input_hash))
     }
 
     /// Insert. On overflow (cache size ≥ `max_entries`), drops the
     /// entire cache before inserting — naive but bounded. Callers
     /// should size `max_entries` for the expected working set.
-    pub fn insert(&self, model: &str, input_hash: u64, value: f64) {
-        self.inner
-            .insert_bounded(model, input_hash, value, self.max_entries);
+    ///
+    /// `calibrator` is the [`calibrator_fingerprint`] of the classifier
+    /// that produced `value`.
+    pub fn insert(&self, model: &str, calibrator: u64, input_hash: u64, value: f64) {
+        self.inner.insert_bounded(
+            (model.to_string(), calibrator, input_hash),
+            value,
+            self.max_entries,
+        );
     }
 
     /// Empty the cache. Useful for `LocyConfig` users who reuse a
@@ -509,6 +523,145 @@ impl ModelInvocationCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+// ─── Declared-calibration contract ─────────────────────────────────
+/// Fingerprint of the calibrator a classifier serves its outputs through.
+///
+/// `0` when the classifier carries no calibrator, else
+/// [`crate::calibration::Calibrator::fingerprint`]. Part of the
+/// [`ModelInvocationCache`] key, so a memoized output is never served after
+/// the model is re-registered with another calibrator.
+pub fn calibrator_fingerprint(classifier: &dyn NeuralClassifier) -> u64 {
+    classifier.get_calibrator().map_or(0, |c| c.fingerprint())
+}
+
+/// Refuse to evaluate a program whose declared calibrations are not served.
+///
+/// `CREATE MODEL ... CALIBRATION <method>` (any method but `none`) asserts
+/// that the classifier registered under the model's name carries a fitted
+/// calibrator of that method; a method name has no fitted parameters, so the
+/// declaration cannot calibrate by itself. Every model invoked by a rule of
+/// `program` (its strata, and those of every ASSUME body) is checked against
+/// `registry` before anything runs. For `conformal(alpha)` the calibrator's
+/// alpha must match too. A model used only by `CALIBRATE` is not checked:
+/// `CALIBRATE` fits on the base classifier's raw outputs.
+///
+/// # Errors
+///
+/// [`LocyError::ModelCalibrationNotRegistered`] for the first offending model
+/// in name order: no classifier is registered under its name, or the one
+/// registered carries no calibrator, or a calibrator of another method or
+/// alpha.
+pub fn check_declared_calibrations(
+    program: &crate::types::CompiledProgram,
+    registry: &crate::config::ClassifierRegistry,
+) -> Result<(), crate::errors::LocyError> {
+    let mut invoked: std::collections::BTreeMap<&str, &crate::types::CompiledModel> =
+        std::collections::BTreeMap::new();
+    collect_invoked_models(program, &mut invoked);
+    for (name, model) in invoked {
+        let Some(declared) = model.calibration else {
+            continue;
+        };
+        if declared == CalibrationMethod::None {
+            continue;
+        }
+        let registered = match registry.get(name) {
+            None => Some("no classifier".to_string()),
+            Some(classifier) => match classifier.get_calibrator() {
+                None => Some("a classifier with no calibrator".to_string()),
+                Some(calibrator) => calibrator_mismatch(declared, calibrator.as_ref()),
+            },
+        };
+        if let Some(registered) = registered {
+            return Err(crate::errors::LocyError::ModelCalibrationNotRegistered {
+                model: name.to_string(),
+                declared: declared.to_string(),
+                registered,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Every model a rule of `program` (or of a nested ASSUME body) invokes,
+/// resolved against the catalog of the program that holds the rule.
+fn collect_invoked_models<'a>(
+    program: &'a crate::types::CompiledProgram,
+    out: &mut std::collections::BTreeMap<&'a str, &'a crate::types::CompiledModel>,
+) {
+    let invocations = program
+        .strata
+        .iter()
+        .flat_map(|s| s.rules.iter())
+        .flat_map(|r| r.clauses.iter())
+        .flat_map(|c| c.model_invocations.iter());
+    for invocation in invocations {
+        if let Some(model) = program.model_catalog.get(&invocation.model_name) {
+            out.entry(invocation.model_name.as_str()).or_insert(model);
+        }
+    }
+    for command in &program.commands {
+        if let crate::types::CompiledCommand::Assume(assume) = command {
+            collect_invoked_models(&assume.body_program, out);
+        }
+    }
+}
+
+/// `None` when `calibrator` serves the `declared` method, else a description
+/// of what is registered instead.
+fn calibrator_mismatch(
+    declared: CalibrationMethod,
+    calibrator: &dyn crate::calibration::Calibrator,
+) -> Option<String> {
+    use crate::calibration::CalibrationMethodKind as Kind;
+    let kind = calibrator.method();
+    let expected = match declared {
+        CalibrationMethod::PlattScaling => Kind::Platt,
+        CalibrationMethod::IsotonicRegression => Kind::Isotonic,
+        CalibrationMethod::TemperatureScaling => Kind::Temperature,
+        CalibrationMethod::BetaCalibration => Kind::Beta,
+        CalibrationMethod::Conformal { .. } => Kind::Conformal,
+        CalibrationMethod::Dirichlet => Kind::Dirichlet,
+        CalibrationMethod::None => Kind::Identity,
+    };
+    let registered_alpha = conformal_alpha(calibrator);
+    if kind == expected {
+        let CalibrationMethod::Conformal { alpha } = declared else {
+            return None;
+        };
+        if registered_alpha.is_some_and(|a| (a - alpha).abs() <= f64::EPSILON) {
+            return None;
+        }
+    }
+    Some(match (kind, registered_alpha) {
+        (Kind::Conformal, Some(alpha)) => {
+            format!("a classifier with a conformal calibrator at alpha {alpha}")
+        }
+        (kind, _) => format!("a classifier with {} calibrator", kind_article_name(kind)),
+    })
+}
+
+/// The alpha a conformal calibrator's bands are tagged with, if any.
+fn conformal_alpha(calibrator: &dyn crate::calibration::Calibrator) -> Option<f64> {
+    match calibrator.confidence_band(0.5)?.source {
+        crate::result::ConfidenceSource::Conformal { alpha } => Some(alpha),
+        _ => None,
+    }
+}
+
+fn kind_article_name(kind: crate::calibration::CalibrationMethodKind) -> &'static str {
+    use crate::calibration::CalibrationMethodKind as Kind;
+    match kind {
+        Kind::Platt => "a Platt",
+        Kind::Isotonic => "an isotonic",
+        Kind::Temperature => "a temperature",
+        Kind::Beta => "a beta",
+        Kind::Identity => "an identity",
+        Kind::Conformal => "a conformal",
+        Kind::Dirichlet => "a Dirichlet",
     }
 }
 
@@ -774,25 +927,48 @@ mod tests {
     #[test]
     fn model_invocation_cache_hit_miss() {
         let cache = ModelInvocationCache::new(100);
-        assert!(cache.get("m", 42).is_none());
-        cache.insert("m", 42, 0.7);
-        assert_eq!(cache.get("m", 42), Some(0.7));
+        assert!(cache.get("m", 0, 42).is_none());
+        cache.insert("m", 0, 42, 0.7);
+        assert_eq!(cache.get("m", 0, 42), Some(0.7));
         // Different model with same hash → miss.
-        assert!(cache.get("other", 42).is_none());
+        assert!(cache.get("other", 0, 42).is_none());
         // Different hash → miss.
-        assert!(cache.get("m", 43).is_none());
+        assert!(cache.get("m", 0, 43).is_none());
+    }
+
+    #[test]
+    fn model_invocation_cache_keys_on_calibrator() {
+        use crate::calibration::{Calibrator, PlattScaling};
+        let cache = ModelInvocationCache::new(100);
+        let platt = PlattScaling { a: 0.5, b: 0.0 }.fingerprint();
+        let other = PlattScaling { a: 0.5, b: 0.1 }.fingerprint();
+        assert_ne!(platt, 0, "0 is reserved for no calibrator");
+        assert_ne!(
+            platt, other,
+            "fitted parameters must change the fingerprint"
+        );
+        assert_eq!(platt, PlattScaling { a: 0.5, b: 0.0 }.fingerprint());
+        cache.insert("m", 0, 42, 0.9);
+        assert!(
+            cache.get("m", platt, 42).is_none(),
+            "raw value served calibrated"
+        );
+        cache.insert("m", platt, 42, 0.75);
+        assert_eq!(cache.get("m", platt, 42), Some(0.75));
+        assert!(cache.get("m", other, 42).is_none());
+        assert_eq!(cache.get("m", 0, 42), Some(0.9));
     }
 
     #[test]
     fn model_invocation_cache_evicts_on_overflow() {
         let cache = ModelInvocationCache::new(2);
-        cache.insert("m", 1, 0.1);
-        cache.insert("m", 2, 0.2);
+        cache.insert("m", 0, 1, 0.1);
+        cache.insert("m", 0, 2, 0.2);
         assert_eq!(cache.len(), 2);
         // Third insert triggers clear() then inserts; net size = 1.
-        cache.insert("m", 3, 0.3);
+        cache.insert("m", 0, 3, 0.3);
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get("m", 3), Some(0.3));
+        assert_eq!(cache.get("m", 0, 3), Some(0.3));
     }
 
     #[test]

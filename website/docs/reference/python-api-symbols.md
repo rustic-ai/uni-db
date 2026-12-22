@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**208 classes.**
+**209 classes.**
 
 ---
 
@@ -1480,11 +1480,10 @@ Configuration for Locy program evaluation.
 | `exact_probability() -> bool` *(property)* | — |
 | `max_bdd_variables() -> int` *(property)* | — |
 | `top_k_proofs() -> int` *(property)* | — |
-| `top_k_proofs_training() -> int | None` *(property)* | — |
 | `goal_directed() -> Literal['auto', 'off', 'on', 'shadow']` *(property)* | — |
 | `returned_rules() -> Literal['all', 'none'] | list[str]` *(property)* | — |
 | `classifier_aliases() -> list[str]` *(property)* | — |
-| `register_classifier(alias: str, callable: Callable[..., Any]) -> None` | — |
+| `register_classifier(alias: str, callable: Callable[..., Any], calibrator: Calibrator | None=None) -> None` | — |
 | `semiring() -> str | dict[str, int]` *(property)* | — |
 | `neural_predicates_preview() -> bool` *(property)* | — |
 | `classifier_cache_max() -> int` *(property)* | — |
@@ -2770,6 +2769,20 @@ Locy program runtime error.
 ## `UniMemoryLimitExceededError` — extends `UniError`
 
 A query or Locy program was refused for exceeding a memory budget.
+
+---
+
+## `UniModelCalibrationNotRegisteredError` — extends `UniQueryError`
+
+A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `model` | `str` |
+| `declared` | `str` |
+| `registered` | `str` |
 
 ---
 

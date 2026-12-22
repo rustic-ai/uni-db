@@ -78,14 +78,66 @@ Feature: CALIBRATE statement (Phase C C2)
     Then evaluation should succeed
     And the result should contain an UncalibratedNeuralPredicate warning
 
-  # ── Same rule with CALIBRATION declared: no warning ─────────────────────
+  # ── CALIBRATION is a contract: the registered classifier must carry it ──
+  #
+  # A declared method other than `none` asserts the classifier registered
+  # under the model's name is served through a fitted calibrator of that
+  # method. A bare classifier would ship raw scores under that claim, so the
+  # evaluation is refused before any rule runs, rather than the warning
+  # being silenced.
 
-  Scenario: Declaring CALIBRATION suppresses UncalibratedNeuralPredicate
+  Scenario: Declaring CALIBRATION with a bare classifier fails to evaluate
     Given having executed:
       """
       CREATE (:Supplier {name: 'A'})
       """
-    And a registered mock classifier "scorer" returning 0.5
+    And a counting mock classifier "scorer" returning 0.5
+    When evaluating the following Locy program with neural_predicates_preview:
+      """
+      CREATE MODEL scorer AS
+        INPUT (s)
+        OUTPUT PROB risk
+        USING xervo('classify/scorer')
+        CALIBRATION platt_scaling
+
+      CREATE RULE risky AS
+        MATCH (s:Supplier)
+        YIELD KEY s, scorer(s) AS risk
+      """
+    Then evaluation should fail
+    And the evaluation error should be ModelCalibrationNotRegistered for model "scorer" declaring "platt_scaling"
+    And the evaluation error should mention "CALIBRATE scorer"
+    And classifier "scorer" should have been called at most 0 times
+
+  Scenario: Declaring CALIBRATION with a calibrator of another method fails to evaluate
+    Given having executed:
+      """
+      CREATE (:Supplier {name: 'A'})
+      """
+    And a registered Platt-calibrated mock classifier "scorer" returning 0.5 with slope 1.0 and intercept 0.0
+    When evaluating the following Locy program with neural_predicates_preview:
+      """
+      CREATE MODEL scorer AS
+        INPUT (s)
+        OUTPUT PROB risk
+        USING xervo('classify/scorer')
+        CALIBRATION isotonic_regression
+
+      CREATE RULE risky AS
+        MATCH (s:Supplier)
+        YIELD KEY s, scorer(s) AS risk
+      """
+    Then evaluation should fail
+    And the evaluation error should be ModelCalibrationNotRegistered for model "scorer" declaring "isotonic_regression"
+    And the evaluation error should mention "Platt"
+
+  Scenario: Declaring CALIBRATION with a matching calibrator emits calibrated values without the warning
+    # Slope 1 and intercept logit(0.8) map the raw 0.5 to 0.8.
+    Given having executed:
+      """
+      CREATE (:Supplier {name: 'A'})
+      """
+    And a registered Platt-calibrated mock classifier "scorer" returning 0.5 with slope 1.0 and intercept 1.3862943611198906
     When evaluating the following Locy program with neural_predicates_preview:
       """
       CREATE MODEL scorer AS
@@ -99,6 +151,8 @@ Feature: CALIBRATE statement (Phase C C2)
         YIELD KEY s, scorer(s) AS risk
       """
     Then evaluation should succeed
+    And the derived relation 'risky' should contain a fact where risk is approximately 0.8 within 0.000001
+    And the result should not contain an UncalibratedNeuralPredicate warning
 
   # ── CALIBRATE on unknown classifier errors at runtime ───────────────────
 
@@ -122,14 +176,14 @@ Feature: CALIBRATE statement (Phase C C2)
     Then evaluation should fail
     And the evaluation error should mention "not registered"
 
-  # ── Phase D D-C1d: Dirichlet surface accepted, runtime errors honestly ─
+  # ── Phase D D-C1d: Dirichlet is multi-class, refused at compile time ───
 
-  Scenario: CALIBRATE with METHOD dirichlet parses but errors at fit time
+  Scenario: CALIBRATE with METHOD dirichlet is refused at compile time
     Given having executed:
       """
       CREATE (:Sample {idx: 0, label: true}), (:Sample {idx: 1, label: false})
       """
-    And a registered mock classifier "scorer" returning 0.5
+    And a counting mock classifier "scorer" returning 0.5
     When evaluating the following Locy program with neural_predicates_preview:
       """
       CREATE MODEL scorer AS
@@ -142,11 +196,25 @@ Feature: CALIBRATE statement (Phase C C2)
         TARGET s.label
         METHOD dirichlet
       """
-    # Grammar accepts the keyword (D-C1d-Surface acceptance); the
-    # binary CALIBRATE pipeline rejects multi-class at fit time
-    # with a clear pointer to the Rust API. Future slice surfaces a
-    # multi-class form (TARGET class_idx METRICS class_probs).
+    # The grammar reads the keyword, but the binary CALIBRATE statement
+    # cannot fit a multi-class calibrator: the compiler refuses it, with a
+    # pointer to the Rust API, before the classifier scores any row.
     Then evaluation should fail
+    And the evaluation error should mention "LocyCompileError"
+    And the evaluation error should mention "Dirichlet"
+    And classifier "scorer" should have been called at most 0 times
+
+  Scenario: CREATE MODEL with CALIBRATION dirichlet is refused at compile time
+    When evaluating the following Locy program with neural_predicates_preview:
+      """
+      CREATE MODEL scorer AS
+        INPUT (s)
+        OUTPUT PROB risk
+        USING xervo('classify/scorer')
+        CALIBRATION dirichlet
+      """
+    Then evaluation should fail
+    And the evaluation error should mention "LocyCompileError"
     And the evaluation error should mention "Dirichlet"
 
   # ── CALIBRATE after a write reads the state the write left ──────────────

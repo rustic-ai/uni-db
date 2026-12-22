@@ -144,9 +144,13 @@ behaves like `tx()` but refuses `commit()`, so its writes are always discarded.
 conclusion hold?"
 
 ```locy
-ABDUCE compromised WHERE target.name = 'ServerA' RETURN assumptions
-ABDUCE NOT reachable WHERE a.name = 'Alice' RETURN b
+ABDUCE compromised WHERE target.name = 'ServerA'
+ABDUCE NOT reachable WHERE a.name = 'Alice'
 ```
+
+`ABDUCE` takes no `RETURN` clause: its result is the list of candidate
+modifications, not rows. Narrow the goal with `WHERE` and cap the list with
+`max_abduce_results`; a `RETURN` is refused at parse time.
 
 **Three-phase pipeline:**
 
