@@ -1613,6 +1613,8 @@ pub fn query_warning_to_py(w: &::uni_db::QueryWarning) -> crate::types::PyQueryW
                 message: format!("No index on '{}.{}' — full scan required", label, property),
             }
         }
+        // Deprecated and no longer emitted; kept mapped for one release.
+        #[expect(deprecated, reason = "the variant is kept for one release")]
         ::uni_db::QueryWarning::RrfPointContext => crate::types::PyQueryWarning {
             code: "rrf_point_context".to_string(),
             message: "RRF used in point-query context".to_string(),

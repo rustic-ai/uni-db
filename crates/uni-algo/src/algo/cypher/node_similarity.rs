@@ -4,7 +4,7 @@
 //! uni.algo.nodeSimilarity procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, NodeSimilarity, NodeSimilarityConfig, SimilarityMetric};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, opt_u64};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -50,7 +50,7 @@ impl GraphAlgoAdapter for NodeSimilarityAdapter {
         Ok(NodeSimilarityConfig {
             similarity_metric: metric,
             similarity_cutoff: args[1].as_f64().unwrap_or(0.1),
-            top_k: args[2].as_u64().unwrap_or(10) as usize,
+            top_k: opt_u64(&args, 2, Self::NAME, "topK")?.unwrap_or(10) as usize,
         })
     }
 

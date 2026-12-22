@@ -36,6 +36,16 @@ pending bindings/uni-db/src/async_api.rs AsyncSessionLocyBuilder::explain AsyncS
 
 # --- Option maps read through uni_common::options::OptionMap -----------------
 options crates/uni-query/src/nlp.rs ExtractOptions::from_value -- uni.nlp.extract / uni.nlp.entities options and the Python extract_facts / extract_entities keywords
+options crates/uni-query-functions/src/similar_to.rs parse_options -- similar_to options, shared by all four evaluators (SimilarToExecExpr, expr_eval, locy_eval, the DataFusion UDF)
+options crates/uni-query/src/query/df_graph/search_procedures.rs parse_search_options -- uni.search options: the method selects the fusion keys, the configured arms the rest
+options crates/uni-query/src/query/df_graph/search_procedures.rs parse_search_arms -- uni.search properties map (vector / fts / sparse arms)
+options crates/uni-query/src/query/df_graph/search_procedures.rs extract_sparse_query -- {indices, values} sparse query map (uni.sparse.query query, uni.search sparse_query)
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_vector_query -- uni.vector.query options (dense and multi-vector paths)
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_fts_query -- uni.fts.query options
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_sparse_query -- uni.sparse.query options
+options crates/uni-query/src/procedures_plugin/algo.rs build_arg_vec -- uni.algo.* config map: every algorithm-specific argument by name and type, graphRef weight routing
+options crates/uni-algo/src/projection_input.rs parse_graph_ref_in -- graphRef map of uni.algo.* and uni.graph.project, per Native / Cypher / Named variant
+options crates/uni-query/src/procedures_plugin/graph.rs project_options -- uni.graph.project config map (no option defined yet)
 
 # --- Wide shared structs: every field is read somewhere ----------------------
 live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict

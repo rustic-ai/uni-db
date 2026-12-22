@@ -42,6 +42,31 @@ Built-in algorithms run over a projection of declared labels and edge types: dec
     print(rows)
     ```
 
+## Configuration Maps
+
+Each algorithm also takes a `(graphRef, config)` pair of maps. `graphRef` picks
+the graph -- Native (`nodeLabels`, `edgeTypes`, `weightProperty`,
+`includeReverse`), Cypher (`nodeQuery`, `edgeQuery`, `weightColumn`,
+`includeReverse`) or Named (`name`) -- and `config` names the algorithm's own
+arguments:
+
+```cypher
+CALL uni.algo.pageRank({nodeLabels: ['Person'], edgeTypes: ['KNOWS']}, {dampingFactor: 0.9})
+YIELD nodeId, score
+RETURN nodeId, score
+```
+
+Both maps are validated before the algorithm runs. An unknown key, a key that
+belongs to another `graphRef` variant, a mistyped value or a negative integer
+option fails with `UniError::InvalidArgument` (`UniInvalidArgumentError` in
+Python), naming the key and listing the accepted ones; `null` means "not
+given". A `graphRef` weight is passed to the algorithm's weight argument
+(`capacityProperty` for `fordFulkerson` / `maxFlow`) and is refused on an
+algorithm that reads no edge weights. `includeReverse` may only repeat the
+reverse adjacency the algorithm reads itself. Algorithms are read-only: to keep
+a result, `YIELD` it and `SET` it in the same query, for example
+`CALL uni.algo.labelPropagation(...) YIELD nodeId, communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId`.
+
 ## Named Projections and Transactions
 
 `uni.graph.project(name, graphRef, config)` registers a named projection in a

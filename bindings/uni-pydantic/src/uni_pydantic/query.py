@@ -483,12 +483,76 @@ class HybridSearchConfig:
     sparse_property: str | None = None
     query_vector: list[float] | None = None
     sparse_query: tuple[list[int], list[float]] | None = None
-    method: str = "rrf"
+    method: str | None = None
     alpha: float | None = None
     weights: list[float] | None = None
     rrf_k: int | None = None
     over_fetch: float | None = None
     filter: str | None = None
+
+
+HybridMethod = Literal["rrf", "weighted", "relative_score", "rsf", "dbsf"]
+"""Fusion methods ``uni.search`` accepts."""
+
+_HYBRID_METHODS: tuple[str, ...] = ("rrf", "weighted", "relative_score", "rsf", "dbsf")
+_WEIGHTS_METHODS: tuple[str, ...] = ("weighted", "relative_score", "rsf", "dbsf")
+
+
+def _check_hybrid_options(
+    *,
+    method: str | None,
+    weights: list[float] | None,
+    alpha: float | None,
+    rrf_k: int | None,
+    has_sparse: bool,
+) -> None:
+    """Refuse a fusion option the chosen ``method`` would not read.
+
+    Mirrors the engine's ``uni.search`` rules so the mistake surfaces when the
+    query is built rather than when it runs.
+
+    Raises:
+        QueryError: An option outside ``method``'s set, or ``weights`` of the
+            wrong length.
+    """
+    if method is not None and method not in _HYBRID_METHODS:
+        raise QueryError(
+            f"hybrid_search: unknown method {method!r}; "
+            f"expected one of {', '.join(_HYBRID_METHODS)}"
+        )
+    shown = method if method is not None else "rrf (the default)"
+    if weights is not None and method not in _WEIGHTS_METHODS:
+        raise QueryError(
+            f"hybrid_search: weights apply only to method 'weighted', "
+            f"'relative_score', 'rsf' or 'dbsf', not {shown}; pass method= as well"
+        )
+    if alpha is not None:
+        if method != "weighted":
+            raise QueryError(
+                f"hybrid_search: alpha applies only to method 'weighted', not {shown}"
+            )
+        if has_sparse:
+            raise QueryError(
+                "hybrid_search: alpha is the two-way (vector + fts) knob; with a "
+                "sparse arm use weights=[vector, fts, sparse]"
+            )
+        if weights is not None:
+            raise QueryError(
+                "hybrid_search: give alpha or weights, not both "
+                "(two-way weights [w_v, w_f] mean alpha = w_v / (w_v + w_f))"
+            )
+    if rrf_k is not None and method not in (None, "rrf"):
+        raise QueryError(
+            f"hybrid_search: rrf_k applies only to method 'rrf', not {shown}"
+        )
+    if weights is not None:
+        want = 3 if has_sparse else 2
+        if len(weights) != want:
+            layout = "[vector, fts, sparse]" if has_sparse else "[vector, fts]"
+            raise QueryError(
+                f"hybrid_search: weights must have {want} entries {layout}, "
+                f"got {len(weights)}"
+            )
 
 
 def _coerce_sparse_query(query: Any) -> tuple[list[int], list[float]]:
@@ -783,7 +847,7 @@ class _QueryBuilderBase(Generic[NodeT]):
         sparse: tuple[PropertyProxy[Any] | str, Any] | None = None,
         query_text: str | None = None,
         k: int = 10,
-        method: Literal["rrf", "weighted"] = "rrf",
+        method: HybridMethod | None = None,
         weights: list[float] | None = None,
         alpha: float | None = None,
         rrf_k: int | None = None,
@@ -807,8 +871,25 @@ class _QueryBuilderBase(Generic[NodeT]):
         override kwarg (which also supplies text when ``fts`` is omitted but dense
         auto-embed is wanted).
 
+        ``method`` selects the fusion; ``None`` (the default) leaves it to the
+        engine, which uses ``'rrf'``. Each fusion option belongs to particular
+        methods, and one given to another method raises :class:`QueryError`
+        (the engine refuses it the same way):
+
+        - ``rrf_k``: ``'rrf'`` only.
+        - ``alpha``: ``'weighted'`` with no sparse arm (two-way).
+        - ``weights``: ``'weighted'``, ``'relative_score'`` / ``'rsf'``,
+          ``'dbsf'``. Length 3 ``[vector, fts, sparse]`` when a sparse arm is
+          configured, else length 2 ``[vector, fts]``; two-way ``'weighted'``
+          weights ``[w_v, w_f]`` mean ``alpha = w_v / (w_v + w_f)``.
+          ``alpha`` and ``weights`` together are refused.
+
         Results carry relevance scores via :attr:`UniNode.search_scores`.
         Returns a new builder.
+
+        Raises:
+            QueryError: No source is given, or a fusion option does not apply
+                to ``method`` or has the wrong shape.
         """
         self._refuse_second_search("hybrid_search")
         vector_property: str | None = None
@@ -848,8 +929,13 @@ class _QueryBuilderBase(Generic[NodeT]):
             raise QueryError(
                 "hybrid_search requires at least one of vector=, fts=, sparse="
             )
-        if weights is not None and len(weights) != 3:
-            raise QueryError("weights must be length-3 [vector, fts, sparse]")
+        _check_hybrid_options(
+            method=method,
+            weights=weights,
+            alpha=alpha,
+            rrf_k=rrf_k,
+            has_sparse=sparse_property is not None,
+        )
 
         # Format-only validation of the interpolated property names (they are
         # f-string'd into the properties map); rejects injection attempts.
@@ -1141,7 +1227,10 @@ class _QueryBuilderBase(Generic[NodeT]):
             filter_arg = "null"
 
         # options map (arg 6).
-        opt_entries: list[str] = [f"method: '{hs.method}'"]
+        # `method` is omitted when unset so the engine's default applies.
+        opt_entries: list[str] = []
+        if hs.method is not None:
+            opt_entries.append(f"method: '{hs.method}'")
         if hs.alpha is not None:
             opt_entries.append(f"alpha: {hs.alpha}")
         if hs.weights is not None:

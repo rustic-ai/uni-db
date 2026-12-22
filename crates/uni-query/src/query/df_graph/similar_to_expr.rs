@@ -9,11 +9,10 @@
 
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::similar_to::{
-    F32Rows, FusionMethod, SimilarToOptions, as_multivector, eval_sparse_similar_to_pure,
+    F32Rows, SimilarToOptions, as_multivector, check_fts_k_applies, eval_sparse_similar_to_pure,
     fuse_scores, maxsim, normalize_bm25, parse_options, score_vectors, validate_options,
     value_to_f32_vec,
 };
-use crate::types::QueryWarning;
 use arrow_array::builder::Float64Builder;
 use arrow_array::{Array, UInt64Array};
 use arrow_schema::{DataType, Schema};
@@ -281,6 +280,35 @@ enum ScoringMode {
     Null,
 }
 
+/// Parses and checks a constant options argument at plan time.
+///
+/// A literal or parameter map evaluates without input rows, so a refused
+/// option fails the query when it is planned, even when no row reaches
+/// `similar_to`. An options expression that reads columns cannot be
+/// evaluated here and is checked per batch instead.
+///
+/// # Errors
+///
+/// The refusal from `parse_options` / `validate_options`.
+pub(crate) fn check_constant_options(
+    options_child: &Arc<dyn PhysicalExpr>,
+    num_sources: usize,
+) -> Result<(), crate::query::similar_to::SimilarToError> {
+    let empty = Arc::new(Schema::empty());
+    let Ok(batch) = arrow_array::RecordBatch::try_new_with_options(
+        empty,
+        vec![],
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(1)),
+    ) else {
+        return Ok(());
+    };
+    let Ok(cv) = options_child.evaluate(&batch) else {
+        return Ok(());
+    };
+    let opts = parse_options(&columnar_value_to_value(&cv, &batch, 0))?;
+    validate_options(&opts, num_sources)
+}
+
 impl PhysicalExpr for SimilarToExecExpr {
     fn data_type(&self, _input_schema: &Schema) -> datafusion::error::Result<DataType> {
         Ok(DataType::Float64)
@@ -325,8 +353,21 @@ impl PhysicalExpr for SimilarToExecExpr {
         // 2. Parse options from the options child (if present)
         let opts = if let Some(ref opts_child) = self.options_child {
             let opts_cv = opts_child.evaluate(batch)?;
-            // Options are typically a constant map — evaluate from first row
+            // One options map governs the whole call: a map that varies by
+            // row would have every row but the first ignored, so refuse it.
             let opts_val = columnar_value_to_value(&opts_cv, batch, 0);
+            if (1..num_rows).any(|r| columnar_value_to_value(&opts_cv, batch, r) != opts_val) {
+                return Err(datafusion::error::DataFusionError::Execution(format!(
+                    "similar_to options: {}",
+                    uni_common::options::OptionError::new(
+                        crate::query::similar_to::OPTIONS_CONTEXT,
+                        None,
+                        uni_common::options::OptionErrorKind::Invalid,
+                        "the options map differs between rows; pass one map (a literal or a \
+                         parameter) for the whole call",
+                    )
+                )));
+            }
             parse_options(&opts_val).map_err(|e| {
                 datafusion::error::DataFusionError::Execution(format!("similar_to options: {}", e))
             })?
@@ -384,6 +425,15 @@ impl PhysicalExpr for SimilarToExecExpr {
                 datafusion::error::DataFusionError::Execution(format!("similar_to: {}", e))
             })?;
 
+        // `fts_k` tunes BM25 only. Refuse it when every source's mode is known
+        // and none is full-text (an all-NULL source leaves its mode unknown).
+        if !scoring_modes.iter().any(|m| matches!(m, ScoringMode::Null)) {
+            let has_fts = scoring_modes.iter().any(|m| matches!(m, ScoringMode::Fts));
+            check_fts_k_applies(&opts, has_fts).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!("similar_to options: {e}"))
+            })?;
+        }
+
         // 4. Resolve VID column for FTS scoring
         let vid_col_idx = self.source_variable.as_ref().and_then(|var| {
             let vid_col_name = format!("{}._vid", var);
@@ -423,7 +473,7 @@ impl PhysicalExpr for SimilarToExecExpr {
             .collect();
 
         let pre_label = label.clone();
-        let opts_fts_k = opts.fts_k;
+        let opts_fts_k = opts.fts_k();
 
         let precomputed = std::thread::scope(|s| {
             s.spawn(|| {
@@ -581,11 +631,6 @@ impl PhysicalExpr for SimilarToExecExpr {
                 datafusion::error::DataFusionError::Execution(format!("similar_to fusion: {}", e))
             })?;
             builder.append_value(fused as f64);
-        }
-
-        // Emit warning once per evaluate() if RRF was used in point context
-        if opts.method == FusionMethod::Rrf && num_sources > 1 {
-            self.graph_ctx.push_warning(QueryWarning::RrfPointContext);
         }
 
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))

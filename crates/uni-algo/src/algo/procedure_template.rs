@@ -13,6 +13,7 @@ use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::Value;
 use std::marker::PhantomData;
 use uni_common::core::id::Vid;
+use uni_common::options::{OptionError, OptionErrorKind};
 
 /// Parse a procedure argument as a `Vid`.
 ///
@@ -73,6 +74,57 @@ pub fn arg_u64(args: &[Value], i: usize, name: &str) -> Result<u64> {
     args.get(i)
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow!("`{name}` must be a non-negative integer"))
+}
+
+/// Read an optional non-negative integer argument; `null` (or an absent
+/// slot) is `None`, the argument's documented "unset" meaning.
+///
+/// `procedure` and `name` name the option in the refusal, which carries the
+/// `InvalidOption:` tag so the API reports `UniError::InvalidArgument`.
+///
+/// # Errors
+///
+/// Refuses a negative integer, a float (even `2.0`) and any other type.
+/// `as_u64().unwrap_or(default)` used to turn each of those into the default.
+pub fn opt_u64(args: &[Value], i: usize, procedure: &str, name: &str) -> Result<Option<u64>> {
+    match args.get(i) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64()),
+        Some(other) => {
+            let (kind, got) = match other {
+                Value::Number(n) if n.is_i64() => (OptionErrorKind::OutOfRange, n.to_string()),
+                Value::Number(n) => (OptionErrorKind::WrongType, format!("the float {n}")),
+                Value::String(s) => (OptionErrorKind::WrongType, format!("the string {s:?}")),
+                Value::Bool(b) => (OptionErrorKind::WrongType, format!("the boolean {b}")),
+                Value::Array(_) => (OptionErrorKind::WrongType, "a list".to_owned()),
+                _ => (OptionErrorKind::WrongType, "a map".to_owned()),
+            };
+            Err(OptionError::new(
+                procedure,
+                Some(name),
+                kind,
+                format!("option '{name}' must be a non-negative integer, got {got}"),
+            )
+            .into())
+        }
+    }
+}
+
+/// Read a required non-negative integer argument (see [`opt_u64`]).
+///
+/// # Errors
+///
+/// As [`opt_u64`], and refuses `null` or a missing slot.
+pub fn req_u64(args: &[Value], i: usize, procedure: &str, name: &str) -> Result<u64> {
+    opt_u64(args, i, procedure, name)?.ok_or_else(|| {
+        OptionError::new(
+            procedure,
+            Some(name),
+            OptionErrorKind::Missing,
+            format!("option '{name}' is required"),
+        )
+        .into()
+    })
 }
 
 /// Extract a required `bool` argument by index. See [`arg_f64`] for the
@@ -163,6 +215,20 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
         true
     }
 
+    /// Whether the projection must carry reverse edges for these
+    /// algorithm-specific arguments. Defaults to [`Self::include_reverse`];
+    /// override when an argument decides it (`degreeCentrality`'s
+    /// `direction`). See [`AlgoProcedure::reverse_adjacency`].
+    fn reverse_adjacency(_args: &[Value]) -> bool {
+        Self::include_reverse()
+    }
+
+    /// Config keys refused with a dedicated reason. See
+    /// [`AlgoProcedure::refused_keys`].
+    fn refused_keys() -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
     /// Index into the specific-args slice (`args[i]`) of an optional
     /// string-valued edge-weight property. When `Some(i)` and that arg
     /// is a string, the projection is built with that weight property.
@@ -176,9 +242,8 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
     /// Customize the projection (edge weights, reverse edges, …).
     ///
     /// The default applies [`Self::weight_arg_index`] (if any) then toggles
-    /// reverse edges per [`Self::include_reverse`]. Override only for
-    /// non-standard knobs (e.g. direction-derived reverse, as in
-    /// `degree_centrality`).
+    /// reverse edges per [`Self::reverse_adjacency`]. Override only for
+    /// non-standard knobs.
     fn customize_projection(builder: ProjectionBuilder, args: &[Value]) -> ProjectionBuilder {
         let weight_prop = Self::weight_arg_index()
             .and_then(|i| args.get(i))
@@ -187,7 +252,7 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
             Some(prop) => builder.weight_property(prop),
             None => builder,
         };
-        builder.include_reverse(Self::include_reverse())
+        builder.include_reverse(Self::reverse_adjacency(args))
     }
 }
 
@@ -279,6 +344,19 @@ where
         // `(nodeLabels, edgeTypes, …)`-shaped Direct args.
         A::customize_projection(builder, args)
     }
+
+    fn reverse_adjacency(&self, specific_args: &[Value]) -> bool {
+        A::reverse_adjacency(specific_args)
+    }
+
+    fn weight_arg(&self) -> Option<&'static str> {
+        let i = A::weight_arg_index()?;
+        A::specific_args().get(i).map(|(name, _, _)| *name)
+    }
+
+    fn refused_keys(&self) -> &'static [(&'static str, &'static str)] {
+        A::refused_keys()
+    }
 }
 
 /// Build a [`crate::algo::GraphProjection`] from the legacy
@@ -365,6 +443,36 @@ mod tests {
         // vertex 0; we now error.
         let err = parse_vid_arg(&json!(-1_i64), "source").unwrap_err();
         assert!(err.to_string().contains("non-negative"), "error: {err}");
+    }
+
+    #[test]
+    fn opt_u64_refuses_what_unwrap_or_turned_into_a_default() {
+        let args = [json!(-1), json!(1.5), json!("2"), Value::Null, json!(7)];
+        for (i, want) in [
+            (0, "got -1"),
+            (1, "got the float 1.5"),
+            (2, "got the string"),
+        ] {
+            let msg = opt_u64(&args, i, "uni.algo.kCore", "k")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.starts_with(
+                    "InvalidOption: uni.algo.kCore: option 'k' must be a non-negative integer"
+                ),
+                "{msg}"
+            );
+            assert!(msg.contains(want), "{msg}");
+        }
+        assert_eq!(opt_u64(&args, 3, "p", "k").unwrap(), None, "null is unset");
+        assert_eq!(
+            opt_u64(&args, 9, "p", "k").unwrap(),
+            None,
+            "absent is unset"
+        );
+        assert_eq!(opt_u64(&args, 4, "p", "k").unwrap(), Some(7));
+        let msg = req_u64(&args, 3, "p", "k").unwrap_err().to_string();
+        assert!(msg.contains("option 'k' is required"), "{msg}");
     }
 
     #[test]

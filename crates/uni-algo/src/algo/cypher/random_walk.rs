@@ -4,7 +4,9 @@
 //! uni.algo.randomWalk procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, RandomWalk, RandomWalkConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, parse_vid_arg,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -27,6 +29,9 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
             ("inOutFactor", ValueType::Float, Some(json!(1.0))),
             // Optional RNG seed; null => deterministic default seed.
             ("seed", ValueType::Int, Some(Value::Null)),
+            // Steps are weighted by edge weight when the projection carries
+            // weights.
+            ("weightProperty", ValueType::String, Some(Value::Null)),
         ]
     }
 
@@ -35,8 +40,8 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
     }
 
     fn to_config(args: Vec<Value>) -> Result<RandomWalkConfig> {
-        let walk_length = args[0].as_u64().unwrap_or(5) as usize;
-        let walks_per_node = args[1].as_u64().unwrap_or(1) as usize;
+        let walk_length = opt_u64(&args, 0, Self::NAME, "walkLength")?.unwrap_or(5) as usize;
+        let walks_per_node = opt_u64(&args, 1, Self::NAME, "walksPerNode")?.unwrap_or(1) as usize;
 
         let start_nodes = if args[2].is_null() {
             Vec::new()
@@ -55,7 +60,7 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
 
         let return_param = args.get(3).and_then(Value::as_f64).unwrap_or(1.0);
         let in_out_param = args.get(4).and_then(Value::as_f64).unwrap_or(1.0);
-        let seed = args.get(5).and_then(Value::as_u64);
+        let seed = opt_u64(&args, 5, Self::NAME, "seed")?;
 
         Ok(RandomWalkConfig {
             walk_length,
@@ -78,6 +83,10 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
                 }
             })
             .collect())
+    }
+
+    fn weight_arg_index() -> Option<usize> {
+        Some(6)
     }
 }
 

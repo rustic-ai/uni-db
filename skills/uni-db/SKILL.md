@@ -325,9 +325,9 @@ MATCH (d:Document)
 RETURN d.title, similar_to(d.embedding, $query_vector) AS score
 ORDER BY score DESC
 
-// Multi-source per-row score: vector + FTS. RRF needs ranks, which a per-row
-// call does not have, so it falls back to equal-weight fusion and raises an
-// RrfPointContext warning. Use uni.search below for real RRF.
+// Multi-source per-row score: vector + FTS, fused by an equal-weight mean
+// (method 'mean', the default). RRF needs ranks, which a per-row call does not
+// have, so method 'rrf' with two sources is refused. Use uni.search for RRF.
 MATCH (d:Document)
 RETURN d.title,
   similar_to([d.embedding, d.content], [$query_vector, $query_text]) AS score

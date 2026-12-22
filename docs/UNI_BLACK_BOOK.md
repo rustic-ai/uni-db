@@ -5187,7 +5187,7 @@ Uni provides two syntaxes for similarity search. They serve **different purposes
 |---|---|---|
 | `n.embedding ~= $query` | **Top-K index scan** — desugars to `uni.vector.query` procedure, returns nearest neighbors from the vector index | "Find the 10 most similar documents from millions" |
 | `similar_to(n.embedding, $q)` | **Per-row scoring** — evaluates inline within `MATCH`, scores each already-bound node | "Score this matched node's similarity" |
-| `similar_to([sources], [queries])` | **Hybrid fusion** — combines vector + FTS scores via RRF or weighted fusion in a single expression | "Rank by combined semantic + keyword relevance" |
+| `similar_to([sources], [queries])` | **Hybrid fusion** — combines vector + FTS scores by an equal-weight mean or weighted fusion in a single expression | "Rank by combined semantic + keyword relevance" |
 
 The `~=` operator is **vector-only** and cannot do FTS or hybrid search. For hybrid search, use `similar_to()` with multi-source arrays.
 
@@ -5336,7 +5336,7 @@ RETURN d.title,
   similar_to([d.embedding, d.content], [$qvec, $qtxt]) AS score
 ORDER BY score DESC
 ```
-This uses RRF fusion by default, with proper BM25 score normalization (saturation to [0, 1]).
+This uses the equal-weight mean (`method: 'mean'`) by default, with proper BM25 score normalization (saturation to [0, 1]).
 
 **Incorrect — naive addition of two separate calls:**
 ```cypher
@@ -5352,10 +5352,32 @@ Adding raw scores mixes incompatible scales (cosine similarity [0, 1] vs unbound
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `method` | String | `'rrf'` | Fusion method: `'rrf'` or `'weighted'` |
-| `weights` | List\<Float\> | Equal | Per-source weights for weighted fusion (must sum to 1.0) |
-| `k` | Integer | `60` | RRF constant (higher = less weight to rank position) |
-| `fts_k` | Float | `1.0` | BM25 saturation constant: `score / (score + fts_k)` |
+| `method` | String | `'mean'` | Fusion method: `'mean'` (equal weights), `'weighted'`, or `'rrf'` (one source only) |
+| `weights` | List\<Float\> | — | Per-source weights; required with, and only with, `'weighted'` (must sum to 1.0) |
+| `fts_k` | Float > 0 | `1.0` | BM25 saturation constant: `score / (score + fts_k)`; only with a full-text source |
+
+The options are read once by `uni_query_functions::similar_to::parse_options`
+through `uni_common::options::OptionMap`: `method` selects which keys are read,
+and `finish()` refuses the rest (`k` included, which was never read), so a
+refusal is `UniError::InvalidArgument { arg: "similar_to" }`. Every evaluator
+calls it: `SimilarToExecExpr` (a literal or parameter map is checked at plan
+time by `check_constant_options` in `compile_similar_to`, a per-row map at each
+batch and refused if it varies by row), and the storage-free evaluators
+(`expr_eval`, `locy_eval`, the DataFusion UDF) through
+`eval_similar_to_pure_args`. `validate_options` checks weights against the
+number of sources and refuses `'rrf'` over several sources: a per-row score has
+no ranked list, so the old "RRF" was the mean under another name.
+
+`uni.search`, `uni.vector.query`, `uni.fts.query` and `uni.sparse.query`
+(`df_graph/search_procedures.rs`) read their options the same way. In
+`uni.search`, `parse_search_options` reads the keys of the chosen `method`
+(`Fusion`) and of the configured arms (`parse_search_arms`): ANN knobs only
+with a vector arm (passed to `vector_search` as `VectorQueryOpts`),
+`sparse_query` required exactly with a sparse arm, and two- vs three-way
+weighted fusion chosen from the configured sparse arm, never from the hits it
+returned. `parse_reranker_options` is shared by all four and reads the
+cross-encoder or the MaxSim keys, not both; the multi-vector and sparse paths
+now run the rerank stage too.
 
 ### Implementation
 
@@ -6587,7 +6609,9 @@ operator's proof to go through one of them.
 
 # Part IX: Graph Algorithms
 
-Uni includes **37 native graph algorithms** (the `uni-algo` registry) organized by category, plus six built-ins authored as algorithm providers, all called as procedures via `CALL uni.algo.*` (the `uni.` prefix may be omitted). Arguments are positional: every native algorithm takes `(nodeLabels, relationshipTypes, ...)` first, then its own arguments in order; a map argument is not read as named options.
+Uni includes **37 native graph algorithms** (the `uni-algo` registry) organized by category, plus six built-ins authored as algorithm providers, all called as procedures via `CALL uni.algo.*` (the `uni.` prefix may be omitted). Two call shapes reach a native algorithm (`crates/uni-query/src/procedures_plugin/algo.rs`). Positional: `(nodeLabels, relationshipTypes, ...)` first, then the algorithm's own arguments in declared order, checked by `ProcedureSignature::validate_args`. Maps: `(graphRef, config)`, where `graphRef` is decoded by `uni_algo::parse_graph_ref_in` into a Native, Cypher or Named `ProjectionInput`, and `config` is read by `build_arg_vec` through a `uni_common::options::OptionMap`.
+
+**Inputs are consumed or refused.** `build_arg_vec` reads every algorithm-specific argument of the signature (required and optional) by name and type and refuses every other key (`OptionMap::finish`); `AlgoProcedure::refused_keys` gives a dedicated reason for keys callers plausibly pass (`write` / `writeProperty` on `labelPropagation`: algorithms are `ProcedureMode::Read` and write nothing). `parse_graph_ref_in` accepts only the keys of the variant it selects. The `graphRef` weight is routed to the argument `AlgoProcedure::weight_arg` names (`capacityProperty` for `fordFulkerson` / `maxFlow`) and refused when that is `None` or when the config gives the argument another value; with a Cypher graphRef only `weightColumn` carries weights, with a Named one only the stored projection does. `AlgoProcedure::reverse_adjacency` (from the adapter's `include_reverse`, or `direction` for `degreeCentrality`) decides whether the projection carries in-edges: a `graphRef` `includeReverse` that contradicts it is refused, and so is a named projection built without in-edges for an algorithm that reads them (PageRank pulls through in-edges and would otherwise score every node alike). Integer options go through `opt_u64` / `req_u64`, which refuse negative and non-integer values instead of falling back to a default. Every refusal is an `OptionError` (`InvalidOption:` tag), which the API classifies as `UniError::InvalidArgument`. The guest-algorithm resolver uses `parse_embedded_graph_ref`, since a guest's trailing config object carries its own options beside the graphRef keys.
 
 ## Algorithm Catalog
 
@@ -6616,7 +6640,7 @@ graph TB
 | `uni.algo.astar` | A* with heuristic guidance | Spatial routing |
 | `uni.algo.kShortestPaths` | K distinct shortest paths | Alternative routes |
 | `uni.algo.allSimplePaths` | All simple paths between nodes | Dependency analysis |
-| `uni.algo.allPairsShortestPath` | Floyd-Warshall for all pairs | Network diameter |
+| `uni.algo.allPairsShortestPath` | One BFS per source (hop counts), or one Dijkstra per source with `weightProperty`; `distance` is a Float | Network diameter |
 
 ### Centrality Algorithms
 

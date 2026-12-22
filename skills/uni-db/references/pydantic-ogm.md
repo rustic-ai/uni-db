@@ -416,6 +416,9 @@ hits = (
     .all()
 )
 top = hits[0].search_scores.score  # fused score
+# weights=/alpha= need a method that reads them (weights: weighted/relative_score/rsf/dbsf;
+# alpha: two-way weighted) and rrf_k needs 'rrf', else QueryError. weights has 3 entries
+# with a sparse arm, 2 ([vector, fts]) without.
 
 deleted = session.query(Person).filter(Person.age < 18).delete()
 updated = session.query(Person).filter(Person.age < 18).update(age=None)
@@ -640,7 +643,8 @@ with UniSession(db) as session:
             vector=("embedding", query_vec),          # precomputed dense (or bare "embedding" to auto-embed)
             fts=("content", "quarterly revenue"),      # FTS query text (also the auto-embed text)
             sparse=("splade", SparseVector.from_dict({1: 1.4, 7: 0.9})),
-            method="rrf",                              # or "weighted" + weights=[v, f, s] / alpha=
+            method="rrf",                              # None (default) = engine's 'rrf'; or "weighted" /
+                                                       # "relative_score" / "rsf" / "dbsf" + weights=[v, f, s]
             k=10,
         )
         .all()

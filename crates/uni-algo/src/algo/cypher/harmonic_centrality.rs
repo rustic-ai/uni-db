@@ -16,7 +16,9 @@ impl GraphAlgoAdapter for HarmonicCentralityAdapter {
     type Algo = HarmonicCentrality;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
-        vec![]
+        // Distances are weighted (Dijkstra) when the projection carries
+        // weights; this argument is how a Native projection gets them.
+        vec![("weightProperty", ValueType::String, Some(Value::Null))]
     }
 
     fn yields() -> Vec<(&'static str, ValueType)> {
@@ -29,6 +31,10 @@ impl GraphAlgoAdapter for HarmonicCentralityAdapter {
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
         Ok(vid_pair_rows(result.scores))
+    }
+
+    fn weight_arg_index() -> Option<usize> {
+        Some(0)
     }
 }
 

@@ -4,7 +4,7 @@
 //! uni.algo.maximalCliques procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, MaximalCliques, MaximalCliquesConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, opt_u64};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ impl GraphAlgoAdapter for MaximalCliquesAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<MaximalCliquesConfig> {
         Ok(MaximalCliquesConfig {
-            min_size: args[0].as_u64().unwrap_or(2) as usize,
+            min_size: opt_u64(&args, 0, Self::NAME, "minSize")?.unwrap_or(2) as usize,
         })
     }
 

@@ -201,7 +201,7 @@ A per-row expression for `WHERE`, `RETURN`, `ORDER BY`, and Locy rule bodies. Sc
 |---|---|---|
 | `n.embedding ~= $query` | **Top-K index scan** — desugars to `uni.vector.query`, returns nearest neighbors from vector index | "Find top 10 from millions" |
 | `similar_to(n.embedding, $q)` | **Per-row scoring** — evaluates inline, scores each already-bound node | "Score this matched node" |
-| `similar_to([sources], [queries])` | **Multi-source fusion** — combines vector + FTS per row; the default `'rrf'` falls back to equal-weight averaging here (see gotcha below) | "Rank by semantic + keyword" |
+| `similar_to([sources], [queries])` | **Multi-source fusion** — combines vector + FTS per row; the default `'mean'` averages the per-source scores (see gotcha below) | "Rank by semantic + keyword" |
 
 `~=` is **vector-only** (no FTS, no hybrid). For hybrid, use `similar_to()` with multi-source arrays.
 
@@ -257,18 +257,20 @@ RETURN p.name, similar_to(
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `method` | String | `'rrf'` | `'rrf'` or `'weighted'` |
-| `weights` | List\<Float\> | — | Per-source weights, one per source, summing to 1.0 (±0.01; otherwise an error). **Required** with `method: 'weighted'` (omitting it is a `WeightsRequired` error) |
-| `k` | Integer | `60` | RRF constant |
-| `fts_k` | Float | `1.0` | BM25 saturation constant: `score / (score + fts_k)` |
+| `method` | String | `'mean'` | `'mean'` (equal-weight average), `'weighted'`, or `'rrf'` (one source only) |
+| `weights` | List\<Float\> | — | Per-source weights, one per source, summing to 1.0 (±0.01). **Required** with `method: 'weighted'` and refused with any other method |
+| `fts_k` | Float > 0 | `1.0` | BM25 saturation constant: `score / (score + fts_k)`; refused when no source is full-text |
 
-**Gotcha -- RRF in point context:** `similar_to()` scores one node at a time (no ranked list), so RRF degenerates to equal-weight averaging. A `RrfPointContext` warning is emitted. Use `method: 'weighted'` for explicit control.
+Every other key is refused (`InvalidArgument`), including `k`, which was once
+documented as an RRF constant but never read.
+
+**Gotcha -- no RRF in point context:** `similar_to()` scores one node at a time (no ranked list), so `method: 'rrf'` with more than one source is refused. The default `'mean'` averages the scores; use `method: 'weighted'` for explicit weights, or `CALL uni.search` for rank fusion.
 
 ### Correct vs Incorrect Hybrid Search
 
 **Correct — single `similar_to` with multi-source arrays:**
 ```cypher
-// Default method ('rrf') = equal-weight averaging per row (RrfPointContext warning); BM25 normalized
+// Default method ('mean') = equal-weight averaging per row; BM25 normalized
 MATCH (d:Doc)
 RETURN d.title,
   similar_to([d.embedding, d.content], [$qvec, $qtxt]) AS score
@@ -355,7 +357,7 @@ The `properties` map keys are `{vector, fts, sparse}`.
 
 ### 3-Way (dense + FTS + sparse)
 
-The sparse arm is **opt-in** and requires **both** halves — either alone is a silent no-op:
+The sparse arm is **opt-in** and requires **both** halves — either alone is refused:
 1. `sparse: 'prop'` in the `properties` map (the sparse vector property), AND
 2. `options.sparse_query` — a `{indices, values}` map or a native sparse vector.
 
@@ -363,20 +365,23 @@ The sparse arm is **opt-in** and requires **both** halves — either alone is a 
 
 | Option | Values | Default | Description |
 |---|---|---|---|
-| `method` | `'rrf'`, `'weighted'`, `'relative_score'` (alias `'rsf'`), `'dbsf'` | `'rrf'` | Fusion algorithm. `relative_score` min-max normalizes each source then takes the weighted sum; `dbsf` z-score normalizes each source then sums. An unknown method falls back to RRF |
-| `alpha` | 0.0 - 1.0 | 0.5 | Vector/FTS blend weight (**2-way only**) |
-| `weights` | List\<Float\> | equal thirds | 3-way weights `[vector, fts, sparse]` (`weighted`, `relative_score`, `dbsf`) |
-| `rrf_k` | Integer | 60 | RRF constant |
-| `over_fetch` | Float | 2.0 | Over-fetch factor; each branch retrieves `k * over_fetch` |
+| `method` | `'rrf'`, `'weighted'`, `'relative_score'` (alias `'rsf'`), `'dbsf'` | `'rrf'` | Fusion algorithm. `relative_score` min-max normalizes each source then takes the weighted sum; `dbsf` z-score normalizes each source then sums. Any other value is refused |
+| `alpha` | 0.0 - 1.0 | 0.5 | Vector/FTS blend weight (**`weighted`, 2-way only**; refused with `weights` or a sparse arm) |
+| `weights` | List\<Float\> | equal | `[vector, fts]`, or `[vector, fts, sparse]` when a sparse arm is configured (`weighted`, `relative_score`, `dbsf`); non-negative, not all zero, 0 for an unconfigured arm. Two-way weighted `[w_v, w_f]` = `alpha w_v/(w_v+w_f)` |
+| `rrf_k` | Integer | 60 | RRF constant (`rrf` only) |
+| `over_fetch` | Float >= 1 | 2.0 | Over-fetch factor; each branch retrieves `k * over_fetch` |
+| `nprobes` / `refine_factor` / `ef_search` (`ef`) | Integer >= 1 | Lance default | ANN tuning for the vector arm (needs a `vector` arm) |
 | `sparse_query` | Map or sparse vector | `null` | `{indices, values}`; enables the sparse arm (with `sparse:` key) |
 | `reranker` | String | `null` | Xervo alias for cross-encoder, OR the literal `'maxsim'` for ColBERT MaxSim rerank (see [Section 12](#12-cross-encoder-reranking)) |
 | `reranker_property` | String | FTS property | Node text property for cross-encoder document input |
-| `reranker_k` | Integer | `k * 3` | Over-fetch for reranking (clamped to [k, 1000]) |
-| `reranker_query` | String | `query_text` | Override query text for cross-encoder |
-| `maxsim_query` | List\<Vector\> | — | Multivector query (only when `reranker: 'maxsim'`) |
-| `maxsim_metric` | String | — | MaxSim distance metric (only when `reranker: 'maxsim'`) |
+| `reranker_k` | Integer | `k * 3` | Over-fetch for reranking; must be between `k` and `max(k, 1000)` |
+| `reranker_query` | String | `query_text` | Override query text for cross-encoder (refused with `'maxsim'`) |
+| `maxsim_query` | List\<Vector\> | — | Multivector query (required with, and only with, `reranker: 'maxsim'`) |
+| `maxsim_metric` | String | `'cosine'` | `'cosine'`, `'dot'`, `'l2'`/`'euclidean'` (only with `reranker: 'maxsim'`) |
 
-> **Not plumbed through `uni.search`:** ANN-tuning knobs `nprobes` / `refine_factor` / `ef_search` are not exposed here.
+A key the chosen method or the configured arms do not read is refused with
+`InvalidArgument` naming it, as is an unknown `properties` key or a
+`query_vector` without a `vector` arm.
 
 ### YIELD Columns
 
@@ -418,7 +423,7 @@ YIELD node, score, vector_score, fts_score
 RETURN node.title, score, vector_score, fts_score
 
 // 3-way: dense + FTS + sparse (sparse needs BOTH the `sparse:` key
-// AND options.sparse_query — either alone is a silent no-op)
+// AND options.sparse_query — either alone is refused)
 CALL uni.search('Document',
     {vector: 'embedding', fts: 'content', sparse: 'sparse_embedding'},
     'graph databases', null, 10, null,
@@ -856,7 +861,7 @@ Added to the options map (last argument) of any search procedure:
 |---|---|---|---|
 | `reranker` | String | `null` (disabled) | Xervo model alias for the cross-encoder (e.g. `'rerank/minilm'`). Enables reranking when present. |
 | `reranker_property` | String | FTS property (hybrid/FTS) or **required** (vector) | Node property whose text is fed as the "document" side of the cross-encoder. |
-| `reranker_k` | Integer | `k * 3` | Number of candidates to over-fetch for reranking. Clamped to `[k, 1000]`. |
+| `reranker_k` | Integer | `k * 3` (at most `max(k, 1000)`) | Number of candidates to over-fetch for reranking. Must be between `k` and `max(k, 1000)`; a value outside is refused. |
 | `reranker_query` | String | Query arg | Override query text for the cross-encoder. **Required** when `uni.vector.query` receives a pre-computed vector (not text). |
 
 ### YIELD Columns

@@ -4,7 +4,9 @@
 //! uni.algo.kShortestPaths procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, KShortestPaths, KShortestPathsConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg, req_u64,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -33,13 +35,12 @@ impl GraphAlgoAdapter for KShortestPathsAdapter {
     }
 
     fn to_config(args: Vec<Value>) -> Result<KShortestPathsConfig> {
-        // `k` is type-validated by `ProcedureSignature::validate_args` to be
-        // a `ValueType::Int`, so `as_u64` is safe; we keep `unwrap_or(1)` as
-        // a defensive fallback for the documented default.
+        // `validate_args` admits any integer as `ValueType::Int`; a negative
+        // `k` used to become 1 through `as_u64().unwrap_or(1)`.
         Ok(KShortestPathsConfig {
             source: parse_vid_arg(&args[0], "startNode")?,
             target: parse_vid_arg(&args[1], "endNode")?,
-            k: args[2].as_u64().unwrap_or(1) as usize,
+            k: req_u64(&args, 2, Self::NAME, "k")? as usize,
         })
     }
 

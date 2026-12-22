@@ -147,7 +147,7 @@ YIELD vid, score, rerank_score
 | `k` | Integer | Number of results |
 | `filter` | String | (optional) Pre-filter clause applied before scoring |
 | `threshold` | Float | (optional) Minimum `score` to return |
-| `options` | Map | (optional) e.g. `{over_fetch: 4.0}` |
+| `options` | Map | (optional) `over_fetch` (>= 1.0, default 4.0) and the reranker options (`reranker`, `reranker_property`, `reranker_k`, `reranker_query`, `maxsim_query`, `maxsim_metric`; see [Reranking](../features/hybrid-search.md#reranking-cross-encoder-maxsim)). Any other key is refused |
 
 ### YIELD columns
 
@@ -155,7 +155,7 @@ YIELD vid, score, rerank_score
 |---|---|---|
 | `vid` | Integer | Vertex id of the matched document |
 | `score` | Float | The sparse **dot product** of query against document weights — **higher = more similar** |
-| `rerank_score` | Float | Equal to `score` (`uni.sparse.query` does not apply a reranker) |
+| `rerank_score` | Float | The reranker's score with a `reranker`; otherwise equal to `score` |
 
 !!! note "`score` is the dot product"
     Unlike cosine-based dense search, `uni.sparse.query` returns the raw **dot product** of the query weights against the stored document weights. Higher is more similar. There is no separate `distance` or `sparse_score` column — the relevance value is `score`.

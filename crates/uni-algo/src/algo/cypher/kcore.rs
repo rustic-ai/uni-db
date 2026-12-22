@@ -4,7 +4,9 @@
 //! uni.algo.kCore procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, KCore, KCoreConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, vid_pair_rows};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, vid_pair_rows,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::Value;
@@ -25,7 +27,7 @@ impl GraphAlgoAdapter for KCoreAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<KCoreConfig> {
         Ok(KCoreConfig {
-            k: args[0].as_u64().map(|v| v as usize),
+            k: opt_u64(&args, 0, Self::NAME, "k")?.map(|v| v as usize),
         })
     }
 

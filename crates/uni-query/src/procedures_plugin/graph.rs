@@ -24,7 +24,8 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
-use uni_algo::{ProjectionInput, parse_graph_ref};
+use uni_algo::{ProjectionInput, parse_graph_ref_in};
+use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
@@ -150,7 +151,7 @@ impl ProjectProcedure {
                     "config",
                     ArgType::Primitive(DataType::LargeBinary),
                     ScalarValue::LargeBinary(Some(b"{}".to_vec())),
-                    "Materialisation options (currently unused).",
+                    "Materialisation options; none are defined yet, so the map must be empty.",
                 ),
             ],
             yields: vec![
@@ -169,6 +170,41 @@ impl ProjectProcedure {
                 .to_owned(),
         })
     }
+}
+
+/// Read `uni.graph.project`'s `config` argument.
+///
+/// No materialisation option is defined yet, so every key is refused rather
+/// than accepted and ignored; a missing or `null` config is empty.
+///
+/// # Errors
+///
+/// An [`OptionError`] for a config that is not a map, or for any key.
+fn project_options(config: Option<&ColumnarValue>) -> Result<(), OptionError> {
+    const CONTEXT: &str = "uni.graph.project";
+    let json = match config {
+        None | Some(ColumnarValue::Scalar(ScalarValue::Null)) => serde_json::Value::Null,
+        Some(
+            ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b)))
+            | ColumnarValue::Scalar(ScalarValue::Binary(Some(b))),
+        ) => serde_json::from_slice(b).map_err(|e| {
+            OptionError::new(
+                CONTEXT,
+                None,
+                OptionErrorKind::NotAMap,
+                format!("config is not a valid map: {e}"),
+            )
+        })?,
+        Some(other) => {
+            return Err(OptionError::new(
+                CONTEXT,
+                None,
+                OptionErrorKind::NotAMap,
+                format!("config must be a map, got {other:?}"),
+            ));
+        }
+    };
+    OptionMap::from_json(CONTEXT, &json)?.finish()
 }
 
 impl ProcedurePlugin for ProjectProcedure {
@@ -191,8 +227,9 @@ impl ProcedurePlugin for ProjectProcedure {
             .map(arg_to_json)
             .transpose()?
             .ok_or_else(|| FnError::new(0x824, "uni.graph.project: graphRef (Map) required"))?;
-        let projection_input = parse_graph_ref(&graph_ref)
+        let projection_input = parse_graph_ref_in("uni.graph.project graphRef", &graph_ref)
             .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?;
+        project_options(args.get(2)).map_err(|e| FnError::new(0x820, e.to_string()))?;
 
         // The projection catalog is shared by every session and is not undone
         // by a rollback (as in GDS), so a projection built over a
@@ -254,7 +291,7 @@ impl ProcedurePlugin for ProjectProcedure {
                         .property_manager(host.property_manager().cloned())
                         .node_labels(&node_labels.iter().map(String::as_str).collect::<Vec<_>>())
                         .edge_types(&edge_types.iter().map(String::as_str).collect::<Vec<_>>())
-                        .include_reverse(include_reverse);
+                        .include_reverse(include_reverse.unwrap_or(true));
                     if let Some(wp) = weight_property {
                         builder = builder.weight_property(&wp);
                     }
@@ -300,7 +337,7 @@ impl ProcedurePlugin for ProjectProcedure {
                         &node_rows,
                         &edge_rows,
                         weight_column.as_deref(),
-                        include_reverse,
+                        include_reverse.unwrap_or(true),
                     )
                     .map_err(|e| {
                         datafusion::error::DataFusionError::Execution(format!(

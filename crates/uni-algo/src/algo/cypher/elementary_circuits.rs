@@ -4,7 +4,7 @@
 //! uni.algo.elementaryCircuits procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, ElementaryCircuits, ElementaryCircuitsConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, opt_u64};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ impl GraphAlgoAdapter for ElementaryCircuitsAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<ElementaryCircuitsConfig> {
         Ok(ElementaryCircuitsConfig {
-            limit: args[0].as_u64().unwrap_or(1000) as usize,
+            limit: opt_u64(&args, 0, Self::NAME, "limit")?.unwrap_or(1000) as usize,
             ..Default::default()
         })
     }

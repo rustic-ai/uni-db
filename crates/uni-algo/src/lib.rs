@@ -9,4 +9,7 @@ pub use algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
 pub use algo::projection::{GraphProjection, ProjectionBuilder, ProjectionConfig};
-pub use projection_input::{GraphRefParseError, ProjectionInput, parse_graph_ref};
+pub use projection_input::{
+    GRAPH_REF_KEYS, GraphRefParseError, ProjectionInput, parse_embedded_graph_ref, parse_graph_ref,
+    parse_graph_ref_in,
+};

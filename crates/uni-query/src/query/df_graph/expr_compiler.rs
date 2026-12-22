@@ -1358,9 +1358,16 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             .map(|e| self.compile(e, input_schema))
             .collect::<Result<Vec<_>>>()?;
 
-        // Compile options if present
+        // Compile options if present; a constant map is checked now.
         let options_child = if args.len() == 3 {
-            Some(self.compile(&args[2], input_schema)?)
+            let child = self.compile(&args[2], input_schema)?;
+            if is_plan_constant(&args[2]) {
+                crate::query::df_graph::similar_to_expr::check_constant_options(
+                    &child,
+                    source_exprs.len(),
+                )?;
+            }
+            Some(child)
         } else {
             None
         };
@@ -2974,6 +2981,17 @@ fn extract_property_names(expr: &Expr) -> Vec<Option<String>> {
             })
             .collect(),
         _ => vec![None],
+    }
+}
+
+/// Whether `expr` holds no row data: literals, parameters, and lists or maps
+/// of them.
+fn is_plan_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::List(items) => items.iter().all(is_plan_constant),
+        Expr::Map(entries) => entries.iter().all(|(_, v)| is_plan_constant(v)),
+        _ => false,
     }
 }
 

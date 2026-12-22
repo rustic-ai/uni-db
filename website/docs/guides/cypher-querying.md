@@ -1896,6 +1896,8 @@ RETURN p.title, cites
 
 Uni provides graph algorithms as `uni.algo.*` procedures. Most take the node labels and relationship types to project as their first two arguments, followed by algorithm-specific arguments. See [Graph Algorithms](../features/graph-algorithms.md) for more.
 
+They also take a `(graphRef, config)` pair of maps, such as `uni.algo.pageRank({nodeLabels: ['User'], edgeTypes: ['FOLLOWS']}, {dampingFactor: 0.9})`. Every key of both maps is validated: an unknown, mistyped or unsupported key (a negative iteration count, `write` on `labelPropagation`, which is read-only) is refused with an `InvalidArgument` error that lists the accepted keys. See [Configuration Maps](../features/graph-algorithms.md#configuration-maps).
+
 ### Centrality Algorithms
 
 | Algorithm | Procedure | Description |

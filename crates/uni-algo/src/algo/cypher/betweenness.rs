@@ -4,7 +4,9 @@
 //! uni.algo.betweenness procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, Betweenness, BetweennessConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, vid_pair_rows};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, vid_pair_rows,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -29,7 +31,7 @@ impl GraphAlgoAdapter for BetweennessAdapter {
     fn to_config(args: Vec<Value>) -> Result<BetweennessConfig> {
         Ok(BetweennessConfig {
             normalize: args[0].as_bool().unwrap_or(true),
-            sampling_size: args[1].as_u64().map(|v| v as usize),
+            sampling_size: opt_u64(&args, 1, Self::NAME, "samplingSize")?.map(|v| v as usize),
         })
     }
 

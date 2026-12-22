@@ -311,6 +311,13 @@ pub enum QueryWarning {
     },
     /// RRF fusion was requested in point-computation context where no global
     /// ranking is available, so it degenerated to equal-weight fusion.
+    ///
+    /// No longer emitted: `similar_to`'s default fusion is `method: 'mean'`,
+    /// and an explicit `method: 'rrf'` over several sources is refused.
+    #[deprecated(
+        since = "6.1.0",
+        note = "never emitted: similar_to defaults to method 'mean' and refuses 'rrf' over several sources"
+    )]
     RrfPointContext,
     /// Generic warning message.
     Other(String),
@@ -337,6 +344,7 @@ impl std::fmt::Display for QueryWarning {
                     label, property
                 )
             }
+            #[expect(deprecated, reason = "kept for one release so matches keep compiling")]
             QueryWarning::RrfPointContext => {
                 write!(
                     f,

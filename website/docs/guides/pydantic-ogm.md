@@ -311,7 +311,8 @@ hits = (
         vector=("embedding", query_vec),       # (property, precomputed vec); bare "embedding" auto-embeds
         fts=("content", "quarterly revenue"),   # (property, full-text query text)
         sparse=("splade", sparse_vec),          # (property, sparse query)
-        method="rrf",                           # or "weighted" with weights=[v, f, s] / alpha=
+        method="rrf",                           # default (None) = engine default 'rrf'; or "weighted",
+                                                # "relative_score"/"rsf", "dbsf" with weights=[v, f, s]
         k=10,
     )
     .all()
@@ -344,7 +345,11 @@ for doc in hits:
     least one of `vector` / `fts` / `sparse`; a single shared query text (from `fts`'s text or the
     `query_text=` kwarg) drives both full-text matching and dense auto-embed. See
     [Hybrid Search](../features/hybrid-search.md) for fusion methods (RRF vs weighted) and score
-    transparency.
+    transparency. `method` defaults to `None`, which leaves the choice to the engine (`'rrf'`).
+    `weights` and `alpha` need a method that reads them (`weights`: `'weighted'`,
+    `'relative_score'`/`'rsf'`, `'dbsf'`; `alpha`: two-way `'weighted'`), and `rrf_k` needs
+    `'rrf'`; otherwise `hybrid_search()` raises `QueryError`. `weights` has 3 entries
+    `[vector, fts, sparse]` with a sparse arm and 2 `[vector, fts]` without one.
 
 ## Creating Edges
 

@@ -697,6 +697,75 @@ async fn dense_hnsw_ef_search_raises_recall() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Mean recall@k of `uni.search` with only a vector arm, over `queries`.
+async fn hybrid_mean_recall(
+    db: &Uni,
+    corpus: &[(String, Dense)],
+    queries: &[Dense],
+    k: usize,
+    options: &str,
+) -> anyhow::Result<f64> {
+    let cypher = format!(
+        "CALL uni.search('Doc', {{vector: 'emb'}}, '', $q, $k, null, {options}) \
+         YIELD node, score RETURN node.title AS title, score"
+    );
+    let mut total = 0.0;
+    for q in queries {
+        let rows = db
+            .session()
+            .query_with(&cypher)
+            .param("q", vec_value(q))
+            .param("k", Value::Int(k as i64))
+            .fetch_all()
+            .await?;
+        let engine: Vec<(String, f64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<String>("title").unwrap(),
+                    r.get::<f64>("score").unwrap(),
+                )
+            })
+            .collect();
+        total += recall_at_k(q, &engine, corpus, k);
+    }
+    Ok(total / queries.len() as f64)
+}
+
+/// `uni.search` passes `ef_search` to its vector arm, as `uni.vector.query`
+/// does (it used to search with Lance's defaults whatever was given).
+///
+/// Same corpus and thresholds as [`dense_hnsw_ef_search_raises_recall`];
+/// `over_fetch: 1` keeps the retrieval depth at `k` so the beam is the only
+/// variable.
+#[tokio::test]
+async fn hybrid_hnsw_ef_search_raises_recall() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    db.schema()
+        .label("Doc")
+        .property("title", DataType::String)
+        .property("emb", DataType::Vector { dimensions: DIM })
+        .index("emb", hnsw_cosine())
+        .apply()
+        .await?;
+    let corpus = build_corpus(RECALL_CORPUS, 0xEF5E_A4C8);
+    insert_docs(&db, &corpus, true).await?;
+    db.indexes().rebuild("Doc", false).await?;
+
+    let k = 10;
+    let queries = probe_queries(0xBEA7_5EED);
+    let low =
+        hybrid_mean_recall(&db, &corpus, &queries, k, "{ef_search: 10, over_fetch: 1}").await?;
+    let high =
+        hybrid_mean_recall(&db, &corpus, &queries, k, "{ef_search: 512, over_fetch: 1}").await?;
+    assert!(
+        high - low >= 0.05,
+        "uni.search must pass ef_search to the vector arm: ef_search=10 mean \
+         recall@{k}={low:.3} vs ef_search=512 mean recall@{k}={high:.3}"
+    );
+    Ok(())
+}
+
 /// **The ANN directional oracle.** Recall must be non-decreasing in `ef_search`
 /// across a whole ladder, not merely between two hand-picked endpoints.
 ///

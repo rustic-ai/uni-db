@@ -503,7 +503,8 @@ hits = (
         vector=("embedding", query_vec),       # (property, precomputed vec) or bare "embedding" to auto-embed
         fts=("content", "quarterly revenue"),   # (property, full-text query)
         sparse=("splade", sparse_vec),          # (property, sparse query)
-        method="rrf",                           # or "weighted" with weights=[v, f, s] / alpha=
+        method="rrf",                           # default (None) = engine default 'rrf'; or "weighted",
+                                                # "relative_score"/"rsf", "dbsf" with weights=[v, f, s]
         k=10,
     )
     .all()

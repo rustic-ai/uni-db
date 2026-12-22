@@ -439,9 +439,9 @@ class TestHybridSearchCypher:
             self._make_builder().hybrid_search(k=10)
 
     def test_bad_weights_length_raises(self):
-        with pytest.raises(QueryError):
+        with pytest.raises(QueryError, match="2 entries"):
             self._make_builder().hybrid_search(
-                vector=("embedding", [1.0]), weights=[0.5, 0.5]
+                vector=("embedding", [1.0]), method="weighted", weights=[0.5]
             )
 
     def test_property_proxy_resolves(self):
@@ -485,6 +485,88 @@ class TestHybridSearchCypher:
         q = self._make_builder().hybrid_search(vector=("embedding", [1.0])).limit(7)
         cypher, _ = q._build_cypher()
         assert "LIMIT 7" in cypher
+
+    def test_default_method_omitted(self):
+        # No method given: the options map carries none, so the engine's
+        # default applies (it used to be forced to 'rrf').
+        q = self._make_builder().hybrid_search(
+            vector=("embedding", [1.0]), fts=("name", "q")
+        )
+        cypher, _ = q._build_cypher()
+        assert "method:" not in cypher
+
+    def test_weights_without_method_raises(self):
+        # Used to emit method 'rrf' plus weights, which the engine dropped.
+        with pytest.raises(QueryError, match="weights apply only to method"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                fts=("name", "q"),
+                sparse=("emb", {1: 1.0}),
+                weights=[0.4, 0.2, 0.4],
+            )
+
+    def test_two_way_weights_allowed(self):
+        q = self._make_builder().hybrid_search(
+            vector=("embedding", [1.0]),
+            fts=("name", "q"),
+            method="weighted",
+            weights=[0.7, 0.3],
+        )
+        cypher, _ = q._build_cypher()
+        assert "method: 'weighted'" in cypher
+        assert "weights: [0.7, 0.3]" in cypher
+
+    def test_weights_length_follows_sparse_arm(self):
+        with pytest.raises(QueryError, match="3 entries"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                sparse=("emb", {1: 1.0}),
+                method="dbsf",
+                weights=[0.5, 0.5],
+            )
+        with pytest.raises(QueryError, match="2 entries"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                fts=("name", "q"),
+                method="weighted",
+                weights=[0.5, 0.3, 0.2],
+            )
+
+    def test_options_outside_method_raise(self):
+        with pytest.raises(QueryError, match="alpha applies only"):
+            self._make_builder().hybrid_search(vector=("embedding", [1.0]), alpha=0.7)
+        with pytest.raises(QueryError, match="rrf_k applies only"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]), method="dbsf", rrf_k=10
+            )
+        with pytest.raises(QueryError, match="not both"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                fts=("name", "q"),
+                method="weighted",
+                alpha=0.7,
+                weights=[0.7, 0.3],
+            )
+        with pytest.raises(QueryError, match="two-way"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                sparse=("emb", {1: 1.0}),
+                method="weighted",
+                alpha=0.7,
+            )
+        with pytest.raises(QueryError, match="unknown method"):
+            self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]),
+                method="weigthed",  # type: ignore[arg-type]
+            )
+
+    def test_all_engine_methods_accepted(self):
+        for method in ("rrf", "weighted", "relative_score", "rsf", "dbsf"):
+            q = self._make_builder().hybrid_search(
+                vector=("embedding", [1.0]), fts=("name", "q"), method=method
+            )
+            cypher, _ = q._build_cypher()
+            assert f"method: '{method}'" in cypher
 
     def test_weighted_three_sources_no_weights_ok(self):
         # Not an error: the engine falls back to equal thirds.

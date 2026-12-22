@@ -6,6 +6,7 @@ pub mod inverted_index_prefilter;
 pub mod inverted_index_test;
 pub mod json_fts_derived;
 pub mod knn_limit_semantics;
+pub mod option_refusal;
 pub mod similar_to_integration;
 pub mod similarity_fast_path;
 pub mod vector_index_options_test;

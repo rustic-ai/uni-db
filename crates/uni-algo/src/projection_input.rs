@@ -11,6 +11,19 @@
 //! `Named` resolves through the per-`Database` `ProjectionStore`.
 
 use serde_json::Value;
+use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
+
+/// Every key a `graphRef` map can carry, across the three variants.
+pub const GRAPH_REF_KEYS: &[&str] = &[
+    "nodeLabels",
+    "edgeTypes",
+    "weightProperty",
+    "includeReverse",
+    "nodeQuery",
+    "edgeQuery",
+    "weightColumn",
+    "name",
+];
 
 /// Source of a graph projection for an algorithm invocation.
 ///
@@ -27,8 +40,11 @@ pub enum ProjectionInput {
         edge_types: Vec<String>,
         /// Optional edge property to read as scalar weight.
         weight_property: Option<String>,
-        /// When `true`, build the reverse CSR alongside the forward one.
-        include_reverse: bool,
+        /// `includeReverse` as given: build the reverse CSR alongside the
+        /// forward one. `None` when absent; the consumer decides (a
+        /// `uni.algo.*` call uses the algorithm's own need, `uni.graph.project`
+        /// defaults to `true`).
+        include_reverse: Option<bool>,
     },
     /// Build a CSR from two inner Cypher queries; the node query must
     /// yield an `id` column, the edge query must yield `source`/`target`
@@ -41,8 +57,8 @@ pub enum ProjectionInput {
         /// Optional name of the column in the edge query carrying the
         /// scalar weight.
         weight_column: Option<String>,
-        /// When `true`, build the reverse CSR alongside the forward one.
-        include_reverse: bool,
+        /// `includeReverse` as given; `None` when absent (see `Native`).
+        include_reverse: Option<bool>,
     },
     /// Look up a previously materialised projection from the per-
     /// `Database` `ProjectionStore` (resolved by the host crate;
@@ -55,6 +71,11 @@ pub enum ProjectionInput {
 
 /// Error returned by [`parse_graph_ref`] when the input map cannot be
 /// decoded as exactly one [`ProjectionInput`] variant.
+///
+/// `message` is the display text of an
+/// [`OptionError`](uni_common::options::OptionError): it starts with the
+/// `InvalidOption:` tag, so a host that carries it as text still reports
+/// `UniError::InvalidArgument`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphRefParseError {
     /// Human-readable message — flagged through to the caller's
@@ -70,13 +91,27 @@ impl std::fmt::Display for GraphRefParseError {
 
 impl std::error::Error for GraphRefParseError {}
 
-fn err(msg: impl Into<String>) -> GraphRefParseError {
-    GraphRefParseError {
-        message: msg.into(),
+impl From<OptionError> for GraphRefParseError {
+    fn from(e: OptionError) -> Self {
+        Self {
+            message: e.to_string(),
+        }
     }
 }
 
 /// Decode a `graphRef` map into one of the [`ProjectionInput`] variants.
+///
+/// Same as [`parse_graph_ref_in`] with the context `graphRef`.
+///
+/// # Errors
+///
+/// As [`parse_graph_ref_in`].
+pub fn parse_graph_ref(v: &Value) -> Result<ProjectionInput, GraphRefParseError> {
+    parse_graph_ref_in("graphRef", v)
+}
+
+/// Decode a `graphRef` map into one of the [`ProjectionInput`] variants,
+/// naming `context` (such as `uni.algo.pageRank graphRef`) in every error.
 ///
 /// Selection rules:
 /// - Presence of `nodeLabels` or `edgeTypes` → `Native`. `nodeQuery` /
@@ -86,127 +121,125 @@ fn err(msg: impl Into<String>) -> GraphRefParseError {
 /// - Presence of `name` (with no labels or queries) → `Named`.
 /// - Anything else is a parse error.
 ///
-/// Optional keys per variant:
-/// - `Native`: `weightProperty: String`, `includeReverse: Bool`.
-/// - `Cypher`: `weightColumn: String`, `includeReverse: Bool`.
+/// Accepted keys per variant; any other key is refused:
+/// - `Native`: `nodeLabels`, `edgeTypes`, `weightProperty: String`,
+///   `includeReverse: Bool`.
+/// - `Cypher`: `nodeQuery`, `edgeQuery`, `weightColumn: String`,
+///   `includeReverse: Bool`.
+/// - `Named`: `name`.
+///
+/// A `null` value reads as absent.
 ///
 /// # Errors
 ///
 /// Returns [`GraphRefParseError`] when the input is not a map, when key
 /// sets conflict (`nodeLabels` + `nodeQuery` together), when a required
-/// `Cypher` query is missing, or when the value attached to a key has the
-/// wrong shape (e.g. `nodeLabels` not an array of strings).
-pub fn parse_graph_ref(v: &Value) -> Result<ProjectionInput, GraphRefParseError> {
-    let map = v.as_object().ok_or_else(|| err("graphRef must be a Map"))?;
+/// `Cypher` query is missing, when a key does not belong to the selected
+/// variant, or when the value attached to a key has the wrong shape (e.g.
+/// `nodeLabels` not an array of strings).
+pub fn parse_graph_ref_in(context: &str, v: &Value) -> Result<ProjectionInput, GraphRefParseError> {
+    let refuse = |detail: &str| -> GraphRefParseError {
+        OptionError::new(context, None, OptionErrorKind::Invalid, detail).into()
+    };
+    let map = v
+        .as_object()
+        .ok_or_else(|| refuse("graphRef must be a Map"))?;
 
+    let variant = select_variant(map).map_err(refuse)?;
+
+    let mut opts = OptionMap::from_json_map(context, map)?;
+    let parsed = match variant {
+        Variant::Native => {
+            opts.set_mode("a Native graphRef");
+            let node_labels = opts.take::<Vec<String>>("nodeLabels")?.unwrap_or_default();
+            let edge_types = opts.take::<Vec<String>>("edgeTypes")?.unwrap_or_default();
+            let weight_property = opts.take::<String>("weightProperty")?;
+            let include_reverse = opts.take::<bool>("includeReverse")?;
+            ProjectionInput::Native {
+                node_labels,
+                edge_types,
+                weight_property,
+                include_reverse,
+            }
+        }
+        Variant::Cypher => {
+            opts.set_mode("a Cypher graphRef");
+            let node_query = opts.require::<String>("nodeQuery")?;
+            let edge_query = opts.require::<String>("edgeQuery")?;
+            let weight_column = opts.take::<String>("weightColumn")?;
+            let include_reverse = opts.take::<bool>("includeReverse")?;
+            ProjectionInput::Cypher {
+                node_query,
+                edge_query,
+                weight_column,
+                include_reverse,
+            }
+        }
+        Variant::Named => {
+            opts.set_mode("a Named graphRef");
+            let name = opts.require::<String>("name")?;
+            ProjectionInput::Named { name }
+        }
+    };
+    opts.finish()?;
+    Ok(parsed)
+}
+
+/// The `graphRef` variant a map's keys select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Native,
+    Cypher,
+    Named,
+}
+
+/// Pick the variant from which keys are present; the values are read (and
+/// every other key refused) by [`parse_graph_ref_in`].
+fn select_variant(map: &serde_json::Map<String, Value>) -> Result<Variant, &'static str> {
     let has_native = map.contains_key("nodeLabels") || map.contains_key("edgeTypes");
     let has_cypher = map.contains_key("nodeQuery") || map.contains_key("edgeQuery");
     let has_named = map.contains_key("name");
-
-    let variants = [has_native, has_cypher, has_named];
-    let selected = variants.iter().filter(|b| **b).count();
-    if selected == 0 {
-        return Err(err(
+    match (has_native, has_cypher, has_named) {
+        (true, false, false) => Ok(Variant::Native),
+        (false, true, false) => Ok(Variant::Cypher),
+        (false, false, true) => Ok(Variant::Named),
+        (false, false, false) => Err(
             "graphRef must contain one of: nodeLabels/edgeTypes (Native), \
              nodeQuery/edgeQuery (Cypher), or name (Named)",
-        ));
-    }
-    if selected > 1 {
-        return Err(err(
+        ),
+        _ => Err(
             "graphRef keys conflict: pick exactly one of Native (nodeLabels/edgeTypes), \
              Cypher (nodeQuery/edgeQuery), or Named (name)",
-        ));
-    }
-
-    if has_native {
-        let node_labels = map
-            .get("nodeLabels")
-            .map(parse_string_array)
-            .transpose()?
-            .unwrap_or_default();
-        let edge_types = map
-            .get("edgeTypes")
-            .map(parse_string_array)
-            .transpose()?
-            .unwrap_or_default();
-        let weight_property = map
-            .get("weightProperty")
-            .map(parse_optional_string)
-            .transpose()?
-            .flatten();
-        let include_reverse = map
-            .get("includeReverse")
-            .map(parse_bool)
-            .transpose()?
-            .unwrap_or(true);
-        Ok(ProjectionInput::Native {
-            node_labels,
-            edge_types,
-            weight_property,
-            include_reverse,
-        })
-    } else if has_cypher {
-        let node_query = map
-            .get("nodeQuery")
-            .ok_or_else(|| err("Cypher graphRef requires nodeQuery"))?
-            .as_str()
-            .ok_or_else(|| err("nodeQuery must be a String"))?
-            .to_owned();
-        let edge_query = map
-            .get("edgeQuery")
-            .ok_or_else(|| err("Cypher graphRef requires edgeQuery"))?
-            .as_str()
-            .ok_or_else(|| err("edgeQuery must be a String"))?
-            .to_owned();
-        let weight_column = map
-            .get("weightColumn")
-            .map(parse_optional_string)
-            .transpose()?
-            .flatten();
-        let include_reverse = map
-            .get("includeReverse")
-            .map(parse_bool)
-            .transpose()?
-            .unwrap_or(true);
-        Ok(ProjectionInput::Cypher {
-            node_query,
-            edge_query,
-            weight_column,
-            include_reverse,
-        })
-    } else {
-        let name = map
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| err("Named graphRef requires a String `name`"))?
-            .to_owned();
-        Ok(ProjectionInput::Named { name })
+        ),
     }
 }
 
-fn parse_string_array(v: &Value) -> Result<Vec<String>, GraphRefParseError> {
-    let arr = v.as_array().ok_or_else(|| err("expected a String array"))?;
-    arr.iter()
-        .map(|x| {
-            x.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| err("array element must be a String"))
-        })
-        .collect()
-}
-
-fn parse_optional_string(v: &Value) -> Result<Option<String>, GraphRefParseError> {
-    if v.is_null() {
-        Ok(None)
-    } else {
-        v.as_str()
-            .map(|s| Some(s.to_owned()))
-            .ok_or_else(|| err("expected a String"))
-    }
-}
-
-fn parse_bool(v: &Value) -> Result<bool, GraphRefParseError> {
-    v.as_bool().ok_or_else(|| err("expected a Bool"))
+/// Decode the `graphRef` keys of a map that also carries its owner's other
+/// options (a guest algorithm's trailing config object), ignoring keys
+/// outside [`GRAPH_REF_KEYS`].
+///
+/// The owner validates the remaining keys against its own signature; this
+/// function must not be used for a map that holds a `graphRef` alone
+/// (`uni.algo.*`, `uni.graph.project`), which [`parse_graph_ref_in`] reads
+/// strictly.
+///
+/// # Errors
+///
+/// As [`parse_graph_ref_in`], for the `graphRef` keys.
+pub fn parse_embedded_graph_ref(
+    context: &str,
+    v: &Value,
+) -> Result<ProjectionInput, GraphRefParseError> {
+    let filtered = match v.as_object() {
+        Some(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| GRAPH_REF_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        None => v.clone(),
+    };
+    parse_graph_ref_in(context, &filtered)
 }
 
 #[cfg(test)]
@@ -216,9 +249,9 @@ mod tests {
 
     #[test]
     fn native_minimal() {
-        // `include_reverse` defaults to `true` so PageRank /
-        // Louvain / WCC don't silently lose in-neighbors when the
-        // caller omits the field.
+        // An absent `includeReverse` is `None`: a `uni.algo.*` call then
+        // builds whatever reverse adjacency the algorithm reads, so PageRank /
+        // Louvain / WCC don't silently lose in-neighbors.
         let v = json!({ "nodeLabels": ["Person"], "edgeTypes": ["KNOWS"] });
         let got = parse_graph_ref(&v).unwrap();
         assert_eq!(
@@ -227,7 +260,7 @@ mod tests {
                 node_labels: vec!["Person".to_owned()],
                 edge_types: vec!["KNOWS".to_owned()],
                 weight_property: None,
-                include_reverse: true,
+                include_reverse: None,
             }
         );
     }
@@ -248,7 +281,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(weight_property.as_deref(), Some("weight"));
-                assert!(include_reverse);
+                assert_eq!(include_reverse, Some(true));
             }
             _ => panic!("expected Native"),
         }
@@ -271,9 +304,8 @@ mod tests {
                 assert!(node_query.starts_with("MATCH (p:Person)"));
                 assert!(edge_query.starts_with("MATCH (a)"));
                 assert_eq!(weight_column, None);
-                // `include_reverse` defaults to `true` (see
-                // `native_minimal` rationale).
-                assert!(include_reverse);
+                // Absent `includeReverse` stays `None`: the consumer decides.
+                assert_eq!(include_reverse, None);
             }
             _ => panic!("expected Cypher"),
         }
@@ -309,6 +341,56 @@ mod tests {
         let v = json!({});
         let err = parse_graph_ref(&v).unwrap_err();
         assert!(err.message.contains("must contain"), "{}", err.message);
+    }
+
+    #[test]
+    fn unknown_keys_rejected_per_variant() {
+        for (v, key) in [
+            (
+                json!({ "nodeLabels": ["P"], "relTypes": ["K"] }),
+                "relTypes",
+            ),
+            (
+                json!({ "nodeQuery": "q", "edgeQuery": "q", "weightProperty": "w" }),
+                "weightProperty",
+            ),
+            (
+                json!({ "name": "g", "includeReverse": true }),
+                "includeReverse",
+            ),
+        ] {
+            let err = parse_graph_ref(&v).unwrap_err();
+            assert!(
+                err.message.starts_with("InvalidOption: graphRef: ")
+                    && err.message.contains(&format!("unknown option '{key}'")),
+                "{v}: {}",
+                err.message
+            );
+        }
+        let err = parse_graph_ref(&json!({ "nodeLabels": ["P"], "relTypes": ["K"] })).unwrap_err();
+        assert!(
+            err.message
+                .contains("accepted for a Native graphRef: nodeLabels, edgeTypes, weightProperty, includeReverse"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn mistyped_values_rejected() {
+        let err = parse_graph_ref(&json!({ "nodeLabels": "Person" })).unwrap_err();
+        assert!(err.message.contains("'nodeLabels'"), "{}", err.message);
+        let err =
+            parse_graph_ref(&json!({ "nodeLabels": ["P"], "includeReverse": "yes" })).unwrap_err();
+        assert!(err.message.contains("'includeReverse'"), "{}", err.message);
+    }
+
+    #[test]
+    fn embedded_graph_ref_ignores_owner_keys() {
+        let v = json!({ "nodeQuery": "q1", "edgeQuery": "q2", "scopes": {}, "iterations": 3 });
+        assert!(parse_graph_ref(&v).is_err());
+        let got = parse_embedded_graph_ref("guest", &v).unwrap();
+        assert!(matches!(got, ProjectionInput::Cypher { .. }), "{got:?}");
     }
 
     #[test]

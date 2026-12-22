@@ -161,7 +161,7 @@ ORDER BY score DESC
 
 - `properties` keys are `{vector, fts, sparse}`. A bare string (e.g. `'content'` instead of a map) means "use this property for both vector and FTS, sparse off".
 - `options.sparse_query` is a `{indices, values}` map (equal-length lists) **or** a native sparse vector.
-- `weights` is `[vector, fts, sparse]` for 3-way weighted fusion; for RRF (default) use `method: 'rrf'` and omit `weights`.
+- `weights` is `[vector, fts, sparse]` for 3-way weighted fusion; under RRF (the default) `weights` is refused, so omit it.
 
 ### YIELD columns
 

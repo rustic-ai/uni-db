@@ -46,8 +46,9 @@ use datafusion::scalar::ScalarValue;
 use futures::StreamExt;
 use uni_algo::algo::AlgorithmRegistry;
 use uni_algo::algo::procedures::{AlgoContext, AlgoProcedure, AlgoResultRow, ValueType};
-use uni_algo::{ProjectionInput, parse_graph_ref};
+use uni_algo::{ProjectionInput, parse_embedded_graph_ref, parse_graph_ref_in};
 use uni_common::Value;
+use uni_common::options::{FromOption, OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::traits::procedure::{
     NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
@@ -138,9 +139,16 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
         // signature. The legacy `(['L'], ['E'], ...)` array form is
         // gone — callers must use the map shape.
         let plan = match raw_args.first() {
+            Some(v) if v.is_object() && self.proc.wants_native_terminals() => {
+                return Err(FnError::new(
+                    0x820,
+                    native_terminals_refusal(self.proc.name(), self.proc.as_ref()).to_string(),
+                ));
+            }
             Some(v) if v.is_object() => {
-                let projection = parse_graph_ref(v)
-                    .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?;
+                let projection =
+                    parse_graph_ref_in(&format!("{} graphRef", self.proc.name()), v)
+                        .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?;
                 let config = raw_args
                     .get(1)
                     .cloned()
@@ -307,6 +315,11 @@ impl V2Plan {
     /// Decide which `V2Plan` variant a parsed [`ProjectionInput`] maps
     /// to and prepare the positional argument vector the algorithm
     /// will see.
+    ///
+    /// Every input is consumed or refused here, before any projection is
+    /// built: config keys through [`build_arg_vec`], the `graphRef` weight by
+    /// routing it to the algorithm's weight argument, and `includeReverse`
+    /// against the reverse adjacency the algorithm reads.
     fn from_projection(
         algo_name: &str,
         proc: &dyn AlgoProcedure,
@@ -316,14 +329,17 @@ impl V2Plan {
     ) -> Result<Self, FnError> {
         use serde_json::Value as J;
 
-        let mut config_obj = match config {
+        let refused = |e: OptionError| FnError::new(0x820, e.to_string());
+        let config_obj = match config {
             J::Object(m) => m,
             J::Null => serde_json::Map::new(),
             other => {
-                return Err(FnError::new(
-                    0x820,
-                    format!("config must be a Map, got {other}"),
-                ));
+                return Err(refused(OptionError::new(
+                    algo_name,
+                    None,
+                    OptionErrorKind::NotAMap,
+                    format!("config must be a map, got {other}"),
+                )));
             }
         };
 
@@ -332,19 +348,22 @@ impl V2Plan {
                 node_labels,
                 edge_types,
                 weight_property,
-                include_reverse: _,
+                include_reverse,
             } => {
-                if let Some(weight) = weight_property
-                    && !config_obj.contains_key("weightProperty")
-                {
-                    config_obj.insert("weightProperty".to_owned(), J::String(weight));
-                }
-                Ok(V2Plan::Direct(build_legacy_arg_vec(
+                let source = GraphSource::Native {
+                    weight_property: weight_property.as_deref(),
+                };
+                let args = build_arg_vec(
+                    algo_name,
                     proc,
                     node_labels,
                     edge_types,
                     &config_obj,
-                )))
+                    &source,
+                )
+                .map_err(refused)?;
+                check_include_reverse(algo_name, proc, include_reverse, &args).map_err(refused)?;
+                Ok(V2Plan::Direct(args))
             }
             ProjectionInput::Cypher {
                 node_query,
@@ -352,16 +371,23 @@ impl V2Plan {
                 weight_column,
                 include_reverse,
             } => {
-                // `graphRef.weightColumn` mirrors into the algorithm's
-                // `weightProperty` config key for algos that read it.
-                if let Some(col) = &weight_column
-                    && !config_obj.contains_key("weightProperty")
-                {
-                    config_obj.insert("weightProperty".to_owned(), J::String(col.clone()));
-                }
-                // Build the arg vector with empty label/edge placeholders;
-                // `execute_with_projection` ignores positions 0/1 entirely.
-                let args = build_legacy_arg_vec(proc, Vec::new(), Vec::new(), &config_obj);
+                let source = GraphSource::Cypher {
+                    weight_column: weight_column.as_deref(),
+                };
+                // Positions 0/1 are empty placeholders; `execute_with_projection`
+                // ignores them.
+                let args = build_arg_vec(
+                    algo_name,
+                    proc,
+                    Vec::new(),
+                    Vec::new(),
+                    &config_obj,
+                    &source,
+                )
+                .map_err(refused)?;
+                let include_reverse =
+                    check_include_reverse(algo_name, proc, include_reverse, &args)
+                        .map_err(refused)?;
                 Ok(V2Plan::Cypher {
                     node_query,
                     edge_query,
@@ -380,7 +406,35 @@ impl V2Plan {
                         ),
                     )
                 })?;
-                let args = build_legacy_arg_vec(proc, Vec::new(), Vec::new(), &config_obj);
+                let source = GraphSource::Named {
+                    name: &name,
+                    has_weights: entry.projection.has_weights(),
+                };
+                let args = build_arg_vec(
+                    algo_name,
+                    proc,
+                    Vec::new(),
+                    Vec::new(),
+                    &config_obj,
+                    &source,
+                )
+                .map_err(refused)?;
+                // An empty edge set has no in-edges either way; otherwise an
+                // edge set without a reverse CSR was projected without one.
+                let built_without_reverse =
+                    entry.projection.edge_count() > 0 && !entry.projection.has_reverse();
+                if built_without_reverse && proc.reverse_adjacency(&args[2..]) {
+                    return Err(refused(OptionError::new(
+                        algo_name,
+                        Some("includeReverse"),
+                        OptionErrorKind::Invalid,
+                        format!(
+                            "projection '{name}' was built with includeReverse: false, but \
+                             {algo_name} reads in-edges; project it again with \
+                             includeReverse: true"
+                        ),
+                    )));
+                }
                 Ok(V2Plan::Named {
                     projection: entry.projection,
                     args,
@@ -390,46 +444,307 @@ impl V2Plan {
     }
 }
 
-/// Assemble the positional `Vec<serde_json::Value>` for an algorithm
-/// from the canonical 2-arg `(graphRef Native, config)` shape.
+/// Where an algorithm's graph comes from, as [`build_arg_vec`] sees it.
+enum GraphSource<'a> {
+    /// Native `graphRef`: `weightProperty` names an edge property.
+    Native { weight_property: Option<&'a str> },
+    /// Cypher `graphRef`: `weightColumn` names a column of the edge query.
+    Cypher { weight_column: Option<&'a str> },
+    /// Named projection: its weights were fixed by `uni.graph.project`.
+    Named { name: &'a str, has_weights: bool },
+}
+
+/// The refusal for a `graphRef` map passed to an algorithm that takes
+/// positional terminals (`shortestPath`, `astar`, `allSimplePaths`).
+fn native_terminals_refusal(algo_name: &str, proc: &dyn AlgoProcedure) -> OptionError {
+    let sig = proc.signature();
+    let names: Vec<&str> = sig
+        .args
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(sig.optional_args.iter().map(|(n, _, _)| *n))
+        .collect();
+    OptionError::new(
+        algo_name,
+        None,
+        OptionErrorKind::Invalid,
+        format!(
+            "{algo_name} does not take a graphRef map; call it with positional arguments ({})",
+            names.join(", ")
+        ),
+    )
+}
+
+/// Refuse an `includeReverse` that contradicts the reverse adjacency the
+/// algorithm reads, and return the value the projection is built with.
 ///
-/// Walks the algorithm's *native* `uni-algo::ProcedureSignature`
-/// (`proc.signature()`) so we can read each optional arg's declared
-/// default. We compute the highest optional slot that `config` actually
-/// supplies; the result is truncated to that length so any unsupplied
-/// optionals beyond it stay missing and `validate_args` substitutes
-/// them from `signature.optional_args` defaults.
-fn build_legacy_arg_vec(
+/// `args` is the full argument vector from [`build_arg_vec`].
+///
+/// # Errors
+///
+/// An [`OptionError`] when `given` is `Some` and differs from
+/// [`AlgoProcedure::reverse_adjacency`]. Honouring `false` would drop the
+/// in-edges an algorithm such as PageRank pulls through, silently; `true` on
+/// an algorithm that reads out-edges only would be accepted and unused.
+fn check_include_reverse(
+    algo_name: &str,
+    proc: &dyn AlgoProcedure,
+    given: Option<bool>,
+    args: &[serde_json::Value],
+) -> Result<bool, OptionError> {
+    let needed = proc.reverse_adjacency(args.get(2..).unwrap_or_default());
+    match given {
+        Some(v) if v != needed => {
+            let reads = if needed {
+                "reads in-edges"
+            } else {
+                "reads out-edges only"
+            };
+            let by_direction = proc
+                .signature()
+                .optional_args
+                .iter()
+                .any(|(n, _, _)| *n == "direction");
+            let hint = if by_direction {
+                "; it follows option 'direction', so set direction instead"
+            } else {
+                ""
+            };
+            Err(OptionError::new(
+                algo_name,
+                Some("includeReverse"),
+                OptionErrorKind::Invalid,
+                format!(
+                    "graphRef option 'includeReverse' is {v}, but {algo_name} {reads} and \
+                     builds its projection with includeReverse: {needed}; remove includeReverse \
+                     from the graphRef{hint}"
+                ),
+            ))
+        }
+        _ => Ok(needed),
+    }
+}
+
+/// Assemble the positional argument vector for an algorithm from the
+/// `(graphRef, config)` shape.
+///
+/// Reads every algorithm-specific argument of the algorithm's signature
+/// (required and optional, in declared order) from `config` by name,
+/// type-checked by its declared [`ValueType`], and fills unsupplied optional
+/// arguments with their declared defaults. The `graphRef` weight is routed to
+/// the algorithm's weight argument ([`AlgoProcedure::weight_arg`]). Every
+/// config key the algorithm does not read is refused, naming the key and
+/// listing the accepted ones.
+///
+/// # Errors
+///
+/// An [`OptionError`] (display tagged `InvalidOption:`) for a refused,
+/// unknown, mistyped or missing key, for a `graphRef` weight on an algorithm
+/// that reads no edge weights, and for a weight given twice with two values.
+fn build_arg_vec(
+    algo_name: &str,
     proc: &dyn AlgoProcedure,
     node_labels: Vec<String>,
     edge_types: Vec<String>,
     config: &serde_json::Map<String, serde_json::Value>,
-) -> Vec<serde_json::Value> {
+    source: &GraphSource<'_>,
+) -> Result<Vec<serde_json::Value>, OptionError> {
     use serde_json::Value as J;
+
+    for (key, reason) in proc.refused_keys() {
+        if config.contains_key(*key) {
+            return Err(OptionError::new(
+                algo_name,
+                Some(key),
+                OptionErrorKind::Invalid,
+                format!("option '{key}' is not supported: {reason}"),
+            ));
+        }
+    }
+
+    let weight_arg = proc.weight_arg();
+    let graph_weight = match source {
+        GraphSource::Native {
+            weight_property: Some(_),
+        } => Some("weightProperty"),
+        GraphSource::Cypher {
+            weight_column: Some(_),
+        } => Some("weightColumn"),
+        _ => None,
+    };
+    if let (None, Some(key)) = (weight_arg, graph_weight) {
+        return Err(OptionError::new(
+            algo_name,
+            Some(key),
+            OptionErrorKind::Invalid,
+            format!(
+                "graphRef option '{key}' is not supported: {algo_name} reads no edge weights; \
+                 remove it"
+            ),
+        ));
+    }
+
+    let mut opts = OptionMap::from_json_map(algo_name, config)?;
     let sig = proc.signature();
-    let req = &sig.args; // required (always [nodeLabels, relationshipTypes])
-    let opt = &sig.optional_args; // optional, in declared order
-
-    let last_supplied = opt
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(i, (n, _, _))| config.contains_key(*n).then_some(i));
-
-    let mut out: Vec<J> = Vec::with_capacity(req.len() + opt.len());
+    let mut out: Vec<J> = Vec::with_capacity(sig.args.len() + sig.optional_args.len());
     out.push(J::Array(node_labels.into_iter().map(J::String).collect()));
     out.push(J::Array(edge_types.into_iter().map(J::String).collect()));
-    let Some(end) = last_supplied else {
-        return out; // bare 2-slot internal vector — no optional args supplied.
-    };
-    for (name, _ty, default) in opt.iter().take(end + 1) {
-        let v = config
-            .get(*name)
-            .cloned()
-            .unwrap_or_else(|| default.clone());
-        out.push(v);
+
+    // `sig.args[0..2]` are the `nodeLabels` / `relationshipTypes` slots
+    // filled above; the rest are required algorithm-specific arguments.
+    let specific = sig
+        .args
+        .iter()
+        .skip(2)
+        .map(|(name, ty)| (*name, *ty, None))
+        .chain(
+            sig.optional_args
+                .iter()
+                .map(|(name, ty, default)| (*name, *ty, Some(default))),
+        );
+    for (name, ty, default) in specific {
+        let required = default.is_none();
+        let value = if weight_arg == Some(name) {
+            weight_arg_value(algo_name, &mut opts, name, required, source)?
+        } else {
+            take_arg(&mut opts, name, ty, required)?
+        };
+        out.push(match (value, default) {
+            (Some(v), _) => v,
+            (None, Some(d)) => d.clone(),
+            // `take_arg` and `weight_arg_value` refuse a missing required
+            // argument; nothing reaches here without a value.
+            (None, None) => J::Null,
+        });
     }
-    out
+    opts.finish()?;
+    Ok(out)
+}
+
+/// Take argument `name` from `opts`, converted by its declared type.
+fn take_arg(
+    opts: &mut OptionMap<'_>,
+    name: &str,
+    ty: ValueType,
+    required: bool,
+) -> Result<Option<serde_json::Value>, OptionError> {
+    use serde_json::Value as J;
+
+    fn read<T: FromOption>(
+        opts: &mut OptionMap<'_>,
+        name: &str,
+        required: bool,
+    ) -> Result<Option<T>, OptionError> {
+        if required {
+            opts.require::<T>(name).map(Some)
+        } else {
+            opts.take::<T>(name)
+        }
+    }
+    Ok(match ty {
+        ValueType::Int => read::<i64>(opts, name, required)?.map(J::from),
+        ValueType::Float => read::<f64>(opts, name, required)?.map(J::from),
+        ValueType::String => read::<String>(opts, name, required)?.map(J::String),
+        ValueType::Bool => read::<bool>(opts, name, required)?.map(J::Bool),
+        ValueType::List => read::<Vec<Value>>(opts, name, required)?
+            .map(|items| J::Array(items.into_iter().map(J::from).collect())),
+        // Node ids (integer or id string), maps and `Any` are checked by the
+        // algorithm's own `to_config`.
+        _ => read::<Value>(opts, name, required)?.map(J::from),
+    })
+}
+
+/// Resolve the algorithm's weight argument `name` from the config and the
+/// `graphRef` weight.
+///
+/// - Native: the `graphRef` `weightProperty` fills the argument; the config
+///   may repeat it, but not with another value.
+/// - Cypher: weights come from the edge query's `weightColumn`; a config
+///   weight property would never be read, so it is refused unless it repeats
+///   the column name.
+/// - Named: the projection carries the weights it was built with, so a config
+///   weight property is refused.
+fn weight_arg_value(
+    algo_name: &str,
+    opts: &mut OptionMap<'_>,
+    name: &str,
+    required: bool,
+    source: &GraphSource<'_>,
+) -> Result<Option<serde_json::Value>, OptionError> {
+    let given = opts.take::<String>(name)?;
+    let disagree = |opts: &OptionMap<'_>, config: &str, key: &str, graph: &str| {
+        opts.invalid(
+            name,
+            format!(
+                "('{config}') disagrees with the graphRef's {key} ('{graph}'); give the weight once"
+            ),
+        )
+    };
+    let chosen = match source {
+        GraphSource::Native { weight_property } => match (given, weight_property) {
+            (Some(c), Some(g)) if c != *g => {
+                return Err(disagree(opts, &c, "weightProperty", g));
+            }
+            (c, g) => c.or_else(|| g.map(str::to_owned)),
+        },
+        GraphSource::Cypher { weight_column } => match (given, weight_column) {
+            (Some(_), None) => {
+                return Err(opts.invalid(
+                    name,
+                    "is not read with a Cypher graphRef: edge weights come from the edge query; \
+                     return the weight as a column and name it in the graphRef's weightColumn",
+                ));
+            }
+            (Some(c), Some(g)) if c != *g => {
+                return Err(disagree(opts, &c, "weightColumn", g));
+            }
+            (_, g) => g.map(str::to_owned),
+        },
+        GraphSource::Named {
+            name: projection,
+            has_weights,
+        } => {
+            if given.is_some() {
+                return Err(opts.invalid(
+                    name,
+                    format!(
+                        "is not read with a Named graphRef: projection '{projection}' carries \
+                         the weights it was built with; pass weightProperty to uni.graph.project"
+                    ),
+                ));
+            }
+            // The argument only names the property a Native projection reads;
+            // the stored weights stand in for it.
+            (required && *has_weights).then(String::new)
+        }
+    };
+    match chosen {
+        Some(s) => Ok(Some(serde_json::Value::String(s))),
+        None if required => {
+            let detail = match source {
+                GraphSource::Native { .. } => {
+                    format!("option '{name}' is required (or give the graphRef's weightProperty)")
+                }
+                GraphSource::Cypher { .. } => format!(
+                    "{algo_name} needs edge weights: return them as a column of the edge query \
+                     and name it in the graphRef's weightColumn"
+                ),
+                GraphSource::Named {
+                    name: projection, ..
+                } => format!(
+                    "{algo_name} needs edge weights, but projection '{projection}' was built \
+                     without weightProperty; project it again with weightProperty"
+                ),
+            };
+            Err(OptionError::new(
+                algo_name,
+                Some(name),
+                OptionErrorKind::Missing,
+                detail,
+            ))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Convert a DataFusion `ScalarValue` into a `uni_common::Value` for the
@@ -596,7 +911,9 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
     > {
         let host = self.host.clone();
         Box::pin(async move {
-            match parse_graph_ref(&graph_ref)
+            // The guest's trailing config object carries its own options
+            // beside the graphRef keys; the guest signature checks those.
+            match parse_embedded_graph_ref("graphRef", &graph_ref)
                 .map_err(|e| FnError::new(0x820, format!("graphRef parse: {e}")))?
             {
                 ProjectionInput::Cypher {
@@ -626,7 +943,7 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                         &node_rows,
                         &edge_rows,
                         weight_column.as_deref(),
-                        include_reverse,
+                        include_reverse.unwrap_or(true),
                     )
                     .map_err(|e| FnError::new(0x803, format!("Cypher projection schema: {e}")))?;
                     Ok(Arc::new(projection))
@@ -760,4 +1077,176 @@ pub fn register_into(
         r.procedure(QName::new("uni", suffix), signature, adapter)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn proc(name: &str) -> Arc<dyn AlgoProcedure> {
+        AlgorithmRegistry::new()
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is registered"))
+    }
+
+    fn config(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().cloned().expect("a map")
+    }
+
+    const NO_WEIGHT: GraphSource<'static> = GraphSource::Native {
+        weight_property: None,
+    };
+
+    #[test]
+    fn build_arg_vec_refuses_unknown_key() {
+        let p = proc("uni.algo.pageRank");
+        let err = build_arg_vec(
+            "uni.algo.pageRank",
+            p.as_ref(),
+            vec![],
+            vec![],
+            &config(json!({ "dampingFactr": 0.5 })),
+            &NO_WEIGHT,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("InvalidOption: uni.algo.pageRank: unknown option 'dampingFactr'"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("accepted: dampingFactor, maxIterations, tolerance"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn build_arg_vec_fills_defaults_and_reads_required_args() {
+        let p = proc("uni.algo.maxFlow");
+        let args = build_arg_vec(
+            "uni.algo.maxFlow",
+            p.as_ref(),
+            vec!["N".into()],
+            vec!["E".into()],
+            &config(json!({ "sourceNode": 1, "sinkNode": 2 })),
+            &GraphSource::Native {
+                weight_property: Some("cap"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![json!(["N"]), json!(["E"]), json!(1), json!(2), json!("cap")]
+        );
+
+        let p = proc("uni.algo.pageRank");
+        let args = build_arg_vec(
+            "uni.algo.pageRank",
+            p.as_ref(),
+            vec![],
+            vec![],
+            &config(json!({ "tolerance": 0.5 })),
+            &NO_WEIGHT,
+        )
+        .unwrap();
+        assert_eq!(args[2..], [json!(0.85), json!(20), json!(0.5)]);
+    }
+
+    #[test]
+    fn build_arg_vec_refuses_mistyped_values_and_write_keys() {
+        let p = proc("uni.algo.pageRank");
+        let msg = build_arg_vec(
+            "uni.algo.pageRank",
+            p.as_ref(),
+            vec![],
+            vec![],
+            &config(json!({ "maxIterations": 2.5 })),
+            &NO_WEIGHT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("option 'maxIterations' must be"), "{msg}");
+
+        let p = proc("uni.algo.labelPropagation");
+        let msg = build_arg_vec(
+            "uni.algo.labelPropagation",
+            p.as_ref(),
+            vec![],
+            vec![],
+            &config(json!({ "write": false })),
+            &NO_WEIGHT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("option 'write' is not supported"), "{msg}");
+        assert!(msg.contains("read-only"), "{msg}");
+    }
+
+    #[test]
+    fn graph_ref_weight_is_routed_or_refused() {
+        let louvain = proc("uni.algo.louvain");
+        for source in [
+            GraphSource::Native {
+                weight_property: Some("w"),
+            },
+            GraphSource::Cypher {
+                weight_column: Some("w"),
+            },
+        ] {
+            let msg = build_arg_vec(
+                "uni.algo.louvain",
+                louvain.as_ref(),
+                vec![],
+                vec![],
+                &config(json!({})),
+                &source,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(msg.contains("reads no edge weights"), "{msg}");
+        }
+        let apsp = proc("uni.algo.allPairsShortestPath");
+        let msg = build_arg_vec(
+            "uni.algo.allPairsShortestPath",
+            apsp.as_ref(),
+            vec![],
+            vec![],
+            &config(json!({ "weightProperty": "cap" })),
+            &GraphSource::Native {
+                weight_property: Some("w"),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("disagrees with the graphRef's weightProperty"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn include_reverse_must_match_the_algorithm() {
+        let pagerank = proc("uni.algo.pageRank");
+        let args = vec![json!([]), json!([]), json!(0.85), json!(20), json!(1e-6)];
+        assert!(
+            check_include_reverse("uni.algo.pageRank", pagerank.as_ref(), Some(false), &args)
+                .is_err()
+        );
+        assert!(
+            check_include_reverse("uni.algo.pageRank", pagerank.as_ref(), Some(true), &args)
+                .unwrap()
+        );
+        assert!(
+            check_include_reverse("uni.algo.pageRank", pagerank.as_ref(), None, &args).unwrap()
+        );
+        let degree = proc("uni.algo.degreeCentrality");
+        let incoming = vec![json!([]), json!([]), json!("INCOMING")];
+        let outgoing = vec![json!([]), json!([]), json!("OUTGOING")];
+        assert!(check_include_reverse("d", degree.as_ref(), Some(true), &incoming).unwrap());
+        let msg = check_include_reverse("d", degree.as_ref(), Some(true), &outgoing)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("direction"), "{msg}");
+    }
 }

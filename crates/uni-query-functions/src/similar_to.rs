@@ -19,6 +19,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use uni_common::Value;
 use uni_common::core::schema::{DistanceMetric, Schema};
+use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::fusion;
 
@@ -38,17 +39,12 @@ pub enum SimilarToError {
     )]
     NoEmbeddingConfig { source_index: usize },
 
-    #[error("similar_to: weights length ({weights_len}) != sources length ({sources_len})")]
-    WeightsLengthMismatch {
-        weights_len: usize,
-        sources_len: usize,
-    },
-
-    #[error("similar_to: weights must sum to 1.0 (got {sum})")]
-    WeightsNotNormalized { sum: f32 },
-
-    #[error("similar_to: unknown method '{method}', expected 'rrf' or 'weighted'")]
-    InvalidMethod { method: String },
+    /// A refused option: unknown, outside the chosen method, mistyped, or
+    /// inconsistent with the sources (weights per source, `fts_k` without a
+    /// full-text source). Its text carries the `InvalidOption:` tag, so the
+    /// API reports it as `UniError::InvalidArgument { arg: "similar_to" }`.
+    #[error(transparent)]
+    Option(#[from] OptionError),
 
     #[error("similar_to: {message}")]
     InvalidOption { message: String },
@@ -59,9 +55,6 @@ pub enum SimilarToError {
     #[error("similar_to: expected vector or list of numbers, got {actual}")]
     InvalidVectorValue { actual: String },
 
-    #[error("similar_to: weighted fusion requires 'weights' option")]
-    WeightsRequired,
-
     #[error("similar_to takes 2 or 3 arguments (sources, queries [, options]), got {count}")]
     InvalidArity { count: usize },
 
@@ -69,112 +62,95 @@ pub enum SimilarToError {
     NoGraphContext,
 }
 
+/// The name of `similar_to`'s option map in errors (`InvalidArgument { arg }`).
+pub const OPTIONS_CONTEXT: &str = "similar_to";
+
 /// Fusion method for multi-source scoring.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum FusionMethod {
-    /// Reciprocal Rank Fusion (default). Falls back to equal-weight
-    /// fusion in point-computation context.
+    /// Equal-weight mean of the per-source scores (default).
     #[default]
-    Rrf,
+    Mean,
     /// Weighted sum of per-source scores.
     Weighted,
+    /// Reciprocal Rank Fusion. It needs ranked lists, which a per-row score
+    /// does not have, so it is accepted only with a single source (where
+    /// nothing is fused); [`validate_options`] refuses it otherwise.
+    Rrf,
 }
 
 /// Options for `similar_to()` controlling fusion and scoring behavior.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SimilarToOptions {
     /// Fusion algorithm when multiple sources are present.
     pub method: FusionMethod,
-    /// Per-source weights for weighted fusion. Must sum to 1.0.
+    /// Per-source weights; `Some` exactly when `method` is
+    /// [`FusionMethod::Weighted`]. Must sum to 1.0.
     pub weights: Option<Vec<f32>>,
-    /// RRF constant k (default 60).
-    pub k: usize,
-    /// BM25 saturation constant for FTS normalization (default 1.0).
-    pub fts_k: f32,
+    /// BM25 saturation constant for FTS normalization; `None` when not
+    /// given (see [`SimilarToOptions::fts_k`]).
+    pub fts_k: Option<f32>,
 }
 
-impl Default for SimilarToOptions {
-    fn default() -> Self {
-        Self {
-            method: FusionMethod::Rrf,
-            weights: None,
-            k: 60,
-            fts_k: 1.0,
-        }
+impl SimilarToOptions {
+    /// The BM25 saturation constant in effect (default 1.0).
+    #[must_use]
+    pub fn fts_k(&self) -> f32 {
+        self.fts_k.unwrap_or(1.0)
     }
 }
 
-/// Parse options from a `Value::Map`.
+/// Parses `similar_to`'s options argument: a map or `null`.
+///
+/// `method` selects the keys that are read; every other key is refused.
+/// `weights` is read (and required) only under `method: 'weighted'`.
+///
+/// # Errors
+///
+/// [`SimilarToError::Option`] for a non-map, an unknown key, a key outside
+/// the chosen method (`weights` without `method: 'weighted'`, `k`), an
+/// unknown method, or a mistyped or out-of-range value.
 pub fn parse_options(value: &Value) -> Result<SimilarToOptions, SimilarToError> {
-    let map = match value {
-        Value::Map(m) => m,
-        Value::Null => return Ok(SimilarToOptions::default()),
-        _ => {
-            return Err(SimilarToError::InvalidOption {
-                message: format!("options must be a map, got {:?}", value),
-            });
+    let mut map = OptionMap::from_value(OPTIONS_CONTEXT, value)?
+        .with_other_mode_key("weights", "method 'weighted'")
+        .with_other_mode_key(
+            "k",
+            "rank fusion (CALL uni.search, option rrf_k); similar_to scores one row at a \
+             time and has no rank constant",
+        );
+    let method = match map.take_enum("method", &["mean", "weighted", "rrf"])? {
+        Some("weighted") => FusionMethod::Weighted,
+        Some("rrf") => FusionMethod::Rrf,
+        _ => FusionMethod::Mean,
+    };
+    let weights = match method {
+        FusionMethod::Weighted => {
+            map.set_mode("method 'weighted'");
+            Some(map.require::<Vec<f32>>("weights")?)
+        }
+        FusionMethod::Mean => {
+            map.set_mode("method 'mean'");
+            None
+        }
+        FusionMethod::Rrf => {
+            map.set_mode("method 'rrf'");
+            None
         }
     };
+    let fts_k = map.take_in::<f32, _>(
+        "fts_k",
+        (std::ops::Bound::Excluded(0.0), std::ops::Bound::Unbounded),
+    )?;
+    map.finish()?;
+    Ok(SimilarToOptions {
+        method,
+        weights,
+        fts_k,
+    })
+}
 
-    let mut opts = SimilarToOptions::default();
-
-    if let Some(method_val) = map.get("method") {
-        match method_val.as_str() {
-            Some("rrf") => opts.method = FusionMethod::Rrf,
-            Some("weighted") => opts.method = FusionMethod::Weighted,
-            Some(other) => {
-                return Err(SimilarToError::InvalidMethod {
-                    method: other.to_string(),
-                });
-            }
-            None => {
-                return Err(SimilarToError::InvalidOption {
-                    message: "'method' must be a string ('rrf' or 'weighted')".to_string(),
-                });
-            }
-        }
-    }
-
-    if let Some(weights_val) = map.get("weights") {
-        match weights_val {
-            Value::List(list) => {
-                let weights: Result<Vec<f32>, SimilarToError> = list
-                    .iter()
-                    .map(|v| {
-                        v.as_f64()
-                            .map(|f| f as f32)
-                            .ok_or_else(|| SimilarToError::InvalidOption {
-                                message: "weight must be a number".to_string(),
-                            })
-                    })
-                    .collect();
-                opts.weights = Some(weights?);
-            }
-            _ => {
-                return Err(SimilarToError::InvalidOption {
-                    message: "'weights' must be a list of numbers".to_string(),
-                });
-            }
-        }
-    }
-
-    if let Some(k_val) = map.get("k") {
-        opts.k = k_val
-            .as_i64()
-            .ok_or_else(|| SimilarToError::InvalidOption {
-                message: "'k' must be an integer".to_string(),
-            })? as usize;
-    }
-
-    if let Some(fts_k_val) = map.get("fts_k") {
-        opts.fts_k = fts_k_val
-            .as_f64()
-            .ok_or_else(|| SimilarToError::InvalidOption {
-                message: "'fts_k' must be a number".to_string(),
-            })? as f32;
-    }
-
-    Ok(opts)
+fn option_error(key: &str, kind: OptionErrorKind, detail: String) -> SimilarToError {
+    SimilarToError::Option(OptionError::new(OPTIONS_CONTEXT, Some(key), kind, detail))
 }
 
 /// What type of source a property represents.
@@ -560,21 +536,94 @@ pub fn value_to_f32_vec(v: &Value) -> Result<Vec<f32>, SimilarToError> {
     value_to_vec(v, |f| f as f32)
 }
 
-/// Validate options against the number of sources.
+/// Checks options against the sources: one weight per source, summing to
+/// 1.0, and no rank fusion over several sources.
+///
+/// # Errors
+///
+/// [`SimilarToError::Option`] when `weights` has the wrong length or sum, or
+/// `method: 'rrf'` is given with more than one source.
 pub fn validate_options(opts: &SimilarToOptions, num_sources: usize) -> Result<(), SimilarToError> {
+    if opts.method == FusionMethod::Rrf && num_sources > 1 {
+        return Err(option_error(
+            "method",
+            OptionErrorKind::Invalid,
+            format!(
+                "option 'method' 'rrf' needs ranked lists, and similar_to scores one row at a time \
+                 ({num_sources} sources here); use 'mean' (the default, equal weights), 'weighted' \
+                 with 'weights', or CALL uni.search for rank fusion"
+            ),
+        ));
+    }
     if let Some(ref weights) = opts.weights {
         if weights.len() != num_sources {
-            return Err(SimilarToError::WeightsLengthMismatch {
-                weights_len: weights.len(),
-                sources_len: num_sources,
-            });
+            let noun = if num_sources == 1 {
+                "source"
+            } else {
+                "sources"
+            };
+            return Err(option_error(
+                "weights",
+                OptionErrorKind::Invalid,
+                format!(
+                    "option 'weights' has {} entries for {num_sources} {noun}; give one weight per source",
+                    weights.len()
+                ),
+            ));
         }
         let sum: f32 = weights.iter().sum();
         if (sum - 1.0).abs() > 0.01 {
-            return Err(SimilarToError::WeightsNotNormalized { sum });
+            return Err(option_error(
+                "weights",
+                OptionErrorKind::Invalid,
+                format!("option 'weights' must sum to 1.0, got {sum}"),
+            ));
         }
     }
     Ok(())
+}
+
+/// Refuses `fts_k` when no source is full-text: no BM25 score is computed.
+///
+/// # Errors
+///
+/// [`SimilarToError::Option`] when `fts_k` was given and `has_fts_source` is false.
+pub fn check_fts_k_applies(
+    opts: &SimilarToOptions,
+    has_fts_source: bool,
+) -> Result<(), SimilarToError> {
+    if opts.fts_k.is_some() && !has_fts_source {
+        return Err(option_error(
+            "fts_k",
+            OptionErrorKind::NotApplicable,
+            "option 'fts_k' applies only to a full-text source, and no source of this call is \
+             full-text; remove it"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluates the storage-free form `similar_to(v1, v2 [, options])`.
+///
+/// For evaluators without schema or storage access (constant folding, the
+/// Locy in-memory evaluator, the DataFusion UDF): both operands are vectors,
+/// one pair, so the options are parsed and checked for one vector source.
+///
+/// # Errors
+///
+/// Arity other than 2 or 3, a refused option, or a scoring error.
+pub fn eval_similar_to_pure_args(args: &[Value]) -> Result<Value> {
+    match args.len() {
+        2 => {}
+        3 => {
+            let opts = parse_options(&args[2])?;
+            validate_options(&opts, 1)?;
+            check_fts_k_applies(&opts, false)?;
+        }
+        count => return Err(SimilarToError::InvalidArity { count }.into()),
+    }
+    eval_similar_to_pure(&args[0], &args[1])
 }
 
 /// Validate per-pair type compatibility.
@@ -605,19 +654,22 @@ pub fn fuse_scores(scores: &[f32], opts: &SimilarToOptions) -> Result<f32, Simil
 
     match opts.method {
         FusionMethod::Weighted => {
-            let weights = opts
-                .weights
-                .as_ref()
-                .ok_or(SimilarToError::WeightsRequired)?;
+            let weights = opts.weights.as_ref().ok_or_else(|| {
+                option_error(
+                    "weights",
+                    OptionErrorKind::Missing,
+                    "option 'weights' is required with method 'weighted'".to_owned(),
+                )
+            })?;
             Ok(fusion::fuse_weighted_multi(scores, weights))
         }
-        FusionMethod::Rrf => {
-            // In point-computation context, RRF degenerates to equal-weight fusion.
-            // The caller (similar_to_expr.rs) already emits QueryWarning::RrfPointContext
-            // unconditionally when method == Rrf && num_sources > 1.
-            let (score, _) = fusion::fuse_rrf_point(scores);
-            Ok(score)
-        }
+        FusionMethod::Mean => Ok(fusion::fuse_mean(scores)),
+        FusionMethod::Rrf => Err(option_error(
+            "method",
+            OptionErrorKind::Invalid,
+            "option 'method' 'rrf' needs ranked lists; similar_to scores one row at a time"
+                .to_owned(),
+        )),
     }
 }
 
@@ -630,9 +682,8 @@ mod tests {
     #[test]
     fn test_parse_options_default() {
         let opts = parse_options(&Value::Null).unwrap();
-        assert_eq!(opts.method, FusionMethod::Rrf);
-        assert_eq!(opts.k, 60);
-        assert!((opts.fts_k - 1.0).abs() < 1e-6);
+        assert_eq!(opts.method, FusionMethod::Mean);
+        assert!((opts.fts_k() - 1.0).abs() < 1e-6);
         assert!(opts.weights.is_none());
     }
 
@@ -693,13 +744,83 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_options_rrf_with_k() {
+    fn test_parse_options_rrf_with_k_refused() {
+        // `k` was parsed and never read: similar_to never ranks.
         let mut map = HashMap::new();
         map.insert("method".to_string(), Value::String("rrf".to_string()));
         map.insert("k".to_string(), Value::Int(30));
-        let opts = parse_options(&Value::Map(map)).unwrap();
-        assert_eq!(opts.method, FusionMethod::Rrf);
-        assert_eq!(opts.k, 30);
+        let err = parse_options(&Value::Map(map)).unwrap_err().to_string();
+        assert!(
+            err.contains("option 'k' applies only to rank fusion"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_options_refuses_inputs_that_were_ignored() {
+        let refused = |entries: Vec<(&str, Value)>, needle: &str| {
+            let map: HashMap<String, Value> = entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            let err = parse_options(&Value::Map(map)).unwrap_err().to_string();
+            assert!(err.starts_with("InvalidOption: similar_to: "), "{err}");
+            assert!(err.contains(needle), "{needle}: {err}");
+        };
+        let weights = || Value::List(vec![Value::Float(0.9), Value::Float(0.1)]);
+        refused(
+            vec![("weights", weights())],
+            "applies only to method 'weighted'",
+        );
+        refused(
+            vec![
+                ("method", Value::String("rrf".into())),
+                ("weights", weights()),
+            ],
+            "applies only to method 'weighted'",
+        );
+        refused(
+            vec![("metod", Value::String("weighted".into()))],
+            "unknown option 'metod'",
+        );
+        refused(
+            vec![("method", Value::String("weighted".into()))],
+            "'weights' is required",
+        );
+        refused(vec![("fts_k", Value::Float(0.0))], "fts_k");
+        refused(vec![("fts_k", Value::Float(-1.0))], "fts_k");
+        refused(
+            vec![
+                ("method", Value::String("weighted".into())),
+                (
+                    "weights",
+                    Value::List(vec![Value::Float(0.5), Value::String("x".into())]),
+                ),
+            ],
+            "weights",
+        );
+        let err = parse_options(&Value::String("rrf".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a map"), "{err}");
+    }
+
+    #[test]
+    fn test_pure_args_checks_arity_and_options() {
+        let v = || Value::List(vec![Value::Float(1.0), Value::Float(0.0)]);
+        assert!(eval_similar_to_pure_args(&[v(), v()]).is_ok());
+        assert!(eval_similar_to_pure_args(&[v(), v(), Value::Null]).is_ok());
+        let four = eval_similar_to_pure_args(&[v(), v(), Value::Null, Value::Null]);
+        assert!(four.unwrap_err().to_string().contains("2 or 3 arguments"));
+        let mut bogus = HashMap::new();
+        bogus.insert("method".to_string(), Value::String("bogus".into()));
+        let err = eval_similar_to_pure_args(&[v(), v(), Value::Map(bogus)]).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+        // fts_k with two vector operands: no BM25 score exists to tune.
+        let mut fts_k = HashMap::new();
+        fts_k.insert("fts_k".to_string(), Value::Float(2.0));
+        let err = eval_similar_to_pure_args(&[v(), v(), Value::Map(fts_k)]).unwrap_err();
+        assert!(err.to_string().contains("full-text"), "{err}");
     }
 
     #[test]
@@ -707,7 +828,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("fts_k".to_string(), Value::Float(2.0));
         let opts = parse_options(&Value::Map(map)).unwrap();
-        assert!((opts.fts_k - 2.0).abs() < 1e-6);
+        assert!((opts.fts_k() - 2.0).abs() < 1e-6);
     }
 
     #[test]
@@ -892,11 +1013,25 @@ mod tests {
     }
 
     #[test]
-    fn test_fuse_scores_rrf_fallback() {
+    fn test_fuse_scores_default_is_mean() {
         let opts = SimilarToOptions::default();
         let score = fuse_scores(&[0.8, 0.6], &opts).unwrap();
-        // RRF in point context falls back to equal weights: (0.8 + 0.6) / 2 = 0.7
+        // Equal weights, as the old RRF fallback computed: (0.8 + 0.6) / 2 = 0.7
         assert!((score - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_rrf_over_several_sources_refused() {
+        let mut map = HashMap::new();
+        map.insert("method".to_string(), Value::String("rrf".to_string()));
+        let opts = parse_options(&Value::Map(map)).unwrap();
+        assert!(
+            validate_options(&opts, 1).is_ok(),
+            "one source: nothing to fuse"
+        );
+        let err = validate_options(&opts, 2).unwrap_err().to_string();
+        assert!(err.contains("'rrf' needs ranked lists"), "{err}");
+        assert!(fuse_scores(&[0.8, 0.6], &opts).is_err());
     }
 
     // -----------------------------------------------------------------------

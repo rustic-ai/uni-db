@@ -470,17 +470,26 @@ RETURN p.name, similar_to(
 
 ### Options
 
-The optional third argument controls fusion behavior:
+The optional third argument controls fusion behavior. `method` selects the
+fusion, and a key the chosen method does not read is refused
+(`UniError::InvalidArgument`, Python `UniInvalidArgumentError`) with a message
+naming it. Every evaluator of `similar_to` checks the options, including Locy
+rule bodies and constant expressions.
 
-| Key | Values | Description |
-|-----|--------|-------------|
-| `method` | `'rrf'` (default), `'weighted'` | Fusion algorithm for multi-source |
-| `weights` | List of floats | Per-source weights for weighted fusion (must sum to 1.0) |
-| `k` | Integer (default: 60) | RRF constant |
-| `fts_k` | Float (default: 1.0) | BM25 saturation constant |
+| Key | Values | Read when | Description |
+|-----|--------|-----------|-------------|
+| `method` | `'mean'` (default), `'weighted'`, `'rrf'` | always | Fusion of the per-source scores |
+| `weights` | List of floats, one per source, summing to 1.0 | `method: 'weighted'` (required there) | Per-source weights |
+| `fts_k` | Float > 0 (default: 1.0) | a full-text source | BM25 saturation constant |
 
-!!! warning "RRF in point-computation context"
-    `similar_to()` operates on one node at a time (point computation), not over a ranked list. RRF fusion requires rank positions, which are unavailable in this context. When `method: 'rrf'` is used with multiple sources, `similar_to()` falls back to **equal-weight fusion** and emits a `RrfPointContext` warning in the query result. For explicit control, use `method: 'weighted'` with custom weights instead.
+- `'mean'` averages the per-source scores with equal weights.
+- `'rrf'` (Reciprocal Rank Fusion) needs ranked lists, and `similar_to` scores
+  one row at a time, so `'rrf'` with more than one source is refused: use
+  `'mean'`, `'weighted'` with `weights`, or `CALL uni.search` for rank fusion.
+  With one source there is nothing to fuse and `'rrf'` is accepted.
+- `k` is refused: it was documented as an RRF constant, but `similar_to` never
+  ranks, so it was never read.
+- `fts_k` with no full-text source is refused, since no BM25 score is computed.
 
 ```cypher
 // Weighted fusion: favor vector similarity 70/30
@@ -516,7 +525,7 @@ Adding two separate `similar_to` calls produces raw score addition without norma
 |---|---|---|
 | `n.embedding ~= $q` | Top-K index scan (desugars to `uni.vector.query`) | Vector only |
 | `similar_to(n.embedding, $q)` | Per-row scoring on bound nodes | Vector, Auto-Embed, FTS, sparse (dot product), multi-vector (MaxSim) |
-| `similar_to([sources], [queries])` | Multi-source hybrid fusion | Vector + FTS with RRF/weighted |
+| `similar_to([sources], [queries])` | Multi-source hybrid fusion | Vector + FTS, mean or weighted |
 
 Use `~=` to **find** candidates; use `similar_to()` to **score** or **fuse** on bound nodes.
 

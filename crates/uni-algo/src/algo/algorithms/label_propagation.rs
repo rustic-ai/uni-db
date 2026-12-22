@@ -19,11 +19,13 @@ pub struct LabelPropagation;
 
 /// Configuration for Label Propagation.
 #[derive(Debug, Clone)]
+///
+/// The algorithm is read-only: it returns `(node, community)` pairs and
+/// writes nothing. Persist the result with Cypher (`YIELD nodeId,
+/// communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId`).
 pub struct LabelPropagationConfig {
+    /// Maximum number of propagation rounds.
     pub max_iterations: usize,
-    pub seed_property: Option<String>,
-    pub write: bool,
-    pub write_property: String,
     /// RNG seed for the processing-order shuffle and tie-breaks. `None` =>
     /// `DEFAULT_SEED` (deterministic by default).
     pub seed: Option<u64>,
@@ -33,9 +35,6 @@ impl Default for LabelPropagationConfig {
     fn default() -> Self {
         Self {
             max_iterations: 10,
-            seed_property: None,
-            write: false,
-            write_property: "community".to_string(),
             seed: None,
         }
     }
@@ -194,7 +193,6 @@ mod tests {
         let config = LabelPropagationConfig {
             max_iterations: 20,
             seed: Some(123),
-            ..Default::default()
         };
         let a = LabelPropagation::run(&graph, config.clone());
         let b = LabelPropagation::run(&graph, config);

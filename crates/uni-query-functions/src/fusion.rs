@@ -234,20 +234,31 @@ pub fn fuse_weighted_multi(scores: &[f32], weights: &[f32]) -> f32 {
     scores.iter().zip(weights.iter()).map(|(s, w)| s * w).sum()
 }
 
+/// Equal-weight mean of per-source scores (`similar_to`'s `method: 'mean'`).
+///
+/// Returns 0.0 for no scores.
+#[must_use]
+pub fn fuse_mean(scores: &[f32]) -> f32 {
+    if scores.is_empty() {
+        return 0.0;
+    }
+    let weight = 1.0 / scores.len() as f32;
+    scores.iter().map(|s| s * weight).sum()
+}
+
 /// Multi-source RRF fusion for point computation context.
 ///
 /// In point computation (single node evaluation), there is no global ranking
-/// context. We fall back to weighted fusion with equal weights and emit a warning.
+/// context, so this is the equal-weight mean ([`fuse_mean`]).
 ///
 /// Returns `(fused_score, used_fallback)` where `used_fallback` is true
-/// when RRF was requested but we fell back to equal-weight fusion.
+/// for any non-empty input.
+#[deprecated(
+    since = "6.1.0",
+    note = "this is the equal-weight mean, not RRF; use fuse_mean"
+)]
 pub fn fuse_rrf_point(scores: &[f32]) -> (f32, bool) {
-    if scores.is_empty() {
-        return (0.0, false);
-    }
-    let weight = 1.0 / scores.len() as f32;
-    let fused: f32 = scores.iter().map(|s| s * weight).sum();
-    (fused, true)
+    (fuse_mean(scores), !scores.is_empty())
 }
 
 #[cfg(test)]
@@ -271,6 +282,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "covers the deprecated alias until it is removed")]
     fn test_fuse_rrf_point_fallback() {
         let scores = vec![0.8, 0.6];
         let (result, used_fallback) = fuse_rrf_point(&scores);
@@ -279,6 +291,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "covers the deprecated alias until it is removed")]
     fn test_fuse_rrf_point_empty() {
         let (result, used_fallback) = fuse_rrf_point(&[]);
         assert!(!used_fallback);

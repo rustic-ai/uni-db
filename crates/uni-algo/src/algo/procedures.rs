@@ -61,7 +61,11 @@ impl ProcedureSignature {
             let idx = req_count + i;
 
             if idx < args.len() {
-                if !ty.matches(&args[idx]) {
+                // `null` is the "unset" value of an argument whose default is
+                // `null` (`kCore.k`, `randomWalk.seed`); refusing it made a
+                // config that set a later argument fail on an earlier one.
+                let unset = args[idx].is_null() && default.is_null();
+                if !unset && !ty.matches(&args[idx]) {
                     return Err(anyhow!(
                         "Invalid type for optional argument '{}'. Expected {:?}, got {:?}",
                         name,
@@ -194,14 +198,46 @@ pub trait AlgoProcedure: Send + Sync {
 
     /// Customise the [`crate::algo::ProjectionBuilder`] before
     /// `.build()` is called on the projection-aware dispatch path.
-    /// Default enables `include_reverse(true)`. Override to set edge
+    /// Default applies [`Self::reverse_adjacency`]. Override to set edge
     /// weights or other algorithm-specific projection knobs.
     fn customize_projection(
         &self,
         builder: crate::algo::ProjectionBuilder,
-        _args: &[Value],
+        args: &[Value],
     ) -> crate::algo::ProjectionBuilder {
-        builder.include_reverse(true)
+        builder.include_reverse(self.reverse_adjacency(args))
+    }
+
+    /// Whether the projection this algorithm reads must carry the reverse
+    /// (in-edge) adjacency, given its algorithm-specific arguments.
+    ///
+    /// The algorithm decides this, not the caller: an algorithm that pulls
+    /// through in-edges (PageRank) or reads both directions (bridges, label
+    /// propagation) computes something else without them. A `graphRef`
+    /// `includeReverse` that contradicts it is refused, and a named
+    /// projection built without in-edges is refused for an algorithm that
+    /// reads them. Default `true`, matching [`Self::customize_projection`].
+    fn reverse_adjacency(&self, _specific_args: &[Value]) -> bool {
+        true
+    }
+
+    /// Name of the argument that names the edge weight (or capacity)
+    /// property, if the algorithm reads edge weights.
+    ///
+    /// A `graphRef` weight (`weightProperty` / `weightColumn`) is routed to
+    /// this argument, and refused when it is `None`: the algorithm would
+    /// ignore it. Default `None`.
+    fn weight_arg(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Config keys refused with a dedicated reason, as `(key, reason)`.
+    ///
+    /// For keys callers plausibly pass that the algorithm deliberately does
+    /// not accept (write-back options on a read-only algorithm). Default
+    /// empty: any undeclared key is refused as unknown.
+    fn refused_keys(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
     }
 }
 
@@ -253,5 +289,34 @@ impl AlgoContext {
                 uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sig() -> ProcedureSignature {
+        ProcedureSignature {
+            args: vec![("nodeLabels", ValueType::List)],
+            optional_args: vec![
+                ("k", ValueType::Int, Value::Null),
+                ("seed", ValueType::Int, json!(3)),
+            ],
+            yields: vec![],
+        }
+    }
+
+    #[test]
+    fn null_is_the_unset_value_of_a_null_default() {
+        let args = sig()
+            .validate_args(vec![json!([]), Value::Null, json!(5)])
+            .expect("null for a null-default argument is unset");
+        assert_eq!(args, vec![json!([]), Value::Null, json!(5)]);
+        let err = sig()
+            .validate_args(vec![json!([]), json!(1), Value::Null])
+            .expect_err("null for an argument with a non-null default is mistyped");
+        assert!(err.to_string().contains("'seed'"), "{err}");
     }
 }

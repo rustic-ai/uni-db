@@ -2255,12 +2255,7 @@ pub fn eval_scalar_function(
 
         // Similarity functions — pure vector-vector case only (no storage access).
         // Storage-dependent cases (auto-embed, FTS) are handled in read.rs.
-        "SIMILAR_TO" => {
-            if args.len() < 2 {
-                return Err(anyhow!("similar_to requires at least 2 arguments"));
-            }
-            crate::similar_to::eval_similar_to_pure(&args[0], &args[1])
-        }
+        "SIMILAR_TO" => crate::similar_to::eval_similar_to_pure_args(args),
 
         "VECTOR_SIMILARITY" => {
             if args.len() != 2 {

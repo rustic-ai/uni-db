@@ -17,7 +17,7 @@ Uni includes **37 built-in graph algorithms** plus 7 provider-based procedures (
 | `uni.algo.astar` | A* with heuristic guidance | Spatial routing | GraphProjection |
 | `uni.algo.kShortestPaths` | K distinct shortest paths | Alternative routes | GraphProjection |
 | `uni.algo.allSimplePaths` | All simple paths between two nodes | Dependency analysis | GraphProjection (positional args) |
-| `uni.algo.allPairsShortestPath` | All pairs, by one BFS per source (hop counts) | Network diameter | GraphProjection |
+| `uni.algo.allPairsShortestPath` | All pairs: one BFS per source (hop counts), or Dijkstra per source with `weightProperty` | Network diameter | GraphProjection |
 
 ### Centrality (7 algorithms)
 
@@ -127,6 +127,20 @@ RETURN col1, col2
 
 shortestPath and allSimplePaths take positional arguments (start, end, relationship types) and astar takes (start, end, edge type, heuristic property) instead of leading nodeLabels/relationshipTypes. Built-in algorithms require declared labels and edge types.
 
+The same algorithms also take a `(graphRef, config)` pair of maps, where `graphRef` picks the graph and `config` names each algorithm-specific argument:
+
+```cypher
+CALL uni.algo.pageRank({nodeLabels: ['Person'], edgeTypes: ['KNOWS']}, {dampingFactor: 0.9})
+YIELD nodeId, score
+RETURN nodeId, score
+```
+
+- `graphRef` is Native (`nodeLabels`, `edgeTypes`, `weightProperty`, `includeReverse`), Cypher (`nodeQuery`, `edgeQuery`, `weightColumn`, `includeReverse`) or Named (`name`, from `uni.graph.project`).
+- Both maps are validated: an unknown key, a key of another `graphRef` variant, a mistyped value or a negative integer option raises `InvalidArgument` naming the key and listing the accepted ones. `null` means "not given".
+- A `graphRef` weight (`weightProperty` / `weightColumn`) is the algorithm's weight argument (`capacityProperty` for fordFulkerson / maxFlow). It is refused on an algorithm that reads no edge weights, and when the config gives the weight argument another value. With a Cypher graphRef the weight comes only from `weightColumn`; with a Named one, from the projection.
+- `includeReverse` may only repeat what the algorithm reads (see "Directed vs. Undirected"); a named projection built with `includeReverse: false` is refused by an algorithm that reads in-edges.
+- shortestPath, allSimplePaths and astar refuse a `graphRef` map.
+
 ### Execution Modes
 
 **DirectTraversal** -- Zero-copy BFS on AdjacencyManager + L0Buffer. Used for single-source path queries. Fast startup, streaming results, no materialization.
@@ -220,8 +234,10 @@ Note:     Builds a projection over relationshipTypes; returns at most 1000 paths
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
-Yields:   sourceNodeId (Int), targetNodeId (Int), distance (Int)
-Note:     One BFS per source: O(V·(V+E)) time and O(V^2) result rows.
+Optional: weightProperty (String, default: null -- hop counts)
+Yields:   sourceNodeId (Int), targetNodeId (Int), distance (Float)
+Note:     One BFS (or, with weights, one Dijkstra) per source: O(V·(V+E)) time
+          and O(V^2) result rows.
 ```
 
 ---
@@ -299,6 +315,7 @@ Yields:   nodeId (Int), score (Float)
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
+Optional: weightProperty (String, default: null -- hop distances)
 Yields:   nodeId (Int), centrality (Float)
 ```
 
@@ -340,12 +357,12 @@ ORDER BY size DESC
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
-Optional: maxIterations (Int, default: 10), write (Bool, default: false),
-          writeProperty (String, default: 'community'),
+Optional: maxIterations (Int, default: 10),
           seed (Int, default: null -- fixed default seed)
 Yields:   nodeId (Int), communityId (Int)
-Note:     write / writeProperty are accepted but ignored: nothing is written back.
-          Persist communityId yourself with a MATCH ... SET.
+Note:     Algorithms are read-only. `write` / `writeProperty` are refused
+          (InvalidArgument); persist communityId with
+          YIELD nodeId, communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId.
 ```
 
 ### uni.algo.scc
@@ -462,7 +479,8 @@ Yields:   diameter (Float), radius (Float), center (List), periphery (List)
 Args:     nodeLabels (List), relationshipTypes (List)
 Optional: walkLength (Int, default: 5), walksPerNode (Int, default: 1),
           startNodes (List, default: null -- all nodes), returnFactor (Float, default: 1.0),
-          inOutFactor (Float, default: 1.0), seed (Int, default: null)
+          inOutFactor (Float, default: 1.0), seed (Int, default: null),
+          weightProperty (String, default: null -- uniform steps)
 Yields:   path (List)
 ```
 
@@ -521,13 +539,13 @@ Projection-based algorithms automatically build a CSR from the specified labels 
 |---|---|
 | `nodeLabels` | Filter to nodes with these labels only |
 | `relationshipTypes` | Filter to edges of these types only |
-| `weightProperty` | Edge property to use as weight (dijkstra, bidirectionalDijkstra, bellmanFord, kShortestPaths, mst, eigenvectorCentrality, katzCentrality, diameter, metrics; `uni.algo.sssp` / `uni.algo.pagerank` take it in their config map) |
+| `weightProperty` | Edge property to use as weight (dijkstra, bidirectionalDijkstra, bellmanFord, kShortestPaths, allPairsShortestPath, mst, eigenvectorCentrality, katzCentrality, harmonicCentrality, randomWalk, diameter, metrics; `uni.algo.sssp` / `uni.algo.pagerank` take it in their config map) |
 | `capacityProperty` | Edge property for flow capacity (fordFulkerson, maxFlow) |
 | `heuristicProperty` | Node property for A* heuristic |
 
 ### Directed vs. Undirected
 
-Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijkstra, kShortestPaths, mst, eigenvectorCentrality, katzCentrality, fordFulkerson, maxFlow, diameter and metrics skip it. Each algorithm defines its own direction semantics: scc, topoSort and hasCycle follow edge direction. `degreeCentrality` direction is controlled via the `direction` parameter.
+Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijkstra, kShortestPaths, mst, eigenvectorCentrality, katzCentrality, fordFulkerson, maxFlow, diameter and metrics skip it. Each algorithm defines its own direction semantics: scc, topoSort and hasCycle follow edge direction. `degreeCentrality` direction is controlled via the `direction` parameter. The algorithm decides whether its projection carries the reverse adjacency, so a `graphRef` `includeReverse` that contradicts it is refused rather than honoured (PageRank without in-edges would score every node alike).
 
 ---
 

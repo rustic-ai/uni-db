@@ -1497,10 +1497,14 @@ mod metric_tests {
         Ok(())
     }
 
-    // ── RRF warning ──
+    // ── Default fusion: equal-weight mean, no warning ──
 
+    /// The multi-source default is `method: 'mean'`: the same equal-weight
+    /// average as before, without the `RrfPointContext` warning that every
+    /// default call used to raise. Explicit `'rrf'` over two sources is
+    /// refused: `similar_to` scores one row and cannot rank.
     #[tokio::test]
-    async fn test_similar_to_rrf_emits_warning() -> Result<()> {
+    async fn test_similar_to_default_is_mean_without_warning() -> Result<()> {
         let db = Uni::in_memory().build().await?;
 
         db.schema()
@@ -1529,32 +1533,47 @@ mod metric_tests {
         tx.commit().await?;
         db.flush().await?;
 
-        // Multi-source similar_to with default RRF fusion
-        let result = db
-            .session()
-            .query(
-                "MATCH (d:Doc) \
-                 RETURN d.title AS title, \
-                        similar_to([d.embedding, d.content], [[1.0, 0.0, 0.0], 'rust']) AS score",
-            )
-            .await?;
-
+        let scores = |opts: &'static str| {
+            let db = &db;
+            async move {
+                db.session()
+                    .query(&format!(
+                        "MATCH (d:Doc) \
+                         RETURN similar_to([d.embedding, d.content], [[1.0, 0.0, 0.0], 'rust']{opts}) \
+                         AS score, similar_to(d.embedding, [1.0, 0.0, 0.0]) AS v, \
+                         similar_to(d.content, 'rust') AS t"
+                    ))
+                    .await
+            }
+        };
+        let result = scores("").await?;
         assert_eq!(result.len(), 1);
         assert!(
-            result.has_warnings(),
-            "Expected RrfPointContext warning but got none"
-        );
-
-        let has_rrf_warning = result
-            .warnings()
-            .iter()
-            .any(|w| matches!(w, uni_db::QueryWarning::RrfPointContext));
-        assert!(
-            has_rrf_warning,
-            "Expected RrfPointContext warning, got: {:?}",
+            !result.has_warnings(),
+            "the default fusion must not warn: {:?}",
             result.warnings()
         );
+        let row = &result.rows()[0];
+        let (score, v, t) = (
+            row.get::<f64>("score")?,
+            row.get::<f64>("v")?,
+            row.get::<f64>("t")?,
+        );
+        assert!(
+            (score - (v + t) / 2.0).abs() < 1e-6,
+            "{score} vs mean of {v}, {t}"
+        );
 
+        let mean = scores(", {method: 'mean'}").await?;
+        assert_eq!(mean.rows()[0].get::<f64>("score")?, score);
+
+        match scores(", {method: 'rrf'}").await {
+            Err(uni_db::UniError::InvalidArgument { arg, message }) => {
+                assert_eq!(arg, "similar_to", "{message}");
+                assert!(message.contains("rrf"), "{message}");
+            }
+            other => panic!("explicit rrf over two sources must be refused, got {other:?}"),
+        }
         Ok(())
     }
 }

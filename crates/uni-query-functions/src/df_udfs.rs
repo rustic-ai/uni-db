@@ -7752,24 +7752,26 @@ pub fn create_cypher_percentile_cont_udaf() -> AggregateUDF {
 /// Both `similar_to` and `vector_similarity` compute pure vector-vector
 /// cosine similarity in the DataFusion path. Storage-dependent cases
 /// (auto-embed, FTS) are handled in the ReadQuery executor path.
-fn invoke_similarity_udf(
-    func_name: &str,
-    min_args: usize,
-    args: ScalarFunctionArgs,
-) -> DFResult<ColumnarValue> {
+/// `similar_to`'s optional third argument is parsed and checked as in every
+/// other evaluator.
+fn invoke_similarity_udf(func_name: &str, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
     if let Some(scores) = stored_vector_similarity(&args) {
         return scores;
     }
     let output_type = DataType::Float64;
+    let is_similar_to = func_name == "similar_to";
     invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.len() < min_args {
+        let scored = if is_similar_to {
+            crate::similar_to::eval_similar_to_pure_args(val_args)
+        } else if val_args.len() == 2 {
+            crate::similar_to::eval_similar_to_pure(&val_args[0], &val_args[1])
+        } else {
             return Err(datafusion::error::DataFusionError::Execution(format!(
-                "{} requires at least {} arguments",
-                func_name, min_args
+                "{func_name} takes 2 arguments, got {}",
+                val_args.len()
             )));
-        }
-        crate::similar_to::eval_similar_to_pure(&val_args[0], &val_args[1])
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+        };
+        scored.map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
     })
 }
 
@@ -7813,7 +7815,7 @@ cypher_scalar_udf! {
     signature: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
     return_type: DataType::Float64,
     invoke(args) {
-    invoke_similarity_udf("similar_to", 2, args)
+    invoke_similarity_udf("similar_to", args)
     }
 }
 
@@ -7824,7 +7826,7 @@ cypher_scalar_udf! {
     signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
     return_type: DataType::Float64,
     invoke(args) {
-    invoke_similarity_udf("vector_similarity", 2, args)
+    invoke_similarity_udf("vector_similarity", args)
     }
 }
 

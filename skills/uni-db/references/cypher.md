@@ -451,7 +451,7 @@ MATCH (d:Doc) RETURN d.title, similar_to(d.embedding, 'graph databases') AS scor
 MATCH (d:Doc) RETURN d.title, similar_to([d.embedding, d.content], [$vec, 'term'], {method: 'weighted', weights: [0.7, 0.3]}) AS score
 ```
 
-Options: `method` (`'rrf'`|`'weighted'`), `weights` (list), `k` (RRF constant, default 60), `fts_k` (BM25 saturation, default 1.0).
+Options: `method` (`'mean'` default = equal-weight average, `'weighted'`, `'rrf'` only with one source), `weights` (list, one per source, sum 1.0; requires `method: 'weighted'`), `fts_k` (BM25 saturation > 0, default 1.0; requires a full-text source). Any other key (including `k`) or a key the method does not read is refused with `InvalidArgument`.
 
 ### Bitwise Functions
 
@@ -611,7 +611,7 @@ CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, opt
 YIELD node, score, vector_score, fts_score, vid
 ```
 
-Options: `method` (`'rrf'` default, `'weighted'`, `'relative_score'`/`'rsf'`, `'dbsf'`; an unknown method falls back to RRF), `alpha` (vector vs FTS weight for two-way `weighted`), `weights`, `over_fetch` (default 2.0).
+Options: `method` (`'rrf'` default, `'weighted'`, `'relative_score'`/`'rsf'`, `'dbsf'`; any other value is refused), `rrf_k` (`rrf` only), `alpha` (two-way `weighted` only), `weights` (`[vector, fts]`, or `[vector, fts, sparse]` with a sparse arm; weights-capable methods only; two-way weighted `[w_v, w_f]` = `alpha w_v/(w_v+w_f)`), `over_fetch` (>= 1, default 2.0), `nprobes`/`refine_factor`/`ef_search` (vector arm), `sparse_query` (required with a `sparse` arm), `reranker*` / `maxsim_*`. A key the method or the configured arms do not read, an unknown `properties` key, or a `query_vector` without a `vector` arm is refused with `InvalidArgument`.
 
 ### Snapshots
 
