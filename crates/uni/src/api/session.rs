@@ -442,23 +442,32 @@ impl Session {
     /// in either registry; `uni_query::validate_read_only_with` classifies them
     /// from `uni_query::BUILTIN_PROCEDURE_MODES` before consulting this.
     pub(crate) fn procedure_is_write(&self, name: &str) -> bool {
-        use uni_plugin::traits::procedure::ProcedureMode;
-        let is_write = |reg: &uni_plugin::PluginRegistry| {
-            registered_mode(reg, name).is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
-        };
-        is_write(&self.session_plugin_registry) || is_write(&self.db.plugin_registry)
+        crate::api::plugins::procedure_is_write(&self.plugin_context(), name)
     }
 
-    /// Mode of `name` as registered: the session-local registry's, unless that
-    /// is `Read` (or absent) and the instance registry holds a more privileged
-    /// one; `None` when neither holds it.
+    /// Mode of `name` as a statement on this session resolves it
+    /// ([`crate::api::plugins::procedure_mode`]).
     fn registered_procedure_mode(
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::effective_procedure_mode(
-            registered_mode(&self.session_plugin_registry, name),
-            registered_mode(&self.db.plugin_registry, name),
+        crate::api::plugins::procedure_mode(&self.plugin_context(), name)
+    }
+
+    /// The plugin registries and principal a statement on this session runs
+    /// with: this session's registry, resolved first, then the instance
+    /// registry ([`uni_query::resolve_plugin`]).
+    ///
+    /// Every entry point of the session (queries, transactions, prepared
+    /// statements, Locy evaluation and compilation, explain and profile) runs
+    /// under this context's [`scope`](uni_query::PluginContext::scope) and
+    /// compiles against it, so a plugin registered on the session is resolved
+    /// the same way by all of them.
+    pub(crate) fn plugin_context(&self) -> uni_query::PluginContext {
+        uni_query::PluginContext::new(
+            Arc::clone(&self.session_plugin_registry),
+            Arc::clone(&self.db.plugin_registry),
+            self.principal.clone(),
         )
     }
 
@@ -479,18 +488,16 @@ impl Session {
         self.authorize(cypher, "dbms")?;
         let params = self.merge_params(HashMap::new());
         self.run_before_query_hooks(cypher, QueryType::Cypher, &params)?;
-        let result = uni_query::scoped_with_session_context(
-            Arc::clone(&self.session_plugin_registry),
-            self.principal.clone(),
-            self.db.execute_internal_with_config(
+        let result = self
+            .plugin_context()
+            .scope(self.db.execute_internal_with_config(
                 cypher,
                 params.clone(),
                 self.statement_config(),
                 self.cancel_scope(None),
                 self.replacement_scans_enabled(),
-            ),
-        )
-        .await;
+            ))
+            .await;
         self.metrics_inner
             .queries_executed
             .fetch_add(1, Ordering::Relaxed);
@@ -798,7 +805,7 @@ impl Session {
     /// Access the session-scoped rule registry.
     pub fn rules(&self) -> super::rule_registry::RuleRegistry<'_> {
         super::rule_registry::RuleRegistry::new(&self.rule_registry)
-            .with_plugin_registry(&self.db.plugin_registry)
+            .with_plugin_context(self.plugin_context())
     }
 
     /// Compile a Locy program without executing it, using this session's rule registry.
@@ -850,37 +857,13 @@ impl Session {
         let modules = registry.modules.clone();
         drop(registry);
 
-        // Consult the session registry before the instance one, so a
-        // session-scoped plugin aggregate is visible. This is also why the
-        // oracle is passed explicitly rather than read from the task-local:
-        // `LocyBuilder::run` wraps itself in `scoped_with_session_context` but
-        // `explain()` and `profile()` do not, so a task-local would make
+        // The oracles read the session's plugin context explicitly rather
+        // than from the task-local: `LocyBuilder::run` installs that scope but
+        // `explain()` compiles outside it, and a task-local would make
         // `explain()` reject a program `run()` accepts.
-        let session_reg = &self.session_plugin_registry;
-        let instance_reg = self.instance_plugin_registry();
-        let oracle = |name: &str| {
-            uni_query::query::df_graph::locy_fold::locy_monotonicity_verdict(session_reg, name)
-                .or_else(|| {
-                    uni_query::query::df_graph::locy_fold::locy_monotonicity_verdict(
-                        instance_reg,
-                        name,
-                    )
-                })
-        };
-        // The `REQUIRE` direction oracle consults the registries in the same
-        // order, so an aggregate passes both checks against the same entry.
-        let direction = |name: &str| {
-            use uni_common::locy::FoldDirection;
-            match uni_query::query::df_graph::locy_fold::locy_direction_verdict(session_reg, name) {
-                FoldDirection::Unknown => {
-                    uni_query::query::df_graph::locy_fold::locy_direction_verdict(
-                        instance_reg,
-                        name,
-                    )
-                }
-                known => known,
-            }
-        };
+        let plugins = self.plugin_context();
+        let oracle = |name: &str| plugins.locy_monotonicity(name);
+        let direction = |name: &str| plugins.locy_direction(name);
         uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
@@ -1313,10 +1296,9 @@ impl Session {
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
         let guards = crate::api::prepared::PreparedGuards::for_session(
-            self.principal.clone(),
+            self.plugin_context(),
             self.hooks.values().cloned().collect(),
             self.id.clone(),
-            Arc::clone(&self.session_plugin_registry),
         );
         crate::api::prepared::PreparedQuery::new(
             self.db.clone(),
@@ -1337,9 +1319,8 @@ impl Session {
             self.db.clone(),
             self.rule_registry.clone(),
             program,
-            self.principal.clone(),
+            self.plugin_context(),
             self.query_timeout,
-            Arc::clone(&self.session_plugin_registry),
         )
     }
 
@@ -1519,6 +1500,20 @@ impl Session {
         cypher: &str,
         params: HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        // The session's plugin context covers planning as well as execution:
+        // the planner resolves procedures (their `YIELD` names, the
+        // replacement-scan gate) against the registries in scope.
+        self.plugin_context()
+            .scope(self.execute_cached_in_scope(cypher, params))
+            .await
+    }
+
+    /// [`Self::execute_cached`], inside the session's plugin scope.
+    async fn execute_cached_in_scope(
+        &self,
+        cypher: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         let schema_version = self.db.schema.schema().schema_version;
         let text_key = plan_cache_key(cypher);
 
@@ -1531,14 +1526,6 @@ impl Session {
                 .get(key, cypher, schema_version)
                 .map(|entry| (entry.plan.clone(), Arc::clone(&entry.parameters)))
         });
-
-        // Session-local plugin registry — threaded across the async
-        // executor scope via `tokio::task_local!` so the per-query
-        // UDF / procedure resolution path can consult it. See M8.6.
-        // FU-1: also thread the session's authenticated principal so
-        // procedure capability gates see the in-flight user.
-        let session_pr = Arc::clone(&self.session_plugin_registry);
-        let session_principal = self.principal.clone();
 
         // The statement's planning environment: the session's replacement-scan
         // setting and these parameters. A cache hit executes under it too, so
@@ -1558,19 +1545,17 @@ impl Session {
             self.plan_cache_metrics.hits.fetch_add(1, Ordering::Relaxed);
             crate::api::impl_query::check_parameters(&parameters, &params)?;
             let plan = Arc::unwrap_or_clone(plan);
-            return uni_query::scoped_with_session_context(
-                session_pr,
-                session_principal,
-                self.db.execute_plan_internal(
+            return self
+                .db
+                .execute_plan_internal(
                     plan,
                     &env,
                     cypher,
                     params,
                     self.statement_config(),
                     self.cancel_scope(None),
-                ),
-            )
-            .await;
+                )
+                .await;
         }
 
         // Cache miss — parse, plan, cache, execute via the normal path
@@ -1595,18 +1580,16 @@ impl Session {
 
         // Time-travel queries bypass the cache entirely
         if matches!(ast, uni_cypher::ast::Query::TimeTravel { .. }) {
-            return uni_query::scoped_with_session_context(
-                Arc::clone(&session_pr),
-                session_principal.clone(),
-                self.db.execute_internal_with_config(
+            return self
+                .db
+                .execute_internal_with_config(
                     cypher,
                     params,
                     self.statement_config(),
                     self.cancel_scope(None),
                     self.replacement_scans_enabled(),
-                ),
-            )
-            .await;
+                )
+                .await;
         }
 
         // Plan
@@ -1642,19 +1625,17 @@ impl Session {
         // Parse and plan happened here, above `execute_plan_internal`, which has
         // no way to observe either — so the durations are stamped onto the result
         // afterwards rather than measured and discarded.
-        let mut result = uni_query::scoped_with_session_context(
-            session_pr,
-            session_principal,
-            self.db.execute_plan_internal(
+        let mut result = self
+            .db
+            .execute_plan_internal(
                 Arc::unwrap_or_clone(plan),
                 &env,
                 cypher,
                 params,
                 self.statement_config(),
                 self.cancel_scope(None),
-            ),
-        )
-        .await?;
+            )
+            .await?;
         result.set_frontend_timing(parse_time, plan_time);
         Ok(result)
     }
@@ -1805,26 +1786,19 @@ impl<'a> QueryBuilder<'a> {
                 .session
                 .query_overrides(self.timeout, self.max_memory)
                 .apply(&self.session.db.config);
-            let session_pr = Arc::clone(&self.session.session_plugin_registry);
-            let session_principal = self.session.principal.clone();
-            uni_query::scoped_with_session_context(
-                session_pr,
-                session_principal,
-                self.session.db.execute_internal_with_config_and_token(
+            self.session
+                .plugin_context()
+                .scope(self.session.db.execute_internal_with_config_and_token(
                     &self.cypher,
                     params,
                     db_config,
                     self.session.cancel_scope(self.cancellation_token),
                     self.session.replacement_scans_enabled(),
-                ),
-            )
-            .await
+                ))
+                .await
         } else {
-            // Default config — use the plan cache.
-            // `execute_cached` already wraps with
-            // `scoped_with_session_plugin_registry` so the session
-            // registry is in scope through the cached / fresh-plan
-            // branches inside.
+            // Default config — use the plan cache, which runs under the
+            // session's plugin context itself.
             self.session.execute_cached(&self.cypher, params).await
         }
     }
@@ -1843,20 +1817,16 @@ impl<'a> QueryBuilder<'a> {
             .apply(&self.session.db.config);
         let params = self.session.merge_params(self.params);
         self.session.run_query_guards(&self.cypher, &params)?;
-        let session_pr = Arc::clone(&self.session.session_plugin_registry);
-        let session_principal = self.session.principal.clone();
-        uni_query::scoped_with_session_context(
-            session_pr,
-            session_principal,
-            self.session.db.execute_cursor_internal_with_config(
+        self.session
+            .plugin_context()
+            .scope(self.session.db.execute_cursor_internal_with_config(
                 &self.cypher,
                 params,
                 db_config,
                 self.session.cancel_scope(self.cancellation_token),
                 self.session.replacement_scans_enabled(),
-            ),
-        )
-        .await
+            ))
+            .await
     }
 
     /// Explain the query plan without executing it.
@@ -1871,13 +1841,14 @@ impl<'a> QueryBuilder<'a> {
         self.session.authorize(&self.cypher, "read")?;
         self.session
             .run_before_query_hooks(&self.cypher, QueryType::Cypher, &params)?;
+        // Planned under the session's plugin context, as `fetch_all` plans.
         self.session
-            .db
-            .explain_internal(
+            .plugin_context()
+            .scope(self.session.db.explain_internal(
                 &self.cypher,
                 params,
                 self.session.replacement_scans_enabled(),
-            )
+            ))
             .await
     }
 
@@ -1889,20 +1860,16 @@ impl<'a> QueryBuilder<'a> {
     pub async fn profile(self) -> Result<(QueryResult, ProfileOutput)> {
         let params = self.session.merge_params(self.params);
         self.session.run_query_guards(&self.cypher, &params)?;
-        let session_pr = Arc::clone(&self.session.session_plugin_registry);
-        let session_principal = self.session.principal.clone();
-        uni_query::scoped_with_session_context(
-            session_pr,
-            session_principal,
-            self.session.db.profile_internal(
+        self.session
+            .plugin_context()
+            .scope(self.session.db.profile_internal(
                 &self.cypher,
                 params,
                 self.session.cancel_scope(self.cancellation_token),
                 self.session.query_overrides(self.timeout, self.max_memory),
                 self.session.replacement_scans_enabled(),
-            ),
-        )
-        .await
+            ))
+            .await
     }
 }
 
@@ -2290,14 +2257,6 @@ fn walk_authz_query(
         operations,
     }
     .visit_query(query);
-}
-
-/// Mode of `name` in `registry`, or `None` when it does not hold `name`.
-fn registered_mode(
-    registry: &uni_plugin::PluginRegistry,
-    name: &str,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    crate::api::plugins::registered_procedure_mode(registry, name)
 }
 
 pub(crate) fn authorize_query(

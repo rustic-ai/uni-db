@@ -19,10 +19,12 @@ mod open_create;
 mod prepared_session_plugins;
 mod schema_file;
 mod schema_procedures;
+mod session_plugin_entry_points;
 mod session_timeouts;
 mod small_inputs;
 mod temporal_component_combinations;
 mod temporal_point_map_keys;
+mod unknown_function_names;
 mod yield_columns;
 
 /// The full text of an error and its causes, for substring assertions.

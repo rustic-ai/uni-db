@@ -59,6 +59,9 @@ MUST_REPORT = [
     "`DemoConfig.revived` is listed as dead (line 21) but is read at crates/demo/src/consumed.rs:",
     "dead entry `DemoConfig.unowned` (line 23) must name the workstream",
     "dead entry `DemoConfig.dead_no_owner` names no field of a `live` struct",
+    # plugin-scope.
+    "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
+    "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
 ]
 MUST_NOT_REPORT = [
     "demo::registered",
@@ -99,6 +102,9 @@ MUST_NOT_REPORT = [
     "DemoConfig.retired",
     "DemoConfig.owned_dead",
     "`DemoConfig.revived` (crates/demo/src/consumed.rs) is never read",
+    # plugin-scope in prose and in a unit-test module is exempt.
+    "crates/demo/src/scope.rs:11",
+    "crates/demo/src/scope.rs:16",
 ]
 
 

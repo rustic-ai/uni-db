@@ -158,10 +158,13 @@ impl PyAccumulator {
 
 impl PluginAccumulator for PyAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
-        if values.is_empty() {
-            return Ok(());
-        }
-        let rows = values[0].len();
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    /// Calls `accumulate(state, *args)` once per row; a zero-argument
+    /// aggregate is called with the state alone, `rows` times.
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         if rows == 0 {
             return Ok(());
         }

@@ -102,7 +102,13 @@ impl SessionTemplateBuilder {
     /// Rules are compiled eagerly so that `create()` only needs a cheap clone.
     pub fn rules(mut self, program: &str) -> Result<Self> {
         let temp_registry = Arc::new(std::sync::RwLock::new(self.rule_registry.clone()));
-        impl_locy::register_rules_on_registry(&temp_registry, program, &self.db.plugin_registry)?;
+        // A template's rules are compiled against the instance registry: the
+        // sessions it creates start with empty registries of their own.
+        let plugins = uni_query::PluginContext {
+            instance: Some(Arc::clone(&self.db.plugin_registry)),
+            ..Default::default()
+        };
+        impl_locy::register_rules_on_registry(&temp_registry, program, &plugins)?;
         self.rule_registry = temp_registry.read().unwrap().clone();
         Ok(self)
     }

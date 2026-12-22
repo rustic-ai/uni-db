@@ -16,3 +16,5 @@ mod instantiate_with_minimal_wasm;
 mod load_e2e;
 #[path = "it/pooled_instance_isolation.rs"]
 mod pooled_instance_isolation;
+#[path = "it/zero_argument_aggregate.rs"]
+mod zero_argument_aggregate;

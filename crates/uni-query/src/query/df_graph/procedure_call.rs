@@ -1004,7 +1004,7 @@ pub(crate) fn caller_procedure_context(
     mut ctx: uni_plugin::traits::procedure::ProcedureContext<'_>,
     deadline: Option<std::time::Instant>,
 ) -> uni_plugin::traits::procedure::ProcedureContext<'_> {
-    if let Some(registry) = crate::current_session_plugin_registry() {
+    if let Some(registry) = crate::PluginContext::current().session {
         ctx = ctx.with_session_registry(registry);
     }
     if let Some(deadline) = deadline {

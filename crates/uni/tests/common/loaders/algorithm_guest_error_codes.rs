@@ -205,10 +205,6 @@ mod wasm {
       (if (i32.eq (local.get $ql) (i32.const 7))
         (then (return (call $fail (i32.const 3) (i32.const 0)))))
       (call $fail (i32.const 0x150) (i32.const 1)))
-    ;; The loader reads the manifest through the scalar world, so every
-    ;; component exports `invoke-scalar`; this one has no scalar to run.
-    (func (export "invoke-scalar") (param i32 i32 i32 i32) (result i32)
-      (call $fail (i32.const 0x151) (i32.const 0)))
   )
   (core instance $i (instantiate $m))
   (type $fn-error' (record (field "code" u32) (field "message" string) (field "retryable" bool)))
@@ -218,8 +214,6 @@ mod wasm {
     (canon lift (core func $i "manifest") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
   (func (export "register") (result string)
     (canon lift (core func $i "register") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
-  (func (export "invoke-scalar") (param "qname" string) (param "ipc-bytes" (list u8)) (result $res)
-    (canon lift (core func $i "invoke-scalar") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
   (func (export "invoke-algorithm") (param "qname" string) (param "args-ipc" (list u8)) (result $res)
     (canon lift (core func $i "invoke-algorithm") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
 )

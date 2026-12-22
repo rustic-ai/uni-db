@@ -16,4 +16,5 @@ pub mod req2_req4_rhai_cypher;
 pub mod rhai_graph_compute;
 pub mod rhai_multi_emit_repro;
 pub mod wasm_graph_compute;
+pub mod zero_argument_aggregates;
 pub mod zero_column_batches;

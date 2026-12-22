@@ -167,6 +167,13 @@ impl DeclaredAccumulator {
 
 impl PluginAccumulator for DeclaredAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    /// Evaluates `update` once per row; a zero-argument aggregate's `update`
+    /// sees only the state, `rows` times.
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         if values.len() != self.arg_names.len() {
             return Err(FnError::new(
                 FnError::CODE_TYPE_COERCION,
@@ -178,7 +185,6 @@ impl PluginAccumulator for DeclaredAccumulator {
             ));
         }
         self.ensure_state()?;
-        let rows = values.first().map_or(0, |a| a.len());
         for row in 0..rows {
             let mut bindings: HashMap<String, Value> = HashMap::with_capacity(values.len() + 1);
             // `clone()` is unavoidable here — `eval_expr` takes a HashMap

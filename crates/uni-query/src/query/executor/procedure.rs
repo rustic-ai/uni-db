@@ -188,26 +188,20 @@ impl ProcedureRegistry {
 
     /// Look up a procedure through the attached `PluginRegistry`, if any.
     ///
-    /// Dual-consult (M8.6): checks the per-task session-local plugin
-    /// registry first (set by host crates via
-    /// [`crate::scoped_with_session_plugin_registry`]) and falls back
-    /// to the executor's instance-attached plugin registry. Returns
-    /// `None` if neither has `qname`.
+    /// Resolved by [`crate::resolve_plugin_in_scope`]: the session registry
+    /// the statement's entry point installed, then the executor's
+    /// instance-attached plugin registry. Returns `None` if neither has
+    /// `qname`.
     pub fn get_plugin(
         &self,
         qname: &uni_plugin::QName,
     ) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
-        // Session-local first.
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.procedure(qname)
-        {
-            return Some(entry);
-        }
-        self.plugin_registry
+        let instance = self
+            .plugin_registry
             .read()
             .expect("ProcedureRegistry plugin-registry lock poisoned")
-            .as_ref()
-            .and_then(|pr| pr.procedure(qname))
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| r.procedure(qname))
     }
 
     /// Resolve a user-facing procedure name (as written in `CALL X.Y.Z(...)`)
@@ -229,46 +223,30 @@ impl ProcedureRegistry {
         &self,
         user_qname: &str,
     ) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
-        // Exact namespace.local match first, trying every split point
-        // (first-dot → last-dot) so plugin ids that themselves contain dots
-        // (e.g. `ai.example`) resolve alongside single-segment ids and the
-        // first-dot M9/builtin convention. See `QName::candidate_splits`.
-        for q in uni_plugin::QName::candidate_splits(user_qname) {
-            if let Some(p) = self.get_plugin(&q) {
-                return Some(p);
-            }
-        }
-        // Strip `uni.` prefix and try each known built-in plugin namespace.
-        // The `uni` namespace itself is reserved for host-coupled procedures
-        // registered from `uni-query::procedures_plugin` (M4).
-        let stripped = user_qname.strip_prefix("uni.").unwrap_or(user_qname);
-        for plugin_id in ["uni", "builtin", "apoc-core", "custom"] {
-            if let Some(p) = self.get_plugin(&uni_plugin::QName::new(plugin_id, stripped)) {
-                return Some(p);
-            }
-        }
-        None
+        let instance = self
+            .plugin_registry
+            .read()
+            .expect("ProcedureRegistry plugin-registry lock poisoned")
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| {
+            crate::user_procedure_in(r, user_qname)
+        })
     }
 
     /// Look up an algorithm entry through the attached `PluginRegistry`.
     ///
-    /// Dual-consult, mirroring [`Self::get_plugin`]: the per-task
-    /// session-local plugin registry first, then the executor's
-    /// instance-attached registry. Returns `None` if neither has `qname`.
+    /// Resolved as [`Self::get_plugin`] resolves a procedure. Returns `None`
+    /// if neither registry has `qname`.
     pub fn get_plugin_algorithm(
         &self,
         qname: &uni_plugin::QName,
     ) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.algorithm_entry(qname)
-        {
-            return Some(entry);
-        }
-        self.plugin_registry
+        let instance = self
+            .plugin_registry
             .read()
             .expect("ProcedureRegistry plugin-registry lock poisoned")
-            .as_ref()
-            .and_then(|pr| pr.algorithm_entry(qname))
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| r.algorithm_entry(qname))
     }
 
     /// Resolve a user-facing `CALL` name to a registered
@@ -283,19 +261,14 @@ impl ProcedureRegistry {
         &self,
         user_qname: &str,
     ) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
-        for q in uni_plugin::QName::candidate_splits(user_qname) {
-            if let Some(p) = self.get_plugin_algorithm(&q) {
-                return Some(p);
-            }
-        }
-        let stripped = user_qname.strip_prefix("uni.").unwrap_or(user_qname);
-        for plugin_id in ["uni", "builtin", "apoc-core", "custom"] {
-            if let Some(p) = self.get_plugin_algorithm(&uni_plugin::QName::new(plugin_id, stripped))
-            {
-                return Some(p);
-            }
-        }
-        None
+        let instance = self
+            .plugin_registry
+            .read()
+            .expect("ProcedureRegistry plugin-registry lock poisoned")
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| {
+            crate::user_algorithm_in(r, user_qname)
+        })
     }
 }
 

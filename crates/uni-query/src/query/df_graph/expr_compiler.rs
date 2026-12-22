@@ -1846,10 +1846,28 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                             },
                         )));
                     }
+                    // A placeholder no registered UDF claims names an unknown
+                    // function: refused here, at planning, rather than when
+                    // the first row reaches it (never, on an empty input).
+                    if let Some(name) =
+                        crate::query::df_expr::unregistered_function_name(&func.func)
+                    {
+                        return Err(datafusion::error::DataFusionError::Plan(
+                            crate::query::df_expr::unknown_function_error(name),
+                        ));
+                    }
                 }
                 Ok(Transformed::no(node))
             })
-            .map_err(|e| anyhow!("Failed to resolve UDFs: {}", e))?;
+            .map_err(|e| match e {
+                // An unknown function is reported as itself.
+                datafusion::error::DataFusionError::Plan(message)
+                    if message.starts_with("SyntaxError: UnknownFunction") =>
+                {
+                    anyhow::anyhow!(message)
+                }
+                other => anyhow::anyhow!("Failed to resolve UDFs: {other}"),
+            })?;
         Ok(result.data)
     }
 

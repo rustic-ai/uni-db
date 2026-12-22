@@ -34,15 +34,17 @@ pub struct RuleInfo {
 pub struct RuleRegistry<'a> {
     registry: &'a Arc<std::sync::RwLock<LocyRuleRegistry>>,
     persister: Option<&'a Arc<LocyRulePersister>>,
-    /// Plugin registry backing the monotonicity oracle used when compiling
-    /// registered rules.
+    /// Plugin registries backing the compile-time oracles (monotonicity,
+    /// `REQUIRE` direction) used when compiling registered rules.
     ///
     /// `None` falls back to the builtin-only registry, which is what an
     /// external caller of [`RuleRegistry::new`] gets — preserving the public
     /// constructor. Every internal construction site chains
-    /// [`RuleRegistry::with_plugin_registry`], so a rule registered through the
-    /// database sees the same aggregates its queries do.
-    plugin_registry: Option<&'a Arc<uni_plugin::PluginRegistry>>,
+    /// [`RuleRegistry::with_plugin_registry`] (the database's registry) or
+    /// [`RuleRegistry::with_plugin_context`] (a session's registry, then the
+    /// database's), so a rule registered there sees the same aggregates its
+    /// queries do.
+    plugins: Option<uni_query::PluginContext>,
 }
 
 impl<'a> RuleRegistry<'a> {
@@ -51,7 +53,7 @@ impl<'a> RuleRegistry<'a> {
         Self {
             registry,
             persister: None,
-            plugin_registry: None,
+            plugins: None,
         }
     }
 
@@ -63,7 +65,7 @@ impl<'a> RuleRegistry<'a> {
         Self {
             registry,
             persister: Some(persister),
-            plugin_registry: None,
+            plugins: None,
         }
     }
 
@@ -77,16 +79,42 @@ impl<'a> RuleRegistry<'a> {
         mut self,
         plugin_registry: &'a Arc<uni_plugin::PluginRegistry>,
     ) -> Self {
-        self.plugin_registry = Some(plugin_registry);
+        self.plugins = Some(uni_query::PluginContext {
+            instance: Some(Arc::clone(plugin_registry)),
+            ..Default::default()
+        });
         self
     }
 
-    /// The registry to compile against, defaulting to builtins only.
-    fn effective_plugin_registry(&self) -> Arc<uni_plugin::PluginRegistry> {
-        match self.plugin_registry {
-            Some(r) => Arc::clone(r),
-            None => uni_query::query::df_graph::locy_fold::default_locy_plugin_registry(),
-        }
+    /// Compile registered rules against `plugins`: a session's registry
+    /// first, then the database's, as that session's statements resolve
+    /// plugins.
+    ///
+    /// `session.rules()` and `tx.rules()` carry their session's context, so a
+    /// Locy aggregate registered on the session is accepted in a recursive
+    /// rule registered there, as it is by `session.locy()`.
+    #[must_use]
+    pub fn with_plugin_context(mut self, plugins: uni_query::PluginContext) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
+    /// The plugin context this facade compiles against, if one was attached
+    /// (for the Python bindings, which rebuild the facade per call).
+    pub fn clone_plugin_context(&self) -> Option<uni_query::PluginContext> {
+        self.plugins.clone()
+    }
+
+    /// The context to compile against, defaulting to builtins only.
+    fn effective_plugins(&self) -> uni_query::PluginContext {
+        self.plugins
+            .clone()
+            .unwrap_or_else(|| uni_query::PluginContext {
+                instance: Some(
+                    uni_query::query::df_graph::locy_fold::default_locy_plugin_registry(),
+                ),
+                ..Default::default()
+            })
     }
 
     /// Registers Locy rules from a program string.
@@ -101,7 +129,7 @@ impl<'a> RuleRegistry<'a> {
     /// Returns a parse or compile error for an invalid program, or an
     /// I/O error if persistence fails.
     pub async fn register(&self, program: &str) -> Result<()> {
-        let plugins = self.effective_plugin_registry();
+        let plugins = self.effective_plugins();
         let changed =
             super::impl_locy::register_rules_on_registry(self.registry, program, &plugins)?;
         if changed && let Some(persister) = self.persister {
@@ -164,7 +192,7 @@ impl<'a> RuleRegistry<'a> {
                 .filter(|s| !s.rule_names.iter().any(|r| r == name))
                 .cloned()
                 .collect::<Vec<_>>();
-            let plugins = self.effective_plugin_registry();
+            let plugins = self.effective_plugins();
             // Every remaining source compiled before, so one that no longer
             // does needed the removed rule. Refused, leaving the registry as
             // it was.

@@ -240,9 +240,9 @@ pub(crate) fn check_program_parameters(
 /// that no longer parses or compiles.
 pub(crate) fn rebuild_registry_from_sources(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<LocyRuleRegistry> {
-    rebuild_registry_reporting_source(sources, plugin_registry).map_err(|failed| failed.error)
+    rebuild_registry_reporting_source(sources, plugins).map_err(|failed| failed.error)
 }
 
 /// A source that failed to recompile during a registry rebuild.
@@ -257,10 +257,10 @@ pub(crate) struct FailedSource {
 /// failed, so a caller that removed a source can say which rules needed it.
 pub(crate) fn rebuild_registry_reporting_source(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> std::result::Result<LocyRuleRegistry, Box<FailedSource>> {
-    let oracle = plugin_monotonicity_oracle(plugin_registry);
-    let direction = plugin_direction_oracle(plugin_registry);
+    let oracle = |name: &str| plugins.locy_monotonicity(name);
+    let direction = |name: &str| plugins.locy_direction(name);
     let config = registration_config();
     let mut registry = LocyRuleRegistry::default();
     for src in sources {
@@ -323,10 +323,10 @@ pub(crate) fn rebuild_registry_reporting_source(
 pub(crate) fn build_locy_registry_from_persisted(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
     skip_invalid: bool,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<LocyRuleRegistry> {
     if !skip_invalid {
-        return rebuild_registry_from_sources(sources, plugin_registry).map_err(|e| {
+        return rebuild_registry_from_sources(sources, plugins).map_err(|e| {
             UniError::Internal(anyhow::anyhow!(
                 "a persisted Locy rule in catalog/locy_rules.json no longer compiles: {e}. \
                  Re-register the rule, or open with skip_invalid_locy_rules(true) to skip it."
@@ -341,7 +341,7 @@ pub(crate) fn build_locy_registry_from_persisted(
     for src in sources {
         let mut trial = good.clone();
         trial.push(src.clone());
-        match rebuild_registry_from_sources(&trial, plugin_registry) {
+        match rebuild_registry_from_sources(&trial, plugins) {
             Ok(_) => good.push(src.clone()),
             Err(e) => {
                 tracing::warn!(
@@ -353,7 +353,7 @@ pub(crate) fn build_locy_registry_from_persisted(
             }
         }
     }
-    rebuild_registry_from_sources(&good, plugin_registry)
+    rebuild_registry_from_sources(&good, plugins)
 }
 
 /// Registers a Locy program into a registry, rebuilding from sources.
@@ -372,7 +372,7 @@ pub(crate) fn build_locy_registry_from_persisted(
 pub(crate) fn register_rules_on_registry(
     registry_lock: &std::sync::RwLock<LocyRuleRegistry>,
     program: &str,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<bool> {
     // Hold the WRITE lock across the whole read → compile → rebuild → assign so
     // concurrent register/remove calls serialize and cannot clobber each other's
@@ -389,7 +389,7 @@ pub(crate) fn register_rules_on_registry(
     // Discover the rule names this program defines so that any prior source
     // defining them is superseded — the last registration of a name wins, and
     // each name is owned by exactly one source (keeping `remove` unambiguous).
-    let new_names = compile_defined_names(program, &existing, &registry.modules, plugin_registry)?;
+    let new_names = compile_defined_names(program, &existing, &registry.modules, plugins)?;
 
     let mut kept: Vec<crate::api::locy_rule_catalog::RegisteredSource> =
         Vec::with_capacity(existing.len() + 1);
@@ -425,7 +425,7 @@ pub(crate) fn register_rules_on_registry(
         rule_names: new_names,
     });
 
-    let rebuilt = rebuild_registry_from_sources(&kept, plugin_registry)?;
+    let rebuilt = rebuild_registry_from_sources(&kept, plugins)?;
     *registry = rebuilt;
     Ok(true)
 }
@@ -443,15 +443,15 @@ fn compile_defined_names(
     program: &str,
     existing: &[crate::api::locy_rule_catalog::RegisteredSource],
     modules: &HashMap<String, Vec<String>>,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<Vec<String>> {
     let ast = uni_cypher::parse_locy(program).map_err(map_parse_error)?;
     let external: Vec<String> = existing
         .iter()
         .flat_map(|s| s.rule_names.iter().cloned())
         .collect();
-    let oracle = plugin_monotonicity_oracle(plugin_registry);
-    let direction = plugin_direction_oracle(plugin_registry);
+    let oracle = |name: &str| plugins.locy_monotonicity(name);
+    let direction = |name: &str| plugins.locy_direction(name);
     let compiled = uni_locy::compile_with_oracles_and_config(
         &ast,
         modules,
@@ -509,7 +509,8 @@ fn bare_rule_hint(program: &str, registry: &std::sync::RwLock<LocyRuleRegistry>)
 /// Evaluate a Locy program against the database with a specific rule registry.
 ///
 /// This is the core evaluation path used by Session and Transaction.
-/// `principal` is who the program is authorized for (anonymous when `None`).
+/// `plugins` is the caller's plugin context: the program is compiled against
+/// its registries and authorized for its principal (anonymous when `None`).
 pub(crate) async fn evaluate_with_db_and_config(
     db: &Arc<crate::api::UniInner>,
     program: &str,
@@ -517,7 +518,7 @@ pub(crate) async fn evaluate_with_db_and_config(
     rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
     cancel: crate::api::impl_query::CancelScope,
     max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    plugins: uni_query::PluginContext,
 ) -> Result<LocyResult> {
     evaluate_with_db_and_config_capturing(
         db,
@@ -527,7 +528,7 @@ pub(crate) async fn evaluate_with_db_and_config(
         None,
         cancel,
         max_memory,
-        principal,
+        plugins,
     )
     .await
 }
@@ -536,7 +537,7 @@ pub(crate) async fn evaluate_with_db_and_config(
 /// execution profile into `profile_capture` (the session `profile()` path).
 #[expect(
     clippy::too_many_arguments,
-    reason = "The session evaluation's program, registry, profile slot and per-call scope (cancellation, memory bound, principal)"
+    reason = "The session evaluation's program, registry, profile slot and per-call scope (cancellation, memory bound, plugin context)"
 )]
 pub(crate) async fn evaluate_with_db_and_config_capturing(
     db: &Arc<crate::api::UniInner>,
@@ -546,7 +547,7 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
     profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     cancel: crate::api::impl_query::CancelScope,
     max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    plugins: uni_query::PluginContext,
 ) -> Result<LocyResult> {
     // A read-only handle picks up newer flushes, as a Cypher query does.
     db.storage.refresh_read_cut().await;
@@ -571,8 +572,8 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
             registry.modules.clone(),
         )
     };
-    let oracle = plugin_monotonicity_oracle(&db.plugin_registry);
-    let direction = plugin_direction_oracle(&db.plugin_registry);
+    let oracle = |name: &str| plugins.locy_monotonicity(name);
+    let direction = |name: &str| plugins.locy_direction(name);
     let mut compiled = uni_locy::compile_with_oracles_and_config(
         &ast,
         &modules,
@@ -610,34 +611,12 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
         read_snapshot: None,
         cancel,
         max_memory,
-        principal,
+        plugins,
         handle: Some(Arc::downgrade(db)),
     };
     engine
         .evaluate_compiled_capturing(compiled, program, config, profile_capture)
         .await
-}
-
-/// Build a monotonicity oracle backed by `registry`, falling back to the
-/// built-in `M*` contract.
-///
-/// Returned as an `impl Fn` borrowed for the call: `MonotonicityOracle<'a>` is
-/// `&'a dyn Fn(&str) -> Option<bool>`, so no `'static` bound, boxing or `Arc` is
-/// needed — `&oracle` coerces at the call site.
-pub(crate) fn plugin_monotonicity_oracle(
-    registry: &uni_plugin::PluginRegistry,
-) -> impl Fn(&str) -> Option<bool> + '_ {
-    move |name: &str| {
-        uni_query::query::df_graph::locy_fold::locy_monotonicity_verdict(registry, name)
-    }
-}
-
-/// Build a `REQUIRE` direction oracle backed by `registry`, falling back to the
-/// built-in `M*` table; the sibling of [`plugin_monotonicity_oracle`].
-pub(crate) fn plugin_direction_oracle(
-    registry: &uni_plugin::PluginRegistry,
-) -> impl Fn(&str) -> uni_common::locy::FoldDirection + '_ {
-    move |name: &str| uni_query::query::df_graph::locy_fold::locy_direction_verdict(registry, name)
 }
 
 /// Engine for evaluating Locy programs against a real database.
@@ -689,10 +668,13 @@ pub struct LocyEngine<'a> {
     /// builder had no way to raise or lower the bound for one program
     /// (issue #284). `None` keeps the database setting.
     pub(crate) max_memory: Option<usize>,
-    /// Who the program runs for, authorized against the `AuthzPolicy` chain
-    /// before it runs ([`crate::api::locy_authz`]). `None` is the anonymous
-    /// principal, as for Cypher.
-    pub(crate) principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The caller's plugin context: the registries the program is compiled
+    /// against and its statements resolve plugins in (the session's first,
+    /// then the instance's), and who the program runs for, authorized
+    /// against the `AuthzPolicy` chain before it runs
+    /// ([`crate::api::locy_authz`]). A `None` principal is the anonymous one,
+    /// as for Cypher.
+    pub(crate) plugins: uni_query::PluginContext,
     /// A handle on the database `db` is, for the work a result does after the
     /// evaluation returned: deriving the rules [`GoalDirected::Auto`] left
     /// out ([`SnapshotMaterializer`]). Weak, so a result kept around does
@@ -780,8 +762,8 @@ impl<'a> LocyEngine<'a> {
         let external_names: Vec<String> = registry.rules.keys().cloned().collect();
         let modules = registry.modules.clone();
         drop(registry);
-        let oracle = plugin_monotonicity_oracle(&self.db.plugin_registry);
-        let direction = plugin_direction_oracle(&self.db.plugin_registry);
+        let oracle = |name: &str| self.plugins.locy_monotonicity(name);
+        let direction = |name: &str| self.plugins.locy_direction(name);
         let compiled = uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
@@ -901,7 +883,7 @@ impl<'a> LocyEngine<'a> {
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::scoped_procedure_mode(&self.db.plugin_registry, name)
+        crate::api::plugins::procedure_mode(&self.plugins, name)
     }
 
     /// Evaluate an already-compiled Locy program with custom config.
@@ -952,7 +934,7 @@ impl<'a> LocyEngine<'a> {
     ) -> Result<LocyResult> {
         crate::api::locy_authz::authorize_locy_program(
             self.db,
-            self.principal.as_deref(),
+            self.plugins.principal.as_deref(),
             program,
             &compiled,
         )?;
@@ -984,12 +966,7 @@ impl<'a> LocyEngine<'a> {
             self.collect_derive,
             false,
             |name| self.registered_procedure_mode(name),
-            |name| {
-                crate::api::plugins::registered_procedure_side_effects(
-                    &self.db.plugin_registry,
-                    name,
-                )
-            },
+            |name| crate::api::plugins::procedure_side_effects(&self.plugins, name),
         )?;
         // A declared `CALIBRATION <method>` promises calibrated
         // probabilities: refuse before anything runs when the registered
@@ -1013,7 +990,7 @@ impl<'a> LocyEngine<'a> {
                 read_snapshot: self.read_snapshot.clone(),
                 cancel: self.cancel.clone(),
                 max_memory: self.max_memory,
-                principal: self.principal.clone(),
+                plugins: self.plugins.clone(),
                 handle: self.handle.clone(),
             };
             return Box::pin(scoped.evaluate_compiled_capturing_inner(
@@ -1882,8 +1859,7 @@ impl<'a> LocyEngine<'a> {
                     read_snapshot: read_snapshot.clone(),
                     cancel: self.cancel.caller_only(),
                     max_memory: self.max_memory,
-                    principal: self.principal.clone(),
-                    session_plugins: uni_query::current_session_plugin_registry(),
+                    plugins: self.plugins.clone(),
                 };
                 Some(uni_locy::LazyDerived::new(
                     left_out.clone(),
@@ -3028,8 +3004,9 @@ impl NativeExecutionAdapter<'_> {
             // re-entry comes from the database config, as it did before.
             max_memory: None,
             // Runs strata of a program already authorized as a whole; it is
-            // not an entry point and does not reach the authorization.
-            principal: None,
+            // not an entry point and does not reach the authorization. Its
+            // statements resolve plugins in the registries in scope.
+            plugins: uni_query::PluginContext::current().without_principal(),
             handle: None,
         };
         // What remains of the program's budget; an exhausted one stops the
@@ -4085,10 +4062,9 @@ struct SnapshotMaterializer {
     read_snapshot: Option<uni_store::runtime::SnapshotView>,
     cancel: crate::api::impl_query::CancelScope,
     max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
-    /// The session's plugin registry the evaluation ran under, re-installed
-    /// for the derivation.
-    session_plugins: Option<Arc<uni_plugin::PluginRegistry>>,
+    /// The plugin context the evaluation ran under, re-installed for the
+    /// derivation.
+    plugins: uni_query::PluginContext,
 }
 
 #[async_trait]
@@ -4120,7 +4096,7 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
             read_snapshot: self.read_snapshot.clone(),
             cancel: self.cancel.clone(),
             max_memory: self.max_memory,
-            principal: self.principal.clone(),
+            plugins: self.plugins.clone(),
             handle: None,
         };
         let run = async {
@@ -4134,18 +4110,7 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
                 ) => res,
             }
         };
-        let result = match &self.session_plugins {
-            Some(plugins) => {
-                uni_query::scoped_with_locy_context(
-                    Arc::clone(plugins),
-                    Arc::clone(&db.plugin_registry),
-                    self.principal.clone(),
-                    run,
-                )
-                .await
-            }
-            None => uni_query::maybe_scope_with_principal(self.principal.clone(), run).await,
-        }?;
+        let result = self.plugins.scope(run).await?;
         let mut inner = result.into_inner();
         let warnings = std::mem::take(&mut inner.warnings);
         Ok(uni_locy::Materialized {

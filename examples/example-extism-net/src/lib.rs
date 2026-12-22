@@ -34,6 +34,10 @@ use extism_pdk::*;
 /// declared `network` allow-list (`https://api.example.com/**`).
 const FETCH_URL: &str = "https://api.example.com/ping";
 
+/// Return code for a failed call. Codes `0..=0xFF` are reserved for the
+/// framework; plugin codes start at `0x100`.
+const GUEST_ERROR: i32 = 0x101;
+
 // Host fn import. The default `ExtismHost` namespace (`extism:host/user`)
 // matches the host's `Function::new("uni_http_get", …)` registration, which
 // uses no custom namespace. Wire: a JSON request `{"url": …}` in, a JSON
@@ -80,17 +84,20 @@ pub fn register(_: ()) -> FnResult<String> {
 /// `uni_http_get` and returns the HTTP status as a `float64` per input row.
 #[plugin_fn]
 pub fn invoke_ai_example_net_fetch_status(input: Vec<u8>) -> FnResult<Vec<u8>> {
-    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let batch =
+        decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
     let rows = batch.num_rows();
 
     let req = serde_json::json!({ "url": FETCH_URL }).to_string();
-    let resp_json = unsafe { uni_http_get(req) }
-        .map_err(|e| WithReturnCode::new(Error::msg(format!("host uni_http_get: {e}")), 2))?;
-    let status = parse_status(&resp_json).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let resp_json = unsafe { uni_http_get(req) }.map_err(|e| {
+        WithReturnCode::new(Error::msg(format!("host uni_http_get: {e}")), GUEST_ERROR)
+    })?;
+    let status =
+        parse_status(&resp_json).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
 
     let out_batch =
-        status_batch(status, rows).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
-    encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))
+        status_batch(status, rows).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
+    encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))
 }
 
 fn parse_status(resp_json: &str) -> Result<f64, String> {

@@ -155,10 +155,14 @@ pub struct Transaction {
     cancellation_token: CancellationToken,
     /// Hooks inherited from the session.
     hooks: Vec<Arc<dyn crate::api::hooks::SessionHook>>, // Flattened from session's HashMap
-    /// Principal inherited from the session (if any). Drives the
-    /// M6a.3 write/schema/dbms authz consultation in `Self::execute`, and
-    /// the authorization of the Locy programs this transaction runs.
-    pub(crate) principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The session's plugin context, captured at begin: its plugin registry
+    /// (resolved first) and the instance registry, which every statement of
+    /// this transaction resolves procedures, functions and aggregates in and
+    /// every Locy program is compiled against, and its principal (if any),
+    /// which drives the M6a.3 write/schema/dbms authz consultation in
+    /// `Self::execute` and the authorization of the Locy programs this
+    /// transaction runs.
+    pub(crate) plugins: uni_query::PluginContext,
     /// `FOR UPDATE` pessimistic lock guards, held from MATCH until the
     /// transaction ends (dropped on commit/rollback → locks released).
     ///
@@ -450,7 +454,7 @@ impl Transaction {
             query_timeout: session.query_timeout,
             cancellation_token,
             hooks: session.hooks.values().cloned().collect(),
-            principal: session.principal.clone(),
+            plugins: session.plugin_context(),
             for_update_guards: parking_lot::Mutex::new(Vec::new()),
             for_update_held: parking_lot::Mutex::new(std::collections::HashSet::new()),
             snapshot,
@@ -531,35 +535,22 @@ impl Transaction {
             self.cancel_scope(None),
             self.statement_overrides(None, None),
         );
-        self.with_principal_scope(fut).await
+        self.with_plugin_scope(fut).await
     }
 
-    /// Run `fut` with this transaction's principal installed as the
-    /// `CURRENT_PRINCIPAL` task-local.
+    /// Run `fut` under this transaction's plugin context: its session's
+    /// registry and the instance registry, and its principal, installed as the
+    /// task-locals every resolver reads.
     ///
-    /// Procedure capability gates (e.g. `ProcedureWrites` for
-    /// `declareProcedure WRITE`) read the principal from that task-local, not
-    /// from the transaction, so every Cypher entry point that executes must run
-    /// inside this scope or a procedure it calls sees no principal.
-    pub(crate) async fn with_principal_scope<F: std::future::Future>(&self, fut: F) -> F::Output {
-        uni_query::maybe_scope_with_principal(self.principal.clone(), fut).await
-    }
-
-    /// Run `fut` — a Locy evaluation — with this transaction's principal and
-    /// the instance plugin registry installed as task-locals.
-    ///
-    /// Mirrors `LocyBuilder::run` on the session path: the principal reaches
-    /// procedure capability gates for a `CALL` in a Cypher command or rule body,
-    /// and the registry lets the in-memory Locy dispatch resolve registered
-    /// plugins. A transaction has no session-scoped registry, so the instance
-    /// one is scoped, as the session Locy path does.
-    pub(crate) async fn with_locy_scope<F: std::future::Future>(&self, fut: F) -> F::Output {
-        uni_query::scoped_with_session_context(
-            Arc::clone(&self.db.plugin_registry),
-            self.principal.clone(),
-            fut,
-        )
-        .await
+    /// Every entry point that plans or executes a statement or a Locy program
+    /// runs inside this scope. Procedure capability gates (e.g.
+    /// `ProcedureWrites` for `declareProcedure WRITE`) read the principal from
+    /// the task-local, and the planner and executor resolve plugins through
+    /// the registries; a statement run outside it saw no principal and only
+    /// the instance registry, so the session's plugins were unknown inside
+    /// `session.tx()`.
+    pub(crate) async fn with_plugin_scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.plugins.scope(fut).await
     }
 
     /// Acquires `FOR UPDATE` pessimistic row locks for the matched keyed nodes,
@@ -695,7 +686,12 @@ impl Transaction {
     /// `Transaction::new` time) so a long-lived transaction can't be
     /// retroactively escalated by a session re-auth.
     fn authorize(&self, cypher: &str, verb: &str) -> Result<()> {
-        crate::api::session::authorize_query(&self.db, self.principal.as_deref(), cypher, verb)
+        crate::api::session::authorize_query(
+            &self.db,
+            self.plugins.principal.as_deref(),
+            cypher,
+            verb,
+        )
     }
 
     /// Classify the authorization verb for a statement run in this
@@ -705,8 +701,8 @@ impl Transaction {
     ///
     /// A statement with no write/schema/dbms clause authorizes under `"read"`;
     /// otherwise it uses [`statement_verb`]. Mirrors `Session::run`'s read-only
-    /// oracle (consulting the db-level plugin registry for procedure modes — a
-    /// transaction has no session-scoped registry) so a write executed through
+    /// oracle (the session's registry, then the instance one, for procedure
+    /// modes) so a write executed through
     /// `tx.query` is authorized under the correct verb rather than mis-denying a
     /// read as a write.
     fn authz_verb(&self, cypher: &str) -> &'static str {
@@ -721,13 +717,13 @@ impl Transaction {
         }
     }
 
-    /// Mode of a registered (non-built-in) procedure, from the db-level
-    /// plugin registry — a transaction has no session-scoped registry.
+    /// Mode of a registered (non-built-in) procedure, as this transaction's
+    /// statements resolve it ([`crate::api::plugins::procedure_mode`]).
     fn registered_procedure_mode(
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::registered_procedure_mode(&self.db.plugin_registry, name)
+        crate::api::plugins::procedure_mode(&self.plugins, name)
     }
 
     /// Authorization verb for a statement run as a write: [`statement_verb`]
@@ -841,7 +837,7 @@ impl Transaction {
         // directly, past the Cypher entry points that authorize.
         crate::api::locy_authz::authorize_replay(
             &self.db,
-            self.principal.as_deref(),
+            self.plugins.principal.as_deref(),
             &derived.mutation_queries,
         )?;
         if version_gap > 0 {
@@ -1213,7 +1209,7 @@ impl Transaction {
             // No per-call override on this path; the database
             // setting applies.
             max_memory: None,
-            principal: self.principal.clone(),
+            plugins: self.plugins.clone(),
             // A transaction's state cannot be held past the call.
             handle: None,
         };
@@ -1221,7 +1217,7 @@ impl Transaction {
             timeout: self.query_timeout,
             ..LocyConfig::default()
         };
-        self.with_locy_scope(engine.evaluate_with_config(program, &config))
+        self.with_plugin_scope(engine.evaluate_with_config(program, &config))
             .await
     }
 
@@ -1249,7 +1245,7 @@ impl Transaction {
             snapshot: self.snapshot.clone(),
         };
         let guards = crate::api::prepared::PreparedGuards::for_transaction(
-            self.principal.clone(),
+            self.plugins.clone(),
             self.hooks.clone(),
             self.session_id.clone(),
             self.authz_verb(cypher).to_string(),
@@ -1285,7 +1281,7 @@ impl Transaction {
             program,
             binding,
             self.cancel_scope(None),
-            self.principal.clone(),
+            self.plugins.clone(),
             self.query_timeout,
         )
     }
@@ -1296,7 +1292,7 @@ impl Transaction {
     /// On commit, new rules are promoted to the session (best-effort).
     pub fn rules(&self) -> super::rule_registry::RuleRegistry<'_> {
         super::rule_registry::RuleRegistry::new(&self.rule_registry)
-            .with_plugin_registry(&self.db.plugin_registry)
+            .with_plugin_context(self.plugins.clone())
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────
@@ -1650,7 +1646,7 @@ impl Transaction {
                         }
                         let rebuilt = super::impl_locy::rebuild_registry_from_sources(
                             &combined,
-                            &self.db.plugin_registry,
+                            &self.plugins,
                         );
                         let preserved_all = |r: &super::impl_locy::LocyRuleRegistry| {
                             new_names.iter().all(|n| r.rules.contains_key(n))
@@ -1989,7 +1985,7 @@ impl Transaction {
             cancel,
             overrides,
         );
-        let result = self.with_principal_scope(fut).await?;
+        let result = self.with_plugin_scope(fut).await?;
         let after = self.snapshot_l0();
         Ok(Self::compute_execute_result(&before, &after, &result))
     }
@@ -2209,7 +2205,7 @@ impl<'a> ExecuteBuilder<'a> {
             self.tx.cancel_scope(self.cancellation_token),
             overrides,
         );
-        let (result, profile) = self.tx.with_principal_scope(fut).await?;
+        let (result, profile) = self.tx.with_plugin_scope(fut).await?;
         let after = self.tx.snapshot_l0();
         Ok((
             Transaction::compute_execute_result(&before, &after, &result),
@@ -2319,7 +2315,7 @@ impl<'a> TxQueryBuilder<'a> {
             self.tx.cancel_scope(self.cancellation_token),
             overrides,
         );
-        self.tx.with_principal_scope(fut).await
+        self.tx.with_plugin_scope(fut).await
     }
 
     /// Inner body of [`Self::fetch_all`]; the public method wraps the result in
@@ -2338,7 +2334,7 @@ impl<'a> TxQueryBuilder<'a> {
             cancel,
             overrides,
         );
-        self.tx.with_principal_scope(fut).await
+        self.tx.with_plugin_scope(fut).await
     }
 
     /// Execute the query and return the first row, or `None` if empty.
@@ -2368,7 +2364,7 @@ impl<'a> TxQueryBuilder<'a> {
         // uncancellable while the builder accepted the options.
         let config = self.overrides().apply(&self.tx.db.config);
 
-        // Built inside the principal scope: the cursor captures the scope it
+        // Built inside the plugin scope: the cursor captures the scope it
         // was built in and re-installs it around every poll, since the stream
         // executes after this call returns.
         let fut = self.tx.db.execute_cursor_internal_with_tx_l0(
@@ -2380,7 +2376,7 @@ impl<'a> TxQueryBuilder<'a> {
             config,
             self.tx.cancel_scope(self.cancellation_token),
         );
-        self.tx.with_principal_scope(fut).await
+        self.tx.with_plugin_scope(fut).await
     }
 }
 

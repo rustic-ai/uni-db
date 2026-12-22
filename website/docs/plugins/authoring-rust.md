@@ -173,6 +173,14 @@ plugin whose manifest didn't declare it fails registration with `PluginError::Ca
 | Replacement scan | `ReplacementScanProvider` | `replacement_scan(s)` |
 | Background job | `BackgroundJobProvider` | `background_job(j)` |
 
+An aggregate's accumulator receives each batch through
+`PluginAccumulator::update_rows(values, rows)`: one array per argument, each
+`rows` long. Its default forwards to `update_batch(values)`. An aggregate
+declared with no arguments gets an empty `values` and must override
+`update_rows` to see `rows`; one that implements only `update_batch` is
+refused at its first non-empty batch rather than folding nothing. Arguments
+passed to a zero-argument aggregate are refused at planning.
+
 There are **22** surfaces (`SurfaceKind`). The list is asserted against the code in
 `uni_plugin::surfaces` (`assert_eq!(kinds.len(), 22)`), so it cannot drift
 silently. Three of them are refused at registration:

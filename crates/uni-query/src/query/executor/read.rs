@@ -3,9 +3,7 @@
 
 use crate::query::WINDOW_FUNCTIONS;
 use crate::query::datetime::{classify_temporal, eval_datetime_function, parse_datetime_utc};
-use crate::query::expr_eval::{
-    eval_binary_op, eval_in_op, eval_scalar_function, eval_vector_similarity,
-};
+use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_vector_similarity};
 use crate::query::planner::LogicalPlan;
 use crate::types::Value;
 use anyhow::{Result, anyhow};
@@ -2648,10 +2646,26 @@ impl Executor {
 
                         evaluated_args.push(val);
                     }
-                    eval_scalar_function(
+                    // A plugin scalar resolves here as it does on the
+                    // DataFusion path: the session registry in scope, then
+                    // the instance registry.
+                    let instance = self
+                        .procedure_registry
+                        .as_ref()
+                        .and_then(|pr| pr.plugin_registry());
+                    let plugin_fallback = |fname: &str, fargs: &[Value]| {
+                        crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), fname)
+                            .map(|entry| {
+                                crate::query::df_udfs_plugin::invoke_plugin_scalar_row(
+                                    &entry, fname, fargs,
+                                )
+                            })
+                    };
+                    uni_query_functions::expr_eval::eval_scalar_function_with(
                         name,
                         &evaluated_args,
                         self.custom_function_registry.as_deref(),
+                        &plugin_fallback,
                     )
                 }
                 Expr::Reduce {

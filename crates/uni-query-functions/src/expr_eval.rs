@@ -2132,6 +2132,21 @@ pub fn eval_scalar_function(
     args: &[Value],
     custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
 ) -> Result<Value> {
+    eval_scalar_function_with(name, args, custom_fns, &|_, _| None)
+}
+
+/// A lookup for functions no built-in arm implements, consulted before the
+/// custom-function registry: `Some(result)` when it implements `name`.
+pub type ScalarFallback<'a> = dyn Fn(&str, &[Value]) -> Option<Result<Value>> + 'a;
+
+/// [`eval_scalar_function`], consulting `fallback` (the statement's plugin
+/// registries) for a name no built-in implements, before `custom_fns`.
+pub fn eval_scalar_function_with(
+    name: &str,
+    args: &[Value],
+    custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
+    fallback: &ScalarFallback<'_>,
+) -> Result<Value> {
     let name_upper = name.to_uppercase();
 
     match name_upper.as_str() {
@@ -2277,7 +2292,11 @@ pub fn eval_scalar_function(
         "CRDT_VALUES" => eval_crdt_values(args),
 
         _ => {
-            // Fall back to custom function registry before reporting an error.
+            // A registered plugin function, then the custom function
+            // registry, before reporting an error.
+            if let Some(result) = fallback(name, args) {
+                return result;
+            }
             if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
                 return func(args).map_err(|e| anyhow!("{}", e));
             }

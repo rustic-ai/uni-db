@@ -9,9 +9,14 @@
 //!    epoch-interruption + fuel metering enabled per the plugin
 //!    manifest's resource limits; instantiate with the cap-gated
 //!    Linker; call `register` to learn the qnames; for each entry
-//!    construct an adapter (currently `ComponentScalarFn`; aggregate
-//!    and procedure adapters land in M6b.2) and push it into the
-//!    `PluginRegistrar`.
+//!    construct an adapter (scalar, aggregate, procedure or algorithm)
+//!    and push it into the `PluginRegistrar`.
+//!
+//! `manifest` and `register` are read through the dynamic component API, so
+//! they need no other export: a component exports only the worlds it
+//! registers entries of (a procedure-only component has no
+//! `invoke-scalar`). A world it registers an entry of must be exported in
+//! full, or the load is refused with [`WasmError::MissingExport`].
 //!
 //! The actual `wasmtime::Engine` + `Component` + `Linker<HostState>`
 //! plumbing lives in this file; the linker construction details are
@@ -306,23 +311,48 @@ impl ScalarPluginInstance {
             .call_invoke_scalar(&mut self.store, qname, ipc);
         map_call("invoke-scalar", result)
     }
+}
+
+/// A single-use instance read only for the `manifest` and `register`
+/// exports every world shares.
+///
+/// Instantiated through the dynamic component API rather than a world's
+/// generated bindings, so it requires no other export: a component exports
+/// only the worlds it registers entries for. Reading these through the scalar
+/// world's bindings required an `invoke-scalar` export of every component.
+struct ControlInstance {
+    store: Store<HostState>,
+    instance: wasmtime::component::Instance,
+}
+
+impl ControlInstance {
+    /// Call the zero-argument, string-returning export `export` once.
+    fn call_string(&mut self, export: &str) -> Result<String, WasmError> {
+        let func = self
+            .instance
+            .get_typed_func::<(), (String,)>(&mut self.store, export)
+            .map_err(|e| {
+                WasmError::Instantiate(format!(
+                    "component does not export `{export}: func() -> string`, which every \
+                     uni:plugin world requires: {e}"
+                ))
+            })?;
+        let (out,) = func
+            .call(&mut self.store, ())
+            .map_err(|e| WasmError::Instantiate(format!("call {export}: {e}")))?;
+        Ok(out)
+    }
 
     /// Call the plugin's `manifest` export.
-    fn read_manifest(&mut self) -> Result<ComponentManifest, WasmError> {
-        let s = self
-            .bindings
-            .call_manifest(&mut self.store)
-            .map_err(|e| WasmError::Instantiate(format!("call manifest: {e}")))?;
+    fn read_manifest(mut self) -> Result<ComponentManifest, WasmError> {
+        let s = self.call_string("manifest")?;
         serde_json::from_str(&s)
             .map_err(|e| WasmError::InvalidWasm(format!("manifest json parse: {e}")))
     }
 
     /// Call the plugin's `register` export.
-    fn read_register(&mut self) -> Result<RegistrationManifest, WasmError> {
-        let s = self
-            .bindings
-            .call_register(&mut self.store)
-            .map_err(|e| WasmError::Instantiate(format!("call register: {e}")))?;
+    fn read_register(mut self) -> Result<RegistrationManifest, WasmError> {
+        let s = self.call_string("register")?;
         serde_json::from_str(&s)
             .map_err(|e| WasmError::InvalidWasm(format!("register json parse: {e}")))
     }
@@ -618,9 +648,33 @@ impl WasmLoader {
         })
     }
 
+    /// Instantiate `bytes` far enough to call its `manifest` and `register`
+    /// exports, under `prepared`'s limits and linker.
+    fn instantiate_control(
+        &self,
+        bytes: &[u8],
+        prepared: &PreparedComponent,
+    ) -> Result<ControlInstance, WasmError> {
+        let limits = EffectiveLimits::resolve(&prepared.manifest);
+        let engine = build_engine(&limits)?;
+        let component = Component::from_binary(&engine, bytes)
+            .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
+        let linker: Linker<HostState> =
+            select_linker_for_manifest(&engine, &prepared.manifest, &prepared.effective)?;
+        let mut store = fresh_store(&engine, prepared, &limits);
+        let instance = linker
+            .instantiate(&mut store, &component)
+            .map_err(|e| WasmError::Instantiate(format!("component instantiate: {e}")))?;
+        Ok(ControlInstance { store, instance })
+    }
+
     /// End-to-end load: read manifest, intersect with host grants,
     /// rebuild with effective caps, read register export, register
-    /// scalar adapters with the supplied registrar.
+    /// an adapter per entry with the supplied registrar.
+    ///
+    /// The component must export the worlds its `register` declares entries
+    /// of, and no others: a declared world it does not export is refused
+    /// with [`WasmError::MissingExport`].
     ///
     /// # Errors
     ///
@@ -634,9 +688,9 @@ impl WasmLoader {
         // Pass 1 — minimal prepared state (offered grants, empty manifest),
         // instantiate to read manifest.
         let bootstrap = self.bootstrap_prepared(host_grants);
-        let mut bootstrap_inst = self.instantiate(bytes, &bootstrap)?;
-        let parsed_manifest = bootstrap_inst.read_manifest()?;
-        drop(bootstrap_inst);
+        let parsed_manifest = self
+            .instantiate_control(bytes, &bootstrap)?
+            .read_manifest()?;
 
         // Rewrite the registrar's plugin id to match the manifest —
         // caller supplies a placeholder (e.g., "wasm.loading") because
@@ -648,14 +702,11 @@ impl WasmLoader {
         // `prepare_parsed` to avoid a JSON re-serialize / re-parse
         // round-trip.
         let prepared = self.prepare_parsed(parsed_manifest, host_grants);
+        let registration = self
+            .instantiate_control(bytes, &prepared)?
+            .read_register()?;
 
-        // Build the pool. Factory captures owned bytes + prepared.
-        let pool = build_scalar_pool(bytes, &prepared)?;
-
-        // Use one warm instance to read the register export.
-        let registration = read_registration(&pool)?;
-
-        let names = apply_registration(bytes, &prepared, &pool, registration, registrar)?;
+        let (names, pool) = apply_registration(bytes, &prepared, registration, registrar)?;
 
         Ok(LoadOutcome {
             plugin_id: prepared.manifest.id.clone(),
@@ -698,20 +749,20 @@ impl WasmLoader {
         // Pass 1 — instantiate with the offered grants to read the manifest
         // export.
         let bootstrap = self.bootstrap_prepared(host_grants);
-        let mut bootstrap_inst = self.instantiate(bytes, &bootstrap)?;
-        let parsed_manifest = bootstrap_inst.read_manifest()?;
-        drop(bootstrap_inst);
+        let parsed_manifest = self
+            .instantiate_control(bytes, &bootstrap)?
+            .read_manifest()?;
 
-        // Pass 2 — intersect caps, build the scalar pool, read register.
+        // Pass 2 — intersect caps, read register.
         let prepared = self.prepare_parsed(parsed_manifest, host_grants);
-        let scalar_pool = build_scalar_pool(bytes, &prepared)?;
-        let registration = read_registration(&scalar_pool)?;
+        let registration = self
+            .instantiate_control(bytes, &prepared)?
+            .read_register()?;
         let manifest = synthesize_plugin_manifest(&prepared.manifest, &registration)?;
         Ok(Box::new(ComponentPlugin {
             manifest,
             bytes: bytes.to_vec(),
             prepared,
-            scalar_pool,
             registration,
         }))
     }
@@ -735,8 +786,9 @@ pub struct LoadOutcome {
     pub procedures_registered: Vec<String>,
     /// Qnames registered as graph-compute algorithms.
     pub algorithms_registered: Vec<String>,
-    /// Scalar-plugin instance pool — `None` if no scalars registered.
-    pub pool: Arc<WasmInstancePool<ScalarPluginInstance>>,
+    /// Scalar-plugin instance pool — `None` if no scalars registered (the
+    /// component then need not export the scalar world).
+    pub pool: Option<Arc<WasmInstancePool<ScalarPluginInstance>>>,
 }
 
 impl std::fmt::Debug for LoadOutcome {
@@ -1004,19 +1056,25 @@ struct RegisteredQNames {
     algorithms: Vec<String>,
 }
 
+/// The scalar world's instance pool.
+type ScalarPool = Arc<WasmInstancePool<ScalarPluginInstance>>;
+
 /// Replay a parsed `register` manifest into `registrar`.
 ///
-/// Constructs one adapter per entry from `scalar_pool` and from
-/// aggregate/procedure pools built lazily from `bytes` + `prepared`. Shared by
-/// [`WasmLoader::load`] and [`ComponentPlugin::register`] so both register
-/// identically — no probe behaves differently against the two paths.
+/// Constructs one adapter per entry from a per-world pool built from `bytes`
+/// and `prepared` at the world's first entry, so a component need export only
+/// the worlds it registers entries of; a pool whose world the component does
+/// not export is refused, naming the entry ([`WasmError::MissingExport`]).
+/// Shared by [`WasmLoader::load`] and [`ComponentPlugin::register`] so both
+/// register identically — no probe behaves differently against the two
+/// paths. Returns the scalar pool, if one was built.
 fn apply_registration(
     bytes: &[u8],
     prepared: &PreparedComponent,
-    scalar_pool: &Arc<WasmInstancePool<ScalarPluginInstance>>,
     registration: RegistrationManifest,
     registrar: &mut uni_plugin::PluginRegistrar<'_>,
-) -> Result<RegisteredQNames, WasmError> {
+) -> Result<(RegisteredQNames, Option<ScalarPool>), WasmError> {
+    let mut scalar_pool: Option<ScalarPool> = None;
     let mut scalars = Vec::new();
     let mut aggregates = Vec::new();
     let mut procedures = Vec::new();
@@ -1030,8 +1088,17 @@ fn apply_registration(
             RegistrationEntry::Scalar { qname, signature } => {
                 let parsed_qname = parse_qname(&qname)?;
                 let sig = wire_fn_sig_to_internal(&signature)?;
+                let pool_ref = match &scalar_pool {
+                    Some(p) => Arc::clone(p),
+                    None => {
+                        let p = build_scalar_pool(bytes, prepared)
+                            .map_err(|e| name_entry(e, &qname))?;
+                        scalar_pool = Some(Arc::clone(&p));
+                        p
+                    }
+                };
                 let adapter = Arc::new(ComponentScalarFn::new(
-                    Arc::clone(scalar_pool),
+                    pool_ref,
                     parsed_qname.clone(),
                     sig.clone(),
                 ));
@@ -1050,7 +1117,8 @@ fn apply_registration(
                 let pool_ref = match &agg_pool {
                     Some(p) => Arc::clone(p),
                     None => {
-                        let p = build_aggregate_pool(bytes, prepared)?;
+                        let p = build_aggregate_pool(bytes, prepared)
+                            .map_err(|e| name_entry(e, &qname))?;
                         agg_pool = Some(Arc::clone(&p));
                         p
                     }
@@ -1076,7 +1144,8 @@ fn apply_registration(
                 let pool_ref = match &proc_pool {
                     Some(p) => Arc::clone(p),
                     None => {
-                        let p = build_procedure_pool(bytes, prepared)?;
+                        let p = build_procedure_pool(bytes, prepared)
+                            .map_err(|e| name_entry(e, &qname))?;
                         proc_pool = Some(Arc::clone(&p));
                         p
                     }
@@ -1107,7 +1176,8 @@ fn apply_registration(
                 let pool_ref = match &algo_pool {
                     Some(p) => Arc::clone(p),
                     None => {
-                        let p = build_algorithm_pool(bytes, prepared)?;
+                        let p = build_algorithm_pool(bytes, prepared)
+                            .map_err(|e| name_entry(e, &qname))?;
                         algo_pool = Some(Arc::clone(&p));
                         p
                     }
@@ -1126,12 +1196,69 @@ fn apply_registration(
         }
     }
 
-    Ok(RegisteredQNames {
-        scalars,
-        aggregates,
-        procedures,
-        algorithms,
+    Ok((
+        RegisteredQNames {
+            scalars,
+            aggregates,
+            procedures,
+            algorithms,
+        },
+        scalar_pool,
+    ))
+}
+
+/// The exports each world's adapter calls, beside the shared `manifest` and
+/// `register`.
+const SCALAR_EXPORTS: &[&str] = &["invoke-scalar"];
+const AGGREGATE_EXPORTS: &[&str] = &["agg-new", "agg-update", "agg-merge", "agg-evaluate"];
+const PROCEDURE_EXPORTS: &[&str] = &["invoke-procedure"];
+const ALGORITHM_EXPORTS: &[&str] = &["invoke-algorithm"];
+
+/// Refuse `component` when it lacks one of `world`'s `required` exports,
+/// naming the missing ones (the entry is named by [`name_entry`]).
+fn require_exports(
+    component: &Component,
+    surface: &'static str,
+    world: &'static str,
+    required: &[&str],
+) -> Result<(), WasmError> {
+    let ty = component.component_type();
+    let exported: std::collections::HashSet<&str> = ty
+        .exports(component.engine())
+        .map(|(name, _)| name)
+        .collect();
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|e| !exported.contains(**e))
+        .map(|e| (*e).to_owned())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(WasmError::MissingExport {
+        surface,
+        qname: String::new(),
+        world,
+        missing,
     })
+}
+
+/// Fill in the entry a [`WasmError::MissingExport`] refers to.
+fn name_entry(err: WasmError, entry: &str) -> WasmError {
+    match err {
+        WasmError::MissingExport {
+            surface,
+            world,
+            missing,
+            ..
+        } => WasmError::MissingExport {
+            surface,
+            qname: entry.to_owned(),
+            world,
+            missing,
+        },
+        other => other,
+    }
 }
 
 /// Synthesize a [`uni_plugin::PluginManifest`] from a component manifest.
@@ -1226,7 +1353,6 @@ pub struct ComponentPlugin {
     manifest: uni_plugin::PluginManifest,
     bytes: Vec<u8>,
     prepared: PreparedComponent,
-    scalar_pool: Arc<WasmInstancePool<ScalarPluginInstance>>,
     registration: RegistrationManifest,
 }
 
@@ -1248,33 +1374,11 @@ impl uni_plugin::Plugin for ComponentPlugin {
         &self,
         r: &mut uni_plugin::PluginRegistrar<'_>,
     ) -> Result<(), uni_plugin::PluginError> {
-        apply_registration(
-            &self.bytes,
-            &self.prepared,
-            &self.scalar_pool,
-            self.registration.clone(),
-            r,
-        )
-        .map_err(|e| {
-            uni_plugin::PluginError::WasmInstantiate(format!("component register: {e}"))
-        })?;
+        apply_registration(&self.bytes, &self.prepared, self.registration.clone(), r).map_err(
+            |e| uni_plugin::PluginError::WasmInstantiate(format!("component register: {e}")),
+        )?;
         Ok(())
     }
-}
-
-/// Lease one warm scalar instance and read its `register` export.
-///
-/// Both [`WasmLoader::load`] and [`WasmLoader::load_as_plugin`] need the
-/// parsed registration before they can build adapters; they share this so the
-/// acquire-read-release dance stays in one place.
-fn read_registration(
-    pool: &Arc<WasmInstancePool<ScalarPluginInstance>>,
-) -> Result<RegistrationManifest, WasmError> {
-    let mut leased = crate::pool::PooledInstance::acquire(Arc::clone(pool))
-        .map_err(|e| WasmError::Instantiate(format!("acquire warm instance: {e}")))?;
-    let registration = leased.get_mut().read_register()?;
-    drop(leased);
-    Ok(registration)
 }
 
 fn build_scalar_pool(
@@ -1285,6 +1389,7 @@ fn build_scalar_pool(
         bytes,
         prepared,
         |component, linker| {
+            require_exports(component, "scalar", "scalar-plugin", SCALAR_EXPORTS)?;
             let pre = linker
                 .instantiate_pre(component)
                 .map_err(|e| WasmError::Instantiate(format!("scalar-plugin pre: {e}")))?;
@@ -1312,6 +1417,12 @@ fn build_aggregate_pool(
         bytes,
         prepared,
         |component, linker| {
+            require_exports(
+                component,
+                "aggregate",
+                "aggregate-plugin",
+                AGGREGATE_EXPORTS,
+            )?;
             let pre = linker
                 .instantiate_pre(component)
                 .map_err(|e| WasmError::Instantiate(format!("aggregate-plugin pre: {e}")))?;
@@ -1339,6 +1450,12 @@ fn build_procedure_pool(
         bytes,
         prepared,
         |component, linker| {
+            require_exports(
+                component,
+                "procedure",
+                "procedure-plugin",
+                PROCEDURE_EXPORTS,
+            )?;
             let pre = linker
                 .instantiate_pre(component)
                 .map_err(|e| WasmError::Instantiate(format!("procedure-plugin pre: {e}")))?;
@@ -1371,6 +1488,12 @@ fn build_algorithm_pool(
     let engine = build_engine(&limits)?;
     let component = Component::from_binary(&engine, bytes)
         .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
+    require_exports(
+        &component,
+        "algorithm",
+        "algorithm-plugin",
+        ALGORITHM_EXPORTS,
+    )?;
     let linker = crate::linker::build_algorithm_linker_v1(&engine, &prepared.effective)?;
     let pre = AlgorithmPluginPre::new(
         linker

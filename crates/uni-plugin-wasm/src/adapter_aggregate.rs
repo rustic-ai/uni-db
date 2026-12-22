@@ -16,6 +16,7 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::scalar::ScalarValue;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin_wasm_rt::ipc::{decode_batch, encode_batch};
@@ -107,9 +108,16 @@ impl ComponentAggregateAccumulator {
 
 impl PluginAccumulator for ComponentAggregateAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         self.surface_init_err()?;
-        let batch =
-            RecordBatch::try_new(Arc::clone(&self.args_schema), values.to_vec()).map_err(|e| {
+        // With an explicit row count: a zero-argument aggregate's batch has
+        // no columns, and the guest counts its rows from the batch.
+        let batch = record_batch_with_rows(Arc::clone(&self.args_schema), values.to_vec(), rows)
+            .map_err(|e| {
                 FnError::new(
                     FnError::CODE_TYPE_COERCION,
                     format!("update_batch RecordBatch: {e}"),

@@ -2836,28 +2836,66 @@ fn translate_function_call(
     Ok(dummy_udf_expr(name, df_args))
 }
 
-/// Dummy UDF placeholder for graph-specific functions.
+/// Placeholder for a function the translator does not implement inline.
 ///
-/// These functions should be properly registered in the SessionContext.
-/// This is a placeholder that will fail at execution time if not replaced.
+/// The planner replaces it with the UDF registered under its name
+/// (`resolve_udfs`), and refuses a placeholder no registered UDF claims as an
+/// unknown function ([`unregistered_function_name`]). It accepts any number
+/// of arguments, zero included, so that refusal is what a call to an unknown
+/// function meets: with `VariadicAny` alone a zero-argument call failed type
+/// coercion first, as "does not support zero arguments".
 #[derive(Debug)]
 struct DummyUdf {
     name: String,
+    /// The name as the query spelled it, for the unknown-function error.
+    display: String,
     signature: datafusion::logical_expr::Signature,
     ret_type: datafusion::arrow::datatypes::DataType,
 }
 
 impl DummyUdf {
-    fn new(name: String) -> Self {
+    fn new(display: &str) -> Self {
+        let name = display.to_lowercase();
         let ret_type = dummy_udf_return_type(&name);
         Self {
             name,
-            signature: datafusion::logical_expr::Signature::variadic_any(
+            display: display.to_owned(),
+            signature: datafusion::logical_expr::Signature::one_of(
+                vec![
+                    datafusion::logical_expr::TypeSignature::Nullary,
+                    datafusion::logical_expr::TypeSignature::VariadicAny,
+                ],
                 datafusion::logical_expr::Volatility::Immutable,
             ),
             ret_type,
         }
     }
+}
+
+/// The function name `udf` stands for when it is a placeholder (a function
+/// the translator left to the registered UDFs), as the query spelled it;
+/// `None` for a real UDF.
+///
+/// A placeholder left after UDF resolution names a function nothing
+/// registers: the planner refuses it as an unknown function.
+#[must_use]
+pub fn unregistered_function_name(udf: &datafusion::logical_expr::ScalarUDF) -> Option<&str> {
+    udf.inner()
+        .as_ref()
+        .downcast_ref::<DummyUdf>()
+        .map(|d| d.display.as_str())
+}
+
+/// The error for a call to `name`, a function no translator arm and no
+/// registered UDF implements.
+#[must_use]
+pub fn unknown_function_error(name: &str) -> String {
+    format!(
+        "SyntaxError: UnknownFunction - Unknown function '{name}': no built-in function, \
+         registered plugin function or user-defined function has that name. Check the \
+         spelling, or register the function (a plugin, or a session-scoped plugin on \
+         this session) before calling it"
+    )
 }
 
 /// Infer the return type for a DummyUdf placeholder based on UDF name.
@@ -2927,7 +2965,7 @@ impl Hash for DummyUdf {
 pub fn dummy_udf_expr(name: &str, args: Vec<DfExpr>) -> DfExpr {
     DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction {
         func: Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
-            DummyUdf::new(name.to_lowercase()),
+            DummyUdf::new(name),
         )),
         args,
     })
@@ -2970,10 +3008,9 @@ impl datafusion::logical_expr::ScalarUDFImpl for DummyUdf {
         &self,
         _args: ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
-        Err(datafusion::error::DataFusionError::Plan(format!(
-            "UDF '{}' is not registered. Register it via SessionContext.",
-            self.name
-        )))
+        Err(datafusion::error::DataFusionError::Plan(
+            unknown_function_error(&self.display),
+        ))
     }
 }
 

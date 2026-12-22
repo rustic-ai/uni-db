@@ -3827,19 +3827,11 @@ impl QueryPlanner {
         &self,
         user_name: &str,
     ) -> Option<Arc<uni_plugin::registry::ProcedureEntry>> {
-        let registry = &self.env.plugin_registry;
-        // Try every namespace/local split (first-dot → last-dot) so dotted
-        // plugin ids resolve alongside the first-dot M9/builtin convention.
-        // Mirrors `ProcedureRegistry::resolve_user_procedure`.
-        if let Some(entry) =
-            uni_plugin::QName::candidate_splits(user_name).find_map(|q| registry.procedure(&q))
-        {
-            return Some(entry);
-        }
-        let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
-        ["uni", "builtin", "apoc-core", "custom"]
-            .into_iter()
-            .find_map(|plugin_id| registry.procedure(&uni_plugin::QName::new(plugin_id, stripped)))
+        // The session registry in scope first, then the instance one, as
+        // dispatch resolves it.
+        crate::resolve_plugin_in_scope(Some(&self.env.plugin_registry), |r| {
+            crate::user_procedure_in(r, user_name)
+        })
     }
 
     /// Refuses a `YIELD` name the procedure does not declare.
@@ -3908,18 +3900,9 @@ impl QueryPlanner {
         &self,
         user_name: &str,
     ) -> Option<Arc<uni_plugin::registry::AlgorithmEntry>> {
-        let registry = &self.env.plugin_registry;
-        if let Some(entry) = uni_plugin::QName::candidate_splits(user_name)
-            .find_map(|q| registry.algorithm_entry(&q))
-        {
-            return Some(entry);
-        }
-        let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
-        ["uni", "builtin", "apoc-core", "custom"]
-            .into_iter()
-            .find_map(|plugin_id| {
-                registry.algorithm_entry(&uni_plugin::QName::new(plugin_id, stripped))
-            })
+        crate::resolve_plugin_in_scope(Some(&self.env.plugin_registry), |r| {
+            crate::user_algorithm_in(r, user_name)
+        })
     }
 
     /// Construct a [`uni_plugin::QName`] from a user-typed identifier for

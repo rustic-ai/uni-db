@@ -7127,14 +7127,10 @@ impl HybridPhysicalPlanner {
         outputs: &[String],
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let entry = uni_plugin::QName::candidate_splits(name)
-            .find_map(|q| {
-                self.plugin_registry.locy_generator(&q).or_else(|| {
-                    crate::query::df_udfs_plugin::current_session_plugin_registry()
-                        .and_then(|r| r.locy_generator(&q))
-                })
-            })
-            .ok_or_else(|| anyhow!("generator '{name}' is not registered"))?;
+        let entry = crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
+            uni_plugin::QName::candidate_splits(name).find_map(|q| r.locy_generator(&q))
+        })
+        .ok_or_else(|| anyhow!("generator '{name}' is not registered"))?;
         let signature = entry.generator.signature();
         if signature.args.len() != args.len() || signature.outputs.len() != outputs.len() {
             return Err(anyhow!(
@@ -7624,37 +7620,33 @@ impl HybridPhysicalPlanner {
                     // ids that themselves contain dots (e.g. `ai.example`)
                     // resolve as well as single-segment ids. See
                     // `QName::candidate_splits`.
-                    // Resolve against the instance/host registry first, then the
-                    // session-local registry — session-scoped aggregates (e.g.
-                    // registered via `session.finalize_plugin`) live only there,
-                    // mirroring the scalar wiring in `read.rs`. The matched
-                    // registry is threaded into `PluginAggregateUdaf` because its
-                    // accumulator re-fetches the plugin fn from that registry at
-                    // execution time (not from the task-local scope).
-                    let session_registry = crate::current_session_plugin_registry();
-                    let resolved = uni_plugin::QName::candidate_splits(&name_lower).find_map(|q| {
-                        if let Some(e) = self.plugin_registry.aggregate(&q) {
-                            return Some((q, e, Arc::clone(&self.plugin_registry)));
-                        }
-                        if let Some(sr) = session_registry.as_ref()
-                            && let Some(e) = sr.aggregate(&q)
-                        {
-                            return Some((q, e, Arc::clone(sr)));
-                        }
-                        None
-                    });
+                    // Resolved as every plugin surface is
+                    // (`resolve_plugin_in_scope`): the session-local registry
+                    // first — session-scoped aggregates (e.g. registered via
+                    // `session.finalize_plugin`) live only there — then the
+                    // instance registry. The matched registry is threaded into
+                    // `PluginAggregateUdaf` because its accumulator re-fetches
+                    // the plugin fn from that registry at execution time (not
+                    // from the task-local scope).
+                    let resolved =
+                        crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
+                            uni_plugin::QName::candidate_splits(&name_lower)
+                                .find_map(|q| r.aggregate(&q).map(|e| (q, e, Arc::clone(r))))
+                        });
                     if let Some((qname, entry, registry)) = resolved {
                         let arg_exprs: Vec<DfExpr> = args
                             .iter()
                             .map(|a| cypher_expr_to_df(a, Some(ctx)))
                             .collect::<Result<Vec<_>>>()?;
-                        let udaf = Arc::new(datafusion::logical_expr::AggregateUDF::from(
-                            crate::query::df_udaf_plugin::PluginAggregateUdaf::new(
-                                qname,
-                                registry,
-                                entry.signature.clone(),
-                            ),
-                        ));
+                        let adapter = crate::query::df_udaf_plugin::PluginAggregateUdaf::new(
+                            qname,
+                            registry,
+                            entry.signature.clone(),
+                        );
+                        // A zero-argument aggregate gets a row marker, so its
+                        // accumulator sees each batch's row count.
+                        let arg_exprs = adapter.call_args(arg_exprs).map_err(|e| anyhow!("{e}"))?;
+                        let udaf = Arc::new(datafusion::logical_expr::AggregateUDF::from(adapter));
                         udaf.call(arg_exprs)
                     } else {
                         return Err(anyhow!("Unsupported aggregate function: {}", name));
@@ -8313,19 +8305,12 @@ impl HybridPhysicalPlanner {
                     // Fall through to a registered plugin window function.
                     // Resolve the (possibly dotted) name against the registry via
                     // every namespace/local split, mirroring the aggregate path —
-                    // instance/host registry first, then the session-local one.
-                    let session_registry = crate::current_session_plugin_registry();
-                    let resolved = uni_plugin::QName::candidate_splits(other).find_map(|q| {
-                        if let Some(e) = self.plugin_registry.window(&q) {
-                            return Some((q, e));
-                        }
-                        if let Some(sr) = session_registry.as_ref()
-                            && let Some(e) = sr.window(&q)
-                        {
-                            return Some((q, e));
-                        }
-                        None
-                    });
+                    // the session-local registry first, then the instance one.
+                    let resolved =
+                        crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
+                            uni_plugin::QName::candidate_splits(other)
+                                .find_map(|q| r.window(&q).map(|e| (q, e)))
+                        });
                     match resolved {
                         Some((qname, entry)) => {
                             let udwf = datafusion::logical_expr::WindowUDF::from(
@@ -8854,10 +8839,28 @@ impl HybridPhysicalPlanner {
                             },
                         )));
                     }
+                    // A placeholder no registered UDF claims names an unknown
+                    // function: refused here, at planning, rather than when
+                    // the first row reaches it (never, on an empty input).
+                    if let Some(name) =
+                        crate::query::df_expr::unregistered_function_name(&func.func)
+                    {
+                        return Err(datafusion::error::DataFusionError::Plan(
+                            crate::query::df_expr::unknown_function_error(name),
+                        ));
+                    }
                 }
                 Ok(Transformed::no(node))
             })
-            .map_err(|e| anyhow::anyhow!("Failed to resolve UDFs: {}", e))?;
+            .map_err(|e| match e {
+                // An unknown function is reported as itself.
+                datafusion::error::DataFusionError::Plan(message)
+                    if message.starts_with("SyntaxError: UnknownFunction") =>
+                {
+                    anyhow::anyhow!(message)
+                }
+                other => anyhow::anyhow!("Failed to resolve UDFs: {other}"),
+            })?;
 
         Ok(result.data)
     }

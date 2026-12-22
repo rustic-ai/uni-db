@@ -12,5 +12,7 @@ mod example_wasm_net_e2e;
 mod guest_error_codes;
 #[path = "it/instantiate_minimal_component.rs"]
 mod instantiate_minimal_component;
+#[path = "it/optional_world_exports.rs"]
+mod optional_world_exports;
 #[path = "it/pooled_instance_isolation.rs"]
 mod pooled_instance_isolation;

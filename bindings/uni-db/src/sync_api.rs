@@ -271,6 +271,7 @@ impl Transaction {
             registry: tx.rules().clone_registry_arc(),
             // Transaction-scoped rules are ephemeral.
             persister: None,
+            plugins: tx.rules().clone_plugin_context(),
         })
     }
 
@@ -1087,6 +1088,7 @@ impl Database {
         PyRuleRegistry {
             registry: self.inner.rules().clone_registry_arc(),
             persister: self.inner.rules().clone_persister_arc(),
+            plugins: self.inner.rules().clone_plugin_context(),
         }
     }
 
@@ -1656,14 +1658,23 @@ pub struct PyRuleRegistry {
     /// Durable persister; `Some` only for the database-level registry, so
     /// session-, transaction-, and fork-scoped registries stay ephemeral.
     pub(crate) persister: Option<std::sync::Arc<uni_db::LocyRulePersister>>,
+    /// The plugin registries rules are compiled against: the database's, or
+    /// a session's and then the database's, as that scope's queries resolve
+    /// plugins.
+    pub(crate) plugins: Option<uni_db::query_crate::PluginContext>,
 }
 
 impl PyRuleRegistry {
-    /// Builds the borrowed Rust facade, wiring the persister when present.
+    /// Builds the borrowed Rust facade, wiring the persister and plugin
+    /// context when present.
     fn facade(&self) -> uni_db::RuleRegistry<'_> {
-        match &self.persister {
+        let facade = match &self.persister {
             Some(persister) => uni_db::RuleRegistry::with_persister(&self.registry, persister),
             None => uni_db::RuleRegistry::new(&self.registry),
+        };
+        match &self.plugins {
+            Some(plugins) => facade.with_plugin_context(plugins.clone()),
+            None => facade,
         }
     }
 }

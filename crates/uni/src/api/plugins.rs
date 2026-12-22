@@ -158,35 +158,51 @@ pub(crate) fn registered_procedure_mode(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    registered_procedure_signature(registry, name, |sig| sig.mode)
+    uni_query::user_procedure_in(registry, name).map(|e| e.signature.mode)
 }
 
-/// The side effects the procedure `name` is registered as declaring in
-/// `registry`, or `None` when it is not registered there.
+/// The mode of `name` for a statement run with `plugins`: its session
+/// registry's, unless that is `Read` (or absent) and the instance registry
+/// holds a more privileged one ([`effective_procedure_mode`]); `None` when
+/// neither holds it.
 ///
-/// Resolved as [`registered_procedure_mode`] resolves the mode.
-pub(crate) fn registered_procedure_side_effects(
-    registry: &uni_plugin::PluginRegistry,
+/// Every gate that classifies a procedure (the read-only gate, the
+/// authorization verbs, the Locy refusals) reads modes through this.
+pub(crate) fn procedure_mode(
+    plugins: &uni_query::PluginContext,
+    name: &str,
+) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+    effective_procedure_mode(
+        plugins
+            .session
+            .as_deref()
+            .and_then(|r| registered_procedure_mode(r, name)),
+        plugins
+            .instance
+            .as_deref()
+            .and_then(|r| registered_procedure_mode(r, name)),
+    )
+}
+
+/// Whether `name` resolves, for a statement run with `plugins`, to a
+/// procedure whose mode is not `Read` ([`procedure_mode`]).
+pub(crate) fn procedure_is_write(plugins: &uni_query::PluginContext, name: &str) -> bool {
+    use uni_plugin::traits::procedure::ProcedureMode;
+    procedure_mode(plugins, name).is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
+}
+
+/// The side effects declared by the procedure `name` resolves to for a
+/// statement run with `plugins`: the session registry's entry first, then
+/// the instance registry's ([`uni_query::resolve_plugin`]), the procedure
+/// dispatch would run. `None` when neither holds it.
+pub(crate) fn procedure_side_effects(
+    plugins: &uni_query::PluginContext,
     name: &str,
 ) -> Option<uni_plugin::SideEffects> {
-    registered_procedure_signature(registry, name, |sig| sig.side_effects)
-}
-
-/// Reads `field` of the signature `name` resolves to in `registry`.
-fn registered_procedure_signature<T>(
-    registry: &uni_plugin::PluginRegistry,
-    name: &str,
-    field: impl Fn(&uni_plugin::traits::procedure::ProcedureSignature) -> T,
-) -> Option<T> {
-    let stripped = name.strip_prefix("uni.").unwrap_or(name);
-    uni_plugin::QName::candidate_splits(name)
-        .find_map(|q| registry.procedure(&q))
-        .or_else(|| {
-            ["uni", "builtin", "apoc-core", "custom"]
-                .iter()
-                .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
-        })
-        .map(|e| field(&e.signature))
+    uni_query::resolve_plugin(plugins.session.clone(), plugins.instance.clone(), |r| {
+        uni_query::user_procedure_in(r, name)
+    })
+    .map(|e| e.signature.side_effects)
 }
 
 /// The mode of a procedure registered in a session's registry (`session`)
@@ -205,20 +221,22 @@ pub(crate) fn effective_procedure_mode(
     }
 }
 
-/// The mode of `name` for the statement running now: the session-local
-/// registry in scope (`uni_query::current_session_plugin_registry`, set by
-/// the Locy and Cypher entry points), then `instance`.
+/// The mode of `name` for the statement running now: [`procedure_mode`] over
+/// the registries in scope (the task-locals its entry point installed), with
+/// `instance` as the fallback when none is installed.
 ///
 /// The Locy gates (the session-level refusal of schema and administrative
 /// procedures, the authorization verbs) use it, so a procedure registered on
 /// the session is classified as `session.query` would classify it.
 pub(crate) fn scoped_procedure_mode(
-    instance: &uni_plugin::PluginRegistry,
+    instance: &Arc<uni_plugin::PluginRegistry>,
     name: &str,
 ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    let session = uni_query::current_session_plugin_registry()
-        .and_then(|registry| registered_procedure_mode(&registry, name));
-    effective_procedure_mode(session, registered_procedure_mode(instance, name))
+    let mut plugins = uni_query::PluginContext::current();
+    if plugins.instance.is_none() {
+        plugins.instance = Some(Arc::clone(instance));
+    }
+    procedure_mode(&plugins, name)
 }
 
 /// Register the framework-wide built-in plugins into a fresh
@@ -1323,6 +1341,13 @@ impl Uni {
                         arg: "bytes".to_owned(),
                         message: format!("wasm component: {m}"),
                     },
+                    // A declared world the component does not export.
+                    missing @ uni_plugin_wasm::WasmError::MissingExport { .. } => {
+                        UniError::InvalidArgument {
+                            arg: "bytes".to_owned(),
+                            message: format!("wasm component: {missing}"),
+                        }
+                    }
                     // The registrar's own refusal (a surface the grants do not
                     // cover, a taken qname): reported as every loader does.
                     uni_plugin_wasm::WasmError::Registration(e) => plugin_err_to_uni(e),

@@ -423,13 +423,18 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             }
             // Delegate to the full Cypher scalar function evaluator so that every
             // function available in Cypher (temporal, math, string, spatial, …) is
-            // automatically available in Locy. Both sides use uni_common::Value, so
-            // no type conversion is needed.
-            crate::query::expr_eval::eval_scalar_function(name, args, None).map_err(|e| {
-                LocyError::EvaluationError {
+            // automatically available in Locy, plugin scalars included (the
+            // registries in scope, session first). Both sides use
+            // uni_common::Value, so no type conversion is needed.
+            let plugin_fallback = |fname: &str, fargs: &[Value]| {
+                crate::query::df_udfs_plugin::find_plugin_scalar(None, fname).map(|entry| {
+                    crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, fname, fargs)
+                })
+            };
+            crate::query::expr_eval::eval_scalar_function_with(name, args, None, &plugin_fallback)
+                .map_err(|e| LocyError::EvaluationError {
                     message: e.to_string(),
-                }
-            })
+                })
         }
     }
 }
@@ -442,17 +447,12 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
 /// Resolution uses the same convention-agnostic `candidate_splits` lookup as
 /// Locy aggregates and scalars, against the session-local plugin registry and
 /// then the instance one (both task-locals, set by
-/// [`crate::scoped_with_locy_context`]). This is what makes the otherwise-dead
+/// [`crate::PluginContext::scope`]). This is what makes the otherwise-dead
 /// `LocyPredicate` trait reachable from Locy.
 fn try_dispatch_locy_predicate(name: &str, args: &[Value]) -> Option<Result<Value, LocyError>> {
-    let lookup = |registry: std::sync::Arc<uni_plugin::PluginRegistry>| {
+    let entry = crate::resolve_plugin_in_scope(None, |registry| {
         uni_plugin::QName::candidate_splits(name).find_map(|cand| registry.locy_predicate(&cand))
-    };
-    let entry = crate::query::df_udfs_plugin::current_session_plugin_registry()
-        .and_then(lookup)
-        .or_else(|| {
-            crate::query::df_udfs_plugin::current_instance_plugin_registry().and_then(lookup)
-        })?;
+    })?;
     Some(invoke_locy_predicate(&entry, name, args))
 }
 

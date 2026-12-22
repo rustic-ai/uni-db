@@ -2805,7 +2805,10 @@ impl UniBuilder {
         let loaded_locy_registry = impl_locy::build_locy_registry_from_persisted(
             &persisted_locy_sources,
             skip_invalid_locy_rules,
-            &plugin_registry,
+            &uni_query::PluginContext {
+                instance: Some(Arc::clone(&plugin_registry)),
+                ..Default::default()
+            },
         )?;
         let locy_rule_persister = Arc::new(
             locy_rule_catalog::LocyRulePersister::new(data_store.clone(), locy_rules_obj_path)

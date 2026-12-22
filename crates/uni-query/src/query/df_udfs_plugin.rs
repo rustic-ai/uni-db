@@ -124,12 +124,307 @@ pub async fn scoped_with_locy_context<F: std::future::Future>(
     principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
     fut: F,
 ) -> F::Output {
-    INSTANCE_PLUGIN_REGISTRY
-        .scope(
-            instance,
-            scoped_with_session_context(session, principal, fut),
-        )
+    PluginContext::new(session, instance, principal)
+        .scope(fut)
         .await
+}
+
+/// Look a plugin up in the registries one statement resolves names against:
+/// `session` first, then `instance`.
+///
+/// This is the one lookup order for every plugin surface (procedures,
+/// algorithms, aggregates, window functions, Locy aggregates, predicates and
+/// generators, and the compile-time oracles derived from them): a plugin
+/// registered on a session shadows an instance plugin of the same name for
+/// that session's statements, as a session-registered scalar function does.
+/// `instance` is skipped when it is the same registry as `session`.
+///
+/// Generic over the handle so a caller holding `&PluginRegistry` and one
+/// holding `Arc<PluginRegistry>` (and needing the matched registry back) use
+/// the same order.
+pub fn resolve_plugin<R, T>(
+    session: Option<R>,
+    instance: Option<R>,
+    mut lookup: impl FnMut(&R) -> Option<T>,
+) -> Option<T>
+where
+    R: std::ops::Deref<Target = uni_plugin::PluginRegistry>,
+{
+    if let Some(found) = session.as_ref().and_then(&mut lookup) {
+        return Some(found);
+    }
+    let instance = instance?;
+    if session
+        .as_ref()
+        .is_some_and(|s| std::ptr::eq::<uni_plugin::PluginRegistry>(&**s, &*instance))
+    {
+        return None;
+    }
+    lookup(&instance)
+}
+
+/// [`resolve_plugin`] against the session registry in scope (the
+/// [`SESSION_PLUGIN_REGISTRY`] task-local), then `instance`.
+///
+/// The executor-side lookups use this: the executor holds the instance
+/// registry, and the session's arrives as the task-local its entry point
+/// installed ([`PluginContext::scope`]).
+pub fn resolve_plugin_in_scope<T>(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    lookup: impl FnMut(&std::sync::Arc<uni_plugin::PluginRegistry>) -> Option<T>,
+) -> Option<T> {
+    let instance = instance.cloned().or_else(current_instance_plugin_registry);
+    resolve_plugin(current_session_plugin_registry(), instance, lookup)
+}
+
+/// The built-in plugin namespaces a `uni.`-prefixed (or bare) procedure name
+/// is also looked up under, after its own namespace splits.
+const BUILTIN_PROCEDURE_NAMESPACES: [&str; 4] = ["uni", "builtin", "apoc-core", "custom"];
+
+/// The procedure a user-written name (`CALL a.b.c(...)`) names in `registry`.
+///
+/// Every (namespace, local) split of the name first
+/// ([`uni_plugin::QName::candidate_splits`], so dotted plugin ids resolve),
+/// then the name without its `uni.` prefix under each built-in plugin
+/// namespace (so `uni.bitwise.and` reaches `apoc-core` + `bitwise.and`).
+/// Dispatch, the planner's checks and the read-only and authorization gates
+/// all use this, under [`resolve_plugin`]'s registry order.
+#[must_use]
+pub fn user_procedure_in(
+    registry: &uni_plugin::PluginRegistry,
+    user_name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
+    let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
+    uni_plugin::QName::candidate_splits(user_name)
+        .find_map(|q| registry.procedure(&q))
+        .or_else(|| {
+            BUILTIN_PROCEDURE_NAMESPACES
+                .iter()
+                .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
+        })
+}
+
+/// The algorithm a user-written `CALL` name names in `registry`, under the
+/// namespace rules of [`user_procedure_in`].
+#[must_use]
+pub fn user_algorithm_in(
+    registry: &uni_plugin::PluginRegistry,
+    user_name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
+    let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
+    uni_plugin::QName::candidate_splits(user_name)
+        .find_map(|q| registry.algorithm_entry(&q))
+        .or_else(|| {
+            BUILTIN_PROCEDURE_NAMESPACES
+                .iter()
+                .find_map(|ns| registry.algorithm_entry(&uni_plugin::QName::new(*ns, stripped)))
+        })
+}
+
+/// The plugin registries and principal a statement runs with.
+///
+/// Every entry point that runs Cypher or Locy (a session's queries, a
+/// transaction's statements, prepared statements, Locy evaluation, explain and
+/// profile) builds one and runs under [`Self::scope`], and every compile-time
+/// decision that depends on registered plugins reads it, so a plugin
+/// registered on a session is seen the same way by all of them: the session
+/// registry first, then the instance registry ([`resolve_plugin`]).
+#[derive(Clone, Debug, Default)]
+pub struct PluginContext {
+    /// The session-local registry, resolved first. `None` for a statement with
+    /// no session (an internal evaluation).
+    pub session: Option<std::sync::Arc<uni_plugin::PluginRegistry>>,
+    /// The database's instance registry, the fallback.
+    pub instance: Option<std::sync::Arc<uni_plugin::PluginRegistry>>,
+    /// Who the statement runs for; `None` is the anonymous principal.
+    pub principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+}
+
+impl PluginContext {
+    /// The context of a statement on a session: its registry, the instance
+    /// registry and its principal.
+    #[must_use]
+    pub fn new(
+        session: std::sync::Arc<uni_plugin::PluginRegistry>,
+        instance: std::sync::Arc<uni_plugin::PluginRegistry>,
+        principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            instance: Some(instance),
+            principal,
+        }
+    }
+
+    /// The context in scope now: the task-locals [`Self::scope`] installed.
+    ///
+    /// A stream polled after its entry point returned captures this while
+    /// the scope is still installed and re-installs it around every poll.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            session: current_session_plugin_registry(),
+            instance: current_instance_plugin_registry(),
+            principal: current_principal(),
+        }
+    }
+
+    /// This context without its principal (an internal re-entry of an
+    /// evaluation already authorized).
+    #[must_use]
+    pub fn without_principal(&self) -> Self {
+        Self {
+            principal: None,
+            ..self.clone()
+        }
+    }
+
+    /// Run `fut` with this context's registries and principal installed as
+    /// the task-locals every resolver reads.
+    pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let fut = maybe_scope_with_principal(self.principal.clone(), fut);
+        match (self.session.clone(), self.instance.clone()) {
+            (Some(session), Some(instance)) => {
+                INSTANCE_PLUGIN_REGISTRY
+                    .scope(instance, SESSION_PLUGIN_REGISTRY.scope(session, fut))
+                    .await
+            }
+            (Some(session), None) => SESSION_PLUGIN_REGISTRY.scope(session, fut).await,
+            (None, Some(instance)) => INSTANCE_PLUGIN_REGISTRY.scope(instance, fut).await,
+            (None, None) => fut.await,
+        }
+    }
+
+    /// [`Self::scope`] for synchronous work (planning a statement prepared
+    /// for later execution).
+    pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let with_principal = || match self.principal.clone() {
+            Some(principal) => CURRENT_PRINCIPAL.sync_scope(principal, f),
+            None => f(),
+        };
+        let with_session = || match self.session.clone() {
+            Some(session) => SESSION_PLUGIN_REGISTRY.sync_scope(session, with_principal),
+            None => with_principal(),
+        };
+        match self.instance.clone() {
+            Some(instance) => INSTANCE_PLUGIN_REGISTRY.sync_scope(instance, with_session),
+            None => with_session(),
+        }
+    }
+
+    /// [`resolve_plugin`] over this context's registries.
+    pub fn resolve<T>(
+        &self,
+        lookup: impl FnMut(&std::sync::Arc<uni_plugin::PluginRegistry>) -> Option<T>,
+    ) -> Option<T> {
+        resolve_plugin(self.session.clone(), self.instance.clone(), lookup)
+    }
+
+    /// Whether the Locy aggregate `name` is monotone, for the compiler's
+    /// recursive-`FOLD` check: the registered aggregate's verdict in this
+    /// context, else the built-in `M*` contract.
+    #[must_use]
+    pub fn locy_monotonicity(&self, name: &str) -> Option<bool> {
+        crate::query::df_graph::locy_fold::locy_monotonicity_verdict_in(
+            self.session.as_deref(),
+            self.instance.as_deref(),
+            name,
+        )
+    }
+
+    /// The direction a recursive `REQUIRE` bound over `name` is checked
+    /// against, resolved as [`Self::locy_monotonicity`] is.
+    #[must_use]
+    pub fn locy_direction(&self, name: &str) -> uni_common::locy::FoldDirection {
+        crate::query::df_graph::locy_fold::locy_direction_verdict_in(
+            self.session.as_deref(),
+            self.instance.as_deref(),
+            name,
+        )
+    }
+}
+
+/// The scalar plugin function `name` (as a query writes it) resolves to:
+/// the session registry in scope, then `instance` ([`resolve_plugin`]).
+///
+/// Matches the names the DataFusion path registers a scalar under: its
+/// qualified name and its local name, case-insensitively.
+#[must_use]
+pub fn find_plugin_scalar(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::ScalarEntry>> {
+    resolve_plugin_in_scope(instance, |r| {
+        uni_plugin::QName::candidate_splits(name)
+            .find_map(|q| r.scalar_fn(&q))
+            .or_else(|| {
+                r.iter_scalars()
+                    .into_iter()
+                    .find(|(q, _)| {
+                        q.to_string().eq_ignore_ascii_case(name)
+                            || q.local().eq_ignore_ascii_case(name)
+                    })
+                    .map(|(_, entry)| entry)
+            })
+    })
+}
+
+/// Call the scalar plugin function `entry` on one row of Cypher values.
+///
+/// The row-at-a-time evaluator (property values of `CREATE`, `MERGE` and
+/// `SET`) uses this; it consulted only the legacy custom-function registry,
+/// so a plugin function the same statement could `RETURN` failed there with
+/// "not implemented". Arguments travel as they do on the DataFusion path:
+/// primitives natively, other values as the `CypherValue` codec's
+/// `LargeBinary`, coerced to a declared numeric type.
+///
+/// # Errors
+///
+/// Returns the plugin's failure, or an error if a value cannot cross the
+/// Arrow boundary.
+pub fn invoke_plugin_scalar_row(
+    entry: &uni_plugin::registry::ScalarEntry,
+    name: &str,
+    args: &[uni_common::Value],
+) -> anyhow::Result<uni_common::Value> {
+    use datafusion::scalar::ScalarValue;
+    use uni_common::Value;
+    let declared = &entry.signature.args;
+    let cols = args
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let scalar = match v {
+                Value::Null => ScalarValue::Null,
+                Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
+                Value::Int(n) => ScalarValue::Int64(Some(*n)),
+                Value::Float(f) => ScalarValue::Float64(Some(*f)),
+                Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
+                other => {
+                    ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(other)))
+                }
+            };
+            coerce_plugin_scalar_arg(
+                ColumnarValue::Scalar(scalar),
+                declared_arg_type(declared, i),
+                1,
+                i,
+                name,
+            )
+        })
+        .collect::<DFResult<Vec<_>>>()
+        .map_err(|e| anyhow::anyhow!("plugin fn `{name}`: {e}"))?;
+    let out = entry
+        .function
+        .invoke(&cols, 1)
+        .map_err(|e| anyhow::anyhow!("plugin `{}` fn `{name}` failed: {e}", entry.plugin))?;
+    let scalar = match out {
+        ColumnarValue::Scalar(s) => s,
+        ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0)
+            .map_err(|e| anyhow::anyhow!("plugin fn `{name}` result: {e}"))?,
+    };
+    uni_query_functions::df_udfs::scalar_to_value(&scalar)
+        .map_err(|e| anyhow::anyhow!("plugin fn `{name}` result: {e}"))
 }
 
 /// Two-registry variant of [`register_plugin_scalar_udfs`] — registers

@@ -55,6 +55,23 @@ allowlist entry carrying its reason. The rules:
                       children's time to itself (class K5, RFC section 4.5).
                       Exceptions go in METERED_ALLOWLIST with a reason.
 
+  plugin-scope        the plugin task-locals are installed and read only
+                      through `uni_query::PluginContext` /
+                      `resolve_plugin_in_scope`: a direct
+                      `scoped_with_session_context(`, `scoped_with_locy_context(`,
+                      `scoped_with_session_plugin_registry(`,
+                      `maybe_scope_with_principal(`,
+                      `current_session_plugin_registry(` or
+                      `current_instance_plugin_registry(` in non-test code
+                      appears only where PLUGIN_SCOPE_ALLOWLIST says. An entry
+                      point that hand-rolled its scope installed the session
+                      registry, the instance registry or the principal and
+                      forgot another (a transaction saw no session plugins,
+                      EXPLAIN planned with none, Locy compiled against the
+                      instance registry), and a lookup that read the task-local
+                      itself picked its own order (aggregates and window
+                      functions resolved instance-first).
+
   consumed-inputs     every input is consumed by name or refused. Driven by
                       scripts/ci/consumed_inputs.txt, one entry per line:
                       `destructure FILE FN STRUCT`: FN destructures STRUCT
@@ -165,6 +182,35 @@ CRDT_DECODE_ALLOWLIST: dict[str, str] = {
     "crates/uni-crdt/src/decode.rs": "uni_crdt::decode, the one validating CRDT decoder",
 }
 
+# Direct installation or reading of the plugin task-locals.
+PLUGIN_SCOPE = re.compile(
+    r"\b(scoped_with_session_context|scoped_with_locy_context"
+    r"|scoped_with_session_plugin_registry|maybe_scope_with_principal"
+    r"|current_session_plugin_registry|current_instance_plugin_registry)\s*\("
+)
+
+# Files that define the plugin context; every match in them is allowed.
+PLUGIN_SCOPE_FILES: dict[str, str] = {
+    "crates/uni-query/src/query/df_udfs_plugin.rs": "defines the task-locals and PluginContext",
+    "crates/uni-plugin/src/host/principal.rs": "defines the principal task-local",
+}
+
+# (path, function) -> (max count, reason).
+PLUGIN_SCOPE_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni-query/src/query/df_graph/locy_fold.rs", "current_session_plugin_registry"): (
+        3,
+        "the task-local wrappers of the explicit `*_in` Locy aggregate lookups",
+    ),
+    ("crates/uni-query/src/query/executor/read.rs", "current_session_plugin_registry"): (
+        1,
+        "registers the session registry's scalars as DataFusion UDFs (session last, so it wins)",
+    ),
+    ("crates/uni-query/src/query/df_planner.rs", "current_session_plugin_registry"): (
+        1,
+        "physical optimizer rules apply from both registries (a union, not a lookup)",
+    ),
+}
+
 # `impl ExecutionPlan for Name` (generic parameters allowed).
 EXEC_IMPL = re.compile(r"\bimpl(?:<[^>]*>)?\s+ExecutionPlan\s+for\s+([A-Za-z_][A-Za-z0-9_]*)")
 METER_CTOR = "OperatorMeter::new("
@@ -249,6 +295,34 @@ def check_crdt_decode(root: Path) -> list[str]:
             problems.append(
                 f"crdt-decode: `{spelling}` at {rel}:{line} decodes a CRDT outside "
                 "uni_crdt::decode"
+            )
+    return problems
+
+
+def check_plugin_scope(root: Path) -> list[str]:
+    counts: dict[tuple[str, str], list[int]] = {}
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel in PLUGIN_SCOPE_FILES:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, line in production_matches(text, PLUGIN_SCOPE):
+            counts.setdefault((rel, name), []).append(line)
+    problems = []
+    for (rel, name), lines in sorted(counts.items()):
+        allowed, _reason = PLUGIN_SCOPE_ALLOWLIST.get((rel, name), (0, ""))
+        if len(lines) <= allowed:
+            continue
+        where = ", ".join(f"{rel}:{n}" for n in lines)
+        if allowed == 0:
+            problems.append(
+                f"plugin-scope: `{name}(` at {where} installs or reads the plugin task-locals "
+                "directly"
+            )
+        else:
+            problems.append(
+                f"plugin-scope: `{name}(` appears {len(lines)} times in {rel} ({where}); "
+                f"the allowlist permits {allowed}"
             )
     return problems
 
@@ -826,6 +900,7 @@ def main() -> int:
     crdt_problems = check_crdt_decode(root)
     metered_problems = check_metered_operators(root)
     consumed_problems = check_consumed_inputs(root, consumed)
+    plugin_scope_problems = check_plugin_scope(root)
     problems = (
         failpoint_problems
         + construction_problems
@@ -833,6 +908,7 @@ def main() -> int:
         + crdt_problems
         + metered_problems
         + consumed_problems
+        + plugin_scope_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -873,6 +949,13 @@ def main() -> int:
                 "or deprecate a config field (or list it in scripts/ci/consumed_inputs.txt "
                 "with the workstream that owns it)"
             )
+        if plugin_scope_problems:
+            print(
+                "\nfix: run the statement under its `uni_query::PluginContext` "
+                "(`Session::plugin_context()`, `Transaction::plugins`, `PluginContext::scope`) "
+                "and look plugins up with `uni_query::resolve_plugin_in_scope`; a new direct "
+                "site goes in PLUGIN_SCOPE_ALLOWLIST with its reason"
+            )
         return 1
     kinds = [entry[0] for entry in read_consumed(consumed)]
     print(
@@ -881,6 +964,8 @@ def main() -> int:
         f"allowlisted factory sites; "
         f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint; "
         f"CRDTs decoded only in uni_crdt::decode; "
+        f"plugin task-locals only through PluginContext "
+        f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted); "
         f"inputs consumed: {kinds.count('destructure')} exhaustive destructures "
         f"({kinds.count('pending')} pending), {kinds.count('options')} option-map parsers, "

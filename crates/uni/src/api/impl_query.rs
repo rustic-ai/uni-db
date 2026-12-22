@@ -21,9 +21,7 @@ fn normalize_error_message(raw: &str, cypher: &str) -> String {
     let cypher_upper = cypher.to_uppercase();
     let cypher_lower = cypher.to_lowercase();
 
-    if raw.contains("Error during planning: UDF") && raw.contains("is not registered") {
-        normalized = format!("SyntaxError: UnknownFunction - {}", raw);
-    } else if raw.contains("_cypher_in(): second argument must be a list") {
+    if raw.contains("_cypher_in(): second argument must be a list") {
         normalized = format!("TypeError: InvalidArgumentType - {}", raw);
     } else if raw.contains("InvalidNumberOfArguments: Procedure") && raw.contains("got 0") {
         if cypher_upper.contains("YIELD") {
@@ -1210,29 +1208,21 @@ impl crate::api::UniInner {
         // a real stream only because every batch arrived in the first poll.
         let executed_micros = Arc::new(AtomicU64::new(0));
 
-        // The caller's task-local context — principal and session plugin
-        // registry — is in scope only while the cursor is being built; the
+        // The caller's task-local context — principal and plugin registries —
+        // is in scope only while the cursor is being built; the
         // stream executes later, polled by the consumer outside that scope. A
         // procedure reached on a later poll would then see no principal at its
         // capability gate and no session-scoped plugins. Capture both here and
         // re-install them around every poll of the executor.
-        let principal = uni_query::current_principal();
-        let session_registry = uni_query::current_session_plugin_registry();
+        let plugins = uni_query::PluginContext::current();
         let stream = {
             let executed_micros = Arc::clone(&executed_micros);
             futures::stream::unfold(stream, move |mut inner| {
                 let executed_micros = Arc::clone(&executed_micros);
-                let principal = principal.clone();
-                let session_registry = session_registry.clone();
+                let plugins = plugins.clone();
                 async move {
                     let started = Instant::now();
-                    let next = inner.next();
-                    let item = match session_registry {
-                        Some(registry) => {
-                            uni_query::scoped_with_session_context(registry, principal, next).await
-                        }
-                        None => uni_query::maybe_scope_with_principal(principal, next).await,
-                    };
+                    let item = plugins.scope(inner.next()).await;
                     let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     executed_micros.fetch_add(spent, Ordering::Relaxed);
                     item.map(|item| (item, inner))

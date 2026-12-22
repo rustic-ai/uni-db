@@ -1107,6 +1107,7 @@ impl Session {
             registry: self.inner.rules().clone_registry_arc(),
             // Session-scoped rules are ephemeral.
             persister: None,
+            plugins: self.inner.rules().clone_plugin_context(),
         }
     }
 

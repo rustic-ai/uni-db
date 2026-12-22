@@ -51,6 +51,24 @@ pub enum WasmError {
     #[error("plugin registration refused: {0}")]
     Registration(#[from] uni_plugin::PluginError),
 
+    /// The component's `register` declares an entry of a world whose exports
+    /// the component does not carry. A component exports only the worlds it
+    /// registers entries for; one it declares must be complete.
+    #[error(
+        "component registers {surface} `{qname}` but does not export {missing:?}, which the \
+         {world} world requires; export them, or remove the {surface} from `register`"
+    )]
+    MissingExport {
+        /// The kind of entry (`scalar`, `aggregate`, `procedure`, `algorithm`).
+        surface: &'static str,
+        /// The entry's qname.
+        qname: String,
+        /// The WIT world the entry needs.
+        world: &'static str,
+        /// The world's exports the component lacks.
+        missing: Vec<String>,
+    },
+
     /// Internal / unexpected error.
     #[error("uni-plugin-wasm internal error: {0}")]
     Internal(String),

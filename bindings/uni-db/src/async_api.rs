@@ -37,6 +37,8 @@ fn active_tx<'a>(
 pub struct AsyncRuleRegistry {
     pub(crate) registry: Arc<std::sync::RwLock<::uni_db::LocyRuleRegistry>>,
     pub(crate) persister: Option<Arc<::uni_db::LocyRulePersister>>,
+    /// The plugin registries rules are compiled against (the database's).
+    pub(crate) plugins: Option<::uni_db::query_crate::PluginContext>,
 }
 
 #[pymethods]
@@ -45,10 +47,15 @@ impl AsyncRuleRegistry {
     fn register<'py>(&self, py: Python<'py>, program: String) -> PyResult<Bound<'py, PyAny>> {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
+        let plugins = self.plugins.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
+            };
+            let facade = match plugins {
+                Some(plugins) => facade.with_plugin_context(plugins),
+                None => facade,
             };
             facade
                 .register(&program)
@@ -61,10 +68,15 @@ impl AsyncRuleRegistry {
     fn remove<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
+        let plugins = self.plugins.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
+            };
+            let facade = match plugins {
+                Some(plugins) => facade.with_plugin_context(plugins),
+                None => facade,
             };
             facade
                 .remove(&name)
@@ -77,10 +89,15 @@ impl AsyncRuleRegistry {
     fn clear<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
+        let plugins = self.plugins.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
+            };
+            let facade = match plugins {
+                Some(plugins) => facade.with_plugin_context(plugins),
+                None => facade,
             };
             facade
                 .clear()
@@ -537,10 +554,12 @@ impl AsyncDatabase {
     fn session(&self) -> AsyncSession {
         let session = self.inner.session();
         let rule_reg = session.rules().clone_registry_arc();
+        let rule_plugins = session.rules().clone_plugin_context();
         let params_arc = session.params().clone_store_arc();
         AsyncSession {
             inner: Arc::new(tokio::sync::Mutex::new(session)),
             rule_registry_arc: rule_reg,
+            rule_plugins,
             params_arc,
             pending_plugin_builder: uni_plugin_pyo3::ManifestBuilder::new(),
         }
@@ -580,6 +599,7 @@ impl AsyncDatabase {
         AsyncRuleRegistry {
             registry: self.inner.rules().clone_registry_arc(),
             persister: self.inner.rules().clone_persister_arc(),
+            plugins: self.inner.rules().clone_plugin_context(),
         }
     }
 
@@ -1616,6 +1636,9 @@ impl AsyncDatabaseBuilder {
 pub struct AsyncTransaction {
     pub(crate) inner: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
     pub(crate) rule_registry_arc: std::sync::Arc<std::sync::RwLock<::uni_db::LocyRuleRegistry>>,
+    /// The plugin context the rule registry compiles against (the session's
+    /// registry, then the instance one), captured with the registry.
+    pub(crate) rule_plugins: Option<::uni_db::query_crate::PluginContext>,
     /// Cloned cancellation token, captured before the `Transaction` is moved
     /// into the `Arc<Mutex<..>>`, so `cancel()` can fire without taking the
     /// async lock (which may be held by the in-flight operation being cancelled).
@@ -1806,6 +1829,7 @@ impl AsyncTransaction {
     fn rules(&self) -> crate::sync_api::PyRuleRegistry {
         crate::sync_api::PyRuleRegistry {
             registry: self.rule_registry_arc.clone(),
+            plugins: self.rule_plugins.clone(),
             // Session/transaction-scoped rules are ephemeral.
             persister: None,
         }
@@ -2508,10 +2532,12 @@ impl AsyncSessionTemplate {
     fn create(&self) -> AsyncSession {
         let session = self.inner.create();
         let rule_reg = session.rules().clone_registry_arc();
+        let rule_plugins = session.rules().clone_plugin_context();
         let params_arc = session.params().clone_store_arc();
         AsyncSession {
             inner: Arc::new(tokio::sync::Mutex::new(session)),
             rule_registry_arc: rule_reg,
+            rule_plugins,
             params_arc,
             pending_plugin_builder: uni_plugin_pyo3::ManifestBuilder::new(),
         }
@@ -2530,6 +2556,9 @@ impl AsyncSessionTemplate {
 pub struct AsyncSession {
     pub(crate) inner: Arc<tokio::sync::Mutex<::uni_db::Session>>,
     pub(crate) rule_registry_arc: std::sync::Arc<std::sync::RwLock<::uni_db::LocyRuleRegistry>>,
+    /// The plugin context the rule registry compiles against (the session's
+    /// registry, then the instance one), captured with the registry.
+    pub(crate) rule_plugins: Option<::uni_db::query_crate::PluginContext>,
     pub(crate) params_arc:
         std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, ::uni_db::Value>>>,
     /// M8 async-bindings follow-up: per-session decorator-accumulator.
@@ -2764,10 +2793,12 @@ impl AsyncSession {
             }
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
             let rule_reg = tx.rules().clone_registry_arc();
+            let rule_plugins = tx.rules().clone_plugin_context();
             let token = tx.cancellation_token();
             Ok(AsyncTransaction {
                 inner: Arc::new(tokio::sync::Mutex::new(Some(tx))),
                 rule_registry_arc: rule_reg,
+                rule_plugins,
                 cancellation_token: token,
             })
         })
@@ -2788,10 +2819,12 @@ impl AsyncSession {
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
             let rule_reg = tx.rules().clone_registry_arc();
+            let rule_plugins = tx.rules().clone_plugin_context();
             let token = tx.cancellation_token();
             Ok(AsyncTransaction {
                 inner: Arc::new(tokio::sync::Mutex::new(Some(tx))),
                 rule_registry_arc: rule_reg,
+                rule_plugins,
                 cancellation_token: token,
             })
         })
@@ -2933,6 +2966,7 @@ impl AsyncSession {
     fn rules(&self) -> crate::sync_api::PyRuleRegistry {
         crate::sync_api::PyRuleRegistry {
             registry: self.rule_registry_arc.clone(),
+            plugins: self.rule_plugins.clone(),
             // Session/transaction-scoped rules are ephemeral.
             persister: None,
         }
@@ -3390,10 +3424,12 @@ impl AsyncTransactionBuilder {
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
             let rule_reg = tx.rules().clone_registry_arc();
+            let rule_plugins = tx.rules().clone_plugin_context();
             let token = tx.cancellation_token();
             Ok(AsyncTransaction {
                 inner: Arc::new(tokio::sync::Mutex::new(Some(tx))),
                 rule_registry_arc: rule_reg,
+                rule_plugins,
                 cancellation_token: token,
             })
         })
@@ -5277,10 +5313,12 @@ impl AsyncForkBuilder {
             }
             let forked = b.await.map_err(crate::exceptions::uni_error_to_pyerr)?;
             let rule_reg = forked.rules().clone_registry_arc();
+            let rule_plugins = forked.rules().clone_plugin_context();
             let params_arc = forked.params().clone_store_arc();
             Ok(AsyncSession {
                 inner: Arc::new(tokio::sync::Mutex::new(forked)),
                 rule_registry_arc: rule_reg,
+                rule_plugins,
                 params_arc,
                 pending_plugin_builder: uni_plugin_pyo3::ManifestBuilder::new(),
             })

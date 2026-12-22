@@ -94,6 +94,8 @@ Aggregates and procedures are declared the same way through `aggregate_fns` and
 `procedures` arrays. Aggregate entries add a `state` field; procedure entries
 declare `yields` columns and a `mode` (`read` / `write` / `schema` / `dbms`).
 Each entry's function name must resolve to a `fn` defined in the same script.
+An aggregate declared with `args: []` has its `${name}_accumulate(state)` called
+once per row of the group, with the state alone.
 
 ## Loading
 

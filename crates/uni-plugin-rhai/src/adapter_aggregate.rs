@@ -135,11 +135,17 @@ impl RhaiAccumulator {
 
 impl PluginAccumulator for RhaiAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    /// Calls `${name}_accumulate(state, args...)` once per row; a
+    /// zero-argument aggregate is called with the state alone, `rows` times.
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         self.check_init()?;
         let accumulate_fn = format!("{}_accumulate", self.name);
-        let n = values.first().map_or(0, |a| a.len());
 
-        for row in 0..n {
+        for row in 0..rows {
             let mut dyn_args: Vec<Dynamic> = Vec::with_capacity(values.len() + 1);
             dyn_args.push(self.state.clone());
             for (i, arr) in values.iter().enumerate() {

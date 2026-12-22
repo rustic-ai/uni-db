@@ -100,7 +100,8 @@ The decorator metadata is the manifest:
 The function above is row-by-row: it takes scalar floats and handles `None`
 (SQL `NULL`) explicitly. A vectorized variant would instead accept and return
 PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
-`init` / `accumulate` / `merge` / `finalize` callables; procedures with
+`init` / `accumulate` / `merge` / `finalize` callables (an aggregate declared with
+`args=[]` has `accumulate(state)` called once per row); procedures with
 `@db.procedure(...)` return an iterable of dicts. See
 [Authoring](../authoring.md) for the cross-loader contract.
 
@@ -115,6 +116,14 @@ PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
     surface finalized with `session.finalize_plugin(...)`, register
     **session-scoped**. The Rust host API exposes the same loader on the
     instance via `Uni::load_python_plugin`.
+
+    A session-scoped plugin is visible to everything that session runs:
+    `query`, `run`, `query_with` (rows, cursor, `explain`, `profile`), its
+    transactions (`session.tx()`, their statements, prepared statements and
+    Locy programs), its prepared statements, its Locy programs and rule
+    registrations. Each resolves a name in the session's registry first,
+    then the instance's, so a session plugin shadows an instance plugin of
+    the same name for that session. Other sessions do not see it.
 
 ### From Python
 

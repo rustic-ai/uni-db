@@ -171,7 +171,8 @@ impl Session {
     pub fn rules(&self) -> RuleRegistry<'_>;
     pub fn compile_locy(&self, program: &str) -> Result<CompiledProgram>;
 
-    // Transaction factories
+    // Transaction factories. A transaction resolves plugins as its session does:
+    // session.plugin_registry() first, then the instance registry.
     pub async fn tx(&self) -> Result<Transaction>;
     pub fn tx_with(&self) -> TransactionBuilder<'_>;
     pub async fn scratch(&self) -> Result<Transaction>;   // write-isolated; commit() is refused

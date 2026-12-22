@@ -112,6 +112,17 @@ The `aggregate-plugin` world replaces `invoke-scalar` with `agg-new` /
 as `list<u8>` Arrow IPC), and `procedure-plugin` replaces it with
 `invoke-procedure: func(qname, args-ipc) -> result<list<u8>, fn-error>`.
 
+A component exports `manifest`, `register` and the exports of each world
+its `register` declares entries of, and nothing else: a procedure-only
+component has no `invoke-scalar`, an algorithm-only one only
+`invoke-algorithm`. A component that declares an entry without exporting
+its world (an aggregate entry but no `agg-update`, say) is refused at load
+with an error naming the entry and the missing exports.
+
+An aggregate declared with no arguments receives, on every `agg-update`,
+an Arrow batch with no columns whose row count is the number of rows the
+call folds.
+
 ## Authoring
 
 The worked example is `examples/example-wasm-geo`, a `scalar-plugin`

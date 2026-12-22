@@ -84,7 +84,28 @@ pub fn locy_monotonicity_verdict(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> Option<bool> {
-    is_monotonic_aggregate(registry, name).or_else(|| uni_locy::default_monotonicity_oracle(name))
+    locy_monotonicity_verdict_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// [`locy_monotonicity_verdict`] against explicit registries: `session`
+/// first, then `instance` ([`crate::resolve_plugin`]), then the built-in `M*`
+/// contract. The compile-time oracle of every Locy entry point goes through
+/// this (via [`crate::PluginContext::locy_monotonicity`]), so a compile run
+/// outside the statement's task-local scope sees the same registries as the
+/// evaluation.
+#[must_use]
+pub fn locy_monotonicity_verdict_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
+    name: &str,
+) -> Option<bool> {
+    resolve_locy_aggregate_in(session, instance, name)
+        .map(|e| e.aggregate.semilattice().monotone_join)
+        .or_else(|| uni_locy::default_monotonicity_oracle(name))
 }
 
 /// The direction a recursive `REQUIRE` bound over `name` is checked against.
@@ -100,16 +121,53 @@ pub fn locy_direction_verdict(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> uni_common::locy::FoldDirection {
+    locy_direction_verdict_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// [`locy_direction_verdict`] against explicit registries, resolved as
+/// [`locy_monotonicity_verdict_in`] is.
+#[must_use]
+pub fn locy_direction_verdict_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
+    name: &str,
+) -> uni_common::locy::FoldDirection {
     use uni_common::locy::FoldDirection;
-    match resolve_locy_aggregate(registry, name).map(|e| e.aggregate.direction()) {
+    match resolve_locy_aggregate_in(session, instance, name).map(|e| e.aggregate.direction()) {
         Some(direction) if direction != FoldDirection::Unknown => direction,
         _ => uni_locy::default_direction_oracle(name),
     }
 }
 
+/// The Locy aggregate `name` resolves to: the session registry in scope (the
+/// task-local), then `registry`.
 #[must_use]
 pub fn resolve_locy_aggregate(
     registry: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::LocyAggregateEntry>> {
+    resolve_locy_aggregate_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// The Locy aggregate `name` resolves to in `session`, then `instance`
+/// ([`crate::resolve_plugin`]).
+///
+/// A built-in alias (`MMAX`, `NOR`, ...) resolves to its canonical built-in
+/// name; any other name is tried at every (namespace, local) split of the raw
+/// name, so a plugin-namespaced aggregate (`myplugin.MYAGG`) is reachable the
+/// way scalars and procedures are.
+#[must_use]
+pub fn resolve_locy_aggregate_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
     name: &str,
 ) -> Option<std::sync::Arc<uni_plugin::registry::LocyAggregateEntry>> {
     let canonical = match name.to_uppercase().as_str() {
@@ -120,39 +178,12 @@ pub fn resolve_locy_aggregate(
         "PROD" => "MPROD".to_owned(),
         other => other.to_owned(),
     };
-    let qname = uni_plugin::QName::builtin(canonical);
-    // M8.6 dual-consult: session-local first (if a Session has set the
-    // task-local via `scoped_with_session_plugin_registry`), then fall
-    // back to the caller-supplied (instance) registry. This makes
-    // session-scoped Locy aggregates visible without changing any
-    // caller of `resolve_locy_aggregate`.
-    if let Some(session_pr) = crate::current_session_plugin_registry()
-        && let Some(entry) = session_pr.locy_aggregate(&qname)
-    {
-        return Some(entry);
-    }
-    if let Some(entry) = registry.locy_aggregate(&qname) {
-        return Some(entry);
-    }
-    // P0.2: plugin-namespaced custom aggregate (e.g. `myplugin.MYAGG`).
-    // The `builtin` lookup above only matches the reserved builtin
-    // namespace, so a third-party aggregate registered under its own
-    // plugin id was previously stored-but-unreachable. Resolve it the
-    // same convention-agnostic way scalars/procedures do: try each
-    // (namespace, local) split of the RAW name — not the builtin
-    // alias-canonicalized form — against session-local then instance
-    // registry, first hit wins.
-    for cand in uni_plugin::QName::candidate_splits(name) {
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.locy_aggregate(&cand)
-        {
-            return Some(entry);
-        }
-        if let Some(entry) = registry.locy_aggregate(&cand) {
-            return Some(entry);
-        }
-    }
-    None
+    let builtin = uni_plugin::QName::builtin(canonical);
+    crate::resolve_plugin(session, instance, |r| {
+        r.locy_aggregate(&builtin).or_else(|| {
+            uni_plugin::QName::candidate_splits(name).find_map(|cand| r.locy_aggregate(&cand))
+        })
+    })
 }
 
 /// Returns a process-wide [`uni_plugin::PluginRegistry`] pre-populated with

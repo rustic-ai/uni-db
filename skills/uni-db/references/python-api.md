@@ -294,6 +294,9 @@ Use `session.query_with(cypher).explain()` or
 `session.query_with(cypher).cursor()`; Locy compile-only analysis uses
 `session.locy_with(program).explain()`. These are builder terminals, not
 methods directly on Session. Register Python UDFs with `session.scalar_fn(...)`.
+A session-scoped plugin is visible to everything that session runs (queries,
+its transactions, prepared statements, Locy, rule registration), resolved
+before the instance's plugins; other sessions do not see it.
 
 
 ---

@@ -26,54 +26,57 @@ use uni_query::QueryResult;
 /// (and fired before-query hooks) only at prepare time — never on the repeated
 /// executions, letting a cached handle bypass authorization (review #5b).
 pub(crate) struct PreparedGuards {
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The preparing session's or transaction's plugin context: every
+    /// execution runs under it, as the live paths do, so a procedure the
+    /// statement calls sees the caller's principal at its capability gate and
+    /// a plugin registered on the session resolves as it does through
+    /// `Session::query`.
+    plugins: uni_query::PluginContext,
     hooks: Vec<Arc<dyn SessionHook>>,
     session_id: String,
     /// Authorization verb: `"read"` for session-prepared queries, the
     /// statement's classified verb for transaction-bound ones.
     verb: String,
-    /// The preparing session's own plugin registry, resolved before the
-    /// instance registry on every execution, as `Session::query` does.
-    /// `None` for a transaction-bound query (a transaction has none).
-    session_plugins: Option<Arc<uni_plugin::PluginRegistry>>,
 }
 
 impl PreparedGuards {
     /// Build the guard context for a session-prepared (read-only) query.
     pub(crate) fn for_session(
-        principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        plugins: uni_query::PluginContext,
         hooks: Vec<Arc<dyn SessionHook>>,
         session_id: String,
-        session_plugins: Arc<uni_plugin::PluginRegistry>,
     ) -> Self {
         Self {
-            principal,
+            plugins,
             hooks,
             session_id,
             verb: "read".to_string(),
-            session_plugins: Some(session_plugins),
         }
     }
 
     /// Build the guard context for a transaction-bound query under `verb`.
     pub(crate) fn for_transaction(
-        principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        plugins: uni_query::PluginContext,
         hooks: Vec<Arc<dyn SessionHook>>,
         session_id: String,
         verb: String,
     ) -> Self {
         Self {
-            principal,
+            plugins,
             hooks,
             session_id,
             verb,
-            session_plugins: None,
         }
     }
 
     /// Run authorization and before-query hooks against `db`.
     fn run(&self, db: &UniInner, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
-        crate::api::session::authorize_query(db, self.principal.as_deref(), cypher, &self.verb)?;
+        crate::api::session::authorize_query(
+            db,
+            self.plugins.principal.as_deref(),
+            cypher,
+            &self.verb,
+        )?;
         crate::api::session::run_before_query_hooks_raw(
             db,
             &self.hooks,
@@ -232,9 +235,10 @@ impl PreparedQuery {
         // Planned before the parameters exist: `LIMIT $k` stays a parameter
         // until execution instead of failing as "not a constant integer".
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
-        let plan = env
-            .planner()
-            .plan(ast.clone())
+        // Planned under the caller's plugin context, as a live statement is.
+        let plan = guards
+            .plugins
+            .sync_scope(|| env.planner().plan(ast.clone()))
             .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
 
         Ok(Self {
@@ -277,26 +281,12 @@ impl PreparedQuery {
         // prepared handle must not bypass an `AuthzPolicy` or hook (review #5b).
         self.guards.run(&self.db, &self.query_text, &params)?;
         crate::api::impl_query::check_parameters(&self.parameters, &params)?;
-        // Execute under the preparing caller's principal, as the live paths
-        // do, so a procedure the statement calls sees it at its capability gate,
-        // and with the preparing session's plugin registry in scope, so a
-        // procedure or function registered on that session resolves as it does
-        // through `Session::query`.
-        let principal = self.guards.principal.clone();
-        match &self.guards.session_plugins {
-            Some(registry) => {
-                uni_query::scoped_with_session_context(
-                    Arc::clone(registry),
-                    principal,
-                    self.execute_unguarded(params),
-                )
-                .await
-            }
-            None => {
-                uni_query::maybe_scope_with_principal(principal, self.execute_unguarded(params))
-                    .await
-            }
-        }
+        // Execute under the preparing caller's plugin context, as the live
+        // paths do.
+        self.guards
+            .plugins
+            .scope(self.execute_unguarded(params))
+            .await
     }
 
     /// Execute after the guards have passed: through the transaction's L0 when
@@ -456,16 +446,13 @@ pub struct PreparedLocy {
     /// The scope every execution runs under: the transaction's for a
     /// transaction-prepared program.
     cancel: crate::api::impl_query::CancelScope,
-    /// The principal of the session or transaction that prepared the
-    /// program; every execution is authorized for it.
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The plugin context of the session or transaction that prepared the
+    /// program: it is compiled against its registries, every execution runs
+    /// under it and is authorized for its principal.
+    plugins: uni_query::PluginContext,
     /// The default query timeout of the session or transaction that
     /// prepared it, the evaluation timeout when none is set.
     query_timeout: Option<std::time::Duration>,
-    /// The preparing session's own plugin registry, resolved before the
-    /// instance registry, as `session.locy` does. `None` for a
-    /// transaction-prepared program (a transaction has none).
-    session_plugins: Option<Arc<uni_plugin::PluginRegistry>>,
     inner: std::sync::RwLock<PreparedLocyInner>,
 }
 
@@ -475,11 +462,10 @@ impl PreparedLocy {
         db: Arc<UniInner>,
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
-        principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        plugins: uni_query::PluginContext,
         query_timeout: Option<std::time::Duration>,
-        session_plugins: Arc<uni_plugin::PluginRegistry>,
     ) -> Result<Self> {
-        let mut prepared = Self::build(
+        Self::build(
             db,
             rule_registry,
             program,
@@ -487,10 +473,8 @@ impl PreparedLocy {
             // A session-prepared program is owned by the instance, not a
             // session, so it has no enclosing scope to inherit.
             crate::api::impl_query::CancelScope::default(),
-            (principal, query_timeout),
-        )?;
-        prepared.session_plugins = Some(session_plugins);
-        Ok(prepared)
+            (plugins, query_timeout),
+        )
     }
 
     /// Create a Locy program prepared in a transaction: every execution
@@ -501,7 +485,7 @@ impl PreparedLocy {
         program: &str,
         binding: PreparedTxBinding,
         cancel: crate::api::impl_query::CancelScope,
-        principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        plugins: uni_query::PluginContext,
         query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::build(
@@ -510,7 +494,7 @@ impl PreparedLocy {
             program,
             Some(binding),
             cancel,
-            (principal, query_timeout),
+            (plugins, query_timeout),
         )
     }
 
@@ -520,13 +504,9 @@ impl PreparedLocy {
         program: &str,
         tx: Option<PreparedTxBinding>,
         cancel: crate::api::impl_query::CancelScope,
-        (principal, query_timeout): (
-            Option<Arc<uni_plugin::traits::connector::Principal>>,
-            Option<std::time::Duration>,
-        ),
+        (plugins, query_timeout): (uni_query::PluginContext, Option<std::time::Duration>),
     ) -> Result<Self> {
-        let (compiled, parameters) =
-            compile_locy_with_registry(program, &rule_registry, &db.plugin_registry)?;
+        let (compiled, parameters) = compile_locy_with_registry(program, &rule_registry, &plugins)?;
         let schema_version = db.schema.schema().schema_version;
 
         Ok(Self {
@@ -535,9 +515,8 @@ impl PreparedLocy {
             program_text: program.to_string(),
             tx,
             cancel,
-            principal,
+            plugins,
             query_timeout,
-            session_plugins: None,
             inner: std::sync::RwLock::new(PreparedLocyInner {
                 compiled,
                 parameters,
@@ -615,36 +594,18 @@ impl PreparedLocy {
             // No per-call override on this path; the database
             // setting applies.
             max_memory: None,
-            principal: self.principal.clone(),
+            plugins: self.plugins.clone(),
             // A session-prepared program can derive left-out rules later; a
             // transaction's state cannot be held past the call.
             handle: self.tx.is_none().then(|| Arc::downgrade(&self.db)),
         };
-        // The task-local scope `LocyBuilder::run` / `Transaction::locy`
-        // install: the principal for procedure capability gates; the preparing
-        // session's registry resolved first and the instance registry as the
-        // fallback (a transaction-prepared program has only the instance one).
-        let evaluation =
-            engine.evaluate_compiled_with_config(compiled, &self.program_text, &config);
-        match &self.session_plugins {
-            Some(session) => {
-                uni_query::scoped_with_locy_context(
-                    Arc::clone(session),
-                    Arc::clone(&self.db.plugin_registry),
-                    self.principal.clone(),
-                    evaluation,
-                )
-                .await
-            }
-            None => {
-                uni_query::scoped_with_session_context(
-                    Arc::clone(&self.db.plugin_registry),
-                    self.principal.clone(),
-                    evaluation,
-                )
-                .await
-            }
-        }
+        // The plugin context `LocyBuilder::run` / `Transaction::locy` run
+        // under: the preparing session's registry resolved first, the
+        // instance registry as the fallback, and the principal for procedure
+        // capability gates.
+        self.plugins
+            .scope(engine.evaluate_compiled_with_config(compiled, &self.program_text, &config))
+            .await
     }
 
     /// Re-compile if the schema has changed.
@@ -665,11 +626,8 @@ impl PreparedLocy {
             return Ok(());
         }
 
-        (inner.compiled, inner.parameters) = compile_locy_with_registry(
-            &self.program_text,
-            &self.rule_registry,
-            &self.db.plugin_registry,
-        )?;
+        (inner.compiled, inner.parameters) =
+            compile_locy_with_registry(&self.program_text, &self.rule_registry, &self.plugins)?;
         inner.schema_version = current_version;
         Ok(())
     }
@@ -682,7 +640,7 @@ impl PreparedLocy {
 fn compile_locy_with_registry(
     program: &str,
     rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<(uni_locy::CompiledProgram, Vec<String>)> {
     let (ast, parameters) =
         uni_cypher::parse_locy_with_parameters(program).map_err(|e| UniError::Parse {
@@ -705,8 +663,8 @@ fn compile_locy_with_registry(
             neural_predicates_preview: false,
             ..Default::default()
         },
-        &crate::api::impl_locy::plugin_monotonicity_oracle(plugin_registry),
-        &crate::api::impl_locy::plugin_direction_oracle(plugin_registry),
+        &|name: &str| plugins.locy_monotonicity(name),
+        &|name: &str| plugins.locy_direction(name),
     )
     .map_err(|e| UniError::Query {
         message: format!("LocyCompileError: {e}"),

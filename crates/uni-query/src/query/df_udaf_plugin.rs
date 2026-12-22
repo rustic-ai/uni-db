@@ -18,6 +18,15 @@
 //! aggregates ship with `state_fields: vec![]` and
 //! `supports_partial: false`; the adapter respects whatever the
 //! registry entry declares.
+//!
+//! # Zero-argument aggregates
+//!
+//! DataFusion hands an accumulator one array per argument and no row count,
+//! so a zero-argument aggregate would see `&[]` for every batch and could not
+//! count its group's rows. The planner calls such an aggregate with one
+//! row-marker argument ([`PluginAggregateUdaf::call_args`]); the adapter
+//! drops the marker and passes its length to
+//! [`PluginAccumulator::update_rows`].
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -46,6 +55,9 @@ pub struct PluginAggregateUdaf {
     registry: Arc<PluginRegistry>,
     sig: AggSignature,
     df_signature: Signature,
+    /// Whether the aggregate takes no arguments, so DataFusion calls it with
+    /// one row-marker column the adapter drops.
+    row_marker: bool,
 }
 
 impl PluginAggregateUdaf {
@@ -57,7 +69,8 @@ impl PluginAggregateUdaf {
     #[must_use]
     pub fn new(qname: QName, registry: Arc<PluginRegistry>, sig: AggSignature) -> Self {
         let arity = sig.args.len();
-        let df_signature = Signature::new(TypeSignature::Any(arity), sig.volatility);
+        let row_marker = arity == 0;
+        let df_signature = Signature::new(TypeSignature::Any(arity.max(1)), sig.volatility);
         let name = format!("{}.{}", qname.namespace(), qname.local());
         Self {
             qname,
@@ -65,7 +78,34 @@ impl PluginAggregateUdaf {
             registry,
             sig,
             df_signature,
+            row_marker,
         }
+    }
+
+    /// The arguments DataFusion calls this aggregate with: `args`, or for a
+    /// zero-argument aggregate one row-marker literal, so each batch the
+    /// accumulator sees carries its row count.
+    ///
+    /// # Errors
+    ///
+    /// Refuses arguments to a zero-argument aggregate (DataFusion would
+    /// otherwise take the first one for the marker). Other arities are
+    /// checked by DataFusion against the signature.
+    pub fn call_args(
+        &self,
+        args: Vec<datafusion::logical_expr::Expr>,
+    ) -> DFResult<Vec<datafusion::logical_expr::Expr>> {
+        if !self.row_marker {
+            return Ok(args);
+        }
+        if !args.is_empty() {
+            return Err(DataFusionError::Plan(format!(
+                "aggregate `{}` takes no arguments, but is called with {}",
+                self.name,
+                args.len()
+            )));
+        }
+        Ok(vec![datafusion::logical_expr::lit(true)])
     }
 
     fn fetch(&self) -> DFResult<Arc<dyn AggregatePluginFn>> {
@@ -126,6 +166,7 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
         let agg = self.fetch()?;
         Ok(Box::new(PluginAccumulatorAdapter {
             inner: Mutex::new(agg.create_accumulator()),
+            row_marker: self.row_marker,
         }))
     }
 
@@ -148,6 +189,8 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
 /// in practice.
 struct PluginAccumulatorAdapter {
     inner: Mutex<Box<dyn PluginAccumulator>>,
+    /// The first column is the row marker of a zero-argument aggregate.
+    row_marker: bool,
 }
 
 impl std::fmt::Debug for PluginAccumulatorAdapter {
@@ -172,7 +215,13 @@ impl PluginAccumulatorAdapter {
 
 impl DfAccumulator for PluginAccumulatorAdapter {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        self.with_inner(|acc| acc.update_batch(values))
+        let rows = values.first().map_or(0, |a| a.len());
+        let values = if self.row_marker {
+            values.get(1..).unwrap_or_default()
+        } else {
+            values
+        };
+        self.with_inner(|acc| acc.update_rows(values, rows))
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
