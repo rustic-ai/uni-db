@@ -355,6 +355,7 @@ impl BulkWriterBuilder {
             initial_table_versions: HashMap::new(),
             staged: HashMap::new(),
             written_vids: HashMap::new(),
+            uid_mappings: HashMap::new(),
             load_vid_labels: std::collections::BTreeMap::new(),
             seen_unique_keys: HashMap::new(),
             buffer_size_bytes: 0,
@@ -561,6 +562,9 @@ pub struct BulkWriter {
     // VIDs written per label, registered in `VidLabelsIndex` once the rows are
     // visible — registering them earlier would outlive an abort.
     written_vids: HashMap<String, Vec<Vid>>,
+    // Content UID, VID and version of every row staged per label, written to
+    // the UID index once the load is committed; see `register_uids`.
+    uid_mappings: HashMap<String, Vec<(uni_common::core::id::UniId, Vid, u64)>>,
     // The label of every vertex this load inserted, as runs of consecutive
     // VIDs (`start -> (end exclusive, label)`), so declared edge endpoints can
     // be checked against vertices the load has not published yet.
@@ -1469,23 +1473,16 @@ impl BulkWriter {
                 )
                 .map_err(UniError::Internal)?;
 
-            // Register each row's content UID, as a flush registers the rows
-            // it writes. Fork diff and promote find a primary vertex by its
-            // UID through this index (`batch_resolve_primary_vids`); a
-            // bulk-loaded row was never in it, so promote took it for absent
-            // and inserted a duplicate. The UIDs are the batch's own `_uid`
-            // column, the value the row is stored under. Written before the
-            // load is visible: a mapping to a row nobody can see yet (or ever,
-            // after an abort) is harmless, since every consumer checks that the
-            // vid is live and still hashes to the UID.
-            let uid_mappings = uid_mappings_of(&batch)?;
-            self.backend
-                .storage
-                .uid_index(label)
-                .map_err(UniError::Internal)?
-                .write_mapping_versioned(&uid_mappings, write_version)
-                .await
-                .map_err(UniError::Internal)?;
+            // Kept until the load is committed (`register_uids`): written now,
+            // the entries would outlive an abort.
+            self.uid_mappings
+                .entry(label.to_string())
+                .or_default()
+                .extend(
+                    uid_mappings_of(&batch)?
+                        .into_iter()
+                        .map(|(uid, vid)| (uid, vid, write_version)),
+                );
 
             self.write_rows(&table_name, batch).await?;
 
@@ -2099,6 +2096,30 @@ impl BulkWriter {
         Ok(())
     }
 
+    /// Write the load's rows to the UID index, as a flush does for its own.
+    ///
+    /// Fork diff and promote find a primary vertex by its content UID through
+    /// this index, so a vertex missing from it is promoted as a duplicate.
+    /// Runs after the commit point, so a load that fails before it leaves no
+    /// entry, and before the publish, so no reader sees a row the index
+    /// lacks. A failure or a crash here is made good by whatever completes
+    /// the publish ([`flush_intent::publish_records`]).
+    async fn register_uids(&mut self) -> Result<()> {
+        fail::fail_point!("bulk::commit::register-uids", |_| Err(anyhow!(
+            "injected failure registering the load's UIDs"
+        )));
+        for (label, mappings) in std::mem::take(&mut self.uid_mappings) {
+            self.backend
+                .storage
+                .uid_index(&label)
+                .map_err(UniError::Internal)?
+                .write_mappings_at_versions(&mappings)
+                .await
+                .map_err(UniError::Internal)?;
+        }
+        Ok(())
+    }
+
     /// Make every staged row visible. Runs after the commit point, so it is
     /// essential: it either finishes or the load is reported incomplete.
     ///
@@ -2111,7 +2132,11 @@ impl BulkWriter {
     ///
     /// [`StorageBackend::publish_staged_record`]: uni_store::backend::traits::StorageBackend::publish_staged_record
     async fn complete_publish(&mut self, plan: &PublishPlan) -> Result<()> {
-        let first = match self.publish_staged_runs(plan).await {
+        let first = async {
+            self.register_uids().await?;
+            self.publish_staged_runs(plan).await
+        };
+        let first = match first.await {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
@@ -2138,9 +2163,13 @@ impl BulkWriter {
                 fail::fail_point!("bulk::commit::complete-publish", |_| Err(anyhow!(
                     "injected failure completing the publish"
                 )));
-                flush_intent::publish_records(&self.backend.storage, &tables, &plan.records, |_| {
-                    Ok(())
-                })
+                flush_intent::publish_records(
+                    &self.backend.storage,
+                    &tables,
+                    &plan.records,
+                    &plan.labels,
+                    |_| Ok(()),
+                )
                 .await
             }
             .await;
@@ -3139,6 +3168,7 @@ impl BulkWriter {
         self.pending_vertices.clear();
         self.pending_edges.clear();
         self.written_vids.clear();
+        self.uid_mappings.clear();
         self.buffer_size_bytes = 0;
 
         let storage = Arc::clone(&self.backend.storage);
@@ -3331,6 +3361,7 @@ impl Redrive {
             &self.storage,
             &self.tables,
             &self.records,
+            &self.labels,
             |_| Ok(()),
         ));
         if self.unit.is_some() {

@@ -5609,9 +5609,18 @@ impl StorageManager {
         Ok(written)
     }
 
-    /// [`Self::register_missing_uids`] for one label.
+    /// Append the UID mappings of `label`'s stored vertices the index lacks.
+    ///
+    /// Returns the number written. Reads the whole label table and the whole
+    /// index, so it is for repair: [`Self::register_missing_uids`], and a
+    /// bulk load whose publish was interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Reading the label table or the index, or appending to the index,
+    /// failed.
     #[cfg(feature = "lance-backend")]
-    async fn register_missing_uids_of(&self, label: &str) -> Result<usize> {
+    pub async fn register_missing_uids_of(&self, label: &str) -> Result<usize> {
         use arrow_array::{Array, BooleanArray, FixedSizeBinaryArray, UInt64Array};
         use futures::TryStreamExt;
         let table = table_names::vertex_table_name(label);

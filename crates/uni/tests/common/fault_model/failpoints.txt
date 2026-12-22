@@ -23,6 +23,7 @@ bulk::commit::complete-publish error
 bulk::commit::marker-read error
 bulk::commit::marker-write value
 bulk::commit::publish-table error
+bulk::commit::register-uids error
 bulk::commit::save-snapshot error
 bulk::commit::schema-save error
 bulk::events::before-announce bare

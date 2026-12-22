@@ -769,7 +769,7 @@ async fn finish_committed(storage: &StorageManager, intent: &BulkFlushIntent) ->
     // manifest names, since the load's own manifest may never have been
     // saved or published, and no WAL holds the load.
     if let Some(publish) = &intent.publish {
-        publish_records(storage, &intent.tables, publish, |_| Ok(())).await?;
+        publish_records(storage, &intent.tables, publish, &intent.labels, |_| Ok(())).await?;
     }
     let Some(snapshot_id) = &intent.snapshot_id else {
         // The commit could not save the load's snapshot.
@@ -812,7 +812,7 @@ async fn complete_publish(
     intent: &BulkFlushIntent,
     publish: &[StagedTablePublish],
 ) -> Result<()> {
-    let published = publish_records(storage, &intent.tables, publish, |table| {
+    let published = publish_records(storage, &intent.tables, publish, &intent.labels, |table| {
         // Inert unless the `failpoints` feature is on.
         let _ = table;
         // Test seam: a crash during recovery, after some tables are published.
@@ -923,10 +923,14 @@ pub(crate) async fn mark_indexes_stale(
 /// each table. Returns how many tables this call published (the rest were
 /// already published). The one path both recovery and an in-process
 /// [`crate::BulkWriter::commit`] completion take.
+///
+/// It then adds to the UID index whatever vertices of `labels` it lacks: the
+/// interrupted attempt may have stopped before or while it registered them.
 pub(crate) async fn publish_records(
     storage: &StorageManager,
     tables: &BTreeMap<String, Option<u64>>,
     publish: &[StagedTablePublish],
+    labels: &[String],
     mut after_table: impl FnMut(&str) -> Result<()>,
 ) -> Result<usize> {
     let backend = storage.head_backend();
@@ -942,6 +946,9 @@ pub(crate) async fn publish_records(
         after_table(&entry.table)?;
     }
     backend.clear_cache();
+    for label in labels {
+        storage.register_missing_uids_of(label).await?;
+    }
     Ok(published)
 }
 
