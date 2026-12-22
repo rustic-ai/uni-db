@@ -910,7 +910,8 @@ async fn merge_with_a_non_constant_map_matches_and_creates_on_it() -> Result<()>
             let res = reader
                 .run(&format!(
                     "MATCH (a:N {{id: {s}}}), (b:N {{id: {d}}}) \
-                     MERGE (a)-[r:R {{w: a.x}}]->(b) RETURN r.k AS k, r.w = a.x AS ok"
+                     MERGE (a)-[r:R {{w: a.x}}]->(b) ON CREATE SET r.k = -1 \
+                     RETURN r.k AS k, r.w = a.x AS ok"
                 ))
                 .await?;
             let ctx = format!("flushed {flush}: MERGE ({s})-[:R {{w: a.x}}]->({d})");
@@ -918,7 +919,9 @@ async fn merge_with_a_non_constant_map_matches_and_creates_on_it() -> Result<()>
                 assert!(row.get::<bool>("ok")?, "{ctx}");
             }
             if existing.is_empty() {
+                // `k` is declared NOT NULL, so a created edge needs one.
                 assert_eq!(res.rows().len(), 1, "{ctx}: expected one created edge");
+                assert_eq!(cell(res.rows()[0].value("k")), "-1", "{ctx}");
             } else {
                 let mut got: Vec<String> = res.rows().iter().map(|r| cell(r.value("k"))).collect();
                 got.sort();

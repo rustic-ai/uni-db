@@ -1203,8 +1203,15 @@ What happens on `ADD PROPERTY`:
 
 Two related behaviours:
 
-- **`NOT NULL` on a populated label is recorded as nullable**, with a `warn!`
-  naming the row count. `SchemaBuilder::property` defaults to `NOT NULL`, so
+- **`NOT NULL` on a populated label or edge type is recorded as nullable**,
+  with a `warn!` naming the row count. One rule decides it,
+  `StorageManager::new_property_nullability` (rows from
+  `existing_row_count`: L0, the entity's tables, the main vertex table for a
+  schemaless label, and an undeclared edge type's `delta_{type}_fwd`), used by
+  the builder, `ALTER ... ADD PROPERTY`, `load_schema`, `CREATE LABEL` /
+  `CREATE EDGE TYPE` and `uni.schema.createLabel` / `createEdgeType`. A
+  property the catalog already records nullable stays nullable when a
+  re-declaration (builder re-apply, re-loaded schema file) says `NOT NULL`. `SchemaBuilder::property` defaults to `NOT NULL`, so
   rejecting would break the most common builder call; and pre-existing rows
   cannot satisfy the constraint. `NOT NULL` is still enforced forward, at write
   time, exactly as before.
@@ -1266,7 +1273,25 @@ which `ForkSchemaBuilder::apply` persists *after* the backfill.
 `existing_row_count` also counts main-table rows carrying a label, so a
 `NOT NULL` property declared together with a schemaless-populated label is
 recorded nullable, as above; Cypher `CREATE LABEL` and `uni.schema.createLabel`
-apply the same rule.
+apply the same rule, and `CREATE EDGE TYPE` / `uni.schema.createEdgeType` over
+relationships written schemaless under the type's name do too.
+
+**`NOT NULL` is enforced on edge types as on labels.** `Schema::missing_required_property`
+names the first `NOT NULL` property a row lacks or nulls. The writer calls it in
+`validate_edge_constraints` (every edge write: `write_edge_row` for CREATE / MERGE /
+SET / REMOVE / COPY FROM / `bulk_insert_edges` / forks / promote, and
+`revalidate_constraints` at a commit whose schema moved), after DDL `DEFAULT`s are
+applied; the bulk loader calls it in `validate_edge_batch_constraints` (gated by
+`validate_constraints`, like the vertex NOT NULL check). Violations are
+`UniError::Constraint`. WAL replay applies committed mutations without
+re-validating them (`apply_replayed_mutations`): replay never rejects history.
+Until this was enforced, such a relationship was stored and the next flush failed
+on the non-nullable delta column.
+
+The batch vertex path (`Writer::insert_vertices_batch`, behind
+`bulk_insert_vertices_labeled` and the promote sink) validates every label a row carries,
+as the per-row path does; it used to check only the first label's NOT NULL /
+UNIQUE / NODE KEY / EXISTS / CHECK.
 
 The backfill adds the live rows it copied to the label's
 `SnapshotManifest::vertices[label].count` (via the writer's cached manifest,
@@ -1362,7 +1387,7 @@ db.schema()
         .vector("embedding", 384)
     .edge_type("KNOWS", &["Person"], &["Person"])
         .property("since", DataType::Date)
-        .property("weight", DataType::Float64)
+        .property_nullable("weight", DataType::Float64)
     .apply().await?;
 ```
 

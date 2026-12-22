@@ -173,7 +173,7 @@ Async builder for defining an edge type.
 
 | Signature | Description |
 |---|---|
-| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
+| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | Declare a NOT NULL property of the edge type. |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
 | `unique(properties: str | builtins.list[str]) -> AsyncEdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
@@ -1114,7 +1114,7 @@ Builder for defining an edge type.
 
 | Signature | Description |
 |---|---|
-| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
+| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | Declare a NOT NULL property of the edge type. |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
 | `unique(properties: str | builtins.list[str]) -> EdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |

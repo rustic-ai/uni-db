@@ -844,7 +844,8 @@ let vids = writer.insert_vertices("Person", vec![
 ]).await?;
 
 writer.insert_edges("KNOWS", vec![
-    EdgeData::new(vids[0], vids[1], HashMap::new()),
+    // `since` is declared with `.property(..)`, so NOT NULL: every edge needs it.
+    EdgeData::new(vids[0], vids[1], HashMap::from([("since".into(), Value::from("2020-01-01"))])),
 ]).await?;
 
 let stats = writer.commit().await?;

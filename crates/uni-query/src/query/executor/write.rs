@@ -1213,6 +1213,21 @@ impl Executor {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
                 .await?
         };
+        // Relationships already written under the type cannot satisfy a NOT
+        // NULL property, so it is recorded nullable, as for a label.
+        let l0 = self
+            .writer
+            .as_ref()
+            .map(|w| w.committed_l0_context())
+            .unwrap_or_default();
+        let mut nullability = Vec::with_capacity(clause.properties.len());
+        for prop in &clause.properties {
+            nullability.push(
+                self.storage
+                    .new_property_nullability(&clause.name, &prop.name, prop.nullable, &l0)
+                    .await?,
+            );
+        }
         // Collected, not a lazy iterator: an iterator adapter's closure moved
         // into the `transact` future makes its type depend on a closure over
         // borrowed lifetimes, which fails the higher-ranked `Send` check where
@@ -1228,7 +1243,13 @@ impl Executor {
                 clause.dst_labels.clone(),
                 clause.description.clone(),
             )?;
-            for ((prop, dt), default_value) in clause.properties.iter().zip(&types).zip(&defaults) {
+            for (((prop, dt), default_value), relaxed) in clause
+                .properties
+                .iter()
+                .zip(&types)
+                .zip(&defaults)
+                .zip(&nullability)
+            {
                 // Every field is named (`consumed-inputs` rule); `data_type`
                 // and `default` were consumed above into `types` / `defaults`.
                 let uni_cypher::ast::PropertyDefinition {
@@ -1239,11 +1260,12 @@ impl Executor {
                     default: _,
                     description,
                 } = prop;
+                // Nullable as declared, or relaxed over existing relationships.
                 draft.add_property_with_desc(
                     &clause.name,
                     prop_name,
                     dt.clone(),
-                    *nullable,
+                    *nullable || *relaxed,
                     description.clone(),
                 )?;
                 if default_value.is_some() {
@@ -1292,23 +1314,11 @@ impl Executor {
             AlterAction::AddProperty(prop) => {
                 let dt = Self::parse_data_type(&prop.data_type)?;
                 // A NOT NULL property cannot be satisfied by rows that already
-                // exist -- they have no value for it. Record it as nullable and
-                // say so, rather than asserting a constraint the stored data
-                // violates. NOT NULL is enforced forward, at write time, either
-                // way. Mirrors `SchemaBuilder::apply`.
-                let rows = storage.existing_row_count(entity_name, l0).await?;
-                let effective_nullable = if prop.nullable || rows == 0 {
-                    prop.nullable
-                } else {
-                    tracing::warn!(
-                        entity = %entity_name,
-                        property = %prop.name,
-                        rows,
-                        "ALTER ... ADD PROPERTY declares NOT NULL on a populated entity; \
-                         recording it as nullable because existing rows have no value"
-                    );
-                    true
-                };
+                // exist -- they have no value for it. Recorded nullable, with a
+                // warning, by the rule every declaration surface shares.
+                let effective_nullable = storage
+                    .new_property_nullability(entity_name, &prop.name, prop.nullable, l0)
+                    .await?;
                 // Storage before catalog -- before the live catalog, not just
                 // before its save: a Lance column the catalog does not know
                 // about is invisible, while a catalog column Lance lacks is a
@@ -3779,6 +3789,16 @@ impl Executor {
                                         .await?;
                                     if let Value::Map(map) = val {
                                         rel_props.extend(map);
+                                    }
+                                }
+                                // MERGE ON CREATE SET: gap-fill what it supplies,
+                                // as for a node (RC4), so a NOT NULL edge
+                                // property set only there passes validation.
+                                if let Some(var_seed) =
+                                    seed_props.and_then(|seed| seed.get(&rel_var))
+                                {
+                                    for (k, v) in var_seed {
+                                        rel_props.entry(k.clone()).or_insert_with(|| v.clone());
                                     }
                                 }
                                 // Validate/coerce edge properties against the declared

@@ -3037,7 +3037,7 @@ impl Writer {
     /// # Arguments
     /// * `vids` - VIDs of vertices being inserted
     /// * `properties_batch` - Properties for each vertex
-    /// * `label` - Label for all vertices (assumes single label for now)
+    /// * `labels` - Labels every vertex carries; each one's constraints apply
     ///
     /// # Performance
     /// For N vertices with unique constraints:
@@ -3047,7 +3047,7 @@ impl Writer {
         &self,
         vids: &[Vid],
         properties_batch: &[Properties],
-        label: &str,
+        labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         if vids.len() != properties_batch.len() {
@@ -3057,6 +3057,33 @@ impl Writer {
         for properties in properties_batch {
             check_property_names(properties, &schema)?;
         }
+        // Every label's NOT NULL, UNIQUE, NODE KEY, EXISTS and CHECK, as the
+        // per-row path (`validate_vertex_constraints`) checks them; the
+        // global ext_id check runs once.
+        for (i, label) in labels.iter().enumerate() {
+            self.validate_vertex_batch_constraints_for_label(
+                vids,
+                properties_batch,
+                label,
+                i == 0,
+                tx_l0,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// One label's part of [`Self::validate_vertex_batch_constraints`];
+    /// `check_ext_id` adds the label-independent global ext_id check.
+    async fn validate_vertex_batch_constraints_for_label(
+        &self,
+        vids: &[Vid],
+        properties_batch: &[Properties],
+        label: &str,
+        check_ext_id: bool,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
 
         // 1. Validate NOT NULL constraints for each vertex
         if let Some(props_meta) = schema.properties.get(label) {
@@ -3139,6 +3166,7 @@ impl Writer {
         let flushed_extids = {
             let wanted: Vec<String> = properties_batch
                 .iter()
+                .filter(|_| check_ext_id)
                 .filter_map(|p| p.get("ext_id").and_then(|v| v.as_str()).map(str::to_string))
                 .collect();
             MainVertexDataset::find_by_ext_ids_counted(self.storage.backend(), &wanted, None, None)
@@ -3148,7 +3176,8 @@ impl Writer {
 
         for (idx, (_vid, properties)) in vids.iter().zip(properties_batch.iter()).enumerate() {
             // Check ext_id uniqueness
-            if let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str()) {
+            if check_ext_id && let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str())
+            {
                 if existing_extids.contains(ext_id) {
                     return Err(constraint_violation(format!(
                         "at index {}: ext_id '{}' already exists",
@@ -3756,7 +3785,8 @@ impl Writer {
 
     /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints):
     /// enforces every declared constraint on an edge type before the write.
-    /// `NodeKey` requires every key property present and non-null; `Unique`
+    /// A property the type declares `NOT NULL` must be present and non-null
+    /// (as `validate_vertex_constraints` requires of a label's). `NodeKey` requires every key property present and non-null; `Unique`
     /// skips enforcement when a key property is absent; `Exists` requires the
     /// property present and non-null; `Check` evaluates its expression with
     /// the evaluator vertices use. `properties` is the edge's full row.
@@ -3772,6 +3802,12 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
+        // A property the edge type declares NOT NULL, as for a label's.
+        if let Some(prop) = schema.missing_required_property(edge_type_name, properties) {
+            return Err(constraint_violation(format!(
+                "Property '{prop}' cannot be null for edge type '{edge_type_name}'"
+            )));
+        }
         for constraint in &schema.constraints {
             if !constraint.enabled {
                 continue;
@@ -4780,7 +4816,7 @@ impl Writer {
             let label = labels
                 .first()
                 .ok_or_else(|| anyhow!("No labels provided"))?;
-            self.validate_vertex_batch_constraints(&vids, &properties_batch, label, tx_l0)
+            self.validate_vertex_batch_constraints(&vids, &properties_batch, &labels, tx_l0)
                 .await?;
 
             // Batch prepare (CRDT merging if needed): every CRDT property any of

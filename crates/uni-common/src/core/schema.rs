@@ -1547,6 +1547,31 @@ impl Default for Schema {
 }
 
 impl Schema {
+    /// The first property `entity` declares `NOT NULL` that `props` lacks or
+    /// holds as null, in name order.
+    ///
+    /// `entity` is a label or an edge type; one the catalog does not declare
+    /// has no required property. Write paths call this on the row they are
+    /// about to store (after DDL `DEFAULT`s are applied) and refuse the write
+    /// when it names a property.
+    pub fn missing_required_property<'a>(
+        &'a self,
+        entity: &str,
+        props: &crate::Properties,
+    ) -> Option<&'a str> {
+        let declared = self.properties.get(entity)?;
+        let mut missing: Option<&'a str> = None;
+        for (name, meta) in declared {
+            if !meta.nullable
+                && props.get(name).is_none_or(crate::Value::is_null)
+                && missing.is_none_or(|m| name.as_str() < m)
+            {
+                missing = Some(name.as_str());
+            }
+        }
+        missing
+    }
+
     /// Fill `props` with the DDL `DEFAULT` of every active property one of
     /// `entities` (labels or edge types) declares and `props` does not name.
     ///
@@ -5866,5 +5891,59 @@ mod constraint_declaration_tests {
         assert!(supported_property("size(n.name) > 0").is_err());
         assert!(supported_property("n.a > n.b").is_err());
         assert!(supported_property("n.a > 1 OR n.a < 0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod missing_required_property_tests {
+    use super::*;
+    use crate::Value;
+
+    fn schema() -> Schema {
+        let mut schema = Schema::default();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_edge_type("KNOWS", vec!["P".into()], vec!["P".into()])
+            .unwrap();
+        draft
+            .add_property("KNOWS", "since", DataType::Int64, false)
+            .unwrap();
+        draft
+            .add_property("KNOWS", "a_req", DataType::Int64, false)
+            .unwrap();
+        draft
+            .add_property("KNOWS", "note", DataType::String, true)
+            .unwrap();
+        schema
+    }
+
+    #[test]
+    fn names_the_first_missing_or_null_not_null_property() {
+        let schema = schema();
+        let mut props = crate::Properties::new();
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("a_req")
+        );
+        props.insert("a_req".into(), Value::Int(1));
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("since")
+        );
+        props.insert("since".into(), Value::Null);
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("since")
+        );
+        props.insert("since".into(), Value::Int(2));
+        assert_eq!(schema.missing_required_property("KNOWS", &props), None);
+    }
+
+    #[test]
+    fn an_undeclared_entity_requires_nothing() {
+        assert_eq!(
+            schema().missing_required_property("OTHER", &crate::Properties::new()),
+            None
+        );
     }
 }

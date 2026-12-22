@@ -2098,6 +2098,8 @@ CREATE LABEL Author (
 
 A `DEFAULT` is stored when an insert does not name the property: Cypher `CREATE` and `MERGE`, bulk loads and `COPY FROM` alike, on labels and edge types. It is evaluated once, when the DDL runs, and must be a constant expression: literals, lists, maps, operators and functions of constants (`DEFAULT date('2020-01-01')`, `DEFAULT 3 + 4`). Variables, parameters, property reads, aggregates and functions without a fixed result (`rand()`, `timestamp()`, `datetime()`) are refused, as is a value the declared type cannot hold. An explicit `NULL` in a write is kept as NULL (a `NOT NULL` property then refuses it). Rows that exist before the default is declared are not backfilled: `ALTER LABEL ... ADD PROPERTY p T DEFAULT v` fills `p` for new rows only.
 
+`NOT NULL` means the same on an edge type as on a label: every write of a relationship (`CREATE`, `MERGE` and its `ON CREATE SET` / `ON MATCH SET`, `SET r.p = null`, `REMOVE r.p`, `SET r = {..}`, `COPY FROM`, bulk loads) that leaves the property missing or null is refused with a constraint error naming the property and the edge type. A `NOT NULL` property declared on a label or edge type that already holds rows is recorded nullable, with a warning, since those rows have no value for it.
+
 #### Parameterized container types
 
 Property types can be parameterized, including nested forms:

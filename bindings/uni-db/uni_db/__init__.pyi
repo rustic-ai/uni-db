@@ -1657,7 +1657,16 @@ class EdgeTypeBuilder:
 
     def property(
         self, name: str, data_type: str | DataType, *, description: str | None = None
-    ) -> EdgeTypeBuilder: ...
+    ) -> EdgeTypeBuilder:
+        """Declare a NOT NULL property of the edge type.
+
+        Every relationship of the type must carry a non-null value for it on
+        every write path, as for a label's NOT NULL property; a write that
+        leaves it missing or null raises ``UniConstraintError``. Declared on an
+        edge type that already holds relationships, it is recorded nullable
+        (with a warning). Use ``property_nullable`` for an optional property.
+        """
+        ...
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> EdgeTypeBuilder: ...
@@ -3247,7 +3256,16 @@ class AsyncEdgeTypeBuilder:
 
     def property(
         self, name: str, data_type: str | DataType, *, description: str | None = None
-    ) -> AsyncEdgeTypeBuilder: ...
+    ) -> AsyncEdgeTypeBuilder:
+        """Declare a NOT NULL property of the edge type.
+
+        Every relationship of the type must carry a non-null value for it on
+        every write path, as for a label's NOT NULL property; a write that
+        leaves it missing or null raises ``UniConstraintError``. Declared on an
+        edge type that already holds relationships, it is recorded nullable
+        (with a warning). Use ``property_nullable`` for an optional property.
+        """
+        ...
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> AsyncEdgeTypeBuilder: ...

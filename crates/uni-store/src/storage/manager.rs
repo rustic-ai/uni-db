@@ -2165,7 +2165,14 @@ impl StorageManager {
     ) -> anyhow::Result<usize> {
         let backend = self.head_backend();
         let mut total = l0.entity_count(entity);
-        for table in self.property_tables_for(entity) {
+        // An entity the catalog does not declare yet may be an edge type
+        // whose relationships were written schemaless: they are flushed into
+        // the type's delta tables (one direction is counted).
+        let mut tables = self.property_tables_for(entity);
+        if tables.is_empty() {
+            tables.push(table_names::delta_table_name(entity, "fwd"));
+        }
+        for table in tables {
             if backend.table_exists(&table).await? {
                 total += backend.count_rows(&table, None).await?;
             }

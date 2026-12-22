@@ -691,12 +691,23 @@ need to drop and recreate them.
 
 Three behaviours worth knowing:
 
-**A `NOT NULL` property on a populated label is recorded as nullable.** The
-builder's `property()` defaults to `NOT NULL`, but rows that already exist have
-no value for a property you are only now declaring, so the declaration is
-recorded as nullable and a warning is logged. `NOT NULL` is still enforced on
-every subsequent write. Use `property_nullable()` to say so explicitly and skip
-the warning.
+**A `NOT NULL` property on a populated label or edge type is recorded as
+nullable.** The builder's `property()` defaults to `NOT NULL`, but rows (or
+relationships) that already exist have no value for a property you are only now
+declaring, so the declaration is recorded as nullable and a warning is logged.
+This holds for every declaration surface: the builder, `ALTER ... ADD PROPERTY`,
+`load_schema`, and `CREATE EDGE TYPE` / `CREATE LABEL` (and their `uni.schema.*`
+procedures) over schemaless data. `NOT NULL` is still enforced on every
+subsequent write. Use `property_nullable()` to say so explicitly and skip the
+warning.
+
+**`NOT NULL` is enforced on edge types exactly as on labels.** A relationship
+written without a `NOT NULL` property of its type, or with it set to null, is
+refused (`UniError::Constraint`, Python `UniConstraintError`) on every write
+path: Cypher `CREATE`, `MERGE` (with `ON CREATE SET` / `ON MATCH SET`), `SET`,
+`REMOVE`, `COPY FROM`, `bulk_insert_edges`, the bulk writer, forks and promote.
+Because `property()` declares `NOT NULL`, declare an optional edge property with
+`property_nullable()`, or give it a `DEFAULT`.
 
 **Declaring a property that already has schemaless data keeps its values.**
 Properties you write without declaring are stored in an overflow blob (see

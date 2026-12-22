@@ -1114,7 +1114,8 @@ impl BulkWriter {
     /// [`Self::validate_vertex_batch_constraints`].
     ///
     /// These rows go straight to storage, so nothing downstream checks them:
-    /// EXISTS and NODE KEY need their properties present and non-null, CHECK
+    /// a property the type declares NOT NULL must be present and non-null
+    /// (as for a label's), EXISTS and NODE KEY need their properties present and non-null, CHECK
     /// is evaluated with the write path's evaluator, and a UNIQUE / NODE KEY
     /// key must not repeat within the batch, within this load, or against
     /// the database's committed edges (flushed or not).
@@ -1131,6 +1132,15 @@ impl BulkWriter {
         let violation =
             |message: String| -> anyhow::Error { UniError::Constraint { message }.into() };
         let schema = self.backend.schema.schema();
+        // A property the edge type declares NOT NULL, as for a label's.
+        for (idx, edge) in edges.iter().enumerate() {
+            if let Some(prop) = schema.missing_required_property(edge_type, &edge.properties) {
+                return Err(violation(format!(
+                    "NOT NULL constraint violation at row {idx}: property '{prop}' cannot be \
+                     null for edge type '{edge_type}'"
+                )));
+            }
+        }
         let mut pending_unique_records: Vec<(String, Vec<String>)> = Vec::new();
         for constraint in &schema.constraints {
             if !constraint.enabled {

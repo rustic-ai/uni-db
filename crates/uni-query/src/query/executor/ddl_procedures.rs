@@ -398,7 +398,7 @@ pub async fn create_edge_type(
     let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    let config = parse_label_config(config_val, "uni.schema.createEdgeType")?;
+    let mut config = parse_label_config(config_val, "uni.schema.createEdgeType")?;
 
     // Relationships written under the type schemaless keep their values,
     // which must fit the declared types; see `prepare_declaration`.
@@ -419,6 +419,15 @@ pub async fn create_edge_type(
         )
         .await?
     };
+
+    // Relationships already written under the type cannot satisfy a NOT NULL
+    // property, so it is recorded nullable, as for a label.
+    let l0 = writer.map(|w| w.committed_l0_context()).unwrap_or_default();
+    for (prop_name, prop_config) in config.properties.iter_mut() {
+        prop_config.nullable = storage
+            .new_property_nullability(name, prop_name, prop_config.nullable, &l0)
+            .await?;
+    }
 
     let widened = widened_pairs(name, &config.properties);
     let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {

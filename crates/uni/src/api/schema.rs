@@ -946,6 +946,14 @@ impl<'a> EdgeTypeBuilder<'a> {
         self
     }
 
+    /// Declares a `NOT NULL` property of the edge type.
+    ///
+    /// Every relationship of the type must carry a non-null value for it, on
+    /// every write path, as for a label's `NOT NULL` property; a write that
+    /// leaves it missing or null fails with `UniError::Constraint`. Declared on
+    /// an edge type that already holds relationships, it is recorded nullable
+    /// (with a warning), since those have no value. Use
+    /// [`Self::property_nullable`] for an optional property.
     pub fn property(mut self, name: &str, data_type: DataType) -> Self {
         push_add_property(
             &mut self.builder.pending,
@@ -958,6 +966,7 @@ impl<'a> EdgeTypeBuilder<'a> {
         self
     }
 
+    /// Declares an optional (nullable) property of the edge type.
     pub fn property_nullable(mut self, name: &str, data_type: DataType) -> Self {
         push_add_property(
             &mut self.builder.pending,
@@ -1682,6 +1691,43 @@ impl Uni {
                 .widen_for_checked_properties(entity, *kind, properties)
                 .await
                 .map_err(UniError::Internal)?;
+        }
+
+        // A NOT NULL property the file adds to a label or an edge type that
+        // already holds rows is recorded nullable, with a warning, as every
+        // other declaration surface records it; one the catalog already
+        // records nullable stays nullable, so loading a saved schema again is
+        // a no-op (as for `SchemaBuilder::apply`).
+        let mut schema = schema;
+        {
+            let l0 = self
+                .inner
+                .writer
+                .as_ref()
+                .map(|w| w.committed_l0_context())
+                .unwrap_or_default();
+            let current = self.inner.schema.schema();
+            for (entity, props) in schema.properties.iter_mut() {
+                let stored = current.properties.get(entity);
+                let gains = added.iter().any(|(e, _, _)| e == entity);
+                for (name, meta) in props.iter_mut() {
+                    if meta.nullable {
+                        continue;
+                    }
+                    match stored.and_then(|p| p.get(name)) {
+                        Some(recorded) => meta.nullable = recorded.nullable,
+                        None if gains => {
+                            meta.nullable = self
+                                .inner
+                                .storage
+                                .new_property_nullability(entity, name, false, &l0)
+                                .await
+                                .map_err(UniError::Internal)?;
+                        }
+                        None => {}
+                    }
+                }
+            }
         }
 
         // Constraints the file adds must be ones the catalog can record
