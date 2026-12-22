@@ -6296,8 +6296,61 @@ DROP INDEX idx_name
 ```cypher
 CREATE CONSTRAINT email_unique ON (p:Person) ASSERT p.email IS UNIQUE
 CREATE CONSTRAINT product_sku_key ON (p:Product) ASSERT p.sku IS KEY
-DROP CONSTRAINT constraint_name
+CREATE CONSTRAINT IF NOT EXISTS ON ()-[r:KNOWS]-() ASSERT EXISTS(r.since)
+DROP CONSTRAINT IF EXISTS constraint_name
 ```
+
+**Declaration.** Every surface that adds a constraint (Cypher `CREATE
+CONSTRAINT`, a `UNIQUE` property definition in `CREATE LABEL` / `CREATE EDGE
+TYPE` / `ALTER ... ADD PROPERTY`, `uni.schema.createLabel` /
+`createEdgeType` / `createConstraint`, `SchemaBuilder` `unique`,
+`Uni::load_schema`) does the same three steps:
+
+1. `Schema::name_new_constraint` validates and names it against the draft's
+   catalog: the target must be a declared, active label or edge type
+   (constraints on schemaless data were never enforced: the vertex path skips
+   undeclared labels and the uniqueness probe reads the label table); UNIQUE /
+   NODE KEY properties must be declared (the probe filters the typed column);
+   a CHECK must be in the evaluator's grammar
+   (`check_constraint::supported_property`). An unnamed constraint gets
+   `Constraint::derived_name` (`{target}_{props}_unique`, `_node_key`,
+   `{target}_{prop}_exists`, `_check`), or that name plus a stable FNV-1a
+   digest of the rule when a different rule holds it. The same rule already
+   recorded is `AlreadyRecorded` under `IF NOT EXISTS` (and for the builder,
+   the procedures and property definitions), an error otherwise.
+2. The DDL learns what its draft adds by a dry run (`dry_run_draft`, then
+   `Schema::constraints_added_in`) and calls
+   `Executor::prepare_constraint_declaration`: take the writer's declaration
+   lock, flush the targets' committed L0 (`flush_before_declaration`), and
+   check the existing rows through Cypher (`check_constraint_holds`):
+   `IS NULL` for EXISTS / NODE KEY members, a grouped `collect(id(n))` for
+   UNIQUE keys, the write path's evaluator for CHECK. A violation is
+   `UniError::Constraint` naming the constraint and a row. The flush matters
+   for enforcement afterwards: L0 rows written before the declaration carry no
+   key for it in `constraint_index` / `edge_constraint_index`, so the probe
+   could only see them once flushed.
+3. `SchemaManager::transact` publishes; the lock is released after it.
+
+A transaction open across the declaration validated its rows against the old
+schema. Its commit sees `validated_schema_version` stale, rebuilds the tx
+buffer's constraint keys (`rebuild_constraint_index`) and re-runs
+`validate_vertex_constraints` / `validate_edge_constraints` over every row it
+carries (`Writer::revalidate_constraints`), under `flush_lock`, before the WAL
+append.
+
+Constraint DDL on a forked session is refused up front
+(`refuse_constraint_ddl_on_fork`): the fork's merged catalog is never saved.
+
+**Enforcement.** `Writer::write_edge_row` (Cypher CREATE / MERGE / SET /
+REMOVE, COPY FROM, `bulk_insert_edges`, the promote sink, fork writers)
+resolves the edge type name from its id when the caller passed none and runs
+`validate_edge_constraints`, which enforces UNIQUE, NODE KEY, EXISTS and CHECK
+for edges as `validate_vertex_constraints_for_label` does for vertices; an
+unknown kind refuses the write. `BulkWriter::insert_edges` runs
+`validate_edge_batch_constraints` (in-batch, in-load and committed-horizon
+uniqueness, EXISTS, CHECK) when `validate_constraints` is on. Every
+constraint refusal is the typed `UniError::Constraint`; the query API
+recovers it from the engine message (`UniError::constraint_from_message`).
 
 ### SHOW Commands
 

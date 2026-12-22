@@ -1602,6 +1602,18 @@ class LabelBuilder:
         A malformed config raises instead of creating the index without it.
         """
         ...
+    def unique(self, properties: str | builtins.list[str]) -> LabelBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two vertices of the label may hold the same values for all of them (a vertex
+        missing one of them is not checked). Named ``{label}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing vertices of the label
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 
@@ -1614,6 +1626,18 @@ class EdgeTypeBuilder:
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> EdgeTypeBuilder: ...
+    def unique(self, properties: str | builtins.list[str]) -> EdgeTypeBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two edges of the type may hold the same values for all of them (a edge
+        missing one of them is not checked). Named ``{edge_type}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing edges of the type
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 
@@ -3071,6 +3095,18 @@ class AsyncLabelBuilder:
         A malformed config raises instead of creating the index without it.
         """
         ...
+    def unique(self, properties: str | builtins.list[str]) -> AsyncLabelBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two vertices of the label may hold the same values for all of them (a vertex
+        missing one of them is not checked). Named ``{label}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing vertices of the label
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> AsyncSchemaBuilder: ...
     async def apply(self) -> None: ...
 
@@ -3083,6 +3119,18 @@ class AsyncEdgeTypeBuilder:
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> AsyncEdgeTypeBuilder: ...
+    def unique(self, properties: str | builtins.list[str]) -> AsyncEdgeTypeBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two edges of the type may hold the same values for all of them (a edge
+        missing one of them is not checked). Named ``{edge_type}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing edges of the type
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> AsyncSchemaBuilder: ...
     async def apply(self) -> None: ...
 

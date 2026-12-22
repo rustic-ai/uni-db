@@ -339,13 +339,14 @@ impl<'a> LabelBuilder<'a> {
     pub fn property_nullable(self, name: &str, data_type: DataType) -> Self;
     pub fn vector(self, name: &str, dimensions: usize) -> Self;
     pub fn index(self, property: &str, index_type: IndexType) -> Self;
+    pub fn unique(self, properties: &[&str]) -> Self; // UNIQUE constraint `{label}_{props}_unique`, same draft; refused (UniError::Constraint) over existing duplicates
     pub fn done(self) -> SchemaBuilder<'a>;        // return to parent
     pub fn label(self, name: &str) -> LabelBuilder<'a>;   // chain next label
     pub fn edge_type(self, name: &str, from: &[&str], to: &[&str]) -> EdgeTypeBuilder<'a>;
     pub async fn apply(self) -> Result<()>;        // shortcut
 }
 
-// EdgeTypeBuilder: same as LabelBuilder minus .vector()/.index(), plus same chaining/apply
+// EdgeTypeBuilder: same as LabelBuilder minus .vector()/.index() (keeps .unique()), plus same chaining/apply
 ```
 
 ### DataType

@@ -1032,12 +1032,113 @@ pub enum ConstraintTarget {
     EdgeType(String),
 }
 
+impl ConstraintTarget {
+    /// The label or edge-type name the constraint applies to.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            ConstraintTarget::Label(n) | ConstraintTarget::EdgeType(n) => n,
+        }
+    }
+
+    /// `"label"` or `"edge type"`, for messages.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ConstraintTarget::Label(_) => "label",
+            ConstraintTarget::EdgeType(_) => "edge type",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Constraint {
     pub name: String,
     pub constraint_type: ConstraintType,
     pub target: ConstraintTarget,
     pub enabled: bool,
+}
+
+impl Constraint {
+    /// Whether `other` states the same rule: the same kind over the same
+    /// properties (or expression) of the same target. The name is not
+    /// compared.
+    #[must_use]
+    pub fn same_rule(&self, other: &Constraint) -> bool {
+        self.target == other.target && self.constraint_type == other.constraint_type
+    }
+
+    /// The name a constraint declared without one is given:
+    /// `{target}_{properties}_unique`, `_node_key`, `_exists`, or
+    /// `{target}_{property}_check`.
+    ///
+    /// `{label}_{prop}_unique` is the name `CREATE LABEL ... UNIQUE` has
+    /// always given, so the same constraint gets the same name whichever
+    /// surface declares it. Distinct rules can share a base name (two CHECK
+    /// constraints on one property, or names joined by `_`):
+    /// [`Schema::name_new_constraint`] then disambiguates.
+    #[must_use]
+    pub fn derived_name(target: &ConstraintTarget, constraint_type: &ConstraintType) -> String {
+        let t = target.name();
+        match constraint_type {
+            ConstraintType::Unique { properties } => {
+                format!("{t}_{}_unique", properties.join("_"))
+            }
+            ConstraintType::NodeKey { properties } => {
+                format!("{t}_{}_node_key", properties.join("_"))
+            }
+            ConstraintType::Exists { property } => format!("{t}_{property}_exists"),
+            ConstraintType::Check { expression } => {
+                match crate::core::check_constraint::supported_property(expression) {
+                    Ok(property) => format!("{t}_{property}_check"),
+                    Err(_) => format!("{t}_check"),
+                }
+            }
+        }
+    }
+
+    /// A stable 64-bit FNV-1a digest of the rule (target kind and name,
+    /// constraint kind and its properties or expression), in hex.
+    ///
+    /// Stable across builds and platforms, unlike `std`'s hasher, because a
+    /// derived name is persisted in the catalog.
+    fn rule_digest(&self) -> String {
+        let mut text = format!("{}\u{1f}{}\u{1f}", self.target.kind(), self.target.name());
+        match &self.constraint_type {
+            ConstraintType::Unique { properties } => {
+                text.push_str("unique\u{1f}");
+                text.push_str(&properties.join("\u{1f}"));
+            }
+            ConstraintType::NodeKey { properties } => {
+                text.push_str("node_key\u{1f}");
+                text.push_str(&properties.join("\u{1f}"));
+            }
+            ConstraintType::Exists { property } => {
+                text.push_str("exists\u{1f}");
+                text.push_str(property);
+            }
+            ConstraintType::Check { expression } => {
+                text.push_str("check\u{1f}");
+                text.push_str(expression);
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// What [`Schema::name_new_constraint`] decided for a declaration.
+#[derive(Clone, Debug)]
+pub enum ConstraintDeclaration {
+    /// The constraint to record, with its final name.
+    Add(Constraint),
+    /// The catalog already records it (`IF NOT EXISTS`, or the same unnamed
+    /// rule declared again): nothing to do.
+    AlreadyRecorded,
 }
 
 /// Bidirectional registry for dynamically-assigned schemaless edge type IDs.
@@ -1517,6 +1618,155 @@ impl Schema {
     /// Returns the edge type ID for a given type name.
     pub fn edge_type_id_by_name(&self, type_name: &str) -> Option<u32> {
         self.edge_types.get(type_name).map(|meta| meta.id)
+    }
+
+    /// The constraints `after` records that this catalog does not (compared
+    /// by name).
+    ///
+    /// A DDL learns which constraints its draft adds from a dry run
+    /// ([`dry_run_draft`]), so it can check them against existing rows before
+    /// the catalog changes.
+    #[must_use]
+    pub fn constraints_added_in(&self, after: &Schema) -> Vec<Constraint> {
+        after
+            .constraints
+            .iter()
+            .filter(|c| !self.constraints.iter().any(|b| b.name == c.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Decides what a constraint declaration records against this catalog:
+    /// validates it, names it, and reports a rule already recorded.
+    ///
+    /// Every surface that declares a constraint goes through this (Cypher
+    /// `CREATE CONSTRAINT` and `... UNIQUE` property definitions,
+    /// `uni.schema.*`, the schema builder), so the rules are one:
+    /// - the target must be a declared, active label or edge type: a
+    ///   constraint on anything else would never be enforced;
+    /// - a UNIQUE / NODE KEY needs at least one property and every one of
+    ///   them declared on the target (the uniqueness probe reads the typed
+    ///   column); an EXISTS needs a property; a CHECK expression must be in
+    ///   the grammar the write path enforces
+    ///   ([`crate::core::check_constraint::supported_property`]);
+    /// - with no `name`, the name is [`Constraint::derived_name`], or, when a
+    ///   different rule already holds that name, the name followed by a digest
+    ///   of the rule, so two different rules never share a name;
+    /// - the same rule recorded already (under any name) is
+    ///   [`ConstraintDeclaration::AlreadyRecorded`] when `if_not_exists`, and
+    ///   an error otherwise; a name another rule holds is
+    ///   `AlreadyRecorded` when `if_not_exists`, and an error otherwise.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Schema` naming the constraint, why it is refused and what
+    /// to do instead.
+    pub fn name_new_constraint(
+        &self,
+        name: Option<&str>,
+        target: ConstraintTarget,
+        constraint_type: ConstraintType,
+        if_not_exists: bool,
+    ) -> Result<ConstraintDeclaration> {
+        let display = name
+            .map(str::to_string)
+            .unwrap_or_else(|| Constraint::derived_name(&target, &constraint_type));
+        let refuse = |reason: String| -> anyhow::Error {
+            crate::UniError::Schema {
+                message: format!("cannot create constraint '{display}': {reason}"),
+            }
+            .into()
+        };
+        let target_name = target.name();
+        let active = |state: &SchemaElementState| matches!(state, SchemaElementState::Active);
+        let declared = match &target {
+            ConstraintTarget::Label(l) => self.labels.get(l).is_some_and(|m| active(&m.state)),
+            ConstraintTarget::EdgeType(t) => {
+                self.edge_types.get(t).is_some_and(|m| active(&m.state))
+            }
+        };
+        if !declared {
+            let how = match &target {
+                ConstraintTarget::Label(_) => format!("CREATE LABEL {target_name} (...)"),
+                ConstraintTarget::EdgeType(_) => {
+                    format!("CREATE EDGE TYPE {target_name} (...) FROM ... TO ...")
+                }
+            };
+            return Err(refuse(format!(
+                "{} '{target_name}' is not declared, and constraints are enforced only on \
+                 declared {}s; declare it first ({how}, or the schema builder)",
+                target.kind(),
+                target.kind()
+            )));
+        }
+        let declared_props = self.properties.get(target_name);
+        match &constraint_type {
+            ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                if properties.is_empty() {
+                    return Err(refuse("it names no property".to_string()));
+                }
+                if let Some(missing) = properties
+                    .iter()
+                    .find(|p| !declared_props.is_some_and(|d| d.contains_key(*p)))
+                {
+                    return Err(refuse(format!(
+                        "property '{missing}' is not declared on {} '{target_name}', and a \
+                         uniqueness constraint is enforced through the declared column; \
+                         declare the property first (ALTER ... ADD PROPERTY, or the schema \
+                         builder)",
+                        target.kind()
+                    )));
+                }
+            }
+            ConstraintType::Exists { property } => {
+                if property.is_empty() {
+                    return Err(refuse("it names no property".to_string()));
+                }
+            }
+            ConstraintType::Check { expression } => {
+                crate::core::check_constraint::supported_property(expression).map_err(refuse)?;
+            }
+        }
+        let mut candidate = Constraint {
+            name: display.clone(),
+            constraint_type,
+            target,
+            enabled: true,
+        };
+        if let Some(existing) = self.constraints.iter().find(|c| c.same_rule(&candidate)) {
+            if if_not_exists {
+                return Ok(ConstraintDeclaration::AlreadyRecorded);
+            }
+            return Err(refuse(format!(
+                "constraint '{}' already states the same rule; drop it first, or use \
+                 CREATE CONSTRAINT IF NOT EXISTS",
+                existing.name
+            )));
+        }
+        let taken = |n: &str| self.constraints.iter().any(|c| c.name == n);
+        if name.is_some() {
+            if taken(&display) {
+                if if_not_exists {
+                    return Ok(ConstraintDeclaration::AlreadyRecorded);
+                }
+                return Err(refuse(
+                    "another constraint has this name; choose another name, or drop that \
+                     constraint first"
+                        .to_string(),
+                ));
+            }
+            return Ok(ConstraintDeclaration::Add(candidate));
+        }
+        if taken(&candidate.name) {
+            candidate.name = format!("{}_{}", candidate.name, candidate.rule_digest());
+            if taken(&candidate.name) {
+                return Err(refuse(format!(
+                    "the derived name '{}' is taken; give the constraint a name",
+                    candidate.name
+                )));
+            }
+        }
+        Ok(ConstraintDeclaration::Add(candidate))
     }
 
     /// Returns the vector index configuration for a given label and property.
@@ -3109,6 +3359,25 @@ impl SchemaChangeSet {
 /// When `changes` adds a property.
 pub async fn no_widening(changes: SchemaChangeSet) -> Result<()> {
     changes.ensure_widened(std::iter::empty())
+}
+
+/// Runs `build` on a private copy of `base` and returns the copy, for a DDL
+/// that must know what its draft adds before it transacts.
+///
+/// `build` is the closure the DDL passes to [`SchemaManager::transact`],
+/// which already requires it repeatable and free of side effects. The DDL
+/// learns the constraints it adds (`Schema::constraints_added_in`) and
+/// checks them against existing rows before the catalog changes.
+///
+/// # Errors
+/// The error of `build`.
+pub fn dry_run_draft<R>(
+    base: &Schema,
+    build: impl FnOnce(&mut SchemaDraft<'_>) -> Result<R>,
+) -> Result<Schema> {
+    let mut scratch = base.clone();
+    build(&mut SchemaDraft::new(&mut scratch))?;
+    Ok(scratch)
 }
 
 impl<'a> SchemaDraft<'a> {
@@ -5387,5 +5656,145 @@ mod tests {
                 .id_by_name("DIRTY")
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod constraint_declaration_tests {
+    use super::*;
+
+    fn schema() -> Schema {
+        let mut schema = Schema::default();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("Person").unwrap();
+        draft
+            .add_property("Person", "email", DataType::String, true)
+            .unwrap();
+        draft
+            .add_edge_type("KNOWS", vec!["Person".into()], vec!["Person".into()])
+            .unwrap();
+        draft
+            .add_property("KNOWS", "since", DataType::Int64, true)
+            .unwrap();
+        schema
+    }
+
+    fn unique(props: &[&str]) -> ConstraintType {
+        ConstraintType::Unique {
+            properties: props.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
+
+    fn add(schema: &mut Schema, decision: ConstraintDeclaration) -> String {
+        match decision {
+            ConstraintDeclaration::Add(c) => {
+                let name = c.name.clone();
+                schema.constraints.push(c);
+                name
+            }
+            ConstraintDeclaration::AlreadyRecorded => panic!("expected Add"),
+        }
+    }
+
+    #[test]
+    fn unnamed_constraints_get_rule_derived_distinct_names() {
+        let mut s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        let d = s.name_new_constraint(None, person(), unique(&["email"]), false);
+        assert_eq!(add(&mut s, d.unwrap()), "Person_email_unique");
+        let check = |e: &str| ConstraintType::Check {
+            expression: e.into(),
+        };
+        let first = s.name_new_constraint(None, person(), check("n.email <> \"x\""), false);
+        assert_eq!(add(&mut s, first.unwrap()), "Person_email_check");
+        let second = s.name_new_constraint(None, person(), check("n.email <> \"y\""), false);
+        let second = add(&mut s, second.unwrap());
+        assert!(second.starts_with("Person_email_check_"), "{second}");
+        // Deterministic: the same rule on the same catalog gets the same name.
+        s.constraints.pop();
+        let again = s.name_new_constraint(None, person(), check("n.email <> \"y\""), false);
+        assert_eq!(add(&mut s, again.unwrap()), second);
+        let exists = s.name_new_constraint(
+            None,
+            ConstraintTarget::EdgeType("KNOWS".into()),
+            ConstraintType::Exists {
+                property: "since".into(),
+            },
+            false,
+        );
+        assert_eq!(add(&mut s, exists.unwrap()), "KNOWS_since_exists");
+    }
+
+    #[test]
+    fn same_rule_and_taken_names_follow_if_not_exists() {
+        let mut s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        let d = s.name_new_constraint(Some("c"), person(), unique(&["email"]), false);
+        add(&mut s, d.unwrap());
+        // Same rule, any name.
+        assert!(
+            s.name_new_constraint(None, person(), unique(&["email"]), false)
+                .is_err()
+        );
+        assert!(matches!(
+            s.name_new_constraint(Some("other"), person(), unique(&["email"]), true),
+            Ok(ConstraintDeclaration::AlreadyRecorded)
+        ));
+        // Name taken by another rule.
+        let exists = ConstraintType::Exists {
+            property: "email".into(),
+        };
+        assert!(
+            s.name_new_constraint(Some("c"), person(), exists.clone(), false)
+                .is_err()
+        );
+        assert!(matches!(
+            s.name_new_constraint(Some("c"), person(), exists, true),
+            Ok(ConstraintDeclaration::AlreadyRecorded)
+        ));
+    }
+
+    #[test]
+    fn unenforceable_declarations_are_refused() {
+        let s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        for (target, ctype) in [
+            (ConstraintTarget::Label("Ghost".into()), unique(&["email"])),
+            (person(), unique(&["undeclared"])),
+            (person(), unique(&[])),
+            (
+                person(),
+                ConstraintType::Check {
+                    expression: "n.email > 1 AND n.email < 3".into(),
+                },
+            ),
+            (
+                person(),
+                ConstraintType::Check {
+                    expression: "n.email > n.other".into(),
+                },
+            ),
+        ] {
+            let r = s.name_new_constraint(None, target.clone(), ctype.clone(), false);
+            let err = r.expect_err(&format!("{target:?} {ctype:?} was accepted"));
+            assert!(
+                matches!(
+                    err.downcast_ref::<crate::UniError>(),
+                    Some(crate::UniError::Schema { .. })
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_grammar_is_validated() {
+        use crate::core::check_constraint::supported_property;
+        assert_eq!(supported_property("n.age >= 18").unwrap(), "age");
+        assert_eq!(supported_property("(age<>\"x\")").unwrap(), "age");
+        assert_eq!(supported_property("r.ok = true").unwrap(), "ok");
+        assert!(supported_property("size(n.name) > 0").is_err());
+        assert!(supported_property("n.a > n.b").is_err());
+        assert!(supported_property("n.a > 1 OR n.a < 0").is_err());
     }
 }

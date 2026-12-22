@@ -806,6 +806,7 @@ impl Database {
             pending_edge_types: Vec::new(),
             pending_properties: Vec::new(),
             pending_indexes: Vec::new(),
+            pending_constraints: Vec::new(),
         }
     }
 

@@ -535,6 +535,7 @@ impl AsyncDatabase {
             pending_edge_types: Vec::new(),
             pending_properties: Vec::new(),
             pending_indexes: Vec::new(),
+            pending_constraints: Vec::new(),
         }
     }
 
@@ -4767,6 +4768,7 @@ pub struct AsyncSchemaBuilder {
     pending_edge_types: Vec<crate::core::PendingEdgeType>,
     pending_properties: Vec<crate::core::PendingProperty>,
     pending_indexes: Vec<uni_common::core::schema::IndexDefinition>,
+    pending_constraints: Vec<crate::core::PendingUnique>,
 }
 
 #[pymethods]
@@ -4811,6 +4813,7 @@ impl AsyncSchemaBuilder {
             parent_edge_types: self.pending_edge_types.clone(),
             parent_properties: self.pending_properties.clone(),
             parent_indexes: self.pending_indexes.clone(),
+            parent_constraints: self.pending_constraints.clone(),
             name: name.to_string(),
             description,
             properties: Vec::new(),
@@ -4833,6 +4836,7 @@ impl AsyncSchemaBuilder {
             parent_edge_types: self.pending_edge_types.clone(),
             parent_properties: self.pending_properties.clone(),
             parent_indexes: self.pending_indexes.clone(),
+            parent_constraints: self.pending_constraints.clone(),
             name: name.to_string(),
             description,
             from_labels,
@@ -4848,10 +4852,18 @@ impl AsyncSchemaBuilder {
         let edge_types = self.pending_edge_types.clone();
         let properties = self.pending_properties.clone();
         let indexes = self.pending_indexes.clone();
+        let constraints = self.pending_constraints.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            core::apply_schema_core(&inner, &labels, &edge_types, &properties, &indexes)
-                .await
-                .map_err(crate::exceptions::uni_error_to_pyerr)
+            core::apply_schema_core(
+                &inner,
+                &labels,
+                &edge_types,
+                &properties,
+                &indexes,
+                &constraints,
+            )
+            .await
+            .map_err(crate::exceptions::uni_error_to_pyerr)
         })
     }
 }
@@ -4865,6 +4877,7 @@ pub struct AsyncLabelBuilder {
     parent_edge_types: Vec<crate::core::PendingEdgeType>,
     parent_properties: Vec<crate::core::PendingProperty>,
     parent_indexes: Vec<uni_common::core::schema::IndexDefinition>,
+    parent_constraints: Vec<crate::core::PendingUnique>,
     name: String,
     description: Option<String>,
     properties: Vec<(
@@ -4913,6 +4926,25 @@ impl AsyncLabelBuilder {
                 .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?
         };
         slf.properties.push((name, dt, true, description));
+        Ok(slf)
+    }
+
+    /// Declare a UNIQUE constraint over one property or a list of properties.
+    ///
+    /// No two vertices of the label may hold the same values for all of
+    /// them. Recorded in the same schema change as the rest of the batch and
+    /// named `{label}_{properties}_unique`; applying it again is a no-op.
+    /// `apply()` raises `UniConstraintError` (recording nothing) when
+    /// existing vertices already break it, and `UniSchemaError` when a
+    /// property is not declared.
+    fn unique<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        properties: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let properties = crate::core::unique_properties(properties)?;
+        let target = uni_common::core::schema::ConstraintTarget::Label(slf.name.clone());
+        slf.parent_constraints
+            .push(crate::core::PendingUnique { target, properties });
         Ok(slf)
     }
 
@@ -4970,6 +5002,7 @@ impl AsyncLabelBuilder {
             pending_edge_types: self.parent_edge_types.clone(),
             pending_properties: properties,
             pending_indexes: indexes,
+            pending_constraints: self.parent_constraints.clone(),
         })
     }
 
@@ -4988,6 +5021,7 @@ pub struct AsyncEdgeTypeBuilder {
     parent_edge_types: Vec<crate::core::PendingEdgeType>,
     parent_properties: Vec<crate::core::PendingProperty>,
     parent_indexes: Vec<uni_common::core::schema::IndexDefinition>,
+    parent_constraints: Vec<crate::core::PendingUnique>,
     name: String,
     description: Option<String>,
     from_labels: Vec<String>,
@@ -5040,6 +5074,25 @@ impl AsyncEdgeTypeBuilder {
         Ok(slf)
     }
 
+    /// Declare a UNIQUE constraint over one property or a list of properties.
+    ///
+    /// No two edges of the type may hold the same values for all of them.
+    /// Recorded in the same schema change as the rest of the batch and named
+    /// `{edge_type}_{properties}_unique`; applying it again is a no-op.
+    /// `apply()` raises `UniConstraintError` (recording nothing) when
+    /// existing edges already break it, and `UniSchemaError` when a property
+    /// is not declared.
+    fn unique<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        properties: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let properties = crate::core::unique_properties(properties)?;
+        let target = uni_common::core::schema::ConstraintTarget::EdgeType(slf.name.clone());
+        slf.parent_constraints
+            .push(crate::core::PendingUnique { target, properties });
+        Ok(slf)
+    }
+
     /// Finish this edge type and return to AsyncSchemaBuilder.
     fn done(&self) -> PyResult<AsyncSchemaBuilder> {
         let mut edge_types = self.parent_edge_types.clone();
@@ -5067,6 +5120,7 @@ impl AsyncEdgeTypeBuilder {
             pending_edge_types: edge_types,
             pending_properties: properties,
             pending_indexes: self.parent_indexes.clone(),
+            pending_constraints: self.parent_constraints.clone(),
         })
     }
 

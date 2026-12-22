@@ -631,6 +631,10 @@ pub const WRITE_STALLED_TAG: &str = "WriteStalled: ";
 /// [`UniError::edge_endpoint_from_message`]).
 pub const EDGE_ENDPOINT_TAG: &str = "EdgeEndpointViolation: ";
 
+/// Prefix of [`UniError::Constraint`]'s display text, which
+/// [`UniError::constraint_from_message`] looks for.
+pub const CONSTRAINT_VIOLATION_TAG: &str = "Constraint violation: ";
+
 /// Display prefix of [`UniError::EdgeIdentityChange`] (see
 /// [`UniError::edge_identity_from_message`]).
 pub const EDGE_IDENTITY_TAG: &str = "EdgeIdentityChange: ";
@@ -815,6 +819,33 @@ impl UniError {
             .next()?
             .ok()?;
         Some(Self::SnapshotNotFound { snapshot_id })
+    }
+
+    /// Recovers [`Self::Constraint`] from its display text
+    /// (`Constraint violation: <message>`), wherever it sits in `msg`.
+    ///
+    /// The query layer carries an engine error to the API as text, so a
+    /// constraint violation the writer raised typed comes back typed here,
+    /// as [`Self::edge_endpoint_from_message`] does for its variant.
+    ///
+    /// # Examples
+    /// ```
+    /// use uni_common::UniError;
+    ///
+    /// let err = UniError::Constraint { message: "edge 3 lacks 'since'".into() };
+    /// let back = UniError::constraint_from_message(&format!("CREATE failed: {err}"));
+    /// assert!(matches!(
+    ///     back,
+    ///     Some(UniError::Constraint { message }) if message == "edge 3 lacks 'since'"
+    /// ));
+    /// assert!(UniError::constraint_from_message("unrelated").is_none());
+    /// ```
+    #[must_use]
+    pub fn constraint_from_message(msg: &str) -> Option<Self> {
+        let tail = &msg[msg.find(CONSTRAINT_VIOLATION_TAG)? + CONSTRAINT_VIOLATION_TAG.len()..];
+        Some(Self::Constraint {
+            message: tail.to_string(),
+        })
     }
 
     /// Recovers [`Self::EdgeEndpointViolation`] from its display text,

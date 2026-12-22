@@ -5,9 +5,9 @@ use crate::api::Uni;
 use std::collections::HashMap;
 use std::path::Path;
 use uni_common::core::schema::{
-    AnalyzerConfig, DataType, DistanceMetric, EmbeddingConfig, FullTextIndexConfig,
-    IndexDefinition, ScalarIndexConfig, ScalarIndexType, TokenizerConfig, VectorIndexConfig,
-    VectorIndexType,
+    AnalyzerConfig, ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType,
+    DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, ScalarIndexConfig,
+    ScalarIndexType, TokenizerConfig, VectorIndexConfig, VectorIndexType,
 };
 use uni_common::{Result, UniError};
 use uni_store::storage::declared_values::DeclaredEntity;
@@ -58,6 +58,15 @@ pub enum SchemaChange {
         from_labels: Vec<String>,
         to_labels: Vec<String>,
         description: Option<String>,
+    },
+    /// A UNIQUE constraint over `properties` of a label or an edge type,
+    /// named `{target}_{properties}_unique` (the name Cypher
+    /// `CREATE LABEL ... UNIQUE` gives). Applied after every other change of
+    /// the batch, so it may name properties declared in the same batch; an
+    /// equivalent constraint already recorded makes it a no-op.
+    AddUniqueConstraint {
+        target: ConstraintTarget,
+        properties: Vec<String>,
     },
 }
 
@@ -258,7 +267,7 @@ impl<'a> SchemaBuilder<'a> {
                 .map(|(entity, _)| entity.clone())
                 .collect()
         };
-        let declaration_lock = match self.db.inner.writer.as_ref() {
+        let mut declaration_lock = match self.db.inner.writer.as_ref() {
             Some(writer) if !gaining.is_empty() => {
                 let held = writer
                     .declaration_lock()
@@ -296,6 +305,27 @@ impl<'a> SchemaBuilder<'a> {
                 .inner
                 .storage
                 .check_declared_values(entity, kind_of(entity), properties)
+                .await
+                .map_err(crate::api::storage_error)?;
+        }
+
+        // The constraints this batch adds are checked against the rows their
+        // targets already hold before anything is recorded or marked. The
+        // dry run learns which they are; nullability does not affect them.
+        let added_constraints = {
+            let base = manager.schema();
+            let undecided = vec![None; self.pending.len()];
+            let scratch = uni_common::core::schema::dry_run_draft(&base, |draft| {
+                build_draft(draft, &self.pending, &undecided)
+            })
+            .map_err(schema_error)?;
+            base.constraints_added_in(&scratch)
+        };
+        if !added_constraints.is_empty() {
+            self.db
+                .inner
+                .background_executor()
+                .prepare_constraint_declaration(&mut declaration_lock, &added_constraints)
                 .await
                 .map_err(crate::api::storage_error)?;
         }
@@ -382,12 +412,7 @@ impl<'a> SchemaBuilder<'a> {
                 |changes| async move { changes.ensure_widened(widened) },
             )
             .await
-            .map_err(|e| match e.downcast::<UniError>() {
-                Ok(uni) => uni,
-                Err(e) => UniError::Schema {
-                    message: e.to_string(),
-                },
-            })?;
+            .map_err(schema_error)?;
 
         // The catalog holds the declaration: commits from here re-validate
         // against it. Released before the backfill, whose flush barrier takes
@@ -443,6 +468,17 @@ impl<'a> SchemaBuilder<'a> {
     }
 }
 
+/// A DDL error as a `UniError`: a typed error keeps its variant, anything
+/// else is a schema error.
+fn schema_error(e: anyhow::Error) -> UniError {
+    match e.downcast::<UniError>() {
+        Ok(uni) => uni,
+        Err(e) => UniError::Schema {
+            message: e.to_string(),
+        },
+    }
+}
+
 /// Applies `pending` to `draft`, in order, for [`SchemaBuilder::apply`].
 ///
 /// `new_nullability[i]` is the nullability decided for `pending[i]` when it
@@ -462,6 +498,8 @@ fn build_draft(
     let mut indexes_to_build = Vec::new();
     for (change, decided) in pending.iter().zip(new_nullability) {
         match change {
+            // After every other change: see below.
+            SchemaChange::AddUniqueConstraint { .. } => {}
             SchemaChange::AddLabel { name, description } => {
                 match draft.add_label_with_desc(name, description.clone()) {
                     Ok(_) => {}
@@ -629,6 +667,23 @@ fn build_draft(
             }
         }
     }
+    // Constraints last, so a constraint may name a label, an edge type or a
+    // property this batch declares, wherever in the batch it was staged.
+    for change in pending {
+        if let SchemaChange::AddUniqueConstraint { target, properties } = change {
+            let decision = draft.schema().name_new_constraint(
+                None,
+                target.clone(),
+                ConstraintType::Unique {
+                    properties: properties.clone(),
+                },
+                true,
+            )?;
+            if let ConstraintDeclaration::Add(constraint) = decision {
+                draft.add_constraint(constraint).map_err(schema_err)?;
+            }
+        }
+    }
     Ok(indexes_to_build)
 }
 
@@ -691,6 +746,29 @@ impl<'a> LabelBuilder<'a> {
 
     pub fn vector(self, name: &str, dimensions: usize) -> Self {
         self.property(name, DataType::Vector { dimensions })
+    }
+
+    /// Declare a UNIQUE constraint over `properties` of this label.
+    ///
+    /// No two vertices of the label may hold the same values for all of
+    /// `properties` (a vertex missing one of them is not checked). The
+    /// constraint is named `{label}_{properties}_unique` and recorded in the
+    /// same catalog change as the rest of the batch; the properties must be
+    /// declared, in this batch or before. Applying it again is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// `apply` fails with `UniError::Constraint`, recording nothing, when
+    /// vertices of the label already break the constraint, and with
+    /// `UniError::Schema` when a property is not declared.
+    pub fn unique(mut self, properties: &[&str]) -> Self {
+        self.builder
+            .pending
+            .push(SchemaChange::AddUniqueConstraint {
+                target: ConstraintTarget::Label(self.name.clone()),
+                properties: properties.iter().map(|p| (*p).to_string()).collect(),
+            });
+        self
     }
 
     pub fn index(mut self, property: &str, index_type: IndexType) -> Self {
@@ -844,6 +922,29 @@ impl<'a> EdgeTypeBuilder<'a> {
             false,
             Some(desc.to_string()),
         );
+        self
+    }
+
+    /// Declare a UNIQUE constraint over `properties` of this edge type.
+    ///
+    /// No two edges of the type may hold the same values for all of
+    /// `properties` (an edge missing one of them is not checked). The
+    /// constraint is named `{edge_type}_{properties}_unique` and recorded in
+    /// the same catalog change as the rest of the batch; the properties must
+    /// be declared, in this batch or before. Applying it again is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// `apply` fails with `UniError::Constraint`, recording nothing, when
+    /// edges of the type already break the constraint, and with
+    /// `UniError::Schema` when a property is not declared.
+    pub fn unique(mut self, properties: &[&str]) -> Self {
+        self.builder
+            .pending
+            .push(SchemaChange::AddUniqueConstraint {
+                target: ConstraintTarget::EdgeType(self.name.clone()),
+                properties: properties.iter().map(|p| (*p).to_string()).collect(),
+            });
         self
     }
 
@@ -1449,7 +1550,7 @@ impl Uni {
                 })
                 .collect()
         };
-        let declaration_lock = match self.inner.writer.as_ref() {
+        let mut declaration_lock = match self.inner.writer.as_ref() {
             Some(writer) if !added.is_empty() => {
                 let held = writer
                     .declaration_lock()
@@ -1477,6 +1578,36 @@ impl Uni {
                 .widen_for_checked_properties(entity, *kind, properties)
                 .await
                 .map_err(UniError::Internal)?;
+        }
+
+        // Constraints the file adds must be ones the catalog can record
+        // (`Schema::name_new_constraint`, judged against the loaded schema
+        // without them), and must hold for the rows their targets already
+        // hold, before anything is recorded or marked.
+        let added_constraints = self.inner.schema.schema().constraints_added_in(&schema);
+        if !added_constraints.is_empty() {
+            let mut without = schema.clone();
+            without
+                .constraints
+                .retain(|c| !added_constraints.iter().any(|a| a.name == c.name));
+            for constraint in &added_constraints {
+                let decision = without
+                    .name_new_constraint(
+                        Some(&constraint.name),
+                        constraint.target.clone(),
+                        constraint.constraint_type.clone(),
+                        false,
+                    )
+                    .map_err(schema_error)?;
+                if let ConstraintDeclaration::Add(c) = decision {
+                    without.constraints.push(c);
+                }
+            }
+            self.inner
+                .background_executor()
+                .prepare_constraint_declaration(&mut declaration_lock, &added_constraints)
+                .await
+                .map_err(crate::api::storage_error)?;
         }
 
         for label in &new_labels {

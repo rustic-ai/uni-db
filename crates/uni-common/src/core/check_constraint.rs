@@ -51,11 +51,12 @@
 //! and no user could have guessed it from the syntax.
 //!
 //! Anything genuinely more complex — a conjunction, a function call, a
-//! right-hand side naming a second property — is still *allowed* with a
-//! warning rather than rejected, so that an expression this evaluator cannot
-//! parse never silently blocks a legitimate write. That behaviour is
-//! deliberate and documented for users in `website/docs/guides/`. A missing
-//! property also passes; absence is `NOT NULL`'s concern, not `CHECK`'s.
+//! right-hand side naming a second property — is refused when the constraint
+//! is declared ([`supported_property`]), so it is never recorded and then
+//! left unenforced. A catalog written before that check may still hold one:
+//! [`evaluate`] lets such a write through with a warning rather than fail
+//! every write on it. A missing property passes; absence is `NOT NULL`'s
+//! concern, not `CHECK`'s.
 
 use std::cmp::Ordering;
 
@@ -66,7 +67,9 @@ use crate::{Properties, Value};
 /// Evaluate a `CHECK` constraint expression against a property bag.
 ///
 /// Returns `Ok(true)` when the constraint holds, is inapplicable (missing
-/// property), or is outside the supported grammar.
+/// property), or is outside the supported grammar. A declaration outside the
+/// grammar is refused ([`supported_property`]), so the last case arises only
+/// for a constraint a catalog recorded before declarations were checked.
 ///
 /// # Errors
 ///
@@ -121,6 +124,61 @@ pub fn evaluate(expression: &str, properties: &Properties) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+/// Checks that `expression` is in the grammar [`evaluate`] enforces and
+/// returns the property it constrains.
+///
+/// A declaration calls this before recording a `CHECK` constraint, so an
+/// expression the evaluator would pass unexamined is refused instead of
+/// recorded and never enforced. The grammar is one comparison: a property
+/// (`prop` or `var.prop`), an operator (`=`, `==`, `!=`, `<>`, `<`, `<=`,
+/// `>`, `>=`), and a literal without spaces (an integer, a float, `true`,
+/// `false`, or a quoted string).
+///
+/// # Errors
+///
+/// A description of what the expression contains that the grammar does not,
+/// and what the grammar accepts.
+pub fn supported_property(expression: &str) -> std::result::Result<String, String> {
+    const GRAMMAR: &str = "a CHECK constraint is one comparison of a property with a literal, \
+        such as `n.age >= 18` or `r.kind = 'friend'` (operators = <> != < <= > >=; \
+        a string literal without spaces)";
+    let Some((prop_part, _op, val_str)) = split_comparison(expression) else {
+        return Err(format!(
+            "'{expression}' is not a single comparison of two operands without spaces; {GRAMMAR}"
+        ));
+    };
+    let prop_name = match prop_part.find('.') {
+        Some(idx) => &prop_part[idx + 1..],
+        None => prop_part,
+    };
+    let is_identifier = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let qualifier_ok = prop_part
+        .find('.')
+        .is_none_or(|idx| is_identifier(&prop_part[..idx]));
+    if !qualifier_ok || !is_identifier(prop_name) {
+        return Err(format!(
+            "the left operand '{prop_part}' of '{expression}' is not a property; {GRAMMAR}"
+        ));
+    }
+    let quoted = val_str.len() >= 2
+        && ((val_str.starts_with('\'') && val_str.ends_with('\''))
+            || (val_str.starts_with('"') && val_str.ends_with('"')));
+    let literal = quoted
+        || val_str.parse::<i64>().is_ok()
+        || val_str.parse::<f64>().is_ok()
+        || val_str.parse::<bool>().is_ok();
+    if !literal {
+        return Err(format!(
+            "the right operand '{val_str}' of '{expression}' is not a literal; {GRAMMAR}"
+        ));
+    }
+    Ok(prop_name.to_string())
 }
 
 /// Comparison operators, longest first so `>=` is not read as `>` and `<>`
@@ -360,11 +418,13 @@ mod tests {
         assert!(evaluate("t<-1", &neg).unwrap(), "t=-5 is less than -1");
     }
 
-    /// Tokenising by operator must NOT convert the documented permissive path
-    /// into a hard error. `age >= 18 AND age < 100` would otherwise split into
-    /// `age`, `>=`, `18 AND age < 100`, and comparing an Int against that as a
-    /// string returns `Err` — failing every write on a constraint that used to
-    /// be allowed. It has to stay `Ok(true)`.
+    /// Tokenising by operator must NOT convert the permissive path into a hard
+    /// error. `age >= 18 AND age < 100` would otherwise split into `age`,
+    /// `>=`, `18 AND age < 100`, and comparing an Int against that as a string
+    /// returns `Err` — failing every write on a constraint that used to be
+    /// allowed. It has to stay `Ok(true)` for a catalog that recorded such a
+    /// constraint before declarations were checked; a new declaration of it
+    /// is refused by [`supported_property`].
     #[test]
     fn a_compound_expression_still_takes_the_documented_permissive_path() {
         let mut p = Properties::new();
@@ -376,6 +436,10 @@ mod tests {
             "age >= 18 OR age = 0",
             "length(name) > 0",
         ] {
+            assert!(
+                supported_property(expr).is_err(),
+                "`{expr}` must be refused at declaration"
+            );
             let got = evaluate(expr, &p);
             assert!(
                 matches!(got, Ok(true)),

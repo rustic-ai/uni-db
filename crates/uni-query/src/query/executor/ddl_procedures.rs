@@ -8,14 +8,16 @@ use uni_common::Value;
 use uni_common::{
     UniError,
     core::schema::{
-        Constraint, ConstraintTarget, ConstraintType, DataType, EmbeddingConfig, IndexDefinition,
-        ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft, VectorIndexConfig, no_widening,
-        validate_identifier,
+        ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType, EmbeddingConfig,
+        IndexDefinition, ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft,
+        VectorIndexConfig, dry_run_draft, no_widening, validate_identifier,
     },
 };
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::StorageManager;
 use uni_store::storage::declared_values::DeclaredEntity;
+
+use super::core::Executor;
 
 #[derive(Deserialize)]
 struct LabelConfig {
@@ -189,11 +191,12 @@ async fn prepare_declaration(
 /// indexes are built (#304). `writer` supplies the flush barrier that copy
 /// needs; see `Writer::backfill_declared_label`.
 pub async fn create_label(
-    storage: &StorageManager,
+    exec: &Executor,
     writer: Option<&Writer>,
     name: &str,
     config_val: &Value,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
     validate_identifier(name)?;
 
     if storage.schema_manager().schema().labels.contains_key(name) {
@@ -217,7 +220,7 @@ pub async fn create_label(
     // Existing schemaless values must fit the declared types, or the backfill
     // would store them as NULL; refused before anything changes. See
     // `StorageManager::check_declared_values`.
-    let declaration_lock = prepare_declaration(
+    let mut declaration_lock = prepare_declaration(
         storage,
         writer,
         name,
@@ -225,9 +228,6 @@ pub async fn create_label(
         &config.properties,
     )
     .await?;
-
-    // The marker precedes the live catalog; see `mark_label_backfill_pending`.
-    storage.mark_label_backfill_pending(name).await?;
 
     // Label, properties and constraints are built on a draft and published
     // together, after every one of them (and every index definition, checked
@@ -237,32 +237,42 @@ pub async fn create_label(
     // them.
     let description = config.description.clone();
     let widened = widened_pairs(name, &config.properties);
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        draft.add_label_with_desc(name, description.clone())?;
+        add_properties(draft, name, &config.properties)?;
+        for c in &config.constraints {
+            declare_constraint(draft, name, c, true)?;
+        }
+        let mut scratch = draft.schema().clone();
+        let mut check = SchemaDraft::new(&mut scratch);
+        for idx in &config.indexes {
+            if idx.property.is_none() {
+                return Err(UniError::InvalidArgument {
+                    arg: "indexes".into(),
+                    message: "Property name required for index definition".into(),
+                }
+                .into());
+            }
+            let def = index_definition(check.schema(), name, idx)?;
+            check.add_index(def)?;
+        }
+        Ok(())
+    };
+    // The constraints are checked against the rows the label already holds
+    // (created schemaless) before anything is recorded.
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    exec.prepare_constraint_declaration(&mut declaration_lock, &added)
+        .await?;
+
+    // The marker precedes the live catalog; see `mark_label_backfill_pending`.
+    storage.mark_label_backfill_pending(name).await?;
+
     storage
         .schema_manager()
-        .transact(
-            |draft| {
-                draft.add_label_with_desc(name, description.clone())?;
-                add_properties(draft, name, &config.properties)?;
-                for c in &config.constraints {
-                    draft.add_constraint(constraint_definition(name, c, true)?)?;
-                }
-                let mut scratch = draft.schema().clone();
-                let mut check = SchemaDraft::new(&mut scratch);
-                for idx in &config.indexes {
-                    if idx.property.is_none() {
-                        return Err(UniError::InvalidArgument {
-                            arg: "indexes".into(),
-                            message: "Property name required for index definition".into(),
-                        }
-                        .into());
-                    }
-                    let def = index_definition(check.schema(), name, idx)?;
-                    check.add_index(def)?;
-                }
-                Ok(())
-            },
-            |changes| async move { changes.ensure_widened(widened) },
-        )
+        .transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
         .await?;
 
     // Commits from here re-validate against the declaration.
@@ -283,20 +293,21 @@ pub async fn create_label(
 }
 
 pub async fn create_edge_type(
-    storage: &StorageManager,
+    exec: &Executor,
     writer: Option<&Writer>,
     name: &str,
     src_labels: Vec<String>,
     dst_labels: Vec<String>,
     config_val: &Value,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
     validate_identifier(name)?;
 
     let config = parse_label_config(config_val)?;
 
     // Relationships written under the type schemaless keep their values,
     // which must fit the declared types; see `prepare_declaration`.
-    let declaration_lock = if storage
+    let mut declaration_lock = if storage
         .schema_manager()
         .schema()
         .edge_types
@@ -315,24 +326,30 @@ pub async fn create_edge_type(
     };
 
     let widened = widened_pairs(name, &config.properties);
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        draft.add_edge_type_with_desc(
+            name,
+            src_labels.clone(),
+            dst_labels.clone(),
+            config.description.clone(),
+        )?;
+        add_properties(draft, name, &config.properties)?;
+        for c in &config.constraints {
+            declare_constraint(draft, name, c, false)?;
+        }
+        Ok(())
+    };
+    // The constraints are checked against the relationships the type already
+    // holds (written schemaless) before anything is recorded.
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    exec.prepare_constraint_declaration(&mut declaration_lock, &added)
+        .await?;
     storage
         .schema_manager()
-        .transact(
-            |draft| {
-                draft.add_edge_type_with_desc(
-                    name,
-                    src_labels.clone(),
-                    dst_labels.clone(),
-                    config.description.clone(),
-                )?;
-                add_properties(draft, name, &config.properties)?;
-                for c in &config.constraints {
-                    draft.add_constraint(constraint_definition(name, c, false)?)?;
-                }
-                Ok(())
-            },
-            |changes| async move { changes.ensure_widened(widened) },
-        )
+        .transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
         .await?;
     drop(declaration_lock);
     Ok(true)
@@ -359,26 +376,66 @@ pub async fn create_index(
     Ok(true)
 }
 
+/// `uni.schema.createConstraint(target, type, properties)`.
+///
+/// `target` names a declared label or a declared edge type; a name declared
+/// as both is refused as ambiguous (use Cypher `CREATE CONSTRAINT ... ON
+/// (n:L)` or `ON ()-[r:T]-()`). The constraint is checked against the rows
+/// the target already holds before it is recorded.
+///
+/// # Errors
+/// An unknown or ambiguous target, an unsupported type, a constraint the
+/// catalog cannot record (`Schema::name_new_constraint`), or an existing row
+/// that violates it (`UniError::Constraint`).
 pub async fn create_constraint(
-    storage: &StorageManager,
-    label: &str,
+    exec: &Executor,
+    target_name: &str,
     constraint_type: &str,
     properties: Vec<String>,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
+    exec.refuse_constraint_ddl_on_fork()?;
     let config = ConstraintConfig {
         constraint_type: constraint_type.to_string(),
         properties,
         name: None,
     };
-    // Assume label target
-    let constraint = constraint_definition(label, &config, true)?;
+    let is_label = {
+        let schema = storage.schema_manager().schema();
+        match (
+            schema.labels.contains_key(target_name),
+            schema.edge_types.contains_key(target_name),
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => {
+                return Err(UniError::InvalidArgument {
+                    arg: "label".into(),
+                    message: format!(
+                        "'{target_name}' is declared both as a label and as an edge type; \
+                         use CREATE CONSTRAINT ... ON (n:{target_name}) or \
+                         ON ()-[r:{target_name}]-() to say which"
+                    ),
+                }
+                .into());
+            }
+            // Neither: refused by `name_new_constraint` with what to declare.
+            (false, false) => true,
+        }
+    };
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        declare_constraint(draft, target_name, &config, is_label)
+    };
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    let mut held = None;
+    exec.prepare_constraint_declaration(&mut held, &added)
+        .await?;
     storage
         .schema_manager()
-        .transact(
-            |draft| draft.add_constraint(constraint.clone()),
-            no_widening,
-        )
+        .transact(&mut build, no_widening)
         .await?;
+    drop(held);
     Ok(true)
 }
 
@@ -654,20 +711,19 @@ async fn build_index(storage: &StorageManager, label: &str, def: IndexDefinition
 }
 
 /// The constraint `config` describes on `target_name`.
-fn constraint_definition(
+/// Records the constraint `config` declares on `target_name` (a label when
+/// `is_label`, else an edge type), named and validated by
+/// `Schema::name_new_constraint`.
+///
+/// An unnamed constraint gets the name every surface gives it
+/// (`Constraint::derived_name`); re-declaring a rule the catalog records is a
+/// no-op.
+fn declare_constraint(
+    draft: &mut SchemaDraft<'_>,
     target_name: &str,
     config: &ConstraintConfig,
     is_label: bool,
-) -> Result<Constraint> {
-    let name = config.name.clone().unwrap_or_else(|| {
-        format!(
-            "{}_{}_{}",
-            target_name,
-            config.constraint_type.to_lowercase(),
-            config.properties.join("_")
-        )
-    });
-
+) -> Result<()> {
     let constraint_type = match config.constraint_type.to_uppercase().as_str() {
         "UNIQUE" => ConstraintType::Unique {
             properties: config.properties.clone(),
@@ -692,24 +748,30 @@ fn constraint_definition(
         _ => {
             return Err(UniError::InvalidArgument {
                 arg: "type".into(),
-                message: format!("Unsupported constraint type: {}", config.constraint_type),
+                message: format!(
+                    "Unsupported constraint type: {}; use UNIQUE, NODE_KEY or EXISTS (a CHECK \
+                     constraint is declared with Cypher CREATE CONSTRAINT)",
+                    config.constraint_type
+                ),
             }
             .into());
         }
     };
-
     let target = if is_label {
         ConstraintTarget::Label(target_name.to_string())
     } else {
         ConstraintTarget::EdgeType(target_name.to_string())
     };
-
-    Ok(Constraint {
-        name,
-        constraint_type,
+    let decision = draft.schema().name_new_constraint(
+        config.name.as_deref(),
         target,
-        enabled: true,
-    })
+        constraint_type,
+        true,
+    )?;
+    if let ConstraintDeclaration::Add(constraint) = decision {
+        draft.add_constraint(constraint)?;
+    }
+    Ok(())
 }
 
 fn parse_data_type(s: &str) -> Result<DataType> {

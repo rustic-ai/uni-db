@@ -717,6 +717,7 @@ Returned by `schema.label(name)`.
 | `.property_nullable(name, data_type)` | self | Add a nullable property |
 | `.vector(name, dimensions)` | self | Add a required (NOT NULL) vector property; use `.property_nullable(name, "vector:N")` for an optional one |
 | `.index(property, index_type)` | self | Add an index on a property |
+| `.unique(properties)` | self | Declare a UNIQUE constraint over a property name or a list of names, named `{label}_{properties}_unique`; `apply()` raises `UniConstraintError` and records nothing when existing vertices break it; applying it again is a no-op |
 | `.done()` | `SchemaBuilder` | Return to parent builder |
 | `.apply()` | `None` | Apply schema changes immediately |
 
@@ -780,6 +781,7 @@ Returned by `schema.edge_type(name, from_labels, to_labels)`.
 |--------|---------|-------------|
 | `.property(name, data_type)` | self | Add a required property |
 | `.property_nullable(name, data_type)` | self | Add a nullable property |
+| `.unique(properties)` | self | Declare a UNIQUE constraint over edge properties, named `{edge_type}_{properties}_unique`; checked against existing edges as for labels |
 | `.done()` | `SchemaBuilder` | Return to parent builder |
 | `.apply()` | `None` | Apply schema changes immediately |
 

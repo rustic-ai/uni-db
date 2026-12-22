@@ -671,6 +671,7 @@ db.schema()
 | `property_nullable(name, data_type)` | `Self` | Add a nullable property. |
 | `vector(name, dimensions)` | `Self` | Add a vector property (shorthand for `DataType::Vector`). |
 | `index(property, index_type)` | `Self` | Add an index on a property. |
+| `unique(&[properties])` | `Self` | Declare a UNIQUE constraint `{label}_{properties}_unique`, recorded with the rest of the batch; `apply` fails with `UniError::Constraint` and records nothing when existing vertices break it. Applying it again is a no-op. |
 | `done()` | `SchemaBuilder` | Return to the parent builder. |
 | `label(name)` | `LabelBuilder` | Chain to another label (calls `done()` first). |
 | `edge_type(name, from, to)` | `EdgeTypeBuilder` | Chain to an edge type. |
@@ -682,6 +683,7 @@ db.schema()
 |--------|---------|-------------|
 | `property(name, data_type)` | `Self` | Add a required property. |
 | `property_nullable(name, data_type)` | `Self` | Add a nullable property. |
+| `unique(&[properties])` | `Self` | Declare a UNIQUE constraint `{edge_type}_{properties}_unique`; checked against existing edges as for labels. |
 | `done()` | `SchemaBuilder` | Return to the parent builder. |
 | `label(name)` | `LabelBuilder` | Chain to a label. |
 | `edge_type(name, from, to)` | `EdgeTypeBuilder` | Chain to another edge type. |

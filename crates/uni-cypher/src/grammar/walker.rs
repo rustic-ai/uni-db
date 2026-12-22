@@ -2369,7 +2369,7 @@ fn build_create_constraint(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError
     inner.next(); // CREATE
     inner.next(); // CONSTRAINT
 
-    let _if_not_exists = consume_if_present(&mut inner, Rule::if_not_exists);
+    let if_not_exists = consume_if_present(&mut inner, Rule::if_not_exists);
 
     // Optional constraint name - check if next token is an identifier or ON
     let name = {
@@ -2405,6 +2405,7 @@ fn build_create_constraint(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError
         properties,
         expression,
         on_relationship,
+        if_not_exists,
     }))
 }
 

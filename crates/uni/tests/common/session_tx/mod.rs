@@ -1,3 +1,4 @@
+pub mod constraint_contract_test;
 pub mod constraint_enforcement_test;
 pub mod ddl_execution_test;
 pub mod ddl_test;

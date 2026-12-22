@@ -130,6 +130,8 @@ pub(crate) fn into_query_error(e: impl std::fmt::Display, cypher: &str) -> UniEr
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
         missing
+    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
+        violation
     } else {
         UniError::Query {
             message: msg,
@@ -186,6 +188,8 @@ fn into_execution_error(
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
         missing
+    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
+        violation
     } else {
         UniError::Query {
             message: msg,
@@ -250,6 +254,8 @@ fn into_stream_error(
         blocked
     } else if let Some(missing) = UniError::snapshot_not_found_from_message(&msg) {
         missing
+    } else if let Some(violation) = UniError::constraint_from_message(&msg) {
+        violation
     } else {
         UniError::Query {
             message: msg,

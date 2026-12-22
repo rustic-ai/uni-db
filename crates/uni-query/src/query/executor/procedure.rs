@@ -833,7 +833,7 @@ impl Executor {
                     .await?;
 
                 let success = super::ddl_procedures::create_label(
-                    &self.storage,
+                    self,
                     self.writer.as_deref(),
                     &name,
                     &config,
@@ -879,7 +879,7 @@ impl Executor {
                     .collect::<Result<Vec<_>>>()?;
 
                 let success = super::ddl_procedures::create_edge_type(
-                    &self.storage,
+                    self,
                     self.writer.as_deref(),
                     &name,
                     src_labels,
@@ -929,13 +929,9 @@ impl Executor {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let success = super::ddl_procedures::create_constraint(
-                    &self.storage,
-                    &label,
-                    &c_type,
-                    properties,
-                )
-                .await?;
+                let success =
+                    super::ddl_procedures::create_constraint(self, &label, &c_type, properties)
+                        .await?;
                 success_result(success)
             }
             // The four `drop*` procedures share one shape: evaluate the
@@ -975,7 +971,10 @@ impl Executor {
                     "uni.schema.dropIndex" => {
                         super::ddl_procedures::drop_index(&self.storage, &target).await?
                     }
-                    _ => super::ddl_procedures::drop_constraint(&self.storage, &target).await?,
+                    _ => {
+                        self.refuse_constraint_ddl_on_fork()?;
+                        super::ddl_procedures::drop_constraint(&self.storage, &target).await?
+                    }
                 };
                 success_result(success)
             }

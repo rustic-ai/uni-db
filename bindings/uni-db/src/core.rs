@@ -135,6 +135,36 @@ pub(crate) struct PendingEdgeType {
     pub description: Option<String>,
 }
 
+/// A UNIQUE constraint staged by `LabelBuilder.unique` /
+/// `EdgeTypeBuilder.unique`.
+#[derive(Clone)]
+pub(crate) struct PendingUnique {
+    pub target: uni_common::core::schema::ConstraintTarget,
+    pub properties: Vec<String>,
+}
+
+/// The property list a Python `unique(...)` call names: one name or a
+/// sequence of names, at least one.
+pub(crate) fn unique_properties(
+    properties: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> pyo3::PyResult<Vec<String>> {
+    use pyo3::types::PyAnyMethods;
+    let names: Vec<String> = match properties.extract::<String>() {
+        Ok(one) => vec![one],
+        Err(_) => properties.extract::<Vec<String>>().map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err(
+                "unique() takes a property name or a list of property names",
+            )
+        })?,
+    };
+    if names.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unique() needs at least one property name",
+        ));
+    }
+    Ok(names)
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingProperty {
     pub label_or_type: String,
@@ -202,6 +232,7 @@ pub(crate) async fn apply_schema_core(
     pending_edge_types: &[PendingEdgeType],
     pending_properties: &[PendingProperty],
     pending_indexes: &[IndexDefinition],
+    pending_constraints: &[PendingUnique],
 ) -> Result<(), UniError> {
     use ::uni_db::api::schema::SchemaChange;
 
@@ -235,6 +266,13 @@ pub(crate) async fn apply_schema_core(
 
     for idx in pending_indexes {
         changes.push(SchemaChange::AddIndex(idx.clone()));
+    }
+
+    for unique in pending_constraints {
+        changes.push(SchemaChange::AddUniqueConstraint {
+            target: unique.target.clone(),
+            properties: unique.properties.clone(),
+        });
     }
 
     db.schema().with_changes(changes).apply().await

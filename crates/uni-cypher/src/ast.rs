@@ -233,6 +233,11 @@ pub struct CreateConstraint {
     /// executor builds a `ConstraintTarget::EdgeType`.
     #[serde(default)]
     pub on_relationship: bool,
+    /// `CREATE CONSTRAINT IF NOT EXISTS`: a constraint with this name, or one
+    /// stating the same rule, makes the statement a no-op instead of an
+    /// error.
+    #[serde(default)]
+    pub if_not_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

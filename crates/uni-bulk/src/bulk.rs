@@ -843,12 +843,12 @@ impl BulkWriter {
                         ));
                     }
                     if !meta.nullable && props.get(prop_name).is_none_or(|v| v.is_null()) {
-                        return Err(anyhow!(
-                            "NOT NULL constraint violation at row {}: property '{}' cannot be null for label '{}'",
-                            idx,
-                            prop_name,
-                            label
-                        ));
+                        return Err(anyhow::Error::from(UniError::Constraint {
+                            message: format!(
+                                "NOT NULL constraint violation at row {}: property '{}' cannot be null for label '{}'",
+                                idx, prop_name, label
+                            ),
+                        }));
                     }
                 }
             }
@@ -879,12 +879,12 @@ impl BulkWriter {
                         for (idx, props) in vertices.iter().enumerate() {
                             for prop in unique_props {
                                 if props.get(prop).is_none_or(|v| v.is_null()) {
-                                    return Err(anyhow!(
-                                        "NODE KEY constraint '{}' violated at row {}: property '{}' must exist and be non-null",
-                                        constraint.name,
-                                        idx,
-                                        prop
-                                    ));
+                                    return Err(anyhow::Error::from(UniError::Constraint {
+                                        message: format!(
+                                            "NODE KEY constraint '{}' violated at row {}: property '{}' must exist and be non-null",
+                                            constraint.name, idx, prop
+                                        ),
+                                    }));
                                 }
                             }
                         }
@@ -897,12 +897,12 @@ impl BulkWriter {
                         if let Some(k) = key
                             && !seen_keys.insert(k.clone())
                         {
-                            return Err(anyhow!(
-                                "{} constraint violation at row {}: duplicate key '{}' in batch",
-                                kind,
-                                idx,
-                                k
-                            ));
+                            return Err(anyhow::Error::from(UniError::Constraint {
+                                message: format!(
+                                    "{} constraint violation at row {}: duplicate key '{}' in batch",
+                                    kind, idx, k
+                                ),
+                            }));
                         }
                     }
 
@@ -919,12 +919,12 @@ impl BulkWriter {
                                 .get(&set_key)
                                 .is_some_and(|seen| seen.contains(&k))
                             {
-                                return Err(anyhow!(
-                                    "{} constraint violation at row {}: key '{}' conflicts with an already-loaded vertex",
-                                    kind,
-                                    idx,
-                                    k
-                                ));
+                                return Err(anyhow::Error::from(UniError::Constraint {
+                                    message: format!(
+                                        "{} constraint violation at row {}: key '{}' conflicts with an already-loaded vertex",
+                                        kind, idx, k
+                                    ),
+                                }));
                             }
 
                             // Also consult the main Writer's full write horizon
@@ -939,12 +939,12 @@ impl BulkWriter {
                                 .unique_key_exists_full_horizon(label, unique_props, props)
                                 .await?
                             {
-                                return Err(anyhow!(
-                                    "{} constraint violation at row {}: key '{}' conflicts with a committed row",
-                                    kind,
-                                    idx,
-                                    k
-                                ));
+                                return Err(anyhow::Error::from(UniError::Constraint {
+                                    message: format!(
+                                        "{} constraint violation at row {}: key '{}' conflicts with a committed row",
+                                        kind, idx, k
+                                    ),
+                                }));
                             }
                             batch_keys.push(k);
                         }
@@ -954,23 +954,24 @@ impl BulkWriter {
                 uni_common::core::schema::ConstraintType::Exists { property } => {
                     for (idx, props) in vertices.iter().enumerate() {
                         if props.get(property).is_none_or(|v| v.is_null()) {
-                            return Err(anyhow!(
-                                "EXISTS constraint violation at row {}: property '{}' must exist",
-                                idx,
-                                property
-                            ));
+                            return Err(anyhow::Error::from(UniError::Constraint {
+                                message: format!(
+                                    "EXISTS constraint violation at row {}: property '{}' must exist",
+                                    idx, property
+                                ),
+                            }));
                         }
                     }
                 }
                 uni_common::core::schema::ConstraintType::Check { expression } => {
                     for (idx, props) in vertices.iter().enumerate() {
                         if !uni_common::core::check_constraint::evaluate(expression, props)? {
-                            return Err(anyhow!(
-                                "CHECK constraint '{}' violated at row {}: expression '{}' evaluated to false",
-                                constraint.name,
-                                idx,
-                                expression
-                            ));
+                            return Err(anyhow::Error::from(UniError::Constraint {
+                                message: format!(
+                                    "CHECK constraint '{}' violated at row {}: expression '{}' evaluated to false",
+                                    constraint.name, idx, expression
+                                ),
+                            }));
                         }
                     }
                 }
@@ -987,6 +988,152 @@ impl BulkWriter {
                 .extend(keys);
         }
 
+        Ok(())
+    }
+
+    /// Validate the edge type's declared constraints over a batch of edges
+    /// before they are buffered: the edge counterpart of
+    /// [`Self::validate_vertex_batch_constraints`].
+    ///
+    /// These rows go straight to storage, so nothing downstream checks them:
+    /// EXISTS and NODE KEY need their properties present and non-null, CHECK
+    /// is evaluated with the write path's evaluator, and a UNIQUE / NODE KEY
+    /// key must not repeat within the batch, within this load, or against
+    /// the database's committed edges (flushed or not).
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` naming the constraint, the row and the reason.
+    async fn validate_edge_batch_constraints(
+        &mut self,
+        edge_type: &str,
+        edges: &[EdgeData],
+    ) -> Result<()> {
+        use uni_common::core::schema::{ConstraintTarget, ConstraintType};
+        let violation =
+            |message: String| -> anyhow::Error { UniError::Constraint { message }.into() };
+        let schema = self.backend.schema.schema();
+        let mut pending_unique_records: Vec<(String, Vec<String>)> = Vec::new();
+        for constraint in &schema.constraints {
+            if !constraint.enabled {
+                continue;
+            }
+            match &constraint.target {
+                ConstraintTarget::EdgeType(t) if t == edge_type => {}
+                _ => continue,
+            }
+            match &constraint.constraint_type {
+                ConstraintType::Exists { property } => {
+                    if let Some(idx) = edges
+                        .iter()
+                        .position(|e| e.properties.get(property).is_none_or(|v| v.is_null()))
+                    {
+                        return Err(violation(format!(
+                            "EXISTS constraint '{}' violated at row {idx}: property '{property}' \
+                             must exist for edge type '{edge_type}'",
+                            constraint.name
+                        )));
+                    }
+                }
+                ConstraintType::Check { expression } => {
+                    for (idx, edge) in edges.iter().enumerate() {
+                        if !uni_common::core::check_constraint::evaluate(
+                            expression,
+                            &edge.properties,
+                        )? {
+                            return Err(violation(format!(
+                                "CHECK constraint '{}' violated at row {idx}: expression \
+                                 '{expression}' evaluated to false for edge type '{edge_type}'",
+                                constraint.name
+                            )));
+                        }
+                    }
+                }
+                ct @ (ConstraintType::Unique { properties }
+                | ConstraintType::NodeKey { properties }) => {
+                    let is_node_key = matches!(ct, ConstraintType::NodeKey { .. });
+                    let kind = if is_node_key { "NODE KEY" } else { "UNIQUE" };
+                    if is_node_key {
+                        for (idx, edge) in edges.iter().enumerate() {
+                            if let Some(prop) = properties
+                                .iter()
+                                .find(|p| edge.properties.get(*p).is_none_or(|v| v.is_null()))
+                            {
+                                return Err(violation(format!(
+                                    "NODE KEY constraint '{}' violated at row {idx}: property \
+                                     '{prop}' must exist and be non-null for edge type \
+                                     '{edge_type}'",
+                                    constraint.name
+                                )));
+                            }
+                        }
+                    }
+                    // A namespace no label shares: edge and label keys are
+                    // separate even when the names are equal.
+                    let set_key = unique_set_key(&format!("edge\u{1f}{edge_type}"), properties);
+                    let mut in_batch: HashSet<String> = HashSet::new();
+                    let mut batch_keys = Vec::with_capacity(edges.len());
+                    for (idx, edge) in edges.iter().enumerate() {
+                        let Some(key) = self.compute_unique_key(properties, &edge.properties)
+                        else {
+                            continue;
+                        };
+                        if !in_batch.insert(key.clone()) {
+                            return Err(violation(format!(
+                                "{kind} constraint '{}' violated at row {idx}: duplicate key in \
+                                 batch for edge type '{edge_type}'",
+                                constraint.name
+                            )));
+                        }
+                        if self
+                            .seen_unique_keys
+                            .get(&set_key)
+                            .is_some_and(|seen| seen.contains(&key))
+                        {
+                            return Err(violation(format!(
+                                "{kind} constraint '{}' violated at row {idx}: key conflicts \
+                                 with an edge already loaded for edge type '{edge_type}'",
+                                constraint.name
+                            )));
+                        }
+                        let key_values: Vec<(String, Value)> = properties
+                            .iter()
+                            .filter_map(|p| edge.properties.get(p).map(|v| (p.clone(), v.clone())))
+                            .collect();
+                        let writer = self
+                            .backend
+                            .writer
+                            .as_ref()
+                            .expect("BulkWriter always holds a Writer (build() enforces it)");
+                        if writer
+                            .unique_edge_key_exists_full_horizon(edge_type, &key_values, None, None)
+                            .await?
+                        {
+                            return Err(violation(format!(
+                                "{kind} constraint '{}' violated at row {idx}: key conflicts \
+                                 with a committed edge of edge type '{edge_type}'",
+                                constraint.name
+                            )));
+                        }
+                        batch_keys.push(key);
+                    }
+                    pending_unique_records.push((set_key, batch_keys));
+                }
+                _ => {
+                    return Err(violation(format!(
+                        "constraint '{}' on edge type '{edge_type}' has a kind this version \
+                         cannot enforce",
+                        constraint.name
+                    )));
+                }
+            }
+        }
+        for (set_key, keys) in pending_unique_records {
+            self.seen_unique_keys
+                .entry(set_key)
+                .or_default()
+                .extend(keys);
+        }
         Ok(())
     }
 
@@ -1309,6 +1456,10 @@ impl BulkWriter {
                 edge.properties.keys(),
                 &schema,
             )?;
+        }
+        if self.config.validate_constraints {
+            self.validate_edge_batch_constraints(edge_type, &edges)
+                .await?;
         }
 
         // Allocate EIDs in one IdAllocator mutex acquisition.

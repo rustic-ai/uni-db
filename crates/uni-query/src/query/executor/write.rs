@@ -11,8 +11,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uni_common::DataType;
+use uni_common::UniError;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{Constraint, ConstraintTarget, ConstraintType, no_widening};
+use uni_common::core::schema::{
+    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, SchemaDraft,
+    dry_run_draft, no_widening,
+};
 use uni_common::{Path, Value};
 use uni_cypher::ast::{
     AlterAction, AlterEdgeType, AlterLabel, BinaryOp, ConstraintType as AstConstraintType,
@@ -27,6 +31,33 @@ use uni_store::runtime::l0_visibility;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::declared_values::DeclaredEntity;
+
+/// Records the UNIQUE constraint a `UNIQUE` property definition declares,
+/// named `{target}_{property}_unique` (see `Constraint::derived_name`).
+///
+/// Declaring a property UNIQUE that an equivalent constraint already covers
+/// records nothing.
+///
+/// # Errors
+/// As `Schema::name_new_constraint` and `SchemaDraft::add_constraint`.
+pub(crate) fn add_unique_property_constraint(
+    draft: &mut SchemaDraft<'_>,
+    target: ConstraintTarget,
+    property: &str,
+) -> Result<()> {
+    let decision = draft.schema().name_new_constraint(
+        None,
+        target,
+        ConstraintType::Unique {
+            properties: vec![property.to_string()],
+        },
+        true,
+    )?;
+    if let ConstraintDeclaration::Add(constraint) = decision {
+        draft.add_constraint(constraint)?;
+    }
+    Ok(())
+}
 
 /// Whether `key` is a user property for side-effect counting: the storage
 /// columns and `ext_id` are not observable as properties (they are excluded
@@ -963,19 +994,12 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let declaration_lock = if is_new {
+        let mut declaration_lock = if is_new {
             self.prepare_declaration(&clause.name, DeclaredEntity::Label, &declared)
                 .await?
         } else {
             None
         };
-        // The label may already hold vertices created schemaless; see
-        // `backfill_declared_label`. The marker precedes the live catalog.
-        if is_new {
-            self.storage
-                .mark_label_backfill_pending(&clause.name)
-                .await?;
-        }
         // Rows that already carry the label cannot satisfy a NOT NULL
         // property, so it is recorded nullable (as `SchemaBuilder::apply`
         // does). Decided before the label enters the catalog.
@@ -1003,41 +1027,51 @@ impl Executor {
             .iter()
             .map(|(name, _)| (clause.name.as_str(), name.as_str()))
             .collect();
-        sm.transact(
-            |draft| {
-                draft.add_label_with_desc(&clause.name, clause.description.clone())?;
-                for (((prop, dt), nullable), default) in clause
-                    .properties
-                    .iter()
-                    .zip(&types)
-                    .zip(&nullability)
-                    .zip(&defaults)
-                {
-                    draft.add_property_with_desc(
-                        &clause.name,
-                        &prop.name,
-                        dt.clone(),
-                        *nullable,
-                        prop.description.clone(),
-                    )?;
-                    if default.is_some() {
-                        draft.set_property_default(&clause.name, &prop.name, default.clone())?;
-                    }
-                    if prop.unique {
-                        draft.add_constraint(Constraint {
-                            name: format!("{}_{}_unique", clause.name, prop.name),
-                            constraint_type: ConstraintType::Unique {
-                                properties: vec![prop.name.clone()],
-                            },
-                            target: ConstraintTarget::Label(clause.name.clone()),
-                            enabled: true,
-                        })?;
-                    }
+        let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+            draft.add_label_with_desc(&clause.name, clause.description.clone())?;
+            for (((prop, dt), nullable), default) in clause
+                .properties
+                .iter()
+                .zip(&types)
+                .zip(&nullability)
+                .zip(&defaults)
+            {
+                draft.add_property_with_desc(
+                    &clause.name,
+                    &prop.name,
+                    dt.clone(),
+                    *nullable,
+                    prop.description.clone(),
+                )?;
+                if default.is_some() {
+                    draft.set_property_default(&clause.name, &prop.name, default.clone())?;
                 }
-                Ok(())
-            },
-            |changes| async move { changes.ensure_widened(widened) },
-        )
+                if prop.unique {
+                    add_unique_property_constraint(
+                        draft,
+                        ConstraintTarget::Label(clause.name.clone()),
+                        &prop.name,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        // A `UNIQUE` property is checked against the rows the label already
+        // holds (created schemaless) before anything is recorded.
+        let base = sm.schema();
+        let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+        self.prepare_constraint_declaration(&mut declaration_lock, &added)
+            .await?;
+        // The label may already hold vertices created schemaless; see
+        // `backfill_declared_label`. The marker precedes the live catalog.
+        if is_new {
+            self.storage
+                .mark_label_backfill_pending(&clause.name)
+                .await?;
+        }
+        sm.transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
         .await?;
         // Commits from here re-validate against the declaration.
         drop(declaration_lock);
@@ -1168,7 +1202,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let declaration_lock = if sm.schema().edge_types.contains_key(&clause.name) {
+        let mut declaration_lock = if sm.schema().edge_types.contains_key(&clause.name) {
             None
         } else {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
@@ -1182,30 +1216,43 @@ impl Executor {
             .iter()
             .map(|(name, _)| (clause.name.as_str(), name.as_str()))
             .collect();
-        sm.transact(
-            |draft| {
-                draft.add_edge_type_with_desc(
+        let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+            draft.add_edge_type_with_desc(
+                &clause.name,
+                clause.src_labels.clone(),
+                clause.dst_labels.clone(),
+                clause.description.clone(),
+            )?;
+            for ((prop, dt), default) in clause.properties.iter().zip(&types).zip(&defaults) {
+                draft.add_property_with_desc(
                     &clause.name,
-                    clause.src_labels.clone(),
-                    clause.dst_labels.clone(),
-                    clause.description.clone(),
+                    &prop.name,
+                    dt.clone(),
+                    prop.nullable,
+                    prop.description.clone(),
                 )?;
-                for ((prop, dt), default) in clause.properties.iter().zip(&types).zip(&defaults) {
-                    draft.add_property_with_desc(
-                        &clause.name,
-                        &prop.name,
-                        dt.clone(),
-                        prop.nullable,
-                        prop.description.clone(),
-                    )?;
-                    if default.is_some() {
-                        draft.set_property_default(&clause.name, &prop.name, default.clone())?;
-                    }
+                if default.is_some() {
+                    draft.set_property_default(&clause.name, &prop.name, default.clone())?;
                 }
-                Ok(())
-            },
-            |changes| async move { changes.ensure_widened(widened) },
-        )
+                if prop.unique {
+                    add_unique_property_constraint(
+                        draft,
+                        ConstraintTarget::EdgeType(clause.name.clone()),
+                        &prop.name,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        // A `UNIQUE` property is checked against the relationships the type
+        // already holds (written schemaless) before anything is recorded.
+        let base = sm.schema();
+        let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+        self.prepare_constraint_declaration(&mut declaration_lock, &added)
+            .await?;
+        sm.transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
         .await?;
         drop(declaration_lock);
         Ok(())
@@ -1216,12 +1263,14 @@ impl Executor {
     /// This is a shared helper for both `execute_alter_label` and
     /// `execute_alter_edge_type` since they have identical logic.
     pub(crate) async fn execute_alter_entity(
-        storage: &uni_store::storage::manager::StorageManager,
+        &self,
+        held: &mut Option<uni_store::runtime::DeclarationLock>,
         l0: &uni_store::runtime::l0_visibility::L0Context,
         entity_name: &str,
         action: AlterAction,
         default: Option<Value>,
     ) -> Result<()> {
+        let storage = &*self.storage;
         let sm = storage.schema_manager_arc();
         let sm = &sm;
         match action {
@@ -1254,33 +1303,44 @@ impl Executor {
                 // anything is published. A property already declared is
                 // refused by `add_property_with_desc` on the draft, so it is
                 // not widened to a type it does not have.
-                sm.transact(
-                    |draft| {
-                        draft.add_property_with_desc(
-                            entity_name,
-                            &prop.name,
-                            dt.clone(),
-                            effective_nullable,
-                            prop.description.clone(),
-                        )?;
-                        // New writes only: rows already stored are not backfilled.
-                        if default.is_some() {
-                            draft.set_property_default(entity_name, &prop.name, default.clone())?;
-                        }
-                        Ok(())
-                    },
-                    |changes| async move {
-                        let added: Vec<(String, DataType)> = changes
-                            .added_properties
-                            .into_iter()
-                            .filter(|(entity, _, _)| entity == entity_name)
-                            .map(|(_, name, dt)| (name, dt))
-                            .collect();
-                        storage
-                            .widen_for_declared_properties(entity_name, &added)
-                            .await
-                    },
-                )
+                let target = if sm.schema().edge_types.contains_key(entity_name) {
+                    ConstraintTarget::EdgeType(entity_name.to_string())
+                } else {
+                    ConstraintTarget::Label(entity_name.to_string())
+                };
+                let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+                    draft.add_property_with_desc(
+                        entity_name,
+                        &prop.name,
+                        dt.clone(),
+                        effective_nullable,
+                        prop.description.clone(),
+                    )?;
+                    // New writes only: rows already stored are not backfilled.
+                    if default.is_some() {
+                        draft.set_property_default(entity_name, &prop.name, default.clone())?;
+                    }
+                    if prop.unique {
+                        add_unique_property_constraint(draft, target.clone(), &prop.name)?;
+                    }
+                    Ok(())
+                };
+                // The values the entity already holds for the property (written
+                // schemaless) must satisfy a `UNIQUE` before it is recorded.
+                let base = sm.schema();
+                let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+                self.prepare_constraint_declaration(held, &added).await?;
+                sm.transact(&mut build, |changes| async move {
+                    let added: Vec<(String, DataType)> = changes
+                        .added_properties
+                        .into_iter()
+                        .filter(|(entity, _, _)| entity == entity_name)
+                        .map(|(_, name, dt)| (name, dt))
+                        .collect();
+                    storage
+                        .widen_for_declared_properties(entity_name, &added)
+                        .await
+                })
                 .await?;
             }
             AlterAction::DropProperty(prop_name) => {
@@ -1366,25 +1426,27 @@ impl Executor {
     }
 
     pub(crate) async fn execute_alter_label(&self, clause: AlterLabel) -> Result<()> {
-        let _held = self
+        let mut held = self
             .lock_for_add_property(&clause.name, &clause.action)
             .await?;
         let default = self
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        Self::execute_alter_entity(&self.storage, &l0, &clause.name, clause.action, default).await
+        self.execute_alter_entity(&mut held, &l0, &clause.name, clause.action, default)
+            .await
     }
 
     pub(crate) async fn execute_alter_edge_type(&self, clause: AlterEdgeType) -> Result<()> {
-        let _held = self
+        let mut held = self
             .lock_for_add_property(&clause.name, &clause.action)
             .await?;
         let default = self
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        Self::execute_alter_entity(&self.storage, &l0, &clause.name, clause.action, default).await
+        self.execute_alter_entity(&mut held, &l0, &clause.name, clause.action, default)
+            .await
     }
 
     pub(crate) async fn execute_drop_label(&self, clause: DropLabel) -> Result<()> {
@@ -1522,31 +1584,246 @@ impl Executor {
                 }
             }
         };
-
-        let constraint = Constraint {
-            name: clause.name.unwrap_or_else(|| "auto_constraint".to_string()),
-            constraint_type: c_type,
+        self.refuse_constraint_ddl_on_fork()?;
+        let decision = sm.schema().name_new_constraint(
+            clause.name.as_deref(),
             target,
-            enabled: true,
+            c_type,
+            clause.if_not_exists,
+        )?;
+        let ConstraintDeclaration::Add(constraint) = decision else {
+            return Ok(());
         };
-
+        let mut held = None;
+        self.prepare_constraint_declaration(&mut held, std::slice::from_ref(&constraint))
+            .await?;
         sm.transact(
             |draft| draft.add_constraint(constraint.clone()),
             no_widening,
         )
         .await?;
+        // Commits from here are held to the constraint.
+        drop(held);
         Ok(())
     }
 
     pub(crate) async fn execute_drop_constraint(&self, clause: DropConstraint) -> Result<()> {
+        self.refuse_constraint_ddl_on_fork()?;
         self.storage
             .schema_manager()
             .transact(
-                |draft| draft.drop_constraint(&clause.name, false),
+                |draft| draft.drop_constraint(&clause.name, clause.if_exists),
                 no_widening,
             )
             .await?;
         Ok(())
+    }
+
+    /// Refuses constraint DDL on a forked session.
+    ///
+    /// A forked session's catalog is a merged view of primary's that is never
+    /// saved (`SchemaManager::transact` refuses it); refusing here names the
+    /// alternative before any lock is taken or any data is flushed.
+    ///
+    /// # Errors
+    /// On a forked session.
+    pub(crate) fn refuse_constraint_ddl_on_fork(&self) -> Result<()> {
+        if self.storage.fork_scope().is_some() {
+            return Err(UniError::Schema {
+                message: "constraint DDL is not supported on a forked session; declare the \
+                          constraint on primary: a fork opened after that is held to it, and \
+                          promoting a fork's rows to primary enforces it"
+                    .to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The storage half of declaring `constraints`, before the catalog change:
+    /// take the writer's declaration lock into `held` (unless the caller holds
+    /// it already), flush the committed rows of every target, and refuse when
+    /// an existing row violates a constraint.
+    ///
+    /// The lock keeps commits out from the check to the catalog change; a
+    /// transaction already open when the constraint lands is held to it at its
+    /// commit (`Writer::revalidate_constraints`). The flush puts every
+    /// committed row where the uniqueness probe that enforces the constraint
+    /// from then on reads it: rows buffered before the declaration carry no
+    /// key for it in the in-memory index. Every surface that declares a
+    /// constraint goes through here (Cypher DDL, `uni.schema.*`, the schema
+    /// builder, `Uni::load_schema`), so none records a constraint its data
+    /// already breaks.
+    ///
+    /// # Errors
+    /// `UniError::Constraint` naming the constraint and a violating row;
+    /// lock, flush and scan failures.
+    pub async fn prepare_constraint_declaration(
+        &self,
+        held: &mut Option<uni_store::runtime::DeclarationLock>,
+        constraints: &[Constraint],
+    ) -> Result<()> {
+        if constraints.is_empty() {
+            return Ok(());
+        }
+        self.refuse_constraint_ddl_on_fork()?;
+        if let Some(writer) = self.writer.as_ref() {
+            if held.is_none() {
+                *held = Some(writer.declaration_lock().await?);
+            }
+            if let Some(lock) = held.as_ref() {
+                let targets: Vec<&str> = constraints.iter().map(|c| c.target.name()).collect();
+                writer.flush_before_declaration(lock, &targets).await?;
+            }
+        }
+        for constraint in constraints {
+            self.check_constraint_holds(constraint).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses `constraint` when a row of its target already violates it.
+    ///
+    /// Reads what this statement can see (flushed rows and the unflushed
+    /// buffers) through Cypher, and judges each row as the write path would:
+    /// EXISTS and NODE KEY need the property present and non-null, UNIQUE and
+    /// NODE KEY need distinct keys among rows with every key property set,
+    /// and CHECK is evaluated with the write path's evaluator.
+    ///
+    /// # Errors
+    /// `UniError::Constraint` naming the constraint, a violating row and what
+    /// to do.
+    async fn check_constraint_holds(&self, constraint: &Constraint) -> Result<()> {
+        let target = constraint.target.name();
+        let quoted = super::copy::quote_identifier(target);
+        let (pattern, noun, nouns) = match &constraint.target {
+            ConstraintTarget::Label(_) => (format!("MATCH (n:{quoted})"), "vertex", "vertices"),
+            ConstraintTarget::EdgeType(_) => {
+                (format!("MATCH ()-[n:{quoted}]->()"), "edge", "edges")
+            }
+            _ => {
+                return Err(anyhow!(
+                    "constraint '{}' has a target kind this version cannot check",
+                    constraint.name
+                ));
+            }
+        };
+        let kind = constraint.target.kind();
+        let refuse = |reason: String| -> anyhow::Error {
+            UniError::Constraint {
+                message: format!(
+                    "cannot create constraint '{}' on {kind} '{target}': {reason}",
+                    constraint.name
+                ),
+            }
+            .into()
+        };
+        let prop = |p: &str| format!("n.{}", super::copy::quote_identifier(p));
+        let missing = |property: &str| {
+            format!(
+                "{pattern} WHERE {} IS NULL RETURN id(n) AS id LIMIT 1",
+                prop(property)
+            )
+        };
+        let (required, unique): (Vec<&String>, Option<&[String]>) = match &constraint
+            .constraint_type
+        {
+            ConstraintType::Exists { property } => (vec![property], None),
+            ConstraintType::Unique { properties } => (Vec::new(), Some(properties)),
+            ConstraintType::NodeKey { properties } => {
+                (properties.iter().collect(), Some(properties))
+            }
+            ConstraintType::Check { expression } => {
+                let property = uni_common::core::check_constraint::supported_property(expression)
+                    .map_err(&refuse)?;
+                let rows = self
+                    .scan_rows(&format!(
+                        "{pattern} WHERE {p} IS NOT NULL RETURN id(n) AS id, {p} AS v",
+                        p = prop(&property)
+                    ))
+                    .await?;
+                for row in rows {
+                    let id = row.get("id").cloned().unwrap_or(Value::Null);
+                    let value = row.get("v").cloned().unwrap_or(Value::Null);
+                    let props: uni_common::Properties =
+                        std::iter::once((property.clone(), value.clone())).collect();
+                    let holds = uni_common::core::check_constraint::evaluate(expression, &props)
+                        .map_err(|e| {
+                            refuse(format!(
+                                "{noun} {id} has {property} = {value}, which '{expression}' \
+                                 cannot compare ({e}); fix or delete that {noun} first"
+                            ))
+                        })?;
+                    if !holds {
+                        return Err(refuse(format!(
+                            "{noun} {id} has {property} = {value}, which fails '{expression}'; \
+                             fix or delete that {noun} first"
+                        )));
+                    }
+                }
+                return Ok(());
+            }
+            _ => {
+                return Err(refuse(
+                    "its kind cannot be checked by this version".to_string(),
+                ));
+            }
+        };
+        for property in required {
+            if let Some(row) = self.scan_rows(&missing(property)).await?.into_iter().next() {
+                let id = row.get("id").cloned().unwrap_or(Value::Null);
+                return Err(refuse(format!(
+                    "{noun} {id} has no value for '{property}'; set it or delete that {noun} \
+                     first"
+                )));
+            }
+        }
+        if let Some(properties) = unique {
+            let present = properties
+                .iter()
+                .map(|p| format!("{} IS NOT NULL", prop(p)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let keys = properties
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{} AS k{i}", prop(p)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cypher = format!(
+                "{pattern} WHERE {present} WITH {keys}, collect(id(n)) AS ids \
+                 WHERE size(ids) > 1 RETURN *, ids[0] AS a, ids[1] AS b LIMIT 1"
+            );
+            if let Some(row) = self.scan_rows(&cypher).await?.into_iter().next() {
+                let get = |k: &str| row.get(k).cloned().unwrap_or(Value::Null);
+                let key = properties
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("{p} = {}", get(&format!("k{i}"))))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(refuse(format!(
+                    "{nouns} {} and {} both have {key}; remove the duplicates first",
+                    get("a"),
+                    get("b")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a read-only Cypher statement this executor issues on its own
+    /// behalf and returns its rows.
+    async fn scan_rows(&self, cypher: &str) -> Result<Vec<HashMap<String, Value>>> {
+        let schema = self.storage.schema_manager().schema();
+        let planner = self.planner_env.with_schema(schema).planner();
+        let plan = planner.plan(uni_cypher::parse(cypher)?)?;
+        let prop_manager =
+            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
+        let batches = self
+            .execute_datafusion(plan, &prop_manager, &HashMap::new())
+            .await?;
+        self.record_batches_to_rows(batches)
     }
 
     /// Detects the single-node, single-label MERGE shape the fast path serves.

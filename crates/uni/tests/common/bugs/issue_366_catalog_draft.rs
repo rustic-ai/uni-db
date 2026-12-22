@@ -193,14 +193,20 @@ async fn issue_366_catalog_create_edge_type_bad_constraint() -> Result<()> {
     .await
 }
 
-/// Cypher `CREATE LABEL ... UNIQUE` whose implied constraint name is taken.
+/// Cypher `CREATE LABEL ... UNIQUE` whose implied constraint the label's
+/// existing (schemaless) rows break.
+///
+/// This probe used a constraint *name* clash to make the DDL fail. A clash no
+/// longer fails: an unnamed constraint whose derived name another rule holds
+/// gets the name plus a digest of its rule. The refusal now comes from the
+/// rows the constraint is checked against, and must leave no label either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn issue_366_catalog_cypher_create_label_constraint_clash() -> Result<()> {
     assert_no_trace(Element::Label("Ghost"), |db| async move {
         let s = db.session();
         let pre = async {
             let tx = s.tx().await?;
-            tx.execute("CREATE CONSTRAINT Ghost_x_unique ON (n:Probe) ASSERT n.n IS UNIQUE")
+            tx.execute("CREATE (:Ghost {x: 'dup'}), (:Ghost {x: 'dup'})")
                 .await?;
             tx.commit().await?;
             Ok::<_, anyhow::Error>(())

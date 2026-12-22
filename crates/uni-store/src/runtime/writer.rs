@@ -466,6 +466,15 @@ fn check_property_names(
         .map_err(anyhow::Error::new)
 }
 
+/// A declared constraint refusing a write, as the typed
+/// [`uni_common::UniError::Constraint`] (`Constraint violation: <message>`).
+///
+/// Every constraint check on the write path builds its refusal here, so the
+/// API reports it as a constraint violation whichever path raised it.
+pub(crate) fn constraint_violation(message: String) -> anyhow::Error {
+    anyhow::Error::new(uni_common::UniError::Constraint { message })
+}
+
 /// A value written to a property declared `expected`, in its declared form.
 ///
 /// The declared form is the map a flushed CRDT column reads back as: the
@@ -2335,9 +2344,16 @@ impl Writer {
                 .validated_schema_version
                 .is_some_and(|v| v != schema.schema_version);
             if stale {
-                let mut tx_l0 = tx_l0_arc.write();
-                self.revalidate_declared_properties(&mut tx_l0, &schema)?;
-                tx_l0.validated_schema_version = Some(schema.schema_version);
+                {
+                    let mut tx_l0 = tx_l0_arc.write();
+                    self.revalidate_declared_properties(&mut tx_l0, &schema)?;
+                    // Keys of constraints declared while the transaction was
+                    // open, so its own rows are probed against each other and
+                    // the merged buffer carries them for later writes.
+                    self.rebuild_constraint_index(&mut tx_l0);
+                }
+                self.revalidate_constraints(&tx_l0_arc).await?;
+                tx_l0_arc.write().validated_schema_version = Some(schema.schema_version);
             }
         }
 
@@ -2768,10 +2784,10 @@ impl Writer {
                             prop_name,
                             label
                         );
-                        return Err(anyhow!(
-                            "Constraint violation: Property '{}' cannot be null",
+                        return Err(constraint_violation(format!(
+                            "Property '{}' cannot be null",
                             prop_name
-                        ));
+                        )));
                     }
                 }
             }
@@ -2818,19 +2834,18 @@ impl Writer {
                                 property,
                                 label
                             );
-                            return Err(anyhow!(
-                                "Constraint violation: Property '{}' must exist",
+                            return Err(constraint_violation(format!(
+                                "Property '{}' must exist",
                                 property
-                            ));
+                            )));
                         }
                     }
                     ConstraintType::Check { expression } => {
                         if !uni_common::core::check_constraint::evaluate(expression, properties)? {
-                            return Err(anyhow!(
+                            return Err(constraint_violation(format!(
                                 "CHECK constraint '{}' violated: expression '{}' evaluated to false",
-                                constraint.name,
-                                expression
-                            ));
+                                constraint.name, expression
+                            )));
                         }
                     }
                     ConstraintType::NodeKey {
@@ -2848,12 +2863,10 @@ impl Writer {
                                         key_values.push((prop.clone(), val.clone()));
                                     }
                                     _ => {
-                                        return Err(anyhow!(
+                                        return Err(constraint_violation(format!(
                                             "Node key constraint '{}' violated: property '{}' must exist and be non-null for label '{}'",
-                                            constraint.name,
-                                            prop,
-                                            label
-                                        ));
+                                            constraint.name, prop, label
+                                        )));
                                     }
                                 }
                             }
@@ -2970,23 +2983,19 @@ impl Writer {
         if let Some(keys) = existing_keys.get(constraint_name)
             && keys.contains(&key)
         {
-            return Err(anyhow!(
-                "Constraint violation at index {}: Duplicate composite key for label '{}' (constraint '{}')",
-                idx,
-                label,
-                constraint_name
-            ));
+            return Err(constraint_violation(format!(
+                "at index {}: Duplicate composite key for label '{}' (constraint '{}')",
+                idx, label, constraint_name
+            )));
         }
 
         // Check for duplicates within batch
         let batch_constraint_keys = batch_keys.entry(constraint_name.to_string()).or_default();
         if let Some(first_idx) = batch_constraint_keys.get(&key) {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate key '{}' in batch at indices {} and {}",
-                key,
-                first_idx,
-                idx
-            ));
+            return Err(constraint_violation(format!(
+                "Duplicate key '{}' in batch at indices {} and {}",
+                key, first_idx, idx
+            )));
         }
         batch_constraint_keys.insert(key, idx);
         Ok(())
@@ -3039,11 +3048,10 @@ impl Writer {
                         ));
                     }
                     if !meta.nullable && properties.get(prop_name).is_none_or(|v| v.is_null()) {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: Property '{}' cannot be null",
-                            idx,
-                            prop_name
-                        ));
+                        return Err(constraint_violation(format!(
+                            "at index {}: Property '{}' cannot be null",
+                            idx, prop_name
+                        )));
                     }
                 }
             }
@@ -3114,19 +3122,16 @@ impl Writer {
             // Check ext_id uniqueness
             if let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str()) {
                 if existing_extids.contains(ext_id) {
-                    return Err(anyhow!(
-                        "Constraint violation at index {}: ext_id '{}' already exists",
-                        idx,
-                        ext_id
-                    ));
+                    return Err(constraint_violation(format!(
+                        "at index {}: ext_id '{}' already exists",
+                        idx, ext_id
+                    )));
                 }
                 if let Some(first_idx) = batch_extids.get(ext_id) {
-                    return Err(anyhow!(
-                        "Constraint violation: ext_id '{}' duplicated in batch at indices {} and {}",
-                        ext_id,
-                        first_idx,
-                        idx
-                    ));
+                    return Err(constraint_violation(format!(
+                        "ext_id '{}' duplicated in batch at indices {} and {}",
+                        ext_id, first_idx, idx
+                    )));
                 }
                 // Also check the main vertices table — the L0 scans above
                 // miss vertices already flushed to L1, so without this a
@@ -3142,12 +3147,10 @@ impl Writer {
                 if let Some(found_vid) = flushed_extids.get(ext_id)
                     && Self::l0_ext_id_verdict(&l0_newest_first, *found_vid, ext_id) != Some(false)
                 {
-                    return Err(anyhow!(
-                        "Constraint violation at index {}: ext_id '{}' already exists (vertex {:?})",
-                        idx,
-                        ext_id,
-                        found_vid
-                    ));
+                    return Err(constraint_violation(format!(
+                        "at index {}: ext_id '{}' already exists (vertex {:?})",
+                        idx, ext_id, found_vid
+                    )));
                 }
                 batch_extids.insert(ext_id.to_string(), idx);
             }
@@ -3196,22 +3199,20 @@ impl Writer {
                     ConstraintType::Exists { property }
                         if properties.get(property).is_none_or(|v| v.is_null()) =>
                     {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: Property '{}' must exist",
-                            idx,
-                            property
-                        ));
+                        return Err(constraint_violation(format!(
+                            "at index {}: Property '{}' must exist",
+                            idx, property
+                        )));
                     }
                     ConstraintType::Check { expression }
                         if !uni_common::core::check_constraint::evaluate(
                             expression, properties,
                         )? =>
                     {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: CHECK constraint '{}' violated",
-                            idx,
-                            constraint.name
-                        ));
+                        return Err(constraint_violation(format!(
+                            "at index {}: CHECK constraint '{}' violated",
+                            idx, constraint.name
+                        )));
                     }
                     ConstraintType::NodeKey {
                         properties: key_props,
@@ -3226,12 +3227,10 @@ impl Writer {
                                     key_parts.push(format!("{}:{}", prop, val));
                                 }
                                 _ => {
-                                    return Err(anyhow!(
-                                        "Constraint violation at index {}: node key '{}' requires property '{}' to exist and be non-null",
-                                        idx,
-                                        constraint.name,
-                                        prop
-                                    ));
+                                    return Err(constraint_violation(format!(
+                                        "at index {}: node key '{}' requires property '{}' to exist and be non-null",
+                                        idx, constraint.name, prop
+                                    )));
                                 }
                             }
                         }
@@ -3318,11 +3317,10 @@ impl Writer {
                         )
                         .await?
                     {
-                        return Err(anyhow!(
-                            "Constraint violation: Duplicate composite key for label '{}' in storage (constraint '{}')",
-                            label,
-                            constraint.name
-                        ));
+                        return Err(constraint_violation(format!(
+                            "Duplicate composite key for label '{}' in storage (constraint '{}')",
+                            label, constraint.name
+                        )));
                     }
                 }
             }
@@ -3359,11 +3357,10 @@ impl Writer {
                 && vid != current_vid
                 && Self::l0_ext_id_verdict(&l0_buffers_to_check, vid, ext_id) != Some(false)
             {
-                return Err(anyhow!(
-                    "Constraint violation: ext_id '{}' already exists (vertex {:?})",
-                    ext_id,
-                    vid
-                ));
+                return Err(constraint_violation(format!(
+                    "ext_id '{}' already exists (vertex {:?})",
+                    ext_id, vid
+                )));
             }
         }
 
@@ -3377,11 +3374,10 @@ impl Writer {
             && found_vid != current_vid
             && Self::l0_ext_id_verdict(&l0_buffers_to_check, found_vid, ext_id) != Some(false)
         {
-            return Err(anyhow!(
-                "Constraint violation: ext_id '{}' already exists (vertex {:?})",
-                ext_id,
-                found_vid
-            ));
+            return Err(constraint_violation(format!(
+                "ext_id '{}' already exists (vertex {:?})",
+                ext_id, found_vid
+            )));
         }
 
         Ok(())
@@ -3536,10 +3532,10 @@ impl Writer {
             .unique_key_exists_full_horizon(label, key_values, Some(current_vid), tx_l0)
             .await?
         {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate composite key for label '{}'",
+            return Err(constraint_violation(format!(
+                "Duplicate composite key for label '{}'",
                 label
-            ));
+            )));
         }
         Ok(())
     }
@@ -3731,13 +3727,15 @@ impl Writer {
     }
 
     /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints):
-    /// enforces declared `Unique` / `NodeKey` constraints on an edge type before
-    /// the write. `NodeKey` additionally requires every key property present and
-    /// non-null; `Unique` skips enforcement when a key property is absent.
+    /// enforces every declared constraint on an edge type before the write.
+    /// `NodeKey` requires every key property present and non-null; `Unique`
+    /// skips enforcement when a key property is absent; `Exists` requires the
+    /// property present and non-null; `Check` evaluates its expression with
+    /// the evaluator vertices use. `properties` is the edge's full row.
     ///
     /// # Errors
-    /// Returns an error if a key property collides with another live edge, or (for
-    /// `NodeKey`) if a key property is missing/null.
+    /// `UniError::Constraint` when a key collides with another live edge, a
+    /// required property is missing or null, or a CHECK evaluates to false.
     async fn validate_edge_constraints(
         &self,
         eid: Eid,
@@ -3795,12 +3793,10 @@ impl Writer {
                                 key_values.push((prop.clone(), val.clone()))
                             }
                             _ => {
-                                return Err(anyhow!(
+                                return Err(constraint_violation(format!(
                                     "Relationship key constraint '{}' violated: property '{}' must exist and be non-null for edge type '{}'",
-                                    constraint.name,
-                                    prop,
-                                    edge_type_name
-                                ));
+                                    constraint.name, prop, edge_type_name
+                                )));
                             }
                         }
                     }
@@ -3812,8 +3808,30 @@ impl Writer {
                     )
                     .await?;
                 }
-                // Edge `Exists`/`Check` are out of scope for the uniqueness family.
-                _ => {}
+                ConstraintType::Exists { property } => {
+                    if properties.get(property).is_none_or(|v| v.is_null()) {
+                        return Err(constraint_violation(format!(
+                            "EXISTS constraint '{}' violated: property '{}' must exist for edge type '{}'",
+                            constraint.name, property, edge_type_name
+                        )));
+                    }
+                }
+                ConstraintType::Check { expression } => {
+                    if !uni_common::core::check_constraint::evaluate(expression, properties)? {
+                        return Err(constraint_violation(format!(
+                            "CHECK constraint '{}' violated: expression '{}' evaluated to false for edge type '{}'",
+                            constraint.name, expression, edge_type_name
+                        )));
+                    }
+                }
+                // A kind this writer does not know cannot be enforced: refuse
+                // the write rather than store an edge it may violate.
+                _ => {
+                    return Err(constraint_violation(format!(
+                        "constraint '{}' on edge type '{}' has a kind this version cannot enforce",
+                        constraint.name, edge_type_name
+                    )));
+                }
             }
         }
         Ok(())
@@ -3874,10 +3892,10 @@ impl Writer {
             .unique_edge_key_exists_full_horizon(edge_type, key_values, Some(current_eid), tx_l0)
             .await?
         {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate composite key for edge type '{}'",
+            return Err(constraint_violation(format!(
+                "Duplicate composite key for edge type '{}'",
                 edge_type
-            ));
+            )));
         }
         Ok(())
     }
@@ -5449,17 +5467,24 @@ impl Writer {
         self.prepare_edge_upsert(eid, &mut properties, tx_l0)
             .await?;
 
-        // Enforce declared edge-type UNIQUE / NODE KEY constraints across the full
-        // write horizon before the edge lands, then register its keys so later
-        // writes (this tx and concurrent ones) observe it. Schemaless edges (no
-        // type name) carry no declared constraints and are skipped.
-        if let Some(type_name) = edge_type_name.as_deref() {
+        // Enforce the edge type's declared constraints (UNIQUE / NODE KEY
+        // across the full write horizon, EXISTS / CHECK on the row) before the
+        // edge lands, then register its keys so later writes (this tx and
+        // concurrent ones) observe it. The type is resolved from its id when
+        // the caller passed no name, so no path skips the check by omitting it.
+        let constrained_type = edge_type_name.clone().or_else(|| {
+            self.schema_manager
+                .schema()
+                .edge_type_name_by_id(edge_type)
+                .map(str::to_string)
+        });
+        if let Some(type_name) = constrained_type.as_deref() {
             self.validate_edge_constraints(eid, type_name, &properties, tx_l0)
                 .await?;
         }
 
         let l0 = self.resolve_l0(tx_l0);
-        if let Some(type_name) = edge_type_name.as_deref() {
+        if let Some(type_name) = constrained_type.as_deref() {
             self.populate_edge_constraint_index(eid, type_name, &properties, &l0);
         }
         if create {
@@ -6095,6 +6120,62 @@ impl Writer {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Re-check every row a transaction carries against the constraints
+    /// declared now, for a commit whose statements ran against an older
+    /// schema; see the call in [`Self::commit_transaction_l0_sequenced`].
+    ///
+    /// A constraint declaration checks the rows already committed
+    /// (`CREATE CONSTRAINT` refuses when one violates it); a transaction open
+    /// across it wrote rows that check could not see, validated against the
+    /// schema without the constraint. They are held to it here, under
+    /// `flush_lock` and before the WAL append, exactly as a write after the
+    /// declaration would be. Runs only when the schema version moved, so the
+    /// common commit pays nothing.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first row that violates a constraint.
+    async fn revalidate_constraints(&self, tx_l0_arc: &Arc<RwLock<L0Buffer>>) -> Result<()> {
+        type VertexRow = (Vid, Properties, Vec<String>);
+        let (vertices, edges): (Vec<VertexRow>, Vec<(Eid, String, Properties)>) = {
+            let tx_l0 = tx_l0_arc.read();
+            let vertices = tx_l0
+                .vertex_properties
+                .iter()
+                .filter(|(vid, _)| !tx_l0.vertex_tombstones.contains(vid))
+                .filter_map(|(vid, props)| {
+                    tx_l0
+                        .vertex_labels
+                        .get(vid)
+                        .map(|labels| (*vid, props.clone(), labels.clone()))
+                })
+                .collect();
+            let edges = tx_l0
+                .edge_properties
+                .iter()
+                .filter(|(eid, _)| !tx_l0.tombstones.contains_key(eid))
+                .filter_map(|(eid, props)| {
+                    let type_name = tx_l0.edge_types.get(eid).cloned().or_else(|| {
+                        tx_l0.edge_endpoints.get(eid).and_then(|(_, _, t)| {
+                            self.schema_manager.edge_type_name_by_id_unified(*t)
+                        })
+                    })?;
+                    Some((*eid, type_name, props.clone()))
+                })
+                .collect();
+            (vertices, edges)
+        };
+        for (vid, props, labels) in &vertices {
+            self.validate_vertex_constraints(*vid, props, labels, Some(tx_l0_arc))
+                .await?;
+        }
+        for (eid, type_name, props) in &edges {
+            self.validate_edge_constraints(*eid, type_name, props, Some(tx_l0_arc))
+                .await?;
         }
         Ok(())
     }

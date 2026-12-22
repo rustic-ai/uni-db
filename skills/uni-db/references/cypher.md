@@ -553,9 +553,11 @@ CREATE CONSTRAINT score_chk ON (p:Person) ASSERT p.score >= 0    // CHECK
 DROP CONSTRAINT constraint_name
 ```
 
-The name and `IF NOT EXISTS` are optional; `ON` takes a node pattern `(v:Label)` or a relationship pattern `()-[v:TYPE]->()`. An assertion that is not `IS UNIQUE`, `IS KEY` or `EXISTS(...)` becomes a CHECK constraint.
+The name and `IF NOT EXISTS` are optional; `ON` takes a node pattern `(v:Label)` or a relationship pattern `()-[v:TYPE]->()`, and the label or edge type must be declared. An assertion that is not `IS UNIQUE`, `IS KEY` or `EXISTS(...)` becomes a CHECK constraint. UNIQUE / KEY name declared properties only.
 
-CHECK is enforced by the bulk loader and the transactional path, which share one evaluator. It handles the shape `prop op literal` with `op` in `= == != <> > < >= <=`; comparisons coerce `Int`/`Float`, so `ASSERT p.score = 5` passes against a stored `5.0`. A missing property passes -- absence is `EXISTS`'s concern. An expression outside that shape is **allowed with a warning**, not enforced.
+Every kind is enforced for edges as for vertices, on every write path (Cypher, COPY FROM, `bulk_insert_edges`, the bulk writer, forks, promote); a violation is `UniError::Constraint` (`UniConstraintError` in Python). `CREATE CONSTRAINT` first checks the existing rows (flushed and unflushed) and refuses, naming a violating row and recording nothing, when one breaks it; a transaction open across the declaration is held to it at commit. `IF NOT EXISTS` makes an existing name or an identical rule a no-op; `DROP CONSTRAINT IF EXISTS name` succeeds when it is missing. Unnamed constraints are named `{target}_{props}_unique`, `_node_key`, `{target}_{prop}_exists` or `_check` (a digest is appended when a different rule holds that name). `UNIQUE` in a `CREATE LABEL`, `CREATE EDGE TYPE` or `ALTER ... ADD PROPERTY` property definition declares the same constraint. Constraint DDL on a forked session is refused.
+
+CHECK is enforced by the bulk loader and the transactional path, which share one evaluator. It handles the shape `prop op literal` with `op` in `= == != <> > < >= <=` and a literal that is a number, `true`/`false` or a quoted string without spaces; comparisons coerce `Int`/`Float`, so `ASSERT p.score = 5` passes against a stored `5.0`. A missing property passes -- absence is `EXISTS`'s concern. Any other expression (`AND`/`OR`, a function call, a property on the right) is refused at declaration.
 
 ### SHOW Commands
 

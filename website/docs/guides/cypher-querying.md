@@ -2152,7 +2152,15 @@ CREATE CONSTRAINT paper_year_valid
 ON (p:Paper) ASSERT p.year >= 1900
 ```
 
-CHECK enforcement covers a single `property <op> literal` comparison, where `<op>` is one of `=`, `!=`/`<>`, `>`, `<`, `>=`, `<=` and the literal is a single whitespace-free token. Spacing around the operator does not matter — `ASSERT p.age>=18` and `ASSERT p.age >= 18` are the same constraint. (Before, the expression was split on whitespace and had to be exactly three tokens, so the unspaced form was silently never enforced.) An expression that does not reduce to those three tokens — one joined with `AND`/`OR`, for instance — is still accepted and listed by `SHOW CONSTRAINTS`, but it logs a warning and permits the write rather than rejecting it, so do not rely on it to enforce a compound rule. Split it into one constraint per comparison instead. Do not point the right-hand side at a second property either: `ASSERT p.year >= p.min_year` reduces to three tokens but compares against the *string* `p.min_year`, and the operands cannot be ordered, so the write fails with a comparison error rather than either passing or reporting a constraint violation. Numeric comparisons, including `=` and `!=`, coerce across `Int` and `Float`, so `ASSERT p.score = 5` holds for a stored `5.0`. A missing property passes; use an `EXISTS(p.prop)` constraint to require presence (`ASSERT p.prop IS NOT NULL` does not reduce to a comparison, so it is not enforced).
+A constraint targets a declared label (`ON (p:Paper)`) or a declared edge type (`ON ()-[r:CITES]-()`); declaring one on a label or edge type the schema does not declare is refused, since schemaless data is not checked. Every kind is enforced for edges as for vertices, on every write path: Cypher `CREATE`, `MERGE`, `SET` and `REMOVE`, `COPY ... FROM`, `bulk_insert_edges`, the bulk writer, forks and promote. A violation fails the write with a constraint error (`UniError::Constraint`, `UniConstraintError` in Python).
+
+`CREATE CONSTRAINT` checks the rows that already exist, flushed or not, before it records anything. When a row breaks the constraint the statement fails with a constraint error that names the constraint and a violating row (for UNIQUE, two rows and their shared value), and the catalog is unchanged: fix or delete those rows and declare it again. A transaction that was open while the constraint was declared is held to it when it commits. A UNIQUE or NODE KEY constraint names only declared properties.
+
+CHECK covers a single `property <op> literal` comparison, where `<op>` is one of `=`, `!=`/`<>`, `>`, `<`, `>=`, `<=` and the literal is an integer, a float, `true`, `false` or a quoted string without spaces. Spacing around the operator does not matter: `ASSERT p.age>=18` and `ASSERT p.age >= 18` are the same constraint. Any other expression is refused when the constraint is declared, with the reason: a comparison joined with `AND`/`OR` (declare one constraint per comparison instead), a function call, or a right-hand side that names a property (`ASSERT p.year >= p.min_year`). Numeric comparisons, including `=` and `!=`, coerce across `Int` and `Float`, so `ASSERT p.score = 5` holds for a stored `5.0`. A missing property passes; use an `EXISTS(p.prop)` constraint to require presence.
+
+`CREATE CONSTRAINT IF NOT EXISTS` does nothing when a constraint with that name, or one stating the same rule, already exists; without `IF NOT EXISTS` either case is an error. A constraint declared without a name is named after what it states: `{target}_{properties}_unique`, `{target}_{properties}_node_key`, `{target}_{property}_exists` or `{target}_{property}_check` (the name `CREATE LABEL ... UNIQUE` gives). When a different rule already holds that name (a second CHECK on the same property), the name is followed by a digest of the rule, so two constraints never share a name. A `UNIQUE` in a property definition of `CREATE LABEL`, `CREATE EDGE TYPE` or `ALTER ... ADD PROPERTY` declares the same constraint, checked against existing values the same way.
+
+Constraint DDL on a forked session is refused: declare the constraint on primary. A fork opened after that is held to it, and promoting a fork's rows to primary enforces it.
 
 ### Show Constraints
 
@@ -2168,6 +2176,7 @@ SHOW CONSTRAINTS ON (Paper)
 
 ```cypher
 DROP CONSTRAINT paper_doi_unique
+DROP CONSTRAINT IF EXISTS paper_doi_unique   // no error when it does not exist
 ```
 
 ---
@@ -2356,8 +2365,9 @@ CALL uni.schema.createIndex('Product', 'embedding', {
   type: 'VECTOR'
 })
 
-// Create a constraint
+// Create a constraint on a label or an edge type ('UNIQUE', 'NODE_KEY' or 'EXISTS')
 CALL uni.schema.createConstraint('Product', 'UNIQUE', ['sku'])
+CALL uni.schema.createConstraint('CITES', 'EXISTS', ['year'])
 
 // Drop operations
 CALL uni.schema.dropLabel('TempLabel')
@@ -2370,8 +2380,11 @@ Property types in `createLabel` and `createEdgeType` are `STRING`, `INT` (`INTEG
 `INT64`), `INT32`, `FLOAT` (`FLOAT64`, `DOUBLE`), `FLOAT32`, `BOOL` (`BOOLEAN`),
 `DATETIME`, `DATE`, `BTIC`, `VECTOR`, `LIST<T>` and `MAP<STRING, V>`. The drop procedures
 take the name alone; an index or constraint created by a procedure without a `name` is
-named `{label}_{property}_{type}` (for example `Product_name_btree`) or
-`{label}_unique_{property}`, as `SHOW INDEXES` and `SHOW CONSTRAINTS` list.
+named `{label}_{property}_{type}` (for example `Product_name_btree`), and a constraint
+as Cypher names it (`Product_sku_unique`), as `SHOW INDEXES` and `SHOW CONSTRAINTS` list.
+`createConstraint` targets a declared label or a declared edge type (a name declared as
+both is refused as ambiguous: use `CREATE CONSTRAINT`), checks the rows the target already
+holds like `CREATE CONSTRAINT`, and does nothing when the same rule is already recorded.
 
 ---
 
