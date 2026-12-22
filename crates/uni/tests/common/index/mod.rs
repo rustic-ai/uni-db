@@ -9,6 +9,7 @@ pub mod composite_index_test;
 pub mod edge_type_properties_test;
 pub mod expression_index_test;
 pub mod id_allocation_test;
+pub mod index_artifact_reconciled_at_open;
 pub mod index_build_failure_recorded;
 pub mod index_declaration_refused_before_publish;
 pub mod index_keys;

@@ -503,3 +503,175 @@ async fn assume_body_declared_calibration_without_calibrator_is_refused() -> Res
     assert_calibration_refused(&err, "platt_scaling", "a classifier with no calibrator");
     Ok(())
 }
+
+/// The first EXPLAIN neural call of `program` run under `config`.
+async fn explained_call(
+    db: &Uni,
+    program: &str,
+    config: LocyConfig,
+) -> Result<uni_locy::NeuralProvenance> {
+    let result = db
+        .session()
+        .locy_with(program)
+        .with_config(config)
+        .run()
+        .await?;
+    let tree = result
+        .command_results()
+        .iter()
+        .find_map(|r| match r {
+            CommandResult::Explain(node) => Some(node.clone()),
+            _ => None,
+        })
+        .expect("explain result");
+    Ok(tree
+        .children
+        .first()
+        .and_then(|c| c.neural_calls.first())
+        .cloned()
+        .expect("a neural call on the first derivation"))
+}
+
+/// Control for the test below: runs one after another re-record every row
+/// they explain, so a reused store shows each run its own records.
+#[tokio::test]
+async fn shared_provenance_store_is_keyed_by_calibrator() -> Result<()> {
+    let db = db_with_suppliers(&["A"]).await?;
+    let store = Arc::new(uni_locy::NeuralProvenanceStore::new());
+
+    // Calibrated first, then bare: the bare run must report no calibration.
+    let mut first = config_with(wrapped(0.9, Arc::new(PLATT)));
+    first.classifier_provenance_store = Some(Arc::clone(&store));
+    let calibrated = explained_call(
+        &db,
+        &format!(
+            "{}{RULE}EXPLAIN RULE risky\n",
+            model("CALIBRATION platt_scaling")
+        ),
+        first,
+    )
+    .await?;
+    assert!((calibrated.raw_probability - 0.9).abs() < 1e-9);
+    assert!((calibrated.calibrated_probability.expect("calibrated") - platt_of_0_9()).abs() < 1e-9);
+
+    let mut second = config_with(bare(0.9));
+    second.classifier_provenance_store = Some(Arc::clone(&store));
+    let raw = explained_call(
+        &db,
+        &format!("{}{RULE}EXPLAIN RULE risky\n", model("")),
+        second,
+    )
+    .await?;
+    assert_eq!(
+        raw.calibrated_probability, None,
+        "EXPLAIN under no calibrator reported a calibrated value from an earlier run"
+    );
+    assert!((raw.raw_probability - 0.9).abs() < 1e-9);
+    Ok(())
+}
+
+/// A memoized output served from a shared cache still reports the base
+/// classifier's raw output in EXPLAIN, not the calibrated value.
+#[tokio::test]
+async fn memo_hit_keeps_the_raw_probability_in_explain() -> Result<()> {
+    let db = db_with_suppliers(&["A"]).await?;
+    let program = format!(
+        "{}{RULE}EXPLAIN RULE risky\n",
+        model("CALIBRATION platt_scaling")
+    );
+    let cache = Arc::new(uni_locy::ModelInvocationCache::new(1024));
+
+    let mut first = config_with(wrapped(0.9, Arc::new(PLATT)));
+    first.classifier_cache = Some(Arc::clone(&cache));
+    let _ = explained_call(&db, &program, first).await?;
+
+    let mut second = config_with(wrapped(0.9, Arc::new(PLATT)));
+    second.classifier_cache = Some(Arc::clone(&cache));
+    let call = explained_call(&db, &program, second).await?;
+    assert!(
+        (call.raw_probability - 0.9).abs() < 1e-9,
+        "EXPLAIN reported raw {} for a memo hit; the base classifier returned 0.9",
+        call.raw_probability
+    );
+    assert!((call.calibrated_probability.expect("calibrated") - platt_of_0_9()).abs() < 1e-9);
+    Ok(())
+}
+
+/// A classifier that, on its first call, signals `reached` and waits for
+/// `release` before answering `0.5`.
+#[derive(Debug)]
+struct GateClassifier {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    called: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl NeuralClassifier for GateClassifier {
+    async fn classify(
+        &self,
+        inputs: &[uni_locy::ClassifyInput],
+    ) -> uni_locy::neural::ClassifierResult<Vec<f64>> {
+        if !self.called.swap(true, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        Ok(vec![0.5; inputs.len()])
+    }
+
+    fn name(&self) -> &str {
+        "gate"
+    }
+}
+
+/// Two evaluations sharing one provenance store at the same time, under
+/// different calibrators: the second records the same (model, input) while
+/// the first is between recording and EXPLAIN. EXPLAIN must report the
+/// first run's own calibration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_runs_sharing_a_provenance_store_keep_their_calibration() -> Result<()> {
+    let db = Arc::new(db_with_suppliers(&["A"]).await?);
+    let store = Arc::new(uni_locy::NeuralProvenanceStore::new());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    // Run A: `risky` under PLATT, then `gated` (a later stratum) blocks in
+    // its classifier until run B is done, then EXPLAIN RULE risky.
+    let program_a = format!(
+        "{}CREATE MODEL gate AS INPUT (s) OUTPUT PROB g USING xervo('classify/gate')\n\
+         {RULE}CREATE RULE gated AS MATCH (s:Supplier) WHERE s IS risky \
+         YIELD KEY s, gate(s) AS g PROB\nEXPLAIN RULE risky\n",
+        model("CALIBRATION platt_scaling")
+    );
+    let mut config_a = config_with(wrapped(0.9, Arc::new(PLATT)));
+    config_a.classifier_registry.insert(
+        "gate".to_string(),
+        Arc::new(GateClassifier {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+            called: std::sync::atomic::AtomicBool::new(false),
+        }),
+    );
+    config_a.classifier_provenance_store = Some(Arc::clone(&store));
+    let db_a = Arc::clone(&db);
+    let run_a = tokio::spawn(async move { explained_call(&db_a, &program_a, config_a).await });
+
+    // Run B, uncalibrated, while A waits in `gate`.
+    reached.notified().await;
+    let mut config_b = config_with(bare(0.9));
+    config_b.classifier_provenance_store = Some(Arc::clone(&store));
+    db.session()
+        .locy_with(&format!("{}{RULE}{QUERY}", model("")))
+        .with_config(config_b)
+        .run()
+        .await?;
+    release.notify_one();
+
+    let call = run_a.await??;
+    assert_eq!(call.model_name, "scorer");
+    let calibrated = call
+        .calibrated_probability
+        .expect("run A's EXPLAIN reported no calibration: it read run B's record");
+    assert!((calibrated - platt_of_0_9()).abs() < 1e-9);
+    Ok(())
+}

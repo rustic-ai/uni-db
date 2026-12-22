@@ -3900,12 +3900,18 @@ pub(crate) async fn apply_model_invocations(
             // a value computed under another calibrator (or none).
             let calibrator_key = uni_locy::calibrator_fingerprint(classifier.as_ref());
             let mut probs: Vec<f64> = vec![0.0; n_rows];
+            // The base classifier's raw output per row, when known: a miss
+            // computes it, a hit carries it when the memo kept it.
+            let mut row_raw: Vec<Option<f64>> = vec![None; n_rows];
             let mut miss_inputs: Vec<ClassifyInput> = Vec::new();
             let mut miss_row_indices: Vec<usize> = Vec::new();
             if let Some(c) = cache {
                 for (row_idx, h) in input_hashes.iter().enumerate() {
-                    match c.get(&invocation.model_name, calibrator_key, *h) {
-                        Some(v) => probs[row_idx] = v,
+                    match c.get_with_raw(&invocation.model_name, calibrator_key, *h) {
+                        Some((raw, v)) => {
+                            probs[row_idx] = v;
+                            row_raw[row_idx] = raw;
+                        }
                         None => {
                             miss_row_indices.push(row_idx);
                             miss_inputs.push(inputs[row_idx].clone());
@@ -3961,25 +3967,49 @@ pub(crate) async fn apply_model_invocations(
                 (r.clone(), r)
             };
             // The memoization cache stores the *final* (calibrated when
-            // available) value, matching what downstream rules consume.
-            // Track per-miss raws alongside so the provenance store
-            // sees both. For cache hits, we don't have raws — the
-            // provenance record for that row gets None for `raw` and
-            // the cached value as `calibrated` (the only thing we
-            // remembered). Future slice can extend the cache to carry
-            // both; current behavior matches pre-fix correctness for
-            // EXPLAIN of cache hits.
-            let mut row_raw: Vec<Option<f64>> = vec![None; n_rows];
+            // available) value, matching what downstream rules consume, with
+            // the raw output beside it for the provenance of a later hit.
             for (i, &row_idx) in miss_row_indices.iter().enumerate() {
                 probs[row_idx] = miss_calibrated[i];
                 row_raw[row_idx] = Some(miss_raws[i]);
                 if let Some(c) = cache {
-                    c.insert(
+                    c.insert_with_raw(
                         &invocation.model_name,
                         calibrator_key,
                         input_hashes[row_idx],
+                        miss_raws[i],
                         miss_calibrated[i],
                     );
+                }
+            }
+
+            // A hit on an entry inserted without its raw output (through the
+            // public `ModelInvocationCache::insert`) under a calibrator: the
+            // raw output is recomputed for the provenance record, which must
+            // not report the calibrated value as raw. Without a calibrator,
+            // raw is the final value.
+            if provenance_store.is_some() && calibrator.is_some() {
+                let unknown: Vec<usize> = (0..n_rows).filter(|&i| row_raw[i].is_none()).collect();
+                if !unknown.is_empty() {
+                    let unknown_inputs: Vec<ClassifyInput> =
+                        unknown.iter().map(|&i| inputs[i].clone()).collect();
+                    let pairs = classifier
+                        .raw_and_calibrated(&unknown_inputs)
+                        .await
+                        .map_err(|e| {
+                            datafusion::error::DataFusionError::Execution(e.to_string())
+                        })?;
+                    if pairs.len() != unknown_inputs.len() {
+                        return Err(datafusion::error::DataFusionError::Execution(format!(
+                            "classifier '{}' raw_and_calibrated returned {} outputs for {} inputs",
+                            invocation.model_name,
+                            pairs.len(),
+                            unknown_inputs.len()
+                        )));
+                    }
+                    for (&row_idx, (raw, _)) in unknown.iter().zip(pairs) {
+                        row_raw[row_idx] = Some(raw);
+                    }
                 }
             }
 
@@ -3993,18 +4023,11 @@ pub(crate) async fn apply_model_invocations(
             if let Some(store) = provenance_store {
                 for row_idx in 0..n_rows {
                     let calibrated_value = probs[row_idx];
-                    let (raw_value, calibrated) = match (row_raw[row_idx], &calibrator) {
-                        (Some(raw), Some(_)) => (raw, Some(calibrated_value)),
-                        (Some(raw), None) => (raw, None),
-                        // Cache hit: we only have the calibrated value.
-                        // Report it as raw with `calibrated == raw` to
-                        // preserve telemetry shape; document this in
-                        // the field doc.
-                        (None, _) => (
-                            calibrated_value,
-                            calibrator.as_ref().map(|_| calibrated_value),
-                        ),
-                    };
+                    // Every row's raw output is known here (a miss, a hit
+                    // that kept it, or recomputed above); without a
+                    // calibrator a hit's value is the raw output.
+                    let raw_value = row_raw[row_idx].unwrap_or(calibrated_value);
+                    let calibrated = calibrator.as_ref().map(|_| calibrated_value);
                     let band = calibrator
                         .as_ref()
                         .and_then(|c| c.confidence_band(calibrated_value));
@@ -4973,7 +4996,8 @@ async fn precompute_neighbor_feature_maps(
         // the pattern in projection.rs / procedure_template.rs.
         // The leases are held until the walk below is done, so no CSR it reads
         // is evicted under it.
-        let edge_ver = storage.get_edge_version_by_id(edge_type_id);
+        // The snapshot's row-version ceiling for a pinned view.
+        let edge_ver = storage.snapshot_version_hwm();
         let mut csr_leases = Vec::new();
         for dir in direction.store_directions() {
             csr_leases.push(

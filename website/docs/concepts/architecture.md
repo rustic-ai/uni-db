@@ -193,7 +193,7 @@ flowchart TB
 **Key Optimizations:**
 - **Predicate Pushdown**: Push filters to storage layer (Lance)
 - **Projection Pruning**: Only load required columns
-- **Index Selection**: Choose optimal indexes for scans
+- **Index Use by Rule**: Each `AND`-ed predicate on a property with an online index is served by that index (equality, `IN`, ranges, `STARTS WITH`, `IS NULL` on a scalar index; list membership on an inverted index; `CONTAINS` on a JSON full-text index). There is no cost model: statistics never choose a plan, and when several indexes apply their predicates are combined into one storage filter rather than one index being picked. See [Query Planning](../internals/query-planning.md).
 - **Anchored pattern order**: No cost-based join ordering. Comma-separated
   paths in one `MATCH` are reordered greedily, without statistics, so each path
   starts from a variable already in scope, and a path whose far end is bound

@@ -277,11 +277,11 @@ flowchart TB
   "version_high_water_mark": 4211,
   "wal_high_water_mark": 98,
   "vertices": {
-    "Paper": { "version": 7, "count": 1000000, "lance_version": 0 },
-    "Author": { "version": 3, "count": 250000, "lance_version": 0 }
+    "Paper": { "version": 7, "count": 1000000 },
+    "Author": { "version": 3, "count": 250000 }
   },
   "edges": {
-    "CITES": { "version": 3, "count": 5000000, "lance_version": 0 }
+    "CITES": { "version": 3, "count": 5000000 }
   },
   "next_vid": 1310720,
   "next_eid": 5242880,

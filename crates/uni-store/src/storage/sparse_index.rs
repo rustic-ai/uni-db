@@ -216,6 +216,13 @@ impl std::fmt::Debug for SparseVectorIndex {
 }
 
 impl SparseVectorIndex {
+    /// Whether the postings dataset exists: a build (even over no rows)
+    /// writes it, so a recorded index without one was never built.
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        self.dataset.is_some()
+    }
+
     /// The on-disk dataset path for this index's postings.
     fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
         format!("{base_uri}/indexes/{label}/{property}_sparse")

@@ -202,6 +202,26 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         host.execute_write_cypher(cypher)
     }
 
+    fn query_rows(
+        &self,
+        cypher: &str,
+        params: &std::collections::HashMap<String, uni_common::Value>,
+    ) -> Result<uni_plugin::scheduler::QueryRows, uni_plugin::FnError> {
+        self.wired_executor(0xD25)?
+            .query_read_cypher(cypher, params)
+            .map_err(|e| uni_plugin::FnError::new(0xD25, e))
+    }
+
+    fn submit_cypher_with_params(
+        &self,
+        cypher: &str,
+        params: &std::collections::HashMap<String, uni_common::Value>,
+    ) -> Result<(), uni_plugin::FnError> {
+        self.wired_executor(0xD26)?
+            .execute_write_cypher_with_params(cypher, params)
+            .map_err(|e| uni_plugin::FnError::new(0xD26, e))
+    }
+
     fn flush_checkpoint(&self) -> Result<(), uni_plugin::FnError> {
         self.persistence
             .flush_checkpoint()
@@ -245,6 +265,25 @@ impl JobHost for SchedulerJobHost {
 }
 
 impl SchedulerHost {
+    /// The host's Cypher executor, or an error with `code` when none is
+    /// wired. Unlike the scheduled-job path, which tolerates a shutdown race,
+    /// a caller waiting on a result must be told nothing ran.
+    fn wired_executor(
+        &self,
+        code: u32,
+    ) -> Result<&Arc<dyn HostCypherExecutor>, uni_plugin::FnError> {
+        self.job_host
+            .as_ref()
+            .and_then(|host| host.host_executor.get())
+            .ok_or_else(|| {
+                uni_plugin::FnError::new(
+                    code,
+                    "scheduler host has no Cypher executor wired (the database is opening \
+                     or shutting down)",
+                )
+            })
+    }
+
     /// Construct a scheduler host wired to the supplied
     /// [`PluginRegistry`] and `ShutdownHandle`, spawning the driving
     /// loop on the ambient tokio runtime.

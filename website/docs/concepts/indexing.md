@@ -412,19 +412,11 @@ MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020 RETURN p
 MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
 ```
 
-### Index Selection
+### How the Planner Uses Indexes
 
-Uni's query planner automatically selects indexes:
+The planner uses an index by rule; there is no cost model, and no index is chosen over another by estimated cost. The `WHERE` clause is split on `AND`, and each conjunct on a property of the scanned label is served by an online index of that property when its shape fits: `=`, `IN`, `<`, `<=`, `>`, `>=`, `STARTS WITH` and `IS [NOT] NULL` on a scalar index. Every conjunct served this way goes to storage in one combined filter, where each property's index serves its part, so the first query above reaches both `paper_venue` and `paper_year`. Predicates joined by `OR`, predicates on a function of a property, and edge-property predicates are not served by an index; they are applied as filters. The whole `WHERE` is applied again above the scan, so an index only narrows the rows read.
 
-```
-Query: MATCH (p:Paper) WHERE p.year > 2020 AND p.venue = 'NeurIPS'
-
-Plan:
-├── Project [p.title]
-│   └── Scan [:Paper]
-│         ↳ Index: paper_venue_year (venue='NeurIPS', year>2020)
-│         ↳ Predicate Pushdown: venue = 'NeurIPS' AND year > 2020
-```
+Run the query under `EXPLAIN` to see the plan the planner built.
 
 ---
 
@@ -857,8 +849,8 @@ Indexes integrate with Uni's predicate pushdown optimization:
 │      ├── p.year > 2020      → Pushable (scalar index or Lance filter)      │
 │      └── p.title CONTAINS   → Residual (post-load filter)                  │
 │                                                                             │
-│   2. Index Selection                                                        │
-│      └── paper_year index available? Yes → Use index scan                  │
+│   2. Index Use (by rule, no cost model)                                     │
+│      └── paper_year index online? Yes → Use index scan                     │
 │                                                                             │
 │   3. Execution                                                              │
 │      ├── Index Scan: year > 2020 → VIDs [v1, v2, v3, ...]                  │

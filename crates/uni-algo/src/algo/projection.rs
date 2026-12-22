@@ -563,7 +563,9 @@ impl ProjectionBuilder {
     ) -> Result<uni_store::storage::adjacency_budget::CsrLeaseSet> {
         let mut leases = uni_store::storage::adjacency_budget::CsrLeaseSet::new();
         for &type_id in edge_type_ids {
-            let edge_ver = self.storage.get_edge_version_by_id(type_id);
+            // A pinned view warms its own CSR at the snapshot's row-version
+            // ceiling, as `ensure_adjacency_warmed` does; a live view, unfiltered.
+            let edge_ver = self.storage.snapshot_version_hwm();
             leases.push(
                 self.storage
                     .warm_adjacency(type_id, CacheDir::Outgoing, edge_ver)

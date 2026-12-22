@@ -1614,6 +1614,140 @@ impl IndexManager {
         }
     }
 
+    /// Reconciles each recorded index status with the artifacts on disk, then
+    /// rebuilds the indexes found wanting. Returns the names of the indexes
+    /// marked `Stale`.
+    ///
+    /// The declaration paths publish an index to the catalog and then build
+    /// it, and a rebuild records `Building` before it builds. A crash between
+    /// the two, or a vector index declared before its label had a table (the
+    /// flush builds none: [`Self::ensure_declared_indexes`] covers scalar and
+    /// full-text indexes only), leaves an index that reads `ONLINE` (or
+    /// `BUILDING`, which no trigger picks up) with no artifact behind it.
+    ///
+    /// An index is marked `Stale` when it is recorded `Building` (no build
+    /// survives a process), or recorded `Online` over a label table with rows
+    /// that holds no artifact for it: a scalar index whose columns carry no
+    /// index, a full-text, JSON full-text or vector index (other than L1,
+    /// which needs none) with no index of its name, a set-membership inverted
+    /// or sparse index with no postings dataset. The `Stale` status is
+    /// saved first, so a crash during the rebuild that follows leaves the
+    /// index `Stale`, never `Online`; then each affected label is rebuilt
+    /// as `db.indexes().rebuild(label)` would, reading the head versions. A
+    /// failed rebuild is logged and the index stays `Stale` for the rebuild
+    /// policy (the rebuild worker when `auto_rebuild_enabled`, otherwise an
+    /// explicit rebuild); the open goes on. The caller publishes the read cut.
+    ///
+    /// An index over a label with no flushed rows is left as recorded: there
+    /// is nothing to index, and the first flush builds a scalar or full-text
+    /// one. Runs at a writable primary open only; a fork's catalog is never saved.
+    ///
+    /// # Errors
+    ///
+    /// A backend listing or row count failed, or the catalog could not be
+    /// saved.
+    #[cfg(feature = "lance-backend")]
+    pub async fn reconcile_index_artifacts(&self) -> Result<Vec<String>> {
+        use uni_common::core::schema::IndexStatus;
+        if self.forked {
+            return Ok(Vec::new());
+        }
+        let Some(backend) = self.backend.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let schema = self.schema_manager.schema();
+        let mut stale: Vec<(String, String)> = Vec::new();
+        let mut listed: HashMap<String, Option<Vec<crate::backend::types::IndexInfo>>> =
+            HashMap::new();
+        for idx in &schema.indexes {
+            let label = idx.label().to_string();
+            if !schema.labels.contains_key(&label) {
+                continue;
+            }
+            let status = &idx.metadata().status;
+            if *status == IndexStatus::Building {
+                stale.push((idx.name().to_string(), label));
+                continue;
+            }
+            if *status != IndexStatus::Online {
+                continue;
+            }
+            if let IndexDefinition::Vector(cfg) = idx
+                && matches!(cfg.metric, DistanceMetric::L1)
+            {
+                continue;
+            }
+            if !listed.contains_key(&label) {
+                let table = table_names::vertex_table_name(&label);
+                let existing = if backend.table_exists(&table).await?
+                    && backend.count_rows(&table, None).await? > 0
+                {
+                    Some(backend.list_indexes(&table).await?)
+                } else {
+                    None
+                };
+                listed.insert(label.clone(), existing);
+            }
+            let Some(existing) = listed.get(&label).and_then(Option::as_ref) else {
+                continue;
+            };
+            let named = |name: &str| existing.iter().any(|i| i.name == name);
+            let covers = |props: &[String]| {
+                existing.iter().any(|i| {
+                    i.columns.len() == props.len() && props.iter().all(|p| i.columns.contains(p))
+                })
+            };
+            let missing = match idx {
+                IndexDefinition::Scalar(cfg) => self.scalar_needs_build(&schema, cfg, &covers),
+                // uni's own postings datasets, read at the head.
+                IndexDefinition::Inverted(cfg) => {
+                    !InvertedIndex::open(&self.base_uri, cfg.clone(), self.read_cut.clone(), false)
+                        .await?
+                        .is_built()
+                }
+                IndexDefinition::Sparse(cfg) => !SparseVectorIndex::open(
+                    &self.base_uri,
+                    cfg.clone(),
+                    self.read_cut.clone(),
+                    false,
+                )
+                .await?
+                .is_built(),
+                other => !named(other.name()),
+            };
+            if missing {
+                stale.push((idx.name().to_string(), label));
+            }
+        }
+        drop(schema);
+        if stale.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (name, label) in &stale {
+            warn!(
+                index = %name,
+                label = %label,
+                "index recorded ONLINE or BUILDING has no artifact; marked STALE and rebuilt"
+            );
+            self.schema_manager
+                .update_index_metadata(name, |m| m.status = IndexStatus::Stale)?;
+        }
+        self.schema_manager.save().await?;
+        let mut labels: Vec<&str> = stale.iter().map(|(_, l)| l.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        for label in labels {
+            if let Err(e) = self.rebuild_indexes_for_label(label).await {
+                warn!(
+                    label = %label,
+                    error = %e,
+                    "could not rebuild the label's indexes at open; they stay STALE"
+                );
+            }
+        }
+        Ok(stale.into_iter().map(|(name, _)| name).collect())
+    }
+
     /// Upgrade every scalar index whose key needs a table rewrite (see
     /// `needs_key_upgrade`): re-derive the key over the label's
     /// flushed rows, build it, and restore the label's other indexes, which

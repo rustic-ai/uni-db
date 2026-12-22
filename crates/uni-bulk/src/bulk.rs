@@ -2522,11 +2522,8 @@ impl BulkWriter {
                     .or_insert(LabelSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.count = count as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
         }
 
         // Update counts and versions for touched edge types
@@ -2540,11 +2537,8 @@ impl BulkWriter {
                         .or_insert(EdgeSnapshot {
                             version: 0,
                             count: 0,
-                            lance_version: 0,
                         });
                 current_snap.count = count as u64;
-                // LanceDB tables don't expose Lance version directly
-                current_snap.lance_version = 0;
             }
         }
 

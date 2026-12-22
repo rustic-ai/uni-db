@@ -42,5 +42,6 @@ pub mod valid_at_test;
 pub mod versioned_read_after_delete;
 pub mod vertex_edge_cases;
 pub mod wal_coordination;
+pub mod wal_replay_not_null;
 pub mod write_backpressure_test;
 pub mod writer_test;

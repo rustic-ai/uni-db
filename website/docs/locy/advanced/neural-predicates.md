@@ -54,7 +54,7 @@ At invocation time the runtime:
 1. Builds one `ClassifyInput` per matching row, where the input dict is keyed by the model's `INPUT` binding name and the value is the evaluated argument expression at the call site (so `failure_likelihood(a.score)` produces `{"a": <a.score value>}`).
 2. Batches all input rows and calls `classifier.classify(&batch).await` once.
 3. Wires the returned probability into the rule's `YIELD` (or `ALONG`, or `FOLD`).
-4. When `LocyConfig.classifier_provenance_store` is set (a Python dict passed to `with_config` sets one), records the raw probability, calibrated probability and confidence band per `(model_name, input_hash)`, for `EXPLAIN` to look up later.
+4. When `LocyConfig.classifier_provenance_store` is set (a Python dict passed to `with_config` sets one), records the raw probability, calibrated probability and confidence band per `(model_name, input_hash)`, for `EXPLAIN` to look up later. An output served from the memoization cache still reports the classifier's raw probability: the cache keeps it beside the final value.
 
 ## Feature Sources
 
@@ -320,7 +320,7 @@ A `ConfidenceBand` has three fields:
 
 In Python each record is a dict with the same five keys; `confidence_band` is `None` or a dict with `lower`, `upper`, `source` (`'conformal'`, `'ensemble_variance'` or `'credal'`) and `source_params` (for example `{'alpha': 0.1}`).
 
-The record does not carry the feature values, the model's `VERSION` or its xervo alias. EXPLAIN reads each record from the provenance store that the evaluation filled. When the store has no entry for an invocation (no store configured, or a row the evaluation never scored), EXPLAIN calls the registered classifier again on inputs rebuilt from the derived row; `semantic_match` and graph-structural arguments cannot be rebuilt there and arrive as null.
+The record does not carry the feature values, the model's `VERSION` or its xervo alias. EXPLAIN reads each record from the provenance store that the evaluation filled; every run has one (the caller's `classifier_provenance_store`, or one the run creates), and every row the evaluation scored is recorded in it. EXPLAIN never calls the classifier again: a missing record is an internal error, not a silently incomplete explanation.
 
 ## Semiring Choice
 

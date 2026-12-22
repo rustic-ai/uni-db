@@ -477,7 +477,8 @@ impl NeuralProvenanceStore {
 /// follow-up can swap the inner type without changing the public API.
 #[derive(Debug, Default)]
 pub struct ModelInvocationCache {
-    inner: KeyedStore<(String, u64, u64), f64>,
+    /// `(raw output when known, final output)` per key.
+    inner: KeyedStore<(String, u64, u64), (Option<f64>, f64)>,
     max_entries: usize,
 }
 
@@ -494,6 +495,19 @@ impl ModelInvocationCache {
     /// `calibrator` is the [`calibrator_fingerprint`] of the classifier the
     /// value would come from.
     pub fn get(&self, model: &str, calibrator: u64, input_hash: u64) -> Option<f64> {
+        self.get_with_raw(model, calibrator, input_hash)
+            .map(|(_, value)| value)
+    }
+
+    /// Lookup returning `(raw, value)`: the base classifier's raw output, when
+    /// the entry was inserted with one ([`Self::insert_with_raw`]), beside the
+    /// final value.
+    pub fn get_with_raw(
+        &self,
+        model: &str,
+        calibrator: u64,
+        input_hash: u64,
+    ) -> Option<(Option<f64>, f64)> {
         self.inner.get(&(model.to_string(), calibrator, input_hash))
     }
 
@@ -506,7 +520,24 @@ impl ModelInvocationCache {
     pub fn insert(&self, model: &str, calibrator: u64, input_hash: u64, value: f64) {
         self.inner.insert_bounded(
             (model.to_string(), calibrator, input_hash),
-            value,
+            (None, value),
+            self.max_entries,
+        );
+    }
+
+    /// [`Self::insert`], also keeping the base classifier's `raw` output, so
+    /// a later hit can report it in EXPLAIN's provenance.
+    pub fn insert_with_raw(
+        &self,
+        model: &str,
+        calibrator: u64,
+        input_hash: u64,
+        raw: f64,
+        value: f64,
+    ) {
+        self.inner.insert_bounded(
+            (model.to_string(), calibrator, input_hash),
+            (Some(raw), value),
             self.max_entries,
         );
     }

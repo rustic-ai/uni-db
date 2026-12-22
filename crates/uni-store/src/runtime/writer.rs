@@ -1346,6 +1346,125 @@ impl Writer {
             .replay_mutations(mutations)
     }
 
+    /// The `(entity, property)` pairs of every declared `NOT NULL` property
+    /// a live row of the current L0 buffer holds no value for, sorted.
+    ///
+    /// After WAL replay these are committed rows written before the property
+    /// was enforced (an older binary, or a commit made before the declaration
+    /// reached the catalog). Tombstoned rows are not counted.
+    pub fn replayed_not_null_violations(&self) -> Vec<(String, String)> {
+        let schema = self.schema_manager.schema();
+        let l0 = self.l0_manager.get_current();
+        let l0 = l0.read();
+        let mut found: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut check = |entity: &str, props: &Properties| {
+            let Some(declared) = schema.properties.get(entity) else {
+                return;
+            };
+            for (name, meta) in declared {
+                if !meta.nullable && props.get(name).is_none_or(Value::is_null) {
+                    found.insert((entity.to_string(), name.clone()));
+                }
+            }
+        };
+        let none_v = Properties::new();
+        for (vid, labels) in &l0.vertex_labels {
+            if l0.vertex_tombstones.contains(vid) {
+                continue;
+            }
+            let props = l0.vertex_properties.get(vid).unwrap_or(&none_v);
+            for label in labels {
+                check(label, props);
+            }
+        }
+        // Keyed by `edge_types`: an edge inserted with no properties has no
+        // `edge_properties` entry.
+        let none = Properties::new();
+        for (eid, edge_type) in &l0.edge_types {
+            if l0.tombstones.contains_key(eid) {
+                continue;
+            }
+            check(edge_type, l0.edge_properties.get(eid).unwrap_or(&none));
+        }
+        found.into_iter().collect()
+    }
+
+    /// Records nullable every declared `NOT NULL` property that replayed
+    /// committed rows lack, so they can be flushed; returns the pairs relaxed.
+    ///
+    /// WAL replay applies committed history as written, and a row without a
+    /// required value made every flush fail on the non-nullable column. The
+    /// value cannot be invented and the commit cannot be dropped, so the
+    /// declaration yields, as a `NOT NULL` declared over a populated entity
+    /// does (`StorageManager::new_property_nullability`): storage first (each
+    /// stored label or delta table's column is relaxed, then the read cut is
+    /// published), catalog second (one DDL transaction). Logged at `warn!`.
+    /// Call at a writable primary open, after replay and before the store
+    /// serves; never on a fork, whose catalog is never saved.
+    ///
+    /// # Errors
+    ///
+    /// A stored column could not be relaxed, or the catalog not saved.
+    pub async fn relax_replayed_not_null(&self) -> Result<Vec<(String, String)>> {
+        let violations = self.replayed_not_null_violations();
+        if violations.is_empty() {
+            return Ok(violations);
+        }
+        let backend = self.storage.head_backend();
+        let schema = self.schema_manager.schema();
+        for (entity, property) in &violations {
+            tracing::warn!(
+                entity = %entity,
+                property = %property,
+                "WAL replay: committed rows lack this NOT NULL property; recording it as \
+                 nullable so they can be flushed"
+            );
+            let tables: Vec<String> = if schema.labels.contains_key(entity) {
+                vec![crate::backend::table_names::vertex_table_name(entity)]
+            } else {
+                vec![
+                    crate::backend::table_names::delta_table_name(entity, "fwd"),
+                    crate::backend::table_names::delta_table_name(entity, "bwd"),
+                ]
+            };
+            for table in tables {
+                let stored_strict = backend
+                    .get_table_schema(&table)
+                    .await?
+                    .and_then(|s| s.field_with_name(property).ok().map(|f| !f.is_nullable()))
+                    .unwrap_or(false);
+                if stored_strict {
+                    backend
+                        .evolve_table_schema(&table, &[], std::slice::from_ref(property))
+                        .await?;
+                }
+            }
+        }
+        drop(schema);
+        self.storage.publish_cut().await?;
+        let relax = violations.clone();
+        self.schema_manager
+            .transact(
+                move |draft| {
+                    let mut next = draft.schema().clone();
+                    for (entity, property) in &relax {
+                        if let Some(meta) = next
+                            .properties
+                            .get_mut(entity)
+                            .and_then(|p| p.get_mut(property))
+                        {
+                            meta.nullable = true;
+                        }
+                    }
+                    draft.replace(next)
+                },
+                |_| async { Ok(()) },
+            )
+            .await?;
+        Ok(violations)
+    }
+
     /// Rebuild what replayed mutations do not restore by themselves; call
     /// once after the last [`Self::apply_replayed_mutations`].
     pub fn finish_wal_replay(&self) {
@@ -6358,7 +6477,6 @@ impl Writer {
                 .or_insert(LabelSnapshot {
                     version: 0,
                     count: 0,
-                    lance_version: 0,
                 })
                 .count += rows as u64;
         }
@@ -7841,12 +7959,9 @@ impl Writer {
                     .or_insert(EdgeSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.version += 1;
             current_snap.count += entries.len() as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
 
             // Note: No CSR invalidation needed. AdjacencyManager's overlay
             // already has these edges via dual-write in insert_edge/delete_edge.
@@ -8042,12 +8157,9 @@ impl Writer {
                     .or_insert(LabelSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.version += 1;
             current_snap.count += v_data.len() as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
 
             // Invalidate table cache to ensure next read picks up new version
             self.storage.invalidate_table_cache(label_name);

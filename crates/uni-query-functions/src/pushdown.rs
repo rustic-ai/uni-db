@@ -355,7 +355,8 @@ impl KeyedPredicate {
 /// Analyzer that considers available indexes when categorizing predicates.
 ///
 /// Unlike `PredicateAnalyzer` which only categorizes into pushable/residual,
-/// this analyzer routes predicates to the most optimal execution path:
+/// this analyzer routes each `AND`-ed predicate to the first path that fits,
+/// in a fixed order (a rule, not a cost model: no statistics are consulted):
 /// 1. UID index lookup (most selective, O(1) lookup)
 /// 2. BTree prefix scan (STARTS WITH on scalar-indexed properties)
 /// 3. JSON FTS lookup (BM25 full-text search)

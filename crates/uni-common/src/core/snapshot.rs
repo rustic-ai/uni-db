@@ -55,11 +55,16 @@ pub struct SnapshotManifest {
 /// Labels and edge types capture the identical shape, so one struct serves
 /// both via the [`LabelSnapshot`] / [`EdgeSnapshot`] aliases — the map key
 /// (in [`SnapshotManifest::vertices`] vs `edges`) already conveys which kind.
+///
+/// The Lance version of each table a manifest names lives in
+/// [`SnapshotManifest::tables`]. Manifests written before this struct lost
+/// its `lance_version` field (always written `0`) still load: the key is
+/// ignored. It was read as a row-version ceiling, a different unit from a
+/// Lance dataset version, so a stamped value would have hidden rows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EntitySnapshot {
     pub version: u32,
     pub count: u64,
-    pub lance_version: u64,
 }
 
 /// Snapshot counters for a vertex label. Alias of [`EntitySnapshot`].
@@ -108,5 +113,18 @@ mod tests {
         let back: SnapshotManifest =
             serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!((back.next_vid, back.next_eid), (Some(1000), Some(2000)));
+    }
+
+    #[test]
+    fn a_manifest_with_the_retired_lance_version_key_still_loads() {
+        let old = r#"{"snapshot_id":"s","name":null,"created_at":"2026-01-01T00:00:00Z",
+            "parent_snapshot":null,"schema_version":1,"version_high_water_mark":3,
+            "wal_high_water_mark":2,
+            "vertices":{"P":{"version":1,"count":4,"lance_version":0}},
+            "edges":{"R":{"version":2,"count":5,"lance_version":7}}}"#;
+        let m: SnapshotManifest = serde_json::from_str(old).unwrap();
+        assert_eq!((m.vertices["P"].version, m.vertices["P"].count), (1, 4));
+        assert_eq!((m.edges["R"].version, m.edges["R"].count), (2, 5));
+        assert!(!serde_json::to_string(&m).unwrap().contains("lance_version"));
     }
 }

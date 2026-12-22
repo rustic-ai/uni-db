@@ -24,8 +24,10 @@
 //!   `status`, `consecutive_failures`.
 //! - `uni.periodic.submit(cypher)` — synchronously run one write-mode
 //!   Cypher body through the scheduler.
-//! - `uni.periodic.iterate(query, mutating_query, options_json)` —
-//!   APOC-style batched-update (v1: single-pass).
+//! - `uni.periodic.iterate(query, mutating_query, options_json)` — run
+//!   the read-only driver `query`, then the mutating query once per batch
+//!   of `batchSize` driver rows, each batch in its own transaction; see
+//!   [`iterate_invoke`] for the options and binding rules.
 //! - `uni.periodic.commit()` — sync sentinel; v1 no-op.
 
 // Rust guideline compliant
@@ -34,10 +36,14 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt32Array};
+use std::collections::HashMap;
+
+use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
+use uni_common::Value;
+use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::scheduler::SchedulerControl;
 use uni_plugin::traits::background::Schedule;
@@ -151,7 +157,7 @@ impl PeriodicProc {
                 yields: vec![
                     Field::new("qname", DataType::Utf8, false),
                     Field::new("status", DataType::Utf8, false),
-                    Field::new("consecutive_failures", DataType::UInt32, false),
+                    Field::new("consecutive_failures", DataType::Int64, false),
                 ],
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
@@ -179,28 +185,38 @@ impl PeriodicProc {
                         name: smol_str::SmolStr::new("query"),
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
-                        doc: "Driver Cypher query (read-mode) returning rows to mutate.".to_owned(),
+                        doc: "Read-only driver Cypher query; its rows feed the batches.".to_owned(),
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("mutating_query"),
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
-                        doc: "Mutating Cypher body, invoked once per batch.".to_owned(),
+                        doc: "Write Cypher run once per batch, in its own transaction, with each \
+                              driver column bound as a variable of the same name (one row per \
+                              driver row) and the batch as `$_batch`."
+                            .to_owned(),
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("options_json"),
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
-                        doc: "JSON options blob, e.g. `{\"batchSize\": 1000}`. v1: sequential only."
+                        doc: "JSON object: `batchSize` (positive integer, default 1000), `params` \
+                              (map passed to both queries), `parallel` (only `false`). Any other \
+                              key is refused."
                             .to_owned(),
                     },
                 ],
-                yields: vec![Field::new("batches", DataType::UInt32, false)],
+                yields: vec![
+                    Field::new("batches", DataType::Int64, false),
+                    Field::new("total", DataType::Int64, false),
+                ],
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 retry_contract: None,
                 batch_input: None,
-                docs: "APOC-style batched-update pattern (sequential v1).".to_owned(),
+                docs: "Run a read-only driver query and apply a write query to its rows in \
+                       batches, one transaction per batch."
+                    .to_owned(),
             },
             Self::Commit => ProcedureSignature {
                 args: vec![],
@@ -366,15 +382,21 @@ fn list_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchSt
     let schema: SchemaRef = Arc::new(Schema::new(vec![
         Field::new("qname", DataType::Utf8, false),
         Field::new("status", DataType::Utf8, false),
-        Field::new("consecutive_failures", DataType::UInt32, false),
+        Field::new("consecutive_failures", DataType::Int64, false),
     ]));
     let qnames: Vec<String> = records.iter().map(|r| r.id.to_string()).collect();
     let statuses: Vec<String> = records.iter().map(|r| format!("{:?}", r.status)).collect();
-    let failures: Vec<u32> = records.iter().map(|r| r.consecutive_failures).collect();
+    // Int64: Cypher integers are 64-bit, and the procedure-output decoder
+    // refuses UInt32, so a UInt32 column made every `CALL uni.periodic.list()`
+    // fail.
+    let failures: Vec<i64> = records
+        .iter()
+        .map(|r| i64::from(r.consecutive_failures))
+        .collect();
     let cols: Vec<Arc<dyn Array>> = vec![
         Arc::new(StringArray::from(qnames)),
         Arc::new(StringArray::from(statuses)),
-        Arc::new(UInt32Array::from(failures)),
+        Arc::new(Int64Array::from(failures)),
     ];
     let batch = RecordBatch::try_new(schema, cols).map_err(|e| {
         FnError::new(
@@ -394,24 +416,173 @@ fn submit_invoke(
     single_bool("submitted", true)
 }
 
+/// Default number of driver rows per batch.
+pub const ITERATE_DEFAULT_BATCH_SIZE: u64 = 1000;
+
+/// The parameter a batch's rows are bound to.
+const BATCH_PARAM: &str = "_batch";
+
+/// The options of `uni.periodic.iterate`.
+#[derive(Debug, Clone, PartialEq)]
+struct IterateOptions {
+    batch_size: usize,
+    params: HashMap<String, Value>,
+}
+
+/// Reads the `options_json` argument of `uni.periodic.iterate`.
+///
+/// Every key is consumed or refused: `batchSize` (a positive integer),
+/// `params` (a map, none named `_batch`), `parallel` (only `false`: batches
+/// run one after another, each in its own transaction, and concurrent
+/// batches over one driver result are not implemented).
+fn parse_iterate_options(options_json: &str) -> Result<IterateOptions, OptionError> {
+    const CONTEXT: &str = "uni.periodic.iterate";
+    let json: serde_json::Value = serde_json::from_str(options_json).map_err(|e| {
+        OptionError::new(
+            CONTEXT,
+            None,
+            OptionErrorKind::NotAMap,
+            format!(
+                "options_json is not valid JSON ({e}); pass a JSON object such as \
+                 '{{\"batchSize\": 1000}}', or '{{}}' for the defaults"
+            ),
+        )
+    })?;
+    let mut opts = OptionMap::from_json(CONTEXT, &json)?;
+    let batch_size = opts
+        .take_in::<u64, _>("batchSize", 1..)?
+        .unwrap_or(ITERATE_DEFAULT_BATCH_SIZE);
+    let batch_size = usize::try_from(batch_size)
+        .map_err(|_| opts.invalid("batchSize", "is larger than this platform can address"))?;
+    let params = opts
+        .take::<HashMap<String, Value>>("params")?
+        .unwrap_or_default();
+    if params.contains_key(BATCH_PARAM) {
+        return Err(opts.invalid(
+            "params",
+            "may not name the parameter `_batch`, which holds each batch's rows; rename it",
+        ));
+    }
+    if opts.take::<bool>("parallel")? == Some(true) {
+        return Err(opts.invalid(
+            "parallel",
+            "cannot be true: parallel batches are not supported, batches run one after \
+             another, each in its own transaction; omit `parallel` or pass `false`",
+        ));
+    }
+    opts.finish()?;
+    Ok(IterateOptions { batch_size, params })
+}
+
+/// Quotes `name` as a Cypher identifier.
+fn quote_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// The statement one batch runs: `mutating_query` behind a prefix that
+/// unwinds `$_batch` and binds every driver column by its name.
+fn batch_statement(columns: &[String], mutating_query: &str) -> String {
+    let bindings: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            let q = quote_identifier(c);
+            format!("{BATCH_PARAM}.{q} AS {q}")
+        })
+        .collect();
+    format!(
+        "UNWIND ${BATCH_PARAM} AS {BATCH_PARAM} WITH {} {mutating_query}",
+        bindings.join(", ")
+    )
+}
+
+/// `uni.periodic.iterate(query, mutating_query, options_json)`.
+///
+/// Runs the read-only driver `query` once (with `params`), reading its whole
+/// result before any batch runs, so batches never change what the driver
+/// sees. Then, for each run of `batchSize` driver rows, runs
+/// `mutating_query` in its own transaction, committed before the next batch
+/// starts. Each driver column is bound in the mutating query as a variable
+/// of the same name, one row per driver row (the statement is prefixed with
+/// `UNWIND $_batch AS _batch WITH _batch.col AS col, ...`), and the batch
+/// itself is the parameter `$_batch`, a list of maps from column name to
+/// value; `params` are passed too. The batches run outside the calling
+/// statement's transaction: a caller's rollback does not undo them.
+///
+/// Yields one row: `batches` (committed batches) and `total` (driver rows).
+///
+/// # Errors
+///
+/// An invalid option is refused before anything runs. A failing driver
+/// query runs no batch. A failing batch is rolled back and stops the run;
+/// the error names it and how many batches committed before it, and those
+/// stay committed.
 fn iterate_invoke(
     scheduler: &dyn SchedulerControl,
     args: &[ColumnarValue],
 ) -> Result<SendableRecordBatchStream, FnError> {
-    let _query = extract_utf8(args, 0, "query")?;
+    let query = extract_utf8(args, 0, "query")?;
     let mutating_query = extract_utf8(args, 1, "mutating_query")?;
-    let _options_json = extract_utf8(args, 2, "options_json")?;
-    // v1: single-pass — execute the mutating query once. The
-    // driver-query loop is a v2 follow-up since it needs
-    // read-Cypher access that isn't yet on `SchedulerControl`.
-    scheduler.submit_cypher(&mutating_query)?;
-    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
-        "batches",
-        DataType::UInt32,
-        false,
-    )]));
-    let arr = Arc::new(UInt32Array::from(vec![1_u32])) as Arc<dyn Array>;
-    let batch = RecordBatch::try_new(schema, vec![arr])
+    let options_json = extract_utf8(args, 2, "options_json")?;
+    let options =
+        parse_iterate_options(&options_json).map_err(|e| FnError::new(0xB38, e.to_string()))?;
+
+    let driver = scheduler.query_rows(&query, &options.params).map_err(|e| {
+        FnError::new(
+            0xB39,
+            format!(
+                "uni.periodic.iterate: driver query failed, no batch ran: {}",
+                e.message
+            ),
+        )
+    })?;
+    let total = driver.rows.len();
+    let statement = batch_statement(&driver.columns, &mutating_query);
+    let batch_count = total.div_ceil(options.batch_size);
+    let mut committed = 0usize;
+    for (index, chunk) in driver.rows.chunks(options.batch_size).enumerate() {
+        let batch: Vec<Value> = chunk
+            .iter()
+            .map(|row| {
+                Value::Map(
+                    driver
+                        .columns
+                        .iter()
+                        .cloned()
+                        .zip(row.iter().cloned())
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut params = options.params.clone();
+        params.insert(BATCH_PARAM.to_owned(), Value::List(batch));
+        scheduler
+            .submit_cypher_with_params(&statement, &params)
+            .map_err(|e| {
+                FnError::new(
+                    0xB3A,
+                    format!(
+                        "uni.periodic.iterate: batch {} of {batch_count} failed and was rolled \
+                         back after {committed} batch(es) committed ({} of {total} driver rows); \
+                         later batches did not run: {}",
+                        index + 1,
+                        (committed * options.batch_size).min(total),
+                        e.message
+                    ),
+                )
+            })?;
+        committed += 1;
+    }
+
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("batches", DataType::Int64, false),
+        Field::new("total", DataType::Int64, false),
+    ]));
+    let as_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let cols: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(vec![as_i64(committed)])),
+        Arc::new(Int64Array::from(vec![as_i64(total)])),
+    ];
+    let batch = RecordBatch::try_new(schema, cols)
         .map_err(|e| FnError::new(0xB36, format!("uni.periodic.iterate: build batch: {e}")))?;
     Ok(batch_into_stream(batch))
 }
@@ -576,22 +747,166 @@ mod tests {
         assert!(cy[0].contains("CREATE (:Job"));
     }
 
+    /// `query_rows` answers with `driver_rows` (one `id` column); a
+    /// submitted statement whose `$_batch` has `fail_batch_len` rows fails.
+    #[derive(Debug, Default)]
+    struct IteratingScheduler {
+        driver_rows: Vec<i64>,
+        fail_batch_len: Option<usize>,
+        queried: Mutex<Vec<(String, HashMap<String, Value>)>>,
+        batches: Mutex<Vec<(String, HashMap<String, Value>)>>,
+    }
+
+    impl SchedulerControl for IteratingScheduler {
+        fn add_scheduled_job(&self, _: QName, _: Schedule) -> Result<(), FnError> {
+            Ok(())
+        }
+        fn cancel(&self, _: &QName) -> Result<bool, FnError> {
+            Ok(false)
+        }
+        fn list(&self) -> Vec<SchedulerJobRecord> {
+            Vec::new()
+        }
+        fn query_rows(
+            &self,
+            cypher: &str,
+            params: &HashMap<String, Value>,
+        ) -> Result<uni_plugin::scheduler::QueryRows, FnError> {
+            self.queried
+                .lock()
+                .push((cypher.to_owned(), params.clone()));
+            Ok(uni_plugin::scheduler::QueryRows {
+                columns: vec!["id".to_owned()],
+                rows: self
+                    .driver_rows
+                    .iter()
+                    .map(|i| vec![Value::Int(*i)])
+                    .collect(),
+            })
+        }
+        fn submit_cypher_with_params(
+            &self,
+            cypher: &str,
+            params: &HashMap<String, Value>,
+        ) -> Result<(), FnError> {
+            let len = match params.get("_batch") {
+                Some(Value::List(rows)) => rows.len(),
+                _ => 0,
+            };
+            if self.fail_batch_len == Some(len) {
+                return Err(FnError::new(1, "boom"));
+            }
+            self.batches
+                .lock()
+                .push((cypher.to_owned(), params.clone()));
+            Ok(())
+        }
+    }
+
+    fn iterate_args(options: &str) -> Vec<ColumnarValue> {
+        vec![
+            utf8("MATCH (n) RETURN n.id AS id"),
+            utf8("CREATE (:Seen {id: id})"),
+            utf8(options),
+        ]
+    }
+
     #[tokio::test]
-    async fn iterate_v1_executes_mutating_query_once() {
-        let rec = Arc::new(RecordingScheduler::default());
-        let p = plugin(PeriodicProc::Iterate, rec.clone());
-        let args = vec![
-            utf8("MATCH (n) WHERE n.stale RETURN n"),
-            utf8("MATCH (n) WHERE n.stale SET n.stale = false"),
-            utf8("{\"batchSize\": 1000}"),
-        ];
+    async fn iterate_runs_the_driver_then_one_statement_per_batch() {
+        let rec = Arc::new(IteratingScheduler {
+            driver_rows: (1..=5).collect(),
+            ..Default::default()
+        });
+        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, rec.clone());
         let _ = p
-            .invoke(ProcedureContext::default(), &args)
+            .invoke(
+                ProcedureContext::default(),
+                &iterate_args(r#"{"batchSize": 2, "params": {"k": 7}}"#),
+            )
             .expect("invoke");
-        let cy = rec.submitted_cyphers.lock();
-        // v1: only mutating_query is submitted (driver-loop is v2).
-        assert_eq!(cy.len(), 1);
-        assert!(cy[0].contains("SET n.stale"));
+        let queried = rec.queried.lock();
+        assert_eq!(queried.len(), 1);
+        assert_eq!(queried[0].0, "MATCH (n) RETURN n.id AS id");
+        assert_eq!(queried[0].1.get("k"), Some(&Value::Int(7)));
+        let batches = rec.batches.lock();
+        let sizes: Vec<usize> = batches
+            .iter()
+            .map(|(_, p)| match p.get("_batch") {
+                Some(Value::List(rows)) => rows.len(),
+                other => panic!("no _batch: {other:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, vec![2, 2, 1]);
+        assert_eq!(
+            batches[0].0,
+            "UNWIND $_batch AS _batch WITH _batch.`id` AS `id` CREATE (:Seen {id: id})"
+        );
+        assert!(
+            batches
+                .iter()
+                .all(|(_, p)| p.get("k") == Some(&Value::Int(7)))
+        );
+    }
+
+    #[tokio::test]
+    async fn iterate_stops_at_a_failing_batch() {
+        let rec = Arc::new(IteratingScheduler {
+            driver_rows: (1..=5).collect(),
+            fail_batch_len: Some(1),
+            ..Default::default()
+        });
+        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, rec.clone());
+        match p.invoke(
+            ProcedureContext::default(),
+            &iterate_args(r#"{"batchSize": 2}"#),
+        ) {
+            Ok(_) => panic!("a failing batch must fail the call"),
+            Err(e) => {
+                assert!(e.message.contains("batch 3 of 3"), "{}", e.message);
+                assert!(
+                    e.message.contains("after 2 batch(es) committed"),
+                    "{}",
+                    e.message
+                );
+            }
+        }
+        assert_eq!(rec.batches.lock().len(), 2);
+    }
+
+    #[test]
+    fn iterate_options_are_read_strictly() {
+        let ok = parse_iterate_options(r#"{"batchSize": 3, "parallel": false}"#).expect("ok");
+        assert_eq!(ok.batch_size, 3);
+        assert_eq!(
+            parse_iterate_options("{}").expect("ok").batch_size,
+            ITERATE_DEFAULT_BATCH_SIZE as usize
+        );
+        assert_eq!(
+            parse_iterate_options("null").expect("ok").batch_size,
+            ITERATE_DEFAULT_BATCH_SIZE as usize
+        );
+        for (bad, kind) in [
+            (r#"{"batchsize": 3}"#, OptionErrorKind::Unknown),
+            (r#"{"batchSize": 0}"#, OptionErrorKind::OutOfRange),
+            (r#"{"batchSize": 1.5}"#, OptionErrorKind::WrongType),
+            (r#"{"params": [1]}"#, OptionErrorKind::WrongType),
+            (r#"{"params": {"_batch": 1}}"#, OptionErrorKind::Invalid),
+            (r#"{"parallel": true}"#, OptionErrorKind::Invalid),
+            (r#"{"parallel": "yes"}"#, OptionErrorKind::WrongType),
+            ("[1]", OptionErrorKind::NotAMap),
+            ("{", OptionErrorKind::NotAMap),
+        ] {
+            let err = parse_iterate_options(bad).expect_err(bad);
+            assert_eq!(err.kind(), kind, "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn batch_statement_quotes_column_names() {
+        assert_eq!(
+            batch_statement(&["n.id".to_owned(), "a`b".to_owned()], "RETURN 1"),
+            "UNWIND $_batch AS _batch WITH _batch.`n.id` AS `n.id`, _batch.`a``b` AS `a``b` RETURN 1"
+        );
     }
 
     #[tokio::test]
@@ -618,6 +933,7 @@ mod tests {
     fn iterate_signature_takes_three_args() {
         let s = PeriodicProc::Iterate.build_signature();
         assert_eq!(s.args.len(), 3);
+        assert_eq!(s.yields.len(), 2);
         assert_eq!(s.mode, ProcedureMode::Write);
     }
 

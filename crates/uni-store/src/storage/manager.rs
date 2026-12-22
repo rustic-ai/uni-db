@@ -3113,19 +3113,6 @@ impl StorageManager {
         &self.base_uri
     }
 
-    pub fn get_edge_version_by_id(&self, edge_type_id: u32) -> Option<u64> {
-        let schema = self.schema_manager.schema();
-        let name = schema.edge_type_name_by_id(edge_type_id)?;
-        self.pinned_snapshot
-            .as_ref()
-            .and_then(|s| s.edges.get(name).map(|es| es.lance_version))
-            // The flush path stamps `lance_version: 0` ("LanceDB tables don't
-            // expose Lance version directly") — 0 is a stub sentinel, not a
-            // real dataset version. Returning it would route adjacency reads
-            // through `checkout_version(0)` (the empty initial version).
-            .filter(|v| *v != 0)
-    }
-
     /// Returns the version high-water mark from the pinned snapshot or the
     /// transaction-level version pin, if present.
     ///
@@ -7014,12 +7001,6 @@ impl StorageManager {
                 // 1. L2: Adjacency (Base)
                 // In the new storage model, VIDs don't embed label info.
                 // We need to try all labels to find the adjacency data.
-                // Edge version from snapshot (reserved for future version filtering)
-                let _edge_ver = self
-                    .pinned_snapshot
-                    .as_ref()
-                    .and_then(|s| s.edges.get(etype_name).map(|es| es.lance_version));
-
                 // Try each label, carrying forward only the vertices no earlier
                 // label answered for. This preserves the per-vertex `break` the
                 // unbatched form used — the first label with data for a vertex

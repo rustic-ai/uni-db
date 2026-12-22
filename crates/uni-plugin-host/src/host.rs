@@ -19,4 +19,21 @@
 pub trait HostCypherExecutor: Send + Sync + std::fmt::Debug {
     /// Execute a write-mode Cypher statement to commit.
     fn execute_write_cypher(&self, cypher: &str) -> Result<(), String>;
+
+    /// Execute a write-mode Cypher statement with `params` in its own
+    /// transaction, and commit it. On an error the transaction is rolled
+    /// back.
+    fn execute_write_cypher_with_params(
+        &self,
+        cypher: &str,
+        params: &std::collections::HashMap<String, uni_common::Value>,
+    ) -> Result<(), String>;
+
+    /// Run a read-only Cypher query with `params` in a fresh session and
+    /// return its rows. A statement that writes is refused.
+    fn query_read_cypher(
+        &self,
+        cypher: &str,
+        params: &std::collections::HashMap<String, uni_common::Value>,
+    ) -> Result<uni_plugin::scheduler::QueryRows, String>;
 }

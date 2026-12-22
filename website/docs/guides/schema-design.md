@@ -698,7 +698,11 @@ declaring, so the declaration is recorded as nullable and a warning is logged.
 This holds for every declaration surface: the builder, `ALTER ... ADD PROPERTY`,
 `load_schema`, and `CREATE EDGE TYPE` / `CREATE LABEL` (and their `uni.schema.*`
 procedures) over schemaless data. `NOT NULL` is still enforced on every
-subsequent write. Use `property_nullable()` to say so explicitly and skip the
+subsequent write. Two related cases yield the same way, with a warning: a fork
+created before the declaration sees the property as nullable (it may hold rows
+written without it; promoting such a row to the primary is still refused), and
+an open that replays committed WAL records lacking the value records the
+property nullable, so the store can flush them. Use `property_nullable()` to say so explicitly and skip the
 warning.
 
 **`NOT NULL` is enforced on edge types exactly as on labels.** A relationship

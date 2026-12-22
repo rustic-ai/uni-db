@@ -76,7 +76,8 @@ impl AlgoProcedure for ShortestPathProcedure {
                     .ok_or_else(|| anyhow!("Edge type {} not found", type_name))?;
                 edge_type_ids.push(meta.id);
 
-                let edge_ver = ctx.storage.get_edge_version_by_id(meta.id);
+                // The snapshot's row-version ceiling for a pinned view.
+                let edge_ver = ctx.storage.snapshot_version_hwm();
 
                 // Warm both directions; the leases are held until the search
                 // below is done, so neither CSR is evicted under it.

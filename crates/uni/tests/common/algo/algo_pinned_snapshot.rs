@@ -146,3 +146,80 @@ async fn algo_pinned_snapshot_after_head() -> Result<()> {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     Ok(())
 }
+
+/// Sets `lance_version` on every entity entry of snapshot `id`'s manifest
+/// under `root`, as a writer that stamped the field would have.
+fn stamp_lance_versions(root: &std::path::Path, id: &str, value: u64) -> Result<usize> {
+    let mut stamped = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(&format!("{id}.json")) {
+                let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                for section in ["vertices", "edges"] {
+                    if let Some(map) = json.get_mut(section).and_then(|m| m.as_object_mut()) {
+                        for entry in map.values_mut() {
+                            entry["lance_version"] = serde_json::json!(value);
+                            stamped += 1;
+                        }
+                    }
+                }
+                std::fs::write(&path, serde_json::to_vec(&json)?)?;
+            }
+        }
+    }
+    Ok(stamped)
+}
+
+/// A manifest's per-table Lance dataset version is not a row-version
+/// ceiling: a manifest that records one (an older manifest, or a writer that
+/// stamps it) must not hide the snapshot's rows from readers that warm the
+/// adjacency themselves.
+#[tokio::test]
+async fn algo_pinned_snapshot_ignores_a_stamped_lance_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Uni::open(dir.path().to_str().expect("utf8"))
+        .build()
+        .await?;
+    db.schema()
+        .label("N")
+        .property("name", DataType::String)
+        .edge_type("R", &["N"], &["N"])
+        .apply()
+        .await?;
+    let s = db.session();
+    // Commits before the edge, so its row version is well above 1.
+    for i in 0..4 {
+        let tx = s.tx().await?;
+        tx.execute(&format!("CREATE (:Pad {{i: {i}}})")).await?;
+        tx.commit().await?;
+    }
+    let tx = s.tx().await?;
+    tx.execute("CREATE (a:N {name: 'a'}), (b:N {name: 'b'}), (c:N {name: 'c'}), (a)-[:R]->(b)")
+        .await?;
+    tx.commit().await?;
+    db.flush().await?;
+    let snapshot = db.create_snapshot("before").await?;
+    let tx = s.tx().await?;
+    tx.execute("MATCH (a:N {name: 'a'}), (c:N {name: 'c'}) CREATE (a)-[:R]->(c)")
+        .await?;
+    tx.execute("MATCH (:N {name: 'a'})-[r:R]->(:N {name: 'b'}) DELETE r")
+        .await?;
+    tx.commit().await?;
+    db.flush().await?;
+
+    let stamped = stamp_lance_versions(dir.path(), &snapshot, 1)?;
+    assert!(
+        stamped > 0,
+        "control: the snapshot's manifest was found and stamped"
+    );
+
+    let mut pinned = db.session();
+    pinned.pin_to_version(&snapshot).await?;
+    let bad = check(&pinned, true, "pinned, stamped lance_version").await;
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    Ok(())
+}

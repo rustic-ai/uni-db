@@ -76,6 +76,13 @@ impl std::fmt::Debug for InvertedIndex {
 }
 
 impl InvertedIndex {
+    /// Whether the postings dataset exists: a build (even over no rows)
+    /// writes it, so a recorded index without one was never built.
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        self.dataset.is_some()
+    }
+
     /// Open or initialize an inverted index at `base_uri` for the given config.
     pub async fn new(base_uri: &str, config: InvertedIndexConfig) -> Result<Self> {
         Self::open(base_uri, config, None, false).await

@@ -1,4 +1,5 @@
 pub mod optimizer_rule_dispatch;
+pub mod periodic_iterate;
 pub mod plugin_custom_declare;
 pub mod plugin_index_handle_dispatch;
 pub mod plugin_label_storage_writes;

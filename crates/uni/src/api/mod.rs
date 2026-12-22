@@ -803,6 +803,9 @@ impl UniInner {
         // construction, which matches the spec's fork-point snapshot
         // isolation.
         let merged_schema = self.schema.with_overlay(&scope.overlay());
+        // A NOT NULL property declared after this fork was created may lack a
+        // value on rows the fork already holds; the view records it nullable.
+        relax_post_fork_not_null(&scope, &merged_schema);
         // A verification of declared endpoints that started after this fork
         // was created never read the fork's base data, so it must not narrow
         // the fork's plans. A nested fork inherits its ancestors' bases too,
@@ -1088,6 +1091,54 @@ async fn migrate_post_fork_labels(
         }
     }
     Ok(())
+}
+
+/// Record nullable, in a fork's merged view, every `NOT NULL` property its
+/// parent declared after the fork was created.
+///
+/// Primary records a `NOT NULL` declared over its own populated label or edge
+/// type nullable (`StorageManager::new_property_nullability`), but it counts
+/// only its own rows: a fork holding rows of the entity without the value
+/// (schemaless rows written before the declaration, flushed or still in the
+/// fork's WAL) saw the declaration as `NOT NULL`, and its next flush failed on
+/// the non-nullable column, for good. The fork's view, never saved, holds the
+/// property nullable instead, as primary would had it held those rows; the
+/// fork's later writes are not held to it either, and promoting such a row to
+/// primary is still refused by primary's own check. A property the fork
+/// declared itself (`SchemaDelta::added_properties`) keeps its declaration:
+/// the fork's own populated check applied to it. "After the fork" is
+/// `PropertyMeta::added_in` at or above `ForkInfo::schema_version_at_creation`
+/// (`added_in` is the version before the declaring DDL's bump).
+fn relax_post_fork_not_null(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+) {
+    let since = scope.fork_info().schema_version_at_creation;
+    let overlay = scope.overlay();
+    let current = schema.schema();
+    let mut view = (*current).clone();
+    let mut relaxed: Vec<String> = Vec::new();
+    for (entity, props) in &mut view.properties {
+        for (name, meta) in props.iter_mut() {
+            let fork_local = overlay
+                .added_properties
+                .iter()
+                .any(|a| &a.owner == entity && &a.property == name);
+            if !meta.nullable && meta.added_in >= since && !fork_local {
+                meta.nullable = true;
+                relaxed.push(format!("{entity}.{name}"));
+            }
+        }
+    }
+    if relaxed.is_empty() {
+        return;
+    }
+    schema.replace_schema(view);
+    tracing::info!(
+        fork_id = %scope.fork_id(),
+        properties = ?relaxed,
+        "fork view records NOT NULL properties declared after the fork as nullable"
+    );
 }
 
 /// Leave the labels [`labels_awaiting_fork_backfill`] names out of a
@@ -3352,6 +3403,13 @@ impl UniBuilder {
                     .save_if_dirty()
                     .await
                     .map_err(UniError::Internal)?;
+                // Committed rows without a value for a property declared NOT
+                // NULL (written before it was enforced) would fail every flush:
+                // the declaration is relaxed, as over a populated entity.
+                writer
+                    .relax_replayed_not_null()
+                    .await
+                    .map_err(UniError::Internal)?;
             }
             recovered_commits
         };
@@ -3401,7 +3459,15 @@ impl UniBuilder {
                 .upgrade_keyed_indexes()
                 .await
                 .map_err(UniError::Internal)?;
-            if !upgraded.is_empty() {
+            // An index the catalog records ONLINE or BUILDING with no
+            // artifact behind it (a crash between a declaration's publish and
+            // its build, or mid-rebuild) is marked STALE and rebuilt.
+            let reconciled = storage
+                .index_manager()
+                .reconcile_index_artifacts()
+                .await
+                .map_err(UniError::Internal)?;
+            if !upgraded.is_empty() || !reconciled.is_empty() {
                 storage.publish_cut().await.map_err(UniError::Internal)?;
             }
             // Vertices an older binary bulk-loaded without registering them

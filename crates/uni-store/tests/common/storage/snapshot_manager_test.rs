@@ -279,7 +279,6 @@ async fn test_snapshot_with_vertex_and_edge_data() -> Result<()> {
         LabelSnapshot {
             version: 1,
             count: 1000,
-            lance_version: 5,
         },
     );
     manifest.vertices.insert(
@@ -287,7 +286,6 @@ async fn test_snapshot_with_vertex_and_edge_data() -> Result<()> {
         LabelSnapshot {
             version: 1,
             count: 500,
-            lance_version: 3,
         },
     );
 
@@ -297,7 +295,6 @@ async fn test_snapshot_with_vertex_and_edge_data() -> Result<()> {
         EdgeSnapshot {
             version: 1,
             count: 800,
-            lance_version: 4,
         },
     );
 
@@ -309,7 +306,7 @@ async fn test_snapshot_with_vertex_and_edge_data() -> Result<()> {
 
     let person = loaded.vertices.get("Person").unwrap();
     assert_eq!(person.count, 1000);
-    assert_eq!(person.lance_version, 5);
+    assert_eq!(person.version, 1);
 
     let works_at = loaded.edges.get("WORKS_AT").unwrap();
     assert_eq!(works_at.count, 800);

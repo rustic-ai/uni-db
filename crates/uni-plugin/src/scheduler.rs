@@ -11,12 +11,14 @@
 //! the plugin registry, and forwards lifecycle transitions to the
 //! configured persistence backend.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use thiserror::Error;
+use uni_common::Value;
 
 use crate::qname::QName;
 use crate::traits::background::{CancellationToken, Schedule};
@@ -537,6 +539,15 @@ impl SchedulerPersistence for MemoryPersistence {
     }
 }
 
+/// The rows of a query run through [`SchedulerControl::query_rows`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryRows {
+    /// Column names, in order.
+    pub columns: Vec<String>,
+    /// One entry per row, one value per column.
+    pub rows: Vec<Vec<Value>>,
+}
+
 /// Trait-object handle to a scheduler, for cross-crate callers that
 /// can't depend on the concrete host-side `SchedulerHost` type.
 ///
@@ -587,6 +598,47 @@ pub trait SchedulerControl: Send + Sync + std::fmt::Debug {
         Err(crate::FnError::new(
             0xD20,
             "scheduler: submit_cypher not supported by this control (no host wired)",
+        ))
+    }
+
+    /// Run a read-only Cypher query with `params` and return its rows.
+    ///
+    /// The driver half of `uni.periodic.iterate(...)`. The host runs it in a
+    /// fresh session, which refuses a statement that writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::FnError`] when the control is not wired to a
+    /// Cypher-execution host (default impl) or when the query fails.
+    fn query_rows(
+        &self,
+        _cypher: &str,
+        _params: &HashMap<String, Value>,
+    ) -> Result<QueryRows, crate::FnError> {
+        Err(crate::FnError::new(
+            0xD23,
+            "scheduler: query_rows not supported by this control (no host wired)",
+        ))
+    }
+
+    /// Run a write-mode Cypher statement with `params` in its own
+    /// transaction and commit it.
+    ///
+    /// The per-batch half of `uni.periodic.iterate(...)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::FnError`] when the control is not wired to a
+    /// Cypher-execution host (default impl), or when the statement or its
+    /// commit fails; the transaction is then rolled back.
+    fn submit_cypher_with_params(
+        &self,
+        _cypher: &str,
+        _params: &HashMap<String, Value>,
+    ) -> Result<(), crate::FnError> {
+        Err(crate::FnError::new(
+            0xD24,
+            "scheduler: submit_cypher_with_params not supported by this control (no host wired)",
         ))
     }
 

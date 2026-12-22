@@ -56,6 +56,7 @@ options crates/uni-plugin/src/traits/algorithm.rs GraphProjectionSpec::from_conf
 options crates/uni-plugin-builtin/src/algorithms/bridge.rs read_provider_config -- config map of the first-party providers uni.path.expand, uni.algo.reachability, uni.algo.pagerank, uni.algo.sssp, uni.algo.gcoverlap, uni.algo.gcwalks
 options crates/uni-query/src/nlp/analyze.rs AnalyzeOptions::from_value -- uni.nlp.words / uni.nlp.sentences options and the Python analyze_words / analyze_sentences keywords
 options crates/uni-query/src/query/planner.rs QueryPlanner::parse_fulltext_options -- CREATE FULLTEXT INDEX OPTIONS: tokenizer, analyzer filters and with_positions, every value typed
+options crates/uni-plugin-builtin/src/procedures/periodic.rs parse_iterate_options -- uni.periodic.iterate options_json: batchSize, params, parallel (only false)
 
 # --- Wide shared structs: every field is read somewhere ----------------------
 live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict
@@ -81,4 +82,3 @@ live crates/uni-common/src/core/schema/index_types.rs ScalarIndexConfig -- scala
 live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-embedding definition
 live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
 live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status
-

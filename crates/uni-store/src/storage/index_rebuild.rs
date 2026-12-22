@@ -795,14 +795,9 @@ mod tests {
         use uni_common::core::snapshot::LabelSnapshot;
 
         let mut manifest = SnapshotManifest::new("test".into(), 1);
-        manifest.vertices.insert(
-            label.to_string(),
-            LabelSnapshot {
-                version: 1,
-                count,
-                lance_version: 0,
-            },
-        );
+        manifest
+            .vertices
+            .insert(label.to_string(), LabelSnapshot { version: 1, count });
         manifest
     }
 

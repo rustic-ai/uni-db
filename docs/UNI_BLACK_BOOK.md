@@ -1205,9 +1205,23 @@ What happens on `ADD PROPERTY`:
    function each `create_*` build calls, so the whole batch is refused before
    it is published. A build that fails after publishing records each index it
    did not build `Failed` (`IndexManager::record_failed_builds`) before the
-   error is returned. What stays open is a crash between the publish and the
-   build, and a build that finds no table yet (`BuildOutcome::NotAttempted`):
-   both read `Online` with no artifact.)
+   error is returned. A crash between the publish and the build, a rebuild
+   that did not finish (`Building`, which no trigger picks up), and a vector
+   index declared before its label had a table (the flush builds scalar and
+   full-text indexes only) are reconciled at the next writable primary open:
+   `IndexManager::reconcile_index_artifacts`, run after
+   `upgrade_keyed_indexes`, marks every index recorded `Building`, or `Online`
+   over a label table with rows that holds no artifact for it (no Lance index
+   on a scalar index's columns or of a full-text, JSON full-text or non-L1
+   vector index's name; no postings dataset for a set-membership inverted or
+   sparse index), `Stale` and
+   saves that first, then rebuilds each affected label from the head versions
+   (`rebuild_indexes_for_label`) before `publish_cut`. A failed rebuild is
+   logged and leaves the index `Stale` for the rebuild policy. An index over a
+   label with no flushed rows stays `Online` (`BuildOutcome::NotAttempted`):
+   nothing to index yet, and the first flush builds a scalar or full-text one.
+   Pinned by
+   `index/index_artifact_reconciled_at_open` (failpoint panic in the build).)
 
 Two related behaviours:
 
@@ -1223,6 +1237,29 @@ Two related behaviours:
   rejecting would break the most common builder call; and pre-existing rows
   cannot satisfy the constraint. `NOT NULL` is still enforced forward, at write
   time, exactly as before.
+- **Rows the populated check cannot count.** Two more sources of rows hold no
+  value for a `NOT NULL` property, and each used to leave committed history
+  that every flush refused ("declared as non-nullable but contains null
+  values"):
+  - *A fork's rows.* `existing_row_count` counts primary's rows, so a label or
+    edge type a fork holds schemaless (flushed on its branch or still in its
+    WAL) is declared `NOT NULL` on primary. `UniInner::at_fork` records, in the
+    fork's merged view only (never saved), every `NOT NULL` property whose
+    `added_in` is at or above `ForkInfo::schema_version_at_creation` nullable
+    (`relax_post_fork_not_null`), except a property the fork's own overlay
+    declares. Fork writes are then not held to it; promoting such a row is
+    refused by primary's own check. Pinned by `fork/fork_not_null_declared_after_fork`.
+  - *A replayed WAL.* Replay applies committed history as written, so a row
+    committed before the property was enforced (an older binary) comes back
+    without it. At a writable primary open, after replay,
+    `Writer::relax_replayed_not_null` finds every declared `NOT NULL` property
+    a live L0 row lacks, relaxes the stored column (`evolve_table_schema` on
+    `vertices_{label}` / `deltas_{type}_{fwd,bwd}` where it is non-nullable),
+    publishes the read cut, then records the property nullable in one
+    `transact`, with a `warn!` per property. The value cannot be invented and
+    the commit cannot be dropped, so the declaration yields, as over a
+    populated entity. Pinned by `storage/wal_replay_not_null` (records written
+    into the store's WAL directly).
 - **`DROP PROPERTY` is the mirror case.** Lance tolerates a column missing from
   an appended batch only when the *stored* field is nullable, so dropping a
   `NOT NULL` property wedges the table with `missing=[p], unexpected=[]`. The
@@ -6336,9 +6373,12 @@ CALL uni.periodic.schedule('uni.system.ttl_sweep', 'cron', '0 */5 * * * *')  // 
 CALL uni.periodic.cancel('uni.system.ttl_sweep')                              // yields true if a job was removed
 CALL uni.periodic.list()                                                      // one row per known job
 CALL uni.periodic.submit('MATCH (n:Stale) DETACH DELETE n')                   // run one write-mode batch now
-CALL uni.periodic.iterate('MATCH (n:Big) RETURN n', 'DETACH DELETE n', '{}')  // (query, mutating_query, options_json)
-CALL uni.periodic.commit()                                                    // sync sentinel (v1 no-op)
+CALL uni.periodic.iterate('MATCH (n:Big) RETURN n', 'DETACH DELETE n', '{"batchSize": 500}')
+  YIELD batches, total                                                        // (query, mutating_query, options_json)
+CALL uni.periodic.commit()                                                    // flush the scheduler's checkpoint buffer
 ```
+
+`uni.periodic.iterate` runs the read-only driver `query` once and reads its whole result before any batch, so batches never change what it sees; then it runs `mutating_query` once per `batchSize` driver rows, each batch in its own transaction committed before the next. The statement is prefixed with `UNWIND $_batch AS _batch WITH _batch.<col> AS <col>, ...`, so every driver column is a variable of the same name in the mutating query (one row per driver row; an unaliased column such as `n.id` is bound as `` `n.id` ``), and `$_batch` is the batch as a list of maps. Options (`OptionMap`, every other key refused): `batchSize` (positive integer, default 1000), `params` (map passed to both queries; `_batch` is reserved), `parallel` (only `false`: concurrent batches are not implemented and `true` is refused). It yields `batches` (committed) and `total` (driver rows). A failing batch is rolled back and stops the run; the error names the batch and how many committed before it, which stay committed. The batches run in fresh sessions outside the calling statement's transaction, so the caller's rollback does not undo them. The driver and batch statements go through `SchedulerControl::query_rows` / `submit_cypher_with_params` (host: `HostCypherExecutor::query_read_cypher` / `execute_write_cypher_with_params`), which fail when no executor is wired rather than report success. `uni.periodic.list` yields `consecutive_failures` as Int64; it was UInt32, which the procedure-output decoder refuses, so the procedure failed on every call.
 
 Schedule kinds: `once` / `periodic` / `cron` / `manual`. Built-in jobs: `uni.system.ttl_sweep` and `uni.system.compaction` are wired to real host hooks; `uni.system.statistics_refresh` is a stub pending a planner statistics API. A `CircuitBreaker` opens a job after 10 consecutive failures (30 s cooldown). The Rust API exposes `Uni::periodic_schedule` / `periodic_cancel` / `periodic_list`.
 
@@ -8378,16 +8418,18 @@ graph TB
     end
 
     subgraph "LabelSnapshot"
-        LS[version: u32<br/>count: u64<br/>lance_version: u64 always 0]
+        LS[version: u32<br/>count: u64]
     end
 
     subgraph "EdgeSnapshot"
-        ES[version: u32<br/>count: u64<br/>lance_version: u64 always 0]
+        ES[version: u32<br/>count: u64]
     end
 
     VTX --> LS
     EDG --> ES
 ```
+
+The per-entity entries carry counters only. They used to carry a `lance_version`, always written 0, which three readers (the algorithm projection, `uni.algo.shortestPath`, the Locy neighbour aggregator) passed to `warm_adjacency` as a row-`_version` ceiling: a Lance dataset version in a row-version slot, so a stamped value would have hidden rows. The field is gone (an older manifest's key is ignored on read); the Lance versions a manifest's readers read are `tables`, and a pinned view warms its adjacency at `StorageManager::snapshot_version_hwm()`, as `ensure_adjacency_warmed` does.
 
 ### Manifest Fields
 

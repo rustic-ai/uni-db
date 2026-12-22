@@ -8,7 +8,11 @@
 //! hold this executor as a trait object rather than reaching into `UniInner`
 //! directly (which would invert the crate dependency).
 
+use std::collections::HashMap;
 use std::sync::Weak;
+
+use uni_common::Value;
+use uni_plugin::scheduler::QueryRows;
 
 use uni_plugin_host::host::HostCypherExecutor;
 
@@ -33,15 +37,21 @@ impl UniInnerCypherExecutor {
     }
 }
 
-impl HostCypherExecutor for UniInnerCypherExecutor {
-    fn execute_write_cypher(&self, cypher: &str) -> Result<(), String> {
+impl UniInnerCypherExecutor {
+    /// Runs `work` over a fresh session of the host, blocking this thread.
+    ///
+    /// `block_in_place` panics on a current-thread tokio runtime, which
+    /// `#[tokio::test]` uses by default, so that flavor is refused with a
+    /// stable `Err`.
+    fn block_on_session<T, F, Fut>(&self, work: F) -> Result<T, String>
+    where
+        F: FnOnce(crate::api::session::Session) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
         let inner = self
             .inner
             .upgrade()
             .ok_or_else(|| "UniInnerCypherExecutor: host inner dropped".to_owned())?;
-        // `block_in_place` panics on a current-thread tokio runtime, which
-        // `#[tokio::test]` uses by default. Cypher mirroring is best-effort —
-        // degrade to a stable Err so callers fall back to the durable sidecar.
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("UniInnerCypherExecutor: no tokio handle: {e}"))?;
         if !matches!(
@@ -52,17 +62,57 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
                 "UniInnerCypherExecutor: current-thread runtime cannot block_in_place".to_owned(),
             );
         }
-        let cypher = cypher.to_owned();
         tokio::task::block_in_place(|| {
-            handle.block_on(async move {
-                let session = crate::api::session::Session::new(inner);
-                let tx = session.tx().await.map_err(|e| format!("open tx: {e}"))?;
-                tx.execute(&cypher)
-                    .await
-                    .map_err(|e| format!("execute: {e}"))?;
-                tx.commit().await.map_err(|e| format!("commit: {e}"))?;
-                Ok::<(), String>(())
-            })
+            handle.block_on(work(crate::api::session::Session::new(inner)))
+        })
+    }
+}
+
+impl HostCypherExecutor for UniInnerCypherExecutor {
+    fn execute_write_cypher(&self, cypher: &str) -> Result<(), String> {
+        self.execute_write_cypher_with_params(cypher, &HashMap::new())
+    }
+
+    fn execute_write_cypher_with_params(
+        &self,
+        cypher: &str,
+        params: &HashMap<String, Value>,
+    ) -> Result<(), String> {
+        let cypher = cypher.to_owned();
+        let params = params.clone();
+        self.block_on_session(|session| async move {
+            let tx = session.tx().await.map_err(|e| format!("open tx: {e}"))?;
+            tx.execute_with(&cypher)
+                .params(params.iter().map(|(k, v)| (k.as_str(), v.clone())))
+                .run()
+                .await
+                .map_err(|e| format!("execute: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn query_read_cypher(
+        &self,
+        cypher: &str,
+        params: &HashMap<String, Value>,
+    ) -> Result<QueryRows, String> {
+        let cypher = cypher.to_owned();
+        let params = params.clone();
+        self.block_on_session(|session| async move {
+            let result = session
+                .query_with(&cypher)
+                .params(params.iter().map(|(k, v)| (k.as_str(), v.clone())))
+                .fetch_all()
+                .await
+                .map_err(|e| e.to_string())?;
+            let columns = result.columns().to_vec();
+            let rows = result
+                .into_rows()
+                .into_iter()
+                .map(|row| row.values().to_vec())
+                .collect();
+            Ok(QueryRows { columns, rows })
         })
     }
 }

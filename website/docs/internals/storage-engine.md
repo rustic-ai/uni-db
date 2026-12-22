@@ -575,8 +575,8 @@ A manifest (`catalog/manifests/{id}.json` under the table root; `catalog/latest`
   "schema_version": 12,
   "version_high_water_mark": 4211,
   "wal_high_water_mark": 98,
-  "vertices": { "Paper": { "version": 7, "count": 1000000, "lance_version": 0 } },
-  "edges": { "CITES": { "version": 3, "count": 5000000, "lance_version": 0 } },
+  "vertices": { "Paper": { "version": 7, "count": 1000000 } },
+  "edges": { "CITES": { "version": 3, "count": 5000000 } },
   "next_vid": 1048576,
   "next_eid": 5242880,
   "tables": {
@@ -590,7 +590,7 @@ A manifest (`catalog/manifests/{id}.json` under the table root; `catalog/latest`
 }
 ```
 
-`tables` is the **read cut**: the Lance version of every table and index dataset that readers of this manifest read. (`lance_version` in `vertices` / `edges` is always 0 and kept for compatibility.)
+`tables` is the **read cut**: the Lance version of every table and index dataset that readers of this manifest read. The `vertices` / `edges` entries carry only counters; a manifest written by an earlier release may also hold a `lance_version` key there (always 0), which is ignored when read.
 
 ### The manifest is the commit point
 
