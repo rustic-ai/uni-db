@@ -275,7 +275,7 @@ Nested dictionaries accept only the following fields, merging fields individuall
 
 | Nested config | Fields |
 |---|---|
-| `compaction` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `worker_threads`, `frozen_segments_compact_threshold`, `version_retention` |
+| `compaction` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `worker_threads` (deprecated; only `1` is accepted, anything else fails at build), `frozen_segments_compact_threshold`, `version_retention` |
 | `throttle` | `soft_limit`, `hard_limit`, `base_delay` |
 | `file_sandbox` | `enabled`, `allowed_paths` |
 | `object_store` | `connect_timeout`, `read_timeout`, `write_timeout`, `max_retries`, `retry_backoff_base`, `retry_backoff_max` |

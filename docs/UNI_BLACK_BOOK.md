@@ -197,7 +197,7 @@ An input the engine accepts must be honoured completely or refused with a typed 
 
 **Option maps: `uni_common::options::OptionMap`.** Built from a Cypher map (`from_value`, `from_map`, `from_owned`), JSON (`from_json`, `from_json_map`) or a Python dict converted to `Value`. Each `take::<T>` / `take_or` / `take_in(key, range)` / `require` / `take_enum(key, &[allowed])` / `take_map` consumes one key, converts it strictly (an integer reader refuses a float and a negative value for an unsigned type; `f64` refuses a non-finite value or an integer it cannot hold exactly; `f32` refuses a value outside its range; `take_enum` matches exactly, with no fallback) and records the key as accepted. `finish()` refuses every key not taken, naming it and listing the keys accepted on the path the parser ran; `with_other_mode_key(key, applies_to)` turns "unknown" into "applies only to …" for a key another mode reads, and `set_mode` names the mode in the list. A `null` value reads as absent; a `null` under a key nobody takes is still refused. Every refusal is an `OptionError` whose text starts with `INVALID_OPTION_TAG` (`InvalidOption: <context>: <detail>`); `From<OptionError> for UniError` gives `UniError::InvalidArgument { arg: context, message: detail }`, and `UniError::invalid_option_from_message` recovers the same variant from executor error text in `into_query_error`, `into_execution_error`, `into_stream_error` and the Locy runtime classifier, so the Python bindings raise `UniInvalidArgumentError`. The first adopter is `ExtractOptions::from_value` (`uni-query/src/nlp.rs`, shared by `uni.nlp.extract` / `uni.nlp.entities` and the Python `extract_facts` / `extract_entities`).
 
-**Enforcement: `check_source_patterns.py`, rule `consumed-inputs`, registry `scripts/ci/consumed_inputs.txt`.** Three forms. (a) A `destructure FILE FN STRUCT` entry requires FN to destructure STRUCT with a struct pattern naming every field: no `..`, no `field: _` unless an `ignore` entry gives the reason. Adding a field then fails to compile at the consumer, and an unread binding fails `clippy -D warnings`. A `pending` entry registers a site whose owner workstream will make it exhaustive (the function must keep existing). (b) An `options FILE FN` entry requires FN to build an `OptionMap`, call `finish()`, have no `return Ok(` before the first `finish()`, and read no key with a raw `.get("..")`; this reads text order, not control flow. (c) A `live FILE STRUCT` entry requires every `pub` field of a wide shared struct (`UniConfig` and its nested configs, `LocyConfig`, the index configs, …) to be read somewhere in non-test code under `crates/`, not counting its definition, mechanical trait impls and its own uncalled methods; a field known dead is listed `dead STRUCT.FIELD` with the workstream that removes or wires it, and the entry must go once the field is read. `#[deprecated]` fields are exempt. A field name shared with another struct can hide a dead field. Inputs honoured on some paths only (a session timeout read by one entry point) are not structural: their read belongs in the one entry point every path goes through.
+**Enforcement: `check_source_patterns.py`, rule `consumed-inputs`, registry `scripts/ci/consumed_inputs.txt`.** Three forms. (a) A `destructure FILE FN STRUCT` entry requires FN to destructure STRUCT with a struct pattern naming every field: no `..`, no `field: _` unless an `ignore` entry gives the reason. Adding a field then fails to compile at the consumer, and an unread binding fails `clippy -D warnings`. A `pending` entry registers a site whose owner workstream will make it exhaustive (the function must keep existing); once every pattern of the site names every field the `pending` entry itself is refused, so a fixed site is turned into a guarded `destructure` entry. (b) An `options FILE FN` entry requires FN to build an `OptionMap`, call `finish()`, have no `return Ok(` before the first `finish()`, and read no key with a raw `.get("..")`; this reads text order, not control flow. (c) A `live FILE STRUCT` entry requires every `pub` field of a wide shared struct (`UniConfig` and its nested configs, `LocyConfig`, the index configs, …) to be read somewhere in non-test code under `crates/`, not counting its definition, mechanical trait impls and its own uncalled methods; a field known dead is listed `dead STRUCT.FIELD` with the workstream that removes or wires it, and the entry must go once the field is read. `#[deprecated]` fields are exempt. A field name shared with another struct can hide a dead field. Inputs honoured on some paths only (a session timeout read by one entry point) are not structural: their read belongs in the one entry point every path goes through.
 
 #### Join planning: equi-joins over a cross product
 
@@ -2062,7 +2062,31 @@ An entry is alive at `version` when `created_version <= version < deleted_versio
 
 The bound is that narrow for a specific reason: `StorageManager::pinned()` and `at_fork` each build a **fresh** `AdjacencyManager` with its own empty `ShadowCsr`, so those readers never consult the live one. `pinned_at_version` — the path a read-write transaction takes whenever it pins at all (`ssi_enabled`, or any ephemeral/scratch transaction) — is the only one that shares it. `SnapshotManager` cannot supply the floor because it is a manifest reader-writer and tracks no live readers.
 
-**Observability.** `AdjacencyManager::memory_usage` adds `ShadowCsr::approx_bytes` to the main-CSR byte counter, so shadow retention is visible to the cache budget; `shadow_entry_count()` / `ShadowCsr::entry_count()` expose the raw count for retention tests and diagnostics.
+**Observability.** The shadow is **not** charged to the cache budget (below): pinned readers need every entry it holds, so it cannot be evicted. Its estimate is reported on its own, as `AdjacencyManager::shadow_bytes` and `DatabaseMetrics::adjacency_shadow_bytes`; `AdjacencyManager::memory_usage` adds it to the manager's main-CSR bytes for diagnostics, and `shadow_entry_count()` / `ShadowCsr::entry_count()` expose the raw count for retention tests. (An earlier version of this section said shadow retention was "visible to the cache budget". There was no budget: `max_bytes` was stored and never compared with anything.)
+
+### Overlay Compaction
+
+Every edge a writer commits is dual-written into the manager's active overlay (`L0CsrSegment`), the only in-memory copy of it until a compaction folds it into a Main CSR. After each successful flush the writer freezes the active overlay into a frozen segment (`AdjacencyManager::freeze_active`), and once `compaction.frozen_segments_compact_threshold` (default 2) segments have accumulated it spawns `AdjacencyManager::compact` on the blocking pool, then `gc_shadow`. Before the freeze existed, `compact` was the only producer of frozen segments, so the threshold could never be reached (only `0` fired), compaction never ran, and the overlay and the shadow grew for the life of the process.
+
+`compact(published)` keeps one invariant: **a Main CSR never holds the only copy of an edge.** A CSR is rebuilt from storage whenever it is evicted, invalidated or re-warmed (semantic compaction re-warms every adjacency it rewrote), so an unflushed edge folded into it would vanish at the next rebuild. A first version of this change folded every overlay insert into the CSR and lost edges under load exactly that way (`bugs::issue46_compaction_race`, 9 of 42 parallel runs short by 1 to 3 edges); it is why only published inserts are folded.
+
+- folds the frozen segments' **published** inserts (`PublishedThrough::covers`) into the Main CSR of every `(edge_type, direction)` that **has one**, installing it only over the CSR it started from (`SlotTable::replace_if`; a CSR a concurrent warm replaced keeps all its overlay entries instead); unpublished inserts stay in the residual segment;
+- records every overlay tombstone in the shadow under both directions;
+- for an `(edge_type, direction)` with **no** Main CSR (never warmed, or evicted) builds no CSR. A CSR built from the overlay alone would hide every edge already in storage, because readers warm only keys without one; this was a silent data-loss bug (a type written but not traversed this session lost its stored edges from every later traversal once a compaction ran). Its entries go to a residual frozen segment, minus those the flush's published manifest covers (`PublishedThrough`: version at or below the manifest's `version_high_water_mark`, and not an unpublished bulk version or a version the bulk gate hides), which the next warm reads from storage. Tombstones the manifest does not cover stay in the residual too.
+- A warm that started reading storage before the flush published would install a CSR without that flush's edges, so every warm registers its key in `warms_in_flight` while it reads, and compaction leaves all overlay entries of such a key in place (no fold, no drop). A warm that registers after compaction looked started after the publish, so its read already holds what compaction takes out of the overlay. (Retrying a warm whenever a compaction moved entries would not terminate under continuous writes if each read outlasts the compaction interval.)
+- Repeats of one eid (a property update re-records the edge at the update's version) are merged keeping the **lowest** version, the CSR entry's `created_version`, which pinned readers test. Keeping the highest, as before, made an edge updated after a reader's pin invisible to that reader once a warm or compaction merged the versions.
+
+### Adjacency Cache Budget
+
+`UniConfig::cache_size` is a byte budget (`AdjacencyBudget`, `storage/adjacency_budget.rs`) for the Main CSRs the cache retains. One budget is created per database in `StorageManager` and shared by `pinned()` views and `at_fork` forks, each of whose managers registers its `SlotTable` with it.
+
+- **Slots.** Each `(edge_type, direction)` CSR lives in a `CsrSlot` with its charged bytes (`MainCsr::memory_usage`, the capacity of its two `Vec`s; Arrow size functions are never used), a lease count and an LRU tick. Every install, replacement, invalidation and eviction adjusts the table's and the budget's counters by the slot's difference while holding its shard lock. (Before: `set_main_csr` added without subtracting the CSR it replaced, invalidation never subtracted, and `compact` read the old size before inserting without holding the entry, so the counter only rose.)
+- **Leases.** Every warm (`warm`, `warm_coalesced`, `StorageManager::warm_adjacency*`) returns a `CsrLease` taken before anything can evict the slot. A Cypher or Locy query holds its leases in `GraphExecutionContext::csr_leases` (one per key, shared by every clone of the context) until the query's last operator drops it; storage-level readers (`load_subgraph_cached`, the writer's edge-identity probe, the algorithm projection and shortest path, the Locy neighbour aggregator) hold theirs for the duration of their reads. Debug builds assert in `get_neighbors*` / `collect_source_vids` that the key is leased, on every manager a `StorageManager` builds (`AdjacencyManager::with_budget`); `AdjacencyManager::new` (unit tests of the overlay) is exempt.
+- **Eviction.** After an install and when a slot's last lease drops, if the budget's total exceeds `max_bytes`, `evict_to_fit` removes unleased slots across every registered table, least recently leased first, until it fits. A leased slot is never removed, so the budget is exceeded only by the CSRs running queries read; a CSR larger than the whole budget is admitted for the query that needs it, counted in `oversize_admissions`, and evicted when its last lease drops. An evicted key is rebuilt by the next warm. Invalidation of a leased slot marks it stale (no longer cached, still readable by its holder) instead of removing it.
+- **Not charged.** The overlay (the only copy of unfolded edges) and the shadow (needed by pinned readers) cannot be evicted; both are reported (`adjacency_overlay_bytes`, `adjacency_shadow_bytes`).
+- **Metrics.** `DatabaseMetrics::{adjacency_cache_bytes, adjacency_cache_max_bytes, adjacency_cache_evictions, adjacency_cache_warms, adjacency_cache_oversize_admissions, adjacency_overlay_bytes, adjacency_shadow_bytes}`, with the same fields in Python.
+
+The property cache (`runtime/property_cache.rs`) has its own budget of `cache_size` bytes, shared by vertex and edge properties: each entry is charged an estimate of its heap footprint and entries are evicted least recently used first; a value larger than the budget is not cached. It used to be bounded by `cache_size / 1024` entries per cache (two caches), so large values could retain several times the configured size.
 
 ### CSR Cache Freshness (Second-Handle Revalidation)
 
@@ -8641,7 +8665,7 @@ The first matching trigger fires a compaction task. After semantic compaction co
 | `compaction.max_l1_size_bytes` | `256 MB` | L1 size trigger (BySize) |
 | `compaction.max_l1_age` | `1 hour` | L1 age trigger (ByAge) |
 | `compaction.check_interval` | `10s` | Background check frequency |
-| `compaction.worker_threads` | `1` | Compaction parallelism |
+| `compaction.worker_threads` | `1` | Deprecated; only `1` is accepted (compaction is one background task), any other value is refused at build |
 | `max_compaction_rows` | `5,000,000` | OOM guard: max rows in memory |
 
 ## Concurrency
@@ -9434,11 +9458,11 @@ graph TB
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `cache_size` | `usize` | 1 GB | Adjacency cache size in bytes |
+| `cache_size` | `usize` | 1 GB | Byte budget for retained (unleased) adjacency CSRs, shared by forks and pinned views, and separately for cached property values (see Adjacency Cache Budget) |
 | `parallelism` | `usize` | CPU count | DataFusion `target_partitions` (partitions per plan) |
 | `batch_size` | `usize` | 1,024 | Rows per page a query cursor hands back; does not affect execution |
 | `execution_batch_size` | `Option<usize>` | `None` (8,192) | DataFusion `batch_size`: rows per batch inside the engine. Result-neutral; smaller values bound per-batch memory and LIMIT granularity at some throughput cost |
-| `max_frontier_size` | `usize` | 1,000,000 | Max vertices in traversal frontier |
+| `max_frontier_size` | `usize` | 1,000,000 | Max vertices in one variable-length BFS frontier; past it the search stops with an "incomplete" warning (was hard-coded at 500,000 and the field ignored) |
 | `query_timeout` | `Duration` | 30s | Per-query timeout |
 | `commit_timeout` | `Duration` | 5s | Max wall time of one commit before it aborts with `CommitTimeout` |
 | `ssi_enabled` | `bool` | `true` | Serializable snapshot isolation and OCC; `false` reverts to last-writer-wins |
@@ -9788,7 +9812,7 @@ Python: `UniBuilder.in_memory().strict_schema(True).build()` or `.config({"stric
 | `max_l1_size_bytes` | `u64` | 256 MB | L1 aggregate size trigger |
 | `max_l1_age` | `Duration` | 1 hour | L1 age trigger (ByAge) |
 | `check_interval` | `Duration` | 10s | Background check frequency |
-| `worker_threads` | `usize` | 1 | Compaction worker threads |
+| `worker_threads` | `usize` | 1 | Deprecated; only `1` is accepted, any other value fails `Uni` build with `InvalidArgument` |
 | `frozen_segments_compact_threshold` | `usize` | 2 | Frozen overlay segments before CSR compact |
 
 #### Tuning for ingest-heavy workloads (issue #55)
@@ -10003,7 +10027,6 @@ let db = Uni::open("s3://prod-bucket/graph")
         auto_flush_threshold: 50000,
         compaction: CompactionConfig {
             max_l1_runs: 8,
-            worker_threads: 2,
             ..Default::default()
         },
         object_store: ObjectStoreConfig {

@@ -286,6 +286,27 @@ impl PathNfa {
         }
     }
 
+    /// Every `(edge type, direction)` some transition reads, each once.
+    ///
+    /// A quantified pattern can read its hops in different directions
+    /// (`((a)-[:T]->(b)<-[:T]-(c)){1,3}` reads `T` both ways), so warming only
+    /// the pattern's overall direction leaves a hop reading a CSR that was
+    /// never built: only the in-memory overlay answered it, and stored edges
+    /// in that direction were missed.
+    #[must_use]
+    pub fn read_keys(&self) -> Vec<(u32, Direction)> {
+        let mut keys: Vec<(u32, Direction)> = Vec::new();
+        for transition in &self.transitions {
+            for &edge_type in &transition.edge_type_ids {
+                let key = (edge_type, transition.direction);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
     /// Get all transitions from a given NFA state.
     pub fn transitions_from(&self, state: NfaStateId) -> &[NfaTransition] {
         if (state as usize) < self.transitions_by_state.len() {

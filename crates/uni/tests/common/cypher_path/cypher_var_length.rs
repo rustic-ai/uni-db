@@ -126,7 +126,7 @@ async fn test_cypher_var_length() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("KNOWS")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_edge_type_id, Direction::Outgoing, None)
         .await?;
 

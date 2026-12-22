@@ -1182,6 +1182,28 @@ class DatabaseMetrics:
     total_commits: int
     storage_metadata_cache_bytes: int
     storage_index_cache_bytes: int
+    adjacency_cache_bytes: int
+    """Bytes of cached adjacency CSRs, leased or not, across the database,
+    its forks and pinned views. At or under ``adjacency_cache_max_bytes``
+    whenever no query holds a CSR."""
+    adjacency_cache_max_bytes: int
+    """The adjacency cache budget (``cache_size``)."""
+    adjacency_cache_evictions: int
+    """Cached CSRs evicted to stay within the budget."""
+    adjacency_cache_warms: int
+    """CSRs built from storage (cache misses). Rising steadily under a
+    repeated workload means the working set exceeds the budget."""
+    adjacency_cache_oversize_admissions: int
+    """CSRs built although each alone exceeded the budget."""
+    adjacency_overlay_bytes: int
+    """Estimated bytes of edges held in the in-memory overlay (not charged
+    to the budget)."""
+    adjacency_shadow_bytes: int
+    """Estimated bytes of deleted-edge history kept for pinned readers (not
+    charged to the budget)."""
+    property_cache_bytes: int
+    """Estimated bytes held by the property cache, bounded by
+    ``cache_size``."""
 
 class SessionMetrics:
     """Metrics for a session's lifetime."""

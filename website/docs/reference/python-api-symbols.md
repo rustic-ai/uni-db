@@ -976,6 +976,14 @@ Database-wide metrics snapshot.
 | `total_commits` | `int` |
 | `storage_metadata_cache_bytes` | `int` |
 | `storage_index_cache_bytes` | `int` |
+| `adjacency_cache_bytes` | `int` |
+| `adjacency_cache_max_bytes` | `int` |
+| `adjacency_cache_evictions` | `int` |
+| `adjacency_cache_warms` | `int` |
+| `adjacency_cache_oversize_admissions` | `int` |
+| `adjacency_overlay_bytes` | `int` |
+| `adjacency_shadow_bytes` | `int` |
+| `property_cache_bytes` | `int` |
 
 ---
 

@@ -2136,7 +2136,13 @@ pub fn apply_uni_config(
                 }
                 "max_l1_age" => uni_config.compaction.max_l1_age = py_duration(&v)?,
                 "check_interval" => uni_config.compaction.check_interval = py_duration(&v)?,
-                "worker_threads" => uni_config.compaction.worker_threads = v.extract::<usize>()?,
+                // Deprecated; `Uni` build refuses anything but 1.
+                "worker_threads" => {
+                    #[expect(deprecated, reason = "forwards the value so the build can refuse it")]
+                    {
+                        uni_config.compaction.worker_threads = v.extract::<usize>()?;
+                    }
+                }
                 "frozen_segments_compact_threshold" => {
                     uni_config.compaction.frozen_segments_compact_threshold =
                         v.extract::<usize>()?
@@ -2506,6 +2512,14 @@ pub fn database_metrics_to_py(
         total_commits: m.total_commits,
         storage_metadata_cache_bytes: m.storage_metadata_cache_bytes,
         storage_index_cache_bytes: m.storage_index_cache_bytes,
+        adjacency_cache_bytes: m.adjacency_cache_bytes,
+        adjacency_cache_max_bytes: m.adjacency_cache_max_bytes,
+        adjacency_cache_evictions: m.adjacency_cache_evictions,
+        adjacency_cache_warms: m.adjacency_cache_warms,
+        adjacency_cache_oversize_admissions: m.adjacency_cache_oversize_admissions,
+        adjacency_overlay_bytes: m.adjacency_overlay_bytes,
+        adjacency_shadow_bytes: m.adjacency_shadow_bytes,
+        property_cache_bytes: m.property_cache_bytes,
     })
 }
 
@@ -2534,7 +2548,12 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
         "check_interval",
         config.compaction.check_interval.as_secs_f64(),
     )?;
-    nested.set_item("worker_threads", config.compaction.worker_threads)?;
+    #[expect(
+        deprecated,
+        reason = "round-trips the deprecated field until it is removed"
+    )]
+    let worker_threads = config.compaction.worker_threads;
+    nested.set_item("worker_threads", worker_threads)?;
     nested.set_item(
         "frozen_segments_compact_threshold",
         config.compaction.frozen_segments_compact_threshold,

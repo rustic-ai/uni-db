@@ -6,16 +6,15 @@ use crate::runtime::context::QueryContext;
 use crate::runtime::counters::QueryCounters;
 use crate::runtime::l0::L0Buffer;
 use crate::runtime::l0_visibility;
+use crate::runtime::property_cache::{PropKey, PropertyCache};
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::manager::StorageManager;
 use crate::storage::property_builder::EXT_ID_COLUMN;
 use crate::storage::value_codec::CrdtDecodeMode;
 use anyhow::{Context, Result, anyhow};
 use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
-use lru::LruCache;
 use metrics;
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, instrument, warn};
@@ -46,11 +45,19 @@ pub struct PropertyManager {
     /// fallback). Production paths in `UniInner` use
     /// [`Self::with_plugin_registry`] to share the host's registry.
     plugin_registry: Arc<uni_plugin::PluginRegistry>,
-    /// Cache is None when capacity=0 (caching disabled)
-    vertex_cache: Option<Mutex<LruCache<(Vid, String), Value>>>,
-    edge_cache: Option<Mutex<LruCache<(uni_common::core::id::Eid, String), Value>>>,
-    cache_capacity: usize,
+    /// Byte-bounded LRU of vertex and edge property values read from
+    /// storage; `None` when the budget is 0 (caching disabled).
+    cache: Option<Mutex<PropertyCache>>,
+    /// The cache's budget in (estimated) bytes.
+    cache_bytes: usize,
+    /// Mirror of the cache's byte total, readable without the async lock.
+    cached_bytes: std::sync::atomic::AtomicUsize,
 }
+
+/// Property-cache budget, in bytes, for a `PropertyManager` private to one
+/// component or operation (the writer's, a procedure's fallback), as opposed
+/// to the database's shared one, which gets `UniConfig::cache_size`.
+pub const PRIVATE_CACHE_BYTES: usize = 1 << 20;
 
 impl PropertyManager {
     /// Construct a `PropertyManager` with an empty plugin registry.
@@ -58,15 +65,18 @@ impl PropertyManager {
     /// Back-compat shim for the ~17 algorithm and test call sites that
     /// don't need registry-dispatched CRDT merges. Equivalent to
     /// [`Self::with_plugin_registry`] with `Arc::new(PluginRegistry::new())`.
+    ///
+    /// `cache_bytes` bounds the property cache in (estimated) bytes; 0
+    /// disables it.
     pub fn new(
         storage: Arc<StorageManager>,
         schema_manager: Arc<SchemaManager>,
-        capacity: usize,
+        cache_bytes: usize,
     ) -> Self {
         Self::with_plugin_registry(
             storage,
             schema_manager,
-            capacity,
+            cache_bytes,
             Arc::new(uni_plugin::PluginRegistry::new()),
         )
     }
@@ -78,71 +88,79 @@ impl PropertyManager {
     /// kinds dispatch through the provider (so hot-reloaded plugins
     /// take effect immediately), unmatched kinds fall back to the
     /// native `Crdt::try_merge`.
+    ///
+    /// `cache_bytes` bounds the property cache in (estimated) bytes, vertex
+    /// and edge properties together; 0 disables it.
     pub fn with_plugin_registry(
         storage: Arc<StorageManager>,
         schema_manager: Arc<SchemaManager>,
-        capacity: usize,
+        cache_bytes: usize,
         plugin_registry: Arc<uni_plugin::PluginRegistry>,
     ) -> Self {
-        // Capacity of 0 disables caching
-        let (vertex_cache, edge_cache) = if capacity == 0 {
-            (None, None)
-        } else {
-            let cap = NonZeroUsize::new(capacity).unwrap();
-            (
-                Some(Mutex::new(LruCache::new(cap))),
-                Some(Mutex::new(LruCache::new(cap))),
-            )
-        };
-
+        let cache = (cache_bytes > 0).then(|| Mutex::new(PropertyCache::new(cache_bytes)));
         Self {
             storage,
             schema_manager,
             plugin_registry,
-            vertex_cache,
-            edge_cache,
-            cache_capacity: capacity,
+            cache,
+            cache_bytes,
+            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
+    /// The property cache's budget in bytes (0 when caching is disabled).
     pub fn cache_size(&self) -> usize {
-        self.cache_capacity
+        self.cache_bytes
+    }
+
+    /// Estimated bytes the property cache holds now.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Check if caching is enabled
     pub fn caching_enabled(&self) -> bool {
-        self.cache_capacity > 0
+        self.cache.is_some()
+    }
+
+    async fn cache_get(&self, key: &PropKey) -> Option<Value> {
+        let cache = self.cache.as_ref()?;
+        cache.lock().await.get(key).cloned()
+    }
+
+    async fn cache_put(&self, entries: impl IntoIterator<Item = (PropKey, Value)>) {
+        if let Some(cache) = self.cache.as_ref() {
+            let mut cache = cache.lock().await;
+            for (key, value) in entries {
+                cache.put(key, value);
+            }
+            self.cached_bytes
+                .store(cache.bytes(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Clear all caches.
     /// Call this when L0 is rotated, flushed, or compaction occurs to prevent stale reads.
     pub async fn clear_cache(&self) {
-        if let Some(ref cache) = self.vertex_cache {
+        if let Some(ref cache) = self.cache {
             cache.lock().await.clear();
-        }
-        if let Some(ref cache) = self.edge_cache {
-            cache.lock().await.clear();
+            self.cached_bytes
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// Invalidate a specific vertex's cached properties.
+    ///
+    /// Clears the whole cache: the LRU has no per-entity index, and the cache
+    /// repopulates on demand.
     pub async fn invalidate_vertex(&self, _vid: Vid) {
-        if let Some(ref cache) = self.vertex_cache {
-            let mut cache = cache.lock().await;
-            // LruCache doesn't have a way to iterate and remove, so we pop entries
-            // that match the vid. This is O(n) but necessary for targeted invalidation.
-            // For simplicity, clear the entire cache - LRU will repopulate as needed.
-            cache.clear();
-        }
+        self.clear_cache().await;
     }
 
-    /// Invalidate a specific edge's cached properties.
+    /// Invalidate a specific edge's cached properties (clears the whole
+    /// cache, as [`Self::invalidate_vertex`] does).
     pub async fn invalidate_edge(&self, _eid: uni_common::core::id::Eid) {
-        if let Some(ref cache) = self.edge_cache {
-            let mut cache = cache.lock().await;
-            // Same approach as invalidate_vertex
-            cache.clear();
-        }
+        self.clear_cache().await;
     }
 
     #[instrument(skip(self, ctx), level = "trace")]
@@ -214,18 +232,14 @@ impl PropertyManager {
         }
 
         // 3. Check Cache (if enabled)
-        if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.edge_cache
-        {
-            let mut cache = cache.lock().await;
-            if let Some(val) = cache.get(&(eid, prop.to_string())) {
+        if Self::cache_usable(ctx) && self.cache.is_some() {
+            if let Some(val) = self.cache_get(&PropKey::Edge(eid, prop.to_string())).await {
                 debug!(eid = ?eid, prop, "Cache HIT");
                 metrics::counter!("uni_property_cache_hits_total", "type" => "edge").increment(1);
-                return Ok(val.clone());
-            } else {
-                debug!(eid = ?eid, prop, "Cache MISS");
-                metrics::counter!("uni_property_cache_misses_total", "type" => "edge").increment(1);
+                return Ok(val);
             }
+            debug!(eid = ?eid, prop, "Cache MISS");
+            metrics::counter!("uni_property_cache_misses_total", "type" => "edge").increment(1);
         }
 
         // 4. Fetch from Storage
@@ -236,17 +250,19 @@ impl PropertyManager {
             .unwrap_or(Value::Null);
 
         // 5. Update Cache (if enabled) - Cache ALL fetched properties, not just requested one
-        if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.edge_cache
-        {
-            let mut cache = cache.lock().await;
-            if let Some(ref props) = all {
-                for (prop_name, prop_val) in props {
-                    cache.put((eid, prop_name.clone()), prop_val.clone());
+        if Self::cache_usable(ctx) && self.cache.is_some() {
+            match all {
+                Some(ref props) => {
+                    self.cache_put(props.iter().map(|(prop_name, prop_val)| {
+                        (PropKey::Edge(eid, prop_name.clone()), prop_val.clone())
+                    }))
+                    .await;
                 }
-            } else {
                 // No properties found, cache the null result for this property
-                cache.put((eid, prop.to_string()), Value::Null);
+                None => {
+                    self.cache_put([(PropKey::Edge(eid, prop.to_string()), Value::Null)])
+                        .await;
+                }
             }
         }
 
@@ -2290,30 +2306,26 @@ impl PropertyManager {
         }
 
         // 5. Check Cache (if enabled)
-        if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.vertex_cache
-        {
-            let mut cache = cache.lock().await;
-            if let Some(val) = cache.get(&(vid, prop.to_string())) {
+        if Self::cache_usable(ctx) && self.cache.is_some() {
+            if let Some(val) = self
+                .cache_get(&PropKey::Vertex(vid, prop.to_string()))
+                .await
+            {
                 debug!(vid = ?vid, prop, "Cache HIT");
                 metrics::counter!("uni_property_cache_hits_total", "type" => "vertex").increment(1);
-                return Ok(val.clone());
-            } else {
-                debug!(vid = ?vid, prop, "Cache MISS");
-                metrics::counter!("uni_property_cache_misses_total", "type" => "vertex")
-                    .increment(1);
+                return Ok(val);
             }
+            debug!(vid = ?vid, prop, "Cache MISS");
+            metrics::counter!("uni_property_cache_misses_total", "type" => "vertex").increment(1);
         }
 
         // 6. Fetch from Storage
         let storage_val = self.fetch_prop_from_storage(vid, prop, ctx).await?;
 
         // 7. Update Cache (if enabled)
-        if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.vertex_cache
-        {
-            let mut cache = cache.lock().await;
-            cache.put((vid, prop.to_string()), storage_val.clone());
+        if Self::cache_usable(ctx) {
+            self.cache_put([(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())])
+                .await;
         }
 
         Ok(storage_val)
@@ -2428,11 +2440,9 @@ impl PropertyManager {
         ctx: Option<&QueryContext>,
     ) -> Result<Value> {
         // Check Cache (if enabled)
-        let cached_val = if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.vertex_cache
-        {
-            let mut cache = cache.lock().await;
-            cache.get(&(vid, prop.to_string())).cloned()
+        let cached_val = if Self::cache_usable(ctx) {
+            self.cache_get(&PropKey::Vertex(vid, prop.to_string()))
+                .await
         } else {
             None
         };
@@ -2446,11 +2456,9 @@ impl PropertyManager {
         let storage_val = self.fetch_prop_from_storage(vid, prop, ctx).await?;
 
         // Update Cache (if enabled)
-        if Self::cache_usable(ctx)
-            && let Some(ref cache) = self.vertex_cache
-        {
-            let mut cache = cache.lock().await;
-            cache.put((vid, prop.to_string()), storage_val.clone());
+        if Self::cache_usable(ctx) {
+            self.cache_put([(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())])
+                .await;
         }
 
         // Merge L0 + Storage

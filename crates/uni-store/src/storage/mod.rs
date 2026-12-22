@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 pub mod adjacency;
+pub mod adjacency_budget;
 pub mod adjacency_manager;
 pub mod adjacency_overlay;
 pub mod arrow_convert;

@@ -65,7 +65,9 @@ allowlist entry carrying its reason. The rules:
                       STRUCT.FIELD` permits one `_` binding with its reason.
                       `pending FILE FN STRUCT`: a site that cannot be made
                       exhaustive until the named workstream changes it; the
-                      function must still exist. `options FILE FN`: FN builds
+                      function must still exist, and a pending site whose
+                      patterns already name every field is refused (make it
+                      a `destructure` entry). `options FILE FN`: FN builds
                       a `uni_common::options::OptionMap`, calls `.finish()`,
                       has no `return Ok(` before the first `.finish()`, and
                       reads no key with a raw `.get("..")` /
@@ -579,12 +581,23 @@ def check_destructure(root: Path, entries) -> list[str]:
                 )
             if not re.search(rf"\b{re.escape(struct)}\b", code):
                 problems.append(f"consumed-inputs: `{struct}` no longer appears in {rel}")
-            continue
         pats = [
             (code.count("\n", 0, start + off) + 1, f)
             for start, end in bodies
             for off, f in struct_patterns(code[start:end], struct)
         ]
+        allowed = ignores.get((rel, fn, struct), set())
+        if kind == "pending":
+            # A pending site whose every pattern already names every field
+            # has been fixed: keeping it `pending` would leave it unguarded,
+            # since a pending entry is never checked for regressions.
+            if pats and not any(pattern_problems(f, allowed) for _line, f in pats):
+                problems.append(
+                    f"consumed-inputs: pending entry for `{fn}` / `{struct}` (line {n}) is "
+                    f"already exhaustive ({rel}:{pats[0][0]}); make it a `destructure` entry "
+                    "so the rule guards it"
+                )
+            continue
         if not pats:
             line = code.count("\n", 0, bodies[0][0]) + 1
             problems.append(
@@ -592,7 +605,6 @@ def check_destructure(root: Path, entries) -> list[str]:
                 f"(want `let {struct} {{ field, .. every field }} = ..` with no `..`)"
             )
             continue
-        allowed = ignores.get((rel, fn, struct), set())
         for line, f in pats:
             for what in pattern_problems(f, allowed):
                 problems.append(

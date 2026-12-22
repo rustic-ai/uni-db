@@ -219,11 +219,11 @@ pub struct UniConfig {
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `cache_size` | bytes | 1 GB | Maximum adjacency cache size |
+| `cache_size` | bytes | 1 GB | Byte budget for cached adjacency CSRs no running query is reading (shared by forks and pinned views; evicted least recently used first), and separately for cached property values. See [Adjacency Cache](../guides/performance-tuning.md#adjacency-cache) |
 | `parallelism` | count | CPU cores | Partitions per query plan (DataFusion `target_partitions`) |
 | `batch_size` | rows | 1,024 | Rows per page a query cursor hands back; does not affect execution |
 | `execution_batch_size` | rows | `None` (8,192) | Rows per batch inside the query engine. Never changes results; smaller values bound per-batch memory |
-| `max_frontier_size` | count | 1,000,000 | Maximum traversal frontier size |
+| `max_frontier_size` | count | 1,000,000 | Vertices a variable-length traversal may hold in one BFS frontier. Past it the search stops and the query carries a warning that its results are incomplete |
 | `auto_flush_threshold` | count | 10,000 | Mutations triggering auto-flush |
 | `auto_flush_interval` | duration | 5s | Time-based flush interval (None to disable) |
 | `auto_flush_min_mutations` | count | 1 | Minimum mutations for time-based flush |
@@ -300,11 +300,15 @@ pub struct CompactionConfig {
     /// Background check interval (default: 10s)
     pub check_interval: Duration,
 
-    /// Number of compaction worker threads (default: 1)
+    /// Deprecated. Only 1 is accepted: compaction runs as one background
+    /// task. Any other value fails `build()` with `InvalidArgument` naming
+    /// `compaction.worker_threads`. Will be removed.
+    #[deprecated]
     pub worker_threads: usize,
 
     /// Number of frozen L0-csr overlay segments that must accumulate before
-    /// post-flush compaction is spawned (default: 2)
+    /// post-flush compaction is spawned (default: 2). Each flush that wrote
+    /// anything freezes one segment, so this counts flushes.
     pub frozen_segments_compact_threshold: usize,
 
     /// How long old table versions are kept before compaction may delete

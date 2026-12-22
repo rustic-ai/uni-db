@@ -412,3 +412,50 @@ def test_open_vs_create_vs_open_existing(tmp_path):
     session = db.session()
     results = session.query("MATCH (t:Test) RETURN t.value as value")
     assert len(results) == 1
+
+
+def test_metrics_reports_adjacency_cache():
+    """The adjacency cache budget is reported and holds after a traversal."""
+    budget = 64 * 1024
+    db = uni_db.UniBuilder.temporary().cache_size(budget).build()
+    (
+        db.schema()
+        .label("A")
+        .property("id", "int")
+        .done()
+        .edge_type("T", ["A"], ["A"])
+        .done()
+        .apply()
+    )
+    session = db.session()
+    tx = session.tx()
+    tx.execute(
+        "UNWIND range(0, 999) AS i CREATE (:A {id: i})-[:T]->(:A {id: 10000 + i})"
+    )
+    tx.commit()
+    db.flush()
+    rows = session.query("MATCH (a:A)-[:T]->(b:A) RETURN count(*) AS c")
+    assert rows[0]["c"] == 1000
+    m = db.metrics()
+    assert m.adjacency_cache_max_bytes == budget
+    assert 0 <= m.adjacency_cache_bytes <= budget
+    assert m.adjacency_cache_warms >= 1
+    for field in (
+        "adjacency_cache_evictions",
+        "adjacency_cache_oversize_admissions",
+        "adjacency_overlay_bytes",
+        "adjacency_shadow_bytes",
+        "property_cache_bytes",
+    ):
+        assert getattr(m, field) >= 0, field
+
+
+def test_compaction_worker_threads_refused():
+    """compaction.worker_threads cannot be honoured, so anything but 1 fails."""
+    with pytest.raises(
+        uni_db.UniInvalidArgumentError, match="compaction.worker_threads"
+    ):
+        uni_db.UniBuilder.temporary().config(
+            {"compaction": {"worker_threads": 4}}
+        ).build()
+    uni_db.UniBuilder.temporary().config({"compaction": {"worker_threads": 1}}).build()

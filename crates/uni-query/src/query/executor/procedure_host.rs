@@ -659,7 +659,7 @@ mod tests {
         let property_manager = Arc::new(PropertyManager::new(
             Arc::clone(&storage),
             schema_manager,
-            100,
+            uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
         ));
         let l0 = Arc::new(parking_lot::RwLock::new(L0Buffer::new(0, None)));
         let past = Instant::now()

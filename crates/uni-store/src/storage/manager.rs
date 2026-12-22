@@ -1056,7 +1056,11 @@ impl StorageManager {
             store: resilient_store,
             schema_manager,
             snapshot_manager,
-            adjacency_manager: Arc::new(AdjacencyManager::new(config.cache_size)),
+            // One budget per database, shared with every fork and pinned view
+            // derived from this manager (`pinned`, `at_fork`).
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                crate::storage::adjacency_budget::AdjacencyBudget::new(config.cache_size),
+            )),
             config,
             cardinality: Arc::new(crate::storage::cardinality::CardinalityCache::new()),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
@@ -1819,7 +1823,9 @@ impl StorageManager {
             // Separate AdjacencyManager for snapshot isolation (Issue #73):
             // warm() will load only edges visible at the snapshot's HWM.
             // This prevents live DB's CSR (with all edges) from leaking into snapshots.
-            adjacency_manager: Arc::new(AdjacencyManager::new(self.adjacency_manager.max_bytes())),
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                self.adjacency_manager.budget(),
+            )),
             config: self.config.clone(),
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
@@ -2020,7 +2026,9 @@ impl StorageManager {
             store: self.store.clone(),
             schema_manager: merged_schema,
             snapshot_manager,
-            adjacency_manager: Arc::new(AdjacencyManager::new(self.adjacency_manager.max_bytes())),
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                self.adjacency_manager.budget(),
+            )),
             config: self.config.clone(),
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
@@ -3216,6 +3224,29 @@ impl StorageManager {
         }
     }
 
+    /// [`Self::neighbors`] with no lease required: whatever Main CSR is cached
+    /// plus the overlay, which may lack edges in storage. For probes whose
+    /// "not found" means "inconclusive" (see
+    /// [`AdjacencyManager::get_neighbors_best_effort`]).
+    pub fn neighbors_best_effort(
+        &self,
+        vid: uni_common::core::id::Vid,
+        edge_type: u32,
+        direction: crate::storage::direction::Direction,
+    ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
+        match self.edge_visibility() {
+            Some(visibility) => self.adjacency_manager.get_neighbors_visible_best_effort(
+                vid,
+                edge_type,
+                direction,
+                &visibility,
+            ),
+            None => self
+                .adjacency_manager
+                .get_neighbors_best_effort(vid, edge_type, direction),
+        }
+    }
+
     /// Apply version filtering to a base filter expression.
     ///
     /// If a snapshot is pinned, conjoins `_version <= hwm` onto `base_filter`.
@@ -3807,8 +3838,10 @@ impl StorageManager {
                 "bwd" => Direction::Incoming,
                 _ => continue,
             };
+            // The lease is dropped at once: nothing reads the CSR here, and
+            // the cache may evict it like any other.
             if let Some(etid) = schema.edge_type_id_unified_case_insensitive(&info.edge_type)
-                && let Err(e) = am.warm(&this, etid, direction, None).await
+                && let Err(e) = am.warm(&this, etid, direction, None).await.map(drop)
             {
                 log::warn!(
                     "Failed to re-warm adjacency for {}/{}: {}",
@@ -3893,12 +3926,15 @@ impl StorageManager {
     ///
     /// Builds the Main CSR from L2 adjacency + L1 delta data in storage.
     /// Called lazily on first access per edge type or at startup.
+    ///
+    /// Returns a lease on the built CSR; hold it for as long as the CSR is read
+    /// (see [`crate::storage::adjacency_budget`]).
     pub async fn warm_adjacency(
         &self,
         edge_type_id: u32,
         direction: crate::storage::direction::Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::storage::adjacency_budget::CsrLease> {
         self.adjacency_manager
             .warm(self, edge_type_id, direction, version)
             .await
@@ -3908,12 +3944,14 @@ impl StorageManager {
     ///
     /// Uses double-checked locking to ensure only one concurrent warm() per
     /// (edge_type, direction) key. Subsequent callers wait for the first to complete.
+    ///
+    /// Returns a lease on the CSR; hold it for as long as the CSR is read.
     pub async fn warm_adjacency_coalesced(
         &self,
         edge_type_id: u32,
         direction: crate::storage::direction::Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::storage::adjacency_budget::CsrLease> {
         self.adjacency_manager
             .warm_coalesced(self, edge_type_id, direction, version)
             .await
@@ -4292,6 +4330,9 @@ impl StorageManager {
         // Initialize frontier
         let mut frontier: Vec<Vid> = start_vids.to_vec();
         let mut visited: HashSet<Vid> = HashSet::new();
+        // One lease per edge type, held until the walk is done, so no CSR it
+        // reads is evicted between hops.
+        let mut leases: HashMap<u32, crate::storage::adjacency_budget::CsrLease> = HashMap::new();
 
         // Initialize start vids
         for &vid in start_vids {
@@ -4312,10 +4353,15 @@ impl StorageManager {
                     // Warm adjacency with coalescing to prevent cache stampede (Issue #13).
                     // Manifest pin only: a tx version pin shares the LIVE adjacency
                     // manager — warming it filtered would poison the shared cache.
-                    let edge_ver = self.snapshot_version_hwm();
-                    self.adjacency_manager
-                        .warm_coalesced(self, etype_id, dir, edge_ver)
-                        .await?;
+                    if let std::collections::hash_map::Entry::Vacant(slot) = leases.entry(etype_id)
+                    {
+                        let edge_ver = self.snapshot_version_hwm();
+                        slot.insert(
+                            self.adjacency_manager
+                                .warm_coalesced(self, etype_id, dir, edge_ver)
+                                .await?,
+                        );
+                    }
 
                     // Get neighbors from AdjacencyManager (Main CSR + overlay)
                     let edges = self.neighbors(vid, etype_id, dir);

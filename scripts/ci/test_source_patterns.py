@@ -45,6 +45,8 @@ MUST_REPORT = [
     "`build_missing` (crates/demo/src/consumed.rs:28) does not destructure `DemoBuilder`",
     "consumed-inputs: `vanished` is no longer defined in crates/demo/src/consumed.rs",
     "pending entry for `build_hidden` / `DemoBuilder` (line 11) must name the workstream",
+    "pending entry for `build_ok` / `DemoBuilder` (line 12) is already exhaustive (crates/demo/src/consumed.rs:19)",
+    "pending entry for `build_ignored` / `DemoBuilder` (line 13) is already exhaustive (crates/demo/src/consumed.rs:24)",
     # consumed-inputs (b): option maps.
     "`parse_raw` (crates/demo/src/consumed.rs:61) builds no `OptionMap`",
     "`parse_no_finish` (crates/demo/src/consumed.rs:66) never calls `.finish()`",
@@ -54,8 +56,8 @@ MUST_REPORT = [
     "`DemoConfig.dead` (crates/demo/src/consumed.rs) is never read",
     "`DemoConfig.echoed` (crates/demo/src/consumed.rs) is never read",
     "`DemoConfig.cloned` (crates/demo/src/consumed.rs) is never read",
-    "`DemoConfig.revived` is listed as dead (line 19) but is read at crates/demo/src/consumed.rs:",
-    "dead entry `DemoConfig.unowned` (line 21) must name the workstream",
+    "`DemoConfig.revived` is listed as dead (line 21) but is read at crates/demo/src/consumed.rs:",
+    "dead entry `DemoConfig.unowned` (line 23) must name the workstream",
     "dead entry `DemoConfig.dead_no_owner` names no field of a `live` struct",
 ]
 MUST_NOT_REPORT = [
@@ -86,10 +88,11 @@ MUST_NOT_REPORT = [
     # option parser (raw reads in a comment, a string or a same-named function
     # outside its impl do not count), a field read once, a field read through
     # a called method, a deprecated field and an owned dead field all pass.
-    "`build_ok`",
-    "`build_ignored`",
+    "`build_ok` (",
+    "`build_ignored` (",
     "`plan`",
     "pending entry for `build_rest`",
+    "pending entry for `build_hidden` / `DemoBuilder` (line 11) is already exhaustive",
     "`Parser::parse_ok`",
     "`parse_ok`",
     "DemoConfig.used",

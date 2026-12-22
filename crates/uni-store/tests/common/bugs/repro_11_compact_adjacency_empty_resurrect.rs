@@ -105,7 +105,8 @@ async fn repro_empty_output_compaction_resurrects_deleted_edge() {
             .unwrap(),
     );
     let am2 = storage2.adjacency_manager();
-    am2.warm(&storage2, edge_type_id, Direction::Outgoing, None)
+    let _lease_1 = am2
+        .warm(&storage2, edge_type_id, Direction::Outgoing, None)
         .await
         .unwrap();
     let neighbors = am2.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);

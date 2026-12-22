@@ -332,8 +332,8 @@ abridged:
 
 ```rust
 pub struct AdjacencyManager {
-    /// Main CSR per (edge type, direction): all alive edges
-    main_csr: DashMap<(u32, Direction), Arc<MainCsr>>,
+    /// Main CSR per (edge type, direction), with byte accounting and leases
+    slots: Arc<SlotTable>,
 
     /// In-memory overlay for recent writes, plus frozen segments awaiting compaction
     active_overlay: Arc<RwLock<L0CsrSegment>>,
@@ -342,9 +342,6 @@ pub struct AdjacencyManager {
     /// Deleted edges, kept for time-travel reads
     shadow: ShadowCsr,
 
-    /// Memory accounting against a fixed budget (no LRU eviction)
-    current_bytes: AtomicUsize,
-    max_bytes: usize,
     // ...
 }
 
@@ -358,6 +355,12 @@ pub struct MainCsr {
 
 A VID is a plain `u64` that indexes the offset array directly; there is no
 label or offset bit-packing to decode.
+
+The Main CSRs draw on one byte budget per database, `UniConfig::cache_size`
+(`AdjacencyBudget`, shared by forks and pinned views). A reader holds a lease
+on every CSR it reads; CSRs no reader holds are evicted least recently used
+first when the budget is exceeded, and rebuilt from storage on the next warm.
+See [Adjacency Cache](../guides/performance-tuning.md#adjacency-cache).
 
 ### Neighbor Lookup
 
@@ -380,10 +383,11 @@ produced each output row.
 ### Cache Warming
 
 `warm` loads the Main CSR for one edge type and direction (it runs lazily on
-first access, and can be called ahead of time):
+first access, and can be called ahead of time). It returns a lease; hold it
+while reading, or the CSR may be evicted:
 
 ```rust
-adjacency
+let _lease = adjacency
     .warm(&storage, edge_type_id, Direction::Outgoing, None)
     .await?;
 ```

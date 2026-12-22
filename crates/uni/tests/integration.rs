@@ -13,6 +13,8 @@
 #![recursion_limit = "256"]
 #![allow(dead_code, unused_imports, clippy::all)]
 
+#[path = "common/adjacency_budget.rs"]
+mod adjacency_budget;
 #[path = "common/algo/mod.rs"]
 mod algo;
 // API-path differential (K3): every query through every API path.

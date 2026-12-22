@@ -47,7 +47,7 @@ async fn test_warm_from_delta_storage() -> anyhow::Result<()> {
     delta.write_run(storage.backend(), batch).await?;
 
     // Warm AM from storage
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(type_id, Direction::Outgoing, Some(1))
         .await?;
 
@@ -106,14 +106,15 @@ async fn test_overlay_neighbors_via_writer() -> anyhow::Result<()> {
         .insert_edge(src, dst, type_id, eid, HashMap::new(), None, None)
         .await?;
 
-    // Edge should be immediately visible in AM overlay
+    // Edge should be immediately visible in AM overlay (read without warming
+    // a CSR, so only the overlay answers).
     let am = storage.adjacency_manager();
-    let outgoing = am.get_neighbors(src, type_id, Direction::Outgoing);
+    let outgoing = am.get_neighbors_best_effort(src, type_id, Direction::Outgoing);
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0], (dst, eid));
 
     // Also visible in Incoming direction
-    let incoming = am.get_neighbors(dst, type_id, Direction::Incoming);
+    let incoming = am.get_neighbors_best_effort(dst, type_id, Direction::Incoming);
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0], (src, eid));
 

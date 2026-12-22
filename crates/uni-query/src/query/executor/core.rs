@@ -852,7 +852,7 @@ impl Executor {
             Arc::new(PropertyManager::new(
                 self.storage.clone(),
                 self.storage.schema_manager_arc(),
-                1000,
+                uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
             ))
         })
     }

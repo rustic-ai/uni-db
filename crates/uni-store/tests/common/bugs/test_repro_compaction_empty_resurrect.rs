@@ -57,7 +57,8 @@ async fn test_delete_all_edges_then_compact_does_not_resurrect() -> Result<()> {
 
     // Sanity: edge visible after first compaction.
     let am = storage.adjacency_manager();
-    am.warm(&storage, edge_type_id, Direction::Outgoing, None)
+    let _lease_1 = am
+        .warm(&storage, edge_type_id, Direction::Outgoing, None)
         .await?;
     let n = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
     assert_eq!(n.len(), 1, "edge should exist after insert+compact");
@@ -77,7 +78,8 @@ async fn test_delete_all_edges_then_compact_does_not_resurrect() -> Result<()> {
     // 4. Re-warm from storage (L2 + Delta L1) and read.
     let storage2 = Arc::new(StorageManager::new(path, schema_manager.clone()).await?);
     let am2 = storage2.adjacency_manager();
-    am2.warm(&storage2, edge_type_id, Direction::Outgoing, None)
+    let _lease_2 = am2
+        .warm(&storage2, edge_type_id, Direction::Outgoing, None)
         .await?;
     let neighbors = am2.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
     assert_eq!(

@@ -22,7 +22,16 @@ pub struct CompactionConfig {
     /// Background check interval (default: 10s)
     pub check_interval: Duration,
 
-    /// Number of compaction worker threads (default: 1)
+    /// Deprecated, and only `1` is accepted: compaction runs as a single
+    /// background task, so there is no pool for this to size.
+    ///
+    /// Opening a database with any other value fails with
+    /// `UniError::InvalidArgument` naming `compaction.worker_threads`. The
+    /// field will be removed in the next major version; leave it at its
+    /// default.
+    #[deprecated(
+        note = "compaction runs as a single background task; only 1 is accepted, and the field will be removed"
+    )]
     pub worker_threads: usize,
 
     /// Number of frozen L0-csr overlay segments that must accumulate before
@@ -52,6 +61,10 @@ pub struct CompactionConfig {
 }
 
 impl Default for CompactionConfig {
+    #[expect(
+        deprecated,
+        reason = "the deprecated field still needs its one accepted value"
+    )]
     fn default() -> Self {
         Self {
             enabled: true,
@@ -960,6 +973,27 @@ impl UniConfig {
     /// opened with it: the option is a no-op, so repeating the warning on every
     /// open adds noise without adding information. Called when a database is
     /// opened.
+    /// The first setting this configuration holds that cannot be honoured, as
+    /// `(field, message)`; `None` when every setting can be.
+    ///
+    /// `Uni` build refuses the configuration with `UniError::InvalidArgument`
+    /// when this is `Some`. Today the one such setting is
+    /// `compaction.worker_threads` other than 1.
+    pub fn unsupported_option(&self) -> Option<(&'static str, String)> {
+        #[expect(deprecated, reason = "reads the deprecated field only to refuse it")]
+        let worker_threads = self.compaction.worker_threads;
+        (worker_threads != 1).then(|| {
+            (
+                "compaction.worker_threads",
+                format!(
+                    "compaction.worker_threads = {worker_threads} is not supported: compaction \
+                     runs as a single background task, so only 1 is accepted. Remove the \
+                     setting; the field is deprecated and will be removed."
+                ),
+            )
+        })
+    }
+
     pub fn warn_deprecated_options(&self) {
         static PARTIAL_LANCE_WRITES: std::sync::Once = std::sync::Once::new();
         #[expect(deprecated, reason = "reads the deprecated flag only to warn about it")]

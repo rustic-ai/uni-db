@@ -225,10 +225,10 @@ async fn test_hybrid_vector_graph_query() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("WROTE")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(wrote_edge_type_id, CacheDir::Outgoing, None)
         .await?;
-    storage
+    let _csr_lease_2 = storage
         .warm_adjacency(wrote_edge_type_id, CacheDir::Incoming, None)
         .await?;
 

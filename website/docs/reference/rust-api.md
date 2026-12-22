@@ -1502,6 +1502,14 @@ println!("Total queries: {}", m.total_queries);
 | `total_commits` | `u64` | Total committed transactions. |
 | `storage_metadata_cache_bytes` | `u64` | Bytes held by the storage engine's (Lance) metadata cache; bounded by `UniConfig::lance_metadata_cache_bytes`. |
 | `storage_index_cache_bytes` | `u64` | Bytes held by the storage engine's index cache; bounded by `UniConfig::lance_index_cache_bytes`. |
+| `adjacency_cache_bytes` | `u64` | Bytes of cached adjacency CSRs across the database, its forks and pinned views (one shared budget); at or under `adjacency_cache_max_bytes` whenever no running query holds a CSR. |
+| `adjacency_cache_max_bytes` | `u64` | The adjacency cache budget, `UniConfig::cache_size`. |
+| `adjacency_cache_evictions` | `u64` | Cached CSRs evicted to stay within the budget. |
+| `adjacency_cache_warms` | `u64` | CSRs built from storage (cache misses); rising steadily under a repeated workload means the working set does not fit. |
+| `adjacency_cache_oversize_admissions` | `u64` | CSRs built although each alone exceeded the budget (admitted for the query, evicted after). |
+| `adjacency_overlay_bytes` | `u64` | Estimated bytes of edges in the in-memory overlay not yet folded into a CSR; not charged to the budget. |
+| `adjacency_shadow_bytes` | `u64` | Estimated bytes of deleted-edge history kept for pinned readers; not charged to the budget. |
+| `property_cache_bytes` | `u64` | Estimated bytes held by the property cache, bounded by `UniConfig::cache_size`. |
 
 ### SessionMetrics
 

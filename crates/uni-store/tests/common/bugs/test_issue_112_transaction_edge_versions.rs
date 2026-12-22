@@ -103,6 +103,10 @@ async fn test_transaction_edge_versions_preserved_in_adjacency() -> Result<()> {
     writer.commit_transaction_l0(tx_l0).await?;
 
     let am = storage.adjacency_manager();
+    // Every adjacency read holds a lease on the CSR it reads (warmed here).
+    let _lease = storage
+        .warm_adjacency_coalesced(edge_type_id, Direction::Outgoing, None)
+        .await?;
 
     // Query at the version after the first edge but before the second
     // If versions are correctly preserved, we should only see edge A
@@ -252,6 +256,10 @@ async fn test_multiple_transactions_preserve_edge_versions() -> Result<()> {
     writer.commit_transaction_l0(tx_l0).await?;
 
     let am = storage.adjacency_manager();
+    // Every adjacency read holds a lease on the CSR it reads (warmed here).
+    let _lease = storage
+        .warm_adjacency_coalesced(edge_type_id, Direction::Outgoing, None)
+        .await?;
 
     // Query at version after tx1 - should see only first edge
     let neighbors_v1 = am.get_neighbors_at_version(

@@ -374,9 +374,14 @@ impl MainCsr {
         (vids, eids)
     }
 
-    /// Approximate memory usage in bytes.
+    /// Heap bytes this CSR holds: the allocated capacity of its two vectors.
+    ///
+    /// Capacity rather than length, since the allocation is what the process
+    /// holds. This is the figure the adjacency cache budget is charged.
     pub fn memory_usage(&self) -> usize {
-        self.offsets.len() * 4 + self.entries.len() * std::mem::size_of::<CsrEdgeEntry>()
+        std::mem::size_of::<Self>()
+            + self.offsets.capacity() * std::mem::size_of::<u32>()
+            + self.entries.capacity() * std::mem::size_of::<CsrEdgeEntry>()
     }
 
     /// Returns the number of edges.

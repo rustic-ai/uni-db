@@ -877,7 +877,7 @@ impl Writer {
         let property_manager = Some(Arc::new(PropertyManager::new(
             storage.clone(),
             schema_manager.clone(),
-            1000,
+            crate::runtime::property_manager::PRIVATE_CACHE_BYTES,
         )));
 
         let adjacency_manager = storage.adjacency_manager();
@@ -5355,28 +5355,29 @@ impl Writer {
         {
             return Ok(None);
         }
-        if !self
-            .adjacency_manager
-            .has_csr(edge_type, Direction::Outgoing)
-        {
-            let reads = l0
-                .read()
-                .edge_identity_memo
-                .storage_reads
-                .get(&edge_type)
-                .copied()
-                .unwrap_or(0);
-            if reads < Self::IDENTITY_STORAGE_READS_BEFORE_WARM {
-                return Ok(None);
+        // Held across the read below, so the CSR is not evicted in between.
+        let _lease = match self.adjacency_manager.lease(edge_type, Direction::Outgoing) {
+            Some(lease) => lease,
+            None => {
+                let reads = l0
+                    .read()
+                    .edge_identity_memo
+                    .storage_reads
+                    .get(&edge_type)
+                    .copied()
+                    .unwrap_or(0);
+                if reads < Self::IDENTITY_STORAGE_READS_BEFORE_WARM {
+                    return Ok(None);
+                }
+                self.storage
+                    .warm_adjacency_coalesced(
+                        edge_type,
+                        Direction::Outgoing,
+                        self.storage.snapshot_version_hwm(),
+                    )
+                    .await?
             }
-            self.storage
-                .warm_adjacency_coalesced(
-                    edge_type,
-                    Direction::Outgoing,
-                    self.storage.snapshot_version_hwm(),
-                )
-                .await?;
-        }
+        };
         let neighbors = self
             .adjacency_manager
             .get_neighbors(src, edge_type, Direction::Outgoing);
@@ -5502,14 +5503,20 @@ impl Writer {
                 .schema()
                 .apply_property_defaults([type_name], &mut properties);
         }
-        {
-            let schema = self.schema_manager.schema();
-            let type_name = edge_type_name
-                .clone()
-                .or_else(|| schema.edge_type_name_by_id(edge_type).map(str::to_string));
-            if let Some(type_name) = type_name.as_deref() {
-                Self::put_in_declared_form(&schema, [type_name], &mut properties)?;
-            }
+        // The type is resolved from its id when the caller passed no name, so
+        // no path skips the declared form or the constraint check by omitting it.
+        let constrained_type = edge_type_name.clone().or_else(|| {
+            self.schema_manager
+                .schema()
+                .edge_type_name_by_id(edge_type)
+                .map(str::to_string)
+        });
+        if let Some(type_name) = constrained_type.as_deref() {
+            Self::put_in_declared_form(
+                &self.schema_manager.schema(),
+                [type_name],
+                &mut properties,
+            )?;
         }
         self.prepare_edge_upsert(eid, &mut properties, tx_l0)
             .await?;
@@ -5517,14 +5524,7 @@ impl Writer {
         // Enforce the edge type's declared constraints (UNIQUE / NODE KEY
         // across the full write horizon, EXISTS / CHECK on the row) before the
         // edge lands, then register its keys so later writes (this tx and
-        // concurrent ones) observe it. The type is resolved from its id when
-        // the caller passed no name, so no path skips the check by omitting it.
-        let constrained_type = edge_type_name.clone().or_else(|| {
-            self.schema_manager
-                .schema()
-                .edge_type_name_by_id(edge_type)
-                .map(str::to_string)
-        });
+        // concurrent ones) observe it.
         if let Some(type_name) = constrained_type.as_deref() {
             self.validate_edge_constraints(eid, type_name, &properties, tx_l0)
                 .await?;
@@ -8365,7 +8365,12 @@ impl Writer {
         }
 
         // Q. Trigger CSR compaction if enough frozen segments have accumulated.
+        // Each successful flush freezes the overlay into one segment, so the
+        // threshold counts flushes. Nothing else creates frozen segments: the
+        // count used to stay at zero and compaction never ran, so the overlay
+        // and the shadow CSR grew for the life of the process.
         let am = shared.adjacency_manager.clone();
+        am.freeze_active();
         if am.should_compact(shared.compaction_config.frozen_segments_compact_threshold) {
             let previous_still_running = {
                 let guard = shared.compaction_handle.read();
@@ -8386,8 +8391,19 @@ impl Writer {
                 // Blocking pool, not the executor: the rebuild is synchronous,
                 // CPU-bound and holds `compact_lock` throughout, so on a worker
                 // it stalled every task scheduled there for its duration.
+                // What the manifest just published: compaction may drop
+                // overlay entries of never-warmed (or evicted) relationship
+                // types that storage now serves at the read cut, except the
+                // versions of bulk loads readers do not see yet.
+                let mut excluded: std::collections::HashSet<u64> =
+                    manifest.unpublished_bulk_versions.iter().copied().collect();
+                excluded.extend(shared.storage.bulk_gate().snapshot().1.iter().copied());
+                let published = crate::storage::adjacency_manager::PublishedThrough {
+                    version: manifest.version_high_water_mark,
+                    excluded,
+                };
                 let handle = tokio::task::spawn_blocking(move || {
-                    am.compact();
+                    am.compact(&published);
                     am.gc_shadow(gc_version);
                 });
                 *shared.compaction_handle.write() = Some(handle);
@@ -8956,7 +8972,7 @@ mod tests {
         let adjacency = storage.adjacency_manager();
         assert_eq!(
             adjacency
-                .get_neighbors(src, etype, Direction::Outgoing)
+                .get_neighbors_best_effort(src, etype, Direction::Outgoing)
                 .len(),
             1,
             "control: the edge was never mirrored in the first place, so this \
@@ -8969,7 +8985,7 @@ mod tests {
 
         assert!(
             adjacency
-                .get_neighbors(src, etype, Direction::Outgoing)
+                .get_neighbors_best_effort(src, etype, Direction::Outgoing)
                 .is_empty(),
             "the cascade tombstoned the edge in L0 but left it live in the \
              adjacency overlay, so a traversal would still return a \

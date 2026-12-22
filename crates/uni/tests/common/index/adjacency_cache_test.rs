@@ -61,8 +61,14 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
         .insert_edge(vid0, vid1, knows_type, eid01, HashMap::new(), None, None)
         .await?;
 
-    // 3. AM overlay should have the edge immediately (no flush needed)
+    // 3. AM overlay should have the edge immediately (no flush needed). Reads
+    // hold a lease on the CSR they read, so the type is warmed (and leased)
+    // first; flushed edges then stay visible through the compaction that
+    // folds the overlay into that CSR.
     let am = storage.adjacency_manager();
+    let _lease = storage
+        .warm_adjacency_coalesced(knows_type, Direction::Outgoing, None)
+        .await?;
     let neighbors = am.get_neighbors(vid0, knows_type, Direction::Outgoing);
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].0, vid1);
@@ -103,7 +109,7 @@ async fn test_adjacency_manager_lifecycle() -> anyhow::Result<()> {
     );
 
     // 7. Warm from storage (Main CSR) and verify
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_type, Direction::Outgoing, None)
         .await?;
 

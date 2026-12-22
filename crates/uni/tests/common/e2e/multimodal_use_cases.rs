@@ -170,7 +170,7 @@ async fn test_regional_sales_analytics() -> anyhow::Result<()> {
 
     // Warm the adjacency cache
     use uni_db::storage::direction::Direction as CacheDir;
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(shipped_type, CacheDir::Incoming, None)
         .await?;
 
@@ -383,7 +383,7 @@ async fn test_document_knowledge_graph() -> anyhow::Result<()> {
 
     // Warm the adjacency cache
     use uni_db::storage::direction::Direction as CacheDir3;
-    storage
+    let _csr_lease_2 = storage
         .warm_adjacency(cites_type, CacheDir3::Outgoing, None)
         .await?;
 
@@ -478,7 +478,7 @@ async fn test_identity_provenance() -> anyhow::Result<()> {
 
     // Warm the adjacency cache
     use uni_db::storage::direction::Direction as CacheDir4;
-    storage
+    let _csr_lease_3 = storage
         .warm_adjacency(derived_type, CacheDir4::Outgoing, None)
         .await?;
 

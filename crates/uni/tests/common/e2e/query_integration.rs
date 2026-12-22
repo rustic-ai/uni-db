@@ -140,7 +140,7 @@ async fn test_query_integration() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("knows")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_edge_type_id, Direction::Outgoing, None)
         .await?;
 

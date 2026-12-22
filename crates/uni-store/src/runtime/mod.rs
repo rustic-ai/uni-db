@@ -17,6 +17,7 @@ pub mod l0;
 pub mod l0_manager;
 pub mod l0_visibility;
 pub mod occ;
+pub(crate) mod property_cache;
 pub mod property_manager;
 pub mod publish_sequencer;
 /// Concurrency-primitive shim: aliases to `std` normally, `loom`/`shuttle` under

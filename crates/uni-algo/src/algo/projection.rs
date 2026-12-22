@@ -345,7 +345,8 @@ impl ProjectionBuilder {
         let (label_ids, edge_type_ids) = self.resolve_ids(&schema)?;
 
         // 2. Warm cache for all requested edge types
-        self.warm_caches(&label_ids, &edge_type_ids).await?;
+        // Held until the projection is built: it reads neighbors below.
+        let _csr_leases = self.warm_caches(&label_ids, &edge_type_ids).await?;
 
         // 3. Collect VIDs from storage and the pinned L0 view
         let all_vids = self
@@ -552,19 +553,31 @@ impl ProjectionBuilder {
     }
 
     /// Warm adjacency manager for all requested edge types.
-    async fn warm_caches(&self, _label_ids: &[u16], edge_type_ids: &[u32]) -> Result<()> {
+    ///
+    /// Returns a lease per warmed CSR; the caller holds them while it reads
+    /// neighbors, so the cache budget cannot evict a CSR mid-projection.
+    async fn warm_caches(
+        &self,
+        _label_ids: &[u16],
+        edge_type_ids: &[u32],
+    ) -> Result<uni_store::storage::adjacency_budget::CsrLeaseSet> {
+        let mut leases = uni_store::storage::adjacency_budget::CsrLeaseSet::new();
         for &type_id in edge_type_ids {
             let edge_ver = self.storage.get_edge_version_by_id(type_id);
-            self.storage
-                .warm_adjacency(type_id, CacheDir::Outgoing, edge_ver)
-                .await?;
-            if self.config.include_reverse {
+            leases.push(
                 self.storage
-                    .warm_adjacency(type_id, CacheDir::Incoming, edge_ver)
-                    .await?;
+                    .warm_adjacency(type_id, CacheDir::Outgoing, edge_ver)
+                    .await?,
+            );
+            if self.config.include_reverse {
+                leases.push(
+                    self.storage
+                        .warm_adjacency(type_id, CacheDir::Incoming, edge_ver)
+                        .await?,
+                );
             }
         }
-        Ok(())
+        Ok(leases)
     }
 
     /// Collect VIDs from storage and L0 buffers.
@@ -712,7 +725,7 @@ impl ProjectionBuilder {
                 Arc::new(PropertyManager::new(
                     self.storage.clone(),
                     self.storage.schema_manager_arc(),
-                    1000,
+                    uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
                 ))
             })
         });

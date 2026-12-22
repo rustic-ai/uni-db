@@ -266,15 +266,17 @@ In-memory CSR (Compressed Sparse Row) cache for O(1) neighbor lookups.
        │  │  ...                                                  │   │
        │  └─────────────────────────────────────────────────────┘   │
        │                                                             │
-       │  Main CSR: DashMap<(u32, Direction), Arc<MainCsr>>         │
+       │  Main CSR: DashMap<(u32, Direction), CsrSlot>              │
        │  Overlay: in-memory segment for edges not yet compacted    │
+       │  Eviction: LRU over CSRs no query holds, cache_size bytes  │
        └─────────────────────────────────────────────────────────────┘
 ```
 
 **Benefits:**
 - Eliminates storage round-trips for traversals
 - Batch neighbor lookups for a whole Arrow batch
-- An L0 flush does not invalidate or rebuild the CSR: committed edges stay in the in-memory overlay until compaction folds them into the main CSR, and compaction is what invalidates the cached CSRs
+- An L0 flush does not invalidate or rebuild the CSR: committed edges stay in the in-memory overlay until the post-flush overlay compaction folds the flushed ones into the main CSR (or, for a relationship type with no cached CSR, leaves them to the next warm from storage)
+- Bounded: CSRs no running query reads are evicted to stay within `cache_size` bytes and rebuilt from storage when next needed
 - Concurrent read access via DashMap
 
 ### Property Manager
@@ -293,8 +295,8 @@ Lazy-loads vertex/edge properties from storage on demand.
        │  3. Columnar loading for vectorized access                  │
        │                                                             │
        │  ┌─────────────────────────────────────────────────────┐   │
-       │  │  Cache: LruCache<(Vid, String), Value>              │   │
-       │  │  Capacity: cache_size / 1024 entries (~1M default)  │   │
+       │  │  Cache: LRU of (vid or eid, property) -> Value      │   │
+       │  │  Capacity: cache_size bytes (estimated per value)   │   │
        │  └─────────────────────────────────────────────────────┘   │
        └─────────────────────────────────────────────────────────────┘
 ```

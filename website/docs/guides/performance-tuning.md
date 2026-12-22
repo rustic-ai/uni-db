@@ -445,10 +445,36 @@ let db = Uni::open("./graph")
     .await?;
 ```
 
+`cache_size` is a byte budget for the adjacency CSRs the cache *keeps*
+(one per relationship type and direction, about 24 bytes per edge plus 4 bytes
+per vertex id up to the largest one). One budget covers the database, its
+forks and its pinned views. When a query finishes and the cache is over budget,
+CSRs no running query is reading are evicted, least recently used first, and
+rebuilt from storage on the next traversal that needs them. A smaller cache
+therefore costs re-reads, never results.
+
+Two things can take memory above the budget, and both are reported:
+
+- **CSRs in use.** A CSR a running query reads is never evicted, so the
+  working set of the queries running right now can exceed the budget. A single
+  CSR larger than the whole budget is still built for the query that needs it
+  and evicted when that query finishes (`adjacency_cache_oversize_admissions`).
+- **Unfolded edges and deleted-edge history.** Edges committed since the last
+  overlay compaction, and the history pinned readers need, are not evictable
+  and are not charged to the budget (`adjacency_overlay_bytes`,
+  `adjacency_shadow_bytes`).
+
+The property cache has a separate budget of the same size: `cache_size` bytes
+of property values, shared by vertex and edge properties
+(`property_cache_bytes`).
+
 **Sizing Guidelines:**
-- Size for your "hot" working set
-- Monitor cache hit ratio
-- Increase if traversals are slow after warmup
+- Size for your "hot" working set: the relationship types your traversals read
+  repeatedly.
+- Watch `db.metrics()`: `adjacency_cache_bytes` against
+  `adjacency_cache_max_bytes`, and `adjacency_cache_warms`. Warms that keep
+  rising under a repeated workload mean the working set does not fit and CSRs
+  are being rebuilt; raise `cache_size`.
 
 ### Storage Engine (Lance) Caches
 

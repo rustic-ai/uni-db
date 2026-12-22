@@ -4899,12 +4899,20 @@ impl ExecutionPlan for GraphVariableLengthTraverseExec {
         let target_label_for_accepting = self.target_label_name.clone();
         let qpp_step_filters = self.qpp_step_filters.clone();
         let max_hops = self.max_hops;
+        let nfa_read_keys = self.nfa.read_keys();
         let warm_fut: Pin<Box<dyn std::future::Future<Output = DFResult<WarmedFilters>> + Send>> =
             Box::pin(async move {
                 graph_ctx
                     .ensure_adjacency_warmed(&edge_type_ids, direction)
                     .await
                     .map_err(exec_err)?;
+                // Each hop of a quantified pattern reads in its own direction.
+                for (edge_type, hop_direction) in nfa_read_keys {
+                    graph_ctx
+                        .ensure_adjacency_warmed(&[edge_type], hop_direction)
+                        .await
+                        .map_err(exec_err)?;
+                }
 
                 // The maps are evaluated over the reachable region, batch by
                 // batch: one hop slot for a simple pattern, one per hop of the
@@ -5112,7 +5120,6 @@ struct GraphVariableLengthTraverseExecData {
 /// is rare enough that threading a flag through the plan is not worth it.
 pub const DEFAULT_MAX_HOPS: usize = 100;
 
-const MAX_FRONTIER_SIZE: usize = 500_000;
 /// Safety cap for predecessor pool size.
 const MAX_PRED_POOL_SIZE: usize = 2_000_000;
 
@@ -5122,7 +5129,7 @@ const MAX_PRED_POOL_SIZE: usize = 2_000_000;
 /// trail semantics on a cyclic graph that set is combinatorial: issue #285
 /// reached 3 GB from a 30-vertex, 90-edge store, and over 180 GB on a real
 /// 852-entity ownership graph with 39 cycles. The BFS itself is cheap and
-/// terminates — `MAX_FRONTIER_SIZE` and `MAX_PRED_POOL_SIZE` see to that — but
+/// terminates — `UniConfig::max_frontier_size` and `MAX_PRED_POOL_SIZE` see to that — but
 /// they bound the search, not the enumeration that follows it.
 ///
 /// The stream already reserves for the result of this work, and that is exactly
@@ -5216,13 +5223,19 @@ fn warn_default_hop_bound(graph_ctx: &GraphExecutionContext, frontier: usize) {
 }
 
 impl GraphVariableLengthTraverseExecData {
+    /// Vertices one BFS frontier may hold: `UniConfig::max_frontier_size`.
+    fn max_frontier_size(&self) -> usize {
+        self.graph_ctx.storage().config.max_frontier_size
+    }
+
     /// Report that the variable-length search hit a safety cap and stopped
     /// early, so the results below are incomplete.
     fn warn_search_truncated(&self, depth: u32, frontier: usize, pool: usize) {
+        let max_frontier = self.max_frontier_size();
         self.graph_ctx
             .push_warning(crate::types::QueryWarning::Other(format!(
                 "Variable-length traversal stopped at depth {depth} after hitting a safety cap \
-                 (frontier {frontier}/{MAX_FRONTIER_SIZE}, predecessor pool \
+                 (frontier {frontier}/{max_frontier} (UniConfig::max_frontier_size), predecessor pool \
                  {pool}/{MAX_PRED_POOL_SIZE}); results are incomplete. Narrow the pattern with a \
                  smaller upper bound, a relationship type, or a label on the target."
             )));
@@ -5441,7 +5454,8 @@ impl GraphVariableLengthTraverseExecData {
             // incomplete, and with a step or group variable bound that means
             // *missing rows*, not merely a missed endpoint — so say so rather
             // than returning a short answer that looks complete.
-            if next_frontier.len() > MAX_FRONTIER_SIZE || dag.pool_len() > MAX_PRED_POOL_SIZE {
+            if next_frontier.len() > self.max_frontier_size() || dag.pool_len() > MAX_PRED_POOL_SIZE
+            {
                 self.warn_search_truncated(depth, next_frontier.len(), dag.pool_len());
                 break;
             }
@@ -5615,7 +5629,8 @@ impl GraphVariableLengthTraverseExecData {
             // incomplete, and with a step or group variable bound that means
             // *missing rows*, not merely a missed endpoint — so say so rather
             // than returning a short answer that looks complete.
-            if next_frontier.len() > MAX_FRONTIER_SIZE || dag.pool_len() > MAX_PRED_POOL_SIZE {
+            if next_frontier.len() > self.max_frontier_size() || dag.pool_len() > MAX_PRED_POOL_SIZE
+            {
                 self.warn_search_truncated(depth, next_frontier.len(), dag.pool_len());
                 break;
             }
@@ -5778,7 +5793,7 @@ struct GraphVariableLengthTraverseStream {
     /// A variable-length expansion carries a node path and an edge path *per
     /// enumerated path*, so its size is bounded by paths times path length —
     /// bounded neither by the input nor by any table. The existing
-    /// `MAX_FRONTIER_SIZE` and `MAX_PRED_POOL_SIZE` caps bound the search, not
+    /// `max_frontier_size` and `MAX_PRED_POOL_SIZE` caps bound the search, not
     /// the enumeration that follows it, so this is where the query's budget
     /// gets a say.
     ///

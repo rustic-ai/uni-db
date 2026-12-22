@@ -5024,16 +5024,21 @@ async fn precompute_neighbor_feature_maps(
 
         // Warm adjacency for every direction we'll traverse. Mirrors
         // the pattern in projection.rs / procedure_template.rs.
+        // The leases are held until the walk below is done, so no CSR it reads
+        // is evicted under it.
         let edge_ver = storage.get_edge_version_by_id(edge_type_id);
+        let mut _csr_leases = Vec::new();
         for dir in direction.store_directions() {
-            storage
-                .warm_adjacency(edge_type_id, *dir, edge_ver)
-                .await
-                .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "neighbor-aggregator warm_adjacency for '{rel_type}' / {dir:?} failed: {e}"
-                    ))
-                })?;
+            _csr_leases.push(
+                storage
+                    .warm_adjacency(edge_type_id, *dir, edge_ver)
+                    .await
+                    .map_err(|e| {
+                        datafusion::error::DataFusionError::Execution(format!(
+                            "neighbor-aggregator warm_adjacency for '{rel_type}' / {dir:?} failed: {e}"
+                        ))
+                    })?,
+            );
         }
 
         // Collect distinct subject vids from body batches across every

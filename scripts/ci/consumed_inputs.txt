@@ -18,13 +18,15 @@ destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateFull
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateInvertedIndex -- the only consumer of the INVERTED DDL node
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateJsonFtsIndex -- the only consumer of the JSON FULLTEXT DDL node
 destructure crates/uni-bulk/src/appender.rs AppenderBuilder::build AppenderBuilder -- every appender option must reach the bulk writer it builds
+destructure crates/uni-query/src/query/executor/write.rs execute_create_constraint CreateConstraint -- the only consumer of the CREATE CONSTRAINT node: IF NOT EXISTS, the name and the relationship target must reach `name_new_constraint`
+destructure crates/uni-query/src/query/executor/write.rs execute_drop_constraint DropConstraint -- the only consumer of the DROP CONSTRAINT node: IF EXISTS must reach the draft
+destructure crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition -- every edge-type property modifier (NOT NULL, UNIQUE, description) must reach the draft
+ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.data_type -- consumed by `prevalidate_property_definitions` into `types` before the draft closure
+ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.default -- consumed by `evaluate_property_defaults` into `defaults` before the draft closure
 
 pending crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- W7: `schema_file` is never read; W7 implements it and destructures the builder
 pending crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- W7: `options` (index type) and `where_clause` (partial index) are dropped; W7 implements `type` and refuses WHERE
 pending crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- W7: options are read with raw `.get`, unknown keys and values fall back; W7 moves them to OptionMap
-pending crates/uni-query/src/query/executor/write.rs execute_create_constraint CreateConstraint -- W7: IF NOT EXISTS is dropped at the walker and unnamed constraints share one name; W1 enforces edge EXISTS/CHECK
-pending crates/uni-query/src/query/executor/write.rs execute_drop_constraint DropConstraint -- W7: `if_exists` is passed as false
-pending crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition -- W1: `unique` on an edge-type property is dropped
 pending crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- W2: `return_clause` is never read; W2 refuses it and removes the field
 pending crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- W2: `return_clause` is never read; W2 refuses it and removes the field
 pending bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- W7: sync Python explain drops params and config
@@ -60,8 +62,6 @@ live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-em
 live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
 live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status
 
-dead UniConfig.max_frontier_size -- removed or wired by workstream W6b: read it in the shortest-path frontier check (hard-coded MAX_FRONTIER_SIZE = 500_000 today)
-dead CompactionConfig.worker_threads -- removed or wired by workstream W6b: compaction is one task; refuse values other than 1 and deprecate
 dead LocyConfig.top_k_proofs_training -- removed or wired by workstream W2: there is no training mode; deprecate, refuse Some(_), remove
 dead ServerConfig.allowed_origins -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
 dead ServerConfig.api_key -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it

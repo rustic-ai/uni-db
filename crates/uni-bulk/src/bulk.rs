@@ -2729,6 +2729,9 @@ impl BulkWriter {
                         .storage
                         .warm_adjacency(type_id, dir, None)
                         .await
+                        // Nothing reads it yet: the lease goes at once and the
+                        // cache may evict the CSR like any other.
+                        .map(drop)
                     {
                         tracing::debug!(
                             edge_type = type_id,

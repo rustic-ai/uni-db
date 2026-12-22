@@ -393,6 +393,32 @@ pub struct DatabaseMetrics {
     /// Bytes held by the storage engine's index cache, bounded by
     /// `UniConfig::lance_index_cache_bytes`. `0` for a backend without one.
     pub storage_index_cache_bytes: u64,
+    /// Bytes of cached adjacency CSRs, leased or not, across this database,
+    /// its forks and its pinned views (they share one budget). At or under
+    /// [`Self::adjacency_cache_max_bytes`] whenever no running query holds a
+    /// CSR; above it only by the CSRs running queries read.
+    pub adjacency_cache_bytes: u64,
+    /// The adjacency cache budget, `UniConfig::cache_size`.
+    pub adjacency_cache_max_bytes: u64,
+    /// Cached CSRs evicted to stay within the budget since the database
+    /// opened.
+    pub adjacency_cache_evictions: u64,
+    /// CSRs built from storage since the database opened (cache misses).
+    /// Rising steadily under a repeated workload means the working set does
+    /// not fit the budget.
+    pub adjacency_cache_warms: u64,
+    /// CSRs built although each alone was larger than the whole budget
+    /// (admitted for the query that needed them, evicted after).
+    pub adjacency_cache_oversize_admissions: u64,
+    /// Estimated bytes of edges held in the in-memory overlay that no
+    /// compaction has folded into a CSR yet. Not charged to the budget.
+    pub adjacency_overlay_bytes: u64,
+    /// Estimated bytes of deleted-edge history kept for pinned readers. Not
+    /// charged to the budget.
+    pub adjacency_shadow_bytes: u64,
+    /// Estimated bytes held by the property cache, bounded by
+    /// `UniConfig::cache_size`.
+    pub property_cache_bytes: u64,
 }
 
 /// Main entry point for Uni embedded database.
@@ -1357,6 +1383,8 @@ impl Uni {
             .backend()
             .cache_usage()
             .unwrap_or_default();
+        let adjacency = self.inner.storage.adjacency_manager();
+        let adjacency_budget = adjacency.budget();
         DatabaseMetrics {
             l0_mutation_count: self.inner.cached_l0_mutation_count.load(Ordering::Relaxed),
             l0_estimated_size_bytes: self.inner.cached_l0_estimated_size.load(Ordering::Relaxed),
@@ -1383,6 +1411,14 @@ impl Uni {
             total_commits: self.inner.total_commits.load(Ordering::Relaxed),
             storage_metadata_cache_bytes: cache_usage.metadata_bytes,
             storage_index_cache_bytes: cache_usage.index_bytes,
+            adjacency_cache_bytes: adjacency_budget.used_bytes() as u64,
+            adjacency_cache_max_bytes: adjacency_budget.max_bytes() as u64,
+            adjacency_cache_evictions: adjacency_budget.evictions(),
+            adjacency_cache_warms: adjacency_budget.warms(),
+            adjacency_cache_oversize_admissions: adjacency_budget.oversize_admissions(),
+            adjacency_overlay_bytes: adjacency.overlay_bytes() as u64,
+            adjacency_shadow_bytes: adjacency.shadow_bytes() as u64,
+            property_cache_bytes: self.inner.properties.cached_bytes() as u64,
         }
     }
 
@@ -2384,6 +2420,12 @@ impl UniBuilder {
         taken: &mut Option<Arc<writer_lock::WriterHold>>,
     ) -> Result<Uni> {
         self.config.warn_deprecated_options();
+        if let Some((arg, message)) = self.config.unsupported_option() {
+            return Err(UniError::InvalidArgument {
+                arg: arg.to_string(),
+                message,
+            });
+        }
         let uri = self.uri.clone();
         // Share one guard between `UniInner` and every background task that can
         // write into the scratch directory, so removal is ordered after the
@@ -2708,13 +2750,14 @@ impl UniBuilder {
             );
         }
 
-        // Initialize property manager
-        let prop_cache_capacity = self.config.cache_size / 1024;
-
+        // Initialize property manager. Its cache is bounded by `cache_size`
+        // bytes of (estimated) property values; it used to be bounded by
+        // `cache_size / 1024` entries, which let large values (vectors) retain
+        // several times the configured size.
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             storage.clone(),
             schema_manager.clone(),
-            prop_cache_capacity,
+            self.config.cache_size,
             plugin_registry.clone(),
         ));
 

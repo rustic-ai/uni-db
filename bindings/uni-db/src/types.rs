@@ -2588,6 +2588,14 @@ pub struct PyDatabaseMetrics {
     pub total_commits: u64,
     pub storage_metadata_cache_bytes: u64,
     pub storage_index_cache_bytes: u64,
+    pub adjacency_cache_bytes: u64,
+    pub adjacency_cache_max_bytes: u64,
+    pub adjacency_cache_evictions: u64,
+    pub adjacency_cache_warms: u64,
+    pub adjacency_cache_oversize_admissions: u64,
+    pub adjacency_overlay_bytes: u64,
+    pub adjacency_shadow_bytes: u64,
+    pub property_cache_bytes: u64,
 }
 
 #[pymethods]

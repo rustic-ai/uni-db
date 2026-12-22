@@ -39,6 +39,8 @@ mod flush_resilience;
 mod fork_recovery;
 #[path = "common/property/mod.rs"]
 mod property;
+#[path = "common/property_cache_byte_budget.rs"]
+mod property_cache_byte_budget;
 #[cfg(feature = "failpoints")]
 #[path = "common/property_scan_failure_resilience.rs"]
 mod property_scan_failure_resilience;

@@ -50,10 +50,11 @@ async fn test_separate_adjacency_managers_for_snapshots() -> anyhow::Result<()> 
         .insert_edge(vid_a, vid_b, eid_live, knows_edge, 1);
 
     // Verify live database sees the edge
-    let live_edges =
-        storage
-            .adjacency_manager()
-            .get_neighbors(vid_a, knows_edge, Direction::Outgoing);
+    let live_edges = storage.adjacency_manager().get_neighbors_best_effort(
+        vid_a,
+        knows_edge,
+        Direction::Outgoing,
+    );
     assert_eq!(live_edges.len(), 1, "Live database should have 1 edge");
 
     // Create a mock snapshot manifest (minimal fields needed for pinned())
@@ -66,10 +67,9 @@ async fn test_separate_adjacency_managers_for_snapshots() -> anyhow::Result<()> 
     let snapshot_storage = storage.pinned(snapshot);
 
     // Verify that snapshot's adjacency manager is empty (separate from live)
-    let snapshot_edges =
-        snapshot_storage
-            .adjacency_manager()
-            .get_neighbors(vid_a, knows_edge, Direction::Outgoing);
+    let snapshot_edges = snapshot_storage
+        .adjacency_manager()
+        .get_neighbors_best_effort(vid_a, knows_edge, Direction::Outgoing);
 
     assert_eq!(
         snapshot_edges.len(),
@@ -133,17 +133,17 @@ async fn test_snapshot_isolation_with_warm() -> anyhow::Result<()> {
         .insert_edge(vid_a, vid_b, eid2, link_edge, 2);
 
     // Live should see both E1 and E2
-    let live_edges =
-        storage
-            .adjacency_manager()
-            .get_neighbors(vid_a, link_edge, Direction::Outgoing);
+    let live_edges = storage.adjacency_manager().get_neighbors_best_effort(
+        vid_a,
+        link_edge,
+        Direction::Outgoing,
+    );
     assert_eq!(live_edges.len(), 2, "Live should see both edges");
 
     // Snapshot should see neither (it has its own empty AdjacencyManager)
-    let snapshot_edges =
-        snapshot_storage
-            .adjacency_manager()
-            .get_neighbors(vid_a, link_edge, Direction::Outgoing);
+    let snapshot_edges = snapshot_storage
+        .adjacency_manager()
+        .get_neighbors_best_effort(vid_a, link_edge, Direction::Outgoing);
     assert_eq!(
         snapshot_edges.len(),
         0,

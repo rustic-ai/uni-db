@@ -67,6 +67,7 @@ impl AlgoProcedure for ShortestPathProcedure {
             // 1. Resolve edge types and warm adjacency
             let schema = ctx.storage.schema_manager().schema();
             let mut edge_type_ids = Vec::new();
+            let mut csr_leases = Vec::new();
 
             for type_name in &edge_types_str {
                 let meta = schema
@@ -77,15 +78,18 @@ impl AlgoProcedure for ShortestPathProcedure {
 
                 let edge_ver = ctx.storage.get_edge_version_by_id(meta.id);
 
-                // Warm Outgoing
-                ctx.storage
-                    .warm_adjacency(meta.id, Direction::Outgoing, edge_ver)
-                    .await?;
-
-                // Warm Incoming
-                ctx.storage
-                    .warm_adjacency(meta.id, Direction::Incoming, edge_ver)
-                    .await?;
+                // Warm both directions; the leases are held until the search
+                // below is done, so neither CSR is evicted under it.
+                csr_leases.push(
+                    ctx.storage
+                        .warm_adjacency(meta.id, Direction::Outgoing, edge_ver)
+                        .await?,
+                );
+                csr_leases.push(
+                    ctx.storage
+                        .warm_adjacency(meta.id, Direction::Incoming, edge_ver)
+                        .await?,
+                );
             }
 
             let traversal = DirectTraversal::new(&ctx.storage, edge_type_ids);

@@ -762,8 +762,13 @@ impl Executor {
                 if let Some(edge_type_id) =
                     schema.edge_type_id_unified_case_insensitive(&info.edge_type)
                 {
-                    // Re-warm from storage (clears old CSR, loads new L2 + L1 delta)
-                    let _ = am.warm(&self.storage, edge_type_id, direction, None).await;
+                    // Re-warm from storage (clears old CSR, loads new L2 + L1
+                    // delta). Nothing reads it here, so the lease is dropped
+                    // at once and the cache may evict it like any other.
+                    let _ = am
+                        .warm(&self.storage, edge_type_id, direction, None)
+                        .await
+                        .map(drop);
                 }
             }
         }
@@ -1223,22 +1228,32 @@ impl Executor {
                 clause.dst_labels.clone(),
                 clause.description.clone(),
             )?;
-            for ((prop, dt), default) in clause.properties.iter().zip(&types).zip(&defaults) {
+            for ((prop, dt), default_value) in clause.properties.iter().zip(&types).zip(&defaults) {
+                // Every field is named (`consumed-inputs` rule); `data_type`
+                // and `default` were consumed above into `types` / `defaults`.
+                let uni_cypher::ast::PropertyDefinition {
+                    name: prop_name,
+                    data_type: _,
+                    nullable,
+                    unique,
+                    default: _,
+                    description,
+                } = prop;
                 draft.add_property_with_desc(
                     &clause.name,
-                    &prop.name,
+                    prop_name,
                     dt.clone(),
-                    prop.nullable,
-                    prop.description.clone(),
+                    *nullable,
+                    description.clone(),
                 )?;
-                if default.is_some() {
-                    draft.set_property_default(&clause.name, &prop.name, default.clone())?;
+                if default_value.is_some() {
+                    draft.set_property_default(&clause.name, prop_name, default_value.clone())?;
                 }
-                if prop.unique {
+                if *unique {
                     add_unique_property_constraint(
                         draft,
                         ConstraintTarget::EdgeType(clause.name.clone()),
-                        &prop.name,
+                        prop_name,
                     )?;
                 }
             }
@@ -1550,47 +1565,49 @@ impl Executor {
     }
 
     pub(crate) async fn execute_create_constraint(&self, clause: CreateConstraint) -> Result<()> {
+        // Every field is named, so a new clause field fails to compile until
+        // it is consumed here (`consumed-inputs` rule).
+        let CreateConstraint {
+            name,
+            constraint_type,
+            label,
+            properties,
+            expression,
+            on_relationship,
+            if_not_exists,
+        } = clause;
         let sm = self.storage.schema_manager_arc();
         // A relationship pattern (`ON ()-[r:TYPE]-()`) targets an edge type; a
         // node pattern targets a label.
-        let target = if clause.on_relationship {
-            ConstraintTarget::EdgeType(clause.label)
+        let target = if on_relationship {
+            ConstraintTarget::EdgeType(label)
         } else {
-            ConstraintTarget::Label(clause.label)
+            ConstraintTarget::Label(label)
         };
-        let c_type = match clause.constraint_type {
-            AstConstraintType::Unique => ConstraintType::Unique {
-                properties: clause.properties,
-            },
+        let c_type = match constraint_type {
+            AstConstraintType::Unique => ConstraintType::Unique { properties },
             // NodeKey keeps its own variant so the write path can enforce the
             // NOT-NULL half of node-key semantics, not just uniqueness.
-            AstConstraintType::NodeKey => ConstraintType::NodeKey {
-                properties: clause.properties,
-            },
+            AstConstraintType::NodeKey => ConstraintType::NodeKey { properties },
             AstConstraintType::Exists => {
-                let property = clause
-                    .properties
+                let property = properties
                     .into_iter()
                     .next()
                     .ok_or_else(|| anyhow!("EXISTS constraint requires a property"))?;
                 ConstraintType::Exists { property }
             }
             AstConstraintType::Check => {
-                let expression = clause
-                    .expression
-                    .ok_or_else(|| anyhow!("CHECK constraint requires an expression"))?;
+                let expression =
+                    expression.ok_or_else(|| anyhow!("CHECK constraint requires an expression"))?;
                 ConstraintType::Check {
                     expression: expression.to_string_repr(),
                 }
             }
         };
         self.refuse_constraint_ddl_on_fork()?;
-        let decision = sm.schema().name_new_constraint(
-            clause.name.as_deref(),
-            target,
-            c_type,
-            clause.if_not_exists,
-        )?;
+        let decision =
+            sm.schema()
+                .name_new_constraint(name.as_deref(), target, c_type, if_not_exists)?;
         let ConstraintDeclaration::Add(constraint) = decision else {
             return Ok(());
         };
@@ -1608,13 +1625,12 @@ impl Executor {
     }
 
     pub(crate) async fn execute_drop_constraint(&self, clause: DropConstraint) -> Result<()> {
+        // Every field is named (`consumed-inputs` rule).
+        let DropConstraint { name, if_exists } = clause;
         self.refuse_constraint_ddl_on_fork()?;
         self.storage
             .schema_manager()
-            .transact(
-                |draft| draft.drop_constraint(&clause.name, clause.if_exists),
-                no_widening,
-            )
+            .transact(|draft| draft.drop_constraint(&name, if_exists), no_widening)
             .await?;
         Ok(())
     }
@@ -3185,6 +3201,20 @@ impl Executor {
             gctx = gctx.with_counters(Some(self.counters.clone()));
             gctx
         });
+        // Warm the probed types before any probe, as a traversal does: the
+        // probes read the CSR plus the in-memory overlay, and without a warm
+        // they saw only the overlay, so an edge already flushed (and folded out
+        // of it) looked absent and MERGE created a duplicate.
+        if let Some(graph_ctx) = rel_graph_ctx.as_ref() {
+            if let Some((_, _, type_id, dir, _)) = rel_fast.as_ref() {
+                graph_ctx.ensure_adjacency_warmed(&[*type_id], *dir).await?;
+            }
+            if rel_keyed_active && let Some(shape) = rel_keyed.as_ref() {
+                graph_ctx
+                    .ensure_adjacency_warmed(&[shape.type_id], shape.probe_dir)
+                    .await?;
+            }
+        }
 
         // A row sees the ON MATCH / ON CREATE writes of the rows before it,
         // as running the MERGE once per row does: an entity the row binds that
@@ -4836,7 +4866,8 @@ impl Executor {
                     &remaining_labels,
                     prop_manager,
                     ctx,
-                )?;
+                )
+                .await?;
                 let removed = labels_to_remove.len();
                 if let Some(ctx) = ctx {
                     let l0 = ctx.transaction_l0.as_ref().unwrap_or(&ctx.l0);
@@ -4860,11 +4891,12 @@ impl Executor {
     /// For every declared edge type whose source (target) labels the node
     /// would no longer carry, the node must have no outgoing (incoming) edge
     /// of that type. Edges are read through the same CSR + L0 overlay a
-    /// traversal uses, so edges written earlier in this transaction count.
+    /// traversal uses, warmed first as a traversal warms them, so flushed
+    /// edges count as well as edges written earlier in this transaction.
     ///
     /// # Errors
     /// `EdgeEndpointViolation` naming the first such edge type.
-    fn check_label_removal_keeps_edges_declared(
+    async fn check_label_removal_keeps_edges_declared(
         &self,
         vid: Vid,
         remaining: &[String],
@@ -4916,6 +4948,10 @@ impl Executor {
             Arc::clone(&self.planner_env),
         );
         for (name, type_id, dir, endpoint, allowed) in probes {
+            // Without the warm this read only the in-memory overlay, so an
+            // edge already flushed (and folded out of the overlay) was missed
+            // and the violating removal went through.
+            graph_ctx.ensure_adjacency_warmed(&[type_id], dir).await?;
             if !graph_ctx.get_neighbors(vid, type_id, dir).is_empty() {
                 return Err(anyhow::Error::new(
                     uni_common::UniError::EdgeEndpointViolation {

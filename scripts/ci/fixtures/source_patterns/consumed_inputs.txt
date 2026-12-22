@@ -9,6 +9,8 @@ destructure crates/demo/src/consumed.rs plan DemoBuilder -- clean: a pattern ins
 destructure crates/demo/src/consumed.rs vanished DemoBuilder -- trips: the function is gone
 pending crates/demo/src/consumed.rs build_rest DemoBuilder -- W9: clean, names its workstream
 pending crates/demo/src/consumed.rs build_hidden DemoBuilder -- trips: names no workstream
+pending crates/demo/src/consumed.rs build_ok DemoBuilder -- W9: trips: the site is already exhaustive
+pending crates/demo/src/consumed.rs build_ignored DemoBuilder -- W9: trips: exhaustive through its ignore entry
 options crates/demo/src/consumed.rs Parser::parse_ok -- clean
 options crates/demo/src/consumed.rs parse_raw -- trips: no OptionMap
 options crates/demo/src/consumed.rs parse_no_finish -- trips: no finish()

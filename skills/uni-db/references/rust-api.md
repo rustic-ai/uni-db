@@ -689,6 +689,12 @@ Fields: `code: RuntimeWarningCode`, `message`, `rule_name`, `variable_count: Opt
 documented in `crates/uni-common/src/config.rs` and the website configuration
 reference. `Uni::in_memory()` is an alias for a temporary-directory database.
 
+`cache_size` is a byte budget for cached adjacency CSRs no running query is
+reading (evicted least recently used first, shared with forks and pinned
+views; watch `db.metrics().adjacency_cache_*`), and separately for cached
+property values. `max_frontier_size` caps one variable-length BFS frontier
+(default 1,000,000; past it the query warns its results are incomplete).
+
 ```rust
 pub struct UniConfig {
     pub cache_size: usize,
@@ -744,7 +750,7 @@ pub struct UniConfig {
 
 | Sub-config | Key fields |
 |---|---|
-| `CompactionConfig` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `worker_threads` |
+| `CompactionConfig` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `frozen_segments_compact_threshold`, `version_retention`; `worker_threads` is deprecated and only `1` is accepted |
 | `WriteThrottleConfig` | `soft_limit`, `hard_limit`, `base_delay` |
 | `IndexRebuildConfig` | `max_retries`, `retry_delay`, `growth_trigger_ratio`, `max_index_age`, `auto_rebuild_enabled` |
 | `ObjectStoreConfig` | `connect_timeout`, `read_timeout`, `write_timeout`, `max_retries` |

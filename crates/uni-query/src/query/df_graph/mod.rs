@@ -113,6 +113,7 @@ use uni_common::core::id::{Eid, Vid};
 use uni_store::runtime::context::QueryContext;
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::property_manager::PropertyManager;
+use uni_store::storage::adjacency_budget::CsrLease;
 use uni_store::storage::adjacency_manager::AdjacencyManager;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
@@ -294,6 +295,14 @@ pub struct GraphExecutionContext {
     /// Runtime warnings collected during query execution.
     warnings: Arc<Mutex<Vec<QueryWarning>>>,
 
+    /// Leases on the adjacency CSRs this query warmed, one per
+    /// `(edge_type, direction)`.
+    ///
+    /// Shared by every clone of the context, so they live until the query's
+    /// last operator drops it: no CSR the query reads can be evicted under it
+    /// (see `uni_store::storage::adjacency_budget`).
+    csr_leases: Arc<parking_lot::Mutex<std::collections::HashMap<(u32, Direction), CsrLease>>>,
+
     /// Per-query execution counters, shared with the executor.
     ///
     /// Unlike `warnings`, this needs no harvest step: it is an `Arc` of atomics
@@ -405,6 +414,7 @@ impl GraphExecutionContext {
             plugin_registry: None,
             xervo_runtime: None,
             warnings: Arc::new(Mutex::new(Vec::new())),
+            csr_leases: Arc::default(),
             counters: None,
             memory_pool: None,
             cancellation_token,
@@ -865,9 +875,10 @@ impl GraphExecutionContext {
     /// Ensure adjacency CSRs are warmed for the given edge types and direction.
     ///
     /// This loads any missing CSR data from storage into the adjacency manager
-    /// so that subsequent `get_neighbors` calls return complete results.
-    /// Skips warming if the adjacency manager already has data (Main CSR or
-    /// active overlay) for the edge type, avoiding duplicate entries.
+    /// so that subsequent `get_neighbors` calls return complete results, and
+    /// takes a lease on each CSR that this context holds until the query ends,
+    /// so the cache budget cannot evict a CSR the query reads. Call it before
+    /// any neighbor read of the types; debug builds assert the lease.
     pub async fn ensure_adjacency_warmed(
         &self,
         edge_type_ids: &[u32],
@@ -905,11 +916,21 @@ impl GraphExecutionContext {
                 {
                     self.storage.invalidate_adjacency_csr(etype_id, dir);
                 }
-                if !am.has_csr(etype_id, dir) {
-                    self.storage
-                        .warm_adjacency_coalesced(etype_id, dir, version)
-                        .await?;
+                // The query keeps a lease on every CSR it reads, so the cache
+                // budget cannot evict one between this warm and the reads.
+                let key = (etype_id, dir);
+                if self.csr_leases.lock().contains_key(&key) && am.has_csr(etype_id, dir) {
+                    continue;
                 }
+                let lease = match am.lease(etype_id, dir) {
+                    Some(lease) => lease,
+                    None => {
+                        self.storage
+                            .warm_adjacency_coalesced(etype_id, dir, version)
+                            .await?
+                    }
+                };
+                self.csr_leases.lock().insert(key, lease);
             }
         }
         Ok(())
@@ -1141,10 +1162,13 @@ impl GraphExecutionContext {
         };
         // Returns the edge type that places `eid` on `vid`'s outgoing side.
         // The type is a by-product of the search, not extra work.
+        // Best effort: a type this query did not warm is probed through
+        // whatever is cached plus the overlay, and a miss falls through to the
+        // inconclusive branch below.
         let outgoing_type = |vid: Vid| -> Option<u32> {
             probe_types.iter().copied().find(|&etype| {
                 self.storage
-                    .neighbors(vid, etype, Direction::Outgoing)
+                    .neighbors_best_effort(vid, etype, Direction::Outgoing)
                     .iter()
                     .any(|&(_, e)| e == eid)
             })

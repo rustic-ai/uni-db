@@ -381,8 +381,10 @@ YIELD text, entity_type
 CREATE (c)-[:MENTIONS]->(:Mention {text: text, type: entity_type})
 ```
 
-Then run the program in a transaction. The Python snippets below read it from
-`resolve.locy`, so save it there:
+The Python snippets below read the resolution program from `resolve.locy`, so save
+the program that follows there.
+
+Then run the program in a transaction:
 
 ```locy
 // One clause per signal that mention m names entity e, each with a weight.
