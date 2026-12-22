@@ -553,6 +553,27 @@ Batching is *not* semantically free: rollouts in one batch descend against the s
 | `0x86C` | Kernel called without the `GraphCompute` grant. |
 | `0x86E` | Invalid argument, unknown kernel name, or out-of-range slot. |
 
+### When your algorithm fails
+
+A failing algorithm reaches the caller as a plugin error,
+`plugin fn error (code=<n>, retryable=<b>): <message>`, the same shape a
+failing procedure has. The code follows one rule in every loader: a code of
+`0x100` or more is yours and is passed through with your message (and retry
+hint, where the loader has one); codes below `0x100` belong to the framework.
+
+| Loader | How you report a code | Anything else |
+| --- | --- | --- |
+| **WASM Component Model** | Return the `fn-error` record from `invoke-algorithm`. | A reserved code or a trap is `0x06`; exhausted fuel or wall-clock time is `0x04`. |
+| **Extism** | Set an error and return the code (`WithReturnCode::new(e, 0x101)`). | A reserved code, a trap or exhausted fuel is `0x06`. Extism carries no retry hint. |
+| **Rhai** | `throw #{ code: 0x101, message: "...", retryable: false }` | Any other thrown value or script error is `0x06`; running out of operations is `0x04`. |
+| **Python** | Raise an exception with an integer `code` attribute (and optionally a boolean `retryable`). | Any other exception is `0x06`. |
+
+A kernel error you do not catch keeps the kernel's code (`0x86E`, `0x868`,
+...). In Rhai it is thrown as the same `#{code, message, retryable}` map and in
+Python it is a `RuntimeError` with `code` and `retryable` attributes, so a guest
+that catches one can read `e.code`. A drained work budget or a passed deadline
+is reported as `GraphComputeIncomplete` (see above), not as a plugin error.
+
 ---
 
 ## Loader notes

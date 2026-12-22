@@ -30,7 +30,7 @@ use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, SharedRegistry, WorkBudget, next_session_epoch,
 };
 
-use crate::adapter_common::acquire;
+use crate::adapter_common::{acquire, guest_call_to_fn_err};
 use crate::loader::AlgorithmPluginInstance;
 use crate::pool::WasmInstancePool;
 
@@ -153,15 +153,20 @@ impl AlgorithmProvider for ComponentAlgorithm {
                 }))
                 .map_err(|e| DataFusionError::Execution(format!("wasm algorithm input: {e}")))?;
                 let mut leased = acquire(&pool, "algorithm")
-                    .map_err(|e| DataFusionError::Execution(format!("wasm acquire: {e}")))?;
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                // The guest's failure as the scalar / procedure adapters
+                // report it (plugin code kept, reserved code or trap
+                // `CODE_GUEST_FAILED`, fuel or time `CODE_RESOURCE_LIMIT`),
+                // carried as the `FnError` itself.
                 leased
                     .get_mut()
                     .invoke_algorithm(&qname_str, &input)
                     .map(|_| ())
                     .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "wasm invoke_algorithm `{qname_str}`: {e}"
-                        ))
+                        DataFusionError::External(Box::new(guest_call_to_fn_err(
+                            &format!("invoke_algorithm `{qname_str}`"),
+                            e,
+                        )))
                     })
             })();
 

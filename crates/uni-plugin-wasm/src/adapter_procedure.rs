@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
@@ -16,6 +15,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 use uni_plugin_wasm_rt::ipc::{decode_batches, encode_batch};
@@ -94,12 +94,14 @@ impl ProcedurePlugin for ComponentProcedure {
                 ),
             ));
         }
-        let batch = RecordBatch::try_new(Arc::clone(&self.args_schema), arrays).map_err(|e| {
-            FnError::new(
-                FnError::CODE_TYPE_COERCION,
-                format!("procedure `{}` args RecordBatch: {e}", self.qname),
-            )
-        })?;
+        // One row of arguments, zero columns included (a zero-argument call).
+        let batch =
+            record_batch_with_rows(Arc::clone(&self.args_schema), arrays, 1).map_err(|e| {
+                FnError::new(
+                    FnError::CODE_TYPE_COERCION,
+                    format!("procedure `{}` args RecordBatch: {e}", self.qname),
+                )
+            })?;
         let ipc = encode_batch(&batch).map_err(ipc_to_fn_err)?;
 
         let qname_str = self.qname.to_string();

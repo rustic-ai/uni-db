@@ -1434,6 +1434,158 @@ fn check_temporal_map(kind: TemporalMapKind, map: &HashMap<String, Value>) -> Re
             ));
         }
     }
+    if epoch.is_none() && kind != K::Duration {
+        check_component_combination(kind, map)?;
+    }
+    Ok(())
+}
+
+/// The date forms of a temporal map: each is one set of components naming a
+/// day, listed most significant first (`year` belongs to every form).
+const DATE_FORMS: &[(&str, &[&str])] = &[
+    ("calendar date", &["month", "day"]),
+    ("week date", &["week", "dayOfWeek"]),
+    ("quarter date", &["quarter", "dayOfQuarter"]),
+    ("ordinal date", &["ordinalDay"]),
+];
+
+/// Refuses a combination of components the openCypher temporal proposal does
+/// not allow in a constructor map.
+///
+/// The proposal: "Omitted components are assumed to have their minimal
+/// possible value. It is however not permitted to omit a value of higher
+/// significance than one that has been specified", and the date part is one
+/// of the calendar (`year`, `month`, `day`), week (`year`, `week`,
+/// `dayOfWeek`) or ordinal (`year`, `ordinalDay`) sets; the TCK adds the
+/// quarter set (`year`, `quarter`, `dayOfQuarter`). So:
+///
+/// - two date forms in one map are refused (`{year, month, week}` built the
+///   week date and dropped `month`);
+/// - without a projected date (`date` / `datetime` key), a form's smaller
+///   component needs its larger one (`{year, day}` built January `day`);
+/// - `weekYear` (projection only) needs `week`, and is not given with `year`;
+/// - without a projected time (`time` / `datetime` key), `minute` needs
+///   `hour`, `second` needs `minute`, and a sub-second component needs
+///   `second`;
+/// - a `localdatetime` / `datetime` with a time part names a whole day: a
+///   complete date form or a projected date (as the proposal requires when
+///   the parts are combined in a string).
+///
+/// A projected value supplies the components the map leaves out, so only the
+/// form-mixing rules apply to the part it projects. A `null` component counts
+/// as absent, as the builders treat it.
+fn check_component_combination(kind: TemporalMapKind, map: &HashMap<String, Value>) -> Result<()> {
+    use TemporalMapKind as K;
+    let function = kind.function();
+    let has = |key: &str| map.get(key).is_some_and(|v| !v.is_null());
+    let refuse = |key: &str, detail: String| {
+        Err(map_key_error(
+            function,
+            key,
+            OptionErrorKind::Invalid,
+            detail,
+        ))
+    };
+    let has_date_part = matches!(kind, K::Date | K::LocalDateTime | K::DateTime);
+    let has_time_part = matches!(
+        kind,
+        K::LocalTime | K::Time | K::LocalDateTime | K::DateTime
+    );
+    let date_base = has_date_part && (has("date") || has("datetime"));
+    let time_base = has_time_part && (has("time") || has("datetime"));
+
+    if has_date_part {
+        let given: Vec<(&str, &str)> = DATE_FORMS
+            .iter()
+            .filter_map(|(form, keys)| keys.iter().copied().find(|k| has(k)).map(|k| (*form, k)))
+            .collect();
+        if let [(first_form, first_key), (second_form, second_key), ..] = given[..] {
+            return refuse(
+                second_key,
+                format!(
+                    "'{first_key}' ({first_form}) and '{second_key}' ({second_form}) cannot be \
+                     combined: a date is given by one set of components, \
+                     year/month/day, year/week/dayOfWeek, year/quarter/dayOfQuarter or \
+                     year/ordinalDay"
+                ),
+            );
+        }
+        if has("weekYear") {
+            if !has("week") {
+                return refuse(
+                    "weekYear",
+                    "'weekYear' is the year of 'week' and needs 'week' beside it".to_string(),
+                );
+            }
+            if has("year") {
+                return refuse(
+                    "weekYear",
+                    "'year' and 'weekYear' cannot both be given: with 'week', 'year' is the \
+                     week-based year; give one of them"
+                        .to_string(),
+                );
+            }
+        }
+        if !date_base {
+            for (form, keys) in DATE_FORMS {
+                if let [larger, smaller] = keys[..]
+                    && has(smaller)
+                    && !has(larger)
+                {
+                    return refuse(
+                        smaller,
+                        format!(
+                            "'{smaller}' needs '{larger}': a {form} may omit a smaller \
+                             component, never a larger one than one it gives"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if has_time_part && !time_base {
+        const ORDER: &[(&str, &str)] = &[
+            ("minute", "hour"),
+            ("second", "minute"),
+            ("millisecond", "second"),
+            ("microsecond", "second"),
+            ("nanosecond", "second"),
+        ];
+        for (smaller, larger) in ORDER {
+            if has(smaller) && !has(larger) {
+                return refuse(
+                    smaller,
+                    format!(
+                        "'{smaller}' needs '{larger}': a time may omit a smaller component, \
+                         never a larger one than one it gives"
+                    ),
+                );
+            }
+        }
+    }
+
+    if matches!(kind, K::LocalDateTime | K::DateTime) && !date_base {
+        let time_given = time_base || TIME_COMPONENTS.iter().any(|k| has(k));
+        let complete = DATE_FORMS
+            .iter()
+            .any(|(_, keys)| keys.iter().all(|k| has(k)));
+        if time_given && has("year") && !complete {
+            let key = TIME_COMPONENTS
+                .iter()
+                .copied()
+                .find(|k| has(k))
+                .unwrap_or("time");
+            return refuse(
+                key,
+                format!(
+                    "'{key}' gives a time part, and a {function} with a time part needs a \
+                     whole day: give year/month/day, year/week/dayOfWeek, \
+                     year/quarter/dayOfQuarter or year/ordinalDay, or project one with 'date'"
+                ),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1591,10 +1743,13 @@ fn build_date_from_projection(
     map: &HashMap<String, Value>,
     source_date: &NaiveDate,
 ) -> Result<NaiveDate> {
-    // Week-based: {date: other, week: 2, dayOfWeek: 3}
+    // Week-based: {date: other, week: 2, dayOfWeek: 3}. Beside `week`, `year`
+    // is the week-based year, as in `{year: 1984, week: 10}` (it used to be
+    // dropped here); `check_component_combination` refuses it with `weekYear`.
     if map.contains_key("week") {
         let week_year = map
             .get("weekYear")
+            .or_else(|| map.get("year"))
             .and_then(|v| v.as_i64())
             .map(|v| v as i32)
             .unwrap_or_else(|| source_date.iso_week().year());

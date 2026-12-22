@@ -98,3 +98,14 @@ def test_the_errors_python_cannot_trigger_have_their_classes():
     assert issubclass(
         uni_db.UniAuthorizationDeniedError, uni_db.UniPermissionDeniedError
     )
+
+
+def test_the_bulk_and_fork_refusals_have_their_classes():
+    # No Python entry point raises these today: a bulk load is blocked only by
+    # a synchronous before-trigger, which only a Rust `TriggerPlugin` can
+    # register (a declared trigger is always after-commit); every backend a
+    # Python database opens can stage a load; the fork-write gate is gone.
+    # Each still has its own class, so the conversion has no base-class arm.
+    assert issubclass(uni_db.UniBulkLoadBlockedByTriggerError, uni_db.UniError)
+    assert issubclass(uni_db.UniBulkLoadUnsupportedError, uni_db.UniError)
+    assert issubclass(uni_db.UniForkWritesNotYetSupportedError, uni_db.UniError)

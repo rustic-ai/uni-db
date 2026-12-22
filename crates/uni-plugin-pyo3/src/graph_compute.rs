@@ -92,7 +92,26 @@ fn from_i64(v: i64) -> Handle {
 }
 
 fn py_err(e: FnError) -> PyErr {
-    PyRuntimeError::new_err(format!("GraphCompute (0x{:x}): {}", e.code, e.message))
+    kernel_err(e.code, &e.message, e.retryable)
+}
+
+/// A `RuntimeError` for a kernel failure, carrying the kernel's `code` and
+/// `retryable` as attributes.
+///
+/// A guest that lets it propagate fails its algorithm with that code
+/// (`adapter_algorithm::guest_failure`); a guest that catches it can read
+/// `e.code`. A guest raises its own code the same way: any exception with an
+/// integer `code` attribute.
+fn kernel_err(code: u32, message: &str, retryable: bool) -> PyErr {
+    let err = PyRuntimeError::new_err(format!("GraphCompute (0x{code:x}): {message}"));
+    Python::attach(|py| {
+        let value = err.value(py);
+        // Setting an attribute on a fresh `RuntimeError` instance cannot fail
+        // short of memory exhaustion; the message carries the code either way.
+        let _ = value.setattr("code", code);
+        let _ = value.setattr("retryable", retryable);
+    });
+    err
 }
 /// Packs an external vertex id into the `i64` a guest holds.
 fn vid_to_i64(vid: Vid) -> i64 {
@@ -1008,9 +1027,11 @@ impl GcSession {
 /// Narrows a guest `int` to the `u32` a kernel expects, or raises typed.
 fn u32_arg(v: i64, what: &str) -> PyResult<u32> {
     u32::try_from(v).map_err(|_| {
-        PyRuntimeError::new_err(format!(
-            "GraphCompute (0x86E): {what} must be a non-negative 32-bit value, got {v}"
-        ))
+        kernel_err(
+            0x86E,
+            &format!("{what} must be a non-negative 32-bit value, got {v}"),
+            false,
+        )
     })
 }
 
@@ -1019,9 +1040,7 @@ impl GcSession {
     /// if the invocation's wall-clock budget is exhausted.
     fn check_deadline(&self) -> PyResult<()> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(PyRuntimeError::new_err(
-                "GraphCompute (0x867): invocation deadline exceeded",
-            ));
+            return Err(kernel_err(0x867, "invocation deadline exceeded", false));
         }
         Ok(())
     }

@@ -399,6 +399,8 @@ Non-aggregated columns in RETURN become implicit GROUP BY keys.
 
 **Constructors:** `date()`, `time()`, `localtime()`, `datetime()`, `localdatetime()`, `duration()`, `btic()`
 
+**Component maps:** a date is one set: `{year, month, day}`, `{year, week, dayOfWeek}`, `{year, quarter, dayOfQuarter}` or `{year, ordinalDay}`; a time is `hour`, `minute`, `second`, then `millisecond`/`microsecond`/`nanosecond`. A smaller component without its larger one (`{year, day}`, `{minute}`), two date sets in one map, or a `localdatetime`/`datetime` time part without a whole day (`{year, hour}`) is an `InvalidArgument` error. A projected `date:`/`time:`/`datetime:` value supplies the omitted components (`date({date: d, day: 28})`).
+
 **Clock functions:** `datetime.transaction()`, `datetime.statement()`, `datetime.realtime()`
 
 **Epoch:** `datetime.fromepoch(seconds)`, `datetime.fromepochmillis(millis)`

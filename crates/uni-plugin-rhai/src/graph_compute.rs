@@ -87,9 +87,21 @@ fn from_i64(v: i64) -> Handle {
 }
 
 /// Converts a kernel [`FnError`] into a Rhai runtime error.
+///
+/// The thrown value is the map a guest throws to report its own code,
+/// `#{code, message, retryable}`, so a guest can inspect a caught kernel error
+/// (`e.code`) and the algorithm adapter hands an uncaught one to the caller
+/// with its code (`adapter_algorithm::guest_failure`).
 fn rt(e: FnError) -> Box<EvalAltResult> {
+    let mut thrown = Map::new();
+    thrown.insert("code".into(), Dynamic::from(i64::from(e.code)));
+    thrown.insert(
+        "message".into(),
+        Dynamic::from(format!("GraphCompute: {}", e.message)),
+    );
+    thrown.insert("retryable".into(), Dynamic::from(e.retryable));
     Box::new(EvalAltResult::ErrorRuntime(
-        rhai::Dynamic::from(format!("GraphCompute: {e}")),
+        Dynamic::from_map(thrown),
         Position::NONE,
     ))
 }
@@ -1772,11 +1784,28 @@ mod tests {
             new_session(Arc::clone(&session), from_i64(0), Arc::default()),
         );
 
-        // `gt` is not an ewise op; the guest must be told how to get one.
-        let err = engine
+        // `gt` is not an ewise op; the guest must be told how to get one. A
+        // kernel error is thrown as `#{code, message, retryable}`, so the guest
+        // reads the recipe from its `message` (and the adapter its code).
+        let thrown = engine
             .eval_with_scope::<i64>(&mut scope, r#"sess.ewise(0, 0, "gt", 0.0)"#)
-            .expect_err("`gt` must be rejected")
-            .to_string();
+            .expect_err("`gt` must be rejected");
+        let rhai::EvalAltResult::ErrorRuntime(thrown, _) = *thrown else {
+            panic!("a kernel error is a runtime error: {thrown}");
+        };
+        let map = thrown
+            .read_lock::<Map>()
+            .expect("a kernel error is thrown as a map");
+        assert!(
+            map.get("code")
+                .and_then(|c| c.as_int().ok())
+                .is_some_and(|c| c >= 0x100),
+            "the kernel's code rides the thrown map: {thrown}"
+        );
+        let err = map
+            .get("message")
+            .map(ToString::to_string)
+            .unwrap_or_default();
         assert!(err.contains("composable"), "no recipe in: {err}");
         assert!(
             err.contains("compare(a, b, \"gt\")"),

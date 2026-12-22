@@ -10659,6 +10659,7 @@ dependencies = [
  "uni-xervo",
  "url",
  "uuid",
+ "wat",
 ]
 
 [[package]]

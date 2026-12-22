@@ -1,3 +1,4 @@
+pub mod algorithm_guest_error_codes;
 pub mod dotted_plugin_id_resolution;
 pub mod extism_graph_compute;
 pub mod m4_host_procedures_dispatch;
@@ -15,3 +16,4 @@ pub mod req2_req4_rhai_cypher;
 pub mod rhai_graph_compute;
 pub mod rhai_multi_emit_repro;
 pub mod wasm_graph_compute;
+pub mod zero_column_batches;

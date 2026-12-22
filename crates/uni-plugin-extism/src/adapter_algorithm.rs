@@ -34,7 +34,7 @@ use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, SharedRegistry, WorkBudget, next_session_epoch,
 };
 
-use crate::adapter_common::{acquire, sanitize_qname};
+use crate::adapter_common::{acquire, call_export, sanitize_qname};
 use crate::pool::ExtismInstancePool;
 
 /// Plugin-side algorithm-invoke export name from a qname.
@@ -166,15 +166,14 @@ impl AlgorithmProvider for ExtismAlgorithm {
                     "session": sid, "graph": g, "args": json_args, "graphs": graphs,
                 }))
                 .map_err(|e| DataFusionError::Execution(format!("extism algorithm input: {e}")))?;
-                let mut leased = acquire(&pool)
-                    .map_err(|e| DataFusionError::Execution(format!("extism acquire: {e}")))?;
-                leased
-                    .get_mut()
-                    .call::<&[u8], &[u8]>(&invoke_export, &input)
+                let mut leased =
+                    acquire(&pool).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                // The guest's failure as the scalar / procedure adapters report
+                // it (plugin code kept, anything else `CODE_GUEST_FAILED`),
+                // carried as the `FnError` itself.
+                call_export(leased.get_mut(), &invoke_export, &input)
                     .map(|_| ())
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!("extism call `{invoke_export}`: {e}"))
-                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))
             })();
 
             // Always close the session (freeing handles) even on guest error.

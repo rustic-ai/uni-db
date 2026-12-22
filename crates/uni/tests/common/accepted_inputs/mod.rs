@@ -16,10 +16,12 @@ mod fulltext_tokenizer_options;
 mod index_options;
 mod locy_session_plugins;
 mod open_create;
+mod prepared_session_plugins;
 mod schema_file;
 mod schema_procedures;
 mod session_timeouts;
 mod small_inputs;
+mod temporal_component_combinations;
 mod temporal_point_map_keys;
 mod yield_columns;
 

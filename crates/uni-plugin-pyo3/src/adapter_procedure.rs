@@ -39,6 +39,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 use smol_str::SmolStr;
 
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
@@ -209,7 +210,9 @@ fn build_record_batch_from_dicts(
         .into_iter()
         .map(PrimitiveColumnBuilder::finish)
         .collect();
-    RecordBatch::try_new(schema, columns).map_err(|e| {
+    // `row_count` rows even with no yield columns (a procedure that yields
+    // nothing still produces one output row per row it returned).
+    record_batch_with_rows(schema, columns, row_count).map_err(|e| {
         FnError::new(
             0x832,
             format!("python procedure `{qname}` build_record_batch: {e} (rows={row_count})"),

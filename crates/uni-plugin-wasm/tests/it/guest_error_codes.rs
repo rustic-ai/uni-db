@@ -13,6 +13,11 @@
 //! `wat`), so the test needs no prebuilt fixture. One component exports the
 //! scalar, aggregate and procedure worlds' functions; the loader instantiates
 //! each world from the same bytes.
+//!
+//! The same guest pins zero-argument calls: a procedure or scalar declared
+//! without arguments could be registered but not invoked, because the adapter
+//! built its argument batch with `RecordBatch::try_new`, which refuses a batch
+//! without columns ("must either specify a row count or at least one column").
 
 // Rust guideline compliant
 
@@ -34,7 +39,9 @@ const REGISTER: &str = r#"{"entries":[
  {"kind":"scalar","qname":"t.guest.rr","signature":{"args":[{"kind":"primitive","arrow":"float64"}],"returns":{"kind":"primitive","arrow":"float64"}}},
  {"kind":"scalar","qname":"t.guest.ttt","signature":{"args":[{"kind":"primitive","arrow":"float64"}],"returns":{"kind":"primitive","arrow":"float64"}}},
  {"kind":"aggregate","qname":"t.guest.agg","signature":{"args":[{"kind":"primitive","arrow":"float64"}],"returns":{"kind":"primitive","arrow":"float64"}},"state":{"kind":"primitive","arrow":"binary"}},
- {"kind":"procedure","qname":"t.guest.proc","args":[{"kind":"primitive","arrow":"int64"}],"yields":[]}
+ {"kind":"procedure","qname":"t.guest.proc","args":[{"kind":"primitive","arrow":"int64"}],"yields":[]},
+ {"kind":"scalar","qname":"t.guest.zzzz","signature":{"args":[],"returns":{"kind":"primitive","arrow":"float64"}}},
+ {"kind":"procedure","qname":"t.guest.zp","args":[],"yields":[]}
 ]}"#;
 
 /// The guest component. Every export that returns
@@ -79,6 +86,8 @@ fn guest_wat() -> String {
       (i32.store8 (i32.const 48) (local.get $retryable))
       (i32.const 32))
     (func (export "invoke-scalar") (param $qp i32) (param $ql i32) (param i32 i32) (result i32)
+      (if (i32.eq (local.get $ql) (i32.const 12))
+        (then (return (call $fail (i32.const 0x104) (i32.const 0)))))
       (if (i32.eq (local.get $ql) (i32.const 11)) (then unreachable))
       (if (i32.eq (local.get $ql) (i32.const 10))
         (then (return (call $fail (i32.const 3) (i32.const 0)))))
@@ -91,7 +100,15 @@ fn guest_wat() -> String {
       (call $fail (i32.const 0x102) (i32.const 0)))
     (func (export "agg-evaluate") (param i32 i32 i32 i32) (result i32)
       (call $fail (i32.const 0x102) (i32.const 0)))
-    (func (export "invoke-procedure") (param i32 i32 i32 i32) (result i32)
+    ;; `t.guest.zp` (10 bytes) echoes its argument batch back as its result
+    ;; (no arguments, no yields: the same empty schema); the others fail.
+    (func (export "invoke-procedure") (param $qp i32) (param $ql i32) (param $ap i32) (param $al i32) (result i32)
+      (if (i32.eq (local.get $ql) (i32.const 10))
+        (then
+          (i32.store8 (i32.const 32) (i32.const 0))
+          (i32.store (i32.const 36) (local.get $ap))
+          (i32.store (i32.const 40) (local.get $al))
+          (return (i32.const 32))))
       (call $fail (i32.const 0x103) (i32.const 0)))
   )
   (core instance $i (instantiate $m))
@@ -191,12 +208,41 @@ fn a_procedure_keeps_the_guest_code() {
     let entry = registry
         .procedure(&QName::parse("t.guest.proc").expect("valid qname"))
         .expect("registered");
-    // One argument: a zero-argument procedure fails before the guest call
-    // (the adapter cannot build a zero-column argument batch).
     let arg = ColumnarValue::Array(Arc::new(Int64Array::from(vec![1_i64])));
     let Err(err) = entry.procedure.invoke(ProcedureContext::new(), &[arg]) else {
         panic!("the guest's invoke-procedure fails");
     };
     assert_eq!(err.code, 0x103, "{err:?}");
     assert!(err.message.contains("boom"), "{err:?}");
+}
+
+#[test]
+fn a_zero_argument_scalar_reaches_the_guest() {
+    let registry = load_guest();
+    let entry = registry
+        .scalar_fn(&QName::parse("t.guest.zzzz").expect("valid qname"))
+        .expect("registered");
+    let err = entry
+        .function
+        .invoke(&[], 3)
+        .expect_err("this guest scalar fails");
+    // The guest's own code: the call got past the argument batch.
+    assert_eq!(err.code, 0x104, "{err:?}");
+}
+
+#[test]
+fn a_zero_argument_procedure_is_invoked_with_one_row() {
+    let registry = load_guest();
+    let entry = registry
+        .procedure(&QName::parse("t.guest.zp").expect("valid qname"))
+        .expect("registered");
+    let stream = match entry.procedure.invoke(ProcedureContext::new(), &[]) {
+        Ok(stream) => stream,
+        Err(err) => panic!("a zero-argument procedure must be callable: {err:?}"),
+    };
+    let batches: Vec<_> = futures::executor::block_on_stream(stream)
+        .collect::<Result<_, _>>()
+        .expect("the echoed batch decodes");
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 1, "the guest received a one-row argument batch");
 }

@@ -592,6 +592,34 @@ RETURN CASE
 END AS impact_level
 ```
 
+### Temporal values from components
+
+`date()`, `localtime()`, `time()`, `localdatetime()` and `datetime()` take a
+map of components. A component left out takes its smallest value, but a
+larger one may not be left out when a smaller one is given, and a date is
+given by one set of components (openCypher):
+
+| Date set | Example |
+|----------|---------|
+| calendar | `date({year: 1984, month: 10, day: 11})` |
+| week | `date({year: 1984, week: 10, dayOfWeek: 3})` |
+| quarter | `date({year: 1984, quarter: 3, dayOfQuarter: 45})` |
+| ordinal | `date({year: 1984, ordinalDay: 202})` |
+
+A time is `hour`, `minute`, `second`, then any of `millisecond`,
+`microsecond`, `nanosecond` (they add up). A `localdatetime` or `datetime`
+with a time part names a whole day: a complete date set, or a date projected
+with `date:`. These are refused with an `InvalidArgument` error naming the
+key: `date({year: 2020, day: 5})` (`day` without `month`),
+`date({year: 2020, month: 3, week: 10})` (two date sets),
+`localtime({minute: 5})` (`minute` without `hour`),
+`localdatetime({year: 2020, hour: 1})` (no whole day). A projected value
+(`{date: d, ...}`, `{time: t, ...}`, `{datetime: dt, ...}`) supplies the
+components the map leaves out, so `date({date: d, day: 28})` and
+`localtime({time: t, second: 42})` are fine; two date sets are still refused.
+Beside `week`, `year` is the week-based year; `weekYear` (only when
+projecting a date) means the same and is not given with `year`.
+
 ### DISTINCT
 
 ```cypher

@@ -89,6 +89,8 @@ _EXC_INSTANCE_ATTRS: dict[str, set[str]] = {
     "UniWriterFencedError": {"reason"},
     "UniBulkCommitIncompleteError": {"load_id", "reason"},
     "UniBulkCommitOutcomeUnknownError": {"load_id", "reason"},
+    "UniBulkLoadBlockedByTriggerError": {"trigger", "target"},
+    "UniBulkLoadUnsupportedError": {"reason"},
     "UniPluginError": {"plugin", "reason"},
     "UniGraphComputeIncompleteError": {
         "reason",

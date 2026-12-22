@@ -139,6 +139,9 @@ iai-callgrind = "0.16.1"
 # Process CPU clock (`CLOCK_PROCESS_CPUTIME_ID`) for the perf tests whose bounds
 # are on work done rather than wall time; see `tests/common/perf/cpu_clock.rs`.
 libc = "0.2"
+# Assembles the hand-written guests of the loader guest-error tests
+# (`tests/common/loaders/algorithm_guest_error_codes.rs`) from text.
+wat = "1"
 
 [[bench]]
 name = "algo_benchmarks"

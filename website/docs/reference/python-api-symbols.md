@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**216 classes, 6 module functions.**
+**219 classes, 6 module functions.**
 
 ---
 
@@ -2528,6 +2528,31 @@ Whether a bulk load committed is unknown.
 
 ---
 
+## `UniBulkLoadBlockedByTriggerError` — extends `UniError`
+
+A bulk load was refused because a synchronous before-trigger watches it.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `trigger` | `str` |
+| `target` | `str` |
+
+---
+
+## `UniBulkLoadUnsupportedError` — extends `UniError`
+
+The storage backend cannot run a bulk load (it cannot stage rows).
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
 ## `UniCancelledError` — extends `UniError`
 
 Operation was cancelled.
@@ -2746,6 +2771,12 @@ Fork with the given name does not exist.
 |---|---|
 | `name` | `str` |
 | `tags` | `list[str]` |
+
+---
+
+## `UniForkWritesNotYetSupportedError` — extends `UniError`
+
+A write through a fork was refused because the fork cannot take writes.
 
 ---
 

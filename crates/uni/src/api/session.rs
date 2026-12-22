@@ -1316,6 +1316,7 @@ impl Session {
             self.principal.clone(),
             self.hooks.values().cloned().collect(),
             self.id.clone(),
+            Arc::clone(&self.session_plugin_registry),
         );
         crate::api::prepared::PreparedQuery::new(
             self.db.clone(),
@@ -1338,6 +1339,7 @@ impl Session {
             program,
             self.principal.clone(),
             self.query_timeout,
+            Arc::clone(&self.session_plugin_registry),
         )
     }
 

@@ -159,12 +159,17 @@ fn layers(session: u64, g: i64, agg: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// The error code this guest returns: a plugin code (`0x100` and above), so
+/// the caller sees it; codes below `0x100` belong to the framework and reach
+/// the caller as `CODE_GUEST_FAILED` (0x06).
+const GUEST_ERROR: i32 = 0x101;
+
 /// The named-scope algorithm's invoke export.
 /// Input JSON `{session, graph, args, graphs}`.
 #[plugin_fn]
 pub fn algo_ai_example_extismgc_layers_invoke(input: Vec<u8>) -> FnResult<Vec<u8>> {
     let req: serde_json::Value = serde_json::from_slice(&input)
-        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), 2))?;
+        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), GUEST_ERROR))?;
     let session = req.get("session").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let g = req.get("graph").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let agg = req
@@ -174,10 +179,10 @@ pub fn algo_ai_example_extismgc_layers_invoke(input: Vec<u8>) -> FnResult<Vec<u8
         .ok_or_else(|| {
             WithReturnCode::new(
                 Error::msg("layers: no `agg` scope in the invocation `graphs` map"),
-                2,
+                GUEST_ERROR,
             )
         })?;
-    layers(session, g, agg).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    layers(session, g, agg).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
     Ok(Vec::new())
 }
 
@@ -185,10 +190,10 @@ pub fn algo_ai_example_extismgc_layers_invoke(input: Vec<u8>) -> FnResult<Vec<u8
 #[plugin_fn]
 pub fn algo_ai_example_extismgc_twocol_invoke(input: Vec<u8>) -> FnResult<Vec<u8>> {
     let req: serde_json::Value = serde_json::from_slice(&input)
-        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), 2))?;
+        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), GUEST_ERROR))?;
     let session = req.get("session").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let g = req.get("graph").and_then(serde_json::Value::as_i64).unwrap_or(0);
-    twocol(session, g).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    twocol(session, g).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
     Ok(Vec::new())
 }
 
@@ -196,7 +201,7 @@ pub fn algo_ai_example_extismgc_twocol_invoke(input: Vec<u8>) -> FnResult<Vec<u8
 #[plugin_fn]
 pub fn algo_ai_example_extismgc_ppr_invoke(input: Vec<u8>) -> FnResult<Vec<u8>> {
     let req: serde_json::Value = serde_json::from_slice(&input)
-        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), 2))?;
+        .map_err(|e| WithReturnCode::new(Error::msg(format!("input json: {e}")), GUEST_ERROR))?;
     let session = req.get("session").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let g = req.get("graph").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let source = req
@@ -204,6 +209,6 @@ pub fn algo_ai_example_extismgc_ppr_invoke(input: Vec<u8>) -> FnResult<Vec<u8>> 
         .and_then(|a| a.get(0))
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
-    ppr(session, g, source).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    ppr(session, g, source).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
     Ok(Vec::new())
 }

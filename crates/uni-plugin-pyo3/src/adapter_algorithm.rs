@@ -184,9 +184,7 @@ impl AlgorithmProvider for PyAlgorithm {
                 let tuple = pyo3::types::PyTuple::new(py, py_args)
                     .map_err(|e| DataFusionError::Execution(format!("py tuple: {e}")))?;
                 bound.call1(tuple).map(|_| ()).map_err(|e| {
-                    DataFusionError::Execution(format!(
-                        "python algorithm `{local_name}` (0x867 if timeout): {e}"
-                    ))
+                    DataFusionError::External(Box::new(guest_failure(py, &local_name, &e)))
                 })
             });
 
@@ -232,6 +230,50 @@ impl AlgorithmProvider for PyAlgorithm {
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
+    }
+}
+
+/// The [`FnError`] for a guest algorithm `name` that raised `e`.
+///
+/// Mirrors the WASM loaders: a guest reports its own code by raising an
+/// exception with an integer `code` attribute (and optionally a boolean
+/// `retryable`); a kernel error the guest lets propagate carries its code the
+/// same way (`graph_compute::kernel_err`). A code in the plugin range (`0x100`
+/// and above) reaches the caller with the exception's message and retry hint;
+/// anything else (a reserved code, an exception without a code) is
+/// [`FnError::CODE_GUEST_FAILED`]. A deadline the watchdog enforced is
+/// classified before this, from host-side state, as a typed timeout.
+fn guest_failure(py: Python<'_>, name: &str, e: &PyErr) -> FnError {
+    let value = e.value(py);
+    let message = value
+        .str()
+        .map_or_else(|_| e.to_string(), |s| s.to_string());
+    let code = value
+        .getattr("code")
+        .ok()
+        .and_then(|c| c.extract::<i64>().ok());
+    match code.map(u32::try_from) {
+        Some(Ok(code)) if code >= 0x100 => FnError {
+            code,
+            message: format!("python algorithm `{name}`: {message}"),
+            retryable: value
+                .getattr("retryable")
+                .ok()
+                .and_then(|r| r.extract::<bool>().ok())
+                .unwrap_or(false),
+        },
+        Some(_) => FnError::new(
+            FnError::CODE_GUEST_FAILED,
+            format!(
+                "python algorithm `{name}`: raised reserved code {} (codes below 0x100 belong to \
+                 the framework; raise a plugin code of 0x100 or more): {message}",
+                code.unwrap_or_default()
+            ),
+        ),
+        None => FnError::new(
+            FnError::CODE_GUEST_FAILED,
+            format!("python algorithm `{name}`: {}", e),
+        ),
     }
 }
 

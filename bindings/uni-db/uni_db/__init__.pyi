@@ -3738,6 +3738,26 @@ class UniBulkCommitOutcomeUnknownError(UniError):
     load_id: str
     reason: str
 
+class UniBulkLoadBlockedByTriggerError(UniError):
+    """A bulk load was refused because a synchronous before-trigger watches it.
+
+    A load's events are emitted only once it is visible, too late for the
+    trigger to veto it. Nothing of the load was written. Load with
+    ``skip_before_triggers(True)`` to load anyway without running those triggers.
+    ``target`` is ``label 'A'`` or ``edge type 'R'``.
+    """
+
+    trigger: str
+    target: str
+
+class UniBulkLoadUnsupportedError(UniError):
+    """The storage backend cannot run a bulk load (it cannot stage rows)."""
+
+    reason: str
+
+class UniForkWritesNotYetSupportedError(UniError):
+    """A write through a fork was refused because the fork cannot take writes."""
+
 class UniPluginError(UniError):
     """A plugin install, reload or removal was refused.
 

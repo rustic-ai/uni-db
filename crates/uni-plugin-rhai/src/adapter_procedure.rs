@@ -20,7 +20,7 @@ use datafusion::logical_expr::ColumnarValue;
 use rhai::{Dynamic, Map, Scope};
 use smol_str::SmolStr;
 
-use uni_plugin::adapter_common::batch_builder::batch_into_stream;
+use uni_plugin::adapter_common::batch_builder::{batch_into_stream, record_batch_with_rows};
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
@@ -145,7 +145,9 @@ fn dynamic_to_record_batch(d: Dynamic, schema: &SchemaRef) -> Result<RecordBatch
     }
 
     let columns: Vec<ArrayRef> = builders.into_iter().map(|b| b.finish()).collect();
-    RecordBatch::try_new(schema.clone(), columns)
+    // `row_count` rows even with no yield columns (a procedure that yields
+    // nothing still produces one output row per row it returned).
+    record_batch_with_rows(schema.clone(), columns, row_count)
         .map_err(|e| FnError::new(0x15, format!("procedure batch: {e}")))
 }
 

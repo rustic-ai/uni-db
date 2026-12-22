@@ -458,6 +458,32 @@ create_exception!(
 
 create_exception!(
     _uni_db,
+    UniBulkLoadBlockedByTriggerError,
+    UniError,
+    "A bulk load was refused because a synchronous before-trigger watches what it writes: \
+     a load's events are emitted only once it is visible, too late for the trigger to veto \
+     it. Nothing of the load was written. Load with `skip_before_triggers(True)` to load \
+     anyway without running those triggers. Carries `trigger: str` and `target: str` \
+     (`label 'A'` / `edge type 'R'`)."
+);
+
+create_exception!(
+    _uni_db,
+    UniBulkLoadUnsupportedError,
+    UniError,
+    "The storage backend cannot run a bulk load (it cannot stage rows). Use transactional \
+     writes instead. Carries `reason: str`."
+);
+
+create_exception!(
+    _uni_db,
+    UniForkWritesNotYetSupportedError,
+    UniError,
+    "A write through a fork was refused because the fork cannot take writes."
+);
+
+create_exception!(
+    _uni_db,
     UniPluginError,
     UniError,
     "A plugin install, reload or removal was refused. Carries `plugin: str` and `reason: str` \
@@ -721,13 +747,26 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
-        ForkWritesNotYetSupported => UniError::new_err(msg),
-        // Only a storage backend that cannot stage refuses a bulk load, and every
-        // backend a Python database opens stages.
-        BulkLoadUnsupported { .. } => UniError::new_err(msg),
-        // Synchronous before-triggers are a Rust-side surface; the message
-        // names the trigger and the label or edge type.
-        BulkLoadBlockedByTrigger { .. } => UniError::new_err(msg),
+        // No arm here maps to the base `UniError`: `check_rust_python_parity.py`
+        // refuses one. Each of these three has no Python entry point today
+        // (the fork-write gate is gone, every backend a Python database opens
+        // stages, and only a Rust trigger plugin can be a synchronous
+        // before-trigger), and each still gets its own class.
+        ForkWritesNotYetSupported => UniForkWritesNotYetSupportedError::new_err(msg),
+        BulkLoadUnsupported { reason } => {
+            fork_err_with(UniBulkLoadUnsupportedError::new_err(msg), |_py, val| {
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        BulkLoadBlockedByTrigger { trigger, target } => fork_err_with(
+            UniBulkLoadBlockedByTriggerError::new_err(msg),
+            |_py, val| {
+                val.setattr("trigger", trigger)?;
+                val.setattr("target", target)?;
+                Ok(())
+            },
+        ),
         BulkCommitIncomplete { load_id, message } => {
             fork_err_with(UniBulkCommitIncompleteError::new_err(msg), |_py, val| {
                 val.setattr("load_id", load_id)?;
@@ -986,6 +1025,9 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Bulk load commit outcomes
         UniBulkCommitIncompleteError,
         UniBulkCommitOutcomeUnknownError,
+        UniBulkLoadBlockedByTriggerError,
+        UniBulkLoadUnsupportedError,
+        UniForkWritesNotYetSupportedError,
         // Plugin lifecycle
         UniPluginError,
         UniPluginInitError,

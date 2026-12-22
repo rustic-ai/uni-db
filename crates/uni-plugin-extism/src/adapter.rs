@@ -22,6 +22,7 @@ use arrow::array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::logical_expr::ColumnarValue;
 use uni_plugin::QName;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 
@@ -104,7 +105,8 @@ impl ExtismScalarFn {
             .map(|(i, a)| Field::new(format!("arg{i}"), a.data_type().clone(), true))
             .collect();
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, arrays).map_err(|e| {
+        // `rows` rows even with no argument columns: a zero-argument call.
+        record_batch_with_rows(schema, arrays, rows).map_err(|e| {
             FnError::new(
                 FnError::CODE_TYPE_COERCION,
                 format!("RecordBatch assembly: {e}"),

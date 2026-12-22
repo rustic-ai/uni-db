@@ -1400,6 +1400,8 @@ result = prepared.bind().param("start", "Bob").execute()
 
 Prepared statements are also available on Transactions via `tx.prepare()` and `tx.prepare_locy()`. A Locy program prepared on a transaction runs as `tx.locy()` does: it reads the transaction's uncommitted writes and snapshot, and its writes land in the transaction.
 
+A statement prepared on a session resolves procedures and functions as `session.query()` and `session.locy()` do: plugins loaded on that session first (`session.load_python_plugin(...)`, the session's `@session.scalar_fn` / `@session.procedure` decorators), then the database's. A session's plugins are not visible to statements prepared on another session.
+
 ---
 
 ## Notifications & Hooks
@@ -1986,6 +1988,8 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniBulkCommitIncompleteError` | The load is committed but its publish was not finished; it completes in the background or on the next open. Do not retry. `load_id`, `reason` |
 | `UniBulkCommitOutcomeUnknownError` | Whether the load committed is unknown; reopen and check `bulk_load_applied(load_id)` before retrying. `load_id`, `reason` |
+| `UniBulkLoadBlockedByTriggerError` | A synchronous before-trigger watches what the load writes; nothing was written. Load with `skip_before_triggers(True)` to load without running it. Only a Rust trigger plugin can be such a trigger. `trigger`, `target` |
+| `UniBulkLoadUnsupportedError` | The storage backend cannot stage a bulk load (no backend a Python database opens). `reason` |
 
 **Forks:**
 
@@ -2002,6 +2006,7 @@ except uni_db.UniError as e:
 | `UniForkBudgetExceededError` | Fork creation refused at the `max_forks` cap; `current`, `max` |
 | `UniForkCorruptRegistryError` | The fork registry on disk is malformed |
 | `UniForkLifecycleError` | A step of a fork create, open or drop failed; `name`, `stage` |
+| `UniForkWritesNotYetSupportedError` | A write through a fork was refused because the fork cannot take writes (no current fork raises it) |
 | `UniRestoreBlockedByForksError` | `restore_snapshot` refused because the database has forks; `forks` lists them |
 
 **Plugins:**

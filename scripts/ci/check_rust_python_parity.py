@@ -125,11 +125,14 @@ CONFIG_NOT_BOUND = {
     "partial_lance_writes": "deprecated no-op; Python rejects it instead of implying it changes writes",
 }
 
-ERROR_NO_DEDICATED_EXCEPTION = {
-    "ForkWritesNotYetSupported": "explicitly routed to base UniError",
-    "BulkLoadUnsupported": "only a backend that cannot stage raises it; none is reachable from Python",
-    "BulkLoadBlockedByTrigger": "legacy base exception when declared synchronous before-triggers block a bulk load",
-}
+# Errors take no allowlist. `uni_error_to_pyerr` names every variant (a
+# clippy lint refuses a wildcard over a known one), so the one way left for a
+# variant to reach Python as the bare `UniError` is an explicit arm to the base
+# class. Such an arm was allowlisted here with a reason, and the reasons rotted:
+# `BulkLoadBlockedByTrigger` was listed as raised by "declared synchronous
+# before-triggers", but a declared trigger is always after-commit. Every
+# variant gets its own exception class instead, reachable from Python or not.
+ERROR_NO_DEDICATED_EXCEPTION: dict[str, str] = {}
 
 
 # Keyed "RustType.method". Same contract as the two above: a gap has to be
@@ -460,7 +463,14 @@ def check(kind: str, rust_items: list[str], bound: set[str],
     problems: list[str] = []
 
     undeclared = [i for i in rust_items if i not in bound and i not in allowlist]
-    if undeclared:
+    if undeclared and kind == "error":
+        problems.append(
+            f"error: {len(undeclared)} UniError variant(s) reach Python as the bare\n"
+            f"  UniError (an arm to the base class). Give each its own exception\n"
+            f"  class in bindings/uni-db/src/exceptions.rs; errors take no allowlist:\n"
+            + "".join(f"    - {i}\n" for i in undeclared)
+        )
+    elif undeclared:
         problems.append(
             f"{kind}: {len(undeclared)} item(s) exist in Rust, are not reachable from\n"
             f"  Python, and are not allowlisted. Bind them, or add them to\n"
@@ -537,6 +547,11 @@ def main() -> int:
     if applied != set(keys):
         problems.append(f"config accepted keys and applied keys differ: {sorted(applied ^ set(keys))}")
 
+    if ERROR_NO_DEDICATED_EXCEPTION:
+        problems.append(
+            "error: ERROR_NO_DEDICATED_EXCEPTION must stay empty; map the variant(s) "
+            f"{sorted(ERROR_NO_DEDICATED_EXCEPTION)} to their own exception class"
+        )
     problems += check("error", variants, mapped, ERROR_NO_DEDICATED_EXCEPTION)
 
     # Third axis: named builders and result types, qualified "Type.method".

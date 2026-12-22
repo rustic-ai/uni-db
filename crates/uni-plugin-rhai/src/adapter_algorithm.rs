@@ -197,15 +197,16 @@ impl AlgorithmProvider for RhaiAlgorithm {
                             &crumbs,
                         )
                         .map_or_else(
-                            || DataFusionError::Execution(format!("rhai algorithm `{name}`: {e}")),
+                            || DataFusionError::External(Box::new(guest_failure(name.as_str(), &e))),
                             DataFusionError::Execution,
                         ),
                     );
                 }
                 Err(_) => {
-                    return Err(DataFusionError::Execution(format!(
-                        "rhai algorithm `{name}`: kernel panicked (isolated)"
-                    )));
+                    return Err(DataFusionError::External(Box::new(FnError::new(
+                        FnError::CODE_GUEST_FAILED,
+                        format!("rhai algorithm `{name}`: kernel panicked (isolated)"),
+                    ))));
                 }
             }
 
@@ -219,6 +220,68 @@ impl AlgorithmProvider for RhaiAlgorithm {
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
+    }
+}
+
+/// The [`FnError`] for a guest algorithm `name` that failed with `e`.
+///
+/// Mirrors the WASM loaders: a guest reports its own code by throwing a map
+/// `#{code, message, retryable}` (a kernel error a guest lets propagate is
+/// thrown the same way, `graph_compute::rt`). A code in the plugin range
+/// (`0x100` and above) reaches the caller with the message and retry hint;
+/// exhausted operations or a terminated run is
+/// [`FnError::CODE_RESOURCE_LIMIT`]; anything else (another thrown value, a
+/// reserved code, a script error) is [`FnError::CODE_GUEST_FAILED`].
+fn guest_failure(name: &str, e: &rhai::EvalAltResult) -> FnError {
+    use rhai::EvalAltResult as E;
+    // The error raised where the guest failed, through the call frames of the
+    // script functions it was raised in.
+    let mut root = e;
+    while let E::ErrorInFunctionCall(_, _, inner, _) | E::ErrorInModule(_, inner, _) = root {
+        root = inner;
+    }
+    match root {
+        E::ErrorRuntime(thrown, _) => thrown_failure(name, thrown).unwrap_or_else(|| {
+            FnError::new(
+                FnError::CODE_GUEST_FAILED,
+                format!("rhai algorithm `{name}`: {e}"),
+            )
+        }),
+        E::ErrorTooManyOperations(_) | E::ErrorTerminated(..) => FnError::new(
+            FnError::CODE_RESOURCE_LIMIT,
+            format!("rhai algorithm `{name}`: {e}"),
+        ),
+        _ => FnError::new(
+            FnError::CODE_GUEST_FAILED,
+            format!("rhai algorithm `{name}`: {e}"),
+        ),
+    }
+}
+
+/// The [`FnError`] for a thrown `#{code, message, retryable}` map; `None` for
+/// any other thrown value.
+fn thrown_failure(name: &str, thrown: &Dynamic) -> Option<FnError> {
+    let map = thrown.read_lock::<rhai::Map>()?;
+    let code = map.get("code")?.as_int().ok()?;
+    let message = map
+        .get("message")
+        .map_or_else(|| thrown.to_string(), ToString::to_string);
+    match u32::try_from(code) {
+        Ok(code) if code >= 0x100 => Some(FnError {
+            code,
+            message: format!("rhai algorithm `{name}`: {message}"),
+            retryable: map
+                .get("retryable")
+                .and_then(|r| r.as_bool().ok())
+                .unwrap_or(false),
+        }),
+        _ => Some(FnError::new(
+            FnError::CODE_GUEST_FAILED,
+            format!(
+                "rhai algorithm `{name}`: threw reserved code {code:#x} (codes below 0x100 \
+                 belong to the framework; throw a plugin code of 0x100 or more): {message}"
+            ),
+        )),
     }
 }
 

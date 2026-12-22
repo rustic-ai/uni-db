@@ -704,10 +704,13 @@ UniError (base)
   +-- UniLocyIncompleteError              (timeout or iteration/depth limit; .reason, ...)
   +-- UniBulkCommitIncompleteError        (committed, publish finishing in background; do not retry)
   +-- UniBulkCommitOutcomeUnknownError    (reopen, then check bulk_load_applied(load_id))
+  +-- UniBulkLoadBlockedByTriggerError    (a sync before-trigger watches the load; .trigger, .target)
+  +-- UniBulkLoadUnsupportedError         (backend cannot stage; .reason)
   +-- UniForkNotFoundError / UniForkAlreadyExistsError / UniForkInUseError
   +-- UniForkInflightTxError / UniForkHasChildrenError / UniForkSubtreeInUseError
   +-- UniForkTaggedError                  (drop refused while the fork has tags; .name, .tags)
   +-- UniForkBudgetExceededError / UniForkLifecycleError (.name, .stage) / UniForkCorruptRegistryError
+  +-- UniForkWritesNotYetSupportedError
   +-- UniPluginError                      (plugin refused; .plugin, .reason = snake_case tag)
         +-- UniPluginInitError / UniPluginInUseError / UniPluginDependencyError / UniPluginAbiError
 ```
