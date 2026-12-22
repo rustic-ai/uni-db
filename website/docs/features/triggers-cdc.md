@@ -151,8 +151,16 @@ A `TriggerSubscription` selects events with:
   - `n.<prop>` reads the post-mutation value and `old.<prop>` the pre-image.
   - The event columns (`event_kind`, `vid_or_eid`, `label`, ...) are also in
     scope.
-  - The predicate is compiled at commit time. One that does not compile
-    makes the commit fail with `TriggerRejected`.
+  - The predicate may call built-in functions and the database's plugin
+    scalar functions (instance plugins, not session-scoped ones).
+  - The predicate is compiled when the trigger is installed: `add_plugin`,
+    `reload` and the plugin loaders refuse a plugin whose trigger predicate
+    does not compile (a syntax error, a reference outside the event row, a
+    call to a function nothing registers) with `PluginRefused` (reason
+    `trigger_predicate`; `UniPluginError` in Python), and install nothing of
+    it. The commit path compiles it again, so a predicate calling a
+    function that has since been removed makes the commit fail with
+    `TriggerRejected`.
   - If evaluation fails, a `Before*` phase aborts the commit; an `After*`
     phase logs the error and skips the trigger.
 
@@ -259,7 +267,10 @@ VERB ('|' VERB)*  [ON :Label | ON -[:Type]-]  [WHEN <boolean expr>]  [[ASYNC]]
   `REMOVE`). Keywords are case-insensitive.
 - `ON :Label` restricts the trigger to node events and `ON -[:Type]-` to
   edge events. With no `ON`, both match.
-- `WHEN` takes the same predicate language as `predicate_source` above.
+- `WHEN` takes the same predicate language as `predicate_source` above. It
+  is compiled when the trigger is declared: a predicate that does not compile
+  (for example one calling an unknown function) is refused, naming the
+  trigger and the reason, and nothing is stored.
 - An empty filter, or one with no recognised verb, matches every node and
   edge create, update and delete, and logs a warning.
 

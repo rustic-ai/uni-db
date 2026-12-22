@@ -9,9 +9,9 @@
 //! 1. **`predicate_filters_to_subset`** — `event_kind = 1` keeps only
 //!    CREATEs, drops UPDATEs from the same commit.
 //! 2. **`predicate_rejects_invalid_at_commit`** — malformed Cypher
-//!    surfaces as a `TriggerRejected` error from `commit()`. (v1 ships
-//!    the dep edge through commit, not registration — documented
-//!    trade-off in `triggers.rs:21-46`.)
+//!    surfaces as a `TriggerRejected` error from `commit()` for a trigger
+//!    committed through a raw `PluginRegistrar` (the host's install paths
+//!    refuse it at install: `add_plugin_refuses_a_trigger_predicate_that_does_not_compile`).
 //! 3. **`predicate_unknown_column_rejected`** — references to columns
 //!    outside the event-row schema (e.g. property refs) error
 //!    cleanly. Confirms node-property projection is genuinely deferred
@@ -199,5 +199,198 @@ async fn predicate_unknown_column_rejected() -> Result<()> {
         }
         other => panic!("expected TriggerRejected, got {other:?}"),
     }
+    Ok(())
+}
+
+/// A predicate calling a function nothing registers is refused when the
+/// commit path compiles it, naming the function. The placeholder used to
+/// survive compilation and fail only when an event reached it, after the
+/// commit had succeeded.
+#[tokio::test]
+async fn predicate_unknown_function_rejected_at_commit() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let (trigger, _counter) = PredicateTrigger::new(Some("nosuch.fn(event_kind) = 1"));
+    register_trigger(&db, "test-predicate-unknown-fn", Arc::new(trigger))?;
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:_AuditMe {x: 1})").await?;
+    let err = tx
+        .commit()
+        .await
+        .expect_err("commit must reject a predicate calling an unknown function");
+    match err {
+        UniError::TriggerRejected { reason, .. } => {
+            assert!(reason.contains("Unknown function 'nosuch.fn'"), "{reason}");
+        }
+        other => panic!("expected TriggerRejected, got {other:?}"),
+    }
+    Ok(())
+}
+
+/// `ns.twice(x)`: doubles an integer.
+struct Twice;
+
+impl uni_plugin::traits::scalar::ScalarPluginFn for Twice {
+    fn signature(&self) -> &uni_plugin::traits::scalar::FnSignature {
+        use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling};
+        static SIG: std::sync::OnceLock<FnSignature> = std::sync::OnceLock::new();
+        SIG.get_or_init(|| FnSignature {
+            args: vec![ArgType::Primitive(arrow_schema::DataType::Int64)],
+            returns: ArgType::Primitive(arrow_schema::DataType::Int64),
+            volatility: datafusion::logical_expr::Volatility::Immutable,
+            null_handling: NullHandling::PropagateNulls,
+        })
+    }
+
+    fn invoke(
+        &self,
+        args: &[datafusion::logical_expr::ColumnarValue],
+        rows: usize,
+    ) -> Result<datafusion::logical_expr::ColumnarValue, FnError> {
+        let arr = args[0]
+            .clone()
+            .into_array(rows)
+            .map_err(|e| FnError::new(0x600, e.to_string()))?;
+        let ints = arr
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .ok_or_else(|| FnError::new(0x600, "twice: expected Int64"))?;
+        let out: arrow_array::Int64Array = ints.iter().map(|v| v.map(|v| v * 2)).collect();
+        Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(
+            out,
+        )))
+    }
+}
+
+/// A plugin installed with `Uni::add_plugin` providing a trigger with
+/// `predicate`, and, when `with_scalar`, the scalar `<id>.twice` it may call.
+struct TriggerPluginWithPredicate {
+    id: &'static str,
+    predicate: &'static str,
+    with_scalar: bool,
+    counter: Arc<AtomicU64>,
+    manifest: std::sync::OnceLock<PluginManifest>,
+}
+
+impl TriggerPluginWithPredicate {
+    fn new(id: &'static str, predicate: &'static str, with_scalar: bool) -> Self {
+        Self {
+            id,
+            predicate,
+            with_scalar,
+            counter: Arc::new(AtomicU64::new(0)),
+            manifest: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl uni_plugin::Plugin for TriggerPluginWithPredicate {
+    fn manifest(&self) -> &PluginManifest {
+        self.manifest.get_or_init(|| {
+            let mut caps = vec![Capability::Trigger];
+            let mut provides = ProvidedSurfaces {
+                triggers: true,
+                ..ProvidedSurfaces::default()
+            };
+            if self.with_scalar {
+                caps.push(Capability::ScalarFn);
+                provides.scalar_fns = vec![SmolStr::new("twice")];
+            }
+            PluginManifest {
+                id: PluginId::new(self.id),
+                version: "1.0.0".parse().expect("static version parses"),
+                abi: AbiRange::parse("^1").expect("ABI range valid"),
+                depends_on: vec![],
+                capabilities: CapabilitySet::from_iter_of(caps),
+                determinism: Determinism::Pure,
+                side_effects: PluginSideEffects::ReadOnly,
+                scope: Scope::Instance,
+                hash: None,
+                signature: None,
+                provides,
+                docs: "trigger predicate install check".to_owned(),
+                metadata: std::collections::BTreeMap::new(),
+            }
+        })
+    }
+
+    fn register(&self, r: &mut PluginRegistrar<'_>) -> Result<(), uni_plugin::PluginError> {
+        if self.with_scalar {
+            r.scalar_fn(
+                uni_plugin::QName::new(self.id, "twice"),
+                uni_plugin::traits::scalar::ScalarPluginFn::signature(&Twice).clone(),
+                Arc::new(Twice),
+            )?;
+        }
+        let (mut trigger, _) = PredicateTrigger::new(Some(self.predicate));
+        trigger.counter = Arc::clone(&self.counter);
+        r.trigger(Arc::new(trigger))?;
+        Ok(())
+    }
+}
+
+/// `Uni::add_plugin` compiles a trigger's predicate at install: one calling an
+/// unknown function refuses the plugin (`PluginRefused`, reason
+/// `TriggerPredicate`), and nothing of it stays installed, so later commits
+/// are unaffected.
+#[tokio::test]
+async fn add_plugin_refuses_a_trigger_predicate_that_does_not_compile() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let baseline = db.plugin_registry().triggers().len();
+    let err = db
+        .add_plugin(TriggerPluginWithPredicate::new(
+            "tp.bad",
+            "nosuch.fn(event_kind) = 1",
+            false,
+        ))
+        .expect_err("a trigger predicate calling an unknown function must be refused");
+    match err {
+        UniError::PluginRefused {
+            plugin,
+            reason,
+            message,
+        } => {
+            assert_eq!(plugin, "tp.bad");
+            assert_eq!(reason, uni_db::PluginRefusal::TriggerPredicate);
+            assert!(
+                message.contains("Unknown function 'nosuch.fn'"),
+                "{message}"
+            );
+        }
+        other => panic!("expected PluginRefused, got {other:?}"),
+    }
+    assert!(db.plugin(&PluginId::new("tp.bad")).is_none());
+    assert_eq!(db.plugin_registry().triggers().len(), baseline);
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:_AuditMe {x: 1})").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A trigger predicate may call a scalar function its own plugin registers in
+/// the same install.
+#[tokio::test]
+async fn a_trigger_predicate_calls_its_plugins_own_scalar() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let plugin = TriggerPluginWithPredicate::new(
+        "tp.own",
+        "tp.own.twice(vid_or_eid) = vid_or_eid * 2 AND event_kind = 1",
+        true,
+    );
+    let counter = Arc::clone(&plugin.counter);
+    db.add_plugin(plugin)?;
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:_AuditMe {x: 1})").await?;
+    tx.commit().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (n:_AuditMe {x: 1}) SET n.x = 2").await?;
+    tx.commit().await?;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "the create (event_kind 1) fires; the update does not"
+    );
     Ok(())
 }

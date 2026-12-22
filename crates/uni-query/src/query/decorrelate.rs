@@ -587,7 +587,9 @@ fn analyze_subquery(query: &Query, form: SubqueryForm, outer: &Outer, column: &s
             // not change how many there are, unless it aggregates them.
             if let Some(r) = ret
                 && r.items.iter().any(|item| match item {
-                    ReturnItem::Expr { expr, .. } => expr.is_aggregate(),
+                    ReturnItem::Expr { expr, .. } => expr.is_aggregate(&|n| {
+                        crate::query::df_udfs_plugin::is_plugin_aggregate(None, n)
+                    }),
                     ReturnItem::All => false,
                 })
             {
@@ -610,7 +612,7 @@ fn analyze_subquery(query: &Query, form: SubqueryForm, outer: &Outer, column: &s
             let [ReturnItem::Expr { expr, .. }] = ret_items.as_slice() else {
                 return Analysis::Declined(Decline::new("decorrelate.collect_value"));
             };
-            if expr.is_aggregate() {
+            if expr.is_aggregate(&|n| crate::query::df_udfs_plugin::is_plugin_aggregate(None, n)) {
                 return Analysis::Declined(Decline::new("decorrelate.body_aggregate"));
             }
             let value = match body_value(expr, &matched.body_vars) {

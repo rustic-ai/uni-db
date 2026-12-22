@@ -324,14 +324,13 @@ impl ProcedurePlugin for DropDeclaredProcedure {
             // whole namespace plugin id — sibling declarations (e.g.
             // `mycorp.f2` when dropping `mycorp.f1`) share that id and must
             // survive. `remove_named_unique` is idempotent and scoped to the
-            // qname. Also clear uni-cypher's plugin-aggregate hint (idempotent
-            // for functions) so a dropped aggregate stops routing through
-            // aggregate translation.
+            // qname. A dropped aggregate stops routing through aggregate
+            // translation with it: the planner resolves aggregate-ness in
+            // the registry.
             let pid = PluginId::new(declared_plugin_id(&qname));
             if let Ok(qn) = QName::parse(&qname) {
                 self.registry.remove_named_unique(&pid, &qn);
             }
-            uni_cypher::unregister_plugin_aggregate(&qname);
             self.persistence
                 .delete(&qname)
                 .map_err(|e| FnError::new(0xB01, format!("dropDeclared persist: {e}")))?;
@@ -948,6 +947,17 @@ macro_rules! declare_kind_procedure {
                     // would fail on restart replay.
                     match self.trigger_synthesizer.as_ref() {
                         Some(synth) => {
+                            // Checked before anything is installed: a
+                            // predicate that does not compile against the
+                            // database's plugins is refused here, not at the
+                            // next commit or event.
+                            if let Err(reason) = synth.check(&record, &self.registry) {
+                                let _ = self.store.drop_declared(&qname);
+                                return Err(FnError::new(
+                                    0xB31,
+                                    format!("declared trigger `{qname}` refused: {reason}"),
+                                ));
+                            }
                             match crate::procedures::install_synthesized_trigger(
                                 &self.registry,
                                 &record,

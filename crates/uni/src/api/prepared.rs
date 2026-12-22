@@ -665,6 +665,7 @@ fn compile_locy_with_registry(
         },
         &|name: &str| plugins.locy_monotonicity(name),
         &|name: &str| plugins.locy_direction(name),
+        &|name: &str| plugins.is_plugin_aggregate(name),
     )
     .map_err(|e| UniError::Query {
         message: format!("LocyCompileError: {e}"),

@@ -177,6 +177,75 @@ pub fn resolve_plugin_in_scope<T>(
     resolve_plugin(current_session_plugin_registry(), instance, lookup)
 }
 
+/// The aggregate a call to `name` (as a query writes it) names in `registry`.
+///
+/// Every namespace split of the name as written, then of its lowercase form
+/// (Cypher function names are case-insensitive).
+fn aggregate_in(
+    registry: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<(
+    uni_plugin::QName,
+    std::sync::Arc<uni_plugin::registry::AggregateEntry>,
+)> {
+    let lower = name.to_lowercase();
+    uni_plugin::QName::candidate_splits(name)
+        .chain(uni_plugin::QName::candidate_splits(&lower))
+        .find_map(|q| registry.aggregate(&q).map(|e| (q, e)))
+}
+
+/// The plugin aggregate a call to `name` resolves to: the session registry in
+/// scope, then `instance` (else the instance registry in scope), as every
+/// plugin surface resolves ([`resolve_plugin`]).
+///
+/// Returns the aggregate's qualified name, its entry and the registry that
+/// holds it. The planner uses the same lookup to decide whether a call is an
+/// aggregate ([`is_plugin_aggregate`]) and to build it, so a call routes as an
+/// aggregate exactly when it resolves to one.
+#[must_use]
+pub fn find_plugin_aggregate(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> Option<(
+    uni_plugin::QName,
+    std::sync::Arc<uni_plugin::registry::AggregateEntry>,
+    std::sync::Arc<uni_plugin::PluginRegistry>,
+)> {
+    resolve_plugin_in_scope(instance, |r| {
+        aggregate_in(r, name).map(|(q, e)| (q, e, std::sync::Arc::clone(r)))
+    })
+}
+
+/// Whether a call to `name` resolves to a plugin aggregate in the registries
+/// in scope ([`find_plugin_aggregate`]).
+///
+/// This is the answer [`uni_cypher::ast::Expr::is_aggregate`] takes from its
+/// caller. It depends on the statement: a session's aggregate is one for that
+/// session's statements only, and a database's for that database's only.
+#[must_use]
+pub fn is_plugin_aggregate(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> bool {
+    find_plugin_aggregate(instance, name).is_some()
+}
+
+/// Run `f` with `instance` installed as the instance registry in scope when
+/// none is, so the free functions of planning that read the scope
+/// ([`is_plugin_aggregate`] with no explicit registry) see the database's
+/// registry even when the statement's entry point installed only a session
+/// registry or none.
+pub fn with_planning_instance<R>(
+    instance: &std::sync::Arc<uni_plugin::PluginRegistry>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if current_instance_plugin_registry().is_some() {
+        f()
+    } else {
+        INSTANCE_PLUGIN_REGISTRY.sync_scope(std::sync::Arc::clone(instance), f)
+    }
+}
+
 /// The built-in plugin namespaces a `uni.`-prefixed (or bare) procedure name
 /// is also looked up under, after its own namespace splits.
 const BUILTIN_PROCEDURE_NAMESPACES: [&str; 4] = ["uni", "builtin", "apoc-core", "custom"];
@@ -318,6 +387,14 @@ impl PluginContext {
         lookup: impl FnMut(&std::sync::Arc<uni_plugin::PluginRegistry>) -> Option<T>,
     ) -> Option<T> {
         resolve_plugin(self.session.clone(), self.instance.clone(), lookup)
+    }
+
+    /// Whether a call to `name` is a plugin aggregate in this context, for
+    /// compile-time checks that classify Cypher expressions
+    /// ([`uni_cypher::ast::Expr::is_aggregate`]).
+    #[must_use]
+    pub fn is_plugin_aggregate(&self, name: &str) -> bool {
+        self.resolve(|r| aggregate_in(r, name)).is_some()
     }
 
     /// Whether the Locy aggregate `name` is monotone, for the compiler's

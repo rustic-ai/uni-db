@@ -359,7 +359,8 @@ fn aggregate_return(
 /// An aggregate function call itself. (`Expr::is_aggregate` answers "contains
 /// an aggregate" for most nodes, but only the call's own name for a function.)
 fn is_aggregate_call(expr: &Expr) -> bool {
-    matches!(expr, Expr::FunctionCall { .. }) && expr.is_aggregate()
+    matches!(expr, Expr::FunctionCall { .. })
+        && expr.is_aggregate(&|n| crate::query::df_udfs_plugin::is_plugin_aggregate(None, n))
 }
 
 fn contains_aggregate(expr: &Expr) -> bool {

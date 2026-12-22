@@ -53,6 +53,20 @@ pub fn default_monotonicity_oracle(name: &str) -> Option<bool> {
 /// recognise, which rejects `REQUIRE`.
 pub type DirectionOracle<'a> = &'a (dyn Fn(&str) -> FoldDirection + 'a);
 
+/// Decides whether a Cypher function call names a plugin aggregate.
+///
+/// Built-in aggregates (`count`, `sum`, ...) are recognised without it
+/// ([`uni_cypher::ast::is_builtin_aggregate_name`]); a host resolves the name
+/// in the plugin registries the program runs with.
+pub type AggregateOracle<'a> = &'a (dyn Fn(&str) -> bool + 'a);
+
+/// Default aggregate oracle for callers without a `PluginRegistry`: no plugin
+/// aggregate exists, so it answers `false` for every name.
+#[must_use]
+pub fn default_aggregate_oracle(_name: &str) -> bool {
+    false
+}
+
 /// Default direction oracle for callers without a `PluginRegistry`.
 ///
 /// Covers exactly the names [`default_monotonicity_oracle`] accepts, since a
@@ -108,7 +122,8 @@ fn is_declared_lattice_fold(name: &str) -> bool {
 /// `is_monotonic` resolves aggregate function names to a tri-state
 /// monotonicity verdict used for the recursive-stratum check (see
 /// [`MonotonicityOracle`]); `direction_of` resolves them to the direction a
-/// recursive `REQUIRE` bound is checked against (see [`DirectionOracle`]).
+/// recursive `REQUIRE` bound is checked against (see [`DirectionOracle`]);
+/// `is_aggregate` names the plugin aggregates (see [`AggregateOracle`]).
 pub fn check(
     rule_groups: &HashMap<String, Vec<&RuleDefinition>>,
     strat: &StratificationResult,
@@ -116,6 +131,7 @@ pub fn check(
     module_ctx: &super::modules::ModuleContext,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<(HashMap<String, CompiledRule>, Vec<CompilerWarning>), LocyCompileError> {
     let mut compiled_rules = HashMap::new();
     let mut warnings = Vec::new();
@@ -271,7 +287,7 @@ pub fn check(
                 });
             }
             check_fold_yield_is_grouped(rule_name, def)?;
-            check_no_aggregate_outside_fold(rule_name, def)?;
+            check_no_aggregate_outside_fold(rule_name, def, is_aggregate)?;
 
             // Phase B Slice 3 + A4 follow-up: extract model invocations
             // from YIELD items, ALONG bindings, and FOLD aggregate
@@ -1331,24 +1347,28 @@ fn check_fold_yield_is_grouped(
 fn check_no_aggregate_outside_fold(
     rule_name: &str,
     def: &RuleDefinition,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<(), LocyCompileError> {
     // `Expr::is_aggregate` stops at a non-aggregate call, so `abs(count(e))`
     // is looked into here.
-    fn contains_aggregate(expr: &Expr) -> bool {
-        let mut found = expr.is_aggregate();
-        expr.for_each_child(&mut |child| found = found || contains_aggregate(child));
+    fn contains_aggregate(expr: &Expr, is_aggregate: AggregateOracle<'_>) -> bool {
+        let mut found = expr.is_aggregate(is_aggregate);
+        expr.for_each_child(&mut |child| found = found || contains_aggregate(child, is_aggregate));
         found
     }
-    fn locy_expr_is_aggregate(expr: &LocyExpr) -> bool {
-        match expr {
-            LocyExpr::PrevRef(_) => false,
-            LocyExpr::Cypher(e) => contains_aggregate(e),
-            LocyExpr::BinaryOp { left, right, .. } => {
-                locy_expr_is_aggregate(left) || locy_expr_is_aggregate(right)
+    let locy_expr_is_aggregate = |expr: &LocyExpr| -> bool {
+        fn walk(expr: &LocyExpr, is_aggregate: AggregateOracle<'_>) -> bool {
+            match expr {
+                LocyExpr::PrevRef(_) => false,
+                LocyExpr::Cypher(e) => contains_aggregate(e, is_aggregate),
+                LocyExpr::BinaryOp { left, right, .. } => {
+                    walk(left, is_aggregate) || walk(right, is_aggregate)
+                }
+                LocyExpr::UnaryOp(_, inner) => walk(inner, is_aggregate),
             }
-            LocyExpr::UnaryOp(_, inner) => locy_expr_is_aggregate(inner),
         }
-    }
+        walk(expr, is_aggregate)
+    };
     let refuse = |position: String| LocyCompileError::AggregateOutsideFold {
         rule: rule_name.to_string(),
         position,
@@ -1359,7 +1379,7 @@ fn check_no_aggregate_outside_fold(
             .items
             .iter()
             .zip(names)
-            .find(|(item, _)| contains_aggregate(&item.expr))
+            .find(|(item, _)| contains_aggregate(&item.expr, is_aggregate))
         {
             return Err(refuse(format!("YIELD column '{column}'")));
         }

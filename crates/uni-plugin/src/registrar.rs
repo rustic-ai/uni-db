@@ -56,13 +56,10 @@ pub struct PluginRegistrar<'a> {
     effective_caps: &'a CapabilitySet,
     registry: &'a PluginRegistry,
     pending: Vec<Box<dyn DynPendingRegistration>>,
-    /// QNames of aggregate functions staged via [`Self::aggregate_fn`]. The
-    /// pending registrations are type-erased, so we record aggregate qnames
-    /// separately to let the host loader publish each one's Cypher
-    /// routing hint (`uni_cypher::register_plugin_aggregate`) after a
-    /// successful commit — without this, the Cypher planner classifies
-    /// `RETURN myAgg(x)` as a scalar UDF and fails to resolve it.
-    aggregate_qnames: Vec<QName>,
+    /// Triggers staged via [`Self::trigger`]. The pending registrations are
+    /// type-erased, so they are kept here too, for the host to compile each
+    /// one's predicate before the commit ([`Self::staged_triggers`]).
+    triggers: Vec<Arc<dyn TriggerPlugin>>,
     /// What the staged registrations are, for [`Self::check_manifest`].
     staged: StagedSummary,
 }
@@ -114,19 +111,20 @@ impl<'a> PluginRegistrar<'a> {
             effective_caps,
             registry,
             pending: Vec::new(),
-            aggregate_qnames: Vec::new(),
+            triggers: Vec::new(),
             staged: StagedSummary::default(),
         }
     }
 
-    /// QNames of aggregate functions staged on this registrar (in registration
-    /// order). The host loader uses these, after a successful
-    /// [`Self::commit_to_registry`], to publish each aggregate's Cypher
-    /// routing hint so `RETURN myAgg(x)` is planned as an aggregate rather
-    /// than a scalar UDF. Empty until [`Self::aggregate_fn`] is called.
+    /// The triggers staged on this registrar, in registration order.
+    ///
+    /// The host compiles each one's `predicate_source` before
+    /// [`Self::commit_to_registry`], so a predicate that does not compile (an
+    /// unknown function, a syntax error) refuses the registration instead of
+    /// failing later commits. Empty until [`Self::trigger`] is called.
     #[must_use]
-    pub fn staged_aggregate_qnames(&self) -> &[QName] {
-        &self.aggregate_qnames
+    pub fn staged_triggers(&self) -> &[Arc<dyn TriggerPlugin>] {
+        &self.triggers
     }
 
     /// Returns the plugin id being registered.
@@ -206,7 +204,6 @@ impl<'a> PluginRegistrar<'a> {
         self.staged
             .aggregate_fns
             .push((SmolStr::new(qname.local()), sig.volatility));
-        self.aggregate_qnames.push(qname.clone());
         self.pending
             .push(Box::new(NamedUniqueReg::<AggregateSurface> {
                 q: qname,
@@ -591,6 +588,7 @@ impl<'a> PluginRegistrar<'a> {
     pub fn trigger(&mut self, t: Arc<dyn TriggerPlugin>) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Trigger)?;
         self.staged.triggers = true;
+        self.triggers.push(Arc::clone(&t));
         self.pending
             .push(Box::new(AppendReg::<TriggerSurface> { provider: t }));
         Ok(self)

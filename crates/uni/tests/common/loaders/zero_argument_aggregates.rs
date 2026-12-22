@@ -253,10 +253,6 @@ mod native {
             Arc::new(BatchOnly { sig: signature() }),
         )?;
         r.commit_to_registry()?;
-        // What every install path does after a commit: route the names through
-        // aggregate translation.
-        uni_cypher::register_plugin_aggregate("t.na.cnt");
-        uni_cypher::register_plugin_aggregate("t.na.old");
         Ok(db)
     }
 

@@ -864,6 +864,7 @@ impl Session {
         let plugins = self.plugin_context();
         let oracle = |name: &str| plugins.locy_monotonicity(name);
         let direction = |name: &str| plugins.locy_direction(name);
+        let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
         uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
@@ -871,6 +872,7 @@ impl Session {
             config,
             &oracle,
             &direction,
+            &aggregate,
         )
         .map_err(|e| UniError::Query {
             message: format!("LocyCompileError: {e}"),

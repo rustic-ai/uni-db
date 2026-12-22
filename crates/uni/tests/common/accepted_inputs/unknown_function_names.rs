@@ -26,6 +26,12 @@ async fn an_unknown_function_is_named_as_unknown() -> Result<()> {
         ("RETURN nosuchfn() AS v", "nosuchfn"),
         ("RETURN nosuchfn(1, 2) AS v", "nosuchfn"),
         ("UNWIND [1, 2] AS x RETURN x, foo.bar(x) AS v", "foo.bar"),
+        // An argument that is itself a custom expression (compiled by the
+        // physical expression compiler, not the logical translator).
+        (
+            "WITH [1, 2] AS xs RETURN foo.bar(head([x IN xs | x])) AS v",
+            "foo.bar",
+        ),
     ] {
         let err = session
             .query(cypher)

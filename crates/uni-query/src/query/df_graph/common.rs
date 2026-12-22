@@ -2524,13 +2524,16 @@ pub(crate) fn is_simple_evaluable(expr: &Expr) -> bool {
 /// - Literal lists
 /// - Literal maps ({key: value, ...})
 /// - Unary (`-x`, `NOT x`) and binary operators over any of these
-/// - Built-in scalar functions of any of these
+/// - Built-in scalar functions of any of these, and the functions `functions`
+///   resolves (the statement's plugin scalars and custom functions, as the
+///   row evaluator resolves them); any other function is refused as unknown
 ///
 /// [`is_simple_evaluable`] says which expressions need no `outer_values`.
 pub(crate) fn evaluate_simple_expr(
     expr: &Expr,
     params: &HashMap<String, Value>,
     outer_values: &HashMap<String, Value>,
+    functions: &uni_query_functions::expr_eval::ScalarFallback<'_>,
 ) -> DFResult<Value> {
     match expr {
         Expr::Literal(lit) => Ok(lit.to_value()),
@@ -2557,7 +2560,7 @@ pub(crate) fn evaluate_simple_expr(
         Expr::List(items) => {
             let values: Vec<Value> = items
                 .iter()
-                .map(|item| evaluate_simple_expr(item, params, outer_values))
+                .map(|item| evaluate_simple_expr(item, params, outer_values, functions))
                 .collect::<DFResult<_>>()?;
             Ok(Value::List(values))
         }
@@ -2566,20 +2569,21 @@ pub(crate) fn evaluate_simple_expr(
             let map: HashMap<String, Value> = entries
                 .iter()
                 .map(|(k, v)| {
-                    evaluate_simple_expr(v, params, outer_values).map(|val| (k.clone(), val))
+                    evaluate_simple_expr(v, params, outer_values, functions)
+                        .map(|val| (k.clone(), val))
                 })
                 .collect::<DFResult<_>>()?;
             Ok(Value::Map(map))
         }
 
         Expr::UnaryOp { op, expr: inner } => {
-            let value = evaluate_simple_expr(inner, params, outer_values)?;
+            let value = evaluate_simple_expr(inner, params, outer_values, functions)?;
             eval_simple_unary(op, value)
         }
 
         Expr::BinaryOp { left, op, right } => {
-            let l = evaluate_simple_expr(left, params, outer_values)?;
-            let r = evaluate_simple_expr(right, params, outer_values)?;
+            let l = evaluate_simple_expr(left, params, outer_values, functions)?;
+            let r = evaluate_simple_expr(right, params, outer_values, functions)?;
             uni_query_functions::expr_eval::eval_binary_op(&l, op, &r)
                 .map_err(crate::typed_error::df_error)
         }
@@ -2589,13 +2593,21 @@ pub(crate) fn evaluate_simple_expr(
             args,
             distinct: false,
             window_spec: None,
-        } if uni_query_functions::expr_eval::is_scalar_function(name) => {
+        } => {
             let values = args
                 .iter()
-                .map(|arg| evaluate_simple_expr(arg, params, outer_values))
+                .map(|arg| evaluate_simple_expr(arg, params, outer_values, functions))
                 .collect::<DFResult<Vec<_>>>()?;
-            uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
-                .map_err(crate::typed_error::df_error)
+            let result = if uni_query_functions::expr_eval::is_scalar_function(name) {
+                uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
+            } else {
+                functions(name, &values).unwrap_or_else(|| {
+                    Err(anyhow::Error::new(crate::query::df_expr::unknown_function(
+                        name,
+                    )))
+                })
+            };
+            result.map_err(crate::typed_error::df_error)
         }
 
         _ => Err(datafusion::error::DataFusionError::Execution(format!(

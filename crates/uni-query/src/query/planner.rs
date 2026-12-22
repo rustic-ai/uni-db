@@ -869,7 +869,16 @@ fn is_aggregate_function_name(name: &str) -> bool {
             | "btic_max"
             | "btic_span_agg"
             | "btic_count_at"
-    ) || uni_cypher::is_known_plugin_aggregate(name)
+    ) || is_plugin_aggregate(name)
+}
+
+/// Whether a call to `name` is a plugin aggregate for the statement being
+/// planned: resolved in the session registry in scope, then the instance
+/// registry (installed for planning by
+/// [`crate::query::df_udfs_plugin::with_planning_instance`] when the
+/// entry point did not).
+fn is_plugin_aggregate(name: &str) -> bool {
+    crate::query::df_udfs_plugin::is_plugin_aggregate(None, name)
 }
 
 /// Returns true if the expression is a window function (FunctionCall with window_spec).
@@ -1024,12 +1033,12 @@ fn is_window_function(expr: &Expr) -> bool {
     )
 }
 
-/// Returns true when `expr` reports `is_aggregate()` but is NOT itself a bare
+/// Returns true when `expr` reports `is_aggregate(..)` but is NOT itself a bare
 /// aggregate FunctionCall (or CountSubquery/CollectSubquery). In other words,
 /// the aggregate lives *inside* a wrapper expression (e.g. a ListComprehension,
 /// size() call, BinaryOp, etc.).
 fn is_compound_aggregate(expr: &Expr) -> bool {
-    if !expr.is_aggregate() {
+    if !expr.is_aggregate(&is_plugin_aggregate) {
         return false;
     }
     match expr {
@@ -4021,6 +4030,17 @@ impl QueryPlanner {
         query: Query,
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_with_typed_scope_in_scope(query, vars)
+        })
+    }
+
+    /// The body of [`Self::plan_with_typed_scope`], run with the instance registry in scope.
+    fn plan_with_typed_scope_in_scope(
+        &self,
+        query: Query,
+        vars: Vec<VariableInfo>,
+    ) -> Result<LogicalPlan> {
         Ok(resolve_traversal_endpoints(
             self.plan_with_scope_unresolved(query, vars)?,
         ))
@@ -4198,13 +4218,16 @@ impl QueryPlanner {
                                     aggregates.push(inner);
                                 }
                             }
-                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(expr)
+                        {
                             // Bare aggregate — push directly
                             has_agg = true;
                             aggregates.push(expr.clone());
                             projected_aggregate_reprs.insert(expr.to_string_repr());
                         } else if !is_window_function(expr)
-                            && (expr.is_aggregate() || contains_aggregate_recursive(expr))
+                            && (expr.is_aggregate(&is_plugin_aggregate)
+                                || contains_aggregate_recursive(expr))
                         {
                             // Compound aggregate or expression containing aggregates —
                             // extract the inner bare aggregates for the Aggregate node
@@ -4373,10 +4396,13 @@ impl QueryPlanner {
                         // In aggregate contexts, aliases must resolve to the
                         // post-aggregate output columns, not raw aggregate calls.
                         let rewritten = if has_agg && !has_window_exprs {
-                            if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                            if expr.is_aggregate(&is_plugin_aggregate)
+                                && !is_compound_aggregate(expr)
+                            {
                                 Expr::Variable(aggregate_column_name(expr))
                             } else if is_compound_aggregate(expr)
-                                || (!expr.is_aggregate() && contains_aggregate_recursive(expr))
+                                || (!expr.is_aggregate(&is_plugin_aggregate)
+                                    && contains_aggregate_recursive(expr))
                             {
                                 replace_aggregates_with_columns(expr)
                             } else {
@@ -4511,14 +4537,17 @@ impl QueryPlanner {
                     .into_iter()
                     .map(|(expr, alias)| {
                         // Check if this expression is an aggregate function
-                        if expr.is_aggregate() && !is_compound_aggregate(&expr) && !has_window_exprs
+                        if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(&expr)
+                            && !has_window_exprs
                         {
                             // Bare aggregate — replace with column reference
                             let col_name = aggregate_column_name(&expr);
                             (Expr::Variable(col_name), alias)
                         } else if !has_window_exprs
                             && (is_compound_aggregate(&expr)
-                                || (!expr.is_aggregate() && contains_aggregate_recursive(&expr)))
+                                || (!expr.is_aggregate(&is_plugin_aggregate)
+                                    && contains_aggregate_recursive(&expr)))
                         {
                             // Compound aggregate — replace inner aggregates with
                             // column references, keep outer expression for Project
@@ -6622,6 +6651,19 @@ impl QueryPlanner {
         vars_in_scope: &mut Vec<VariableInfo>,
         where_anchored: &HashMap<String, String>,
     ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_pattern_scoped_in_scope(pattern, initial_vars, vars_in_scope, where_anchored)
+        })
+    }
+
+    /// The body of [`Self::plan_pattern_scoped`], run with the instance registry in scope.
+    fn plan_pattern_scoped_in_scope(
+        &self,
+        pattern: &Pattern,
+        initial_vars: &[VariableInfo],
+        vars_in_scope: &mut Vec<VariableInfo>,
+        where_anchored: &HashMap<String, String>,
+    ) -> Result<LogicalPlan> {
         vars_in_scope.clear();
         vars_in_scope.extend_from_slice(initial_vars);
         let vars_before_pattern = vars_in_scope.len();
@@ -6655,6 +6697,28 @@ impl QueryPlanner {
     /// When `anchor` is not a plain node element of a path of `pattern`, or
     /// when planning the pattern fails.
     pub(crate) fn plan_pattern_from_anchor(
+        &self,
+        pattern: &Pattern,
+        anchor: &str,
+        source: LogicalPlan,
+        vid_column: &str,
+        vars_in_scope: &mut Vec<VariableInfo>,
+        where_anchored: &HashMap<String, String>,
+    ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_pattern_from_anchor_in_scope(
+                pattern,
+                anchor,
+                source,
+                vid_column,
+                vars_in_scope,
+                where_anchored,
+            )
+        })
+    }
+
+    /// The body of [`Self::plan_pattern_from_anchor`], run with the instance registry in scope.
+    fn plan_pattern_from_anchor_in_scope(
         &self,
         pattern: &Pattern,
         anchor: &str,
@@ -9270,6 +9334,19 @@ impl QueryPlanner {
         vars_in_scope: &[VariableInfo],
         scope: WhereScope,
     ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_where_clause_in_scope(predicate, plan, vars_in_scope, scope)
+        })
+    }
+
+    /// The body of [`Self::plan_where_clause`], run with the instance registry in scope.
+    fn plan_where_clause_in_scope(
+        &self,
+        predicate: &Expr,
+        plan: LogicalPlan,
+        vars_in_scope: &[VariableInfo],
+        scope: WhereScope,
+    ) -> Result<LogicalPlan> {
         // Validate no aggregation functions in WHERE clause
         validate_no_aggregation_in_where(predicate)?;
 
@@ -10256,13 +10333,16 @@ impl QueryPlanner {
                                     aggregates.push(inner);
                                 }
                             }
-                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(expr)
+                        {
                             // Bare aggregate — push directly
                             has_agg = true;
                             aggregates.push(expr.clone());
                             projected_aggregate_reprs.insert(expr.to_string_repr());
                         } else if !is_window_function(expr)
-                            && (expr.is_aggregate() || contains_aggregate_recursive(expr))
+                            && (expr.is_aggregate(&is_plugin_aggregate)
+                                || contains_aggregate_recursive(expr))
                         {
                             // Compound aggregate or expression containing aggregates
                             has_agg = true;
@@ -10404,11 +10484,14 @@ impl QueryPlanner {
                 .map(|(expr, alias)| {
                     if contains_window_function(expr) {
                         (windows.replace(expr), alias.clone())
-                    } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                    } else if expr.is_aggregate(&is_plugin_aggregate)
+                        && !is_compound_aggregate(expr)
+                    {
                         // Bare aggregate — reference by column name
                         (Expr::Variable(aggregate_column_name(expr)), alias.clone())
                     } else if is_compound_aggregate(expr)
-                        || (!expr.is_aggregate() && contains_aggregate_recursive(expr))
+                        || (!expr.is_aggregate(&is_plugin_aggregate)
+                            && contains_aggregate_recursive(expr))
                     {
                         // Compound aggregate — replace inner aggregates with
                         // column references, keep outer expression
@@ -10517,7 +10600,9 @@ impl QueryPlanner {
                 .flat_map(|(expr, alias)| {
                     let output_col = if let Some(a) = alias {
                         a.clone()
-                    } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                    } else if expr.is_aggregate(&is_plugin_aggregate)
+                        && !is_compound_aggregate(expr)
+                    {
                         aggregate_column_name(expr)
                     } else {
                         expr.to_string_repr()
@@ -10569,7 +10654,9 @@ impl QueryPlanner {
                     .map(|(expr, alias)| {
                         if let Some(a) = alias {
                             a.clone()
-                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(expr)
+                        {
                             aggregate_column_name(expr)
                         } else {
                             expr.to_string_repr()
@@ -15660,7 +15747,7 @@ fn lift_per_row_endpoints(expr: Expr, endpoints: &HashMap<String, TraversalEndpo
     let Some(rel) = first_per_row_rel(&expr, endpoints) else {
         return expr;
     };
-    if expr.is_aggregate() {
+    if expr.is_aggregate(&is_plugin_aggregate) {
         return expr.map_children(&mut |child| lift_per_row_endpoints(child, endpoints));
     }
     let Some(TraversalEndpoints::PerRow {

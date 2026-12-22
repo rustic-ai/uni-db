@@ -112,34 +112,52 @@ pub(crate) fn with_loading_registrar<T>(
     let outcome = f(&mut r)?;
     let plugin_id = r.plugin_id().clone();
     before_commit(&plugin_id)?;
-    let staged_aggregates = staged_aggregate_names(&r);
+    let triggers = r.staged_triggers().to_vec();
     r.commit_to_registry().map_err(plugin_err_to_uni)?;
-    publish_aggregate_hints(staged_aggregates);
+    if let Err(e) = check_committed_triggers(&plugin_id, &triggers, registry) {
+        registry.remove_plugin(&plugin_id);
+        return Err(e);
+    }
     Ok((outcome, plugin_id))
 }
 
-/// The aggregate qnames a registrar staged, as dotted names, snapshotted
-/// before the commit consumes the registrar so their Cypher routing hints
-/// can be published once the commit succeeds.
-fn staged_aggregate_names(r: &uni_plugin::PluginRegistrar<'_>) -> Vec<String> {
-    r.staged_aggregate_qnames()
-        .iter()
-        .map(|q| format!("{}.{}", q.namespace(), q.local()))
-        .collect()
-}
-
-/// Publish each committed aggregate to the Cypher planner's plugin-aggregate
-/// hint set, so `RETURN ns.myAgg(x)` (and `GROUP BY`) routes through
-/// aggregate translation instead of scalar-UDF resolution.
+/// Compile the predicate of every trigger in `triggers` (those a registrar
+/// staged for `plugin`, now committed) against `registry`, as the commit
+/// path's trigger router will.
 ///
 /// Every install path (the dynamic loaders and native `add_plugin` /
-/// `reload`) passes through here, so none of them depends on `uni-cypher`
-/// itself. Mirrors the declared-aggregate path in `uni-plugin-custom`
-/// (`declareAggregate`). Idempotent: the hint set is a deduplicating set.
-fn publish_aggregate_hints(dotted: Vec<String>) {
-    for name in dotted {
-        uni_cypher::register_plugin_aggregate(name);
+/// `reload`) calls this right after its commit and takes the plugin back out
+/// when it fails, so a trigger whose predicate does not compile (a syntax
+/// error, a reference outside the event row, a call to a function nothing
+/// registers) refuses the install with `PluginRefused`
+/// ([`PluginRefusal::TriggerPredicate`]) instead of failing every later commit
+/// with `TriggerRejected`, or, for an unknown function, failing only when an
+/// event reaches it. It runs after the commit so a predicate may call a scalar
+/// function the same plugin registers.
+fn check_committed_triggers(
+    plugin: &uni_plugin::PluginId,
+    triggers: &[Arc<dyn uni_plugin::traits::trigger::TriggerPlugin>],
+    registry: &uni_plugin::PluginRegistry,
+) -> Result<()> {
+    for trigger in triggers {
+        let subscription = trigger.subscription();
+        let Some(source) = subscription.predicate_source.as_deref() else {
+            continue;
+        };
+        uni_plugin_host::triggers::check_predicate(source, registry).map_err(|reason| {
+            let trigger = subscription.docs.lines().next().unwrap_or_default();
+            UniError::PluginRefused {
+                plugin: plugin.to_string(),
+                reason: PluginRefusal::TriggerPredicate,
+                message: format!(
+                    "plugin `{plugin}` was not installed: its trigger `{trigger}` has a \
+                     predicate_source `{source}` that does not compile: {reason}. Fix the \
+                     predicate, or register the function it calls first"
+                ),
+            }
+        })?;
     }
+    Ok(())
 }
 
 /// The mode the procedure `name` is registered with in `registry`, or `None`
@@ -549,7 +567,6 @@ impl uni_plugin::Plugin for GuestPlugin {
 /// A reload's new plugin, staged and initialized but not yet committed.
 struct StagedReload<'r> {
     registrar: uni_plugin::PluginRegistrar<'r>,
-    aggregates: Vec<String>,
 }
 
 impl crate::api::UniInner {
@@ -781,12 +798,18 @@ impl Uni {
                 )
             })?;
         lifecycle.set(LifecycleState::Initialized);
-        let aggregates = staged_aggregate_names(&r);
+        let triggers = r.staged_triggers().to_vec();
         if let Err(e) = r.commit_to_registry() {
             shutdown_contained(plugin.as_ref());
             return Err(plugin_err_to_uni(e));
         }
-        publish_aggregate_hints(aggregates);
+        if let Err(e) =
+            check_committed_triggers(&manifest.id, &triggers, &self.inner.plugin_registry)
+        {
+            self.inner.plugin_registry.remove_plugin(&manifest.id);
+            shutdown_contained(plugin.as_ref());
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -978,14 +1001,7 @@ impl Uni {
         // Step 5: evict the old footprint and commit the new one. Every
         // failure from here restores the old plugin's registrations.
         self.inner.plugin_registry.remove_plugin(&plugin_id);
-        if let (
-            Some(new),
-            Some(StagedReload {
-                registrar,
-                aggregates,
-            }),
-        ) = (new_plugin.as_ref(), staged)
-        {
+        if let (Some(new), Some(StagedReload { registrar })) = (new_plugin.as_ref(), staged) {
             let restore = |new_committed: bool| {
                 if new_committed {
                     self.inner.plugin_registry.remove_plugin(&plugin_id);
@@ -1000,9 +1016,16 @@ impl Uni {
                 }
                 old_lifecycle.set(LifecycleState::Active);
             };
+            let triggers = registrar.staged_triggers().to_vec();
             if let Err(e) = registrar.commit_to_registry() {
                 restore(false);
                 return Err(plugin_err_to_uni(e));
+            }
+            if let Err(e) =
+                check_committed_triggers(&plugin_id, &triggers, &self.inner.plugin_registry)
+            {
+                restore(true);
+                return Err(e);
             }
             // Step 6: per-kind compat checks on the now-committed new
             // registry.
@@ -1014,7 +1037,6 @@ impl Uni {
                     message: format!("reload compat-check rejected: {e}"),
                 });
             }
-            publish_aggregate_hints(aggregates);
         }
 
         // Step 7: replace (or remove) the host's `plugins` map entry
@@ -1139,11 +1161,7 @@ impl Uni {
                     format!("init() of the new instance failed; the old one stays installed: {e}"),
                 )
             })?;
-        let aggregates = staged_aggregate_names(&r);
-        Ok(StagedReload {
-            registrar: r,
-            aggregates,
-        })
+        Ok(StagedReload { registrar: r })
     }
 
     /// Re-run the registrar dance for the given plugin object.

@@ -19,7 +19,8 @@ use crate::types::{CompiledAssume, CompiledCommand, CompiledProgram, Stratum};
 use errors::LocyCompileError;
 pub(crate) use scope::free_variables;
 pub use typecheck::{
-    DirectionOracle, MonotonicityOracle, default_direction_oracle, default_monotonicity_oracle,
+    AggregateOracle, DirectionOracle, MonotonicityOracle, default_aggregate_oracle,
+    default_direction_oracle, default_monotonicity_oracle,
 };
 
 /// Validate and stratify a parsed Locy program into a `CompiledProgram`.
@@ -49,6 +50,7 @@ pub fn compile_with_external_rules(
         false,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -69,6 +71,7 @@ pub fn compile_with_external_rules_and_config(
         config.neural_predicates_preview,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -88,6 +91,7 @@ pub fn compile_with_modules(
         false,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -105,6 +109,7 @@ pub fn compile_with_config(
         config.neural_predicates_preview,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -139,6 +144,7 @@ pub fn compile_with_oracle_and_config(
         config.neural_predicates_preview,
         is_monotonic,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -155,6 +161,7 @@ pub fn compile_with_oracle(
         false,
         is_monotonic,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -163,9 +170,11 @@ pub fn compile_with_oracle(
 ///
 /// The entry hosts holding a `PluginRegistry` use: `is_monotonic` decides which
 /// aggregates a recursive stratum may FOLD, and `direction_of` decides which
-/// way a `REQUIRE` bound over such a fold may point. Both should resolve names
-/// through the same registry, or a registered aggregate could pass one check
-/// and fail the other.
+/// way a `REQUIRE` bound over such a fold may point. `is_aggregate` decides
+/// which Cypher function calls in a YIELD item or an ALONG binding are plugin
+/// aggregates (refused outside FOLD, as built-in aggregates are). All three
+/// should resolve names through the same registries the program runs with, or
+/// a registered aggregate could pass one check and fail another.
 pub fn compile_with_oracles_and_config(
     program: &LocyProgram,
     available_modules: &HashMap<String, Vec<String>>,
@@ -173,6 +182,7 @@ pub fn compile_with_oracles_and_config(
     config: &LocyConfig,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
     compile_with_context(
         program,
@@ -181,6 +191,7 @@ pub fn compile_with_oracles_and_config(
         config.neural_predicates_preview,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )
 }
 
@@ -192,6 +203,7 @@ fn compile_with_context(
     neural_predicates_preview: bool,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
     compile_with_inherited_models(
         program,
@@ -201,6 +213,7 @@ fn compile_with_context(
         neural_predicates_preview,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )
 }
 
@@ -239,6 +252,10 @@ fn merged_model_catalog(
 
 /// [`compile_with_context`] for a program that also sees `inherited` models
 /// (an `ASSUME` body sees the enclosing program's).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compile_with_context's arguments (modules, external rules, preview gate and the caller's monotonicity, direction and aggregate oracles) plus the inherited model catalog; grouping into a struct would just move the argument list."
+)]
 fn compile_with_inherited_models(
     program: &LocyProgram,
     inherited_models: &HashMap<String, crate::types::CompiledModel>,
@@ -247,6 +264,7 @@ fn compile_with_inherited_models(
     neural_predicates_preview: bool,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
     let (model_catalog, mut model_warnings) =
         merged_model_catalog(program, inherited_models, neural_predicates_preview)?;
@@ -269,6 +287,7 @@ fn compile_with_inherited_models(
             &mut extra_warnings,
             is_monotonic,
             direction_of,
+            is_aggregate,
         )?;
         model_warnings.extend(extra_warnings);
         return Ok(CompiledProgram {
@@ -295,6 +314,7 @@ fn compile_with_inherited_models(
         &module_ctx,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )?;
     // Carry model-compilation warnings (e.g. G1-lite UncalibratedLLMLogprobs)
     // into the final program. Append after typecheck so source order is
@@ -340,6 +360,7 @@ fn compile_with_inherited_models(
         &mut extra_command_warnings,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )?;
     warnings.extend(extra_command_warnings);
 
@@ -479,6 +500,7 @@ fn extract_commands(
     // silently re-defaulting at the boundary.
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<Vec<CompiledCommand>, LocyCompileError> {
     let validate_rule = |raw_name: &str| -> Result<(), LocyCompileError> {
         let resolved = modules::resolve_rule_name(module_ctx, raw_name);
@@ -610,6 +632,7 @@ fn extract_commands(
                     &mut body_extra_warnings,
                     is_monotonic,
                     direction_of,
+                    is_aggregate,
                 )?;
                 extra_warnings.extend(body_extra_warnings);
 
@@ -631,6 +654,7 @@ fn extract_commands(
                         // The direction oracle is inherited for the same reason.
                         is_monotonic,
                         direction_of,
+                        is_aggregate,
                     )?
                 } else {
                     // The body's own model declarations still report their

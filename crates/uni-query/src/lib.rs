@@ -51,8 +51,9 @@ pub use query::df_udfs_plugin::{
     scoped_with_session_plugin_registry,
 };
 pub use query::df_udfs_plugin::{
-    INSTANCE_PLUGIN_REGISTRY, PluginContext, current_instance_plugin_registry, resolve_plugin,
-    resolve_plugin_in_scope, scoped_with_locy_context, user_algorithm_in, user_procedure_in,
+    INSTANCE_PLUGIN_REGISTRY, PluginContext, current_instance_plugin_registry,
+    find_plugin_aggregate, is_plugin_aggregate, resolve_plugin, resolve_plugin_in_scope,
+    scoped_with_locy_context, user_algorithm_in, user_procedure_in,
 };
 pub use query::planner::{
     CostEstimates, CountExpr, ExplainOutput, ForkIndexLookup, FusionKind, IndexUsage, LogicalPlan,

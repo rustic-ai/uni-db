@@ -6147,7 +6147,8 @@ fn is_constant_default(expr: &Expr) -> bool {
             !args.is_empty()
                 && !*distinct
                 && window_spec.is_none()
-                && !expr.is_aggregate()
+                && !expr
+                    .is_aggregate(&|n| crate::query::df_udfs_plugin::is_plugin_aggregate(None, n))
                 && !matches!(
                     lower.as_str(),
                     "rand" | "randomuuid" | "timestamp" | "id" | "elementid" | "labels" | "type"

@@ -549,10 +549,35 @@ impl ExecutionPlan for GraphProcedureCallExec {
     ) -> DFResult<SendableRecordBatchStream> {
         let meter = OperatorMeter::new(&self.metrics, partition);
 
-        // Evaluate arguments upfront (outer_values provides MATCH-bound variables)
+        // Evaluate arguments upfront (outer_values provides MATCH-bound
+        // variables). A function call resolves as in the row evaluator: a
+        // built-in, then a plugin scalar (the session registry in scope, then
+        // the instance registry), then a custom function.
+        let instance = self.graph_ctx.plugin_registry().cloned();
+        let custom = self
+            .graph_ctx
+            .parent_executor()
+            .and_then(|e| e.custom_function_registry.clone());
+        let functions = |name: &str, args: &[Value]| {
+            crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), name)
+                .map(|entry| {
+                    crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, name, args)
+                })
+                .or_else(|| {
+                    custom
+                        .as_ref()
+                        .and_then(|r| r.get(name))
+                        .map(|f| f(args).map_err(anyhow::Error::new))
+                })
+        };
         let mut evaluated_args = Vec::with_capacity(self.arguments.len());
         for arg in &self.arguments {
-            evaluated_args.push(evaluate_simple_expr(arg, &self.params, &self.outer_values)?);
+            evaluated_args.push(evaluate_simple_expr(
+                arg,
+                &self.params,
+                &self.outer_values,
+                &functions,
+            )?);
         }
 
         Ok(meter.output(Box::pin(ProcedureCallStream::new(

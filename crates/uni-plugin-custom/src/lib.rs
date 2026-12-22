@@ -216,6 +216,18 @@ pub trait TriggerBodySynthesizer: Send + Sync + std::fmt::Debug {
         &self,
         decl: &DeclaredPlugin,
     ) -> Result<Arc<dyn uni_plugin::traits::trigger::TriggerPlugin>, String>;
+
+    /// Check a new declaration against the plugins it will run with, before
+    /// it is installed or persisted: `declareTrigger` calls this, a restart's
+    /// replay does not (plugins added after open are not registered yet then,
+    /// and the commit path compiles every predicate again).
+    ///
+    /// # Errors
+    ///
+    /// Returns why `decl` cannot run against `registry` — for a `WHEN`
+    /// predicate, that it does not compile (a syntax error, a reference
+    /// outside the event row, an unknown function).
+    fn check(&self, decl: &DeclaredPlugin, registry: &PluginRegistry) -> Result<(), String>;
 }
 
 impl std::fmt::Debug for CustomPlugin {

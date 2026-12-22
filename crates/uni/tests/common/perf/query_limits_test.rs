@@ -3029,9 +3029,13 @@ async fn locy_cost_refusals_are_typed_and_distinct_from_broken_programs() {
         .locy("MATCH (e:Entity) RETURN nosuchfn(e.uid) AS x LIMIT 1")
         .await
         .expect_err("an unknown function is a broken program");
+    // A broken program is a program error, never a cost refusal. An unknown
+    // function is openCypher's `SyntaxError: UnknownFunction`, carried as a
+    // typed `Parse` from where it is raised, the same kind the Cypher path
+    // reports for the same call.
     assert!(
-        matches!(err, uni_db::UniError::Query { .. }),
-        "a broken program must stay UniError::Query, got: {err:?}"
+        matches!(err, uni_db::UniError::Parse { .. }),
+        "a broken program must be a program error (Parse for an unknown function),          got: {err:?}"
     );
 }
 

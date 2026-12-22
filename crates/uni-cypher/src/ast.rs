@@ -1114,6 +1114,33 @@ fn join_exprs(exprs: &[Expr], sep: &str) -> String {
         .join(sep)
 }
 
+/// Whether `name` (case-insensitive) is one of Cypher's built-in aggregate
+/// functions.
+///
+/// Plugin aggregates are not in this list: whether a plugin function is an
+/// aggregate depends on the registries a statement resolves names against,
+/// so [`Expr::is_aggregate`] takes that answer from its caller.
+#[must_use]
+pub fn is_builtin_aggregate_name(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "collect"
+            | "stdev"
+            | "stddev"
+            | "stdevp"
+            | "stddevp"
+            | "variance"
+            | "variancep"
+            | "percentiledisc"
+            | "percentilecont"
+    )
+}
+
 impl Expr {
     /// Sentinel expression representing a literal `true`.
     ///
@@ -1245,30 +1272,33 @@ impl Expr {
         }
     }
 
-    /// Check if this expression contains an aggregate function
-    pub fn is_aggregate(&self) -> bool {
+    /// Whether this expression is, or contains outside a subquery, an
+    /// aggregate function call.
+    ///
+    /// A call is an aggregate when it has no `OVER` clause and its name is a
+    /// built-in aggregate ([`is_builtin_aggregate_name`]) or
+    /// `is_plugin_aggregate` claims it. The caller answers the second
+    /// question from the plugin registries its statement resolves names
+    /// against (the session's, then the instance's), so a plugin aggregate is
+    /// an aggregate exactly where it is callable. A function call that is not
+    /// an aggregate answers for its own name only; it is not looked into.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let expr = uni_cypher::parse_expression("count(x) + 1").unwrap();
+    /// assert!(expr.is_aggregate(&|_| false));
+    /// let call = uni_cypher::parse_expression("ns.f(x)").unwrap();
+    /// assert!(!call.is_aggregate(&|_| false));
+    /// assert!(call.is_aggregate(&|name| name == "ns.f"));
+    /// ```
+    pub fn is_aggregate(&self, is_plugin_aggregate: &dyn Fn(&str) -> bool) -> bool {
         match self {
             Expr::FunctionCall {
                 name, window_spec, ..
             } => {
                 window_spec.is_none()
-                    && (matches!(
-                        name.to_lowercase().as_str(),
-                        "count"
-                            | "sum"
-                            | "avg"
-                            | "min"
-                            | "max"
-                            | "collect"
-                            | "stdev"
-                            | "stddev"
-                            | "stdevp"
-                            | "stddevp"
-                            | "variance"
-                            | "variancep"
-                            | "percentiledisc"
-                            | "percentilecont"
-                    ) || crate::plugin_aggregates::is_known_plugin_aggregate(name))
+                    && (is_builtin_aggregate_name(name) || is_plugin_aggregate(name))
             }
             // `COUNT { … }` and `COLLECT { … }` are **scalar subqueries**, not
             // aggregating functions: each is evaluated once per outer row and
@@ -1286,7 +1316,7 @@ impl Expr {
             _ => {
                 let mut found = false;
                 self.for_each_child(&mut |c| {
-                    if !found && c.is_aggregate() {
+                    if !found && c.is_aggregate(is_plugin_aggregate) {
                         found = true;
                     }
                 });

@@ -359,10 +359,8 @@ pub fn install_aggregate_into_registry(
         .map_err(|e| map_plugin_error(e, &record.qname))?;
     r.commit_to_registry()
         .map_err(|e| map_plugin_error(e, &record.qname))?;
-    // Publish the qname to the Cypher planner's plugin-aggregate hint
-    // set so `RETURN myAgg(x)` routes through aggregate translation
-    // instead of scalar UDF resolution.
-    uni_cypher::register_plugin_aggregate(format!("{}.{}", qname.namespace(), qname.local()));
+    // No routing hint to publish: the planner classifies a call as an
+    // aggregate by resolving it in the statement's registries.
     Ok(())
 }
 

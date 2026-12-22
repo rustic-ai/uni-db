@@ -1866,19 +1866,23 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                     if let Some(name) =
                         crate::query::df_expr::unregistered_function_name(&func.func)
                     {
-                        return Err(datafusion::error::DataFusionError::Plan(
-                            crate::query::df_expr::unknown_function_error(name),
-                        ));
+                        return Err(datafusion::error::DataFusionError::External(Box::new(
+                            crate::query::df_expr::unknown_function(name),
+                        )));
                     }
                 }
                 Ok(Transformed::no(node))
             })
             .map_err(|e| match e {
-                // An unknown function is reported as itself.
-                datafusion::error::DataFusionError::Plan(message)
-                    if message.starts_with("SyntaxError: UnknownFunction") =>
+                // An unknown function is reported as itself: the typed
+                // `Parse` raised above, unwrapped from its carrier.
+                datafusion::error::DataFusionError::External(inner)
+                    if inner.is::<uni_common::UniError>() =>
                 {
-                    anyhow::anyhow!(message)
+                    match inner.downcast::<uni_common::UniError>() {
+                        Ok(typed) => anyhow::Error::new(*typed),
+                        Err(inner) => anyhow::anyhow!(inner),
+                    }
                 }
                 other => crate::typed_error::anyhow_with(
                     format!("Failed to resolve UDFs: {other}"),
@@ -2339,6 +2343,17 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             );
         }
 
+        // `elementId(x)` is the string form of `id(x)`, as on the logical path
+        // (`df_expr::translate_graph_function`). There is no `elementid` UDF:
+        // looking one up failed every call whose argument was itself a custom
+        // expression (`elementId(head([x IN ns | x]))`).
+        if name.eq_ignore_ascii_case("elementid") {
+            let id = self.compile_function_with_custom_args("id", args, _distinct, input_schema)?;
+            return Ok(Arc::new(
+                datafusion::physical_expr::expressions::CastExpr::new(id, DataType::Utf8, None),
+            ));
+        }
+
         // 1. Recursively compile each argument
         let compiled_args: Vec<Arc<dyn PhysicalExpr>> = args
             .iter()
@@ -2351,13 +2366,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             .state
             .scalar_functions()
             .get(udf_name.as_str())
-            .ok_or_else(|| {
-                anyhow!(
-                    "UDF '{}' not found in registry for function '{}'",
-                    udf_name,
-                    name
-                )
-            })?;
+            .ok_or_else(|| anyhow::Error::new(crate::query::df_expr::unknown_function(name)))?;
 
         // 3. Build operand type list and dummy columns from compiled args
         let placeholders: &[&str] = &["__arg0__", "__arg1__", "__arg2__", "__argN__"];

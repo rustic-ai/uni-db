@@ -131,7 +131,10 @@ pub fn event_row_schema() -> SchemaRef {
 /// columns not present in the event-row schema (event-row columns or
 /// `n.<prop>` / `old.<prop>` property references), or fails type
 /// coercion.
-fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<String>), String> {
+fn compile_predicate(
+    source: &str,
+    plugins: &PluginRegistry,
+) -> Result<(Arc<dyn PhysicalExpr>, HashSet<String>), String> {
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::LogicalPlanBuilder;
     use datafusion::optimizer::AnalyzerRule;
@@ -157,6 +160,10 @@ fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<Str
     // `LargeBinary` etc.), and (b) the resulting physical-expr can
     // invoke them at evaluation time.
     uni_query::query::df_udfs::register_cypher_udfs(&ctx)
+        .map_err(|e| format!("udf-register: {e}"))?;
+    // The database's plugin scalar functions, as a query's planner registers
+    // them, so a predicate may call one.
+    uni_query::query::df_udfs_plugin::register_plugin_scalar_udfs(&ctx, plugins)
         .map_err(|e| format!("udf-register: {e}"))?;
     let state = ctx.state();
     let config = state.config_options().clone();
@@ -210,11 +217,31 @@ fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<Str
     Ok((physical, props_referenced))
 }
 
+/// Compile a trigger's `predicate_source` against `plugins`, as the commit
+/// path will, and report why it does not compile.
+///
+/// Hosts call this where a trigger is declared or registered, so a predicate
+/// that would fail (a syntax error, a reference outside the event row, a call
+/// to a function nothing registers) is refused there instead of at every
+/// later commit or, for an unknown function, at evaluation.
+///
+/// # Errors
+///
+/// Returns the reason the predicate does not compile; an unknown function is
+/// reported as `SyntaxError: UnknownFunction - Unknown function '<name>' ...`.
+pub fn check_predicate(source: &str, plugins: &PluginRegistry) -> Result<(), String> {
+    compile_predicate(source, plugins).map(|_| ())
+}
+
 /// Walk `expr` and replace every `ScalarFunction` whose name matches a
 /// UDF registered on `state.scalar_functions()` with the registered
 /// implementation. The Cypher translator (`cypher_expr_to_df`) emits
 /// placeholder `DummyUdf` wrappers carrying only the name; the real
 /// `IndexUdf` / `_cypher_gt` / ... impls live on the SessionContext.
+///
+/// A placeholder no registered UDF claims names an unknown function and is
+/// refused, as the query planner's `resolve_udfs` refuses it; left in place
+/// it failed only when an event reached it.
 fn resolve_dummy_udfs(
     expr: datafusion::logical_expr::Expr,
     state: &datafusion::execution::SessionState,
@@ -234,10 +261,24 @@ fn resolve_dummy_udfs(
                         },
                     )));
                 }
+                if let Some(name) =
+                    uni_query::query::df_expr::unregistered_function_name(&func.func)
+                {
+                    return Err(datafusion::error::DataFusionError::Plan(
+                        uni_query::query::df_expr::unknown_function_error(name),
+                    ));
+                }
             }
             Ok(Transformed::no(node))
         })
-        .map_err(|e| format!("udf-resolve walk: {e}"))?;
+        .map_err(|e| match e {
+            datafusion::error::DataFusionError::Plan(message)
+                if message.starts_with("SyntaxError: UnknownFunction") =>
+            {
+                message
+            }
+            other => format!("udf-resolve walk: {other}"),
+        })?;
     Ok(result.data)
 }
 
@@ -469,10 +510,11 @@ impl TriggerRouter {
     ///
     /// Returns [`UniError::TriggerRejected`] (with a descriptive
     /// `reason`) if any subscription's `predicate_source` fails to
-    /// parse, references unknown columns, or fails type coercion. The
-    /// error surfaces at commit time, not at registration — this is a
-    /// deliberate trade-off to keep `uni-plugin` free of a `uni-cypher`
-    /// dependency.
+    /// parse, references unknown columns, calls a function nothing registers,
+    /// or fails type coercion. `uni-plugin` has no `uni-cypher` dependency, so
+    /// a raw `PluginRegistrar` commit does not compile predicates; the host's
+    /// install paths and `declareTrigger` do, through [`check_predicate`], and
+    /// this compile at commit catches what changed since (a removed function).
     pub fn from_registry(reg: &PluginRegistry) -> Result<Self, UniError> {
         // No wired queues: deferrals warn-and-drop and EventualConsistency
         // buffers into an unwired `EcQueue` (a no-op on flush). Matches the
@@ -517,7 +559,7 @@ impl TriggerRouter {
             {
                 Some(src) => {
                     let (expr, refs) =
-                        compile_predicate(src).map_err(|e| UniError::TriggerRejected {
+                        compile_predicate(src, reg).map_err(|e| UniError::TriggerRejected {
                             trigger: name.clone(),
                             reason: format!(
                                 "predicate_source compile failed: {e}. \

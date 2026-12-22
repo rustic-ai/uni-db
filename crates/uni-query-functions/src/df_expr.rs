@@ -2898,6 +2898,21 @@ pub fn unknown_function_error(name: &str) -> String {
     )
 }
 
+/// The refusal of a call to `name` when nothing registers it: a typed
+/// [`uni_common::UniError::Parse`] carrying [`unknown_function_error`]'s
+/// message (openCypher's `SyntaxError: UnknownFunction`), so every layer that
+/// wraps it keeps the kind (`UniError::recover`) instead of re-reading text.
+#[must_use]
+pub fn unknown_function(name: &str) -> uni_common::UniError {
+    uni_common::UniError::Parse {
+        message: unknown_function_error(name),
+        position: None,
+        line: None,
+        column: None,
+        context: None,
+    }
+}
+
 /// Infer the return type for a DummyUdf placeholder based on UDF name.
 ///
 /// This is critical for `apply_type_coercion` which creates DummyUdf nodes
@@ -3008,9 +3023,9 @@ impl datafusion::logical_expr::ScalarUDFImpl for DummyUdf {
         &self,
         _args: ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
-        Err(datafusion::error::DataFusionError::Plan(
-            unknown_function_error(&self.display),
-        ))
+        Err(datafusion::error::DataFusionError::External(Box::new(
+            unknown_function(&self.display),
+        )))
     }
 }
 

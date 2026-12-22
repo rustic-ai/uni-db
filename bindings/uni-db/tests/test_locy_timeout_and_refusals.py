@@ -100,7 +100,12 @@ def test_a_locy_memory_refusal_is_uni_memory_limit_exceeded_error():
         db.session().locy_with(PATHS).max_memory(1024 * 1024).run()
 
 
-def test_a_broken_program_is_still_uni_query_error(slow_db):
-    """Control: the refusal types must not swallow ordinary failures."""
-    with pytest.raises(uni_db.UniQueryError):
+def test_a_broken_program_is_a_program_error_not_a_cost_refusal(slow_db):
+    """Control: the refusal types must not swallow ordinary failures.
+
+    An unknown function is openCypher's ``SyntaxError: UnknownFunction``; it is
+    carried as a typed parse error from where it is raised, the class the
+    Cypher path raises for the same call.
+    """
+    with pytest.raises(uni_db.UniParseError, match="UnknownFunction"):
         slow_db.session().locy("MATCH (e:Entity) RETURN nosuchfn(e.uid) AS x LIMIT 1")

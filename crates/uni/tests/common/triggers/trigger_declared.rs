@@ -265,3 +265,108 @@ async fn declared_trigger_survives_restart() -> Result<()> {
     );
     Ok(())
 }
+
+/// Declare a trigger with `event_filter`, returning the declaration's result.
+async fn declare_trigger(db: &Uni, qname: &str, event_filter: &str) -> Result<()> {
+    let tx = db.session().tx().await?;
+    tx.execute(&format!(
+        r#"CALL uni.plugin.declareTrigger(
+            '{qname}',
+            '{event_filter}',
+            'CREATE (:PredLog {{ok:true}})'
+        )"#
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A `WHEN` predicate is compiled when the trigger is declared, by the same
+/// function resolution a query's planner uses: a call to a function nothing
+/// registers is refused there, naming the function, and nothing is installed.
+/// It used to be accepted and to fail only when an event reached it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_with_unknown_function_is_refused_at_declaration() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let baseline = db.plugin_registry().triggers().len();
+
+    let err = declare_trigger(
+        &db,
+        "mycorp.bad",
+        "CREATE ON :Person WHEN nosuch.fn(n.age) > 1",
+    )
+    .await
+    .expect_err("a predicate calling an unknown function must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Unknown function 'nosuch.fn'"), "{msg}");
+    assert!(
+        msg.contains("mycorp.bad"),
+        "the error names the trigger: {msg}"
+    );
+    assert_eq!(
+        db.plugin_registry().triggers().len(),
+        baseline,
+        "a refused declaration must not register a trigger"
+    );
+
+    // Later commits are unaffected.
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 40})").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A predicate that does not parse is refused at declaration too, rather than
+/// failing every later commit when the trigger router compiles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_with_unparseable_predicate_is_refused_at_declaration() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let baseline = db.plugin_registry().triggers().len();
+    let err = declare_trigger(&db, "mycorp.broken", "CREATE ON :Person WHEN n.age >")
+        .await
+        .expect_err("an unparseable predicate must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("mycorp.broken"), "{msg}");
+    assert_eq!(db.plugin_registry().triggers().len(), baseline);
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 40})").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A predicate may call a registered plugin function: the trigger compiles
+/// against the database's plugin registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_trigger_predicate_calls_a_plugin_function() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        r#"CALL uni.plugin.declareFunction(
+            'mycorp.twice',
+            '$x * 2',
+            'int',
+            '["x"]'
+        )"#,
+    )
+    .await?;
+    tx.commit().await?;
+    declare_trigger(
+        &db,
+        "mycorp.twice_gate",
+        "CREATE ON :Person WHEN mycorp.twice(n.age) > 50",
+    )
+    .await?;
+
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 10})").await?;
+    tx.commit().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Person {age: 40})").await?;
+    tx.commit().await?;
+
+    let n = wait_for_count(&db, "PredLog", 1, Duration::from_secs(5)).await;
+    assert_eq!(n, 1, "the predicate fired for the matching row only");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count_label(&db, "PredLog").await?, 1);
+    Ok(())
+}

@@ -304,7 +304,12 @@ impl GraphVectorKnnExec {
 
     /// Evaluate the query expression to extract the query vector.
     fn evaluate_query_vector(&self) -> DFResult<Vec<f32>> {
-        let value = evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new())?;
+        // The planner admits only `is_simple_evaluable` query vectors, whose
+        // functions are all built-ins: nothing else to resolve.
+        let value =
+            evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new(), &|_, _| {
+                None
+            })?;
 
         match value {
             Value::Vector(vec) => Ok(vec),
@@ -329,7 +334,12 @@ impl GraphVectorKnnExec {
 
     /// Evaluate the query expression to a multi-vector (a list of token vectors).
     fn evaluate_query_multivector(&self) -> DFResult<Vec<Vec<f32>>> {
-        let value = evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new())?;
+        // The planner admits only `is_simple_evaluable` query vectors, whose
+        // functions are all built-ins: nothing else to resolve.
+        let value =
+            evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new(), &|_, _| {
+                None
+            })?;
         let Value::List(tokens) = value else {
             return Err(datafusion::error::DataFusionError::Execution(
                 "Multi-vector query must be a list of vectors".to_string(),
@@ -970,7 +980,8 @@ mod tests {
             Expr::Literal(CypherLiteral::Float(0.3)),
         ]);
 
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new()).unwrap();
+        let result =
+            evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new(), &|_, _| None).unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 3);
@@ -988,7 +999,7 @@ mod tests {
             Value::List(vec![Value::Float(0.1), Value::Float(0.2)]),
         );
 
-        let result = evaluate_simple_expr(&expr, &params, &HashMap::new()).unwrap();
+        let result = evaluate_simple_expr(&expr, &params, &HashMap::new(), &|_, _| None).unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 2);
@@ -1026,7 +1037,8 @@ mod tests {
             Value::List(vec![Value::Float(0.5), Value::Float(0.6)]),
         );
 
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &variables).unwrap();
+        let result =
+            evaluate_simple_expr(&expr, &HashMap::new(), &variables, &|_, _| None).unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 2);
@@ -1060,7 +1072,8 @@ mod tests {
             neg(Expr::Literal(CypherLiteral::Integer(2))),
         ]);
         assert!(crate::query::df_graph::common::is_simple_evaluable(&expr));
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new()).unwrap();
+        let result =
+            evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new(), &|_, _| None).unwrap();
         assert_eq!(
             result,
             Value::List(vec![Value::Float(-1.0), Value::Float(-0.5), Value::Int(-2)])
@@ -1073,7 +1086,7 @@ mod tests {
         let mut params = HashMap::new();
         params.insert("m".to_string(), Value::Int(i64::MIN));
         let expr = neg(Expr::Parameter("m".to_string()));
-        assert!(evaluate_simple_expr(&expr, &params, &HashMap::new()).is_err());
+        assert!(evaluate_simple_expr(&expr, &params, &HashMap::new(), &|_, _| None).is_err());
     }
 
     /// A row-dependent expression is not a constant query vector.

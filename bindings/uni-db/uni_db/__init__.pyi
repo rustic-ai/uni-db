@@ -3769,7 +3769,7 @@ class UniPluginError(UniError):
     ``reason`` is one of ``already_installed``, ``not_installed``,
     ``abi_unsupported``, ``scope_unsupported``, ``dependency_missing``,
     ``in_use``, ``init_failed``, ``surface_unsupported``, ``manifest_mismatch``,
-    ``guest_reload``.
+    ``guest_reload``, ``trigger_predicate``.
     """
 
     plugin: str

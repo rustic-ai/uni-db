@@ -861,7 +861,8 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 | R::ScopeUnsupported
                 | R::SurfaceUnsupported
                 | R::ManifestMismatch
-                | R::GuestReload => UniPluginError::new_err(msg),
+                | R::GuestReload
+                | R::TriggerPredicate => UniPluginError::new_err(msg),
                 // `PluginRefusal` is `#[non_exhaustive]`: the arm is required,
                 // and the deny above fails clippy while a refusal is unnamed.
                 _ => UniPluginError::new_err(msg),

@@ -1104,7 +1104,11 @@ impl HybridPhysicalPlanner {
     /// The logical pre-pass that plans correlated subqueries as joins; see
     /// [`crate::query::decorrelate`]. Its declines are recorded here.
     fn decorrelate(&self, logical: &LogicalPlan) -> LogicalPlan {
-        crate::query::decorrelate::decorrelate(logical.clone(), &mut |d| self.record_decline(&d))
+        crate::query::df_udfs_plugin::with_planning_instance(&self.plugin_registry, || {
+            crate::query::decorrelate::decorrelate(logical.clone(), &mut |d| {
+                self.record_decline(&d)
+            })
+        })
     }
 
     /// The passes over a finished physical plan: plugin physical optimizer
@@ -7664,11 +7668,10 @@ impl HybridPhysicalPlanner {
                     // `PluginAggregateUdaf` because its accumulator re-fetches
                     // the plugin fn from that registry at execution time (not
                     // from the task-local scope).
-                    let resolved =
-                        crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
-                            uni_plugin::QName::candidate_splits(&name_lower)
-                                .find_map(|q| r.aggregate(&q).map(|e| (q, e, Arc::clone(r))))
-                        });
+                    let resolved = crate::query::df_udfs_plugin::find_plugin_aggregate(
+                        Some(&self.plugin_registry),
+                        name,
+                    );
                     if let Some((qname, entry, registry)) = resolved {
                         let arg_exprs: Vec<DfExpr> = args
                             .iter()
@@ -8900,19 +8903,23 @@ impl HybridPhysicalPlanner {
                     if let Some(name) =
                         crate::query::df_expr::unregistered_function_name(&func.func)
                     {
-                        return Err(datafusion::error::DataFusionError::Plan(
-                            crate::query::df_expr::unknown_function_error(name),
-                        ));
+                        return Err(datafusion::error::DataFusionError::External(Box::new(
+                            crate::query::df_expr::unknown_function(name),
+                        )));
                     }
                 }
                 Ok(Transformed::no(node))
             })
             .map_err(|e| match e {
-                // An unknown function is reported as itself.
-                datafusion::error::DataFusionError::Plan(message)
-                    if message.starts_with("SyntaxError: UnknownFunction") =>
+                // An unknown function is reported as itself: the typed
+                // `Parse` raised above, unwrapped from its carrier.
+                datafusion::error::DataFusionError::External(inner)
+                    if inner.is::<uni_common::UniError>() =>
                 {
-                    anyhow::anyhow!(message)
+                    match inner.downcast::<uni_common::UniError>() {
+                        Ok(typed) => anyhow::Error::new(*typed),
+                        Err(inner) => anyhow::anyhow!(inner),
+                    }
                 }
                 other => crate::typed_error::anyhow_with(
                     format!("Failed to resolve UDFs: {other}"),

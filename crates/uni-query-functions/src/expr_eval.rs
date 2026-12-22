@@ -2300,7 +2300,13 @@ pub fn eval_scalar_function_with(
             if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
                 return func(args).map_err(|e| anyhow!("{}", e));
             }
-            Err(anyhow!("Function {} not implemented or is aggregate", name))
+            if uni_cypher::ast::is_builtin_aggregate_name(name) {
+                // An aggregate reaching the row evaluator; error normalization
+                // maps this text (for `count`) to `InvalidAggregation`.
+                Err(anyhow!("Function {} not implemented or is aggregate", name))
+            } else {
+                Err(anyhow::Error::new(crate::df_expr::unknown_function(name)))
+            }
         }
     }
 }

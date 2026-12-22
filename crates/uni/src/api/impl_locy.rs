@@ -261,6 +261,7 @@ pub(crate) fn rebuild_registry_reporting_source(
 ) -> std::result::Result<LocyRuleRegistry, Box<FailedSource>> {
     let oracle = |name: &str| plugins.locy_monotonicity(name);
     let direction = |name: &str| plugins.locy_direction(name);
+    let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
     let config = registration_config();
     let mut registry = LocyRuleRegistry::default();
     for src in sources {
@@ -283,6 +284,7 @@ pub(crate) fn rebuild_registry_reporting_source(
             &config,
             &oracle,
             &direction,
+            &aggregate,
         )
         .map_err(map_compile_error)
         .map_err(failed)?;
@@ -452,6 +454,7 @@ fn compile_defined_names(
         .collect();
     let oracle = |name: &str| plugins.locy_monotonicity(name);
     let direction = |name: &str| plugins.locy_direction(name);
+    let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
     let compiled = uni_locy::compile_with_oracles_and_config(
         &ast,
         modules,
@@ -459,6 +462,7 @@ fn compile_defined_names(
         &registration_config(),
         &oracle,
         &direction,
+        &aggregate,
     )
     .map_err(map_compile_error)?;
     let mut names: Vec<String> = compiled.rule_catalog.keys().cloned().collect();
@@ -574,6 +578,7 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
     };
     let oracle = |name: &str| plugins.locy_monotonicity(name);
     let direction = |name: &str| plugins.locy_direction(name);
+    let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
     let mut compiled = uni_locy::compile_with_oracles_and_config(
         &ast,
         &modules,
@@ -581,6 +586,7 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
         config,
         &oracle,
         &direction,
+        &aggregate,
     )
     .map_err(map_compile_error)?;
 
@@ -764,6 +770,7 @@ impl<'a> LocyEngine<'a> {
         drop(registry);
         let oracle = |name: &str| self.plugins.locy_monotonicity(name);
         let direction = |name: &str| self.plugins.locy_direction(name);
+        let aggregate = |name: &str| self.plugins.is_plugin_aggregate(name);
         let compiled = uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
@@ -771,6 +778,7 @@ impl<'a> LocyEngine<'a> {
             config,
             &oracle,
             &direction,
+            &aggregate,
         )
         .map_err(map_compile_error)?;
         Ok((compiled, parameters))

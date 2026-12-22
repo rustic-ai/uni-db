@@ -11,6 +11,8 @@
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(accepted_inputs::)'
 
+mod aggregate_routing_scope;
+mod call_argument_functions;
 mod copy_backup_options;
 mod fulltext_tokenizer_options;
 mod index_options;

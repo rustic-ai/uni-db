@@ -7,11 +7,12 @@
 //!
 //! A Rhai plugin aggregate (`*_init`/`*_accumulate`/`*_merge`/`*_finalize`)
 //! registered successfully but the Cypher planner rejected the call with
-//! `UDF '<name>' is not registered`: the dynamic loaders never published the
-//! aggregate's Cypher routing hint (`register_plugin_aggregate`), so the planner
-//! classified `RETURN ns.agg(x)` as a scalar UDF. The fix records staged
-//! aggregate qnames on the `PluginRegistrar` and publishes them centrally in
-//! `with_loading_registrar`, covering every dynamic loader at once.
+//! `UDF '<name>' is not registered`: the planner classified `RETURN ns.agg(x)`
+//! as a scalar UDF because the dynamic loaders never published the name to the
+//! process-wide aggregate set it consulted then. The planner now classifies a
+//! call by resolving it in the statement's plugin registries
+//! (`uni_query::is_plugin_aggregate`), so every loader is covered without a
+//! publishing step.
 //!
 //! # REQ-4 — plugin scalar arg coercion from a raw property
 //!

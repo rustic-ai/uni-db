@@ -839,6 +839,10 @@ pub enum PluginRefusal {
     /// A plugin loaded through a guest loader cannot be reloaded with a
     /// native plugin object.
     GuestReload,
+    /// A trigger the plugin registers has a `predicate_source` that does not
+    /// compile (a syntax error, a reference outside the event row, a call to a
+    /// function nothing registers).
+    TriggerPredicate,
 }
 
 impl PluginRefusal {
@@ -857,6 +861,7 @@ impl PluginRefusal {
             Self::SurfaceUnsupported => "surface_unsupported",
             Self::ManifestMismatch => "manifest_mismatch",
             Self::GuestReload => "guest_reload",
+            Self::TriggerPredicate => "trigger_predicate",
         }
     }
 }

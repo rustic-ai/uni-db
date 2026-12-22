@@ -477,6 +477,21 @@ impl TriggerBodySynthesizer for CypherTriggerSynthesizer {
         let plugin = SyntheticTriggerPlugin::from_declaration(decl)?;
         Ok(Arc::new(plugin))
     }
+
+    /// Compiles the declaration's `WHEN` predicate against `registry` as the
+    /// commit path will ([`crate::triggers::check_predicate`]).
+    fn check(
+        &self,
+        decl: &DeclaredPlugin,
+        registry: &uni_plugin::PluginRegistry,
+    ) -> Result<(), String> {
+        let plugin = SyntheticTriggerPlugin::from_declaration(decl)?;
+        match plugin.subscription.predicate_source.as_deref() {
+            Some(source) => crate::triggers::check_predicate(source, registry)
+                .map_err(|e| format!("WHEN predicate `{source}` does not compile: {e}")),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
