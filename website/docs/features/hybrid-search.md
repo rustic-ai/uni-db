@@ -81,7 +81,9 @@ YIELD vid, score, node [, rerank_score] [, vector_score] [, fts_score] [, sparse
 ```
 
 Arguments are positional. `k` is the fifth, so `query_vector` cannot be dropped to reach it —
-pass `null` to auto-embed `query_text` instead.
+pass `null` to auto-embed `query_text` instead. A positional argument of the wrong type (a
+string `k`, a negative `k`, a non-string `query_text`) is refused with
+`UniError::InvalidArgument` (Python `UniInvalidArgumentError`) naming the argument.
 
 **Parameters:**
 
@@ -89,7 +91,7 @@ pass `null` to auto-embed `query_text` instead.
 |-----------|------|----------|-------------|
 | `label` | String | Yes | Node label to search |
 | `properties` | Map | Yes | `{vector: 'prop', fts: 'prop', sparse: 'prop'}` — a bare string means same prop for vector + fts, sparse off |
-| `query_text` | String | Yes | Text for FTS and auto-embedding |
+| `query_text` | String or null | Yes | Text for the fts arm, for auto-embedding a null `query_vector`, and for a cross-encoder reranker without `reranker_query`. Pass `null` when none of these reads it: a text nothing reads is refused, and so is a null (or empty) text one of them needs |
 | `query_vector` | List or null | Yes | Pre-computed dense vector; `null` auto-embeds `query_text` |
 | `k` | Integer | Yes | Number of results. **No default** — omitting it is an error |
 | `filter` | String | No | WHERE clause for pre-filtering |
@@ -113,7 +115,7 @@ dropped. The same holds for an unknown `method`, a misspelled key in the
 | `nprobes` / `refine_factor` / `ef_search` (alias `ef`) | Integer ≥ 1 | a vector arm | ANN tuning for the vector arm, as in `uni.vector.query`. `ef` and `ef_search` together are refused |
 | `sparse_query` | Map or sparse vector | a sparse arm (required there) | `{indices, values}` query for the sparse arm (see below) |
 | `reranker` | String | always | `'maxsim'` for in-process late-interaction, or a Xervo alias for a cross-encoder model (see [Reranking](#reranking-cross-encoder-maxsim)) |
-| `reranker_property` | String | `reranker` given | Node property: text for a cross-encoder, or the multi-vector property for MaxSim |
+| `reranker_property` | String | `reranker` given | Node property: text for a cross-encoder (default: the fts arm's property), or the multi-vector property for MaxSim (required with `'maxsim'`: the fts property is text, never a usable default) |
 | `reranker_k` | Integer, `k` to `max(k, 1000)` | `reranker` given | Candidates for reranking (default: `min(k×3, max(k, 1000))`); a value outside the range is refused |
 | `reranker_query` | String | a cross-encoder `reranker` | Override query text for a cross-encoder; refused with `'maxsim'`, which scores against `maxsim_query` |
 | `maxsim_query` | List of vectors | `reranker: 'maxsim'` (required there) | Per-token query embeddings, e.g. `[[...], [...]]` |

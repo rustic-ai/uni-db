@@ -168,27 +168,10 @@ fn parse_config(config_json: &str) -> Result<OverlapArgs, FnError> {
         PairSpec::AdjacentPairs
     };
 
-    // First-party provider: keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut projection = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    if let Some(serde_json::Value::Object(cfg)) = args.get(3) {
-        GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcoverlap")?;
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            projection.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            projection.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-    }
+    let (projection, ()) =
+        crate::algorithms::bridge::read_provider_config("uni.algo.gcoverlap", args.get(3), |_| {
+            Ok(())
+        })?;
     Ok(OverlapArgs {
         metric,
         spec,

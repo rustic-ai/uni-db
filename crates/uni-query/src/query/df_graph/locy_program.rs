@@ -45,9 +45,7 @@ use std::time::{Duration, Instant};
 use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::Expr;
-use uni_locy::{
-    ClassifierRegistry, CommandResult, FactRow, ModelInvocationCache, RuntimeWarning, SemiringKind,
-};
+use uni_locy::{ClassifierRegistry, CommandResult, FactRow, RuntimeWarning, SemiringKind};
 use uni_plugin::PluginRegistry;
 use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
@@ -184,9 +182,6 @@ pub struct LocyProgramExec {
     /// keyed by model name. Held by `Arc` so executor clones share the
     /// same map.
     classifier_registry: Arc<ClassifierRegistry>,
-    /// Phase B follow-up: optional memoization cache for classifier
-    /// outputs. `None` → no caching.
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     /// Phase C B1-B3 follow-up: per-query side-channel store for
     /// (raw, calibrated, confidence_band) records. Threaded to
     /// `FixpointExec` so EXPLAIN can read from it.
@@ -287,7 +282,7 @@ impl LocyProgramExec {
         reason = "execution plan node requires full graph and session context"
     )]
     #[deprecated(
-        note = "use `new_with_semiring_classifiers_and_cache` (or the lighter \
+        note = "use `new_with_semiring_classifiers_and_provenance` (or the lighter \
                 `new_with_semiring_and_classifiers` / `new_with_semiring`) — \
                 this legacy ctor defaults the semiring to AddMultProb and \
                 ships no classifier registry. To be removed after C0 Stage 2."
@@ -421,7 +416,7 @@ impl LocyProgramExec {
         semiring_kind: SemiringKind,
         classifier_registry: Arc<ClassifierRegistry>,
     ) -> Self {
-        Self::new_with_semiring_classifiers_and_cache(
+        Self::new_with_semiring_classifiers_and_provenance(
             strata,
             commands,
             derived_scan_registry,
@@ -444,19 +439,17 @@ impl LocyProgramExec {
             semiring_kind,
             classifier_registry,
             None,
-            None,
         )
     }
 
-    /// Phase B follow-up: full constructor accepting the optional
-    /// memoization cache. Existing callers default to `None` (no
-    /// cache); `impl_locy.rs` threads `LocyConfig.classifier_cache`
-    /// here.
+    /// Full constructor: also takes the neural provenance store that model
+    /// invocations fill and EXPLAIN reads (`impl_locy.rs` always threads
+    /// one).
     #[expect(
         clippy::too_many_arguments,
         reason = "execution plan node requires full graph and session context"
     )]
-    pub fn new_with_semiring_classifiers_and_cache(
+    pub fn new_with_semiring_classifiers_and_provenance(
         strata: Vec<LocyStratum>,
         commands: Vec<LocyCommand>,
         derived_scan_registry: Arc<DerivedScanRegistry>,
@@ -478,7 +471,6 @@ impl LocyProgramExec {
         top_k_proofs: usize,
         semiring_kind: SemiringKind,
         classifier_registry: Arc<ClassifierRegistry>,
-        classifier_cache: Option<Arc<ModelInvocationCache>>,
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     ) -> Self {
         let properties = compute_plan_properties(Arc::clone(&output_schema));
@@ -505,7 +497,6 @@ impl LocyProgramExec {
             max_bdd_variables,
             semiring_kind,
             classifier_registry,
-            classifier_cache,
             classifier_provenance_store,
             derived_store_slot: Arc::new(StdRwLock::new(None)),
             approximate_slot: Arc::new(StdRwLock::new(HashMap::new())),
@@ -716,7 +707,6 @@ impl ExecutionPlan for LocyProgramExec {
         let incomplete_slot = Arc::clone(&self.incomplete_slot);
         let semiring_kind = self.semiring_kind;
         let classifier_registry = Arc::clone(&self.classifier_registry);
-        let classifier_cache = self.classifier_cache.as_ref().map(Arc::clone);
         let classifier_provenance_store = self.classifier_provenance_store.as_ref().map(Arc::clone);
         let profile_enabled = self
             .profile_enabled
@@ -759,7 +749,6 @@ impl ExecutionPlan for LocyProgramExec {
                 incomplete_slot,
                 semiring_kind,
                 classifier_registry,
-                classifier_cache,
                 classifier_provenance_store,
                 profile_enabled,
                 profile_slot,
@@ -935,7 +924,6 @@ async fn run_program(
     incomplete_slot: Arc<StdRwLock<Option<uni_common::LocyIncomplete>>>,
     semiring_kind: SemiringKind,
     classifier_registry: Arc<ClassifierRegistry>,
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     profile_enabled: bool,
     profile_slot: Arc<StdRwLock<Option<LocyExecProfile>>>,
@@ -1030,7 +1018,7 @@ async fn run_program(
             )?;
             let fixpoint_schema = build_fixpoint_output_schema(&stratum.rules);
 
-            let mut exec = FixpointExec::new_with_semiring_classifiers_and_cache(
+            let mut exec = FixpointExec::new_with_provenance_store(
                 fixpoint_rules,
                 max_iterations,
                 remaining_timeout,
@@ -1053,8 +1041,6 @@ async fn run_program(
                 top_k_proofs,
                 Arc::clone(&timeout_flag),
                 semiring_kind,
-                Arc::clone(&classifier_registry),
-                classifier_cache.as_ref().map(Arc::clone),
                 classifier_provenance_store.as_ref().map(Arc::clone),
             );
 
@@ -1242,8 +1228,6 @@ async fn run_program(
                             &warnings_slot,
                             top_k_proofs,
                             super::locy_fixpoint::ClassifierRefs {
-                                registry: &classifier_registry,
-                                cache: classifier_cache.as_ref(),
                                 provenance_store: classifier_provenance_store.as_ref(),
                             },
                         )

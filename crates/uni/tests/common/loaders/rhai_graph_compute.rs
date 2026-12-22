@@ -646,3 +646,82 @@ async fn rhai_numeric_yields_still_load() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// The graph-reference keys of a guest algorithm's trailing config object are
+/// read as strictly as a `uni.algo.*` `graphRef`: a mistyped value, keys of two
+/// projection modes, or a knob the chosen mode does not read is refused
+/// (`UniError::InvalidArgument`) instead of being dropped, which widened the
+/// projection or ignored the knob.
+#[tokio::test]
+async fn rhai_guest_projection_keys_are_honoured_or_refused() -> anyhow::Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let vid_a = build_graph(&db).await?;
+    let loader = uni_plugin_rhai::RhaiLoader::new();
+    let caps = CapabilitySet::from_iter_of([
+        Capability::Algorithm,
+        Capability::GraphCompute,
+        Capability::HostQuery {
+            read_only: true,
+            scopes: Vec::new(),
+        },
+    ]);
+    db.load_rhai_plugin(&loader, PPR_SCRIPT, &caps)
+        .expect("load_rhai_plugin succeeds");
+    let session = db.session();
+    let cypher_ref = "nodeQuery: 'MATCH (n:Node) RETURN id(n) AS id', \
+         edgeQuery: 'MATCH (a:Node)-[:LINKS]->(b:Node) RETURN id(a) AS source, id(b) AS target'";
+    for (config, needle) in [
+        // A non-list scoping value left the projection unscoped.
+        (
+            "{nodeLabels: 7, edgeTypes: ['LINKS']}".to_owned(),
+            "nodeLabels",
+        ),
+        // A non-string element was dropped.
+        (
+            "{nodeLabels: ['Node', 3], edgeTypes: ['LINKS']}".to_owned(),
+            "nodeLabels",
+        ),
+        // A non-boolean fell back to the default.
+        (
+            "{nodeLabels: ['Node'], edgeTypes: ['LINKS'], includeReverse: 'no'}".to_owned(),
+            "includeReverse",
+        ),
+        (
+            "{nodeLabels: ['Node'], edgeTypes: ['LINKS'], weightProperty: 1}".to_owned(),
+            "weightProperty",
+        ),
+        // Two spellings of one knob: one of them was silently ignored.
+        (
+            "{nodeLabels: ['Node'], edgeTypes: ['LINKS'], relationshipTypes: ['X']}".to_owned(),
+            "relationshipTypes",
+        ),
+        // A Cypher-mode key beside Native ones was ignored.
+        (
+            "{nodeLabels: ['Node'], edgeTypes: ['LINKS'], weightColumn: 'w'}".to_owned(),
+            "weightColumn",
+        ),
+        // A Native-only knob on a Cypher projection was ignored.
+        (
+            format!("{{{cypher_ref}, nodeProperties: ['name']}}"),
+            "nodeProperties",
+        ),
+    ] {
+        let query = format!("CALL ai.example.gc.ppr({vid_a}, {config}) YIELD nodeId RETURN nodeId");
+        match session.query(&query).await {
+            Err(uni_db::UniError::InvalidArgument { message, .. }) => {
+                assert!(message.contains(needle), "{query}: {message}");
+            }
+            Err(other) => panic!("{query}: expected InvalidArgument, got {other:?}"),
+            Ok(r) => panic!("{query}: expected a refusal, got {} rows", r.len()),
+        }
+    }
+    // The guest's own options are not graph-reference keys and stay its own:
+    // a well-formed Cypher projection still runs.
+    let rows = session
+        .query(&format!(
+            "CALL ai.example.gc.ppr({vid_a}, {{{cypher_ref}}}) YIELD nodeId RETURN nodeId"
+        ))
+        .await?;
+    assert_eq!(rows.len(), 4);
+    Ok(())
+}

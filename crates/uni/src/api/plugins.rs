@@ -158,6 +158,26 @@ pub(crate) fn registered_procedure_mode(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+    registered_procedure_signature(registry, name, |sig| sig.mode)
+}
+
+/// The side effects the procedure `name` is registered as declaring in
+/// `registry`, or `None` when it is not registered there.
+///
+/// Resolved as [`registered_procedure_mode`] resolves the mode.
+pub(crate) fn registered_procedure_side_effects(
+    registry: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<uni_plugin::SideEffects> {
+    registered_procedure_signature(registry, name, |sig| sig.side_effects)
+}
+
+/// Reads `field` of the signature `name` resolves to in `registry`.
+fn registered_procedure_signature<T>(
+    registry: &uni_plugin::PluginRegistry,
+    name: &str,
+    field: impl Fn(&uni_plugin::traits::procedure::ProcedureSignature) -> T,
+) -> Option<T> {
     let stripped = name.strip_prefix("uni.").unwrap_or(name);
     uni_plugin::QName::candidate_splits(name)
         .find_map(|q| registry.procedure(&q))
@@ -166,7 +186,7 @@ pub(crate) fn registered_procedure_mode(
                 .iter()
                 .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
         })
-        .map(|e| e.signature.mode)
+        .map(|e| field(&e.signature))
 }
 
 /// Register the framework-wide built-in plugins into a fresh

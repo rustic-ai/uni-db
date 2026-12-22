@@ -744,3 +744,118 @@ async fn refusals_name_the_procedure() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+// ── positional arguments and unused inputs ──────────────────────────────────
+
+/// A mistyped positional argument (`k`, `query_text`, `label`) is the caller's
+/// mistake: `InvalidArgument` naming the procedure and the argument.
+#[tokio::test]
+async fn positional_argument_errors_are_invalid_argument() -> anyhow::Result<()> {
+    let db = setup().await?;
+    for (cypher, arg, needle) in [
+        (
+            "CALL uni.search('Doc', 'content', 'zebra', null, 'two') YIELD node RETURN node",
+            "uni.search",
+            "k",
+        ),
+        (
+            "CALL uni.search('Doc', 'content', 'zebra', null, -1) YIELD node RETURN node",
+            "uni.search",
+            "k",
+        ),
+        (
+            "CALL uni.search('Doc', 'content', 7, null, 2) YIELD node RETURN node",
+            "uni.search",
+            "query_text",
+        ),
+        (
+            "CALL uni.vector.query('Doc', 'embedding', [1.0, 0.0], 2.5) YIELD node RETURN node",
+            "uni.vector.query",
+            "k",
+        ),
+        (
+            "CALL uni.fts.query(7, 'content', 'zebra', 2) YIELD node RETURN node",
+            "uni.fts.query",
+            "label",
+        ),
+    ] {
+        assert_refused(&db, cypher, arg, &[needle]).await;
+    }
+    Ok(())
+}
+
+/// `query_text` is read by the fts arm, by auto-embedding a missing
+/// `query_vector`, and by a cross-encoder reranker without `reranker_query`.
+/// With none of them it would be dropped, so it is refused unless null.
+#[tokio::test]
+async fn search_unused_query_text_refused() -> anyhow::Result<()> {
+    let db = setup().await?;
+    assert_refused(
+        &db,
+        "CALL uni.search('Doc', {vector: 'embedding'}, 'zebra', $qvec, 2) \
+         YIELD node RETURN node.title AS title",
+        "uni.search",
+        &["query_text", "null"],
+    )
+    .await;
+    // MaxSim scores against `maxsim_query`, not the text.
+    assert_refused(
+        &db,
+        "CALL uni.search('Doc', {vector: 'embedding'}, 'zebra', $qvec, 2, null, \
+         {reranker: 'maxsim', reranker_property: 'tokens', maxsim_query: [[1.0, 0.0]]}) \
+         YIELD node RETURN node.title AS title",
+        "uni.search",
+        &["query_text"],
+    )
+    .await;
+    // Null: the vector alone decides.
+    let r = run(
+        &db,
+        "CALL uni.search('Doc', {vector: 'embedding'}, null, $qvec, 2) \
+         YIELD node RETURN node.title AS title",
+    )
+    .await?;
+    assert_eq!(titles(&r)[0], "dense");
+    // A text the fts arm reads is honoured beside the vector.
+    let r = run(&db, &two_way("{}")).await?;
+    assert_eq!(r.len(), 2);
+    // A text that is needed may not be null.
+    assert_refused(
+        &db,
+        "CALL uni.search('Doc', {fts: 'content'}, null, null, 2) YIELD node RETURN node",
+        "uni.search",
+        &["query_text"],
+    )
+    .await;
+    Ok(())
+}
+
+/// Under `reranker: 'maxsim'` the reranked property is a multi-vector one; the
+/// fts arm's text property is not a usable default, so it must be named.
+#[tokio::test]
+async fn search_maxsim_reranker_property_required() -> anyhow::Result<()> {
+    let db = setup().await?;
+    assert_refused(
+        &db,
+        &two_way("{reranker: 'maxsim', maxsim_query: [[1.0, 0.0]]}"),
+        "uni.search",
+        &["reranker_property", "multi-vector"],
+    )
+    .await;
+    assert_refused(
+        &db,
+        "CALL uni.fts.query('Doc', 'content', 'zebra', 2, null, null, \
+         {reranker: 'maxsim', maxsim_query: [[1.0, 0.0]]}) YIELD node RETURN node",
+        "uni.fts.query",
+        &["reranker_property"],
+    )
+    .await;
+    // Named, it is honoured: MaxSim over `tokens2` with `{e1}` puts `dense` first.
+    let r = run(
+        &db,
+        &two_way("{reranker: 'maxsim', reranker_property: 'tokens2', maxsim_query: [[0.0, 1.0]]}"),
+    )
+    .await?;
+    assert_eq!(titles(&r)[0], "dense");
+    Ok(())
+}

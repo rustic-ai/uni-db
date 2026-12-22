@@ -347,83 +347,141 @@ pub struct GraphProjectionSpec {
     pub project_all: bool,
 }
 
+/// Context naming a projection config object in refusals, as a `uni.algo.*`
+/// `graphRef` is named.
+const CONFIG_CONTEXT: &str = "graphRef";
+
+/// Takes `key` as a list of names, accepting a single string as a one-element
+/// list (#233: `edgeTypes: "KNOWS"` scopes to `KNOWS`).
+fn take_names(
+    opts: &mut uni_common::options::OptionMap<'_>,
+    key: &str,
+) -> Result<Option<Vec<String>>, uni_common::options::OptionError> {
+    let Some(value) = opts.take_value(key) else {
+        return Ok(None);
+    };
+    match value.as_ref() {
+        uni_common::Value::String(one) => Ok(Some(vec![one.clone()])),
+        other => opts.read::<Vec<String>>(key, other).map(Some),
+    }
+}
+
 impl GraphProjectionSpec {
-    /// Parses the Native-mode projection knobs from a guest/procedure config
-    /// object. This is the single source of truth for `nodeLabels` /
-    /// `edgeTypes` (accepting the `relationshipTypes` alias) / `weightProperty`
-    /// / `includeReverse` — the native providers and all four guest loaders
-    /// funnel through it so the knob names cannot drift.
+    /// Parses the projection knobs of a guest/procedure config object.
     ///
-    /// `includeReverse` defaults to `true` (inbound adjacency is built unless
-    /// the caller opts out), matching the graphRef contract in `uni-algo` and
-    /// keeping In-direction kernels (WCC / k-core / HITS) working. Unknown keys
-    /// are ignored and malformed values fall back to the field default: this is
-    /// a best-effort projection hint, not a strict schema.
-    #[must_use]
-    pub fn from_config_object(cfg: &serde_json::Map<String, serde_json::Value>) -> Self {
-        fn string_array(v: &serde_json::Value) -> Vec<String> {
-            // #233 Tier 1: a bare string (`edgeTypes: "KNOWS"` rather than
-            // `["KNOWS"]`) yielded an EMPTY vec, and an empty scoping list
-            // means "no restriction" — so the projection silently widened to
-            // every edge type and PageRank / WCC scored a different graph
-            // than the caller asked for. A scalar string is the realistic
-            // mistake, so accept it as a one-element list.
-            if let Some(one) = v.as_str() {
-                return vec![one.to_owned()];
+    /// The single source of truth for `nodeLabels` / `edgeTypes` (or its
+    /// alias `relationshipTypes`) / `weightProperty` / `includeReverse` /
+    /// `nodeProperties` / `edgeProperties` / `projectAll`: the native providers
+    /// and all four guest loaders funnel through it so the knob names cannot
+    /// drift. Keys outside [`Self::CONFIG_KEYS`] belong to the algorithm (a
+    /// guest's own options) and are left to its signature; `scopes` is read by
+    /// [`Self::scopes_from_config_object`].
+    ///
+    /// The graph-reference keys are read through
+    /// [`uni_common::options::OptionMap`], as a `uni.algo.*` `graphRef` is:
+    /// a key of a Cypher (`nodeQuery` / `edgeQuery` / `weightColumn`) or Named
+    /// (`name`) projection selects that mode, which reads no Native knob, and
+    /// a Native projection reads no Cypher or Named key. A scoping list may be
+    /// given as a single string (#233). `includeReverse` defaults to `true`
+    /// (inbound adjacency is built unless the caller opts out). In a Cypher or
+    /// Named mode the returned spec carries only `include_reverse`; the
+    /// projection itself is built by the host's resolver from the raw object.
+    ///
+    /// # Errors
+    ///
+    /// An [`OptionError`](uni_common::options::OptionError) (its display text
+    /// carries the `InvalidOption:` tag, so the API reports
+    /// `UniError::InvalidArgument`) for a mistyped value, a non-string list
+    /// element, both `edgeTypes` and `relationshipTypes`, keys of two modes,
+    /// a key the selected mode does not read, or a Cypher projection missing
+    /// one of its two queries.
+    pub fn from_config_object(
+        cfg: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, uni_common::options::OptionError> {
+        use uni_common::options::{OptionErrorKind, OptionMap};
+
+        const NATIVE: &str = "a Native projection (nodeLabels / edgeTypes)";
+        const CYPHER: &str = "a Cypher projection (nodeQuery / edgeQuery)";
+        const NAMED: &str = "a Named projection (name)";
+
+        let ours = cfg
+            .iter()
+            .filter(|(k, _)| k.as_str() != "scopes" && Self::CONFIG_KEYS.contains(&k.as_str()));
+        let mut opts = OptionMap::from_json_map(CONFIG_CONTEXT, ours)?;
+        for key in [
+            "nodeLabels",
+            "edgeTypes",
+            "relationshipTypes",
+            "weightProperty",
+            "nodeProperties",
+            "edgeProperties",
+            "projectAll",
+        ] {
+            opts = opts.with_other_mode_key(key, NATIVE);
+        }
+        for key in ["nodeQuery", "edgeQuery", "weightColumn"] {
+            opts = opts.with_other_mode_key(key, CYPHER);
+        }
+        opts = opts.with_other_mode_key("name", NAMED);
+
+        let has = |k: &str| cfg.get(k).is_some_and(|v| !v.is_null());
+        let cypher = has("nodeQuery") || has("edgeQuery");
+        let named = has("name");
+        if cypher && named {
+            return Err(uni_common::options::OptionError::new(
+                CONFIG_CONTEXT,
+                Some("name"),
+                OptionErrorKind::Invalid,
+                "graphRef keys conflict: pick one of a Cypher projection (nodeQuery / \
+                 edgeQuery) or a Named projection (name)",
+            ));
+        }
+
+        let spec = if cypher {
+            opts.set_mode(CYPHER);
+            // Checked here; the resolver re-reads them from the raw object.
+            opts.require::<String>("nodeQuery")?;
+            opts.require::<String>("edgeQuery")?;
+            opts.take::<String>("weightColumn")?;
+            Self {
+                include_reverse: opts.take::<bool>("includeReverse")?.unwrap_or(true),
+                ..Self::default()
             }
-            let Some(arr) = v.as_array() else {
-                tracing::warn!(
-                    value = %v,
-                    "projection scoping value is neither a string nor an array; ignoring it, \
-                     which leaves the projection UNSCOPED for this key",
-                );
-                return Vec::new();
+        } else if named {
+            opts.set_mode(NAMED);
+            opts.require::<String>("name")?;
+            Self {
+                include_reverse: true,
+                ..Self::default()
+            }
+        } else {
+            opts.set_mode(NATIVE);
+            let node_labels = take_names(&mut opts, "nodeLabels")?;
+            let edge_types = take_names(&mut opts, "edgeTypes")?;
+            let alias = take_names(&mut opts, "relationshipTypes")?;
+            let edge_types = match (edge_types, alias) {
+                (Some(_), Some(_)) => {
+                    return Err(opts.invalid(
+                        "relationshipTypes",
+                        "is an alias of 'edgeTypes'; give one of them, not both",
+                    ));
+                }
+                (a, b) => a.or(b).unwrap_or_default(),
             };
-            arr.iter()
-                .filter_map(|s| s.as_str().map(str::to_owned))
-                .collect()
-        }
-
-        let node_labels = cfg.get("nodeLabels").map(string_array).unwrap_or_default();
-        // `relationshipTypes` is the openCypher-flavored alias the native
-        // procedures already accept as a synonym for `edgeTypes`.
-        let edge_types = cfg
-            .get("edgeTypes")
-            .or_else(|| cfg.get("relationshipTypes"))
-            .map(string_array)
-            .unwrap_or_default();
-        let weight_property = cfg
-            .get("weightProperty")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let include_reverse = cfg
-            .get("includeReverse")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        let node_properties = cfg
-            .get("nodeProperties")
-            .map(string_array)
-            .unwrap_or_default();
-        let edge_properties = cfg
-            .get("edgeProperties")
-            .map(string_array)
-            .unwrap_or_default();
-        // G9: explicit opt-in to a whole-graph projection. Absent/false means an
-        // unscoped projection is rejected fail-loud by the bridge.
-        let project_all = cfg
-            .get("projectAll")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-
-        Self {
-            node_labels,
-            edge_types,
-            weight_property,
-            include_reverse,
-            node_properties,
-            edge_properties,
-            project_all,
-        }
+            Self {
+                node_labels: node_labels.unwrap_or_default(),
+                edge_types,
+                weight_property: opts.take::<String>("weightProperty")?,
+                include_reverse: opts.take::<bool>("includeReverse")?.unwrap_or(true),
+                node_properties: take_names(&mut opts, "nodeProperties")?.unwrap_or_default(),
+                edge_properties: take_names(&mut opts, "edgeProperties")?.unwrap_or_default(),
+                // G9: explicit opt-in to a whole-graph projection. Absent or
+                // false means an unscoped projection is refused by the bridge.
+                project_all: opts.take::<bool>("projectAll")?.unwrap_or(false),
+            }
+        };
+        opts.finish()?;
+        Ok(spec)
     }
 
     /// Keys that mark a trailing CALL argument as a projection-config object
@@ -512,9 +570,10 @@ impl GraphProjectionSpec {
                 format!("scope `{name}` must be a projection-config object, got {value}")
             })?;
             let graph_ref = Self::is_query_graph_ref(obj).then(|| value.clone());
+            let spec = Self::from_config_object(obj).map_err(|e| format!("scope `{name}`: {e}"))?;
             out.push(GraphScopeSpec {
                 name: name.clone(),
-                spec: Self::from_config_object(obj),
+                spec,
                 graph_ref,
             });
         }
@@ -591,9 +650,16 @@ impl GraphProjectionSpec {
     /// to [`Self::from_config_object`]) and is ignored by the bridge in favor of
     /// the pre-built projection — but the object is still stripped here so it
     /// never reaches the guest function.
-    #[must_use]
-    pub fn take_from_args(args: &mut Vec<serde_json::Value>) -> Option<Self> {
-        Self::take_config_from_args(args).map(|cfg| Self::from_config_object(&cfg))
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_config_object`].
+    pub fn take_from_args(
+        args: &mut Vec<serde_json::Value>,
+    ) -> Result<Option<Self>, uni_common::options::OptionError> {
+        Self::take_config_from_args(args)
+            .map(|cfg| Self::from_config_object(&cfg))
+            .transpose()
     }
 }
 
@@ -750,7 +816,8 @@ mod projection_knob_contract {
             };
             let mut obj = serde_json::Map::new();
             obj.insert(key.to_string(), sample);
-            let spec = GraphProjectionSpec::from_config_object(&obj);
+            let spec =
+                GraphProjectionSpec::from_config_object(&obj).expect("a well-formed knob parses");
             let honored = match knob {
                 ProjectionKnob::NodeLabels => spec.node_labels == ["X"],
                 ProjectionKnob::EdgeTypes => spec.edge_types == ["X"],
@@ -870,7 +937,7 @@ mod tests {
     fn a_scalar_edge_types_scopes_rather_than_widening_the_projection() {
         let cfg: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"edgeTypes": "KNOWS"}"#).expect("config parses");
-        let spec = GraphProjectionSpec::from_config_object(&cfg);
+        let spec = GraphProjectionSpec::from_config_object(&cfg).expect("config parses");
         assert_eq!(
             spec.edge_types,
             vec!["KNOWS".to_owned()],
@@ -879,13 +946,63 @@ mod tests {
         );
     }
 
+    /// The graph-reference keys are read as strictly as a `uni.algo.*`
+    /// `graphRef`; the algorithm's own keys are left to its signature.
+    #[test]
+    fn projection_keys_are_honoured_or_refused() {
+        let parse = |json: &str| {
+            let cfg: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(json).expect("config parses");
+            GraphProjectionSpec::from_config_object(&cfg)
+        };
+        for (json, key) in [
+            (r#"{"nodeLabels": 7}"#, "nodeLabels"),
+            (r#"{"nodeLabels": ["N", 3]}"#, "nodeLabels"),
+            (r#"{"includeReverse": "no"}"#, "includeReverse"),
+            (r#"{"weightProperty": 1}"#, "weightProperty"),
+            (r#"{"projectAll": 1}"#, "projectAll"),
+            (
+                r#"{"edgeTypes": ["E"], "relationshipTypes": ["F"]}"#,
+                "relationshipTypes",
+            ),
+            (
+                r#"{"nodeLabels": ["N"], "weightColumn": "w"}"#,
+                "weightColumn",
+            ),
+            (
+                r#"{"nodeQuery": "q", "edgeQuery": "q", "nodeProperties": ["p"]}"#,
+                "nodeProperties",
+            ),
+            (r#"{"nodeQuery": "q"}"#, "edgeQuery"),
+            (
+                r#"{"nodeQuery": "q", "edgeQuery": "q", "name": "g"}"#,
+                "name",
+            ),
+        ] {
+            let err = parse(json).expect_err(json);
+            let text = err.to_string();
+            assert!(
+                text.starts_with("InvalidOption: graphRef: "),
+                "{json}: {text}"
+            );
+            assert!(text.contains(key), "{json}: {text}");
+        }
+        // The algorithm's own option is not a projection key.
+        let spec = parse(r#"{"nodeLabels": ["N"], "alpha": 0.5}"#).expect("guest key left alone");
+        assert_eq!(spec.node_labels, ["N"]);
+        // A Cypher projection keeps only includeReverse in the spec.
+        let spec = parse(r#"{"nodeQuery": "q", "edgeQuery": "q", "includeReverse": false}"#)
+            .expect("cypher config parses");
+        assert!(!spec.include_reverse);
+    }
+
     /// The array form keeps working, and the alias is still honoured.
     #[test]
     fn an_array_edge_types_still_scopes_as_before() {
         let cfg: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"relationshipTypes": ["KNOWS", "LIKES"]}"#)
                 .expect("config parses");
-        let spec = GraphProjectionSpec::from_config_object(&cfg);
+        let spec = GraphProjectionSpec::from_config_object(&cfg).expect("config parses");
         assert_eq!(
             spec.edge_types,
             vec!["KNOWS".to_owned(), "LIKES".to_owned()],
@@ -933,7 +1050,7 @@ mod tests {
         let mut args: Vec<serde_json::Value> =
             serde_json::from_str(r#"[1, {"scopes": {"agg": {"nodeLabels": ["N"]}}}]"#)
                 .expect("valid json");
-        let spec = super::GraphProjectionSpec::take_from_args(&mut args);
+        let spec = super::GraphProjectionSpec::take_from_args(&mut args).expect("config parses");
         assert!(
             spec.is_some(),
             "the trailing object must be taken as config"
@@ -947,7 +1064,8 @@ mod tests {
     fn scopes_parse_per_scope_and_keep_their_mode() {
         let scopes = super::GraphProjectionSpec::scopes_from_config_object(&cfg(r#"{"scopes": {
                  "agg": {"nodeLabels": ["Cell"], "edgeTypes": ["AGG"], "weightProperty": "w"},
-                 "flow": {"nodeQuery": "MATCH (c) RETURN id(c) AS id"}
+                 "flow": {"nodeQuery": "MATCH (c) RETURN id(c) AS id",
+                          "edgeQuery": "MATCH (a)-->(b) RETURN id(a) AS source, id(b) AS target"}
                }}"#))
         .expect("well-formed scopes");
         assert_eq!(scopes.len(), 2);

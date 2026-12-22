@@ -470,13 +470,15 @@ class HybridSearchConfig:
     """Configuration for three-way fused hybrid search (``uni.search``).
 
     Each ``*_property`` is ``None`` when that retrieval arm is off. ``query_text``
-    is the shared string that drives both FTS matching and dense auto-embed;
+    is the shared string that drives both FTS matching and dense auto-embed
+    (``None`` when no text was given: it binds ``null``, which the engine
+    refuses only when an arm needs a text);
     ``query_vector`` holds a precomputed dense vector (``None`` ⇒ auto-embed from
     ``query_text``). ``sparse_query`` is the coerced ``(indices, values)`` pair
     (``None`` ⇒ sparse arm off).
     """
 
-    query_text: str
+    query_text: str | None
     k: int
     vector_property: str | None = None
     fts_property: str | None = None
@@ -943,11 +945,9 @@ class _QueryBuilderBase(Generic[NodeT]):
             if _name is not None:
                 _validate_property(_name)
 
-        resolved_text = (
-            query_text
-            if query_text is not None
-            else (fts_text if fts_text is not None else "")
-        )
+        # No text binds null: the engine refuses a text nothing reads (a
+        # precomputed vector with no fts arm) and a missing text an arm needs.
+        resolved_text = query_text if query_text is not None else fts_text
 
         new = self._clone()
         new._hybrid_search = HybridSearchConfig(
@@ -1209,7 +1209,7 @@ class _QueryBuilderBase(Generic[NodeT]):
             prop_entries.append(f"sparse: '{hs.sparse_property}'")
         properties_map = "{" + ", ".join(prop_entries) + "}"
 
-        # query_text (arg 2) — always bound.
+        # query_text (arg 2) — always bound; None binds null.
         params["qtext"] = hs.query_text
 
         # query_vector (arg 3) — $qvec when precomputed, else null (auto-embed).

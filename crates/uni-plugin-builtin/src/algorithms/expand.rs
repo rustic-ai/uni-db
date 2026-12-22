@@ -114,41 +114,23 @@ fn parse_config(config_json: &str) -> Result<ExpandConfig, FnError> {
             )
         })?;
 
-    // First-party providers keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut spec = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    let mut direction = Direction::Out;
-    let mut min_level = 0_i64;
-    let mut max_level = i64::MAX;
-
-    if let Some(cfg) = args.get(1).and_then(serde_json::Value::as_object) {
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            spec.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            spec.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        direction = match cfg.get("direction").and_then(serde_json::Value::as_str) {
-            Some("in") => Direction::In,
-            Some("both") => Direction::Both,
-            _ => Direction::Out,
-        };
-        if let Some(m) = cfg.get("minLevel").and_then(serde_json::Value::as_i64) {
-            min_level = m;
-        }
-        if let Some(m) = cfg.get("maxLevel").and_then(serde_json::Value::as_i64) {
-            max_level = m;
-        }
-    }
+    let (mut spec, (direction, min_level, max_level)) =
+        crate::algorithms::bridge::read_provider_config("uni.path.expand", args.get(1), |o| {
+            let direction = match o.take_enum("direction", &["out", "in", "both"])? {
+                Some("in") => Direction::In,
+                Some("both") => Direction::Both,
+                _ => Direction::Out,
+            };
+            let min_level = o.take_in::<i64, _>("minLevel", 0..)?.unwrap_or(0);
+            let max_level = o.take_in::<i64, _>("maxLevel", 0..)?.unwrap_or(i64::MAX);
+            if min_level > max_level {
+                return Err(o.invalid(
+                    "minLevel",
+                    format!("({min_level}) must not exceed 'maxLevel' ({max_level})"),
+                ));
+            }
+            Ok((direction, min_level, max_level))
+        })?;
 
     // Inbound / both traversal needs reverse adjacency materialized.
     if matches!(direction, Direction::In | Direction::Both) {

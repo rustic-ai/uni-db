@@ -96,33 +96,14 @@ fn parse_config(config_json: &str) -> Result<(u64, GraphProjectionSpec), FnError
         })?;
 
     // Optional second-arg config object selects the projection subgraph.
-    // First-party providers keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut spec = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    if let Some(cfg) = args.get(1).and_then(serde_json::Value::as_object) {
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            spec.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            spec.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        // Inbound traversal needs reverse adjacency materialized.
-        if cfg
-            .get("reverse")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            spec.include_reverse = true;
-        }
+    let (mut spec, reverse) = crate::algorithms::bridge::read_provider_config(
+        "uni.algo.reachability",
+        args.get(1),
+        |o| Ok(o.take::<bool>("reverse")?.unwrap_or(false)),
+    )?;
+    // Inbound traversal needs reverse adjacency materialized.
+    if reverse {
+        spec.include_reverse = true;
     }
 
     #[allow(

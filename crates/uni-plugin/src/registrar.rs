@@ -245,7 +245,10 @@ impl<'a> PluginRegistrar<'a> {
     /// # Errors
     ///
     /// Returns [`PluginError::CapabilityRequired`] if the procedure's mode's
-    /// required capability is absent.
+    /// required capability is absent, and
+    /// [`PluginError::ProcedureSignatureInvalid`] for a `Read`-mode procedure
+    /// declaring `SideEffects::Writes`: the mode decides whether a procedure
+    /// gets a writer, so that declaration could not be honoured.
     pub fn procedure(
         &mut self,
         qname: QName,
@@ -253,6 +256,18 @@ impl<'a> PluginRegistrar<'a> {
         p: Arc<dyn ProcedurePlugin>,
     ) -> Result<&mut Self, PluginError> {
         use crate::traits::procedure::ProcedureMode;
+        if sig.mode == ProcedureMode::Read
+            && sig.side_effects == crate::capability::SideEffects::Writes
+        {
+            return Err(PluginError::ProcedureSignatureInvalid {
+                procedure: qname.to_string(),
+                reason: "declares side_effects Writes with ProcedureMode::Read; a Read-mode \
+                         procedure runs without a writer and cannot write. Declare \
+                         ProcedureMode::Write for a procedure that writes, or side_effects \
+                         ReadOnly for one that does not"
+                    .to_owned(),
+            });
+        }
         self.require(&Capability::Procedure)?;
         match sig.mode {
             ProcedureMode::Write => self.require(&Capability::ProcedureWrites)?,

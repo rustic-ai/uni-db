@@ -53,10 +53,12 @@ fn compute_harmonic_score(graph: &GraphProjection, start: u32) -> f64 {
     // Harmonic centrality: sum of 1/d(start, v) over all reachable
     // v != start. Unreachable nodes (INFINITY) and the source itself
     // (distance 0) contribute nothing.
+    // Folded from +0.0: `Iterator::sum` over `f64` starts from -0.0, so a node
+    // that reaches nothing scored -0.0.
     dist.into_iter()
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| 1.0 / d)
-        .sum()
+        .fold(0.0, |acc, x| acc + x)
 }
 
 #[cfg(test)]
@@ -80,5 +82,25 @@ mod tests {
         assert!((map[&Vid::from(0)] - 1.5).abs() < 1e-6);
         assert!((map[&Vid::from(1)] - 1.0).abs() < 1e-6);
         assert!((map[&Vid::from(2)] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_node_that_reaches_nothing_scores_positive_zero() {
+        // 0 -> 1: node 1 reaches nothing, and an isolated node 2 neither.
+        let vids = vec![Vid::from(0), Vid::from(1), Vid::from(2)];
+        let edges = vec![(Vid::from(0), Vid::from(1))];
+        let graph = build_test_graph(vids, edges);
+
+        let result = HarmonicCentrality::run(&graph, HarmonicCentralityConfig::default());
+        let map: std::collections::HashMap<_, _> = result.scores.into_iter().collect();
+
+        for vid in [Vid::from(1), Vid::from(2)] {
+            assert_eq!(
+                map[&vid].to_bits(),
+                0.0f64.to_bits(),
+                "score of {vid:?} is {:?}, not +0.0",
+                map[&vid]
+            );
+        }
     }
 }

@@ -434,6 +434,13 @@ class TestHybridSearchCypher:
         assert "$qtext, $qvec, 10, $filter," in cypher
         assert params["filter"] == "node.active = true"
 
+    def test_no_text_binds_null(self):
+        # A precomputed vector with no fts arm reads no text: bind null, which
+        # the engine accepts (an unread non-empty text is refused there).
+        q = self._make_builder().hybrid_search(vector=("embedding", [1.0]))
+        _cypher, params = q._build_cypher()
+        assert params["qtext"] is None
+
     def test_no_sources_raises(self):
         with pytest.raises(QueryError):
             self._make_builder().hybrid_search(k=10)

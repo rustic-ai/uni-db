@@ -160,6 +160,7 @@ fn parse_config(config_json: &str) -> Result<(Vec<Vid>, f64, GraphProjectionSpec
         Some(serde_json::Value::Object(cfg)) => {
             GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcpagerank")?;
             GraphProjectionSpec::from_config_object(cfg)
+                .map_err(|e| FnError::new(0x802, e.to_string()))?
         }
         _ => GraphProjectionSpec::default(),
     };

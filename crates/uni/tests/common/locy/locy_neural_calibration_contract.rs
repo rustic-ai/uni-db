@@ -443,3 +443,63 @@ async fn model_version_is_surfaced_in_explain() -> Result<()> {
     assert_eq!(call.model_version.as_deref(), Some("3.1.0"));
     Ok(())
 }
+
+/// An `ASSUME` body whose rule invokes the program's model `scorer`.
+fn assume_program(calibration: &str) -> String {
+    format!(
+        "{}ASSUME {{ CREATE (:Supplier {{name: 'H'}}) }} THEN {{\n\
+         {RULE}{QUERY}}}\n",
+        model(calibration)
+    )
+}
+
+/// The rows of the single `QUERY` inside the program's single `ASSUME`.
+fn assume_query_rows(result: &uni_db::locy::LocyResult) -> Vec<uni_db::locy::FactRow> {
+    let body = result
+        .command_results()
+        .iter()
+        .find_map(|r| match r {
+            CommandResult::Assume { results, .. } => Some(results.clone()),
+            _ => None,
+        })
+        .expect("assume result");
+    body.iter()
+        .find_map(|r| match r {
+            CommandResult::Query(rows) => Some(rows.clone()),
+            _ => None,
+        })
+        .expect("query result inside the assume body")
+}
+
+#[tokio::test]
+async fn assume_body_rule_invokes_program_model() -> Result<()> {
+    let db = db_with_suppliers(&["A"]).await?;
+    let result = db
+        .session()
+        .locy_with(&assume_program("CALIBRATION platt_scaling"))
+        .with_config(config_with(wrapped(0.9, Arc::new(PLATT))))
+        .run()
+        .await?;
+    let rows = assume_query_rows(&result);
+    let expected = platt_of_0_9();
+    let got = risks(&rows);
+    assert_eq!(got.len(), 2, "A and the hypothetical H: {got:?}");
+    for risk in got {
+        assert!((risk - expected).abs() < 1e-9, "risk {risk} != {expected}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn assume_body_declared_calibration_without_calibrator_is_refused() -> Result<()> {
+    let db = db_with_suppliers(&["A"]).await?;
+    let result = db
+        .session()
+        .locy_with(&assume_program("CALIBRATION platt_scaling"))
+        .with_config(config_with(bare(0.9)))
+        .run()
+        .await;
+    let err = result.expect_err("a declared calibration with a bare classifier must refuse");
+    assert_calibration_refused(&err, "platt_scaling", "a classifier with no calibrator");
+    Ok(())
+}

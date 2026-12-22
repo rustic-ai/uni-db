@@ -1458,17 +1458,51 @@ pub(crate) fn json_to_value(jv: &serde_json::Value) -> Value {
 // ---------------------------------------------------------------------------
 
 /// Extract a required string argument from the argument list at a given position.
+///
+/// # Errors
+///
+/// [`positional_arg_error`] when the argument is missing or not a string.
 pub(crate) fn require_string_arg(
     args: &[Value],
     index: usize,
-    description: &str,
+    procedure: &str,
+    name: &str,
 ) -> DFResult<String> {
-    args.get(index)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!("{description} must be a string"))
-        })
+    let arg = args.get(index);
+    arg.and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| positional_arg_error(procedure, name, index, "a string", arg))
+}
+
+/// The refusal of a mistyped positional procedure argument.
+///
+/// It carries the `InvalidOption:` tag with the procedure as its context, so
+/// the API reports `UniError::InvalidArgument { arg: procedure }` (Python:
+/// `UniInvalidArgumentError`), as it does for a bad option-map key.
+pub(crate) fn positional_arg_error(
+    procedure: &str,
+    name: &str,
+    index: usize,
+    expected: &str,
+    got: Option<&Value>,
+) -> datafusion::error::DataFusionError {
+    let got = match got {
+        None => "nothing (the argument is missing)".to_owned(),
+        Some(Value::Int(i)) => format!("the integer {i}"),
+        Some(Value::Float(f)) => format!("the float {f}"),
+        Some(Value::String(s)) => format!("the string {s:?}"),
+        Some(v) => v.type_name().to_owned(),
+    };
+    let err = uni_common::options::OptionError::new(
+        procedure,
+        Some(name),
+        uni_common::options::OptionErrorKind::WrongType,
+        format!(
+            "argument '{name}' (position {}) must be {expected}, got {got}",
+            index + 1
+        ),
+    );
+    datafusion::error::DataFusionError::Execution(err.to_string())
 }
 
 /// Extract an optional filter string from the argument list.

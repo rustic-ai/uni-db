@@ -96,6 +96,18 @@ pub enum PluginError {
         reason: String,
     },
 
+    /// A procedure signature contradicts itself, so the engine could not
+    /// honour it as declared (a `Read`-mode procedure declaring
+    /// `SideEffects::Writes`: the mode, not the declaration, decides whether
+    /// it gets a writer).
+    #[error("procedure {procedure}: invalid signature: {reason}")]
+    ProcedureSignatureInvalid {
+        /// The procedure's qualified name.
+        procedure: String,
+        /// What contradicts what, and what to declare instead.
+        reason: String,
+    },
+
     /// The manifest's `side_effects`, `determinism` or `provides` does not
     /// match what the plugin's `register()` actually registered.
     #[error("plugin {plugin}: manifest does not match its registrations: {message}")]

@@ -2241,13 +2241,15 @@ impl GraphCompute for AlgoSession {
             };
         }
         let vals = t.values();
+        // Sums fold from +0.0: `Iterator::sum` over `f64` starts from -0.0, so
+        // a reduction over no element returned -0.0 to the guest.
         let result = match op {
             ReduceOp::Sum => vals
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| included(i))
                 .map(|(_, v)| *v)
-                .sum(),
+                .fold(0.0, |acc, x| acc + x),
             ReduceOp::Count => vals
                 .iter()
                 .enumerate()
@@ -2258,13 +2260,13 @@ impl GraphCompute for AlgoSession {
                 .enumerate()
                 .filter(|&(i, _)| included(i))
                 .map(|(_, v)| v.abs())
-                .sum(),
+                .fold(0.0, |acc, x| acc + x),
             ReduceOp::NormL2 => vals
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| included(i))
                 .map(|(_, v)| v * v)
-                .sum::<f64>()
+                .fold(0.0, |acc: f64, x| acc + x)
                 .sqrt(),
             ReduceOp::Min => vals
                 .iter()
@@ -2400,7 +2402,7 @@ impl GraphCompute for AlgoSession {
             .iter()
             .zip(tb.values())
             .map(|(x, y)| (x - y).abs())
-            .sum())
+            .fold(0.0, |acc, x| acc + x))
     }
 
     fn emit(&mut self, cols: &[(&str, Handle)]) -> Result<(), FnError> {

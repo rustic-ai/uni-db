@@ -53,7 +53,9 @@ pub struct ProcedureSignature {
     pub yields: Vec<Field>,
     /// Mode declaration — drives capability requirements.
     pub mode: ProcedureMode,
-    /// Declared side-effects.
+    /// Declared side-effects. `Writes` requires a writing mode (refused at
+    /// registration with `Read`); `ExternalIo` refuses the procedure in
+    /// `ASSUME` bodies and session-level Locy programs (see [`SideEffects`]).
     pub side_effects: SideEffects,
     /// Optional retry contract for atomic / CAS-style procedures.
     pub retry_contract: Option<RetryContract>,

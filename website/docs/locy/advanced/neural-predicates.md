@@ -47,6 +47,8 @@ The invocation can appear:
 - In `ALONG` position — produces a path-carried scalar.
 - Inside `MNOR(...)` or `MPROD(...)` — feeds the classifier output through a probabilistic aggregate.
 
+A rule defined inside an `ASSUME ... THEN { }` body invokes the program's models the same way (the body sees the program's `CREATE MODEL` declarations as it sees its rules, and a declared `CALIBRATION` is enforced there too).
+
 At invocation time the runtime:
 
 1. Builds one `ClassifyInput` per matching row, where the input dict is keyed by the model's `INPUT` binding name and the value is the evaluated argument expression at the call site (so `failure_likelihood(a.score)` produces `{"a": <a.score value>}`).

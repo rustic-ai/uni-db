@@ -790,7 +790,7 @@ A guest declaring `args: ["value"]` can be called with a Cypher list directly �
 CALL p.spread([1, 2, 3], {nodeLabels: ['N'], edgeTypes: ['E']})
 ```
 
-The trailing projection-config object (`{nodeLabels, edgeTypes, includeReverse, projectAll, ...}`) is an implicit optional last argument on every guest algorithm — it need not be declared in `args`.
+The trailing projection-config object (`{nodeLabels, edgeTypes, includeReverse, projectAll, ...}`) is an implicit optional last argument on every guest algorithm — it need not be declared in `args`. Its graph-reference keys are read as strictly as a `uni.algo.*` `graphRef`: a mistyped value (`nodeLabels: 7`, a non-string list element, `includeReverse: 'no'`), both `edgeTypes` and its alias `relationshipTypes`, keys of two modes (Native `nodeLabels`/`edgeTypes` beside Cypher `nodeQuery`/`edgeQuery`/`weightColumn` or Named `name`), or a Native-only knob (`nodeProperties`, `edgeProperties`, `projectAll`, `weightProperty`) on a Cypher or Named projection is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`). Keys that are not projection keys belong to the algorithm and are checked by its own signature.
 
 ### Projection scoping is fail-loud (breaking change)
 

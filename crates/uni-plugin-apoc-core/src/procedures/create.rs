@@ -38,9 +38,10 @@ fn uuid_sig(docs: &str) -> ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Utf8, false)],
         mode: ProcedureMode::Read,
-        // Side effect: marks this as nondeterministic so the planner
-        // doesn't cache call results.
-        side_effects: SideEffects::ExternalIo,
+        // Generating a UUID acts on nothing outside the database: it is
+        // nondeterministic, not external I/O. `ExternalIo` would refuse it in
+        // ASSUME bodies and session-level Locy programs.
+        side_effects: SideEffects::ReadOnly,
         retry_contract: None,
         batch_input: None,
         docs: docs.to_owned(),
@@ -57,7 +58,7 @@ fn uuids_sig(docs: &str) -> ProcedureSignature {
         }],
         yields: vec![Field::new("result", DataType::Utf8, false)],
         mode: ProcedureMode::Read,
-        side_effects: SideEffects::ExternalIo,
+        side_effects: SideEffects::ReadOnly,
         retry_contract: None,
         batch_input: None,
         docs: docs.to_owned(),

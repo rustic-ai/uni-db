@@ -10,4 +10,5 @@ pub mod plugin_replacement_scan_dispatch;
 pub mod plugin_storage_catalog;
 pub mod plugin_surface_refusals;
 pub mod plugin_virtual_label_dispatch;
+pub mod procedure_side_effects;
 pub mod window_fn_dispatch;

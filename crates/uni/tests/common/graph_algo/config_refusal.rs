@@ -562,3 +562,37 @@ async fn weight_reading_algorithms_take_a_native_weight() -> Result<()> {
     }
     Ok(())
 }
+
+/// An argument of the wrong type, a missing argument or one too many is the
+/// caller's mistake: `InvalidArgument` naming the procedure and the argument,
+/// as a mistyped config key is.
+#[tokio::test]
+async fn algo_signature_argument_errors_are_invalid_argument() -> Result<()> {
+    let db = open().await?;
+    let a = vid_of(&db, "a").await?;
+    let c = vid_of(&db, "c").await?;
+    for (cypher, procedure, needle) in [
+        (
+            format!(
+                "CALL uni.algo.pageRank({NATIVE}, {{dampingFactor: 'high'}}) YIELD nodeId RETURN 1"
+            ),
+            "uni.algo.pageRank",
+            "dampingFactor",
+        ),
+        (
+            format!("CALL uni.algo.shortestPath({a}, {c}, 'E') YIELD length RETURN length"),
+            "uni.algo.shortestPath",
+            "relationshipTypes",
+        ),
+        (
+            format!("CALL uni.algo.shortestPath({a}, {c}) YIELD length RETURN length"),
+            "uni.algo.shortestPath",
+            "at least 3",
+        ),
+    ] {
+        let (arg, message) = refused(&db, &cypher).await;
+        assert_eq!(arg, procedure, "{cypher}: {message}");
+        assert!(message.contains(needle), "{cypher}: {message}");
+    }
+    Ok(())
+}

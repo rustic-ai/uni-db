@@ -170,6 +170,18 @@ pub fn is_admin_statement(
     .is_ok()
 }
 
+/// The name of every procedure `query` calls, at any depth, in call order
+/// (the walk of [`strongest_procedure_mode`]).
+///
+/// For gates that depend on a procedure's declaration beyond its mode, such
+/// as its declared side effects.
+#[must_use]
+pub fn called_procedures(query: &CypherQuery) -> Vec<String> {
+    let mut names = Vec::new();
+    for_each_procedure(query, &mut |name| names.push(name.to_owned()));
+    names
+}
+
 /// Calls `f` with the name of every procedure `query` calls, at any depth:
 /// `CALL { … }` bodies, `UNION` arms, `EXPLAIN`, time travel, `FOREACH`
 /// bodies and expression subqueries (`EXISTS`, `COUNT`, `COLLECT`).

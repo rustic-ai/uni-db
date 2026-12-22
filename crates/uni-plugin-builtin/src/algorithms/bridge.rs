@@ -782,7 +782,9 @@ impl ProjectionPlan {
     ///
     /// # Errors
     /// Returns `0x86E` when a `scopes` map is malformed — an unnamed scope, a
-    /// non-object scope value, or a scope called `graph`.
+    /// non-object scope value, or a scope called `graph` — or when a
+    /// projection key of the primary or a scope is refused by
+    /// [`GraphProjectionSpec::from_config_object`].
     pub fn take_from_args(args: &mut Vec<serde_json::Value>) -> Result<Self, FnError> {
         let Some(cfg) = GraphProjectionSpec::take_config_from_args(args) else {
             return Ok(Self {
@@ -799,12 +801,85 @@ impl ProjectionPlan {
         })?;
         let primary_graph_ref = GraphProjectionSpec::is_query_graph_ref(&cfg)
             .then(|| serde_json::Value::Object(cfg.clone()));
+        let primary = GraphProjectionSpec::from_config_object(&cfg).map_err(|e| {
+            FnError::new(
+                crate::algorithms::graph_compute::error::ARG_VALIDATION,
+                e.to_string(),
+            )
+        })?;
         Ok(Self {
-            primary: GraphProjectionSpec::from_config_object(&cfg),
+            primary,
             primary_graph_ref,
             scopes,
         })
     }
+}
+
+/// Reads a first-party provider's config object through
+/// [`uni_common::options::OptionMap`]: `nodeLabels` / `edgeTypes` (a list of
+/// names, or one name), then the provider's own keys through `extra`, then
+/// refuses every key nobody read.
+///
+/// The returned spec keeps the first-party whole-graph default
+/// (`project_all: true`, G9); a named `nodeLabels` / `edgeTypes` still scopes
+/// it. `null` or an absent config reads as an empty one.
+///
+/// # Errors
+///
+/// `0x86E` (`ARG_VALIDATION`) carrying the `InvalidOption:` tag, so the API
+/// reports `UniError::InvalidArgument { arg: procedure }`: a config that is
+/// not a map, a `scopes` map, a mistyped value, or an unknown key.
+pub(crate) fn read_provider_config<T>(
+    procedure: &str,
+    config: Option<&serde_json::Value>,
+    extra: impl FnOnce(
+        &mut uni_common::options::OptionMap<'static>,
+    ) -> Result<T, uni_common::options::OptionError>,
+) -> Result<(GraphProjectionSpec, T), FnError> {
+    use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
+    let refuse = |e: OptionError| {
+        FnError::new(
+            crate::algorithms::graph_compute::error::ARG_VALIDATION,
+            e.to_string(),
+        )
+    };
+    let empty = serde_json::Map::new();
+    let cfg = match config {
+        None | Some(serde_json::Value::Null) => &empty,
+        Some(serde_json::Value::Object(cfg)) => cfg,
+        Some(other) => {
+            return Err(refuse(OptionError::new(
+                procedure,
+                None,
+                OptionErrorKind::NotAMap,
+                format!("the config argument must be a map, got {other}"),
+            )));
+        }
+    };
+    GraphProjectionSpec::reject_scopes(cfg, procedure)?;
+    let mut opts = OptionMap::from_json_map(procedure, cfg).map_err(refuse)?;
+    let names = |opts: &mut OptionMap<'static>, key: &str| -> Result<Vec<String>, OptionError> {
+        match opts.take_value(key) {
+            None => Ok(Vec::new()),
+            Some(v) => match v.as_ref() {
+                uni_common::Value::String(one) => Ok(vec![one.clone()]),
+                other => opts.read::<Vec<String>>(key, other),
+            },
+        }
+    };
+    let node_labels = names(&mut opts, "nodeLabels").map_err(refuse)?;
+    let edge_types = names(&mut opts, "edgeTypes").map_err(refuse)?;
+    let rest = extra(&mut opts).map_err(refuse)?;
+    opts.finish().map_err(refuse)?;
+    Ok((
+        GraphProjectionSpec {
+            node_labels,
+            edge_types,
+            project_all: true,
+            ..GraphProjectionSpec::default()
+        },
+        rest,
+    ))
 }
 
 impl std::fmt::Debug for BoundProjections {

@@ -103,6 +103,14 @@ No more generating the plugin once per arity, and no more padding unused slots w
 
     **Migration:** name `nodeLabels` / `edgeTypes` (the recommended pattern — unaffected), or add `{projectAll: true}` where you relied on the old whole-graph default. First-party `uni.algo.gc*` procedures opt into the whole graph automatically; third-party guests must scope explicitly or pass `projectAll: true`.
 
+The trailing projection-config object is honoured or refused, never partly read. Its graph-reference keys are read as strictly as a `uni.algo.*` `graphRef`: a mistyped value
+(`nodeLabels: 7`, a non-string list element, `includeReverse: 'no'`), both `edgeTypes` and its
+alias `relationshipTypes`, keys of two modes (Native `nodeLabels`/`edgeTypes` beside Cypher
+`nodeQuery`/`edgeQuery`/`weightColumn` or Named `name`), or a Native-only knob
+(`nodeProperties`, `edgeProperties`, `projectAll`, `weightProperty`) on a Cypher or Named
+projection is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`).
+Keys that are not projection keys belong to the algorithm and are checked by its own signature.
+
 Two further guardrails make a mis-scoped or mis-sized projection fail with a clear message instead of a downstream surprise:
 
 - A whole-graph (`projectAll`) projection **fails loud, naming the label**, if the store holds vertices under an undeclared (schemaless) label — declare it first, or scope the projection to the labels you mean.

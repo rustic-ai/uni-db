@@ -48,7 +48,7 @@ impl AlgoProcedure for AStarProcedure {
         args: Vec<Value>,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
         let signature = self.signature();
-        let args = match signature.validate_args(args) {
+        let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return err_stream(e),
         };

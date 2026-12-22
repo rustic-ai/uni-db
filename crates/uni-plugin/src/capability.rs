@@ -885,9 +885,14 @@ pub enum SideEffects {
     /// Reads only. Pure or session-scoped data access.
     #[default]
     ReadOnly,
-    /// May write to the graph.
+    /// May write to the graph. A procedure that writes must also be
+    /// `ProcedureMode::Write` (or `Schema` / `Dbms`): a `Read`-mode procedure
+    /// declaring this is refused at registration.
     Writes,
-    /// May perform external I/O (network, filesystem).
+    /// Acts outside the database (network calls, files). No rollback reaches
+    /// such an effect, so a procedure declaring it is refused where the engine
+    /// discards or defers what a command did: an `ASSUME` body and a
+    /// session-level Locy program. Nondeterminism alone is not external I/O.
     ExternalIo,
 }
 

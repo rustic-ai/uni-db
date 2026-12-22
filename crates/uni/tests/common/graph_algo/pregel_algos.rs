@@ -186,3 +186,107 @@ async fn expand_respects_depth_direction_and_min_level() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The config map of every first-party provider is read through `OptionMap`:
+/// a mistyped value, a key the provider does not read (PageRank here is
+/// unweighted, so `weightProperty`), or a non-map config is refused with
+/// `UniError::InvalidArgument` naming the procedure. Before, unknown keys were
+/// dropped and bad values fell back to defaults (a bad `direction` became
+/// `out`, a bare-string `nodeLabels` projected the whole graph).
+#[tokio::test]
+async fn provider_config_keys_are_honoured_or_refused() -> anyhow::Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let [vid_a, ..] = build_graph(&db).await?;
+    let session = db.session();
+    let scope = "nodeLabels: ['Page'], edgeTypes: ['LINK']";
+    for (cypher, procedure, needle) in [
+        (
+            format!(
+                "CALL uni.path.expand({vid_a}, {{{scope}, direction: 'up'}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.path.expand",
+            "direction",
+        ),
+        (
+            format!(
+                "CALL uni.path.expand({vid_a}, {{{scope}, maxLevel: 'two'}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.path.expand",
+            "maxLevel",
+        ),
+        (
+            format!(
+                "CALL uni.path.expand({vid_a}, {{{scope}, minLevel: 3, maxLevel: 1}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.path.expand",
+            "minLevel",
+        ),
+        (
+            format!(
+                "CALL uni.algo.reachability({vid_a}, {{{scope}, revrese: true}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.reachability",
+            "revrese",
+        ),
+        (
+            format!(
+                "CALL uni.algo.reachability({vid_a}, {{nodeLabels: 7}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.reachability",
+            "nodeLabels",
+        ),
+        (
+            format!(
+                "CALL uni.algo.pagerank({{{scope}, weightProperty: 'w'}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.pagerank",
+            "weightProperty",
+        ),
+        (
+            format!(
+                "CALL uni.algo.pagerank({{{scope}, damping: 'high'}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.pagerank",
+            "damping",
+        ),
+        (
+            format!(
+                "CALL uni.algo.sssp({vid_a}, {{{scope}, weightProperty: 3}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.sssp",
+            "weightProperty",
+        ),
+        (
+            format!(
+                "CALL uni.algo.gcwalks([{vid_a}], 2, 1, 1.0, 1.0, 7, {{{scope}, includeReverse: true}}) YIELD nodeId RETURN nodeId"
+            ),
+            "uni.algo.gcwalks",
+            "includeReverse",
+        ),
+        (
+            format!(
+                "CALL uni.algo.gcoverlap('count', 'adjacent', 0, {{{scope}, weightProperty: 'w'}}) YIELD srcId RETURN srcId"
+            ),
+            "uni.algo.gcoverlap",
+            "weightProperty",
+        ),
+    ] {
+        match session.query(&cypher).await {
+            Err(uni_db::UniError::InvalidArgument { arg, message }) => {
+                assert_eq!(arg, procedure, "{cypher}: {message}");
+                assert!(message.contains(needle), "{cypher}: {message}");
+            }
+            Err(other) => panic!("{cypher}: expected InvalidArgument, got {other:?}"),
+            Ok(r) => panic!("{cypher}: expected a refusal, got {} rows", r.len()),
+        }
+    }
+    // A single name scopes, as a one-element list does.
+    let res = session
+        .query(&format!(
+            "CALL uni.algo.reachability({vid_a}, {{nodeLabels: 'Page', edgeTypes: 'LINK'}}) \
+             YIELD nodeId RETURN nodeId"
+        ))
+        .await?;
+    assert_eq!(res.rows().len(), 3, "A reaches A, B, C");
+    Ok(())
+}

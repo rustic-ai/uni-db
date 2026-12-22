@@ -206,27 +206,10 @@ fn parse_config(config_json: &str) -> Result<WalksArgs, FnError> {
         _ => 0,
     };
 
-    // First-party provider: keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut spec = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    if let Some(serde_json::Value::Object(cfg)) = args.get(6) {
-        GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcwalks")?;
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            spec.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            spec.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-    }
+    let (spec, ()) =
+        crate::algorithms::bridge::read_provider_config("uni.algo.gcwalks", args.get(6), |_| {
+            Ok(())
+        })?;
     Ok(WalksArgs {
         seeds,
         walk_length,

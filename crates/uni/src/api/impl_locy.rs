@@ -978,9 +978,18 @@ impl<'a> LocyEngine<'a> {
         // prepared program's DERIVE was invisible to its later commands, its
         // ASSUME failed to fork, and its Cypher write went straight to the
         // shared graph.
-        refuse_undeferrable_procedures(&compiled.commands, self.collect_derive, false, |name| {
-            self.registered_procedure_mode(name)
-        })?;
+        refuse_undeferrable_procedures(
+            &compiled.commands,
+            self.collect_derive,
+            false,
+            |name| self.registered_procedure_mode(name),
+            |name| {
+                crate::api::plugins::registered_procedure_side_effects(
+                    &self.db.plugin_registry,
+                    name,
+                )
+            },
+        )?;
         // A declared `CALIBRATION <method>` promises calibrated
         // probabilities: refuse before anything runs when the registered
         // classifier does not carry that calibrator. Every evaluation (the
@@ -3165,24 +3174,44 @@ impl NativeExecutionAdapter<'_> {
 /// act on the catalog or the storage directly, not on the overlay, so they
 /// would take effect at once — a session program ran
 /// `uni.admin.snapshot.create()` and `uni.schema.dropLabel()` for real.
+///
+/// A procedure declaring `SideEffects::ExternalIo` is refused in the same
+/// places for the same reason: what it does outside the database happens at
+/// once, and neither the discarded overlay nor the hypothetical state reaches
+/// it.
 fn refuse_undeferrable_procedures(
     commands: &[CompiledCommand],
     session_level: bool,
     in_assume: bool,
     registered_mode: impl Fn(&str) -> Option<uni_plugin::traits::procedure::ProcedureMode> + Copy,
+    registered_effects: impl Fn(&str) -> Option<uni_plugin::SideEffects> + Copy,
 ) -> Result<()> {
     use uni_plugin::traits::procedure::ProcedureMode;
     for command in commands {
         match command {
             CompiledCommand::Cypher(q) if session_level || in_assume => {
+                let place = if in_assume {
+                    "an ASSUME body"
+                } else {
+                    "a session-level Locy program"
+                };
+                if let Some(name) = uni_query::called_procedures(q).into_iter().find(|name| {
+                    registered_effects(name) == Some(uni_plugin::SideEffects::ExternalIo)
+                }) {
+                    return Err(UniError::Query {
+                        message: format!(
+                            "procedure '{name}' declares external side effects \
+                             (SideEffects::ExternalIo) and cannot run in {place}: what it does \
+                             outside the database is immediate and cannot be deferred or \
+                             discarded. Call it in a transaction (tx.locy / tx.execute) or a \
+                             plain query instead."
+                        ),
+                        query: None,
+                    });
+                }
                 let mode = uni_query::strongest_procedure_mode(q, &registered_mode);
                 if matches!(mode, Some(m) if !matches!(m, ProcedureMode::Read | ProcedureMode::Write))
                 {
-                    let place = if in_assume {
-                        "an ASSUME body"
-                    } else {
-                        "a session-level Locy program"
-                    };
                     return Err(UniError::Query {
                         message: format!(
                             "a schema or administrative procedure cannot run in {place}: its \
@@ -3199,6 +3228,7 @@ fn refuse_undeferrable_procedures(
                     session_level,
                     true,
                     registered_mode,
+                    registered_effects,
                 )?;
             }
             _ => {}

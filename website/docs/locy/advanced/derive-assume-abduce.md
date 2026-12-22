@@ -73,6 +73,15 @@ changes the hypothetical graph, and every later command in the body — `QUERY`,
 another `DERIVE`, a Cypher read, a nested `ASSUME` — reads the changed graph
 and the rule facts derived from it.
 
+A rule in a body may invoke a model the program declares with `CREATE MODEL`
+(`scorer(s) AS risk PROB`), as it may reference the program's rules; the
+model's declared `CALIBRATION` is enforced there as at the top level.
+`CREATE MODEL` itself is a top-level statement.
+
+A Cypher command in a body may not call a procedure declaring external side
+effects (`SideEffects::ExternalIo`), nor a schema or administrative one: what
+those do is immediate, and the body's state is discarded.
+
 ```locy
 CREATE RULE link AS MATCH (a:Person)-[:KNOWS]->(b:Person) DERIVE (a)-[:LINK]->(b)
 CREATE RULE linked AS MATCH (a:Person)-[:LINK]->(b:Person) YIELD KEY a, KEY b

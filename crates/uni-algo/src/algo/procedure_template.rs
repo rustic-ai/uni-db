@@ -315,7 +315,7 @@ where
         // empty arrays; the projection is supplied directly. Specific
         // algorithm args start at position 2.
         let signature = self.signature();
-        let args = match signature.validate_args(args) {
+        let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return stream::once(async { Err(e) }).boxed(),
         };

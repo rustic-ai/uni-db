@@ -93,7 +93,6 @@ async fn a_locy_program_node_plans_the_locy_program_operator() {
         top_k_proofs: 0,
         semiring_kind: uni_locy::SemiringKind::default(),
         classifier_registry: Arc::new(Default::default()),
-        classifier_cache: None,
         classifier_provenance_store: None,
     };
 

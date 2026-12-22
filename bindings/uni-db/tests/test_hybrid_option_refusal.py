@@ -67,3 +67,27 @@ async def test_async_search_unknown_key_is_invalid_argument():
     await tx.commit()
     with pytest.raises(uni_db.UniInvalidArgumentError, match="over_fetch"):
         await session.query(SEARCH.replace("OPTS", "{over_fetch: 0}"))
+
+
+def test_search_positional_k_is_invalid_argument():
+    db = _db()
+    with pytest.raises(uni_db.UniInvalidArgumentError, match="'k'"):
+        db.session().query(
+            "CALL uni.search('Doc', 'content', 'zebra', null, 'five') "
+            "YIELD node RETURN node"
+        )
+
+
+def test_search_unread_query_text_is_invalid_argument():
+    db = _db()
+    with pytest.raises(uni_db.UniInvalidArgumentError, match="query_text"):
+        db.session().query(
+            "CALL uni.search('Doc', {vector: 'embedding'}, 'zebra', [1.0, 0.0], 5) "
+            "YIELD node RETURN node"
+        )
+    # null: the vector alone decides.
+    rows = db.session().query(
+        "CALL uni.search('Doc', {vector: 'embedding'}, null, [1.0, 0.0], 5) "
+        "YIELD node RETURN node.title AS title"
+    )
+    assert [r["title"] for r in rows] == ["a"]

@@ -347,7 +347,7 @@ YIELD vid, score, rerank_score, vector_score, fts_score, sparse_score, distance
 |---|---|---|---|
 | `label` | String | Yes | Node label |
 | `properties` | Map or String | Yes | `{vector, fts, sparse}` map. A bare string = same prop for vector + fts (sparse off) |
-| `query_text` | String | Yes | Text for FTS and auto-embedding |
+| `query_text` | String or null | Yes | Read by the fts arm, by auto-embedding a null `query_vector`, and by a cross-encoder without `reranker_query`. `null` when none of these reads it: an unread text is refused (`InvalidArgument`), and so is a null/empty text one of them needs |
 | `query_vector` | List or null | Yes | Pre-computed vector; `null` = auto-embed `query_text` |
 | `k` | Integer | Yes | Number of results. No default — omitting it is an error |
 | `filter` | String | No | WHERE clause for pre-filtering |
@@ -373,7 +373,7 @@ The sparse arm is **opt-in** and requires **both** halves — either alone is re
 | `nprobes` / `refine_factor` / `ef_search` (`ef`) | Integer >= 1 | Lance default | ANN tuning for the vector arm (needs a `vector` arm) |
 | `sparse_query` | Map or sparse vector | `null` | `{indices, values}`; enables the sparse arm (with `sparse:` key) |
 | `reranker` | String | `null` | Xervo alias for cross-encoder, OR the literal `'maxsim'` for ColBERT MaxSim rerank (see [Section 12](#12-cross-encoder-reranking)) |
-| `reranker_property` | String | FTS property | Node text property for cross-encoder document input |
+| `reranker_property` | String | FTS property (cross-encoder); **required** with `'maxsim'` | Text property for a cross-encoder; the multi-vector property for MaxSim |
 | `reranker_k` | Integer | `k * 3` | Over-fetch for reranking; must be between `k` and `max(k, 1000)` |
 | `reranker_query` | String | `query_text` | Override query text for cross-encoder (refused with `'maxsim'`) |
 | `maxsim_query` | List\<Vector\> | — | Multivector query (required with, and only with, `reranker: 'maxsim'`) |
@@ -860,7 +860,7 @@ Added to the options map (last argument) of any search procedure:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `reranker` | String | `null` (disabled) | Xervo model alias for the cross-encoder (e.g. `'rerank/minilm'`). Enables reranking when present. |
-| `reranker_property` | String | FTS property (hybrid/FTS) or **required** (vector) | Node property whose text is fed as the "document" side of the cross-encoder. |
+| `reranker_property` | String | FTS property (hybrid/FTS) or **required** (vector, and with `reranker: 'maxsim'` everywhere) | Node property whose text is fed as the "document" side of the cross-encoder; under `'maxsim'` the multi-vector property to score. A missing one is refused when the options are read. |
 | `reranker_k` | Integer | `k * 3` (at most `max(k, 1000)`) | Number of candidates to over-fetch for reranking. Must be between `k` and `max(k, 1000)`; a value outside is refused. |
 | `reranker_query` | String | Query arg | Override query text for the cross-encoder. **Required** when `uni.vector.query` receives a pre-computed vector (not text). |
 

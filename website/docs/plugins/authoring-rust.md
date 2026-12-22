@@ -133,6 +133,15 @@ staged, or the plugin is refused with `ManifestMismatch`:
   name. Entries in `storage_backends`, `connectors`, `index_kinds` or `logical_types` are refused,
   since no plugin can register those. An empty `provides` is not checked.
 
+A procedure's own `side_effects` is enforced too. The mode decides whether a procedure gets a
+writer, so a `Read`-mode procedure declaring `Writes` is refused at registration
+(`ProcedureSignatureInvalid`); a write procedure declares `ProcedureMode::Write`. A procedure
+declaring `ExternalIo` acts outside the database, where no rollback reaches, so it is refused
+(before it runs) in an `ASSUME` body and in a session-level Locy program, whose effects are
+discarded or deferred to `tx.apply`; schema and administrative procedures are refused there for
+the same reason. It runs in a transaction and in a plain query. Nondeterminism alone (a UUID
+generator) is not a side effect: declare it `ReadOnly`.
+
 ## Surfaces, traits, and registrar methods
 
 Each surface is a trait in `uni_plugin::traits` plus a `PluginRegistrar` method that registers an

@@ -2690,14 +2690,11 @@ pub enum LogicalPlan {
         /// Phase B Slice 3: per-evaluation registry of neural classifiers
         /// keyed by model name. Empty for programs without `CREATE MODEL`.
         classifier_registry: Arc<uni_locy::ClassifierRegistry>,
-        /// Phase B follow-up: optional memoization cache. `None` →
-        /// runtime creates a fresh per-query cache; `Some` → shared
-        /// across queries (caller-managed).
-        classifier_cache: Option<Arc<uni_locy::ModelInvocationCache>>,
         /// Phase C B1-B3 follow-up: per-query side-channel store
         /// for per-invocation (raw, calibrated, confidence_band)
-        /// records. Flows alongside `classifier_cache` into
-        /// `LocyProgramExec`.
+        /// records, which EXPLAIN reads. Flows into `LocyProgramExec`.
+        /// (The memoization cache is the model invocations' own, on
+        /// `LocyModelInvoke`.)
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     },
     /// FOLD operator: lattice-join non-key columns per KEY group.

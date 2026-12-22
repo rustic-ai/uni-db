@@ -24,34 +24,53 @@ pub struct ProcedureSignature {
 
 impl ProcedureSignature {
     /// Validate arguments against signature and fill defaults for optional args.
-    pub fn validate_args(&self, mut args: Vec<Value>) -> Result<Vec<Value>> {
+    ///
+    /// # Errors
+    ///
+    /// Too few or too many arguments, or an argument of the wrong type. The
+    /// error wraps an [`OptionError`](uni_common::options::OptionError) whose
+    /// context is `procedure`, so the API reports
+    /// `UniError::InvalidArgument { arg: procedure }` (Python:
+    /// `UniInvalidArgumentError`).
+    pub fn validate_args(&self, procedure: &str, mut args: Vec<Value>) -> Result<Vec<Value>> {
+        use uni_common::options::{OptionError, OptionErrorKind};
+        let refuse = |key: Option<&str>, kind, detail: String| {
+            anyhow::Error::new(OptionError::new(procedure, key, kind, detail))
+        };
         let req_count = self.args.len();
         let total_count = req_count + self.optional_args.len();
 
         if args.len() < req_count {
-            return Err(anyhow!(
-                "Too few arguments. Expected at least {}, got {}",
-                req_count,
-                args.len()
+            let missing: Vec<&str> = self.args[args.len()..].iter().map(|(n, _)| *n).collect();
+            return Err(refuse(
+                missing.first().copied(),
+                OptionErrorKind::Missing,
+                format!(
+                    "too few arguments: expected at least {req_count}, got {} (missing {})",
+                    args.len(),
+                    missing.join(", ")
+                ),
             ));
         }
 
         if args.len() > total_count {
-            return Err(anyhow!(
-                "Too many arguments. Expected at most {}, got {}",
-                total_count,
-                args.len()
+            return Err(refuse(
+                None,
+                OptionErrorKind::Invalid,
+                format!(
+                    "too many arguments: expected at most {total_count}, got {}",
+                    args.len()
+                ),
             ));
         }
 
         // Validate required args
         for (i, (name, ty)) in self.args.iter().enumerate() {
             if !ty.matches(&args[i]) {
-                return Err(anyhow!(
-                    "Invalid type for argument '{}'. Expected {:?}, got {:?}",
-                    name,
-                    ty,
-                    args[i]
+                return Err(refuse(
+                    Some(name),
+                    OptionErrorKind::WrongType,
+                    format!("argument '{name}' must be {ty:?}, got {}", args[i]),
                 ));
             }
         }
@@ -66,11 +85,13 @@ impl ProcedureSignature {
                 // config that set a later argument fail on an earlier one.
                 let unset = args[idx].is_null() && default.is_null();
                 if !unset && !ty.matches(&args[idx]) {
-                    return Err(anyhow!(
-                        "Invalid type for optional argument '{}'. Expected {:?}, got {:?}",
-                        name,
-                        ty,
-                        args[idx]
+                    return Err(refuse(
+                        Some(name),
+                        OptionErrorKind::WrongType,
+                        format!(
+                            "optional argument '{name}' must be {ty:?}, got {}",
+                            args[idx]
+                        ),
                     ));
                 }
             } else {
@@ -311,11 +332,11 @@ mod tests {
     #[test]
     fn null_is_the_unset_value_of_a_null_default() {
         let args = sig()
-            .validate_args(vec![json!([]), Value::Null, json!(5)])
+            .validate_args("test.proc", vec![json!([]), Value::Null, json!(5)])
             .expect("null for a null-default argument is unset");
         assert_eq!(args, vec![json!([]), Value::Null, json!(5)]);
         let err = sig()
-            .validate_args(vec![json!([]), json!(1), Value::Null])
+            .validate_args("test.proc", vec![json!([]), json!(1), Value::Null])
             .expect_err("null for an argument with a non-null default is mistyped");
         assert!(err.to_string().contains("'seed'"), "{err}");
     }

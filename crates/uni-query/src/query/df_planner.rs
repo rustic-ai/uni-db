@@ -2035,13 +2035,12 @@ impl HybridPhysicalPlanner {
                 top_k_proofs,
                 semiring_kind,
                 classifier_registry,
-                classifier_cache,
                 classifier_provenance_store,
             } => {
                 let output_schema = super::df_graph::locy_program::stats_schema();
 
                 Ok(Arc::new(
-                    super::df_graph::locy_program::LocyProgramExec::new_with_semiring_classifiers_and_cache(
+                    super::df_graph::locy_program::LocyProgramExec::new_with_semiring_classifiers_and_provenance(
                         strata.clone(),
                         commands.clone(),
                         Arc::clone(derived_scan_registry),
@@ -2063,7 +2062,6 @@ impl HybridPhysicalPlanner {
                         *top_k_proofs,
                         *semiring_kind,
                         Arc::clone(classifier_registry),
-                        classifier_cache.as_ref().map(Arc::clone),
                         classifier_provenance_store.as_ref().map(Arc::clone),
                     ),
                 ))

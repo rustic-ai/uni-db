@@ -27,7 +27,8 @@ use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::query::df_graph::common::{arrow_err, calculate_score, exec_err};
 use crate::query::df_graph::procedure_call::{
-    create_empty_batch, extract_optional_filter, map_yield_to_canonical, require_string_arg,
+    create_empty_batch, extract_optional_filter, map_yield_to_canonical, positional_arg_error,
+    require_string_arg,
 };
 use crate::query::df_graph::scan::resolve_property_type;
 use crate::query::executor::procedure_host::QueryProcedureHost;
@@ -44,15 +45,22 @@ pub(crate) fn extract_optional_threshold(args: &[Value], index: usize) -> Option
         .and_then(|v| if v.is_null() { None } else { v.as_f64() })
 }
 
-pub(crate) fn require_int_arg(args: &[Value], index: usize, description: &str) -> DFResult<usize> {
-    args.get(index)
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "{description} must be an integer"
-            ))
-        })
+/// Extract a required non-negative integer argument at a given position.
+///
+/// # Errors
+///
+/// [`positional_arg_error`] when the argument is missing, not an integer, or
+/// negative.
+pub(crate) fn require_int_arg(
+    args: &[Value],
+    index: usize,
+    procedure: &str,
+    name: &str,
+) -> DFResult<usize> {
+    let arg = args.get(index);
+    arg.and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| positional_arg_error(procedure, name, index, "a non-negative integer", arg))
 }
 
 /// Extract a vector from a `Value` (either `Value::Vector` or a list of
@@ -233,7 +241,9 @@ pub(super) struct RerankerConfig {
 /// # Errors
 ///
 /// A mistyped value, a `reranker_k` outside its range, a missing
-/// `maxsim_query`, or an unknown `maxsim_metric`.
+/// `maxsim_query`, an unknown `maxsim_metric`, or a missing `reranker_property`
+/// (always required under `'maxsim'`; with a cross-encoder it defaults to
+/// `default_text_property` when there is one).
 pub(super) fn parse_reranker_options(
     map: &mut OptionMap<'_>,
     k: usize,
@@ -242,10 +252,28 @@ pub(super) fn parse_reranker_options(
     let Some(alias) = map.take::<String>("reranker")? else {
         return Ok(None);
     };
-    let property = map
-        .take::<String>("reranker_property")?
-        .or_else(|| default_text_property.map(String::from))
-        .unwrap_or_default();
+    // MaxSim reranks a multi-vector property; the text property a cross-encoder
+    // reads by default is never one, so under 'maxsim' it must be named.
+    let property = match map.take::<String>("reranker_property")? {
+        Some(p) => p,
+        None if alias == MAXSIM_RERANKER => {
+            return Err(map.invalid(
+                "reranker_property",
+                "is required with reranker 'maxsim': name the multi-vector \
+                 (LIST<VECTOR>) property to score against 'maxsim_query'",
+            ));
+        }
+        None => match default_text_property {
+            Some(p) => p.to_owned(),
+            None => {
+                return Err(map.invalid(
+                    "reranker_property",
+                    "is required with a cross-encoder reranker here: name the text \
+                     property whose value is scored against the query",
+                ));
+            }
+        },
+    };
     // Rerank at least `k` candidates and at most `max(k, 1000)`.
     let upper = k.max(1000);
     let reranker_k = map
@@ -282,11 +310,6 @@ fn check_rerank_inputs(context: &str, rcfg: &RerankerConfig, has_query_text: boo
         return Err(datafusion::error::DataFusionError::Execution(format!(
             "Cannot rerank: query is a pre-computed vector. \
              Provide reranker_query in options ({context})."
-        )));
-    }
-    if rcfg.property.is_empty() {
-        return Err(datafusion::error::DataFusionError::Execution(format!(
-            "reranker_property is required when using reranker with {context}"
         )));
     }
     Ok(())
@@ -849,14 +872,14 @@ pub(crate) async fn run_sparse_query(
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
     const CONTEXT: &str = "uni.sparse.query";
-    let label = require_string_arg(args, 0, "uni.sparse.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.sparse.query: second argument (property)")?;
+    let label = require_string_arg(args, 0, "uni.sparse.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.sparse.query", "property")?;
     let query_val = args.get(2).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "uni.sparse.query: third argument (query) is required".to_string(),
         )
     })?;
-    let k = require_int_arg(args, 3, "uni.sparse.query: fourth argument (k)")?;
+    let k = require_int_arg(args, 3, "uni.sparse.query", "k")?;
     let filter = extract_optional_filter(args, 4);
     let threshold = extract_optional_threshold(args, 5);
 
@@ -1538,15 +1561,15 @@ pub(crate) async fn run_vector_query(
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
     const CONTEXT: &str = "uni.vector.query";
-    let label = require_string_arg(args, 0, "uni.vector.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.vector.query: second argument (property)")?;
+    let label = require_string_arg(args, 0, "uni.vector.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.vector.query", "property")?;
 
     let query_val = args.get(2).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "uni.vector.query: third argument (query) is required".to_string(),
         )
     })?;
-    let k = require_int_arg(args, 3, "uni.vector.query: fourth argument (k)")?;
+    let k = require_int_arg(args, 3, "uni.vector.query", "k")?;
     let filter = extract_optional_filter(args, 4);
     let threshold = extract_optional_threshold(args, 5);
     let query_text = query_val.as_str().map(String::from);
@@ -1755,10 +1778,10 @@ pub(crate) async fn run_fts_query(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.fts.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.fts.query: second argument (property)")?;
-    let search_term = require_string_arg(args, 2, "uni.fts.query: third argument (search_term)")?;
-    let k = require_int_arg(args, 3, "uni.fts.query: fourth argument (k)")?;
+    let label = require_string_arg(args, 0, "uni.fts.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.fts.query", "property")?;
+    let search_term = require_string_arg(args, 2, "uni.fts.query", "search_term")?;
+    let k = require_int_arg(args, 3, "uni.fts.query", "k")?;
     let filter = extract_optional_filter(args, 4);
     let threshold = extract_optional_threshold(args, 5);
     let mut options = declare_reranker_keys(
@@ -2112,6 +2135,60 @@ fn parse_search_options(
     })
 }
 
+/// Checks `uni.search`'s `query_text` against the inputs that read it.
+///
+/// The text is read by the fts arm, by auto-embedding a null `query_vector`
+/// for the vector arm, and by a cross-encoder reranker without
+/// `reranker_query`. A text none of them reads is refused (it would be
+/// dropped), and a reader without a text is refused too. `null` and `''`
+/// both mean "no text". Returns the text, empty when none is read.
+///
+/// # Errors
+///
+/// A non-empty text nothing reads, or no text where something reads it.
+fn check_search_query_text(
+    query_text: Option<String>,
+    arms: &SearchArms,
+    has_query_vector: bool,
+    reranker: Option<&RerankerConfig>,
+) -> Result<String, OptionError> {
+    let refuse = |detail: String| {
+        OptionError::new(SEARCH, Some("query_text"), OptionErrorKind::Invalid, detail)
+    };
+    let mut readers: Vec<&str> = Vec::new();
+    if arms.fts.is_some() {
+        readers.push("the fts arm (properties.fts)");
+    }
+    if arms.vector.is_some() && !has_query_vector {
+        readers.push("auto-embedding for the vector arm (query_vector is null)");
+    }
+    if let Some(r) = reranker
+        && r.alias != MAXSIM_RERANKER
+        && r.query_override.is_none()
+    {
+        readers.push("the cross-encoder reranker (no reranker_query)");
+    }
+    match query_text.filter(|t| !t.is_empty()) {
+        Some(text) if readers.is_empty() => Err(refuse(format!(
+            "argument 'query_text' ({text:?}) is read by nothing in this call: there is no \
+             fts arm (properties.fts), nothing to auto-embed (a query_vector is given, or \
+             there is no vector arm) and no cross-encoder reranker without reranker_query; \
+             pass null, or add the fts arm that should search it"
+        ))),
+        Some(text) => Ok(text),
+        None if readers.is_empty() => Ok(String::new()),
+        None => Err(refuse(format!(
+            "argument 'query_text' is null or empty, but {} reads it; pass the text{}",
+            readers.join(" and "),
+            if arms.vector.is_some() && !has_query_vector {
+                ", or a query_vector"
+            } else {
+                ""
+            }
+        ))),
+    }
+}
+
 /// `uni.search(label, properties, query_text, query_vector?, k, filter?, options?)`.
 pub(crate) async fn run_hybrid_search(
     host: &QueryProcedureHost,
@@ -2120,7 +2197,7 @@ pub(crate) async fn run_hybrid_search(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.search: first argument (label)")?;
+    let label = require_string_arg(args, 0, "uni.search", "label")?;
 
     let properties_val = args.get(1).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
@@ -2128,9 +2205,12 @@ pub(crate) async fn run_hybrid_search(
         )
     })?;
     let arms = parse_search_arms(properties_val).map_err(option_err)?;
-    let query_text = require_string_arg(args, 2, "uni.search: third argument (query_text)")?;
+    let query_text = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(require_string_arg(args, 2, "uni.search", "query_text")?),
+    };
     let query_vector = parse_search_query_vector(args.get(3), &arms).map_err(option_err)?;
-    let k = require_int_arg(args, 4, "uni.search: fifth argument (k)")?;
+    let k = require_int_arg(args, 4, "uni.search", "k")?;
     let filter = extract_optional_filter(args, 5);
     let SearchOptions {
         fusion,
@@ -2139,6 +2219,13 @@ pub(crate) async fn run_hybrid_search(
         sparse_query,
         reranker: reranker_config,
     } = parse_search_options(args.get(6), &arms, k).map_err(option_err)?;
+    let query_text = check_search_query_text(
+        query_text,
+        &arms,
+        query_vector.is_some(),
+        reranker_config.as_ref(),
+    )
+    .map_err(option_err)?;
     let SearchArms {
         vector: vector_prop,
         fts: fts_prop,

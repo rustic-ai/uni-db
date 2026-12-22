@@ -193,8 +193,63 @@ fn compile_with_context(
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
+    compile_with_inherited_models(
+        program,
+        &HashMap::new(),
+        available_modules,
+        external_rules,
+        neural_predicates_preview,
+        is_monotonic,
+        direction_of,
+    )
+}
+
+/// The model catalog of `program` merged over the models it inherits.
+///
+/// An `ASSUME` body is compiled as its own program, but the `CREATE MODEL`
+/// declarations of the program around it are in scope there, as its rules
+/// are. The grammar admits no `CREATE MODEL` in a body; a body AST built in
+/// code that declares an inherited name is refused, as two declarations in
+/// one program are.
+///
+/// # Errors
+///
+/// `ModelNameCollision` for a name both declare, and every error of
+/// [`models::compile_models`].
+fn merged_model_catalog(
+    program: &LocyProgram,
+    inherited: &HashMap<String, crate::types::CompiledModel>,
+    neural_predicates_preview: bool,
+) -> Result<
+    (
+        HashMap<String, crate::types::CompiledModel>,
+        Vec<crate::types::CompilerWarning>,
+    ),
+    LocyCompileError,
+> {
+    let (mut catalog, warnings) = models::compile_models(program, neural_predicates_preview)?;
+    for (name, model) in inherited {
+        if catalog.contains_key(name) {
+            return Err(LocyCompileError::ModelNameCollision { name: name.clone() });
+        }
+        catalog.insert(name.clone(), model.clone());
+    }
+    Ok((catalog, warnings))
+}
+
+/// [`compile_with_context`] for a program that also sees `inherited` models
+/// (an `ASSUME` body sees the enclosing program's).
+fn compile_with_inherited_models(
+    program: &LocyProgram,
+    inherited_models: &HashMap<String, crate::types::CompiledModel>,
+    available_modules: &HashMap<String, Vec<String>>,
+    external_rules: &[String],
+    neural_predicates_preview: bool,
+    is_monotonic: MonotonicityOracle<'_>,
+    direction_of: DirectionOracle<'_>,
+) -> Result<CompiledProgram, LocyCompileError> {
     let (model_catalog, mut model_warnings) =
-        models::compile_models(program, neural_predicates_preview)?;
+        merged_model_catalog(program, inherited_models, neural_predicates_preview)?;
     let module_ctx = modules::resolve_modules(program, available_modules)?;
     let rule_groups = group_rules_with_context(program, &module_ctx);
     let mut rule_names: Vec<String> = rule_groups.keys().cloned().collect();
@@ -535,12 +590,21 @@ fn extract_commands(
                     .chain(body_rule_groups.keys())
                     .cloned()
                     .collect();
+                // The body sees the enclosing program's models, as it sees
+                // its rules: a body rule invoking `scorer(s)` is lifted to a
+                // model invocation (and falls under the declared-calibration
+                // check) only if the catalog it compiles against holds it.
+                let (body_models, body_model_warnings) = merged_model_catalog(
+                    &body_program_ast,
+                    model_catalog,
+                    neural_predicates_preview_flag,
+                )?;
                 let mut body_extra_warnings: Vec<crate::types::CompilerWarning> = Vec::new();
                 let body_commands = extract_commands(
                     &body_program_ast,
                     &all_rule_names,
                     &body_module_ctx,
-                    model_catalog,
+                    &body_models,
                     rule_catalog,
                     neural_predicates_preview_flag,
                     &mut body_extra_warnings,
@@ -554,8 +618,9 @@ fn extract_commands(
                 // them) and the neural-predicates-preview flag — instead of a
                 // bare `compile()` that drops both.
                 let body_compiled = if !body_rule_groups.is_empty() {
-                    compile_with_context(
+                    compile_with_inherited_models(
                         &body_program_ast,
+                        model_catalog,
                         &HashMap::new(),
                         &outer_visible,
                         neural_predicates_preview_flag,
@@ -568,10 +633,13 @@ fn extract_commands(
                         direction_of,
                     )?
                 } else {
+                    // The body's own model declarations still report their
+                    // warnings; with rules they come back in `body_compiled`.
+                    extra_warnings.extend(body_model_warnings);
                     CompiledProgram {
                         strata: Vec::new(),
                         rule_catalog: HashMap::new(),
-                        model_catalog: HashMap::new(),
+                        model_catalog: body_models,
                         warnings: Vec::new(),
                         commands: Vec::new(),
                     }
@@ -1361,6 +1429,58 @@ mod tests {
                 .iter()
                 .any(|w| w.code == WarningCode::UncalibratedLLMLogprobs)
         );
+    }
+
+    /// The program's single ASSUME, compiled.
+    fn only_assume(compiled: &CompiledProgram) -> &CompiledAssume {
+        compiled
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                CompiledCommand::Assume(a) => Some(a),
+                _ => None,
+            })
+            .expect("an ASSUME command")
+    }
+
+    #[test]
+    fn assume_body_rule_lifts_a_model_the_program_declares() {
+        let prog = parse_locy(
+            "CREATE MODEL scorer AS INPUT (s) OUTPUT PROB risk USING xervo('classify/a') \
+             ASSUME { CREATE (:S) } THEN { \
+               CREATE RULE risky AS MATCH (s:S) YIELD KEY s, scorer(s) AS risk PROB \
+               QUERY risky RETURN s, risk }",
+        )
+        .unwrap();
+        let compiled = compile_with_config(&prog, &cfg_preview_on()).unwrap();
+        let body = &only_assume(&compiled).body_program;
+        assert!(body.model_catalog.contains_key("scorer"));
+        let rule = &body.rule_catalog["risky"];
+        let invoked: Vec<&str> = rule
+            .clauses
+            .iter()
+            .flat_map(|c| c.model_invocations.iter().map(|m| m.model_name.as_str()))
+            .collect();
+        assert_eq!(
+            invoked,
+            ["scorer"],
+            "scorer(s) was not lifted to a model invocation"
+        );
+    }
+
+    /// A body cannot declare a model of its own: `CREATE MODEL` is a
+    /// top-level statement, so the program's catalog is the body's whole
+    /// catalog (the collision check in `merged_model_catalog` guards ASTs
+    /// built in code).
+    #[test]
+    fn assume_body_cannot_declare_a_model() {
+        let parsed = parse_locy(
+            "CREATE MODEL scorer AS INPUT (s) OUTPUT PROB risk USING xervo('classify/a') \
+             ASSUME { CREATE (:S) } THEN { \
+               CREATE MODEL other AS INPUT (s) OUTPUT PROB risk USING xervo('classify/b') \
+               QUERY risky RETURN s }",
+        );
+        assert!(parsed.is_err(), "CREATE MODEL parsed inside an ASSUME body");
     }
 
     #[test]

@@ -52,6 +52,8 @@ options crates/uni-query/src/query/executor/copy.rs CopyOptions::parse -- COPY T
 options crates/uni-query/src/query/executor/ddl_procedures.rs parse_index_config -- uni.schema.createIndex config and createLabel `indexes` entries
 options crates/uni-query/src/query/executor/ddl_procedures.rs parse_label_config -- uni.schema.createLabel / createEdgeType config
 options bindings/uni-db/src/core.rs create_index_definition_from_config -- Python schema-builder index config dicts
+options crates/uni-plugin/src/traits/algorithm.rs GraphProjectionSpec::from_config_object -- projection keys of a guest algorithm's trailing config (and each scope, and uni.algo.gcpagerank), per Native / Cypher / Named mode; the algorithm's own keys stay its signature's
+options crates/uni-plugin-builtin/src/algorithms/bridge.rs read_provider_config -- config map of the first-party providers uni.path.expand, uni.algo.reachability, uni.algo.pagerank, uni.algo.sssp, uni.algo.gcoverlap, uni.algo.gcwalks
 
 # --- Wide shared structs: every field is read somewhere ----------------------
 live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict

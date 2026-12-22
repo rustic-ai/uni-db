@@ -2233,7 +2233,6 @@ impl<'a> LocyPlanBuilder<'a> {
             top_k_proofs,
             semiring_kind,
             classifier_registry,
-            classifier_cache,
             classifier_provenance_store,
         };
 

@@ -47,8 +47,7 @@ use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::Expr;
 use uni_locy::{
-    ClassifierRegistry, ModelInvocation, ModelInvocationCache, RuntimeWarning, RuntimeWarningCode,
-    SemiringKind,
+    ClassifierRegistry, ModelInvocation, RuntimeWarning, RuntimeWarningCode, SemiringKind,
 };
 use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
@@ -2249,8 +2248,6 @@ async fn run_fixpoint_loop(
     top_k_proofs: usize,
     timeout_flag: Arc<std::sync::atomic::AtomicU8>,
     semiring_kind: SemiringKind,
-    classifier_registry: Arc<ClassifierRegistry>,
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     profile_collector: Option<Arc<LocyProfileCollector>>,
 ) -> DFResult<Vec<RecordBatch>> {
@@ -2512,8 +2509,6 @@ async fn run_fixpoint_loop(
                         iteration,
                         top_k_proofs,
                         ClassifierRefs {
-                            registry: &classifier_registry,
-                            cache: classifier_cache.as_ref(),
                             provenance_store: classifier_provenance_store.as_ref(),
                         },
                     )
@@ -2837,14 +2832,8 @@ async fn evaluate_clause_once(
 /// provenance / EXPLAIN-reconstruction code paths. Keeps function
 /// signatures under the too-many-arguments threshold.
 pub(crate) struct ClassifierRefs<'a> {
-    pub registry: &'a Arc<ClassifierRegistry>,
-    pub cache: Option<&'a Arc<uni_locy::ModelInvocationCache>>,
-    /// Phase C B1-B3 follow-up: when `Some`, EXPLAIN's neural_calls
-    /// collection consults the side-channel provenance store first
-    /// (populated by `apply_model_invocations`). This is the only way
-    /// to surface NeuralProvenance for Python-registered classifiers,
-    /// whose model_invocations may be rewritten away by the planner
-    /// and so wouldn't trigger the re-invocation fallback.
+    /// The side-channel provenance store `apply_model_invocations` fills;
+    /// EXPLAIN's `neural_calls` are read from it (and only from it).
     pub provenance_store: Option<&'a Arc<uni_locy::NeuralProvenanceStore>>,
 }
 
@@ -2868,8 +2857,6 @@ async fn record_provenance(
 ) -> DFResult<()> {
     let tracker = prov.tracker;
     let warnings_slot = prov.warnings_slot;
-    let classifier_registry = classifiers.registry;
-    let classifier_cache = classifiers.cache;
 
     let weight_column = derivation_weight_column(rule);
     let mut topk_acc = TopKProofAccumulator::new();
@@ -2940,11 +2927,8 @@ async fn record_provenance(
                     rule,
                     clause_index,
                     &invocation_row,
-                    classifier_registry,
-                    classifier_cache,
                     classifiers.provenance_store,
-                )
-                .await,
+                )?,
             };
             if top_k_proofs > 0 {
                 let fact = top_k_fact_hash(&entry.rule_name, &entry.fact_key);
@@ -3067,48 +3051,50 @@ impl TopKProofAccumulator {
 /// For each non-negated IS-ref binding in the clause, extracts body-side key
 /// values from the delta row and finds matching source rows in the registry.
 /// Returns a `ProofTerm` for each match (with the source fact hash).
-/// Phase C B1–B3: build [`uni_locy::NeuralProvenance`] entries for
-/// the model invocations on this clause by reading each
-/// invocation's output column from the post-LocyModelInvoke row.
-/// `raw_probability` is the classifier's direct output;
-/// `calibrated_probability` and `confidence_band` come from the
-/// active Calibrator (when the classifier wraps one).
+/// Phase C B1–B3: the [`uni_locy::NeuralProvenance`] of every model
+/// invocation on this clause, for one derived row.
 ///
-/// Phase C B1-B3 follow-up rewrite: re-evaluate the classifier
-/// per fact using the ORIGINAL pre-rewrite feature expressions
-/// (stored as `invocation.original_feature_exprs`). This works
-/// for invocations in YIELD, ALONG, and FOLD positions uniformly
-/// — the original args carry the input bindings regardless of
-/// where the synthetic `__model_<n>` column ends up in the plan
-/// tree. Memoization via `ModelInvocationCache` (already threaded)
-/// absorbs repeat costs; EXPLAIN typically operates on small
-/// derivation trees so the per-fact classifier call is bounded.
-async fn collect_neural_calls_for_row(
+/// Read from the side-channel `NeuralProvenanceStore` that
+/// `apply_model_invocations` fills while the rule runs, one record per
+/// `(model, input_hash)`, hits of the memo included: `raw_probability` is the
+/// base classifier's output, `calibrated_probability` and `confidence_band`
+/// come from its calibrator. The input hash is recomputed from the REWRITTEN
+/// feature expressions (the synthetic `__feat_*` columns the planner lifts
+/// model-call arguments into), the same ones the writer hashed.
+///
+/// There is no re-invocation fallback: every evaluation path threads a store,
+/// and re-invoking would report values the rule did not use.
+///
+/// # Errors
+///
+/// An internal error when no store was threaded or it holds no record for an
+/// invocation: the provenance would otherwise be silently incomplete.
+fn collect_neural_calls_for_row(
     rule: &FixpointRulePlan,
     clause_index: usize,
     fact_row: &uni_locy::FactRow,
-    classifier_registry: &Arc<ClassifierRegistry>,
-    classifier_cache: Option<&Arc<uni_locy::ModelInvocationCache>>,
     provenance_store: Option<&Arc<uni_locy::NeuralProvenanceStore>>,
-) -> Vec<uni_locy::NeuralProvenance> {
+) -> DFResult<Vec<uni_locy::NeuralProvenance>> {
     let Some(clause) = rule.clauses.get(clause_index) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if clause.model_invocations.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let missing = |model: &str, what: String| {
+        datafusion::error::DataFusionError::Internal(format!(
+            "neural provenance for model '{model}' on a derivation of rule '{}': {what}",
+            rule.name
+        ))
+    };
+    let store = provenance_store.ok_or_else(|| {
+        missing(
+            &clause.model_invocations[0].model_name,
+            "the evaluation threaded no provenance store".to_owned(),
+        )
+    })?;
     let mut out = Vec::with_capacity(clause.model_invocations.len());
     for invocation in &clause.model_invocations {
-        // Build ClassifyInput from the REWRITTEN feature expressions
-        // (referencing the synthetic `__feat_*` hidden columns that the
-        // planner lifts model-call args into). This matches the writer's
-        // path in `apply_model_invocations`, which iterates
-        // `invocation.feature_exprs` to compute the same `input_hash`
-        // that gets stored. Using the pre-rewrite `original_feature_exprs`
-        // here would compute a different hash for YIELD-position
-        // invocations (where the pre-rewrite expr references properties
-        // not materialised into fact_row), causing the store lookup
-        // below to miss and `neural_calls` to come back empty.
         let mut features = std::collections::HashMap::new();
         for (binding_name, feat_expr) in invocation
             .feature_names
@@ -3120,68 +3106,24 @@ async fn collect_neural_calls_for_row(
                 eval_feature_expr_against_fact_row(feat_expr, fact_row),
             );
         }
-        let input = uni_locy::ClassifyInput { features };
-        let input_hash = input.stable_hash();
-
-        // Store-first read path. `apply_model_invocations` writes a
-        // NeuralProvenanceRecord per (model, input_hash) into the
-        // side-channel store during fixpoint. If we find a record
-        // there, surface it directly — this is the only path that
-        // populates calibrated_probability + confidence_band for
-        // Python-registered classifiers.
-        if let Some(store) = provenance_store
-            && let Some(record) = store.get(&invocation.model_name, input_hash)
-        {
-            out.push(uni_locy::NeuralProvenance {
-                model_name: invocation.model_name.clone(),
-                model_version: invocation.model_version.clone(),
-                raw_probability: record.raw_probability,
-                calibrated_probability: record.calibrated_probability,
-                confidence_band: record.confidence_band,
-            });
-            continue;
-        }
-
-        // Fallback: re-invoke the classifier. Only reached when the
-        // store wasn't populated for this (model, input) — e.g. older
-        // sessions where the store wasn't threaded, or when EXPLAIN
-        // runs against a row that fixpoint never touched.
-        let Some(classifier) = classifier_registry.get(&invocation.model_name) else {
-            continue;
-        };
-        // Re-invoked through `raw_and_calibrated`, never the memo: the memo
-        // holds only the final (calibrated) value, and the provenance must
-        // report the base classifier's raw output beside it.
-        let Ok(pairs) = classifier
-            .raw_and_calibrated(std::slice::from_ref(&input))
-            .await
-        else {
-            continue;
-        };
-        let Some(&(raw, calibrated_probability)) = pairs.first() else {
-            continue;
-        };
-        if let Some(c) = classifier_cache {
-            c.insert(
-                &invocation.model_name,
-                uni_locy::calibrator_fingerprint(classifier.as_ref()),
-                input_hash,
-                calibrated_probability.unwrap_or(raw),
-            );
-        }
-        let calibrator = classifier.get_calibrator();
-        let confidence_band = calibrator
-            .as_ref()
-            .and_then(|c| c.confidence_band(calibrated_probability.unwrap_or(raw)));
+        let input_hash = uni_locy::ClassifyInput { features }.stable_hash();
+        let record = store
+            .get(&invocation.model_name, input_hash)
+            .ok_or_else(|| {
+                missing(
+                    &invocation.model_name,
+                    format!("no record for input hash {input_hash} (the rule's run recorded none)"),
+                )
+            })?;
         out.push(uni_locy::NeuralProvenance {
             model_name: invocation.model_name.clone(),
             model_version: invocation.model_version.clone(),
-            raw_probability: raw,
-            calibrated_probability,
-            confidence_band,
+            raw_probability: record.raw_probability,
+            calibrated_probability: record.calibrated_probability,
+            confidence_band: record.confidence_band,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Phase C B1-B3 follow-up: evaluate a model's pre-rewrite feature
@@ -3678,9 +3620,6 @@ pub(crate) async fn record_provenance_nonrecursive(
     top_k_proofs: usize,
     classifiers: ClassifierRefs<'_>,
 ) -> DFResult<()> {
-    let classifier_registry = classifiers.registry;
-    let classifier_cache = classifiers.cache;
-
     let weight_column = derivation_weight_column(rule);
     let mut topk_acc = TopKProofAccumulator::new();
 
@@ -3743,11 +3682,8 @@ pub(crate) async fn record_provenance_nonrecursive(
                         rule,
                         *clause_index,
                         &invocation_row,
-                        classifier_registry,
-                        classifier_cache,
                         classifiers.provenance_store,
-                    )
-                    .await,
+                    )?,
                 };
                 if top_k_proofs > 0 {
                     let fact = top_k_fact_hash(&entry.rule_name, &entry.fact_key);
@@ -4841,7 +4777,7 @@ async fn precompute_graph_feature_maps(
         // `AlgoProcedure::execute`, which validated once then built + ran.
         let filled_args = procedure
             .signature()
-            .validate_args(args.clone())
+            .validate_args(procedure.name(), args.clone())
             .map_err(|e| {
                 datafusion::error::DataFusionError::Execution(format!(
                     "graph-structural FEATURE '{fn_name}': argument validation failed: {e}"
@@ -6186,16 +6122,6 @@ pub struct FixpointExec {
     timeout_flag: Arc<std::sync::atomic::AtomicU8>,
     /// Active probability semiring (rollout D-7).
     semiring_kind: SemiringKind,
-    /// Phase B Slice 3 registry of neural classifiers, keyed by the
-    /// model name from `CREATE MODEL`. Held by `Arc` so executor clones
-    /// share the same underlying map.
-    classifier_registry: Arc<ClassifierRegistry>,
-    /// Phase B follow-up: optional per-evaluation memoization cache
-    /// for classifier outputs keyed by `(model_name, feature_hash)`.
-    /// `None` → no caching; `Some` → cache shared across fixpoint
-    /// iterations (and optionally across the entire query / multiple
-    /// queries, when the caller threads it via `LocyConfig`).
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     /// Phase C B1-B3 follow-up: per-query side-channel store
     /// for (raw, calibrated, confidence_band) records. Read by
     /// EXPLAIN; not used by the fixpoint inner loop directly
@@ -6227,13 +6153,11 @@ impl FixpointExec {
         clippy::too_many_arguments,
         reason = "FixpointExec configuration needs all context"
     )]
-    #[deprecated(
-        note = "use `new_with_semiring_classifiers_and_cache` (or the lighter \
-                `new_with_semiring_and_classifiers` / `new_with_semiring`) — \
+    #[deprecated(note = "use `new_with_provenance_store` (or the lighter \
+                `new_with_semiring`) — \
                 this legacy ctor defaults the semiring to AddMultProb and \
                 ships no classifier registry, which the Phase B+ runtime needs \
-                explicitly. To be removed after C0 Stage 2."
-    )]
+                explicitly. To be removed after C0 Stage 2.")]
     pub fn new(
         rules: Vec<FixpointRulePlan>,
         max_iterations: usize,
@@ -6257,7 +6181,7 @@ impl FixpointExec {
         top_k_proofs: usize,
         timeout_flag: Arc<std::sync::atomic::AtomicU8>,
     ) -> Self {
-        Self::new_with_semiring_and_classifiers(
+        Self::new_with_semiring(
             rules,
             max_iterations,
             timeout,
@@ -6280,13 +6204,12 @@ impl FixpointExec {
             top_k_proofs,
             timeout_flag,
             SemiringKind::AddMultProb,
-            Arc::new(ClassifierRegistry::new()),
         )
     }
 
-    /// Variant accepting an explicit [`SemiringKind`]. Empty classifier
-    /// registry; for the full variant call
-    /// [`FixpointExec::new_with_semiring_and_classifiers`].
+    /// Variant accepting an explicit [`SemiringKind`], with no neural
+    /// provenance store; for the full variant call
+    /// [`FixpointExec::new_with_provenance_store`].
     #[expect(
         clippy::too_many_arguments,
         reason = "FixpointExec configuration needs all context"
@@ -6315,7 +6238,7 @@ impl FixpointExec {
         timeout_flag: Arc<std::sync::atomic::AtomicU8>,
         semiring_kind: SemiringKind,
     ) -> Self {
-        Self::new_with_semiring_and_classifiers(
+        Self::new_with_provenance_store(
             rules,
             max_iterations,
             timeout,
@@ -6338,18 +6261,17 @@ impl FixpointExec {
             top_k_proofs,
             timeout_flag,
             semiring_kind,
-            Arc::new(ClassifierRegistry::new()),
+            None,
         )
     }
 
-    /// Phase B Slice 3 entry: accepts both the semiring kind and the
-    /// runtime classifier registry. The planner uses this when the
-    /// program contains `CREATE MODEL` declarations.
+    /// Full constructor: also takes the neural provenance store that model
+    /// invocations fill and EXPLAIN's `neural_calls` read.
     #[expect(
         clippy::too_many_arguments,
         reason = "FixpointExec configuration needs all context"
     )]
-    pub fn new_with_semiring_and_classifiers(
+    pub fn new_with_provenance_store(
         rules: Vec<FixpointRulePlan>,
         max_iterations: usize,
         timeout: Duration,
@@ -6372,69 +6294,6 @@ impl FixpointExec {
         top_k_proofs: usize,
         timeout_flag: Arc<std::sync::atomic::AtomicU8>,
         semiring_kind: SemiringKind,
-        classifier_registry: Arc<ClassifierRegistry>,
-    ) -> Self {
-        Self::new_with_semiring_classifiers_and_cache(
-            rules,
-            max_iterations,
-            timeout,
-            graph_ctx,
-            session_ctx,
-            storage,
-            schema_info,
-            params,
-            derived_scan_registry,
-            output_schema,
-            max_derived_bytes,
-            derivation_tracker,
-            iteration_counts,
-            strict_probability_domain,
-            probability_epsilon,
-            exact_probability,
-            max_bdd_variables,
-            warnings_slot,
-            approximate_slot,
-            top_k_proofs,
-            timeout_flag,
-            semiring_kind,
-            classifier_registry,
-            None,
-            None,
-        )
-    }
-
-    /// Phase B follow-up: full constructor accepting an optional
-    /// memoization cache. Existing callers default to `None` (no cache);
-    /// the impl_locy.rs entry passes the user's `config.classifier_cache`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "FixpointExec configuration needs all context"
-    )]
-    pub fn new_with_semiring_classifiers_and_cache(
-        rules: Vec<FixpointRulePlan>,
-        max_iterations: usize,
-        timeout: Duration,
-        graph_ctx: Arc<GraphExecutionContext>,
-        session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
-        storage: Arc<StorageManager>,
-        schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
-        derived_scan_registry: Arc<DerivedScanRegistry>,
-        output_schema: SchemaRef,
-        max_derived_bytes: usize,
-        derivation_tracker: Option<Arc<ProvenanceStore>>,
-        iteration_counts: Arc<StdRwLock<HashMap<String, usize>>>,
-        strict_probability_domain: bool,
-        probability_epsilon: f64,
-        exact_probability: bool,
-        max_bdd_variables: usize,
-        warnings_slot: Arc<StdRwLock<Vec<RuntimeWarning>>>,
-        approximate_slot: Arc<StdRwLock<HashMap<String, Vec<String>>>>,
-        top_k_proofs: usize,
-        timeout_flag: Arc<std::sync::atomic::AtomicU8>,
-        semiring_kind: SemiringKind,
-        classifier_registry: Arc<ClassifierRegistry>,
-        classifier_cache: Option<Arc<ModelInvocationCache>>,
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     ) -> Self {
         let properties = compute_plan_properties(Arc::clone(&output_schema));
@@ -6464,8 +6323,6 @@ impl FixpointExec {
             top_k_proofs,
             timeout_flag,
             semiring_kind,
-            classifier_registry,
-            classifier_cache,
             classifier_provenance_store,
             profile_collector: None,
         }
@@ -6607,8 +6464,6 @@ impl ExecutionPlan for FixpointExec {
         let top_k_proofs = self.top_k_proofs;
         let timeout_flag = Arc::clone(&self.timeout_flag);
         let semiring_kind = self.semiring_kind;
-        let classifier_registry = Arc::clone(&self.classifier_registry);
-        let classifier_cache = self.classifier_cache.as_ref().map(Arc::clone);
         let classifier_provenance_store = self.classifier_provenance_store.as_ref().map(Arc::clone);
         let profile_collector = self.profile_collector.as_ref().map(Arc::clone);
 
@@ -6637,8 +6492,6 @@ impl ExecutionPlan for FixpointExec {
                 top_k_proofs,
                 timeout_flag,
                 semiring_kind,
-                classifier_registry,
-                classifier_cache,
                 classifier_provenance_store,
                 profile_collector,
             )
