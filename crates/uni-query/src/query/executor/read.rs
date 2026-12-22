@@ -4519,7 +4519,9 @@ impl Executor {
         destination: &str,
         options: &HashMap<String, Value>,
     ) -> Result<Vec<HashMap<String, Value>>> {
-        // `WITH {…}`: object-store options for the destination.
+        // `WITH {…}`: object-store options for the destination, checked by
+        // `StoreLocation::resolve` like any storage option (a key neither
+        // object_store nor Lance reads is refused there).
         let mut extra = std::collections::BTreeMap::new();
         for (key, value) in options {
             let value = match value {
@@ -4534,6 +4536,17 @@ impl Executor {
                 }
             };
             extra.insert(key.clone(), value);
+        }
+        // A local destination reads no storage option; one given is refused
+        // before anything runs, not dropped.
+        if !uni_store::cloud::is_cloud_url(destination)
+            && let Some(key) = extra.keys().next()
+        {
+            return Err(anyhow!(
+                "BACKUP option '{key}': a local destination takes no options \
+                 (WITH {{..}} holds object-store options for an s3://, gs:// or \
+                 az:// destination); remove the WITH clause"
+            ));
         }
         // Flush L0, so the copy's snapshot holds every commit made so far.
         if let Some(writer_arc) = &self.writer {

@@ -15,6 +15,9 @@
 
 #[path = "common/adjacency_budget.rs"]
 mod adjacency_budget;
+// Inputs accepted and then ignored: each is now honoured or refused.
+#[path = "common/accepted_inputs/mod.rs"]
+mod accepted_inputs;
 #[path = "common/algo/mod.rs"]
 mod algo;
 // API-path differential (K3): every query through every API path.

@@ -152,7 +152,8 @@ is rejected. So loading `geo.haversine` requires the host to grant
 `ScalarFn` (the `grants` / capability-set argument to the loader — see
 [Load & invoke](#load-invoke)). Anything the plugin asks for but the host
 withholds simply isn't in the effective set, and the corresponding host
-imports are never linked in. The full grant model — patterns, attenuation,
+imports are never linked in. A grant name that is not a grantable capability
+(a typo such as `Netwrok`) is refused by the loader, not dropped. The full grant model — patterns, attenuation,
 and the trust pipeline — is covered in
 [Trust & Capabilities](trust-and-capabilities.md).
 

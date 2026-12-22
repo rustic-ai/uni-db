@@ -949,7 +949,7 @@ impl Database {
         script: &str,
         grants: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set_strict(grants)?;
+        let cap_set = crate::builders::build_capability_set(grants)?;
 
         let mut loader = uni_plugin_rhai::RhaiLoader::new();
         uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader);
@@ -997,7 +997,7 @@ impl Database {
         // `cap_set` is the rich capability set derived from `grants` (names →
         // attenuated `Capability`; None → default scalar/agg/proc). It drives
         // both the registration gate and the guest host-fn grant set.
-        let cap_set = crate::builders::build_capability_set(grants);
+        let cap_set = crate::builders::build_capability_set(grants)?;
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
         // drive `host-graph` kernels can register; harmless for scalar-only
         // plugins (the registry is touched only when an algorithm is present).
@@ -1036,7 +1036,7 @@ impl Database {
         wasm_bytes: &[u8],
         grants: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set(grants);
+        let cap_set = crate::builders::build_capability_set(grants)?;
         let mut loader = uni_plugin_extism::ExtismLoader::new();
         uni_plugin_extism::register_default_host_svc(&mut loader);
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
@@ -1366,7 +1366,7 @@ impl Database {
         module_name: &str,
         grants: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = crate::builders::build_capability_set(grants);
+        let caps = crate::builders::build_capability_set(grants)?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner

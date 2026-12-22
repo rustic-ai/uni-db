@@ -1790,9 +1790,7 @@ class BulkWriter:
     def load_id(self) -> str:
         """The load's id; still readable after ``commit`` or ``abort``."""
         ...
-    def insert_vertices(
-        self, label: str, vertices: list[dict[str, Any]]
-    ) -> list[int]:
+    def insert_vertices(self, label: str, vertices: list[dict[str, Any]]) -> list[int]:
         """Stage ``vertices`` of ``label``; returns their vertex ids.
 
         Each row gets the label's DDL defaults, is put in its declared form

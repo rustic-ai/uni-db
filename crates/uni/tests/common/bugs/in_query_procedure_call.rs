@@ -72,7 +72,10 @@ async fn procedure_inner_queries_share_scan_counters() -> Result<()> {
         assert_eq!(direct.rows().len(), 12);
         assert_eq!(direct.metrics().rows_scanned, 12);
         for (query, calls) in [
-            ("CALL t.scan_counters() YIELD i RETURN i", 1),
+            // A declared procedure yields `row_json` (its body's rows as
+            // JSON); `YIELD i` named no output and read NULL, and is now
+            // refused at compile time.
+            ("CALL t.scan_counters() YIELD row_json RETURN row_json", 1),
             ("CALL t.nested_counters() YIELD row_json RETURN row_json", 1),
             (
                 "UNWIND [1, 2, 3] AS k CALL t.scan_counters() YIELD row_json RETURN k, row_json",

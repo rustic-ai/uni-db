@@ -76,7 +76,21 @@ OPTIONS {
 }
 ```
 
-DDL supports all algorithm types via the `type` option: `flat`, `ivf_flat`, `ivf_sq`, `ivf_pq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq` (or `hnsw`), `hnsw_pq`, and `muvera` (for multi-vector columns). Parameters like `m`, `ef_construction`, `partitions`, `sub_vectors`, and `num_bits` can also be passed in OPTIONS. **The default is IVF-PQ with cosine distance**, applied uniformly across every surface (Cypher DDL, the `uni.schema.createIndex` procedure, the Python config map, and the Rust `VectorAlgo` builder).
+DDL supports all algorithm types via the `type` option: `flat`, `ivf_flat`, `ivf_sq`, `ivf_pq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq` (or `hnsw`), `hnsw_pq`, and `muvera` (for multi-vector columns). **The default is IVF-PQ with cosine distance**, applied uniformly across every surface (Cypher DDL, the `uni.schema.createIndex` procedure, the Python config map, and the Rust `VectorAlgo` builder).
+
+Each type takes its own parameters, besides `metric` and `embedding`:
+
+| Type | Parameters |
+|------|------------|
+| `flat` | none |
+| `ivf_flat`, `ivf_sq` | `partitions` |
+| `ivf_rq` | `partitions`, `num_bits` |
+| `ivf_pq` | `partitions`, `sub_vectors`, `num_bits` |
+| `hnsw` / `hnsw_sq`, `hnsw_flat` | `m`, `ef_construction`, `partitions` |
+| `hnsw_pq` | `m`, `ef_construction`, `sub_vectors`, `partitions` |
+| `muvera` | `k_sim`, `reps`, `d_proj`, `seed`, `inner` (an ANN type above) and that inner type's parameters |
+
+Numbers are integers or strings of digits (`m: 32` or `m: '32'`) within the field's range. The type name is matched exactly (`'HNSW'` is not `'hnsw'`). An unknown type, an unknown option, an option of another type (`m` on an `ivf_pq` index) or a malformed number is refused when the index is declared; they used to be dropped, and an unknown type built an IVF-PQ index. The same parser reads `uni.schema.createIndex` (where the type key is `algorithm`) and the Python index dict.
 
 ### HNSW Configuration
 
@@ -328,7 +342,7 @@ Scalar indexes optimize exact match and range queries. They work directly on str
 | Type | Operations | Best For |
 |------|------------|----------|
 | **BTree** | `=`, `<`, `>`, `<=`, `>=`, `BETWEEN` | General purpose, range queries |
-| **Hash** | `=`, `IN` | High-cardinality equality lookups (Rust schema builder only; stored as a BTree) |
+| **Hash** | `=`, `IN` | High-cardinality equality lookups (`OPTIONS {type: 'hash'}`, the `HASH` procedure type, or the schema builders; stored as a BTree) |
 | **Bitmap** | `=`, `IN`, low-cardinality filters | Enum-like columns (< 1000 distinct values), boolean flags |
 | **LabelList** | `array_contains_any`, `array_contains_all` | List columns with tag/category filtering |
 
@@ -340,14 +354,16 @@ Scalar indexes optimize exact match and range queries. They work directly on str
 CREATE INDEX author_email FOR (a:Author) ON (a.email)
 ```
 
-**Via procedure API (Bitmap and LabelList):**
+**Other scalar kinds, with `OPTIONS {type: ..}` or the procedure API:**
 
 ```cypher
-CALL uni.schema.createIndex('Event', 'status', {"type": "BITMAP"})
+CREATE INDEX event_status FOR (e:Event) ON (e.status) OPTIONS {type: 'bitmap'}
 CALL uni.schema.createIndex('Doc', 'tags', {"type": "LABEL_LIST"})
 ```
 
-`CREATE INDEX` always builds a BTree. `uni.schema.createIndex` accepts the scalar types `BTREE` (or `SCALAR`), `BITMAP` and `LABEL_LIST`, and also `VECTOR`, `INVERTED` and `SPARSE` (see the sections on those index kinds). `Hash` is available only from the Rust schema builder (`ScalarType::Hash`); it has no separate on-disk form and is stored as a BTree.
+`CREATE INDEX … OPTIONS` takes `type`: `btree` (the default), `hash`, `bitmap` or `label_list`, matched exactly; any other key or value is refused (the options used to be ignored and every index built as a BTree). `uni.schema.createIndex` accepts the scalar types `BTREE` (or `SCALAR`), `HASH`, `BITMAP` and `LABEL_LIST`, and also `VECTOR`, `INVERTED` (with `normalize` and `max_terms_per_doc`) and `SPARSE` (see the sections on those index kinds); its config map refuses a key the chosen type does not read. `Hash` has no separate on-disk form and is stored as a BTree.
+
+A partial index, `CREATE INDEX … WHERE <predicate>`, is refused: scalar indexes cover every row of the label. The predicate used to be stored and a full index built. The variable in `ON (…)` must be the one `FOR (var:Label)` binds; another one is refused.
 
 ### Property Types
 

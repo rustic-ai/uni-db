@@ -12,6 +12,43 @@ use crate::api::locy_result::LocyResult;
 use crate::api::session::Session;
 use crate::api::transaction::Transaction;
 
+/// The individual Locy builder setters, kept apart from the [`LocyConfig`]
+/// so that `with_config` cannot replace them: whichever is called first, an
+/// explicit `.timeout(..)`, `.allow_partial(..)` or `.max_iterations(..)` is
+/// applied on top of the config.
+#[derive(Clone, Copy, Debug, Default)]
+struct LocySetters {
+    timeout: Option<std::time::Duration>,
+    allow_partial: Option<bool>,
+    max_iterations: Option<usize>,
+}
+
+impl LocySetters {
+    /// `config` with the setters applied; `default_timeout` (a session's or
+    /// transaction's default query timeout) fills a timeout neither the
+    /// config nor a setter gave.
+    fn applied(
+        &self,
+        config: &LocyConfig,
+        default_timeout: Option<std::time::Duration>,
+    ) -> LocyConfig {
+        let mut config = config.clone();
+        if let Some(t) = self.timeout {
+            config.timeout = Some(t);
+        }
+        if config.timeout.is_none() {
+            config.timeout = default_timeout;
+        }
+        if let Some(allow) = self.allow_partial {
+            config.allow_partial = allow;
+        }
+        if let Some(n) = self.max_iterations {
+            config.max_iterations = n;
+        }
+        config
+    }
+}
+
 /// Builder for constructing and evaluating Locy programs via `LocyEngine` (UniInner-level).
 ///
 /// Used by `LocyEngine::evaluate_with()` when only a `&UniInner` is available.
@@ -20,6 +57,7 @@ pub struct InnerLocyBuilder<'a> {
     db: &'a crate::api::UniInner,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
 }
 
 impl<'a> InnerLocyBuilder<'a> {
@@ -28,6 +66,7 @@ impl<'a> InnerLocyBuilder<'a> {
             db,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
         }
     }
 
@@ -65,7 +104,7 @@ impl<'a> InnerLocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -79,17 +118,22 @@ impl<'a> InnerLocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -116,9 +160,8 @@ impl<'a> InnerLocyBuilder<'a> {
             // No handle either: `Auto` evaluates in full here.
             handle: None,
         };
-        engine
-            .evaluate_with_config(&self.program, &self.config)
-            .await
+        let config = self.setters.applied(&self.config, None);
+        engine.evaluate_with_config(&self.program, &config).await
     }
 }
 
@@ -130,6 +173,7 @@ pub struct LocyBuilder<'a> {
     session: &'a Session,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
     cancellation_token: Option<CancellationToken>,
     max_memory: Option<usize>,
 }
@@ -140,6 +184,7 @@ impl<'a> LocyBuilder<'a> {
             session,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
             cancellation_token: None,
             max_memory: None,
         }
@@ -167,7 +212,7 @@ impl<'a> LocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -181,13 +226,13 @@ impl<'a> LocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
@@ -209,6 +254,11 @@ impl<'a> LocyBuilder<'a> {
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -221,7 +271,11 @@ impl<'a> LocyBuilder<'a> {
     /// and a `session` parameter bound on this builder takes precedence key by
     /// key.
     fn config_with_session_params(&self) -> LocyConfig {
-        let mut config = self.config.clone();
+        // The session's default query timeout (a template's) applies when
+        // neither the config nor `.timeout(..)` set one.
+        let mut config = self
+            .setters
+            .applied(&self.config, self.session.query_timeout);
         config.params = self
             .session
             .merge_params(std::mem::take(&mut config.params));
@@ -320,6 +374,7 @@ pub struct TxLocyBuilder<'a> {
     tx: &'a Transaction,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
     cancellation_token: Option<CancellationToken>,
     max_memory: Option<usize>,
 }
@@ -330,6 +385,7 @@ impl<'a> TxLocyBuilder<'a> {
             tx,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
             cancellation_token: None,
             max_memory: None,
         }
@@ -357,7 +413,7 @@ impl<'a> TxLocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -371,13 +427,13 @@ impl<'a> TxLocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
@@ -399,6 +455,11 @@ impl<'a> TxLocyBuilder<'a> {
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -421,8 +482,9 @@ impl<'a> TxLocyBuilder<'a> {
             // A transaction's state cannot be held past the call.
             handle: None,
         };
+        let config = self.setters.applied(&self.config, self.tx.query_timeout);
         self.tx
-            .with_locy_scope(engine.evaluate_with_config(&self.program, &self.config))
+            .with_locy_scope(engine.evaluate_with_config(&self.program, &config))
             .await
     }
 
@@ -447,11 +509,12 @@ impl<'a> TxLocyBuilder<'a> {
             &engine.compile_only(&self.program)?,
         );
         let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let config = self.setters.applied(&self.config, self.tx.query_timeout);
         let result = self
             .tx
             .with_locy_scope(engine.evaluate_with_config_capturing(
                 &self.program,
-                &self.config,
+                &config,
                 Some(&capture),
             ))
             .await?;

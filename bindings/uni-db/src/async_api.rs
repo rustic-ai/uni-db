@@ -213,8 +213,8 @@ impl AsyncDatabase {
         grants: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
+        let cap_set = crate::builders::build_capability_set(grants)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let cap_set = crate::builders::build_capability_set(grants);
             // Wire a fresh GraphCompute registry so guest `algorithm` entries can
             // register; harmless for scalar-only plugins.
             let loader = uni_plugin_wasm::WasmLoader::new().with_graph(std::sync::Arc::new(
@@ -252,8 +252,8 @@ impl AsyncDatabase {
         grants: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
+        let cap_set = crate::builders::build_capability_set(grants)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let cap_set = crate::builders::build_capability_set(grants);
             let mut loader = uni_plugin_extism::ExtismLoader::new();
             uni_plugin_extism::register_default_host_svc(&mut loader);
             // Wire a fresh GraphCompute registry so guest `algorithm` entries can
@@ -298,7 +298,7 @@ impl AsyncDatabase {
     ) -> PyResult<Bound<'py, PyAny>> {
         // Validate grants up front so an unknown grant raises immediately,
         // matching the sync `Uni.load_rhai_plugin`.
-        let cap_set = crate::builders::build_capability_set_strict(grants)?;
+        let cap_set = crate::builders::build_capability_set(grants)?;
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut loader = uni_plugin_rhai::RhaiLoader::new();
@@ -872,9 +872,9 @@ impl AsyncDatabase {
         grants: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let caps = crate::builders::build_capability_set(grants)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             Python::attach(|py| {
-                let caps = crate::builders::build_capability_set(grants);
                 let loader =
                     uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&module_name);
                 let outcome = inner
@@ -2649,6 +2649,7 @@ impl AsyncSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let builder = Arc::clone(&self.pending_plugin_builder);
+        let caps = crate::builders::build_capability_set(grants)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             if builder.entry_count() == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2660,7 +2661,6 @@ impl AsyncSession {
             if let Some(v) = version {
                 builder.set_version(v);
             }
-            let caps = crate::builders::build_capability_set(grants);
             let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&plugin_id);
             let session = inner.lock().await;
             let outcome = session
@@ -2683,8 +2683,8 @@ impl AsyncSession {
         grants: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
+        let caps = crate::builders::build_capability_set(grants)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let caps = crate::builders::build_capability_set(grants);
             let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&module_name);
             let session = inner.lock().await;
             Python::attach(|py| {
@@ -3931,15 +3931,39 @@ impl AsyncSessionQueryBuilder {
     }
 
     /// Explain the query plan without executing it.
+    ///
+    /// Forwards every builder input, as the sync `SessionQueryBuilder.explain`
+    /// does: the params, the timeout and the cancellation token.
     fn explain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // Validate params (surfacing any conversion error) even though the
-        // explain path does not bind them onto the builder.
-        let _rust_params = convert::convert_params_ref(py, &self.params)?;
-        let inner = self.inner.clone();
-        let cypher = self.cypher.clone();
+        let AsyncSessionQueryBuilder {
+            inner,
+            cypher,
+            params,
+            timeout_secs,
+            max_memory,
+            cancellation_token,
+        } = self;
+        let rust_params = convert::convert_params_ref(py, params)?;
+        let inner = inner.clone();
+        let cypher = cypher.clone();
+        let timeout_secs = *timeout_secs;
+        let max_memory = *max_memory;
+        let cancel_token = cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = inner.lock().await;
-            let builder = guard.query_with(&cypher);
+            let mut builder = guard.query_with(&cypher);
+            for (k, v) in rust_params {
+                builder = builder.param(k, v);
+            }
+            if let Some(t) = timeout_secs {
+                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            }
+            if let Some(m) = max_memory {
+                builder = builder.max_memory(m);
+            }
+            if let Some(ct) = cancel_token {
+                builder = builder.cancellation_token(ct);
+            }
             let output = builder
                 .explain()
                 .await
@@ -4111,14 +4135,52 @@ impl AsyncSessionLocyBuilder {
     }
 
     /// Explain the Locy program without executing it.
+    ///
+    /// Compiles under the params and config `run()` uses, as the sync
+    /// `SessionLocyBuilder.explain` does.
     fn explain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        let program = self.program.clone();
+        let AsyncSessionLocyBuilder {
+            inner,
+            program,
+            params,
+            timeout_secs,
+            max_iterations,
+            locy_config,
+            cancellation_token,
+            max_memory,
+        } = self;
+        let rust_params = convert::convert_params_ref(py, params)?;
+        let inner = inner.clone();
+        let program = program.clone();
+        let timeout_secs = *timeout_secs;
+        let max_iterations = *max_iterations;
+        let locy_config = locy_config.clone();
+        let cancel_token = cancellation_token.as_ref().map(|ct| ct.inner.clone());
+        let max_memory = *max_memory;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
-                    guard.locy_with(&program).explain()
+                    let mut builder = guard.locy_with(&program);
+                    for (k, v) in rust_params {
+                        builder = builder.param(k, v);
+                    }
+                    if let Some(config) = locy_config {
+                        builder = builder.with_config(config);
+                    }
+                    if let Some(t) = timeout_secs {
+                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    }
+                    if let Some(n) = max_iterations {
+                        builder = builder.max_iterations(n);
+                    }
+                    if let Some(ct) = cancel_token {
+                        builder = builder.cancellation_token(ct);
+                    }
+                    if let Some(m) = max_memory {
+                        builder = builder.max_memory(m);
+                    }
+                    builder.explain()
                 })
             })
             .await

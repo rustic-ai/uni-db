@@ -1235,14 +1235,22 @@ impl Uni {
         UniBuilder::new(uri.into())
     }
 
-    /// Open an existing database at the given path. Fails if it does not exist.
+    /// Open an existing database at the given path or object-store URI.
+    ///
+    /// [`build`](UniBuilder::build) fails with [`UniError::NotFound`] when no
+    /// database is stored there: a missing or empty directory, or an empty
+    /// object-store prefix. Nothing is written in that case.
     pub fn open_existing(uri: impl Into<String>) -> UniBuilder {
         let mut builder = UniBuilder::new(uri.into());
         builder.create_if_missing = false;
         builder
     }
 
-    /// Create a new database at the given path. Fails if it already exists.
+    /// Create a new database at the given path or object-store URI.
+    ///
+    /// [`build`](UniBuilder::build) fails when a database is already stored
+    /// there. An empty directory or prefix is not a database, and a new one
+    /// is created in it.
     pub fn create(uri: impl Into<String>) -> UniBuilder {
         let mut builder = UniBuilder::new(uri.into());
         builder.fail_if_exists = true;
@@ -2252,7 +2260,17 @@ impl UniBuilder {
         self
     }
 
-    /// Load schema from JSON file on initialization.
+    /// Declares the schema in a JSON file when the database opens.
+    ///
+    /// The file has the catalog's own form (`catalog/schema.json`) and is
+    /// applied as [`Uni::load_schema`] applies it, after the store is open:
+    /// labels, edge types, properties and indexes it adds are declared, and
+    /// existing ones must match. The file is decoded strictly: a key the
+    /// schema format does not have is refused, naming its path.
+    ///
+    /// [`build`](Self::build) fails when the file cannot be read or decoded,
+    /// when a declaration it makes is refused, and on a
+    /// [`read_only`](Self::read_only) handle, which declares nothing.
     pub fn schema_file(mut self, path: impl AsRef<Path>) -> Self {
         self.schema_file = Some(path.as_ref().to_path_buf());
         self
@@ -2415,25 +2433,57 @@ impl UniBuilder {
     }
 
     /// [`build`](Self::build), reporting the store hold it takes in `taken`.
-    async fn build_holding(
-        mut self,
-        taken: &mut Option<Arc<writer_lock::WriterHold>>,
-    ) -> Result<Uni> {
-        self.config.warn_deprecated_options();
-        if let Some((arg, message)) = self.config.unsupported_option() {
+    async fn build_holding(self, taken: &mut Option<Arc<writer_lock::WriterHold>>) -> Result<Uni> {
+        // Every builder input is named here, so a new one cannot be added
+        // without deciding where it is read (`consumed-inputs` rule).
+        let UniBuilder {
+            uri,
+            config,
+            schema_file,
+            xervo_catalog,
+            prebuilt_xervo_runtime,
+            hybrid_remote_url,
+            cloud_config,
+            storage_options,
+            create_if_missing,
+            fail_if_exists,
+            read_only,
+            set_aside_stale_wal,
+            write_lease,
+            plugin_trust,
+            temp_dir,
+            skip_invalid_locy_rules,
+        } = self;
+        config.warn_deprecated_options();
+        if let Some((arg, message)) = config.unsupported_option() {
             return Err(UniError::InvalidArgument {
                 arg: arg.to_string(),
                 message,
             });
         }
-        let uri = self.uri.clone();
+        // Load the schema file before anything writes: a file that cannot be
+        // read or decoded fails the open, and a read-only handle cannot take
+        // one at all.
+        let schema_file = match schema_file {
+            None => None,
+            Some(path) if read_only => {
+                return Err(UniError::InvalidArgument {
+                    arg: "schema_file".to_string(),
+                    message: format!(
+                        "{} cannot be loaded by a read-only handle, which declares nothing; \
+                         open the database writable to load it, or drop `.schema_file(..)`",
+                        path.display()
+                    ),
+                });
+            }
+            Some(path) => Some(schema::read_schema_file(&path).await?),
+        };
         // Share one guard between `UniInner` and every background task that can
         // write into the scratch directory, so removal is ordered after the
         // last writer rather than racing it. See `ScratchDir` (issue #167).
-        let scratch_dir: Option<Arc<ScratchDir>> =
-            self.temp_dir.take().map(|d| Arc::new(ScratchDir::new(d)));
+        let scratch_dir: Option<Arc<ScratchDir>> = temp_dir.map(|d| Arc::new(ScratchDir::new(d)));
         let primary_is_url = uri.contains("://");
-        let is_hybrid = self.hybrid_remote_url.is_some();
+        let is_hybrid = hybrid_remote_url.is_some();
 
         if is_hybrid && primary_is_url {
             return Err(UniError::Internal(anyhow::anyhow!(
@@ -2443,17 +2493,12 @@ impl UniBuilder {
         }
 
         // The local directory, for a local store or a hybrid store's WAL and
-        // ID allocator.
+        // ID allocator. Whether a database is there is asked of the store
+        // below, for local and object stores alike; a directory that exists
+        // may be empty, and an object store has no directory to test.
         let ensure_dir = |path: &Path| -> Result<()> {
-            if path.exists() {
-                if self.fail_if_exists {
-                    return Err(UniError::Internal(anyhow::anyhow!(
-                        "Database already exists at {}",
-                        path.display()
-                    )));
-                }
-            } else {
-                if !self.create_if_missing {
+            if !path.exists() {
+                if !create_if_missing {
                     return Err(UniError::NotFound {
                         path: path.to_path_buf(),
                     });
@@ -2476,16 +2521,13 @@ impl UniBuilder {
         // ID allocator: the data root `R`, its option map, and the store
         // handles both object-store clients are built from.
         let location_spec = uni_store::location::LocationSpec {
-            uri: self
-                .hybrid_remote_url
-                .clone()
-                .unwrap_or_else(|| uri.clone()),
-            cloud: self.cloud_config.clone(),
-            options: self.storage_options.clone(),
+            uri: hybrid_remote_url.clone().unwrap_or_else(|| uri.clone()),
+            cloud: cloud_config.clone(),
+            options: storage_options.clone(),
         };
         let location = uni_store::location::StoreLocation::resolve_from_env(
             &location_spec,
-            &self.config.object_store,
+            &config.object_store,
         )
         .await
         .map_err(UniError::Internal)?;
@@ -2501,11 +2543,32 @@ impl UniBuilder {
             )));
         }
 
+        // `Uni::create` / `Uni::open_existing`: is a database stored here?
+        // Asked before anything writes, so a refused open leaves no trace.
+        if fail_if_exists || !create_if_missing {
+            let exists = location
+                .holds_database()
+                .await
+                .map_err(UniError::Internal)?;
+            if exists && fail_if_exists {
+                return Err(UniError::Internal(anyhow::anyhow!(
+                    "Database already exists at {}; open it with Uni::open or \
+                     Uni::open_existing, or create the new database elsewhere",
+                    location.root_uri()
+                )));
+            }
+            if !exists && !create_if_missing {
+                return Err(UniError::NotFound {
+                    path: PathBuf::from(location.root_uri()),
+                });
+            }
+        }
+
         // Decide the layout before anything writes.
         let (layout, record_layout) =
             match location.probe_layout().await.map_err(UniError::Internal)? {
                 uni_store::location::LayoutProbe::Recorded(layout) => (layout, false),
-                uni_store::location::LayoutProbe::Inferred(layout) => (layout, !self.read_only),
+                uni_store::location::LayoutProbe::Inferred(layout) => (layout, !read_only),
                 uni_store::location::LayoutProbe::LegacyPrefixed { root_files } => {
                     return Err(UniError::Internal(anyhow::anyhow!(
                         "The store at {root} looks like one written by uni-db 5.3.0 or older, \
@@ -2526,16 +2589,16 @@ impl UniBuilder {
         // before the first write. Read-only handles take neither, and their
         // fence starts tripped: storage, the fork registry and every Lance
         // commit refuse a write through them.
-        let fence = if self.read_only {
+        let fence = if read_only {
             uni_store::lease::WriteFence::read_only()
         } else {
             uni_store::lease::WriteFence::new()
         };
-        let mut write_lease = self.write_lease.take();
-        let writer_hold = if self.read_only {
+        let mut write_lease = write_lease;
+        let writer_hold = if read_only {
             None
         } else {
-            let lease_cfg = &self.config.writer_lease;
+            let lease_cfg = &config.writer_lease;
             writer_lock::acquire(
                 &mut write_lease,
                 &location,
@@ -2589,7 +2652,7 @@ impl UniBuilder {
         };
         // A read-only open writes nothing: it reads the legacy file in place.
         let mut schema_load_path = schema_obj_path.clone();
-        if !has_catalog_schema && self.read_only {
+        if !has_catalog_schema && read_only {
             match data_store.head(&legacy_schema_obj_path).await {
                 Ok(_) => schema_load_path = legacy_schema_obj_path.clone(),
                 Err(object_store::Error::NotFound { .. }) => {}
@@ -2632,7 +2695,7 @@ impl UniBuilder {
         // The primary catalog (schema, Locy rules) is written only by a
         // handle that holds the store: a read-only handle's gate is closed
         // from the start, a writer's closes with its fence.
-        let catalog_gate = if self.read_only {
+        let catalog_gate = if read_only {
             let closed = uni_store::lease::WriteFence::new();
             closed.trip("the handle is read-only");
             closed
@@ -2680,7 +2743,7 @@ impl UniBuilder {
                 .await?;
         let loaded_locy_registry = impl_locy::build_locy_registry_from_persisted(
             &persisted_locy_sources,
-            self.skip_invalid_locy_rules,
+            skip_invalid_locy_rules,
             &plugin_registry,
         )?;
         let locy_rule_persister = Arc::new(
@@ -2699,8 +2762,8 @@ impl UniBuilder {
             &location,
             layout,
             schema_manager.clone(),
-            self.config.clone(),
-            self.read_only,
+            config.clone(),
+            read_only,
         )
         .await
         .map_err(UniError::Internal)?;
@@ -2719,7 +2782,7 @@ impl UniBuilder {
         // Confined to this case because revalidation costs a Lance manifest
         // read per source table per query (~0.9ms on a small traversal), and
         // the writer-owning handle provably does not need it. Issue #168.
-        storage.set_requires_adjacency_revalidation(self.read_only);
+        storage.set_requires_adjacency_revalidation(read_only);
 
         let storage = Arc::new(storage);
 
@@ -2727,7 +2790,7 @@ impl UniBuilder {
         // compaction pass (a `current_thread` runtime cannot join it on drop).
         // Its table overwrites would discard this handle's first writes, so a
         // writable open waits it out. A no-op when nothing holds the lock.
-        if !self.read_only {
+        if !read_only {
             storage
                 .wait_for_foreign_compaction(FOREIGN_COMPACTION_WAIT)
                 .await
@@ -2739,7 +2802,7 @@ impl UniBuilder {
 
         // Start background compaction with shutdown signal
         // Compaction rewrites tables: the writer's job, never a reader's.
-        if !self.read_only {
+        if !read_only {
             let compaction_handle = storage
                 .clone()
                 .start_background_compaction(shutdown_handle.subscribe());
@@ -2757,7 +2820,7 @@ impl UniBuilder {
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             storage.clone(),
             schema_manager.clone(),
-            self.config.cache_size,
+            config.cache_size,
             plugin_registry.clone(),
         ));
 
@@ -2782,13 +2845,13 @@ impl UniBuilder {
         // cut). A writable handle records its commits from here, so a
         // manifest a recovery below saves names every table.
         storage
-            .begin_read_cut(!self.read_only)
+            .begin_read_cut(!read_only)
             .await
             .map_err(UniError::Internal)?;
-        if !self.read_only {
+        if !read_only {
             schema_manager.set_catalog_publisher(storage.catalog_publisher());
         }
-        let recovered_loads = if self.read_only {
+        let recovered_loads = if read_only {
             Vec::new()
         } else {
             uni_bulk::recover_interrupted_bulk_load(&storage)
@@ -2798,7 +2861,7 @@ impl UniBuilder {
         // A snapshot restore cut short rewinds the rest of the store and
         // publishes its manifest, so it too runs before the latest snapshot is
         // read.
-        if !self.read_only {
+        if !read_only {
             uni_store::snapshot::restore::recover_interrupted_restore(&storage)
                 .await
                 .map_err(UniError::Internal)?;
@@ -2915,7 +2978,7 @@ impl UniBuilder {
                          crashed before its first flush. Replaying WAL from version 0."
                     );
                     (0, 0)
-                } else if !self.read_only && wal_holds_every_commit(&wal_check).await? {
+                } else if !read_only && wal_holds_every_commit(&wal_check).await? {
                     // A crash inside the first flush, after it committed tables
                     // and before its manifest: the #275 window, one step later.
                     // Nothing was ever published (no manifest exists) and the
@@ -2928,7 +2991,7 @@ impl UniBuilder {
                         .await
                         .map_err(UniError::Internal)?;
                     (0, 0)
-                } else if self.read_only && wal_holds_every_commit(&wal_check).await? {
+                } else if read_only && wal_holds_every_commit(&wal_check).await? {
                     // The same crash, but a read-only handle writes nothing, so
                     // it cannot discard the unpublished tables it would read.
                     return Err(UniError::Internal(anyhow::anyhow!(
@@ -2959,7 +3022,7 @@ impl UniBuilder {
         // never published (a crashed flush's commits, which the replay writes
         // again, or a stale writer's). A reader reads at those versions.
         let mut stale_index_labels: Vec<String> = Vec::new();
-        if self.read_only {
+        if read_only {
             if let Some(manifest) = recovered_manifest.as_ref() {
                 storage
                     .read_cut()
@@ -2993,7 +3056,7 @@ impl UniBuilder {
         let mut skip_wal_replay = false;
         if is_hybrid {
             let wal_dir = Path::new(&uri).join("wal").display().to_string();
-            let local_wal_id = if self.read_only {
+            let local_wal_id = if read_only {
                 wal_lineage::load(&wal_store).await
             } else {
                 wal_lineage::load_or_create(&wal_store).await.map(Some)
@@ -3020,13 +3083,13 @@ impl UniBuilder {
                     // clean close seals. A writer moves the marks out of the
                     // way, since replay would read them as its own WAL's once
                     // the store is claimed below.
-                    if !self.read_only {
+                    if !read_only {
                         let moved = wal_lineage::set_aside(&wal_store, local)
                             .await
                             .map_err(UniError::Internal)?;
                         tracing::debug!(set_aside = %moved, "set aside an earlier writer's WAL marks");
                     }
-                } else if self.read_only {
+                } else if read_only {
                     tracing::warn!(
                         wal = %wal_dir,
                         segments,
@@ -3034,7 +3097,7 @@ impl UniBuilder {
                          ignores it and reads the store as the object store has it"
                     );
                     skip_wal_replay = true;
-                } else if self.set_aside_stale_wal {
+                } else if set_aside_stale_wal {
                     let moved = wal_lineage::set_aside(&wal_store, local)
                         .await
                         .map_err(UniError::Internal)?;
@@ -3056,7 +3119,7 @@ impl UniBuilder {
             // A writable open claims the store for its WAL before anything is
             // committed, so an earlier writer's WAL is recognised as such even
             // if this one never flushes.
-            if let Some(wal_id) = local_wal_id.as_deref().filter(|_| !self.read_only)
+            if let Some(wal_id) = local_wal_id.as_deref().filter(|_| !read_only)
                 && claimed
                     .as_ref()
                     .is_none_or(|c| c.wal_id != wal_id || c.home.as_ref() != Some(&home))
@@ -3071,7 +3134,7 @@ impl UniBuilder {
                 )
                 .await?;
             }
-        } else if !self.read_only {
+        } else if !read_only {
             // The store's WAL is shared by every writer, so nothing here is
             // checked. But a hybrid writer may have claimed the store: it
             // must find, on return, that the store has moved on.
@@ -3108,8 +3171,7 @@ impl UniBuilder {
         // above (before the allocator existed) carries the marks from before
         // the load. The tables are the ground truth then.
         // A read-only handle allocates nothing, so it skips the scan.
-        let id_floor = if allocator_file_missing && recovered_manifest.is_some() && !self.read_only
-        {
+        let id_floor = if allocator_file_missing && recovered_manifest.is_some() && !read_only {
             let scanned = storage.scan_id_floor().await.map_err(UniError::Internal)?;
             let floor = (marks.0.max(scanned.0), marks.1.max(scanned.1));
             tracing::info!(
@@ -3151,7 +3213,7 @@ impl UniBuilder {
         // local root, enabling fsync-on-flush (LocalFileSystem `put` does
         // not fsync; without it a power loss can drop acknowledged
         // commits). Remote layouts rely on the PUT ack.
-        let wal = if self.config.wal_enabled {
+        let wal = if config.wal_enabled {
             Some(Arc::new(
                 WriteAheadLog::new(wal_store, object_store::path::Path::from("wal"))
                     .with_local_root(persistence_data_path.clone()),
@@ -3165,7 +3227,7 @@ impl UniBuilder {
                 storage.clone(),
                 schema_manager.clone(),
                 start_version,
-                self.config.clone(),
+                config.clone(),
                 wal,
                 Some(allocator),
                 None,
@@ -3183,15 +3245,15 @@ impl UniBuilder {
         // A prebuilt runtime (`.xervo_runtime(...)`) already carries its catalog, so it
         // satisfies the embedding-alias requirement just as a `.xervo_catalog(...)` does.
         if !required_embed_heads.is_empty()
-            && self.xervo_catalog.is_none()
-            && self.prebuilt_xervo_runtime.is_none()
+            && xervo_catalog.is_none()
+            && prebuilt_xervo_runtime.is_none()
         {
             return Err(UniError::Internal(anyhow::anyhow!(
                 "Uni-Xervo catalog is required because schema has vector indexes with embedding aliases"
             )));
         }
 
-        let xervo_runtime = if let Some(runtime) = self.prebuilt_xervo_runtime {
+        let xervo_runtime = if let Some(runtime) = prebuilt_xervo_runtime {
             // A prebuilt runtime carries its own catalog, so the alias set can be
             // verified but the per-alias capability check below cannot: that needs
             // `spec.task`, and uni-xervo keeps `lookup_spec` private. An alias bound
@@ -3208,7 +3270,7 @@ impl UniBuilder {
                 }
             }
             Some(runtime)
-        } else if let Some(catalog) = self.xervo_catalog {
+        } else if let Some(catalog) = xervo_catalog {
             // Capability check (#129/#130): each alias's task must produce — from a text
             // source — every embedding head its bound columns require. A hybrid alias
             // (e.g. BGE-M3) covers any subset; a single-task alias covers only its own
@@ -3273,7 +3335,7 @@ impl UniBuilder {
                 &prop_manager,
                 &plugin_registry,
                 wal_high_water_mark,
-                !self.read_only,
+                !read_only,
             )
             .await?;
             if replayed > 0 {
@@ -3284,7 +3346,7 @@ impl UniBuilder {
             // schemaless one the catalog never saved (a crash between a
             // commit and its schema save). Save it before a flush moves the
             // edges into `deltas_{type}_*`, where only the name finds them.
-            if !self.read_only {
+            if !read_only {
                 schema_manager
                     .save_if_dirty()
                     .await
@@ -3296,13 +3358,13 @@ impl UniBuilder {
         // enforce declared edge endpoints voids the catalog's conformance
         // records; a read-only open downgrades its in-memory view only.
         writer
-            .distrust_conformance_after_unmarked_writes(!self.read_only)
+            .distrust_conformance_after_unmarked_writes(!read_only)
             .await
             .map_err(UniError::Internal)?;
         // A bulk load completed by recovery above, before the WAL was
         // replayed, has its edges' declared endpoints checked now, when a
         // label removal still in the WAL is visible.
-        uni_bulk::check_recovered_bulk_endpoints(&storage, &writer, !self.read_only)
+        uni_bulk::check_recovered_bulk_endpoints(&storage, &writer, !read_only)
             .await
             .map_err(UniError::Internal)?;
         // A label declaration whose backfill a crash cut short (#304): the
@@ -3311,7 +3373,7 @@ impl UniBuilder {
         // race it. The labels' indexes were built over the label table as it
         // stood, so each recovered label with an index is rebuilt below, once
         // the index machinery is up.
-        let recovered_backfills = if self.read_only {
+        let recovered_backfills = if read_only {
             Vec::new()
         } else {
             let recovered = storage
@@ -3332,7 +3394,7 @@ impl UniBuilder {
         // is filled by a table rewrite, which a flush never runs and a fork
         // cannot. A read-only handle writes nothing.
         #[cfg(feature = "lance-backend")]
-        if !self.read_only {
+        if !read_only {
             let upgraded = storage
                 .index_manager()
                 .upgrade_keyed_indexes()
@@ -3345,12 +3407,12 @@ impl UniBuilder {
 
         // Wire up IndexRebuildManager for post-flush automatic rebuild scheduling
         let mut auto_rebuild_manager = None;
-        if !self.read_only && self.config.index_rebuild.auto_rebuild_enabled {
+        if !read_only && config.index_rebuild.auto_rebuild_enabled {
             let rebuild_manager = Arc::new(
                 uni_store::storage::IndexRebuildManager::new(
                     storage.clone(),
                     schema_manager.clone(),
-                    self.config.index_rebuild.clone(),
+                    config.index_rebuild.clone(),
                 )
                 .await
                 .map_err(UniError::Internal)?,
@@ -3376,7 +3438,7 @@ impl UniBuilder {
         // is searched for and is not in the index. Nothing errors, so say so.
         // With automatic rebuilds on they are queued now, not at the next
         // flush that happens to check; otherwise the rebuild is the user's.
-        if !self.read_only {
+        if !read_only {
             let schema = schema_manager.schema();
             let mut outdated: Vec<(&str, &str)> = schema
                 .indexes
@@ -3416,9 +3478,7 @@ impl UniBuilder {
         // Start background flush checker for time-based auto-flush
         // A read-only open must not write L1: the auto-flush task calls
         // `flush_to_l1` on tick and on shutdown.
-        if !self.read_only
-            && let Some(interval) = self.config.auto_flush_interval
-        {
+        if !read_only && let Some(interval) = config.auto_flush_interval {
             let writer_clone = writer.clone();
             let mut shutdown_rx = shutdown_handle.subscribe();
             // Flush on the shutdown signal only when nothing else holds L0.
@@ -3432,7 +3492,7 @@ impl UniBuilder {
             // database it raced the directory's deletion (#167). Without the
             // WAL, L0 is the only copy, and a best-effort flush is still better
             // than none.
-            let flush_on_shutdown = !self.config.wal_enabled;
+            let flush_on_shutdown = !config.wal_enabled;
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
                 loop {
@@ -3479,7 +3539,7 @@ impl UniBuilder {
             track_task_with_scratch_claim(&shutdown_handle, scratch_dir.as_ref(), handle);
         }
 
-        let (commit_tx, _) = tokio::sync::broadcast::channel(self.config.commit_channel_capacity);
+        let (commit_tx, _) = tokio::sync::broadcast::channel(config.commit_channel_capacity);
         // Lift the L0 tier out BEFORE the writer is dropped on a read-only open.
         // The WAL replay above landed committed-but-unflushed mutations in it;
         // dropping the only handle would make every read on this database
@@ -3494,7 +3554,7 @@ impl UniBuilder {
         // (issue #169, and exactly the collision `fork::id_alloc`'s rustdoc
         // warns about).
         let id_allocator_field = Some(Arc::clone(&writer.allocator));
-        let writer_field = if self.read_only { None } else { Some(writer) };
+        let writer_field = if read_only { None } else { Some(writer) };
 
         // Build the fork registry from the metadata store (the same
         // store the snapshot manager uses), then run recovery before
@@ -3510,7 +3570,7 @@ impl UniBuilder {
         );
         fork_registry.set_write_fence(Arc::clone(&fence));
         // Phase 4a: apply the configured fork budget cap.
-        fork_registry.set_max_forks(self.config.max_forks).await;
+        fork_registry.set_max_forks(config.max_forks).await;
         // Let storage-side DDL reach the registry, so declaring a property
         // can widen live fork branches alongside primary (issue #249).
         storage.set_fork_registry(fork_registry.clone());
@@ -3521,7 +3581,7 @@ impl UniBuilder {
         // by a create that crashed before recording them in the registry.
         let recovery_candidates =
             crate::api::fork::fork_candidate_dataset_names(&schema_manager.schema());
-        let recovered = if self.read_only {
+        let recovered = if read_only {
             0
         } else {
             uni_store::fork::recovery::recover_forks(
@@ -3542,13 +3602,13 @@ impl UniBuilder {
 
         // Phase 4a: capture sweeper config + a shutdown subscription
         // before the config is consumed into UniInner.
-        let sweeper_interval = self.config.fork_sweeper_interval;
-        let sweeper_disabled = self.config.disable_fork_sweeper || self.read_only;
+        let sweeper_interval = config.fork_sweeper_interval;
+        let sweeper_disabled = config.disable_fork_sweeper || read_only;
         let sweeper_shutdown_rx = shutdown_handle.subscribe();
         // Phase 5a-impl Step 7: same for the fork index builder.
-        let index_builder_interval = self.config.fork_index_builder_interval;
-        let index_builder_threshold = self.config.fork_index_build_threshold;
-        let index_builder_disabled = self.config.disable_fork_index_builder || self.read_only;
+        let index_builder_interval = config.fork_index_builder_interval;
+        let index_builder_threshold = config.fork_index_build_threshold;
+        let index_builder_disabled = config.disable_fork_index_builder || read_only;
         let index_builder_shutdown_rx = shutdown_handle.subscribe();
 
         // Build the cached DataFusion SessionContext template once with all
@@ -3579,14 +3639,14 @@ impl UniBuilder {
             // This makes the limit real where DataFusion cooperates; it is not
             // a fix for #184.
             let session_config =
-                uni_query::query::executor::read::datafusion_session_config(&self.config);
-            let ctx = if self.config.max_query_memory == 0 {
+                uni_query::query::executor::read::datafusion_session_config(&config);
+            let ctx = if config.max_query_memory == 0 {
                 datafusion::execution::context::SessionContext::new_with_config(session_config)
             } else {
                 let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
                     .with_memory_pool(Arc::new(
                         datafusion::execution::memory_pool::GreedyMemoryPool::new(
-                            self.config.max_query_memory,
+                            config.max_query_memory,
                         ),
                     ))
                     .build_arc()
@@ -3610,7 +3670,7 @@ impl UniBuilder {
 
         let executor_template = build_executor_template(
             storage.clone(),
-            self.config.clone(),
+            config.clone(),
             writer_field.clone(),
             l0_manager_field.clone(),
             xervo_runtime.clone(),
@@ -3640,8 +3700,8 @@ impl UniBuilder {
         // `UniInner`.
         let ec_queue = crate::api::triggers::EcQueue::new(
             Some(Arc::clone(&defer_queue)),
-            self.config.ec_flush_interval,
-            self.config.ec_flush_threshold,
+            config.ec_flush_interval,
+            config.ec_flush_threshold,
         );
 
         // FU-4: spawn the CDC runtime. Snapshots registered CDC
@@ -3783,7 +3843,7 @@ impl UniBuilder {
                 l0_manager: l0_manager_field,
                 id_allocator: id_allocator_field,
                 xervo_runtime,
-                config: self.config,
+                config,
                 procedure_registry,
                 plugin_registry,
                 plugins: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -3800,7 +3860,7 @@ impl UniBuilder {
                 cdc_runtime: Some(cdc_runtime),
                 write_lease,
                 writer_hold,
-                plugin_trust: self.plugin_trust,
+                plugin_trust,
                 active_session_count: AtomicUsize::new(0),
                 total_queries: AtomicU64::new(0),
                 total_commits: AtomicU64::new(0),
@@ -3905,6 +3965,12 @@ impl UniBuilder {
         // they precede every commit made through the returned handle.
         wal_recovery::deliver_recovered_commits(&db.inner, recovered_commits);
         bulk_events::deliver_recovered_loads(&db.inner, recovered_loads).await;
+
+        // `.schema_file(path)`: declared through the same path as
+        // `Uni::load_schema`, once the handle is complete.
+        if let Some(schema) = schema_file {
+            db.apply_loaded_schema(schema).await?;
+        }
 
         Ok(db)
     }

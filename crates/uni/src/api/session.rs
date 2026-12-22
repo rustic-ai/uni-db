@@ -490,7 +490,7 @@ impl Session {
             self.db.execute_internal_with_config(
                 cypher,
                 params.clone(),
-                self.db.config.clone(),
+                self.statement_config(),
                 self.cancel_scope(None),
                 self.replacement_scans_enabled(),
             ),
@@ -760,7 +760,9 @@ impl Session {
             session: self,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout: self.query_timeout,
+            // `None`: the session default is applied where the statement
+            // runs (`Session::query_overrides`), as for every other path.
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -1153,7 +1155,9 @@ impl Session {
     pub fn tx_with(&self) -> TransactionBuilder<'_> {
         TransactionBuilder {
             session: self,
-            timeout: self.transaction_timeout,
+            // `None`: `Transaction::new_with_options` falls back to the
+            // session default, as `tx()` does.
+            timeout: None,
             isolation: IsolationLevel::default(),
         }
     }
@@ -1283,6 +1287,28 @@ impl Session {
             ))
     }
 
+    /// The limits a statement on this session runs under: the caller's
+    /// explicit `timeout` / `max_memory`, else the session's default query
+    /// timeout (a [`SessionTemplate`](crate::api::template::SessionTemplate)'s
+    /// `query_timeout`), else the database's.
+    ///
+    /// Every statement path reads the session default here, so a template
+    /// timeout applies to `query`, `run`, `query_with`, prepared queries and
+    /// profiles alike. It used to be read by `query_with` only.
+    pub(crate) fn query_overrides(
+        &self,
+        timeout: Option<Duration>,
+        max_memory: Option<usize>,
+    ) -> crate::api::impl_query::QueryOverrides {
+        crate::api::impl_query::QueryOverrides::new(timeout.or(self.query_timeout), max_memory)
+    }
+
+    /// The database config with this session's default limits applied (see
+    /// [`Self::query_overrides`]).
+    pub(crate) fn statement_config(&self) -> uni_common::UniConfig {
+        self.query_overrides(None, None).apply(&self.db.config)
+    }
+
     // ── Prepared Statements ──────────────────────────────────────────
 
     /// Prepare a Cypher query for repeated execution.
@@ -1301,6 +1327,7 @@ impl Session {
             cypher,
             guards,
             self.cancel_scope(None),
+            self.query_timeout,
             &|name| self.procedure_is_write(name),
             self.replacement_scans_enabled(),
         )
@@ -1315,6 +1342,7 @@ impl Session {
             self.rule_registry.clone(),
             program,
             self.principal.clone(),
+            self.query_timeout,
         )
     }
 
@@ -1541,7 +1569,7 @@ impl Session {
                     &env,
                     cypher,
                     params,
-                    self.db.config.clone(),
+                    self.statement_config(),
                     self.cancel_scope(None),
                 ),
             )
@@ -1576,7 +1604,7 @@ impl Session {
                 self.db.execute_internal_with_config(
                     cypher,
                     params,
-                    self.db.config.clone(),
+                    self.statement_config(),
                     self.cancel_scope(None),
                     self.replacement_scans_enabled(),
                 ),
@@ -1625,7 +1653,7 @@ impl Session {
                 &env,
                 cypher,
                 params,
-                self.db.config.clone(),
+                self.statement_config(),
                 self.cancel_scope(None),
             ),
         )
@@ -1776,13 +1804,10 @@ impl<'a> QueryBuilder<'a> {
             || self.cancellation_token.is_some();
         if has_overrides {
             // Custom config — bypass cache and use the config-aware path
-            let mut db_config = self.session.db.config.clone();
-            if let Some(t) = self.timeout {
-                db_config.query_timeout = t;
-            }
-            if let Some(m) = self.max_memory {
-                db_config.max_query_memory = m;
-            }
+            let db_config = self
+                .session
+                .query_overrides(self.timeout, self.max_memory)
+                .apply(&self.session.db.config);
             let session_pr = Arc::clone(&self.session.session_plugin_registry);
             let session_principal = self.session.principal.clone();
             uni_query::scoped_with_session_context(
@@ -1815,13 +1840,10 @@ impl<'a> QueryBuilder<'a> {
 
     /// Execute the query and return a cursor for streaming results.
     pub async fn cursor(self) -> Result<QueryCursor> {
-        let mut db_config = self.session.db.config.clone();
-        if let Some(t) = self.timeout {
-            db_config.query_timeout = t;
-        }
-        if let Some(m) = self.max_memory {
-            db_config.max_query_memory = m;
-        }
+        let db_config = self
+            .session
+            .query_overrides(self.timeout, self.max_memory)
+            .apply(&self.session.db.config);
         let params = self.session.merge_params(self.params);
         self.session.run_query_guards(&self.cypher, &params)?;
         let session_pr = Arc::clone(&self.session.session_plugin_registry);
@@ -1879,7 +1901,7 @@ impl<'a> QueryBuilder<'a> {
                 &self.cypher,
                 params,
                 self.session.cancel_scope(self.cancellation_token),
-                crate::api::impl_query::QueryOverrides::new(self.timeout, self.max_memory),
+                self.session.query_overrides(self.timeout, self.max_memory),
                 self.session.replacement_scans_enabled(),
             ),
         )

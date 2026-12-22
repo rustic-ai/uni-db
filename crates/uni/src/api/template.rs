@@ -114,12 +114,21 @@ impl SessionTemplateBuilder {
     }
 
     /// Set the default query timeout for sessions created from this template.
+    ///
+    /// It replaces `UniConfig::query_timeout` for every statement those
+    /// sessions run: `query`, `run`, `query_with`, `locy` / `locy_with` (as
+    /// the evaluation timeout when none is set), statements in their
+    /// transactions, prepared queries and Locy programs, and profiles. An
+    /// explicit `.timeout(..)` on a builder wins over it.
     pub fn query_timeout(mut self, duration: Duration) -> Self {
         self.query_timeout = Some(duration);
         self
     }
 
     /// Set the default transaction timeout for sessions created from this template.
+    ///
+    /// It applies to every transaction those sessions begin: `tx()`,
+    /// `scratch()` and `tx_with()` without its own `.timeout(..)`.
     pub fn transaction_timeout(mut self, duration: Duration) -> Self {
         self.transaction_timeout = Some(duration);
         self

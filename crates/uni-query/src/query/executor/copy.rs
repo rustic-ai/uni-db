@@ -33,6 +33,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use uni_common::options::OptionMap;
 
 use anyhow::{Result, anyhow};
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
@@ -106,21 +107,92 @@ pub(super) fn quote_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// The CSV delimiter and header flag from the COPY options.
+/// The `WITH {..}` options of a COPY statement, read once and checked.
 ///
-/// `header` and `headers` are both accepted for the header flag.
-fn csv_dialect(options: &HashMap<String, Value>) -> (u8, bool) {
-    let delimiter = options
-        .get("delimiter")
-        .and_then(Value::as_str)
-        .and_then(|s| s.as_bytes().first().copied())
-        .unwrap_or(b',');
-    let has_header = options
-        .get("header")
-        .or_else(|| options.get("headers"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    (delimiter, has_header)
+/// CSV takes `delimiter` (one ASCII character, default `,`) and `header` or
+/// its synonym `headers` (a boolean, default true); an import into an edge
+/// type also takes `src_col` / `dst_col`. `format` names the format (the
+/// parser read it to choose one). Every other key, and a key of another
+/// format or target, is refused: COPY used to read `delimiter` and `header`
+/// only, drop every other key, read `header: 'false'` as true and cut a long
+/// delimiter to its first byte.
+#[derive(Debug, Clone, PartialEq)]
+struct CopyOptions {
+    delimiter: u8,
+    has_header: bool,
+    src_col: Option<String>,
+    dst_col: Option<String>,
+}
+
+impl CopyOptions {
+    /// Reads `options` for a COPY `direction` (`TO` / `FROM`) in `format`;
+    /// `is_edge` says whether the target is an edge type.
+    fn parse(
+        options: &HashMap<String, Value>,
+        format: &str,
+        direction: &str,
+        is_edge: bool,
+    ) -> Result<Self> {
+        let mut o = OptionMap::from_map(format!("COPY {direction}"), options);
+        if let Some(given) = o.take::<String>("format")?
+            && given.to_lowercase() != format
+        {
+            return Err(o
+                .invalid(
+                    "format",
+                    format!("'{given}' does not name the {format} format"),
+                )
+                .into());
+        }
+        let (delimiter, has_header) = if format == "csv" {
+            o.set_mode("format 'csv'");
+            let delimiter = match o.take::<String>("delimiter")? {
+                None => b',',
+                Some(d) if d.len() == 1 && d.is_ascii() => d.as_bytes()[0],
+                Some(d) => {
+                    return Err(o
+                        .invalid(
+                            "delimiter",
+                            format!("must be one ASCII character, got '{d}'"),
+                        )
+                        .into());
+                }
+            };
+            let header = o.take::<bool>("header")?;
+            let headers = o.take::<bool>("headers")?;
+            let has_header = match (header, headers) {
+                (Some(_), Some(_)) => {
+                    return Err(o
+                        .invalid("header", "and 'headers' are the same setting; give one")
+                        .into());
+                }
+                (Some(h), None) | (None, Some(h)) => h,
+                (None, None) => true,
+            };
+            (delimiter, has_header)
+        } else {
+            o.set_mode(format!("format '{format}'"));
+            for key in ["delimiter", "header", "headers"] {
+                o.note_other_mode_key(key, "format 'csv'");
+            }
+            (b',', true)
+        };
+        let (src_col, dst_col) = if direction == "FROM" && is_edge {
+            (o.take::<String>("src_col")?, o.take::<String>("dst_col")?)
+        } else {
+            for key in ["src_col", "dst_col"] {
+                o.note_other_mode_key(key, "COPY FROM into an edge type");
+            }
+            (None, None)
+        };
+        o.finish()?;
+        Ok(Self {
+            delimiter,
+            has_header,
+            src_col,
+            dst_col,
+        })
+    }
 }
 
 /// A property value as CSV text; null is the empty cell.
@@ -265,6 +337,12 @@ impl Executor {
     ) -> Result<usize> {
         check_format(format, "TO")?;
         let target = self.resolve_copy_target(identifier);
+        let copy_options = CopyOptions::parse(
+            options,
+            format,
+            "TO",
+            matches!(target, CopyTarget::EdgeType(_)),
+        )?;
         let rows = self.read_export_rows(&target, prop_manager, params).await?;
 
         let schema = self.storage.schema_manager().schema();
@@ -284,7 +362,7 @@ impl Executor {
             .collect();
 
         let bytes = match format {
-            "csv" => Self::export_csv(&target, &columns, &rows, options)?,
+            "csv" => Self::export_csv(&target, &columns, &rows, &copy_options)?,
             _ => {
                 let declared = self.declared_properties(&target);
                 Self::export_parquet(&target, &columns, &rows, &declared)?
@@ -351,9 +429,9 @@ impl Executor {
         target: &CopyTarget,
         columns: &[String],
         rows: &[ExportRow],
-        options: &HashMap<String, Value>,
+        options: &CopyOptions,
     ) -> Result<Vec<u8>> {
-        let (delimiter, has_header) = csv_dialect(options);
+        let (delimiter, has_header) = (options.delimiter, options.has_header);
         let mut wtr = csv::WriterBuilder::new()
             .delimiter(delimiter)
             .from_writer(Vec::new());
@@ -478,6 +556,15 @@ impl Executor {
         options: &HashMap<String, Value>,
     ) -> Result<usize> {
         check_format(format, "FROM")?;
+        let copy_options = CopyOptions::parse(
+            options,
+            format,
+            "FROM",
+            matches!(
+                self.resolve_copy_target(identifier),
+                CopyTarget::EdgeType(_)
+            ),
+        )?;
         let writer = self
             .writer
             .as_ref()
@@ -497,28 +584,26 @@ impl Executor {
         let bytes = self.read_copy_source(path).await?;
 
         let endpoint_cols = |columns: &[String]| -> (String, String) {
-            let pick = |opt: &str, preferred: &str, fallback: &str| {
-                options
-                    .get(opt)
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        if columns.iter().any(|c| c == preferred) {
-                            preferred.to_string()
-                        } else {
-                            fallback.to_string()
-                        }
-                    })
+            let pick = |given: &Option<String>, preferred: &str, fallback: &str| {
+                given.clone().unwrap_or_else(|| {
+                    if columns.iter().any(|c| c == preferred) {
+                        preferred.to_string()
+                    } else {
+                        fallback.to_string()
+                    }
+                })
             };
             (
-                pick("src_col", SRC_COLUMN, "src"),
-                pick("dst_col", DST_COLUMN, "dst"),
+                pick(&copy_options.src_col, SRC_COLUMN, "src"),
+                pick(&copy_options.dst_col, DST_COLUMN, "dst"),
             )
         };
         let is_edge = matches!(target, CopyTarget::EdgeType(_));
 
         let rows = match format {
-            "csv" => Self::read_csv_rows(&bytes, options, &declared, is_edge, &endpoint_cols)?,
+            "csv" => {
+                Self::read_csv_rows(&bytes, &copy_options, &declared, is_edge, &endpoint_cols)?
+            }
             _ => Self::read_parquet_rows(bytes, &declared, is_edge, &endpoint_cols)?,
         };
 
@@ -581,12 +666,12 @@ impl Executor {
     /// Decode a CSV file into import rows.
     fn read_csv_rows(
         bytes: &[u8],
-        options: &HashMap<String, Value>,
+        options: &CopyOptions,
         declared: &HashMap<String, PropertyMeta>,
         is_edge: bool,
         endpoint_cols: &dyn Fn(&[String]) -> (String, String),
     ) -> Result<Vec<ImportRow>> {
-        let (delimiter, has_header) = csv_dialect(options);
+        let (delimiter, has_header) = (options.delimiter, options.has_header);
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(has_header)
@@ -720,13 +805,84 @@ mod tests {
     }
 
     #[test]
-    fn csv_dialect_reads_both_header_spellings() {
+    fn copy_options_read_both_header_spellings() {
         let opts = HashMap::from([("headers".to_string(), Value::Bool(false))]);
-        assert_eq!(csv_dialect(&opts), (b',', false));
+        let o = CopyOptions::parse(&opts, "csv", "TO", false).unwrap();
+        assert_eq!((o.delimiter, o.has_header), (b',', false));
         let opts = HashMap::from([
             ("header".to_string(), Value::Bool(false)),
             ("delimiter".to_string(), Value::String(";".into())),
         ]);
-        assert_eq!(csv_dialect(&opts), (b';', false));
+        let o = CopyOptions::parse(&opts, "csv", "TO", false).unwrap();
+        assert_eq!((o.delimiter, o.has_header), (b';', false));
+    }
+
+    #[test]
+    fn copy_options_refuse_what_they_do_not_read() {
+        let refused = |pairs: &[(&str, Value)], format: &str, direction: &str, is_edge: bool| {
+            let opts: HashMap<String, Value> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect();
+            CopyOptions::parse(&opts, format, direction, is_edge).is_err()
+        };
+        assert!(refused(
+            &[("delimeter", Value::String(";".into()))],
+            "csv",
+            "TO",
+            false
+        ));
+        assert!(refused(
+            &[("header", Value::String("false".into()))],
+            "csv",
+            "TO",
+            false
+        ));
+        assert!(refused(
+            &[("delimiter", Value::String(";;".into()))],
+            "csv",
+            "TO",
+            false
+        ));
+        assert!(refused(
+            &[
+                ("header", Value::Bool(true)),
+                ("headers", Value::Bool(true))
+            ],
+            "csv",
+            "TO",
+            false
+        ));
+        assert!(refused(
+            &[("delimiter", Value::String(";".into()))],
+            "parquet",
+            "TO",
+            false
+        ));
+        assert!(refused(
+            &[("src_col", Value::String("a".into()))],
+            "csv",
+            "FROM",
+            false
+        ));
+        assert!(refused(
+            &[("src_col", Value::String("a".into()))],
+            "csv",
+            "TO",
+            true
+        ));
+        assert!(refused(&[("format", Value::Int(1))], "csv", "TO", false));
+        assert!(!refused(
+            &[("src_col", Value::String("a".into()))],
+            "csv",
+            "FROM",
+            true
+        ));
+        assert!(!refused(
+            &[("format", Value::String("CSV".into()))],
+            "csv",
+            "TO",
+            false
+        ));
     }
 }

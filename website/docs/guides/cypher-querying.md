@@ -612,6 +612,10 @@ Uni supports standard aggregation functions.
 | `MAX(x)` | Maximum, in `ORDER BY` order | `RETURN MAX(p.year)` |
 | `COLLECT(x)` | Collect into list | `RETURN COLLECT(p.title)` |
 
+`DISTINCT` inside the parentheses applies to aggregate functions only;
+`toUpper(DISTINCT x)` and any other scalar function with `DISTINCT` is a
+syntax error (it used to be ignored).
+
 `SUM` over integers is an exact integer, whatever the column's type (a
 declared `Int`, a schemaless property, a list element): `9007199254740992 + 1`
 sums to `9007199254740993`, not to a rounded float. If the total leaves the
@@ -928,6 +932,10 @@ RETURN p
 CREATE (a:Author {name: 'Alice'}), (b:Author {name: 'Bob'})
 ```
 
+A pattern predicate (`CREATE (n:Paper WHERE n.year > 2000)`) is refused in
+`CREATE` and `MERGE`: only `MATCH` patterns filter. Give property values in the
+pattern map instead.
+
 ### Creating Relationships
 
 ```cypher
@@ -1050,7 +1058,11 @@ A `CALL` can stand alone or follow other clauses. Standalone, `YIELD` is
 optional and every result column is returned. Inside a query, the procedure
 runs once per input row, and a procedure that returns results must name the
 ones it uses with `YIELD`; only a procedure with no results may be called
-without it. Each yielded column has the type the procedure declares.
+without it. Each yielded column has the type the procedure declares, and a
+`YIELD` of a name the procedure does not declare is a compile-time error
+(`UndefinedVariable`) listing its outputs; it used to return a column of NULLs.
+The search procedures (`uni.vector.query`, `uni.fts.query`, …) are the
+exception: any other name they are asked for yields the matched node.
 
 ```cypher
 UNWIND ['1', '2'] AS s
@@ -1137,6 +1149,9 @@ CREATE INDEX paper_year_idx FOR (p:Paper) ON (p.year)
 // Named index
 CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 
+// Another scalar kind (OPTIONS: type = btree | hash | bitmap | label_list)
+CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue) OPTIONS {type: 'bitmap'}
+
 // Vector index: the property must be declared VECTOR(N) first
 CREATE LABEL Paper (title STRING, year INT32, tags LIST<STRING>, embedding VECTOR(768))
 CREATE VECTOR INDEX paper_embeddings
@@ -1153,6 +1168,11 @@ CREATE INVERTED INDEX paper_tags
 FOR (p:Paper) ON (p.tags)
 OPTIONS {normalize: true}
 ```
+
+Every index kind refuses an `OPTIONS` key it does not read, and a value of the
+wrong type. A scalar index over a predicate (`CREATE INDEX … WHERE …`) is
+refused: scalar indexes cover every row. See
+[Indexing](../concepts/indexing.md) for each kind's options.
 
 ### Drop Indexes
 
@@ -1411,6 +1431,9 @@ RETURN r.since  // returns null
 MATCH (p:Person)
 REMOVE p:Employee
 ```
+
+`REMOVE p:A:B` removes both labels. `REMOVE p:A|B` is refused, as `SET p:A|B`
+is: `|` selects one of several labels in a pattern and lists nothing to remove.
 
 ---
 

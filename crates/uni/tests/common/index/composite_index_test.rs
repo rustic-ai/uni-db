@@ -59,33 +59,24 @@ async fn test_composite_index_creation() -> Result<()> {
     assert_eq!(result.len(), 1);
     assert_eq!(result.rows()[0].get::<i64>("age")?, 30);
 
-    // 6. Create Partial Index
+    // 6. A partial index is refused: its predicate used to be stored on the
+    // definition (asserted here) and never read, so a full index was built.
     let tx = db.session().tx().await?;
     tx.execute("CREATE LABEL User (email STRING, active BOOL)")
         .await?;
-    tx.execute("CREATE INDEX idx_active FOR (u:User) ON (u.email) WHERE u.active = true")
-        .await?;
     tx.commit().await?;
-
-    // Verify partial index metadata
+    let tx = db.session().tx().await?;
+    let err = tx
+        .execute("CREATE INDEX idx_active FOR (u:User) ON (u.email) WHERE u.active = true")
+        .await
+        .expect_err("a partial index is refused");
+    assert!(format!("{err:#}").contains("partial"), "{err:#}");
+    tx.rollback();
     let schema = db.schema().current();
-    let partial_idx = schema
-        .indexes
-        .iter()
-        .find(|idx| {
-            if let uni_db::core::schema::IndexDefinition::Scalar(config) = idx {
-                config.name == "idx_active"
-            } else {
-                false
-            }
-        })
-        .expect("Partial index not found");
-
-    if let uni_db::core::schema::IndexDefinition::Scalar(config) = partial_idx {
-        assert_eq!(config.properties, vec!["email".to_string()]);
-        assert!(config.where_clause.is_some());
-        assert!(config.where_clause.as_ref().unwrap().contains("active"));
-    }
+    assert!(
+        !schema.indexes.iter().any(|idx| idx.name() == "idx_active"),
+        "a refused index is not declared"
+    );
 
     Ok(())
 }

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! Inputs that used to be accepted and then ignored.
+//!
+//! Every input is honoured or refused with an error naming it. Each module
+//! here pins one input that was taken and dropped: a builder setter nothing
+//! read, a DDL option the planner never looked at, a modifier honoured on one
+//! entry point only, a key a map parser skipped.
+//!
+//! Run with:
+//!   cargo nextest run -p uni-db --test integration -E 'test(accepted_inputs::)'
+
+mod copy_backup_options;
+mod index_options;
+mod open_create;
+mod schema_file;
+mod schema_procedures;
+mod session_timeouts;
+mod small_inputs;
+mod yield_columns;
+
+/// The full text of an error and its causes, for substring assertions.
+pub(crate) fn text(err: &impl std::fmt::Display) -> String {
+    format!("{err:#}")
+}

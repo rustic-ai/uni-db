@@ -26,13 +26,13 @@ ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type Pro
 destructure crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- the compiler is the only consumer of the EXPLAIN RULE node: every field must reach the compiled command
 destructure crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- the compiler is the only consumer of the ABDUCE node: every field must reach the compiled command
 
-pending crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- W7: `schema_file` is never read; W7 implements it and destructures the builder
-pending crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- W7: `options` (index type) and `where_clause` (partial index) are dropped; W7 implements `type` and refuses WHERE
-pending crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- W7: options are read with raw `.get`, unknown keys and values fall back; W7 moves them to OptionMap
-pending bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- W7: sync Python explain drops params and config
-pending bindings/uni-db/src/builders.rs SessionLocyBuilder::explain SessionLocyBuilder -- W7: sync Python Locy explain drops params and config
-pending bindings/uni-db/src/async_api.rs AsyncSessionQueryBuilder::explain AsyncSessionQueryBuilder -- W7: async Python explain drops params and config
-pending bindings/uni-db/src/async_api.rs AsyncSessionLocyBuilder::explain AsyncSessionLocyBuilder -- W7: async Python Locy explain drops params and config
+destructure crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- every builder input must be read when the database opens (`schema_file` was not)
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- `options` (index type) and `where_clause` (refused) were dropped
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- the only consumer of the VECTOR DDL node; its options go through `vector_ddl_options`
+destructure bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- sync Python explain forwards every builder input (it dropped the params)
+destructure bindings/uni-db/src/builders.rs SessionLocyBuilder::explain SessionLocyBuilder -- sync Python Locy explain forwards params and config (it dropped them)
+destructure bindings/uni-db/src/async_api.rs AsyncSessionQueryBuilder::explain AsyncSessionQueryBuilder -- async Python explain forwards every builder input
+destructure bindings/uni-db/src/async_api.rs AsyncSessionLocyBuilder::explain AsyncSessionLocyBuilder -- async Python Locy explain forwards params and config
 
 # --- Option maps read through uni_common::options::OptionMap -----------------
 options crates/uni-query/src/nlp.rs ExtractOptions::from_value -- uni.nlp.extract / uni.nlp.entities options and the Python extract_facts / extract_entities keywords
@@ -46,6 +46,12 @@ options crates/uni-query/src/query/df_graph/search_procedures.rs run_sparse_quer
 options crates/uni-query/src/procedures_plugin/algo.rs build_arg_vec -- uni.algo.* config map: every algorithm-specific argument by name and type, graphRef weight routing
 options crates/uni-algo/src/projection_input.rs parse_graph_ref_in -- graphRef map of uni.algo.* and uni.graph.project, per Native / Cypher / Named variant
 options crates/uni-query/src/procedures_plugin/graph.rs project_options -- uni.graph.project config map (no option defined yet)
+options crates/uni-query/src/query/planner.rs vector_ddl_options -- CREATE VECTOR INDEX OPTIONS (dense via the shared vector parser, and type 'sparse')
+options crates/uni-query/src/query/planner.rs scalar_index_ddl_type -- CREATE INDEX OPTIONS (`type`)
+options crates/uni-query/src/query/executor/copy.rs CopyOptions::parse -- COPY TO / COPY FROM WITH {..}
+options crates/uni-query/src/query/executor/ddl_procedures.rs parse_index_config -- uni.schema.createIndex config and createLabel `indexes` entries
+options crates/uni-query/src/query/executor/ddl_procedures.rs parse_label_config -- uni.schema.createLabel / createEdgeType config
+options bindings/uni-db/src/core.rs create_index_definition_from_config -- Python schema-builder index config dicts
 
 # --- Wide shared structs: every field is read somewhere ----------------------
 live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict
@@ -55,13 +61,13 @@ live crates/uni-common/src/config.rs WriteThrottleConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs WriterLeaseConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs ObjectStoreConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs FileSandboxConfig -- nested in UniConfig
-live crates/uni-common/src/config.rs ServerConfig -- public configuration type
+live crates/uni-common/src/config.rs ServerConfig -- deprecated (read by nothing; removed in 7.0.0): every field is #[deprecated]
 live crates/uni-locy/src/config.rs LocyConfig -- Locy evaluation configuration, Rust and Python
 live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature and pinning policy
 live crates/uni-bulk/src/bulk.rs BulkConfig -- bulk loader options, Rust and Python
 live crates/uni-plugin-host/src/observability.rs OtelConfig -- plugin tracing export
 live crates/uni-plugin/src/circuit_breaker.rs BreakerConfig -- plugin circuit breaker
-live crates/uni-store/src/runtime/writer.rs WriterConfig -- public writer configuration type
+live crates/uni-store/src/runtime/writer.rs WriterConfig -- deprecated (read by nothing; removed in 7.0.0): every field is #[deprecated]
 live crates/uni-common/src/core/schema/index_types.rs VectorIndexConfig -- vector index definition (DDL, procedures, Python)
 live crates/uni-common/src/core/schema/index_types.rs SparseVectorIndexConfig -- sparse index definition
 live crates/uni-common/src/core/schema/index_types.rs FullTextIndexConfig -- full-text index definition
@@ -72,7 +78,3 @@ live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-em
 live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
 live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status
 
-dead ServerConfig.allowed_origins -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
-dead ServerConfig.api_key -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
-dead ServerConfig.require_auth_for_metrics -- removed or wired by workstream W7: no HTTP server exists; deprecate ServerConfig, then remove it
-dead WriterConfig.max_mutations -- removed or wired by workstream W7: WriterConfig is never constructed outside its Default; deprecate, then remove it

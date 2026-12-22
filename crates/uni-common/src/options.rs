@@ -674,6 +674,23 @@ impl<'a> OptionMap<'a> {
         self
     }
 
+    /// Declares `key` valid in another mode, once the parser knows which mode
+    /// it runs: the `&mut` form of [`OptionMap::with_other_mode_key`].
+    ///
+    /// A key the running mode takes anyway is unaffected.
+    pub fn note_other_mode_key(&mut self, key: &str, applies_to: impl Into<String>) {
+        self.other_modes.push((key.to_owned(), applies_to.into()));
+    }
+
+    /// The keys not taken yet, sorted.
+    ///
+    /// For a map whose keys are data (a map keyed by property name): read the
+    /// keys here, then take each one.
+    #[must_use]
+    pub fn remaining_keys(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
+
     /// The name of the map, as given to the constructor.
     #[must_use]
     pub fn context(&self) -> &str {

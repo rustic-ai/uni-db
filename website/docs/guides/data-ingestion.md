@@ -655,6 +655,21 @@ COPY Person FROM '/data/people.parquet'
 COPY KNOWS FROM '/data/knows.csv' WITH {delimiter: ';'}
 ```
 
+**Options.** `WITH {..}` takes:
+
+| Option | Applies to | Value |
+|--------|------------|-------|
+| `format` | all | `'csv'` or `'parquet'`; otherwise the file extension decides |
+| `delimiter` | CSV | one ASCII character (default `,`) |
+| `header` (or `headers`, not both) | CSV | a boolean (default `true`) |
+| `src_col`, `dst_col` | `COPY FROM` into an edge type | the endpoint columns (see Import) |
+
+Any other key, a CSV option on a Parquet file, an endpoint option on a label
+or on `COPY TO`, or a value of the wrong type (`header: 'false'`,
+`delimiter: ';;'`) is refused before anything is read or written. These used
+to be dropped, a string `header` read as true, and a long delimiter was cut to
+its first character.
+
 **File layout.** A vertex file has a `_vid` column; an edge file has `_eid`,
 `_src` and `_dst`. Then comes one column per property: exactly the properties
 `properties(n)` returns — declared and undeclared, flushed or not — taken as the

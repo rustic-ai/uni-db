@@ -65,18 +65,18 @@ async fn main() -> uni_db::Result<()> {
 ```rust
 impl Uni {
     pub fn open(uri: impl Into<String>) -> UniBuilder;      // open or create
-    pub fn open_existing(uri: impl Into<String>) -> UniBuilder;
-    pub fn create(uri: impl Into<String>) -> UniBuilder;     // error if exists
+    pub fn open_existing(uri: impl Into<String>) -> UniBuilder; // NotFound unless a database is stored there (local or object store)
+    pub fn create(uri: impl Into<String>) -> UniBuilder;     // error if a database is stored there (an empty dir is fine)
     pub fn temporary() -> UniBuilder;                        // auto-cleaned on drop
     pub fn in_memory() -> UniBuilder;                        // alias for temporary; uses a temporary directory
 }
 
 impl UniBuilder {
     pub fn config(mut self, config: UniConfig) -> Self;
-    pub fn schema_file(mut self, path: impl AsRef<Path>) -> Self;
+    pub fn schema_file(mut self, path: impl AsRef<Path>) -> Self;     // declared at build like load_schema; strict JSON; refused when read_only
     pub fn xervo_catalog(mut self, catalog: Vec<ModelAliasSpec>) -> Self;
     pub fn cloud_storage(mut self, config: CloudStorageConfig) -> Self;    // remote-only or hybrid
-    pub fn storage_option(mut self, key: impl Into<String>, value: impl Into<String>) -> Self;
+    pub fn storage_option(mut self, key: impl Into<String>, value: impl Into<String>) -> Self; // object_store or Lance key, else refused; `lance.<key>` passes through
     pub fn storage_options<K, V>(mut self, options: impl IntoIterator<Item = (K, V)>) -> Self;
     pub fn hybrid(mut self, remote_url: &str) -> Self;        // WAL + IDs local, data remote
     #[deprecated] pub fn remote_storage(self, remote_url: &str, config: CloudStorageConfig) -> Self;

@@ -19,6 +19,7 @@ use anyhow::Result;
 
 use crate::core::schema::{DistanceMetric, VectorIndexType};
 use crate::muvera::DEFAULT_FDE_SEED;
+use crate::options::{OptionError, OptionMap};
 
 /// Raw, already-typed vector-index options collected from either entry point. Each
 /// field is the user-supplied value or `None` (→ the canonical default below).
@@ -154,10 +155,70 @@ pub fn default_refine_factor(index_type: &VectorIndexType, dim: Option<usize>) -
     Some((ratio / 4).clamp(MIN, MAX))
 }
 
-/// Map a single-vector ANN type name to a [`VectorIndexType`], defaulting to `IvfPq`.
-/// Shared by the outer index type and the MUVERA `inner` type.
-fn ann_type(o: &VectorIndexOpts, t: Option<&str>) -> VectorIndexType {
+/// The single-vector ANN type names, as `OPTIONS.type`, the procedure's and
+/// the Python dict's `algorithm`, and MUVERA's `inner` accept them.
+///
+/// Matched exactly: `'HNSW'` is not `'hnsw'`. `hnsw` is an alias of `hnsw_sq`.
+pub const ANN_TYPES: &[&str] = &[
+    "flat",
+    "ivf_flat",
+    "ivf_sq",
+    "ivf_rq",
+    "ivf_pq",
+    "hnsw",
+    "hnsw_flat",
+    "hnsw_sq",
+    "hnsw_pq",
+];
+
+/// Every dense vector index type name: [`ANN_TYPES`] and `muvera`.
+pub const VECTOR_INDEX_TYPES: &[&str] = &[
+    "flat",
+    "ivf_flat",
+    "ivf_sq",
+    "ivf_rq",
+    "ivf_pq",
+    "hnsw",
+    "hnsw_flat",
+    "hnsw_sq",
+    "hnsw_pq",
+    "muvera",
+];
+
+/// The numeric options each ANN type reads, beside its type and the metric.
+fn ann_keys(t: &str) -> &'static [&'static str] {
     match t {
+        "ivf_flat" | "ivf_sq" => &["partitions"],
+        "ivf_rq" => &["partitions", "num_bits"],
+        "ivf_pq" => &["partitions", "sub_vectors", "num_bits"],
+        "hnsw" | "hnsw_flat" | "hnsw_sq" => &["m", "ef_construction", "partitions"],
+        "hnsw_pq" => &["m", "ef_construction", "sub_vectors", "partitions"],
+        _ => &[],
+    }
+}
+
+/// The options a MUVERA index reads beside its inner ANN type's.
+const MUVERA_KEYS: &[&str] = &["k_sim", "reps", "d_proj", "seed"];
+
+/// Every numeric vector option, for "applies only to" messages.
+const ALL_NUMERIC_KEYS: &[&str] = &[
+    "partitions",
+    "m",
+    "ef_construction",
+    "sub_vectors",
+    "num_bits",
+    "k_sim",
+    "reps",
+    "d_proj",
+    "seed",
+];
+
+/// Map a single-vector ANN type name to a [`VectorIndexType`].
+///
+/// Shared by the outer index type and the MUVERA `inner` type. `None` is the
+/// canonical default, IVF_PQ.
+fn ann_type(o: &VectorIndexOpts, t: Option<&str>) -> Result<VectorIndexType> {
+    Ok(match t {
         Some("flat") => VectorIndexType::Flat,
         Some("ivf_flat") => VectorIndexType::IvfFlat {
             num_partitions: o.partitions.unwrap_or(256),
@@ -185,13 +246,17 @@ fn ann_type(o: &VectorIndexOpts, t: Option<&str>) -> VectorIndexType {
             num_sub_vectors: o.sub_vectors.unwrap_or(AUTO_SUB_VECTORS),
             num_partitions: o.partitions,
         },
-        // None / unknown → IVF_PQ (the canonical default for BOTH paths).
-        _ => VectorIndexType::IvfPq {
+        // The canonical default for every surface.
+        None | Some("ivf_pq") => VectorIndexType::IvfPq {
             num_partitions: o.partitions.unwrap_or(256),
             num_sub_vectors: o.sub_vectors.unwrap_or(AUTO_SUB_VECTORS),
             bits_per_subvector: o.num_bits.unwrap_or(8),
         },
-    }
+        Some(other) => anyhow::bail!(
+            "unknown vector index type '{other}' (expected one of {})",
+            ANN_TYPES.join(", ")
+        ),
+    })
 }
 
 /// Build a [`VectorIndexType`] from raw options. `type:'muvera'` produces a MUVERA index
@@ -203,17 +268,186 @@ fn ann_type(o: &VectorIndexOpts, t: Option<&str>) -> VectorIndexType {
 /// corpus-dependent; tune these per corpus and confirm recall@k with the bench harness
 /// `crates/uni-store/examples/multivec_recall_real.rs` (real ColBERT corpus) before relying
 /// on the first-stage retrieval quality.
-pub fn build_vector_index_type(o: &VectorIndexOpts) -> VectorIndexType {
+///
+/// # Errors
+///
+/// An unknown `type_name` or `inner` (matched exactly; see [`ANN_TYPES`]). It
+/// used to build an IVF_PQ index.
+pub fn build_vector_index_type(o: &VectorIndexOpts) -> Result<VectorIndexType> {
     match o.type_name {
-        Some("muvera") => VectorIndexType::Muvera {
+        Some("muvera") => Ok(VectorIndexType::Muvera {
             k_sim: o.k_sim.unwrap_or(4),
             reps: o.reps.unwrap_or(20),
             d_proj: o.d_proj.unwrap_or(16),
             seed: o.seed.unwrap_or(DEFAULT_FDE_SEED),
-            inner: Box::new(ann_type(o, o.inner)),
-        },
+            inner: Box::new(ann_type(o, o.inner)?),
+        }),
         other => ann_type(o, other),
     }
+}
+
+/// Reads a non-negative integer option: an integer, or a string of decimal
+/// digits (`partitions: '256'`, as the indexing guide writes them).
+fn take_count<T>(opts: &mut OptionMap<'_>, key: &str) -> Result<Option<T>, OptionError>
+where
+    T: TryFrom<i64> + std::str::FromStr,
+{
+    let Some(v) = opts.take_value(key) else {
+        return Ok(None);
+    };
+    let want = || {
+        format!(
+            "must be a non-negative integer of at most {} (or a string of its digits)",
+            std::any::type_name::<T>()
+        )
+    };
+    match v.as_ref() {
+        crate::Value::Int(n) => T::try_from(*n)
+            .map(Some)
+            .map_err(|_| opts.invalid(key, format!("{}, got {n}", want()))),
+        crate::Value::String(s) => s
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| opts.invalid(key, format!("{}, got '{s}'", want()))),
+        other => Err(opts.invalid(key, format!("{}, got {other}", want()))),
+    }
+}
+
+/// Reads a dense vector index's type and its parameters from `opts`.
+///
+/// The one parser behind every surface: the Cypher `CREATE VECTOR INDEX …
+/// OPTIONS` (`type_key` `type`), `uni.schema.createIndex` and the Python index
+/// dict (`type_key` `algorithm`). The type is one of [`VECTOR_INDEX_TYPES`]
+/// (default `ivf_pq`), matched exactly; each type takes only its own numeric
+/// options (`m` and `ef_construction` are HNSW's, `sub_vectors` PQ's), and a
+/// MUVERA index also its `inner` type's. Numbers are integers or strings of
+/// digits within the field's range. The caller reads its other keys and
+/// calls [`OptionMap::finish`], which refuses an option of another type with
+/// "applies only to".
+///
+/// # Errors
+///
+/// An unknown or miscased type, a number out of range or of the wrong type.
+pub fn take_vector_index_type(
+    opts: &mut OptionMap<'_>,
+    type_key: &str,
+) -> Result<VectorIndexType, OptionError> {
+    let type_name = opts.take_enum(type_key, VECTOR_INDEX_TYPES)?;
+    let inner = if type_name == Some("muvera") {
+        opts.take_enum("inner", ANN_TYPES)?
+    } else {
+        opts.note_other_mode_key("inner", format!("{type_key} 'muvera'"));
+        None
+    };
+    let ann = match type_name {
+        Some("muvera") => inner.unwrap_or("ivf_pq"),
+        other => other.unwrap_or("ivf_pq"),
+    };
+    let mut read: Vec<&str> = ann_keys(ann).to_vec();
+    if type_name == Some("muvera") {
+        read.extend_from_slice(MUVERA_KEYS);
+    }
+    for key in ALL_NUMERIC_KEYS {
+        if !read.contains(key) {
+            let owners: Vec<&str> = VECTOR_INDEX_TYPES
+                .iter()
+                .copied()
+                .filter(|t| {
+                    ann_keys(t).contains(key) || (*t == "muvera" && MUVERA_KEYS.contains(key))
+                })
+                .collect();
+            opts.note_other_mode_key(key, format!("{type_key} {}", owners.join(", ")));
+        }
+    }
+    let mut o = VectorIndexOpts {
+        type_name,
+        inner,
+        ..Default::default()
+    };
+    for key in read {
+        match key {
+            "partitions" => o.partitions = take_count(opts, key)?,
+            "m" => o.m = take_count(opts, key)?,
+            "ef_construction" => o.ef_construction = take_count(opts, key)?,
+            "sub_vectors" => o.sub_vectors = take_count(opts, key)?,
+            "num_bits" => o.num_bits = take_count(opts, key)?,
+            "k_sim" => o.k_sim = take_count(opts, key)?,
+            "reps" => o.reps = take_count(opts, key)?,
+            "d_proj" => o.d_proj = take_count(opts, key)?,
+            "seed" => o.seed = take_count(opts, key)?,
+            _ => unreachable!("every key `read` holds has an arm"),
+        }
+    }
+    build_vector_index_type(&o).map_err(|e| opts.invalid(type_key, e))
+}
+
+/// Reads the `metric` option (case-insensitive; default `cosine`).
+///
+/// # Errors
+///
+/// A metric other than those [`parse_vector_metric`] names, or a non-string.
+pub fn take_vector_metric(opts: &mut OptionMap<'_>) -> Result<DistanceMetric, OptionError> {
+    let name = opts.take::<String>("metric")?;
+    parse_vector_metric(name.as_deref()).map_err(|e| opts.invalid("metric", e))
+}
+
+/// Reads the `embedding` (auto-embed) option of a vector or sparse index.
+///
+/// A map with `alias` (required, a Xervo catalog alias), `source` or its
+/// synonym `source_properties` (required, a non-empty list of property
+/// names), `batch_size` (positive, default 32), `document_prefix` and
+/// `query_prefix`. Shared by the Cypher DDL, `uni.schema.createIndex` and the
+/// Python index dict, so all three accept the same keys.
+///
+/// # Errors
+///
+/// A missing or empty `alias` or source list, both source spellings, an
+/// unknown key, or a value of the wrong type.
+pub fn take_embedding_config(
+    opts: &mut OptionMap<'_>,
+) -> Result<Option<crate::core::schema::EmbeddingConfig>, OptionError> {
+    let Some(mut emb) = opts.take_map("embedding")? else {
+        return Ok(None);
+    };
+    let alias: String = emb.require("alias")?;
+    if alias.is_empty() {
+        return Err(emb.invalid(
+            "alias",
+            "must name a Xervo catalog alias such as 'embed/default'",
+        ));
+    }
+    let source: Option<Vec<String>> = emb.take("source")?;
+    let source_properties: Option<Vec<String>> = emb.take("source_properties")?;
+    let source_properties = match (source, source_properties) {
+        (Some(_), Some(_)) => {
+            return Err(emb.invalid(
+                "source",
+                "and 'source_properties' are the same setting; give one",
+            ));
+        }
+        (Some(s), None) | (None, Some(s)) => s,
+        (None, None) => {
+            return Err(emb.invalid(
+                "source",
+                "is required: the list of text properties to embed",
+            ));
+        }
+    };
+    if source_properties.is_empty() {
+        return Err(emb.invalid("source", "must name at least one property"));
+    }
+    let batch_size = emb.take_in::<usize, _>("batch_size", 1..)?.unwrap_or(32);
+    let document_prefix = emb.take("document_prefix")?;
+    let query_prefix = emb.take("query_prefix")?;
+    emb.finish()?;
+    Ok(Some(crate::core::schema::EmbeddingConfig {
+        alias,
+        source_properties,
+        batch_size,
+        document_prefix,
+        query_prefix,
+    }))
 }
 
 /// Parse a vector distance-metric name; errors on an unknown value. `None` → `Cosine`
@@ -303,26 +537,96 @@ mod tests {
     }
 
     #[test]
-    fn default_is_ivf_pq_for_both_paths() {
-        // None and unknown names both default to IVF_PQ (the canonical default).
+    fn default_is_ivf_pq_and_unknown_names_are_refused() {
+        // No name is the canonical default; an unknown or miscased name is
+        // refused (it used to build IVF_PQ too).
         assert!(matches!(
-            build_vector_index_type(&opts(None)),
+            build_vector_index_type(&opts(None)).unwrap(),
             VectorIndexType::IvfPq { .. }
         ));
+        for bad in ["nonsense", "HNSW", "hsnw", "ivf-pq"] {
+            let err = build_vector_index_type(&opts(Some(bad))).unwrap_err();
+            assert!(err.to_string().contains(bad), "{bad}: {err}");
+        }
+        let o = VectorIndexOpts {
+            type_name: Some("muvera"),
+            inner: Some("hsnw"),
+            ..Default::default()
+        };
+        assert!(build_vector_index_type(&o).is_err());
+    }
+
+    fn parse(pairs: &[(&str, crate::Value)]) -> Result<VectorIndexType, OptionError> {
+        let map: std::collections::HashMap<String, crate::Value> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        let mut o = OptionMap::from_map("VECTOR index", &map);
+        let t = take_vector_index_type(&mut o, "type")?;
+        o.finish()?;
+        Ok(t)
+    }
+
+    #[test]
+    fn option_map_reader_takes_only_the_types_own_options() {
+        use crate::Value;
+        let t = parse(&[
+            ("type", Value::String("hnsw_flat".into())),
+            ("m", Value::String("24".into())),
+            ("ef_construction", Value::Int(100)),
+        ])
+        .unwrap();
         assert!(matches!(
-            build_vector_index_type(&opts(Some("nonsense"))),
-            VectorIndexType::IvfPq { .. }
+            t,
+            VectorIndexType::HnswFlat {
+                m: 24,
+                ef_construction: 100,
+                ..
+            }
         ));
+        // `m` is an HNSW option: refused on IVF_PQ with "applies only to".
+        let err = parse(&[
+            ("type", Value::String("ivf_pq".into())),
+            ("m", Value::Int(16)),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("applies only to"), "{err}");
+        // Unknown keys, values out of range and wrong types are refused.
+        for bad in [
+            vec![("metrc", Value::String("l2".into()))],
+            vec![("type", Value::String("hsnw".into()))],
+            vec![("partitions", Value::Int(5_000_000_000))],
+            vec![("partitions", Value::Int(-1))],
+            vec![("partitions", Value::Float(1.5))],
+            vec![("num_bits", Value::Int(300))],
+            vec![("sub_vectors", Value::String("x".into()))],
+            vec![
+                ("type", Value::String("muvera".into())),
+                ("inner", Value::String("hsnw".into())),
+            ],
+            vec![("inner", Value::String("flat".into()))],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} must be refused");
+        }
+        // MUVERA takes its own knobs and its inner type's.
+        let t = parse(&[
+            ("type", Value::String("muvera".into())),
+            ("inner", Value::String("hnsw".into())),
+            ("m", Value::Int(8)),
+            ("k_sim", Value::Int(3)),
+        ])
+        .unwrap();
+        assert!(matches!(t, VectorIndexType::Muvera { k_sim: 3, .. }));
     }
 
     #[test]
     fn named_types_map() {
         assert!(matches!(
-            build_vector_index_type(&opts(Some("flat"))),
+            build_vector_index_type(&opts(Some("flat"))).unwrap(),
             VectorIndexType::Flat
         ));
         assert!(matches!(
-            build_vector_index_type(&opts(Some("hnsw"))),
+            build_vector_index_type(&opts(Some("hnsw"))).unwrap(),
             VectorIndexType::HnswSq { .. }
         ));
     }
@@ -334,7 +638,7 @@ mod tests {
             inner: Some("flat"),
             ..Default::default()
         };
-        match build_vector_index_type(&o) {
+        match build_vector_index_type(&o).unwrap() {
             VectorIndexType::Muvera {
                 k_sim,
                 reps,
@@ -350,7 +654,7 @@ mod tests {
         }
         // Default inner is IVF_PQ.
         assert!(matches!(
-            build_vector_index_type(&opts(Some("muvera"))),
+            build_vector_index_type(&opts(Some("muvera"))).unwrap(),
             VectorIndexType::Muvera { inner, .. } if matches!(*inner, VectorIndexType::IvfPq { .. })
         ));
     }

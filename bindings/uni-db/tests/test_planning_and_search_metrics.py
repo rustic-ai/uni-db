@@ -348,7 +348,9 @@ def test_declared_procedure_inherits_scan_counters():
     )
     tx.commit()
     direct = session.query("MATCH (n:CounterProbe) RETURN n.i AS i")
-    wrapped = session.query("CALL t.scan_counters() YIELD i RETURN i")
+    # A declared procedure yields `row_json`; `YIELD i` named no output (it
+    # read NULL) and is refused at compile time.
+    wrapped = session.query("CALL t.scan_counters() YIELD row_json RETURN row_json")
     assert len(direct) == len(wrapped) == 12
     assert direct.metrics.rows_scanned == 12
     assert wrapped.metrics.rows_scanned == direct.metrics.rows_scanned

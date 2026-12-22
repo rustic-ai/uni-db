@@ -908,7 +908,7 @@ async fn first_party_providers_reject_named_scopes() -> anyhow::Result<()> {
             format!(
                 "CALL uni.algo.gcwalks([{vid_a}], 2, 1, 1.0, 1.0, 7, \
                  {{nodeLabels: ['Node'], edgeTypes: ['LINKS'], {scopes}}}) \
-                 YIELD walkId RETURN walkId"
+                 YIELD walk_id RETURN walk_id"
             ),
         ),
         (
@@ -916,7 +916,7 @@ async fn first_party_providers_reject_named_scopes() -> anyhow::Result<()> {
             format!(
                 "CALL uni.algo.gcoverlap('count', 'adjacent', 0, \
                  {{nodeLabels: ['Node'], edgeTypes: ['LINKS'], {scopes}}}) \
-                 YIELD sourceNodeId RETURN sourceNodeId"
+                 YIELD srcId RETURN srcId"
             ),
         ),
     ] {

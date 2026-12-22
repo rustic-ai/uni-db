@@ -21,11 +21,12 @@ use uni_common::core::schema::{
 };
 use uni_cypher::ast::{
     AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
-    CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CypherLiteral,
-    Direction, DropConstraint, DropEdgeType, DropLabel, Expr, MatchClause, MergeClause,
-    NodePattern, PathPattern, Pattern, PatternElement, Query, RelationshipPattern, RemoveItem,
-    ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem, ShortestPathMode, ShowConstraints,
-    SortItem, Statement, UnaryOp, WindowSpec, WithClause, WithRecursiveClause,
+    CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CreateScalarIndex,
+    CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
+    MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement, Query,
+    RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem,
+    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
+    WithRecursiveClause,
 };
 
 /// Sentinel column name inserted into a variable's property set to request
@@ -1275,7 +1276,38 @@ fn validate_no_aggregation_in_where(predicate: &Expr) -> Result<()> {
             "SyntaxError: InvalidAggregation - Aggregation functions not allowed in WHERE"
         ));
     }
-    Ok(())
+    reject_distinct_on_scalar_functions(predicate)
+}
+
+/// Refuses `f(DISTINCT x)` anywhere in `expr` when `f` is not an aggregate.
+///
+/// DISTINCT selects the distinct values an aggregate folds; a scalar function
+/// sees one row and has nothing to deduplicate, so openCypher allows it on
+/// aggregates only. It used to be accepted and ignored. Aggregates are judged
+/// by name (built-in, BTIC and registered plugin aggregates), so an aggregate
+/// used as a window function keeps DISTINCT. Locy FOLD aggregates are not
+/// planned through here.
+fn reject_distinct_on_scalar_functions(expr: &Expr) -> Result<()> {
+    if let Expr::FunctionCall {
+        name,
+        distinct: true,
+        ..
+    } = expr
+        && !is_aggregate_function_name(name)
+    {
+        return Err(anyhow!(
+            "SyntaxError: InvalidArgument - DISTINCT applies to aggregate functions only, and \
+             `{name}` is not one; remove DISTINCT, or aggregate first (for example \
+             `{name}(x)` over `collect(DISTINCT x)`)"
+        ));
+    }
+    let mut found = Ok(());
+    expr.for_each_child(&mut |child| {
+        if found.is_ok() {
+            found = reject_distinct_on_scalar_functions(child);
+        }
+    });
+    found
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1779,6 +1811,7 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
     // Validate boolean operators and nested aggregation first
     validate_boolean_expression(expr)?;
     validate_no_nested_aggregation(expr)?;
+    reject_distinct_on_scalar_functions(expr)?;
 
     // Helper to validate multiple expressions
     fn validate_all(exprs: &[Expr], vars: &[VariableInfo]) -> Result<()> {
@@ -3812,6 +3845,86 @@ impl QueryPlanner {
             .find_map(|plugin_id| registry.procedure(&uni_plugin::QName::new(plugin_id, stripped)))
     }
 
+    /// Refuses a `YIELD` name the procedure does not declare.
+    ///
+    /// openCypher: YIELD selects fields of the procedure's declared output, so
+    /// an unknown one is a compile-time error. It used to produce a column of
+    /// NULLs. Checked against the plugin procedure's or algorithm's declared
+    /// outputs; a procedure whose signature tags a node-shaped yield
+    /// (`_yield_kind = node_vid_source`, the search procedures) maps any other
+    /// name to the node or a canonical score column, so it accepts every name.
+    /// A procedure the plugin registry does not know is resolved, and its
+    /// outputs checked, when it runs.
+    fn check_yield_names(
+        &self,
+        procedure: &str,
+        yields: &[(String, Option<String>)],
+    ) -> Result<()> {
+        if yields.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<String> = if let Some(entry) = self.resolve_plugin_procedure(procedure) {
+            let node_yield = entry.signature.yields.iter().any(|f| {
+                f.metadata()
+                    .get("_yield_kind")
+                    .is_some_and(|v| v == "node_vid_source")
+            });
+            if node_yield {
+                return Ok(());
+            }
+            entry
+                .signature
+                .yields
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect()
+        } else if let Some(entry) = self.resolve_plugin_algorithm(procedure) {
+            entry
+                .provider
+                .signature()
+                .output_fields
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect()
+        } else {
+            return Ok(());
+        };
+        for (name, _) in yields {
+            if !declared.iter().any(|d| d == name) {
+                let listed = if declared.is_empty() {
+                    "it declares no outputs".to_string()
+                } else {
+                    format!("its outputs are: {}", declared.join(", "))
+                };
+                return Err(anyhow!(
+                    "SyntaxError: UndefinedVariable - procedure `{procedure}` has no output \
+                     `{name}` to YIELD; {listed}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The plugin registry's algorithm entry for a user-typed name, under the
+    /// namespace rules of [`Self::resolve_plugin_procedure`].
+    fn resolve_plugin_algorithm(
+        &self,
+        user_name: &str,
+    ) -> Option<Arc<uni_plugin::registry::AlgorithmEntry>> {
+        let registry = &self.env.plugin_registry;
+        if let Some(entry) = uni_plugin::QName::candidate_splits(user_name)
+            .find_map(|q| registry.algorithm_entry(&q))
+        {
+            return Some(entry);
+        }
+        let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
+        ["uni", "builtin", "apoc-core", "custom"]
+            .into_iter()
+            .find_map(|plugin_id| {
+                registry.algorithm_entry(&uni_plugin::QName::new(plugin_id, stripped))
+            })
+    }
+
     /// Construct a [`uni_plugin::QName`] from a user-typed identifier for
     /// passing to [`Replacement`]-scan providers. If the name is dotted,
     /// the last segment is the local and the rest is the namespace
@@ -4698,6 +4811,7 @@ impl QueryPlanner {
                             } else {
                                 procedure.clone()
                             };
+                            self.check_yield_names(&procedure_name, &yields)?;
                             if matches!(plan, LogicalPlan::Empty) {
                                 // Standalone CALL (first clause) — use directly
                                 plan = LogicalPlan::ProcedureCall {
@@ -12751,22 +12865,27 @@ impl QueryPlanner {
     /// Plan a schema command from the new AST
     fn plan_schema_command(&self, cmd: SchemaCommand) -> Result<LogicalPlan> {
         match cmd {
-            SchemaCommand::CreateVectorIndex(c) => {
-                use uni_common::vector_index_opts::{
-                    VectorIndexOpts, build_vector_index_type, parse_vector_metric,
-                };
+            SchemaCommand::CreateVectorIndex(CreateVectorIndex {
+                name,
+                label,
+                property,
+                options,
+                if_not_exists,
+            }) => match vector_ddl_options(&options)? {
                 // `CREATE VECTOR INDEX … OPTIONS{type:'sparse'}` shares the vector DDL
-                // surface but is a scored inverted index, not a dense ANN — route it to
-                // the sparse path (mirrors the `uni.schema.createIndex` SPARSE arm in
-                // `ddl_procedures.rs`). `build_vector_index_type` has no "sparse" case
-                // and would otherwise fall through to the dense IVF_PQ default.
-                if c.options.get("type").and_then(|v| v.as_str()) == Some("sparse") {
+                // surface but is a scored inverted index, not a dense ANN (mirrors the
+                // `uni.schema.createIndex` SPARSE arm in `ddl_procedures.rs`).
+                VectorDdlOptions::Sparse {
+                    quantize,
+                    idf,
+                    embedding_config,
+                } => {
                     let dimensions = self
                         .env
                         .schema
                         .properties
-                        .get(&c.label)
-                        .and_then(|props| props.get(&c.property))
+                        .get(&label)
+                        .and_then(|props| props.get(&property))
                         .and_then(|meta| match &meta.r#type {
                             uni_common::DataType::SparseVector { dimensions } => Some(*dimensions),
                             _ => None,
@@ -12774,108 +12893,44 @@ impl QueryPlanner {
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Property '{}' is not a SparseVector column; cannot create a sparse index",
-                                c.property
+                                property
                             )
                         })?;
-                    let quantize = c
-                        .options
-                        .get("quantize")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    // `OPTIONS{type:'sparse', idf:true}` reweights query terms by
-                    // inverse document frequency (#120). Off unless asked for.
-                    let idf = c
-                        .options
-                        .get("idf")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    // `OPTIONS{type:'sparse', embedding:{alias, source}}` auto-embeds
-                    // a text column into the sparse column (same parser as dense).
-                    let embedding_config = match c.options.get("embedding") {
-                        Some(emb_val) => Self::parse_embedding_config(emb_val)?,
-                        None => None,
-                    };
-                    let config = SparseVectorIndexConfig {
-                        name: c.name,
-                        label: c.label,
-                        property: c.property,
-                        dimensions,
-                        quantize,
-                        idf_modifier: idf,
+                    Ok(LogicalPlan::CreateSparseIndex {
+                        config: SparseVectorIndexConfig {
+                            name,
+                            label,
+                            property,
+                            dimensions,
+                            quantize,
+                            idf_modifier: idf,
+                            embedding_config,
+                            metadata: Default::default(),
+                        },
+                        if_not_exists,
+                    })
+                }
+                VectorDdlOptions::Dense {
+                    index_type,
+                    metric,
+                    embedding_config,
+                } => Ok(LogicalPlan::CreateVectorIndex {
+                    config: VectorIndexConfig {
+                        name,
+                        label,
+                        property,
+                        metric,
+                        index_type,
                         embedding_config,
                         metadata: Default::default(),
-                    };
-                    return Ok(LogicalPlan::CreateSparseIndex {
-                        config,
-                        if_not_exists: c.if_not_exists,
-                    });
-                }
-                // Accept either a numeric value (`partitions: 256`) or a quoted string
-                // (`partitions: '256'`) — Cypher map literals produce the former.
-                let opt = |key: &str| -> Option<u32> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n as u32)
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-                    })
-                };
-                let opt_u8 = |key: &str| -> Option<u8> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n as u8)
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u8>().ok()))
-                    })
-                };
-                let opt_u64 = |key: &str| -> Option<u64> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    })
-                };
-                // Single source of truth (shared with the `uni.create_vector_index`
-                // procedure) so dense / native-multivector / MUVERA behave identically.
-                let index_type = build_vector_index_type(&VectorIndexOpts {
-                    type_name: c.options.get("type").and_then(|v| v.as_str()),
-                    partitions: opt("partitions"),
-                    m: opt("m"),
-                    ef_construction: opt("ef_construction"),
-                    sub_vectors: opt("sub_vectors"),
-                    num_bits: opt_u8("num_bits"),
-                    k_sim: opt("k_sim"),
-                    reps: opt("reps"),
-                    d_proj: opt("d_proj"),
-                    seed: opt_u64("seed"),
-                    inner: c.options.get("inner").and_then(|v| v.as_str()),
-                });
-
-                // Parse embedding config from options
-                let embedding_config = if let Some(emb_val) = c.options.get("embedding") {
-                    Self::parse_embedding_config(emb_val)?
-                } else {
-                    None
-                };
-
-                // Parse the distance metric from OPTIONS (default Cosine).
-                let metric = parse_vector_metric(c.options.get("metric").and_then(|v| v.as_str()))?;
-
-                let config = VectorIndexConfig {
-                    name: c.name,
-                    label: c.label,
-                    property: c.property,
-                    metric,
-                    index_type,
-                    embedding_config,
-                    metadata: Default::default(),
-                    // Resolved from the column's dimensionality by
-                    // `resolve_vector_index_defaults` before the definition is
-                    // persisted.
-                    default_refine_factor: None,
-                };
-                Ok(LogicalPlan::CreateVectorIndex {
-                    config,
-                    if_not_exists: c.if_not_exists,
-                })
-            }
+                        // Resolved from the column's dimensionality by
+                        // `resolve_vector_index_defaults` before the definition is
+                        // persisted.
+                        default_refine_factor: None,
+                    },
+                    if_not_exists,
+                }),
+            },
             SchemaCommand::CreateFullTextIndex(CreateFullTextIndex {
                 name,
                 label,
@@ -12941,25 +12996,45 @@ impl QueryPlanner {
                     if_not_exists,
                 })
             }
-            SchemaCommand::CreateScalarIndex(cfg) => {
+            SchemaCommand::CreateScalarIndex(CreateScalarIndex {
+                name,
+                label,
+                expressions,
+                where_clause,
+                options,
+                if_not_exists,
+            }) => {
+                // A partial index would need its predicate maintained on every
+                // write and a key-bound prefilter that stays a superset of the
+                // predicate's rows; neither exists. It used to be stored and a
+                // full index built.
+                if let Some(predicate) = where_clause {
+                    return Err(anyhow!(
+                        "CREATE INDEX {name}: a WHERE clause (a partial index, here `{}`) \
+                         is not supported: scalar indexes cover every row of the label. \
+                         Drop the WHERE to index all `{label}` rows, or index a property \
+                         that holds the predicate's value",
+                        predicate.to_string_repr()
+                    ));
+                }
+                let index_type = scalar_index_ddl_type(&options)?;
                 // Convert expressions to storage strings (strip variable prefix)
-                let properties: Vec<String> = cfg
-                    .expressions
+                let properties: Vec<String> = expressions
                     .iter()
                     .map(Self::normalize_expression_for_storage)
                     .collect();
 
                 Ok(LogicalPlan::CreateScalarIndex {
                     config: ScalarIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
+                        name,
+                        label,
                         properties,
-                        index_type: ScalarIndexType::BTree,
-                        where_clause: cfg.where_clause.map(|e| e.to_string_repr()),
+                        index_type,
+                        where_clause: None,
                         metadata: Default::default(),
                         key: None,
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
             SchemaCommand::CreateJsonFtsIndex(CreateJsonFtsIndex {
@@ -12974,10 +13049,12 @@ impl QueryPlanner {
                     &options,
                     &["with_positions", "paths"],
                 )?;
-                let with_positions = options
-                    .get("with_positions")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let with_positions = match options.get("with_positions") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        anyhow!("JSON FULLTEXT index option `with_positions` must be a boolean")
+                    })?,
+                };
                 let paths: Vec<String> = match options.get("paths") {
                     None => Vec::new(),
                     Some(Value::List(items)) => items
@@ -13202,57 +13279,6 @@ impl QueryPlanner {
             }
         };
         Ok(lang)
-    }
-
-    fn parse_embedding_config(emb_val: &Value) -> Result<Option<EmbeddingConfig>> {
-        let obj = emb_val
-            .as_object()
-            .ok_or_else(|| anyhow!("embedding option must be an object"))?;
-
-        // Parse alias (required)
-        let alias = obj
-            .get("alias")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("embedding.alias is required"))?;
-
-        // Parse source properties (required)
-        let source_properties = obj
-            .get("source")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("embedding.source is required and must be an array"))?
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect::<Vec<_>>();
-
-        if source_properties.is_empty() {
-            return Err(anyhow!(
-                "embedding.source must contain at least one property"
-            ));
-        }
-
-        let batch_size = obj
-            .get("batch_size")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(32);
-
-        let document_prefix = obj
-            .get("document_prefix")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let query_prefix = obj
-            .get("query_prefix")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        Ok(Some(EmbeddingConfig {
-            alias: alias.to_string(),
-            source_properties,
-            batch_size,
-            document_prefix,
-            query_prefix,
-        }))
     }
 }
 
@@ -16436,6 +16462,81 @@ fn push_keyed_usage(
             }),
         });
     }
+}
+
+/// What a `CREATE VECTOR INDEX … OPTIONS {..}` declares.
+enum VectorDdlOptions {
+    /// A dense ANN index.
+    Dense {
+        index_type: uni_common::core::schema::VectorIndexType,
+        metric: uni_common::core::schema::DistanceMetric,
+        embedding_config: Option<EmbeddingConfig>,
+    },
+    /// `type: 'sparse'`: a scored inverted index over a sparse vector column.
+    Sparse {
+        quantize: bool,
+        idf: bool,
+        embedding_config: Option<EmbeddingConfig>,
+    },
+}
+
+/// Reads `CREATE VECTOR INDEX … OPTIONS` through [`OptionMap`]: the dense
+/// options by the parser every surface shares
+/// ([`uni_common::vector_index_opts::take_vector_index_type`]), the sparse
+/// ones here. Every other key is refused.
+///
+/// [`OptionMap`]: uni_common::options::OptionMap
+fn vector_ddl_options(options: &HashMap<String, Value>) -> Result<VectorDdlOptions> {
+    use uni_common::vector_index_opts::{
+        take_embedding_config, take_vector_index_type, take_vector_metric,
+    };
+    let mut opts = uni_common::options::OptionMap::from_map("VECTOR index", options);
+    let is_sparse =
+        matches!(opts.take_value("type").as_deref(), Some(Value::String(t)) if t == "sparse");
+    let parsed = if is_sparse {
+        opts.set_mode("type 'sparse'");
+        VectorDdlOptions::Sparse {
+            quantize: opts.take_or("quantize", true)?,
+            // `idf:true` reweights query terms by inverse document frequency
+            // (#120). Off unless asked for.
+            idf: opts.take_or("idf", false)?,
+            embedding_config: take_embedding_config(&mut opts)?,
+        }
+    } else {
+        // `type` is read again, as a dense type, from an untouched map.
+        let mut dense = uni_common::options::OptionMap::from_map("VECTOR index", options);
+        let index_type = take_vector_index_type(&mut dense, "type")?;
+        let metric = take_vector_metric(&mut dense)?;
+        let embedding_config = take_embedding_config(&mut dense)?;
+        dense.note_other_mode_key("quantize", "type 'sparse'");
+        dense.note_other_mode_key("idf", "type 'sparse'");
+        dense.finish()?;
+        return Ok(VectorDdlOptions::Dense {
+            index_type,
+            metric,
+            embedding_config,
+        });
+    };
+    opts.finish()?;
+    Ok(parsed)
+}
+
+/// The scalar index kinds `CREATE INDEX … OPTIONS {type: ..}` accepts.
+const SCALAR_INDEX_TYPES: &[&str] = &["btree", "hash", "bitmap", "label_list"];
+
+/// Reads `CREATE INDEX … OPTIONS`: `type` (default `btree`). Every other key
+/// is refused. The options used to be ignored and every index built as a
+/// BTree.
+fn scalar_index_ddl_type(options: &HashMap<String, Value>) -> Result<ScalarIndexType> {
+    let mut opts = uni_common::options::OptionMap::from_map("INDEX", options);
+    let index_type = match opts.take_enum("type", SCALAR_INDEX_TYPES)? {
+        None | Some("btree") => ScalarIndexType::BTree,
+        Some("hash") => ScalarIndexType::Hash,
+        Some("bitmap") => ScalarIndexType::Bitmap,
+        Some(_) => ScalarIndexType::LabelList,
+    };
+    opts.finish()?;
+    Ok(index_type)
 }
 
 /// The OPTIONS a `CREATE FULLTEXT INDEX` accepts.

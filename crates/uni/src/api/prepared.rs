@@ -125,6 +125,9 @@ pub struct PreparedQuery {
     /// transaction that prepared it. Without it a prepared query would be the
     /// one execution path `cancel()` could not reach.
     cancel: crate::api::impl_query::CancelScope,
+    /// The default query timeout of the session or transaction that
+    /// prepared it (a session template's), for executions that set none.
+    query_timeout: Option<std::time::Duration>,
     /// Authorization + before-query-hook context, replayed on every execution.
     guards: PreparedGuards,
     /// Every parameter the query references, checked on each execution.
@@ -153,6 +156,7 @@ impl PreparedQuery {
         cypher: &str,
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
+        query_timeout: Option<std::time::Duration>,
         is_write_procedure: &(dyn Fn(&str) -> bool + Sync),
         replacement_scans: bool,
     ) -> Result<Self> {
@@ -175,7 +179,7 @@ impl PreparedQuery {
             (ast, parameters),
             None,
             guards,
-            cancel,
+            (cancel, query_timeout),
             replacement_scans,
         )
     }
@@ -188,11 +192,20 @@ impl PreparedQuery {
         binding: PreparedTxBinding,
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
+        query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         let parsed = parse_cypher_with_parameters(cypher)?;
         // A transaction's statements plan with replacement scans off, as its
         // other paths do.
-        Self::build(db, cypher, parsed, Some(binding), guards, cancel, false)
+        Self::build(
+            db,
+            cypher,
+            parsed,
+            Some(binding),
+            guards,
+            (cancel, query_timeout),
+            false,
+        )
     }
 
     /// Plan `ast` and assemble the prepared query.
@@ -202,7 +215,10 @@ impl PreparedQuery {
         (ast, parameters): (uni_query::CypherQuery, Vec<String>),
         tx: Option<PreparedTxBinding>,
         guards: PreparedGuards,
-        cancel: crate::api::impl_query::CancelScope,
+        (cancel, query_timeout): (
+            crate::api::impl_query::CancelScope,
+            Option<std::time::Duration>,
+        ),
         replacement_scans: bool,
     ) -> Result<Self> {
         let schema_version = db.schema.schema().schema_version;
@@ -220,6 +236,7 @@ impl PreparedQuery {
             tx,
             guards,
             cancel,
+            query_timeout,
             parameters,
             inner: std::sync::RwLock::new(PreparedQueryInner {
                 ast,
@@ -278,7 +295,7 @@ impl PreparedQuery {
                     Some(tx.id_reservoir.clone()),
                     snapshot,
                     self.cancel.for_execution(),
-                    crate::api::impl_query::QueryOverrides::default(),
+                    crate::api::impl_query::QueryOverrides::new(self.query_timeout, None),
                 )
                 .await;
         }
@@ -298,7 +315,8 @@ impl PreparedQuery {
                 &env,
                 &self.query_text,
                 params,
-                self.db.config.clone(),
+                crate::api::impl_query::QueryOverrides::new(self.query_timeout, None)
+                    .apply(&self.db.config),
                 self.cancel.for_execution(),
             )
             .await
@@ -421,6 +439,9 @@ pub struct PreparedLocy {
     /// The principal of the session or transaction that prepared the
     /// program; every execution is authorized for it.
     principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The default query timeout of the session or transaction that
+    /// prepared it, the evaluation timeout when none is set.
+    query_timeout: Option<std::time::Duration>,
     inner: std::sync::RwLock<PreparedLocyInner>,
 }
 
@@ -431,6 +452,7 @@ impl PreparedLocy {
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
         principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::build(
             db,
@@ -440,7 +462,7 @@ impl PreparedLocy {
             // A session-prepared program is owned by the instance, not a
             // session, so it has no enclosing scope to inherit.
             crate::api::impl_query::CancelScope::default(),
-            principal,
+            (principal, query_timeout),
         )
     }
 
@@ -453,8 +475,16 @@ impl PreparedLocy {
         binding: PreparedTxBinding,
         cancel: crate::api::impl_query::CancelScope,
         principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
-        Self::build(db, rule_registry, program, Some(binding), cancel, principal)
+        Self::build(
+            db,
+            rule_registry,
+            program,
+            Some(binding),
+            cancel,
+            (principal, query_timeout),
+        )
     }
 
     fn build(
@@ -463,7 +493,10 @@ impl PreparedLocy {
         program: &str,
         tx: Option<PreparedTxBinding>,
         cancel: crate::api::impl_query::CancelScope,
-        principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+        (principal, query_timeout): (
+            Option<Arc<uni_plugin::traits::connector::Principal>>,
+            Option<std::time::Duration>,
+        ),
     ) -> Result<Self> {
         let (compiled, parameters) =
             compile_locy_with_registry(program, &rule_registry, &db.plugin_registry)?;
@@ -476,6 +509,7 @@ impl PreparedLocy {
             tx,
             cancel,
             principal,
+            query_timeout,
             inner: std::sync::RwLock::new(PreparedLocyInner {
                 compiled,
                 parameters,
@@ -529,6 +563,7 @@ impl PreparedLocy {
         // Build config with params and session-level semantics
         let config = LocyConfig {
             params,
+            timeout: self.query_timeout,
             ..LocyConfig::default()
         };
 

@@ -2,15 +2,18 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::HashMap;
 use uni_common::Value;
+use uni_common::options::OptionMap;
+use uni_common::vector_index_opts::{
+    take_embedding_config, take_vector_index_type, take_vector_metric,
+};
 use uni_common::{
     UniError,
     core::schema::{
-        ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType, EmbeddingConfig,
-        IndexDefinition, ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft,
-        VectorIndexConfig, dry_run_draft, no_widening, validate_identifier,
+        ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType, DistanceMetric,
+        EmbeddingConfig, IndexDefinition, ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft,
+        VectorIndexConfig, VectorIndexType, dry_run_draft, no_widening, validate_identifier,
     },
 };
 use uni_store::runtime::writer::Writer;
@@ -19,96 +22,185 @@ use uni_store::storage::declared_values::DeclaredEntity;
 
 use super::core::Executor;
 
-#[derive(Deserialize)]
+/// The `config` map of `uni.schema.createLabel` / `createEdgeType`.
 struct LabelConfig {
-    #[serde(default)]
     properties: HashMap<String, PropertyConfig>,
-    #[serde(default)]
     indexes: Vec<IndexConfig>,
-    #[serde(default)]
     constraints: Vec<ConstraintConfig>,
-    #[serde(default)]
-    pub description: Option<String>,
+    description: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// One entry of a label config's `properties` map.
 struct PropertyConfig {
-    #[serde(rename = "type")]
     data_type: String,
-    #[serde(default = "default_nullable")]
     nullable: bool,
-    #[serde(default)]
-    pub description: Option<String>,
+    description: Option<String>,
 }
 
-fn default_nullable() -> bool {
-    true
+/// What kind of index an [`IndexConfig`] declares, with the options of that
+/// kind only.
+enum IndexKindConfig {
+    Vector {
+        index_type: VectorIndexType,
+        metric: DistanceMetric,
+        embedding: Option<EmbeddingConfig>,
+    },
+    Scalar(ScalarIndexType),
+    Inverted {
+        normalize: bool,
+        max_terms_per_doc: usize,
+    },
+    Sparse {
+        quantize: bool,
+        idf: bool,
+        embedding: Option<EmbeddingConfig>,
+    },
 }
 
-#[derive(Deserialize)]
+/// The config map of `uni.schema.createIndex`, or one entry of a label
+/// config's `indexes` list.
 struct IndexConfig {
     property: Option<String>,
-    #[serde(rename = "type")]
-    index_type: String,
-    // Vector specific
-    #[expect(dead_code)]
-    dimensions: Option<usize>,
-    metric: Option<String>,
-    algorithm: Option<String>,
-    partitions: Option<u32>,
-    m: Option<u32>,
-    ef_construction: Option<u32>,
-    sub_vectors: Option<u32>,
-    num_bits: Option<u8>,
-    // MUVERA-specific (algorithm == "muvera"): FDE encoder params + inner ANN type.
-    k_sim: Option<u32>,
-    reps: Option<u32>,
-    d_proj: Option<u32>,
-    seed: Option<u64>,
-    inner: Option<String>,
-    embedding: Option<EmbeddingOptions>,
-    // Sparse-specific: 8-bit weight quantization (default on).
-    quantize: Option<bool>,
-    // Sparse-specific: IDF query-weight modifier (default off, #120).
-    idf: Option<bool>,
-    // Generic
+    /// `type` as given, for the default index name.
+    type_name: String,
+    kind: IndexKindConfig,
     name: Option<String>,
 }
 
-/// Embedding configuration for vector indexes via procedure API.
-#[derive(Deserialize)]
-struct EmbeddingOptions {
-    alias: String,
-    source: Vec<String>,
-    #[serde(default = "default_batch_size")]
-    batch_size: usize,
-    #[serde(default)]
-    document_prefix: Option<String>,
-    #[serde(default)]
-    query_prefix: Option<String>,
-}
-
-fn default_batch_size() -> usize {
-    32
-}
-
-#[derive(Deserialize)]
+/// One entry of a label config's `constraints` list.
 struct ConstraintConfig {
-    #[serde(rename = "type")]
     constraint_type: String,
     properties: Vec<String>,
     name: Option<String>,
 }
 
-/// Deserialize the `config` map of `create_label` / `create_edge_type`.
-fn parse_label_config(config_val: &Value) -> Result<LabelConfig> {
-    let json_val: serde_json::Value = config_val.clone().into();
-    serde_json::from_value(json_val).map_err(|e| {
-        UniError::InvalidArgument {
-            arg: "config".to_string(),
-            message: e.to_string(),
+/// The index types `uni.schema.createIndex` accepts (case-insensitive).
+const PROCEDURE_INDEX_TYPES: &str =
+    "VECTOR, SCALAR (or BTREE), HASH, BITMAP, LABEL_LIST, INVERTED, SPARSE";
+
+/// Reads an index config map. `property` is taken from the map only when
+/// `with_property` (a label config's `indexes` entry); `createIndex` takes it
+/// as an argument.
+fn parse_index_config(value: &Value, with_property: bool, context: &str) -> Result<IndexConfig> {
+    let mut opts = OptionMap::from_value(context, value)?;
+    let property = if with_property {
+        opts.take::<String>("property")?
+    } else {
+        None
+    };
+    let name = opts.take::<String>("name")?;
+    let type_name: String = opts.require("type")?;
+    let upper = type_name.to_uppercase();
+    opts.set_mode(format!("type '{type_name}'"));
+    let kind = match upper.as_str() {
+        "VECTOR" => IndexKindConfig::Vector {
+            index_type: take_vector_index_type(&mut opts, "algorithm")?,
+            metric: take_vector_metric(&mut opts)?,
+            embedding: take_embedding_config(&mut opts)?,
+        },
+        "SCALAR" | "BTREE" => IndexKindConfig::Scalar(ScalarIndexType::BTree),
+        "HASH" => IndexKindConfig::Scalar(ScalarIndexType::Hash),
+        "BITMAP" => IndexKindConfig::Scalar(ScalarIndexType::Bitmap),
+        "LABEL_LIST" | "LABELLIST" => IndexKindConfig::Scalar(ScalarIndexType::LabelList),
+        "INVERTED" => IndexKindConfig::Inverted {
+            normalize: opts.take_or("normalize", true)?,
+            max_terms_per_doc: opts
+                .take_in::<usize, _>("max_terms_per_doc", 1..)?
+                .unwrap_or(10_000),
+        },
+        "SPARSE" => IndexKindConfig::Sparse {
+            // 8-bit weight quantization (default on).
+            quantize: opts.take_or("quantize", true)?,
+            // IDF query-weight modifier (default off, #120).
+            idf: opts.take_or("idf", false)?,
+            embedding: take_embedding_config(&mut opts)?,
+        },
+        _ => {
+            return Err(UniError::InvalidArgument {
+                arg: "type".into(),
+                message: format!(
+                    "Unsupported index type: {type_name} (expected one of {PROCEDURE_INDEX_TYPES})"
+                ),
+            }
+            .into());
         }
-        .into()
+    };
+    opts.finish()?;
+    Ok(IndexConfig {
+        property,
+        type_name,
+        kind,
+        name,
+    })
+}
+
+/// Reads the `config` map of `create_label` / `create_edge_type`; every key
+/// it does not read, at any depth, is refused.
+fn parse_label_config(config_val: &Value, context: &str) -> Result<LabelConfig> {
+    let mut opts = OptionMap::from_value(context, config_val)?;
+    let mut properties = HashMap::new();
+    if let Some(props) = opts.take_map("properties")? {
+        // A map keyed by property name: every key is data, so it is read
+        // whole and each entry parsed as its own map.
+        let names: Vec<String> = props.remaining_keys();
+        let mut props = props;
+        for prop_name in names {
+            let Some(entry) = props.take_value(&prop_name) else {
+                return Err(props
+                    .invalid(&prop_name, "must be a map such as {type: 'STRING'}")
+                    .into());
+            };
+            let mut p = props.sub_map(&prop_name, entry)?;
+            let config = PropertyConfig {
+                data_type: p.require("type")?,
+                nullable: p.take_or("nullable", true)?,
+                description: p.take("description")?,
+            };
+            p.finish()?;
+            properties.insert(prop_name, config);
+        }
+        props.finish()?;
+    }
+    let mut indexes = Vec::new();
+    if let Some(list) = opts.take_value("indexes") {
+        let Value::List(items) = list.as_ref() else {
+            return Err(opts
+                .invalid("indexes", "must be a list of index maps")
+                .into());
+        };
+        for item in items {
+            indexes.push(parse_index_config(
+                item,
+                true,
+                &format!("{context} indexes"),
+            )?);
+        }
+    }
+    let mut constraints = Vec::new();
+    if let Some(list) = opts.take_value("constraints") {
+        let Value::List(items) = list.as_ref() else {
+            return Err(opts
+                .invalid("constraints", "must be a list of constraint maps")
+                .into());
+        };
+        for item in items {
+            let mut c = OptionMap::from_value(format!("{context} constraints"), item)?;
+            let config = ConstraintConfig {
+                constraint_type: c.require("type")?,
+                properties: c.require("properties")?,
+                name: c.take("name")?,
+            };
+            c.finish()?;
+            constraints.push(config);
+        }
+    }
+    let description = opts.take("description")?;
+    opts.finish()?;
+    Ok(LabelConfig {
+        properties,
+        indexes,
+        constraints,
+        description,
     })
 }
 
@@ -206,7 +298,7 @@ pub async fn create_label(
         .into());
     }
 
-    let mut config = parse_label_config(config_val)?;
+    let mut config = parse_label_config(config_val, "uni.schema.createLabel")?;
 
     // Rows that already carry the label cannot satisfy a NOT NULL property,
     // so it is recorded nullable, as `SchemaBuilder::apply` does.
@@ -303,7 +395,7 @@ pub async fn create_edge_type(
     let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    let config = parse_label_config(config_val)?;
+    let config = parse_label_config(config_val, "uni.schema.createEdgeType")?;
 
     // Relationships written under the type schemaless keep their values,
     // which must fit the declared types; see `prepare_declaration`.
@@ -361,12 +453,7 @@ pub async fn create_index(
     property: &str,
     config_val: &Value,
 ) -> Result<bool> {
-    let json_val: serde_json::Value = config_val.clone().into();
-    let mut config: IndexConfig =
-        serde_json::from_value(json_val).map_err(|e| UniError::InvalidArgument {
-            arg: "config".to_string(),
-            message: e.to_string(),
-        })?;
+    let mut config = parse_index_config(config_val, false, "uni.schema.createIndex")?;
 
     // Override property from args
     config.property = Some(property.to_string());
@@ -512,94 +599,50 @@ fn index_definition(schema: &Schema, label: &str, config: &IndexConfig) -> Resul
             "{}_{}_{}",
             label,
             prop_name,
-            config.index_type.to_lowercase()
+            config.type_name.to_lowercase()
         )
     });
 
-    let def = match config.index_type.to_uppercase().as_str() {
-        "VECTOR" => {
-            // Distance metric + index type are parsed via the SAME helpers as the DDL
-            // `CREATE VECTOR INDEX` path so dense / native-multivector / MUVERA behave
-            // identically across both entry points (incl. the default ANN = IVF_PQ).
-            let metric =
-                uni_common::vector_index_opts::parse_vector_metric(config.metric.as_deref())
-                    .map_err(|e| UniError::InvalidArgument {
-                        arg: "metric".into(),
-                        message: e.to_string(),
-                    })?;
-
-            // Parse embedding config from procedure options
-            let embedding_config = config.embedding.as_ref().map(|emb| EmbeddingConfig {
-                alias: emb.alias.clone(),
-                source_properties: emb.source.clone(),
-                batch_size: emb.batch_size,
-                document_prefix: emb.document_prefix.clone(),
-                query_prefix: emb.query_prefix.clone(),
-            });
-
-            let index_type = uni_common::vector_index_opts::build_vector_index_type(
-                &uni_common::vector_index_opts::VectorIndexOpts {
-                    type_name: config.algorithm.as_deref(),
-                    partitions: config.partitions,
-                    m: config.m,
-                    ef_construction: config.ef_construction,
-                    sub_vectors: config.sub_vectors,
-                    num_bits: config.num_bits,
-                    k_sim: config.k_sim,
-                    reps: config.reps,
-                    d_proj: config.d_proj,
-                    seed: config.seed,
-                    inner: config.inner.as_deref(),
-                },
-            );
-
-            IndexDefinition::Vector(VectorIndexConfig {
-                name: index_name,
-                label: label.to_string(),
-                property: prop_name.clone(),
-                index_type,
-                metric,
-                embedding_config,
-                metadata: Default::default(),
-                default_refine_factor: None,
-            })
-        }
-        "SCALAR" | "BTREE" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::BTree,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "BITMAP" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::Bitmap,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "LABEL_LIST" | "LABELLIST" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::LabelList,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "INVERTED" => IndexDefinition::Inverted(uni_common::core::schema::InvertedIndexConfig {
+    let def = match &config.kind {
+        IndexKindConfig::Vector {
+            index_type,
+            metric,
+            embedding,
+        } => IndexDefinition::Vector(VectorIndexConfig {
             name: index_name,
             label: label.to_string(),
             property: prop_name.clone(),
-            normalize: true,
-            max_terms_per_doc: 10_000,
+            index_type: index_type.clone(),
+            metric: metric.clone(),
+            embedding_config: embedding.clone(),
+            metadata: Default::default(),
+            default_refine_factor: None,
+        }),
+        IndexKindConfig::Scalar(index_type) => IndexDefinition::Scalar(ScalarIndexConfig {
+            name: index_name,
+            label: label.to_string(),
+            properties: vec![prop_name.clone()],
+            index_type: index_type.clone(),
+            where_clause: None,
+            metadata: Default::default(),
+            key: None,
+        }),
+        IndexKindConfig::Inverted {
+            normalize,
+            max_terms_per_doc,
+        } => IndexDefinition::Inverted(uni_common::core::schema::InvertedIndexConfig {
+            name: index_name,
+            label: label.to_string(),
+            property: prop_name.clone(),
+            normalize: *normalize,
+            max_terms_per_doc: *max_terms_per_doc,
             metadata: Default::default(),
         }),
-        "SPARSE" => {
+        IndexKindConfig::Sparse {
+            quantize,
+            idf,
+            embedding,
+        } => {
             // The term-space cardinality comes from the declared
             // `DataType::SparseVector { dimensions }` of the column.
             let dimensions = schema
@@ -616,34 +659,16 @@ fn index_definition(schema: &Schema, label: &str, config: &IndexConfig) -> Resul
                         "Property '{prop_name}' is not a SparseVector column; cannot create a sparse index"
                     ),
                 })?;
-            // Auto-embed config, same shape as the VECTOR arm.
-            let embedding_config = config.embedding.as_ref().map(|emb| EmbeddingConfig {
-                alias: emb.alias.clone(),
-                source_properties: emb.source.clone(),
-                batch_size: emb.batch_size,
-                document_prefix: emb.document_prefix.clone(),
-                query_prefix: emb.query_prefix.clone(),
-            });
             IndexDefinition::Sparse(uni_common::core::schema::SparseVectorIndexConfig {
                 name: index_name,
                 label: label.to_string(),
                 property: prop_name.clone(),
                 dimensions,
-                // `OPTIONS{type:'sparse', quantize:false}` stores lossless f32.
-                quantize: config.quantize.unwrap_or(true),
-                // `OPTIONS{type:'sparse', idf:true}` reweights query terms by
-                // inverse document frequency (#120). Off unless asked for.
-                idf_modifier: config.idf.unwrap_or(false),
-                embedding_config,
+                quantize: *quantize,
+                idf_modifier: *idf,
+                embedding_config: embedding.clone(),
                 metadata: Default::default(),
             })
-        }
-        _ => {
-            return Err(UniError::InvalidArgument {
-                arg: "type".into(),
-                message: format!("Unsupported index type: {}", config.index_type),
-            }
-            .into());
         }
     };
 

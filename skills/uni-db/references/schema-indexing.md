@@ -225,12 +225,15 @@ All CRDTs implement `CrdtMerge` (commutative, associative, idempotent). Serializ
 | Type | Best For | Query Pattern | Creation |
 |------|----------|---------------|----------|
 | **BTree** | Range queries, ordering, prefix | `WHERE x > 5`, `STARTS WITH` | Default. `CREATE INDEX idx FOR (n:Label) ON (n.prop)` |
-| **Hash** | Exact match lookups | `WHERE x = 123` | Rust: `ScalarType::Hash` (stored as BTree; the procedure rejects `HASH`) |
-| **Bitmap** | Low-cardinality columns (< 1000 distinct values) | `WHERE status = 'active'` | Procedure: `"BITMAP"`, Rust: `ScalarType::Bitmap` |
-| **LabelList** | List columns with containment queries | `array_contains_any`, `array_contains_all` | Procedure: `"LABEL_LIST"`, Rust: `ScalarType::LabelList` |
+| **Hash** | Exact match lookups | `WHERE x = 123` | `OPTIONS {type: 'hash'}`, procedure `"HASH"`, Rust `ScalarType::Hash` (stored as BTree) |
+| **Bitmap** | Low-cardinality columns (< 1000 distinct values) | `WHERE status = 'active'` | `OPTIONS {type: 'bitmap'}`, procedure `"BITMAP"`, Rust `ScalarType::Bitmap` |
+| **LabelList** | List columns with containment queries | `array_contains_any`, `array_contains_all` | `OPTIONS {type: 'label_list'}`, procedure `"LABEL_LIST"`, Rust `ScalarType::LabelList` |
 
 ```cypher
-CREATE INDEX idx_name FOR (p:Person) ON (p.name)          // Always BTree (OPTIONS {type} is ignored)
+CREATE INDEX idx_name FOR (p:Person) ON (p.name)          // BTree (the default)
+CREATE INDEX idx_status FOR (e:Event) ON (e.status) OPTIONS {type: 'bitmap'}
+// OPTIONS takes `type` only (btree | hash | bitmap | label_list); any other key is an error.
+// A partial index (`… WHERE <predicate>`) is refused: scalar indexes cover every row.
 
 // Via procedure API
 CALL uni.schema.createIndex('Event', 'status', {"type": "BITMAP"})
@@ -297,6 +300,8 @@ CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding)
 | `Dot` | Negative dot product | Pass-through | Unbounded | Maximum inner product search |
 
 `metric` also accepts `euclidean` (= `l2`), `l1` / `manhattan`, and `hamming` / `jaccard` (binary vectors). An unknown metric is an error.
+
+Each vector `type` takes only its own parameters (`ivf_*`: `partitions`; `ivf_pq` also `sub_vectors`, `num_bits`; `ivf_rq` also `num_bits`; `hnsw*`: `m`, `ef_construction`, `partitions`; `hnsw_pq` also `sub_vectors`; `muvera`: `k_sim`, `reps`, `d_proj`, `seed`, `inner` plus the inner type's). The type name is matched exactly (`'HNSW'` is refused), and an unknown type, an unknown key, another type's parameter or a malformed number is an error; numbers may be integers or digit strings.
 
 ### Sparse Vector Index
 

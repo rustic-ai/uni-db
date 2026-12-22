@@ -216,7 +216,35 @@ fn build_create_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     let mut inner = pair.into_inner();
     inner.next(); // CREATE
     let pattern = build_pattern(inner.next().unwrap())?;
+    for path in &pattern.paths {
+        reject_pattern_predicates(&path.elements, "CREATE")?;
+    }
     Ok(Clause::Create(CreateClause { pattern }))
+}
+
+/// Refuses an inline `WHERE` in a pattern that writes (`CREATE`, `MERGE`).
+///
+/// A pattern predicate filters what a pattern matches; a pattern that is
+/// created matches nothing, so the predicate was accepted and ignored.
+fn reject_pattern_predicates(elements: &[PatternElement], clause: &str) -> Result<(), ParseError> {
+    for element in elements {
+        let has_where = match element {
+            PatternElement::Node(n) => n.where_clause.is_some(),
+            PatternElement::Relationship(r) => r.where_clause.is_some(),
+            PatternElement::Parenthesized { pattern, .. } => {
+                reject_pattern_predicates(&pattern.elements, clause)?;
+                false
+            }
+        };
+        if has_where {
+            return Err(ParseError::new(format!(
+                "SyntaxError: InvalidArgument - a pattern predicate (`WHERE` inside a node or \
+                 relationship pattern) is not allowed in {clause}: only MATCH patterns filter. \
+                 Give property values in the pattern map, or MATCH first and filter there"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Parsed projection modifiers (ORDER BY, SKIP, LIMIT, WHERE).
@@ -466,6 +494,19 @@ fn build_remove_item(pair: Pair<Rule>) -> Result<RemoveItem, ParseError> {
         Rule::identifier => {
             let id = ident(&first);
             let labels_pair = inner.next().unwrap();
+            // `REMOVE n:A|B` read as `REMOVE n:A:B`: the `|` was dropped. A
+            // label alternation selects, it does not list; refused as in SET.
+            if labels_pair
+                .clone()
+                .into_inner()
+                .any(|t| t.as_rule() == Rule::pipe)
+            {
+                return Err(ParseError::new(format!(
+                    "REMOVE `{}:A|B` is not valid Cypher; use `REMOVE {0}:A:B` to remove \
+                     several labels",
+                    first.as_str()
+                )));
+            }
             let labels = labels_pair
                 .into_inner()
                 .filter(|t| matches!(t.as_rule(), Rule::identifier | Rule::identifier_or_keyword))
@@ -488,6 +529,7 @@ fn build_merge_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     inner.next(); // MERGE
 
     let pattern_path = build_path_pattern(inner.next().unwrap())?;
+    reject_pattern_predicates(&pattern_path.elements, "MERGE")?;
     let pattern = Pattern {
         paths: vec![pattern_path],
     };
@@ -2160,15 +2202,57 @@ fn build_schema_command(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError> {
 ///
 /// Consumes the first token (which is either a label or variable), then peeks
 /// to see if there's a following `identifier_or_keyword` (the actual label).
-fn parse_label_binding(inner: &mut std::iter::Peekable<Pairs<Rule>>) -> String {
+fn parse_label_binding(inner: &mut std::iter::Peekable<Pairs<Rule>>) -> (Option<String>, String) {
     let first_token = inner.next().unwrap();
     match inner.peek() {
         Some(p) if p.as_rule() == Rule::identifier_or_keyword => {
             // var:Label pattern - consume and return the label
-            normalize_identifier(inner.next().unwrap().as_str())
+            let label = normalize_identifier(inner.next().unwrap().as_str());
+            (Some(ident(&first_token)), label)
         }
-        _ => normalize_identifier(first_token.as_str()),
+        _ => (None, normalize_identifier(first_token.as_str())),
     }
+}
+
+/// The variable a `property_expr` (`n.prop`, `(n).prop`) reads.
+fn property_expr_variable(pair: &Pair<Rule>) -> Option<String> {
+    pair.clone()
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::identifier)
+        .map(|p| ident(&p))
+}
+
+/// Every variable `expr` references.
+fn expression_variables(expr: &Expr, out: &mut Vec<String>) {
+    if let Expr::Variable(v) = expr
+        && !out.contains(v)
+    {
+        out.push(v.clone());
+    }
+    expr.for_each_child(&mut |child| expression_variables(child, out));
+}
+
+/// Refuses an index's `ON` expression over a variable other than the one its
+/// `FOR (var:Label)` binds. The variable was discarded and the property read
+/// from the label whatever variable prefixed it, so a typo indexed a property
+/// of the wrong pattern without a word.
+fn check_index_variable(
+    index: &str,
+    bound: Option<&str>,
+    used: impl IntoIterator<Item = String>,
+) -> Result<(), ParseError> {
+    let Some(bound) = bound else {
+        return Ok(());
+    };
+    for var in used {
+        if var != bound {
+            return Err(ParseError::new(format!(
+                "SyntaxError: UndefinedVariable - index {index}: variable `{var}` is not \
+                 defined; the ON expressions read the variable `{bound}` that FOR binds"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Extract the property name from the last segment of a `property_expr`.
@@ -2206,10 +2290,16 @@ fn build_create_vector_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseErr
     let if_not_exists = consume_if_present(&mut inner, Rule::if_not_exists);
     inner.next(); // FOR
 
-    let label = parse_label_binding(&mut inner);
+    let (variable, label) = parse_label_binding(&mut inner);
     inner.next(); // ON
 
-    let property = extract_property_name(inner.next().unwrap());
+    let property_pair = inner.next().unwrap();
+    check_index_variable(
+        &name,
+        variable.as_deref(),
+        property_expr_variable(&property_pair),
+    )?;
+    let property = extract_property_name(property_pair);
     let options = parse_options(&mut inner)?;
 
     Ok(SchemaCommand::CreateVectorIndex(CreateVectorIndex {
@@ -2231,10 +2321,16 @@ fn build_create_inverted_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseE
     let if_not_exists = consume_if_present(&mut inner, Rule::if_not_exists);
     inner.next(); // FOR
 
-    let label = parse_label_binding(&mut inner);
+    let (variable, label) = parse_label_binding(&mut inner);
     inner.next(); // ON
 
-    let property = extract_property_name(inner.next().unwrap());
+    let property_pair = inner.next().unwrap();
+    check_index_variable(
+        &name,
+        variable.as_deref(),
+        property_expr_variable(&property_pair),
+    )?;
+    let property = extract_property_name(property_pair);
     let options = parse_options(&mut inner)?;
 
     Ok(SchemaCommand::CreateInvertedIndex(CreateInvertedIndex {
@@ -2256,7 +2352,7 @@ fn build_create_fulltext_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseE
     let if_not_exists = consume_if_present(&mut inner, Rule::if_not_exists);
     inner.next(); // FOR
 
-    let label = parse_label_binding(&mut inner);
+    let (variable, label) = parse_label_binding(&mut inner);
     inner.next(); // ON
 
     consume_if_present(&mut inner, Rule::EACH);
@@ -2264,7 +2360,13 @@ fn build_create_fulltext_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseE
     // Parse property_expression_list
     let prop_list = inner.next().unwrap();
     let properties = if prop_list.as_rule() == Rule::property_expression_list {
-        prop_list.into_inner().map(extract_property_name).collect()
+        let props: Vec<Pair<Rule>> = prop_list.into_inner().collect();
+        check_index_variable(
+            &name,
+            variable.as_deref(),
+            props.iter().filter_map(property_expr_variable),
+        )?;
+        props.into_iter().map(extract_property_name).collect()
     } else {
         vec![prop_list.as_str().to_string()]
     };
@@ -2291,7 +2393,7 @@ fn build_create_scalar_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseErr
     // FOR clause: expect identifier ":" label
     // Parentheses are not separate tokens
     inner.next(); // FOR
-    let _variable = ident(&inner.next().unwrap()); // variable name (e.g., "p")
+    let variable = ident(&inner.next().unwrap()); // variable name (e.g., "p")
     let label = normalize_identifier(inner.next().unwrap().as_str()); // label name (e.g., "Person")
     inner.next(); // ON
 
@@ -2301,6 +2403,11 @@ fn build_create_scalar_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseErr
         .into_inner()
         .map(build_expression)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut used = Vec::new();
+    for expr in &expressions {
+        expression_variables(expr, &mut used);
+    }
+    check_index_variable(&name, Some(&variable), used)?;
 
     let mut where_clause = None;
     let mut options = HashMap::new();

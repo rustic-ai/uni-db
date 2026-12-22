@@ -2424,7 +2424,12 @@ pub fn index_definition_to_py(
 
 /// Extract a list of (role, content) pairs from Python objects.
 ///
-/// Each element may be a `Message` instance or a dict with `"role"` and `"content"` keys.
+/// Each element may be a `Message` instance or a dict with exactly the
+/// `"role"` and `"content"` keys.
+///
+/// # Errors
+/// `TypeError` for an element of another type or a dict missing a key;
+/// `ValueError` for a dict with any other key.
 pub fn extract_messages(py: Python, messages: Vec<Py<PyAny>>) -> PyResult<Vec<(String, String)>> {
     messages
         .into_iter()
@@ -2435,8 +2440,23 @@ pub fn extract_messages(py: Python, messages: Vec<Py<PyAny>>) -> PyResult<Vec<(S
             if let Ok(msg) = bound.extract::<crate::types::PyMessage>() {
                 return Ok((msg.role, msg.content));
             }
-            // Try as dict
+            // Try as dict: `role` and `content`, and nothing else. A key no
+            // model call reads (`name`, `tool_calls`, a typo) is refused, not
+            // dropped.
             if let Ok(dict) = bound.cast::<pyo3::types::PyDict>() {
+                for key in dict.keys() {
+                    let key: String = key.extract().map_err(|_| {
+                        pyo3::exceptions::PyTypeError::new_err(format!(
+                            "messages[{i}]: dict keys must be strings"
+                        ))
+                    })?;
+                    if key != "role" && key != "content" {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "messages[{i}]: unknown key '{key}'; a message dict takes \
+                             'role' and 'content' only"
+                        )));
+                    }
+                }
                 let role: String = dict
                     .get_item("role")?
                     .ok_or_else(|| {

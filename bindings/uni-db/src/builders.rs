@@ -12,47 +12,21 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use uni_common::core::schema::{DataType, IndexDefinition};
 
-/// M8 F2 helper: convert a list of grant strings into a
-/// [`uni_plugin::CapabilitySet`]. Empty / `None` → default decorator set.
+/// Converts a list of grant strings into a [`uni_plugin::CapabilitySet`].
 ///
-/// Grant strings are parsed by [`uni_plugin::Capability::parse_grant`] — the
-/// single source of truth shared with the strict loader path and the CLI. On this
-/// best-effort decorator surface, unrecognized / non-grantable strings are
-/// silently dropped (stricter validation lives in the Python source-load path).
-pub(crate) fn build_capability_set(grants: Option<Vec<String>>) -> uni_plugin::CapabilitySet {
-    use uni_plugin::Capability;
-    let mut cap_set = uni_plugin::CapabilitySet::new();
-    if let Some(list) = grants {
-        for g in list {
-            // Best-effort: ignore anything not grantable from a bare string.
-            if let Ok(cap) = Capability::parse_grant(&g) {
-                cap_set.insert(cap);
-            }
-        }
-    } else {
-        // Default for decorator surface: enable scalar / aggregate /
-        // procedure registration. Users opt into network / fs /
-        // host-query grants explicitly.
-        cap_set.insert(Capability::ScalarFn);
-        cap_set.insert(Capability::AggregateFn);
-        cap_set.insert(Capability::Procedure);
-    }
-    cap_set
-}
-
-/// Like [`build_capability_set`] but rejects unknown grant names.
-///
-/// Used by the Rhai loader (sync and async), which validates grants strictly.
-/// Grants default to `ScalarFn` / `AggregateFn` / `Procedure` when `None`.
-/// Grant strings are parsed by [`uni_plugin::Capability::parse_grant`] — the
-/// single source of truth shared with the lenient path and the CLI — so any
-/// grantable capability (buckets A + B), including `Algorithm` / `GraphCompute`,
-/// is accepted with its broadest attenuation; tightening is host-side work.
+/// Used by every Python plugin loader (Python source, decorators, WASM,
+/// Extism, Rhai; sync and async). `None` grants the default decorator set:
+/// `ScalarFn`, `AggregateFn` and `Procedure`. Grant strings are parsed by
+/// [`uni_plugin::Capability::parse_grant`], the single source of truth shared
+/// with the CLI, so any grantable capability (buckets A + B), including
+/// `Algorithm` / `GraphCompute`, is accepted with its broadest attenuation.
 ///
 /// # Errors
-/// Returns a `ValueError` if `grants` contains a name that is unknown, a resource
-/// quota (needs a value in the manifest), or an internal / first-party capability.
-pub(crate) fn build_capability_set_strict(
+/// Returns a `ValueError` naming the grant when `grants` contains a name that
+/// is unknown, a resource quota (needs a value in the manifest), or an internal
+/// / first-party capability. Such a name used to be dropped on every path but
+/// Rhai, which loaded the plugin without the capability the caller asked for.
+pub(crate) fn build_capability_set(
     grants: Option<Vec<String>>,
 ) -> PyResult<uni_plugin::CapabilitySet> {
     use uni_plugin::Capability;
@@ -65,8 +39,9 @@ pub(crate) fn build_capability_set_strict(
         ]
     });
     for g in &grants {
-        let cap = Capability::parse_grant(g)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let cap = Capability::parse_grant(g).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("plugin grant '{g}': {e}"))
+        })?;
         cap_set.insert(cap);
     }
     Ok(cap_set)
@@ -1353,7 +1328,7 @@ impl Session {
         if let Some(v) = version {
             self.pending_plugin_builder.set_version(v);
         }
-        let caps = build_capability_set(grants);
+        let caps = build_capability_set(grants)?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(plugin_id);
         let outcome = self
             .inner
@@ -1375,7 +1350,7 @@ impl Session {
         module_name: &str,
         grants: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = build_capability_set(grants);
+        let caps = build_capability_set(grants)?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner
@@ -1639,9 +1614,34 @@ impl SessionQueryBuilder {
     }
 
     /// Explain the query plan without executing it.
+    ///
+    /// Every builder input reaches the Rust builder, as for `fetch_all`: the
+    /// params (planning folds `LIMIT $n` and hooks see them), the timeout and
+    /// the cancellation token (they bound planning). It used to drop them all.
     fn explain(&self, py: Python) -> PyResult<crate::types::PyExplainOutput> {
-        let session = self.session.borrow(py);
-        let builder = session.inner.query_with(&self.cypher);
+        let SessionQueryBuilder {
+            session,
+            cypher,
+            params,
+            timeout_secs,
+            max_memory,
+            cancellation_token,
+        } = self;
+        let session = session.borrow(py);
+        let mut builder = session.inner.query_with(cypher);
+        for (k, v) in params {
+            let val = convert::py_object_to_value(py, v)?;
+            builder = builder.param(k, val);
+        }
+        if let Some(t) = timeout_secs {
+            builder = builder.timeout(std::time::Duration::from_secs_f64(*t));
+        }
+        if let Some(m) = max_memory {
+            builder = builder.max_memory(*m);
+        }
+        if let Some(ct) = cancellation_token {
+            builder = builder.cancellation_token(ct.inner.clone());
+        }
         let output = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.explain()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1790,9 +1790,43 @@ impl SessionLocyBuilder {
     }
 
     /// Explain the Locy program without executing it.
+    ///
+    /// Compiles under the same inputs `run()` would: the params and the
+    /// config (compilation reads `neural_predicates_preview`), with the
+    /// individual setters on top of the config. It used to drop them, so
+    /// `explain()` could accept a program `run()` refuses.
     fn explain(&self, py: Python) -> PyResult<crate::types::PyLocyExplainOutput> {
-        let session = self.session.borrow(py);
-        let builder = session.inner.locy_with(&self.program);
+        let SessionLocyBuilder {
+            session,
+            program,
+            params,
+            timeout_secs,
+            max_iterations,
+            locy_config,
+            cancellation_token,
+            max_memory,
+        } = self;
+        let session = session.borrow(py);
+        let mut builder = session.inner.locy_with(program);
+        for (k, v) in params {
+            let val = convert::py_object_to_value(py, v)?;
+            builder = builder.param(k, val);
+        }
+        if let Some(config) = locy_config {
+            builder = builder.with_config(config.clone());
+        }
+        if let Some(t) = timeout_secs {
+            builder = builder.timeout(std::time::Duration::from_secs_f64(*t));
+        }
+        if let Some(n) = max_iterations {
+            builder = builder.max_iterations(*n);
+        }
+        if let Some(ct) = cancellation_token {
+            builder = builder.cancellation_token(ct.inner.clone());
+        }
+        if let Some(m) = max_memory {
+            builder = builder.max_memory(*m);
+        }
         let result = builder
             .explain()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;

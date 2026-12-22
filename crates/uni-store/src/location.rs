@@ -47,6 +47,28 @@ pub const IN_PROGRESS_MARKER: &str = "catalog/backup_in_progress";
 #[doc(hidden)]
 pub const FILE_BUCKET_ROOT_OPTION: &str = "uni_file_bucket_root";
 
+/// Storage options Lance reads that are not `object_store` configuration
+/// keys (`lance-io`'s `StorageOptions`, its GCS provider, its DynamoDB commit
+/// handler). A raw option is accepted when it is an `object_store` key of the
+/// URI's provider (aliases included) or one of these.
+pub const LANCE_STORAGE_KEYS: &[&str] = &[
+    "allow_http",
+    "block_size",
+    "download_retry_count",
+    "client_max_retries",
+    "client_retry_timeout",
+    "expires_at_millis",
+    "refresh_offset_millis",
+    "use_opendal",
+    "google_storage_token",
+    "dynamodb_endpoint",
+];
+
+/// Prefix passing a storage option to Lance alone, unchecked:
+/// `lance.<key>` reaches Lance as `<key>`. For a key a newer Lance reads that
+/// [`LANCE_STORAGE_KEYS`] does not list yet (an OpenDAL option, say).
+pub const LANCE_PASSTHROUGH_PREFIX: &str = "lance.";
+
 /// Directory, under the store root, holding tables in [`StoreLayout::Standard`].
 pub const TABLES_DIR: &str = "storage";
 
@@ -576,10 +598,29 @@ async fn resolve_options(
         }
     }
 
-    // Raw options layer.
+    // Raw options layer. Lance keeps only the keys it knows and drops the
+    // rest without a word, so a key neither client reads is refused here.
     for (k, v) in &spec.options {
         if k == FILE_BUCKET_ROOT_OPTION {
             continue;
+        }
+        if let Some(raw) = k.strip_prefix(LANCE_PASSTHROUGH_PREFIX) {
+            if raw.is_empty() {
+                bail!("Storage option '{k}' names no key after '{LANCE_PASSTHROUGH_PREFIX}'");
+            }
+            o.map.insert(raw.to_string(), v.clone());
+            continue;
+        }
+        let lance_key = LANCE_STORAGE_KEYS.contains(&k.to_ascii_lowercase().as_str());
+        if canonical_key(scheme, k).is_none() && !lance_key {
+            bail!(
+                "Unknown storage option '{k}' for {uri}: it is neither an object_store \
+                 option of this provider nor a Lance storage option ({lance}), so no \
+                 client would read it. Check the spelling; a key only a newer Lance reads \
+                 can be passed as '{LANCE_PASSTHROUGH_PREFIX}{k}'",
+                uri = spec.uri,
+                lance = LANCE_STORAGE_KEYS.join(", "),
+            );
         }
         o.set(k, v.clone());
     }
@@ -1002,6 +1043,13 @@ impl StoreLocation {
                          store."
                     );
                 }
+                if let Some(key) = spec.options.keys().next() {
+                    bail!(
+                        "Storage option '{key}' was given for the local path '{uri}', which \
+                         reads none. Storage options configure an object-store URI (or the \
+                         remote half of a hybrid store); remove them"
+                    );
+                }
                 let meta: Arc<dyn ObjectStore> = Arc::new(
                     LocalFileSystem::new_with_prefix(&dir)
                         .map_err(|e| anyhow!("Open local store at {}: {e}", dir.display()))?,
@@ -1023,6 +1071,12 @@ impl StoreLocation {
             } => {
                 if spec.cloud.is_some() {
                     bail!("A cloud storage configuration was given for the file URI '{uri}'");
+                }
+                if let Some(key) = spec.options.keys().find(|k| *k != FILE_BUCKET_ROOT_OPTION) {
+                    bail!(
+                        "Storage option '{key}' was given for the file URI '{uri}', which \
+                         reads none; remove it"
+                    );
                 }
                 let path = PathBuf::from(format!("/{prefix}"));
                 let (bucket_store, rel, bucket_root): (Arc<dyn ObjectStore>, String, bool) =
@@ -1300,6 +1354,64 @@ impl StoreLocation {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })
+    }
+
+    /// Whether a uni database is stored here. Writes nothing.
+    ///
+    /// True when the store holds anything a database writes: the layout
+    /// marker, a catalog, a WAL, tables (under `storage/` or, for a flat
+    /// store, `*.lance` at the root) or an old root `schema.json`. An empty
+    /// directory or prefix, or one holding unrelated files only, holds none.
+    /// This is what [`Uni::create`] and [`Uni::open_existing`] check, for a
+    /// local path and an object store alike.
+    ///
+    /// [`Uni::create`]: https://docs.rs/uni-db/latest/uni_db/struct.Uni.html#method.create
+    /// [`Uni::open_existing`]: https://docs.rs/uni-db/latest/uni_db/struct.Uni.html#method.open_existing
+    ///
+    /// # Errors
+    /// The store cannot be listed or read.
+    pub async fn holds_database(&self) -> Result<bool> {
+        if get_optional(&self.meta, LAYOUT_MARKER_PATH)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let top = match self.meta.list_with_delimiter(None).await {
+            Ok(top) => top,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(anyhow!("List the store at {}: {e}", self.root_uri)),
+        };
+        let dirs: Vec<String> = top
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.filename().map(str::to_string))
+            .collect();
+        if dirs
+            .iter()
+            .any(|d| d == TABLES_DIR || d.ends_with(".lance"))
+        {
+            return Ok(true);
+        }
+        for dir in ["catalog", "wal"] {
+            if !dirs.iter().any(|d| d == dir) {
+                continue;
+            }
+            let listed = self
+                .meta
+                .list_with_delimiter(Some(&ObjPath::from(dir)))
+                .await
+                .map_err(|e| anyhow!("List {dir}/ at {}: {e}", self.root_uri))?;
+            if !listed.objects.is_empty() || !listed.common_prefixes.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(top.objects.iter().any(|o| {
+            matches!(
+                o.location.filename(),
+                Some("schema.json" | "id_allocator.json")
+            )
+        }))
     }
 
     /// Inspects the store to decide its layout. Writes nothing.
@@ -1886,6 +1998,64 @@ mod tests {
         let loc = resolve(&s, &quiet_env()).await;
         let lance = loc.lance_storage_options().unwrap();
         assert_eq!(lance.get("use_opendal").map(String::as_str), Some("false"));
+    }
+
+    // ---- L2b: an option neither client reads is refused ------------------
+
+    /// Lance's own option reader keeps only the keys it knows
+    /// (`StorageOptions::as_s3_options` "ignoring unknown keys"), so a
+    /// misspelled key reached no client and was dropped without a word.
+    #[tokio::test]
+    async fn an_option_no_client_reads_is_refused() {
+        for (uri, key) in [
+            ("s3://b", "aws_regoin"),
+            ("gs://b", "google_service_acount"),
+            ("az://c", "azure_storage_acount_name"),
+            ("s3://b", "use_opendall"),
+        ] {
+            let mut s = spec(uri);
+            s.options = BTreeMap::from([(key.into(), "x".into())]);
+            let err = StoreLocation::resolve(&s, &quiet_env(), &net())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{uri}: `{key}` must be refused"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains(key), "{uri}: {msg}");
+            assert!(msg.contains("lance."), "{uri}: names the escape: {msg}");
+        }
+    }
+
+    /// Keys Lance reads that are not `object_store` keys stay accepted, and a
+    /// `lance.`-prefixed key goes to Lance alone, unprefixed and unchecked.
+    #[tokio::test]
+    async fn lance_keys_and_the_lance_prefix_are_accepted() {
+        let mut s = spec("s3://b");
+        s.options = BTreeMap::from([
+            ("client_max_retries".into(), "3".into()),
+            ("download_retry_count".into(), "2".into()),
+            ("lance.some_future_key".into(), "v".into()),
+        ]);
+        let loc = resolve(&s, &quiet_env()).await;
+        let lance = loc.lance_storage_options().unwrap();
+        assert_eq!(
+            lance.get("client_max_retries").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(lance.get("some_future_key").map(String::as_str), Some("v"));
+        assert!(!lance.contains_key("lance.some_future_key"));
+    }
+
+    /// A local store reads no storage option: one given is refused, not
+    /// dropped.
+    #[tokio::test]
+    async fn a_local_store_refuses_storage_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(&dir.path().display().to_string());
+        s.options = BTreeMap::from([("aws_region".into(), "eu-west-1".into())]);
+        let err = StoreLocation::resolve(&s, &quiet_env(), &net())
+            .await
+            .expect_err("a local store takes no storage options");
+        assert!(format!("{err:#}").contains("aws_region"), "{err:#}");
     }
 
     // ---- L3: one map for both clients -----------------------------------

@@ -219,15 +219,17 @@ pub enum DeploymentMode {
     Server,
 }
 
-/// HTTP server configuration.
+/// HTTP server configuration. **Deprecated, read by nothing.**
 ///
-/// Controls CORS, authentication, and other HTTP-related security settings.
-///
-/// # Security
-///
-/// **CWE-942 (Overly Permissive CORS)**, **CWE-306 (Missing Authentication)**:
-/// Production deployments should configure explicit `allowed_origins` and
-/// enable API key authentication.
+/// uni-db is embedded and runs no HTTP server: no code reads this type, so
+/// setting `api_key` or `allowed_origins` enforces nothing. An application
+/// relying on it got no authentication from uni-db (CWE-306). The type is
+/// kept so existing code still builds, and is removed in 7.0.0; enforce CORS
+/// and authentication in the server that embeds uni-db.
+#[deprecated(
+    since = "6.0.0",
+    note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 7.0.0. Enforce authentication in the server that embeds uni-db"
+)]
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     /// Allowed CORS origins.
@@ -240,6 +242,10 @@ pub struct ServerConfig {
     ///
     /// **CWE-942**: Using `["*"]` allows any website to make requests to
     /// your server, potentially exposing sensitive data.
+    #[deprecated(
+        since = "6.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 7.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub allowed_origins: Vec<String>,
 
     /// Optional API key for request authentication.
@@ -251,14 +257,23 @@ pub struct ServerConfig {
     ///
     /// **CWE-306**: Without authentication, any client can execute queries.
     /// Enable this for any deployment accessible beyond localhost.
+    #[deprecated(
+        since = "6.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 7.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub api_key: Option<String>,
 
     /// Whether to require API key for metrics endpoint.
     ///
     /// Default: false (metrics are public for observability tooling)
+    #[deprecated(
+        since = "6.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 7.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub require_auth_for_metrics: bool,
 }
 
+#[expect(deprecated, reason = "the deprecated type keeps its impls until 7.0.0")]
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -270,6 +285,7 @@ impl Default for ServerConfig {
     }
 }
 
+#[expect(deprecated, reason = "the deprecated type keeps its impls until 7.0.0")]
 impl ServerConfig {
     /// Create a permissive config for local development only.
     ///

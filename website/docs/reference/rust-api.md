@@ -74,10 +74,12 @@ The top-level database handle. Created via builder methods.
 // Open or create at path
 let db = Uni::open("./my-graph").build().await?;
 
-// Open existing only (fails if missing)
+// Open existing only: fails with NotFound when no database is stored there
+// (a missing or empty directory, or an empty object-store prefix)
 let db = Uni::open_existing("./my-graph").build().await?;
 
-// Create new (fails if already exists)
+// Create new: fails when a database is already stored there (an empty
+// directory or prefix is fine)
 let db = Uni::create("./new-graph").build().await?;
 
 // In-memory / temporary database
@@ -155,7 +157,7 @@ All `async`. Forks are created and opened through `Session::fork`.
 | `list_edge_types()` | `Result<Vec<String>>` | List all edge type names. |
 | `get_label_info(name)` | `Result<Option<LabelInfo>>` | Detailed label info (properties, indexes, constraints, count). |
 | `get_edge_type_info(name)` | `Result<Option<EdgeTypeInfo>>` | Detailed edge type info. |
-| `load_schema(path)` | `Result<()>` | Load schema from a JSON file. |
+| `load_schema(path)` | `Result<()>` | Declare the schema in a JSON file (the form of `catalog/schema.json`). Decoded strictly: a key the format lacks is refused, naming its path. |
 | `save_schema(path)` | `Result<()>` | Save current schema to a JSON file. |
 
 ---
@@ -178,7 +180,7 @@ let db = Uni::open("./my-graph")
 
 | Method | Description |
 |--------|-------------|
-| `schema_file(path)` | Load schema from JSON file on initialization. |
+| `schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens, as `load_schema` does. The file is decoded strictly: a key the format lacks fails `build()`, as do an unreadable file, a refused declaration, and a `read_only()` handle. |
 | `config(config)` | Set `UniConfig` options (includes `strict_schema`, timeouts, cache, etc.). |
 | `read_only()` | Open in read-only mode (no writer created). |
 | `set_aside_stale_wal()` | Hybrid mode: when the local WAL belongs to an earlier writer of the store (`UniError::StaleWal`), move it to `wal_set_aside/` and open. |
@@ -186,7 +188,7 @@ let db = Uni::open("./my-graph")
 | `xervo_catalog(catalog)` | Set Uni-Xervo model catalog. |
 | `xervo_runtime(runtime)` | Set pre-built Xervo `ModelRuntime` directly (for testing or advanced use). |
 | `cloud_storage(config)` | Typed object-store configuration (endpoint, credentials, region) for a remote-only or hybrid store. |
-| `storage_option(key, value)` / `storage_options(map)` | Raw `object_store` options passed to both storage clients; highest precedence. |
+| `storage_option(key, value)` / `storage_options(map)` | Raw storage options for an object-store URI, passed to both storage clients; highest precedence. A key must be an `object_store` option of the URI's provider (aliases included) or a Lance storage option (`allow_http`, `block_size`, `download_retry_count`, `client_max_retries`, `client_retry_timeout`, `expires_at_millis`, `refresh_offset_millis`, `use_opendal`, `google_storage_token`, `dynamodb_endpoint`); any other key is refused, since neither client would read it. `lance.<key>` passes `<key>` to Lance alone, unchecked. A local path takes no storage options. |
 | `hybrid(remote_url)` | Hybrid mode: data at `remote_url`, WAL and ID allocator in the opened directory. |
 | `remote_storage(url, config)` | Deprecated: `hybrid(url).cloud_storage(config)`. |
 | `skip_invalid_locy_rules(bool)` | Skip persisted Locy rules that no longer compile instead of failing the open. |
@@ -1459,8 +1461,8 @@ let session = template.create();
 | `param(key, value)` | `Self` | Bind a parameter for all sessions. |
 | `rules(program)` | `Result<Self>` | Pre-compile Locy rules (eager compilation). |
 | `hook(name, hook)` | `Self` | Attach a named session hook (a `SessionHook`; see [Session Hooks](#session-hooks)). |
-| `query_timeout(duration)` | `Self` | Default query timeout. |
-| `transaction_timeout(duration)` | `Self` | Default transaction timeout. |
+| `query_timeout(duration)` | `Self` | Default query timeout of the sessions it creates, in place of `UniConfig::query_timeout`: applies to `query`, `run`, `query_with`, `locy` / `locy_with` (as the Locy timeout when none is set), statements in their transactions, prepared queries and profiles. An explicit `.timeout(..)` on a builder wins. |
+| `transaction_timeout(duration)` | `Self` | Default timeout of the transactions its sessions open, through `tx()`, `tx_with()` (unless `.timeout(..)` is given) and `scratch()`. |
 | `build()` | `Result<SessionTemplate>` | Build the template. |
 
 **`SessionTemplate` methods:**

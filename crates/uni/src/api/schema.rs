@@ -503,7 +503,20 @@ fn build_draft(
             SchemaChange::AddLabel { name, description } => {
                 match draft.add_label_with_desc(name, description.clone()) {
                     Ok(_) => {}
-                    Err(e) if e.to_string().contains("already exists") => {}
+                    // A re-declaration: a description it gives replaces the
+                    // stored one (it used to be dropped); none keeps it.
+                    Err(e) if e.to_string().contains("already exists") => {
+                        let stored = draft
+                            .schema()
+                            .labels
+                            .get(name)
+                            .and_then(|m| m.description.clone());
+                        if description.is_some() && *description != stored {
+                            draft
+                                .set_label_description(name, description.clone())
+                                .map_err(schema_err)?;
+                        }
+                    }
                     Err(e) => return Err(schema_err(e)),
                 }
             }
@@ -557,7 +570,7 @@ fn build_draft(
                     // cannot satisfy it, as decided before the draft.
                     None => decided.unwrap_or(*nullable),
                 };
-                draft
+                let added = draft
                     .declare_property(
                         label_or_type,
                         name,
@@ -566,6 +579,21 @@ fn build_draft(
                         description.clone(),
                     )
                     .map_err(schema_err)?;
+                // An identical re-declaration with a new description updates
+                // it, as for labels and edge types.
+                if !added && description.is_some() {
+                    let stored = draft
+                        .schema()
+                        .properties
+                        .get(label_or_type)
+                        .and_then(|props| props.get(name))
+                        .and_then(|meta| meta.description.clone());
+                    if *description != stored {
+                        draft
+                            .set_property_description(label_or_type, name, description.clone())
+                            .map_err(schema_err)?;
+                    }
+                }
             }
             SchemaChange::AddIndex(idx) => {
                 // The Python config paths build an `IndexDefinition` with no
@@ -660,6 +688,17 @@ fn build_draft(
                                 ),
                             }
                             .into());
+                        }
+                        // A description the re-declaration gives replaces the
+                        // stored one, as for labels.
+                        let stored = draft
+                            .schema()
+                            .get_edge_type_case_insensitive(name)
+                            .and_then(|m| m.description.clone());
+                        if description.is_some() && *description != stored {
+                            draft
+                                .set_edge_type_description(name, description.clone())
+                                .map_err(schema_err)?;
                         }
                     }
                     Err(e) => return Err(schema_err(e)),
@@ -1490,23 +1529,70 @@ fn edge_index_descriptor(
     }
 }
 
+/// Reads a user-written schema file, refusing keys the schema format lacks.
+///
+/// The persisted catalog is decoded leniently, so an older binary can read a
+/// newer catalog; a hand-written file is not a catalog, and a misspelled key
+/// there (`"nulable"`) would otherwise be dropped. Every key serde skips is
+/// collected and the file refused, naming each by its path.
+///
+/// # Errors
+///
+/// [`UniError::InvalidArgument`] (arg `schema_file`) when the file cannot be
+/// read, is not a schema, or holds a key the format does not have.
+pub(crate) async fn read_schema_file(path: &Path) -> Result<uni_common::core::schema::Schema> {
+    let invalid = |message: String| UniError::InvalidArgument {
+        arg: "schema_file".to_string(),
+        message,
+    };
+    let content = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| invalid(format!("cannot read {}: {e}", path.display())))?;
+    let mut ignored: Vec<String> = Vec::new();
+    let mut de = serde_json::Deserializer::from_str(&content);
+    let schema: uni_common::core::schema::Schema =
+        serde_ignored::deserialize(&mut de, |p| ignored.push(p.to_string()))
+            .map_err(|e| invalid(format!("{} is not a schema: {e}", path.display())))?;
+    de.end()
+        .map_err(|e| invalid(format!("{} is not a schema: {e}", path.display())))?;
+    if !ignored.is_empty() {
+        return Err(invalid(format!(
+            "{} holds key(s) the schema format does not have: {}; \
+             correct or remove them (the file has the form of catalog/schema.json)",
+            path.display(),
+            ignored.join(", ")
+        )));
+    }
+    Ok(schema)
+}
+
 impl Uni {
     pub fn schema(&self) -> SchemaBuilder<'_> {
         SchemaBuilder::new(self)
     }
 
+    /// Declares the schema in the JSON file at `path`.
+    ///
+    /// The file has the catalog's own form (`catalog/schema.json`). Labels,
+    /// edge types, properties and indexes it adds are declared through the
+    /// same draft-and-publish path as [`SchemaBuilder::apply`]; properties it
+    /// adds to populated entities must fit the values they hold.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read; it is not a schema (decoded strictly: a key
+    /// the schema format does not have is refused with its path, where the
+    /// catalog's own reader would drop it); or a declaration is refused.
     pub async fn load_schema(&self, path: impl AsRef<Path>) -> Result<()> {
-        // We can't easily "replace" the SchemaManager's schema in-place if it's already Arc-ed around.
-        // But SchemaManager has internal RwLock<Schema>.
-        // Let's check if we can add a method to SchemaManager to reload.
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(UniError::Io)?;
-        let schema: uni_common::core::schema::Schema =
-            serde_json::from_str(&content).map_err(|e| UniError::Schema {
-                message: e.to_string(),
-            })?;
+        let schema = read_schema_file(path.as_ref()).await?;
+        self.apply_loaded_schema(schema).await
+    }
 
+    /// Declares `schema`, as read by [`read_schema_file`].
+    pub(crate) async fn apply_loaded_schema(
+        &self,
+        schema: uni_common::core::schema::Schema,
+    ) -> Result<()> {
         // Labels the loaded schema adds may already hold schemaless vertices,
         // flushed into the main table only; they are backfilled into the new
         // labels' tables as `SchemaBuilder::apply` does (#304).

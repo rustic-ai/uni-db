@@ -92,8 +92,8 @@ The main synchronous entry point. Exposed as `uni_db.Uni` in Python.
 | Method | Description |
 |--------|-------------|
 | `Uni.open(path)` | Open or create a database at the given path |
-| `Uni.create(path)` | Create a new database (fails if it already exists) |
-| `Uni.open_existing(path)` | Open an existing database (fails if it does not exist) |
+| `Uni.create(path)` | Create a new database (fails if a database is already stored there; an empty directory or prefix is fine) |
+| `Uni.open_existing(path)` | Open an existing database (fails with `UniNotFoundError` when none is stored there: a missing or empty directory, or an empty object-store prefix) |
 | `Uni.temporary()` | Create an ephemeral database in a scratch directory that is removed on shutdown |
 | `Uni.in_memory()` | Alias for `temporary()` |
 | `Uni.builder()` | Return a `UniBuilder` for advanced configuration |
@@ -163,8 +163,8 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 | Method | Description |
 |--------|-------------|
 | `UniBuilder.open(path)` | Open or create |
-| `UniBuilder.create(path)` | Create new (fail if exists) |
-| `UniBuilder.open_existing(path)` | Open existing (fail if missing) |
+| `UniBuilder.create(path)` | Create new (fails if a database is stored there) |
+| `UniBuilder.open_existing(path)` | Open existing (fails if no database is stored there) |
 | `UniBuilder.temporary()` | Ephemeral, in a scratch directory removed on shutdown |
 | `UniBuilder.in_memory()` | Alias for `temporary()` |
 
@@ -174,12 +174,12 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 |--------|-------------|
 | `.cache_size(bytes)` | Maximum cache size in bytes |
 | `.parallelism(n)` | Number of worker threads |
-| `.schema_file(path)` | Load schema from JSON on init |
+| `.schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens; decoded strictly, so a misspelled key fails `build()`. Refused on a read-only handle |
 | `.xervo_catalog_from_file(path)` | Configure Xervo models from a JSON file |
 | `.xervo_catalog_from_str(json)` | Configure Xervo models from a JSON string |
 | `.xervo_runtime(runtime)` | Reuse an existing `ModelRuntime` instead of building one ([sharing models](#sharing-models-across-databases)) |
 | `.cloud_config(config_dict)` | Cloud storage credentials (`s3`, `gcs`, `azure`). Applies to remote-only and hybrid stores; unset fields fall back to the environment |
-| `.storage_options(dict)` | Raw `object_store` options (`aws_endpoint`, `azure_storage_use_emulator`, …) for both storage clients; override `cloud_config` and the environment |
+| `.storage_options(dict)` | Raw storage options (`aws_endpoint`, `azure_storage_use_emulator`, …) for both storage clients of an object-store URI; override `cloud_config` and the environment. A key that is neither an `object_store` option of the provider nor a Lance storage option is refused; `lance.<key>` passes `<key>` to Lance unchecked |
 | `.config(config_dict)` | Database options (`query_timeout`, `max_query_memory`, `lance_metadata_cache_bytes`, `lance_index_cache_bytes`, etc.) |
 | `.batch_size(n)` | Rows per page a query cursor hands back (default 1024) |
 | `.wal_enabled(bool)` | Enable/disable write-ahead log (default `True`) |
@@ -322,6 +322,10 @@ Transaction execute and Locy builders both accept `.params({...})`.
 `db.load_python_plugin(module_src, module_name, grants=None)` registers for every
 session of that database. `session.load_python_plugin(...)` retains its
 session-local scope. Async database and session methods are awaitable.
+`grants` is a list of capability names (`ScalarFn`, `Procedure`, `Network`, …;
+default `ScalarFn`, `AggregateFn`, `Procedure`). Every loader (Python, WASM,
+Extism, Rhai, `finalize_plugin`) raises `ValueError` naming a grant that is not
+a grantable capability; such a name used to be dropped.
 
 `db.plugins()` returns `[(plugin_id, generation, state)]` for every plugin loaded
 on the database (state lowercase, e.g. `"active"`), and

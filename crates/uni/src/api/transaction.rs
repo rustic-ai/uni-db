@@ -24,7 +24,7 @@ use crate::api::session::Session;
 use crate::api::triggers::{MutationEvents, TriggerRouter, tx_id_to_u64};
 use crate::shutdown::ShutdownHandle;
 use uni_common::{Result, UniError};
-use uni_locy::DerivedFactSet;
+use uni_locy::{DerivedFactSet, LocyConfig};
 use uni_plugin::traits::trigger::TriggerContext;
 
 use crate::api::locy_result::LocyResult;
@@ -148,6 +148,9 @@ pub struct Transaction {
     started_at_version: u64,
     /// Optional deadline for the transaction.
     deadline: Option<Instant>,
+    /// The session's default query timeout (a session template's), applied
+    /// to every statement here that sets none of its own.
+    pub(crate) query_timeout: Option<Duration>,
     /// Child cancellation token derived from the session's parent token.
     cancellation_token: CancellationToken,
     /// Hooks inherited from the session.
@@ -298,7 +301,10 @@ impl Transaction {
         fut: impl std::future::Future<Output = Result<T>> + Send + 'a,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>> {
         Box::pin(with_optional_timeout(
-            Some(self.db.config.query_timeout),
+            Some(
+                self.statement_overrides(None, None)
+                    .timeout_or(&self.db.config),
+            ),
             fut,
         ))
     }
@@ -416,7 +422,12 @@ impl Transaction {
         // Clone session's rule registry for transaction-scoped modifications
         let session_registry = session.rule_registry().read().unwrap().clone();
 
-        let deadline = timeout.map(|d| Instant::now() + d);
+        // The session's default transaction timeout (a template's) applies
+        // when the builder gave none: `tx()`, `tx_with()` and `scratch()`
+        // alike. It used to be read by `tx_with()` only.
+        let deadline = timeout
+            .or(session.transaction_timeout)
+            .map(|d| Instant::now() + d);
         // Child token from session — cancelled when session.cancel() fires
         let cancellation_token = session.cancellation_token().child_token();
 
@@ -436,6 +447,7 @@ impl Transaction {
             start_time: Instant::now(),
             started_at_version,
             deadline,
+            query_timeout: session.query_timeout,
             cancellation_token,
             hooks: session.hooks.values().cloned().collect(),
             principal: session.principal.clone(),
@@ -517,7 +529,7 @@ impl Transaction {
             Some(self.id_reservoir.clone()),
             self.read_snapshot(),
             self.cancel_scope(None),
-            QueryOverrides::default(),
+            self.statement_overrides(None, None),
         );
         self.with_principal_scope(fut).await
     }
@@ -848,6 +860,7 @@ impl Transaction {
                 &self.tx_l0,
                 derived,
                 version_gap,
+                self.statement_overrides(None, None).apply(&self.db.config),
                 self.cancel_scope(None),
             )
             .await,
@@ -865,6 +878,7 @@ impl Transaction {
         tx_l0: &Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         derived: DerivedFactSet,
         version_gap: u64,
+        config: uni_common::UniConfig,
         cancel: crate::api::impl_query::CancelScope,
     ) -> Result<ApplyResult> {
         let mut facts_applied = 0;
@@ -876,7 +890,7 @@ impl Transaction {
                 query,
                 "<locy-apply>",
                 derived.mutation_params.clone(),
-                db.config.clone(),
+                config.clone(),
                 tx_l0.clone(),
                 cancel.clone(),
             )
@@ -1203,7 +1217,12 @@ impl Transaction {
             // A transaction's state cannot be held past the call.
             handle: None,
         };
-        self.with_locy_scope(engine.evaluate(program)).await
+        let config = LocyConfig {
+            timeout: self.query_timeout,
+            ..LocyConfig::default()
+        };
+        self.with_locy_scope(engine.evaluate_with_config(program, &config))
+            .await
     }
 
     /// Evaluate a Locy program with parameters using a builder.
@@ -1241,6 +1260,7 @@ impl Transaction {
             binding,
             guards,
             self.cancel_scope(None),
+            self.query_timeout,
         )
         .await
     }
@@ -1266,6 +1286,7 @@ impl Transaction {
             binding,
             self.cancel_scope(None),
             self.principal.clone(),
+            self.query_timeout,
         )
     }
 
@@ -1926,6 +1947,17 @@ impl Transaction {
             ))
     }
 
+    /// The limits a statement in this transaction runs under: the caller's
+    /// explicit `timeout` / `max_memory`, else the session's default query
+    /// timeout, else the database's. Every statement path reads it here.
+    pub(crate) fn statement_overrides(
+        &self,
+        timeout: Option<Duration>,
+        max_memory: Option<usize>,
+    ) -> QueryOverrides {
+        QueryOverrides::new(timeout.or(self.query_timeout), max_memory)
+    }
+
     /// Run a parameterized mutation against this transaction's private L0 and
     /// report the affected-row counters derived from the before/after L0 diff.
     ///
@@ -2123,7 +2155,7 @@ impl<'a> ExecuteBuilder<'a> {
     }
 
     fn overrides(&self) -> QueryOverrides {
-        QueryOverrides::new(self.timeout, self.max_memory)
+        self.tx.statement_overrides(self.timeout, self.max_memory)
     }
 
     /// Execute the mutation and return affected row count with detailed stats.
@@ -2248,7 +2280,7 @@ impl<'a> TxQueryBuilder<'a> {
     }
 
     fn overrides(&self) -> QueryOverrides {
-        QueryOverrides::new(self.timeout, self.max_memory)
+        self.tx.statement_overrides(self.timeout, self.max_memory)
     }
 
     /// Execute as a query and return rows.
@@ -2296,7 +2328,7 @@ impl<'a> TxQueryBuilder<'a> {
         self.tx.check_completed()?;
         self.tx.run_exec_guards(&self.cypher, &self.params).await?;
         let cancel = self.tx.cancel_scope(self.cancellation_token);
-        let overrides = QueryOverrides::new(self.timeout, self.max_memory);
+        let overrides = self.tx.statement_overrides(self.timeout, self.max_memory);
         let fut = self.tx.db.execute_internal_with_tx_l0(
             &self.cypher,
             self.params,
@@ -2388,14 +2420,21 @@ impl<'a> ApplyBuilder<'a> {
     /// Apply regardless of how many commits happened since the DERIVE was
     /// evaluated. The derivation may be based on data that has since
     /// changed; a gap > 0 is logged at info level.
+    ///
+    /// `require_fresh`, `allow_stale` and `max_version_gap` set one staleness
+    /// policy: the last one called applies. (`max_version_gap` after
+    /// `allow_stale` used to be ignored.)
     pub fn allow_stale(mut self) -> Self {
         self.allow_stale = true;
+        self.max_version_gap = None;
         self
     }
 
     /// Allow up to `n` versions of gap between evaluation and apply.
-    /// Returns `StaleDerivedFacts` if the gap exceeds `n`.
+    /// Returns `StaleDerivedFacts` if the gap exceeds `n`. Replaces an
+    /// earlier `allow_stale` or `require_fresh`.
     pub fn max_version_gap(mut self, n: u64) -> Self {
+        self.allow_stale = false;
         self.max_version_gap = Some(n);
         self
     }
