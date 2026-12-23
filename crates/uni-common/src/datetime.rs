@@ -10,7 +10,7 @@
 //! so the lowest crate is a natural home.
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeDelta, Utc};
 
 /// Parse a datetime string to UTC.
 ///
@@ -59,6 +59,70 @@ pub fn parse_datetime_utc(s: &str) -> Result<DateTime<Utc>> {
         .map_err(|_| anyhow!("Invalid datetime format: {}", s))
 }
 
+/// The earliest instant a `DATETIME` or `TIMESTAMP` property holds: 64-bit
+/// nanoseconds since 1970.
+pub const MIN_DATETIME: &str = "1677-09-21T00:12:43.145224192Z";
+
+/// The latest instant a `DATETIME` or `TIMESTAMP` property holds.
+pub const MAX_DATETIME: &str = "2262-04-11T23:47:16.854775807Z";
+
+/// Whether `s` spells a date and time outside [`MIN_DATETIME`] to
+/// [`MAX_DATETIME`].
+///
+/// A temporal constructor carries such a value as text, so this reads every
+/// form one renders: with or without an offset (whose seconds may be given),
+/// seconds, a fraction, a `[zone]` suffix, and a year of more than four digits.
+/// Text that is no date and time is not out of range.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::datetime::is_out_of_range;
+///
+/// assert!(is_out_of_range("1600-01-01T00:00Z"));
+/// assert!(is_out_of_range("2300-01-01T00:00+01:00[Europe/Oslo]"));
+/// assert!(!is_out_of_range("2000-01-01T00:00Z"));
+/// assert!(!is_out_of_range("hello"));
+/// ```
+#[must_use]
+pub fn is_out_of_range(s: &str) -> bool {
+    parse_any_instant(s).is_some_and(|utc| utc.and_utc().timestamp_nanos_opt().is_none())
+}
+
+/// The instant `s` spells, in UTC; without an offset, `s` is taken as UTC.
+fn parse_any_instant(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim();
+    let s = match s.rfind('[') {
+        Some(at) if s.ends_with(']') => &s[..at],
+        _ => s,
+    };
+    // Past the sign of a wide year and the dashes of the date.
+    let time_at = s.find(['T', ' '])? + 1;
+    let (base, offset) = match s[time_at..].find(['Z', '+', '-']) {
+        Some(at) => s.split_at(time_at + at),
+        None => (s, "Z"),
+    };
+    let offset = match offset {
+        "Z" => TimeDelta::zero(),
+        _ => {
+            let mut seconds = 0;
+            for (digits, unit) in offset[1..].split(':').zip([3_600, 60, 1]) {
+                seconds += i64::from(digits.parse::<u8>().ok()?) * unit;
+            }
+            TimeDelta::seconds(if offset.starts_with('-') {
+                -seconds
+            } else {
+                seconds
+            })
+        }
+    };
+    let base = base.trim_end().replacen(' ', "T", 1);
+    let local = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(&base, format).ok())?;
+    local.checked_sub_signed(offset)
+}
+
 /// Scales a duration by `factor`, as `duration * n` and `duration / n` do.
 ///
 /// Months and days scale separately; the fraction of a month cascades into
@@ -97,4 +161,35 @@ pub fn scale_duration(months: i64, days: i64, nanos: i64, factor: f64) -> (i64, 
         + frac_days * NANOS_PER_DAY;
 
     (whole_months, whole_days, nanos_f.trunc() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_range_ends_where_nanoseconds_do() {
+        for (text, out) in [
+            (MIN_DATETIME, false),
+            (MAX_DATETIME, false),
+            ("1677-09-21T00:12:43.145224191Z", true),
+            ("2262-04-11T23:47:16.854775808Z", true),
+            // The offset decides: the same wall clock, in and out.
+            ("2262-04-12T00:47:16+01:00", false),
+            ("2262-04-12T00:47:16", true),
+            ("1677-09-21T00:12:44+01:00", true),
+            ("1600-01-01T00:00", true),
+            ("1600-01-01 00:00:00", true),
+            ("1600-01-01T00:00:00.5+01:12:12[Europe/Stockholm]", true),
+            ("+12000-01-01T00:00Z", true),
+            ("-0001-01-01T00:00Z", true),
+            ("2000-01-01T00:00-05:00", false),
+            ("1600-01-01", false),
+            ("T", false),
+            ("a b+é", false),
+            ("", false),
+        ] {
+            assert_eq!(is_out_of_range(text), out, "{text}");
+        }
+    }
 }

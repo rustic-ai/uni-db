@@ -227,7 +227,7 @@ Uni supports a rich set of data types for properties:
 | `Float32` | 4 bytes | IEEE 754 single precision | `3.14159` |
 | `Float64` | 8 bytes | IEEE 754 double precision | `3.141592653589793` |
 | `Bool` | 1 byte | true / false | `true` |
-| `Timestamp` | 8 bytes | Nanosecond precision UTC | `"2024-01-15T10:30:00Z"` |
+| `Timestamp` | 8 bytes | Nanosecond precision UTC, 1677-09-21 to 2262-04-11 | `"2024-01-15T10:30:00Z"` |
 
 ### Temporal Types
 
@@ -237,6 +237,15 @@ Uni supports a rich set of data types for properties:
 | `Time` | Time of day | `10:30:00` |
 | `DateTime` | Date + time with timezone | `2024-01-15T10:30:00Z` |
 | `Duration` | Time duration | `P1Y2M3DT4H5M6S` |
+
+A `DateTime` or `Timestamp` property holds nanoseconds since 1970 in 64 bits,
+so it ranges from `1677-09-21T00:12:43.145224192Z` to
+`2262-04-11T23:47:16.854775807Z`. The instant counts, not the local time. A
+value outside is refused when it is written, on every route, with a type error
+that names the property, the value and the range. A `Date` has no such limit:
+years 1 to 9999 and beyond are fine. For an older or later point in time,
+declare a `Date` or a [`Btic`](../guides/temporal-intervals.md) property. See
+[Datetimes outside the supported range](../guides/cypher-querying.md#datetimes-outside-the-supported-range).
 
 ### Complex Types
 

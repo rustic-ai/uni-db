@@ -58,6 +58,28 @@ pub fn coerce(property: &str, declared: &DataType, value: Value) -> anyhow::Resu
     rule(property, declared, value)
 }
 
+/// [`coerce`], with the refusal as a [`uni_common::UniError::Type`] for a write
+/// no statement classifies the errors of.
+///
+/// # Errors
+///
+/// `UniError::Type` when `declared` cannot hold `value`.
+pub fn coerce_typed(property: &str, declared: &DataType, value: Value) -> anyhow::Result<Value> {
+    coerce(property, declared, value).map_err(|e| {
+        if matches!(
+            e.downcast_ref::<uni_common::UniError>(),
+            Some(uni_common::UniError::Type { .. })
+        ) {
+            return e;
+        }
+        uni_common::UniError::Type {
+            expected: format!("{e:#}"),
+            actual: String::new(),
+        }
+        .into()
+    })
+}
+
 /// Whether `value` may become `property`'s value once declared as `declared`.
 #[must_use]
 pub fn check_value(property: &str, declared: &DataType, value: &Value) -> bool {
@@ -65,10 +87,13 @@ pub fn check_value(property: &str, declared: &DataType, value: &Value) -> bool {
 }
 
 /// The fallback rule: what [`DataType::accepts`] admits and the declared
-/// dimensions allow, unchanged.
+/// dimensions and the range of a timestamp allow, unchanged.
 fn storable_as_is(property: &str, declared: &DataType, value: Value) -> anyhow::Result<Value> {
     if let Err(e) = declared.check_vector_dims(&value) {
         anyhow::bail!("TypeError: property '{property}' is declared {declared:?} but {e}");
+    }
+    if let Err(e) = declared.check_datetime_range(&value) {
+        return Err(e.for_property(property, declared).into());
     }
     if declared.accepts(&value) {
         Ok(value)

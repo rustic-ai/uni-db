@@ -505,6 +505,48 @@ pub(crate) fn constraint_violation(message: String) -> anyhow::Error {
     anyhow::Error::new(uni_common::UniError::Constraint { message })
 }
 
+/// The part of `Writer::null_replayed_unstorable_values` for one row: nulls the
+/// values of `props` that `owner` declares a type for that cannot store them.
+fn null_unstorable(
+    schema: &uni_common::core::schema::Schema,
+    owner: &str,
+    props: &mut Properties,
+    kind: &'static str,
+    id: u64,
+) {
+    for (name, meta) in schema.properties.get(owner).into_iter().flatten() {
+        let Some(value) = props.get_mut(name) else {
+            continue;
+        };
+        let reason = if let Err(e) = meta.r#type.check_vector_dims(value) {
+            metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => kind).increment(1);
+            e.to_string()
+        } else if let Err(e) = meta.r#type.check_datetime_range(value) {
+            metrics::counter!("uni_wal_replay_datetimes_nulled_total", "kind" => kind).increment(1);
+            e.to_string()
+        } else if meta.r#type.accepts(value) {
+            continue;
+        } else {
+            match crate::storage::declared_values::coerce(name, &meta.r#type, value.clone()) {
+                Ok(declared) => {
+                    *value = declared;
+                    continue;
+                }
+                Err(e) => {
+                    metrics::counter!("uni_wal_replay_values_nulled_total", "kind" => kind)
+                        .increment(1);
+                    e.to_string()
+                }
+            }
+        };
+        log::warn!(
+            "WAL replay: {kind} {id}: storing NULL for '{owner}.{name}', which an earlier \
+             release committed with a value its declared type cannot hold: {reason}"
+        );
+        *value = Value::Null;
+    }
+}
+
 /// A value written to a property declared `expected`, in its declared form.
 ///
 /// The declared form is the map a flushed CRDT column reads back as: the
@@ -1589,7 +1631,19 @@ impl Writer {
     fn restore_replayed_buffer(&self) {
         let l0 = self.l0_manager.get_current();
         let mut l0_guard = l0.write();
-        // Rebuild the UNIQUE constraint index over the recovered rows
+        // Null out values recovered from a WAL written before a write of them
+        // was refused: vectors of the wrong dimensions (issue #137), dates and
+        // times out of range. A flush refuses them, so without this pass a
+        // single such value would make every flush of its label fail forever,
+        // leaving the database unopenable (the ghost-commit hazard documented
+        // on `commit_transaction_l0`). Nulling keeps the outcome a flush had
+        // for them before, with a loud signal.
+        self.null_replayed_unstorable_values(&mut l0_guard);
+        // A WAL written before the write path stored CRDTs in their declared
+        // form holds Cypher-written CRDTs as JSON text.
+        self.canonicalize_replayed_crdts(&mut l0_guard);
+        // Rebuild the UNIQUE constraint index over the recovered rows, whose
+        // values are final now
         // (Bug #9 Mechanism B). `replay_mutations` restores
         // vertices/properties/labels but never repopulates
         // `constraint_index` (its only other caller is the live insert
@@ -1598,17 +1652,6 @@ impl Writer {
         // `check_unique_constraint_multi` after recovery and a
         // duplicate of it could be created.
         self.rebuild_constraint_index(&mut l0_guard);
-        // Null out wrong-dimension vector values recovered from a WAL written
-        // before dimension enforcement (issue #137). The flush path now fails
-        // closed on a dimension mismatch, so without this pass a single
-        // pre-fix value would make every flush of its label fail forever,
-        // leaving the database unopenable (the ghost-commit hazard documented
-        // on `commit_transaction_l0`). Nulling preserves exactly the pre-fix
-        // flush outcome for these values, with a loud signal.
-        self.sanitize_replayed_vector_dims(&mut l0_guard);
-        // A WAL written before the write path stored CRDTs in their declared
-        // form holds Cypher-written CRDTs as JSON text.
-        self.canonicalize_replayed_crdts(&mut l0_guard);
         // Mirror the recovered edges into the AdjacencyManager overlay
         // (issues #281, #282). `replay_mutations` restores them into
         // the L0 buffer only, and the traversal read path does not read
@@ -1848,12 +1891,6 @@ impl Writer {
         Ok(downgraded)
     }
 
-    /// Nulls wrong-dimension vector values in a recovered L0 buffer (issue #137).
-    ///
-    /// Only runs during WAL replay, where the offending value was written by a
-    /// version without write-time dimension enforcement and can no longer be
-    /// rejected. Live writes never reach this — they fail in the validation and
-    /// coercion guards.
     /// Rewrites each replayed declared CRDT property into its declared form.
     ///
     /// The write path stores a CRDT as its validated map
@@ -1907,80 +1944,38 @@ impl Writer {
         }
     }
 
-    fn sanitize_replayed_vector_dims(&self, l0_guard: &mut L0Buffer) {
+    /// Nulls values of a recovered L0 buffer that their declared types cannot
+    /// store: vectors of the wrong dimensions (issue #137), dates and times
+    /// outside the range of a timestamp, and values of another type the batch
+    /// and bulk APIs let through. A value a write converts is converted.
+    ///
+    /// Only runs during WAL replay, where an earlier version committed the value
+    /// and it can no longer be refused. Live writes never reach this: they fail
+    /// in the validation and coercion guards.
+    ///
+    /// Nulling is deliberate and is the only safe option, since refusing the
+    /// value would leave the buffer permanently unflushable (#137). But it
+    /// *destroys data*, and a `warn!` is the weakest possible record of that:
+    /// greppable if someone thinks to look, invisible otherwise. It is counted
+    /// too, so a recovery that discarded values is visible without reading the
+    /// log (#233).
+    fn null_replayed_unstorable_values(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
-
-        // Collect fixes first: `vertex_labels` / `edge_types` are borrowed immutably
-        // from the same guard the property maps are mutated through.
-        let mut vertex_fixes: Vec<(Vid, String)> = Vec::new();
-        for (&vid, props) in &l0_guard.vertex_properties {
-            let Some(labels) = l0_guard.vertex_labels.get(&vid) else {
-                continue;
-            };
-            for label in labels {
-                let Some(props_meta) = schema.properties.get(label) else {
-                    continue;
-                };
-                for (prop_name, meta) in props_meta {
-                    if let Some(value) = props.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        log::warn!(
-                            "WAL replay: nulling wrong-dimension value for '{}.{}' on vid {:?} \
-                             ({}) — written before dimension enforcement (issue #137)",
-                            label,
-                            prop_name,
-                            vid,
-                            e
-                        );
-                        vertex_fixes.push((vid, prop_name.clone()));
-                    }
-                }
+        let L0Buffer {
+            vertex_properties,
+            vertex_labels,
+            edge_properties,
+            edge_types,
+            ..
+        } = l0_guard;
+        for (vid, props) in vertex_properties.iter_mut() {
+            for label in vertex_labels.get(vid).into_iter().flatten() {
+                null_unstorable(&schema, label, props, "vertex", vid.as_u64());
             }
         }
-        // Nulling here is deliberate and is the only safe option — refusing the
-        // value would leave the buffer permanently unflushable (#137). But it
-        // *destroys data*, and a `warn!` is the weakest possible record of that:
-        // greppable if someone thinks to look, invisible otherwise. Count it, so
-        // a recovery that discarded values is visible without reading the log
-        // (#233).
-        metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => "vertex")
-            .increment(vertex_fixes.len() as u64);
-        for (vid, prop) in vertex_fixes {
-            if let Some(props) = l0_guard.vertex_properties.get_mut(&vid) {
-                props.insert(prop, Value::Null);
-            }
-        }
-
-        let mut edge_fixes: Vec<(Eid, String)> = Vec::new();
-        for (&eid, props) in &l0_guard.edge_properties {
-            let Some(type_name) = l0_guard.edge_types.get(&eid) else {
-                continue;
-            };
-            let Some(props_meta) = schema.properties.get(type_name) else {
-                continue;
-            };
-            for (prop_name, meta) in props_meta {
-                if let Some(value) = props.get(prop_name)
-                    && let Err(e) = meta.r#type.check_vector_dims(value)
-                {
-                    log::warn!(
-                        "WAL replay: nulling wrong-dimension value for '{}.{}' on eid {:?} \
-                         ({}) — written before dimension enforcement (issue #137)",
-                        type_name,
-                        prop_name,
-                        eid,
-                        e
-                    );
-                    edge_fixes.push((eid, prop_name.clone()));
-                }
-            }
-        }
-        metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => "edge")
-            .increment(edge_fixes.len() as u64);
-        for (eid, prop) in edge_fixes {
-            if let Some(props) = l0_guard.edge_properties.get_mut(&eid) {
-                props.insert(prop, Value::Null);
+        for (eid, props) in edge_properties.iter_mut() {
+            if let Some(type_name) = edge_types.get(eid) {
+                null_unstorable(&schema, type_name, props, "edge", eid.as_u64());
             }
         }
     }
@@ -3576,7 +3571,12 @@ impl Writer {
     /// through [`crdt_declared_form`]; every other declared value through
     /// [`DataType::declared_form`](uni_common::core::schema::DataType::declared_form)
     /// (a float list in a `VECTOR` column becomes a `Vector`, an integer in a
-    /// float column a float), which is what a Cypher write stores.
+    /// float column a float), which is what a Cypher write stores. A value its
+    /// type does not admit goes through the statement write rule
+    /// ([`declared_values::coerce`](crate::storage::declared_values::coerce)):
+    /// converted where a statement converts it (ISO text in a temporal column),
+    /// refused otherwise. The batch and bulk APIs skipped that rule, so such a
+    /// value committed and then failed every flush.
     ///
     /// The content UID is hashed from the row as written, and hashes a
     /// `Vector` and a `List` (or a CRDT's JSON text and its map) differently:
@@ -3595,9 +3595,11 @@ impl Writer {
     ///
     /// # Errors
     /// A declared CRDT property holds an invalid payload, another variant, or
-    /// a value that is not a CRDT; or a property holds a reference into a
-    /// query's memory instead of a value (`cypher_value_codec::refuse_handle`).
-    /// Every write path passes here, which is why that is checked here.
+    /// a value that is not a CRDT; a declared property holds a value its type
+    /// cannot store, a date and time outside the range of a timestamp included
+    /// (`UniError::Type`); or a property holds a reference into a query's
+    /// memory instead of a value (`cypher_value_codec::refuse_handle`). Every
+    /// write path passes here, which is why the last two are checked here.
     pub fn put_in_declared_form<'a>(
         schema: &uni_common::core::schema::Schema,
         owners: impl IntoIterator<Item = &'a str>,
@@ -3620,7 +3622,19 @@ impl Writer {
                     uni_common::core::schema::DataType::Crdt(expected) => {
                         crdt_declared_form(key, expected, taken)?
                     }
-                    other => other.declared_form(taken),
+                    // Wrong vector dimensions are left to the checks that
+                    // name the row and the lengths.
+                    other
+                        if other.accepts(&taken)
+                            && other.check_datetime_range(&taken).is_ok()
+                            && !matches!(
+                                (other, &taken),
+                                (uni_common::DataType::Timestamp, Value::String(_))
+                            ) =>
+                    {
+                        other.declared_form(taken)
+                    }
+                    other => crate::storage::declared_values::coerce_typed(key, other, taken)?,
                 };
             }
         }
@@ -5782,7 +5796,7 @@ impl Writer {
                 }) else {
                     continue;
                 };
-                if declared.accepts(value) && declared.check_vector_dims(value).is_ok() {
+                if declared.stores_as_is(value) {
                     continue;
                 }
                 *value = coerce(name, declared, value.clone())
@@ -5805,7 +5819,7 @@ impl Writer {
                 let Some(declared) = declared_props.get(name).map(|m| &m.r#type) else {
                     continue;
                 };
-                if declared.accepts(value) && declared.check_vector_dims(value).is_ok() {
+                if declared.stores_as_is(value) {
                     continue;
                 }
                 *value = coerce(name, declared, value.clone())

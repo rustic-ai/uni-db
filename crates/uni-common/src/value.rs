@@ -180,12 +180,7 @@ impl TemporalValue {
                 nanos_since_epoch,
                 offset_seconds,
                 ..
-            } => {
-                // Convert UTC nanos to local time by adding offset
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let dt = chrono::DateTime::from_timestamp_nanos(local_nanos);
-                Some(dt.date_naive())
-            }
+            } => Some(local_datetime(*nanos_since_epoch, *offset_seconds).date()),
             _ => None,
         }
     }
@@ -208,14 +203,21 @@ impl TemporalValue {
                 nanos_since_epoch,
                 offset_seconds,
                 ..
-            } => {
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let dt = chrono::DateTime::from_timestamp_nanos(local_nanos);
-                Some(dt.naive_utc().time())
-            }
+            } => Some(local_datetime(*nanos_since_epoch, *offset_seconds).time()),
             _ => None,
         }
     }
+}
+
+/// The wall clock `offset_seconds` from UTC reads at the instant
+/// `nanos_since_epoch`.
+///
+/// Added as a date and time, not in nanoseconds: within a day of either end of
+/// the range the local time lies outside it, and the sum wrapped around.
+#[must_use]
+pub fn local_datetime(nanos_since_epoch: i64, offset_seconds: i32) -> chrono::NaiveDateTime {
+    chrono::DateTime::from_timestamp_nanos(nanos_since_epoch).naive_utc()
+        + chrono::TimeDelta::seconds(i64::from(offset_seconds))
 }
 
 /// Convert nanoseconds since midnight to NaiveTime.
@@ -330,9 +332,7 @@ impl fmt::Display for TemporalValue {
                 offset_seconds,
                 timezone_name,
             } => {
-                // Display in local time (UTC nanos + offset)
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let ndt = chrono::DateTime::from_timestamp_nanos(local_nanos).naive_utc();
+                let ndt = local_datetime(*nanos_since_epoch, *offset_seconds);
                 let tz = format_offset(*offset_seconds);
                 write!(
                     f,

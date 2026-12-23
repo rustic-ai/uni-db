@@ -112,35 +112,28 @@ pub fn labels_from_list_array(list_arr: &ListArray, row: usize) -> Vec<String> {
 /// Parse a datetime string into nanoseconds since Unix epoch.
 ///
 /// Tries RFC3339, "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M%:z",
-/// and "%Y-%m-%dT%H:%MZ" formats.
+/// and "%Y-%m-%dT%H:%MZ" formats. `None` for any other text, and for an instant
+/// outside the range of 64-bit nanoseconds, which used to become 1970-01-01.
 fn parse_datetime_to_nanos(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Utc)
-                .timestamp_nanos_opt()
-                .unwrap_or(0)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(|ndt| ndt.and_utc())
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-                .map(|ndt| ndt.and_utc().timestamp_nanos_opt().unwrap_or(0))
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").map(|ndt| ndt.and_utc())
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ")
-                .map(|ndt| ndt.and_utc().timestamp_nanos_opt().unwrap_or(0))
-        })
-        .or_else(|_| {
-            chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M%:z").map(|dt| {
-                dt.with_timezone(&chrono::Utc)
-                    .timestamp_nanos_opt()
-                    .unwrap_or(0)
-            })
+            chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M%:z")
+                .map(|dt| dt.with_timezone(&chrono::Utc))
         })
         .ok()
         .or_else(|| {
             s.strip_suffix('Z')
                 .and_then(|base| chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M").ok())
-                .map(|ndt| ndt.and_utc().timestamp_nanos_opt().unwrap_or(0))
-        })
+                .map(|ndt| ndt.and_utc())
+        })?
+        .timestamp_nanos_opt()
 }
 
 /// Detect the Arrow Map-as-List(Struct(key, value)) pattern and reconstruct a map.

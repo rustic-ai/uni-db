@@ -10,6 +10,7 @@ pub mod cypher_merge_actions;
 pub mod cypher_merge_optional_regression;
 pub mod cypher_remove;
 pub mod cypher_set_advanced;
+pub mod datetime_range;
 pub mod declared_value_coercion_l0;
 pub mod defer_embeddings_test;
 pub mod delete_vertex_test;

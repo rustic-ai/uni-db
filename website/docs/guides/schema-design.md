@@ -177,7 +177,8 @@ Use edge properties sparingly for relationship metadata:
 | `Int64` | Large integers | timestamp_ms, big_count |
 | `Float64` | Decimal values | price, score |
 | `Bool` | Flags | is_published, is_retracted |
-| `Timestamp` | Date/time | created_at, published_at |
+| `Timestamp`, `DateTime` | Date/time, 1677-09-21 to 2262-04-11 | created_at, published_at |
+| `Date` | Calendar dates of any year | born_on, founded_on |
 | `Btic` | Temporal intervals with granularity | valid_period, event_when |
 | `Vector` | Embeddings | embedding, image_vector |
 | `List<T>` | Typed arrays | tags (`List<String>`), scores (`List<Float64>`) |

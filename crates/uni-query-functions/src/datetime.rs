@@ -2142,9 +2142,8 @@ fn eval_time_from_projection(
             ..
         }) => {
             // Extract time component from DateTime (use local time = UTC nanos + offset)
-            let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-            let dt = chrono::DateTime::from_timestamp_nanos(local_nanos);
-            (dt.naive_utc().time(), Some(*offset_seconds))
+            let local = uni_common::value::local_datetime(*nanos_since_epoch, *offset_seconds);
+            (local.time(), Some(*offset_seconds))
         }
         Value::Temporal(TemporalValue::LocalDateTime { nanos_since_epoch }) => {
             let dt = chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch);
@@ -3999,12 +3998,7 @@ fn eval_datetime_fromepoch(args: &[Value]) -> Result<Value> {
 
     let dt = DateTime::from_timestamp(seconds, nanos)
         .ok_or_else(|| anyhow!("Invalid epoch timestamp: {}", seconds))?;
-    let epoch_nanos = dt.timestamp_nanos_opt().unwrap_or(0);
-    Ok(Value::Temporal(TemporalValue::DateTime {
-        nanos_since_epoch: epoch_nanos,
-        offset_seconds: 0,
-        timezone_name: None,
-    }))
+    datetime_value_from_local_and_offset(&dt.naive_utc(), 0, None)
 }
 
 fn eval_datetime_fromepochmillis(args: &[Value]) -> Result<Value> {
@@ -4015,12 +4009,7 @@ fn eval_datetime_fromepochmillis(args: &[Value]) -> Result<Value> {
 
     let dt = DateTime::from_timestamp_millis(millis)
         .ok_or_else(|| anyhow!("Invalid epoch millis: {}", millis))?;
-    let epoch_nanos = dt.timestamp_nanos_opt().unwrap_or(0);
-    Ok(Value::Temporal(TemporalValue::DateTime {
-        nanos_since_epoch: epoch_nanos,
-        offset_seconds: 0,
-        timezone_name: None,
-    }))
+    datetime_value_from_local_and_offset(&dt.naive_utc(), 0, None)
 }
 
 // ============================================================================
@@ -5308,8 +5297,8 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
                     timezone_name,
                 } => {
                     // Compute local time from UTC + offset
-                    let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                    let local_ndt = chrono::DateTime::from_timestamp_nanos(local_nanos).naive_utc();
+                    let local_ndt =
+                        uni_common::value::local_datetime(*nanos_since_epoch, *offset_seconds);
                     let utc_ndt =
                         chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch).naive_utc();
                     let iana_tz = timezone_name

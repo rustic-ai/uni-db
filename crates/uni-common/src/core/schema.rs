@@ -584,6 +584,49 @@ impl DataType {
         }
     }
 
+    /// Checks that every date and time `value` holds for this type is one a
+    /// 64-bit nanosecond timestamp represents.
+    ///
+    /// The temporal constructors carry one outside that range as text. A
+    /// `DATETIME` or `TIMESTAMP` column cannot hold it and stored NULL. Looks
+    /// inside declared lists and maps; every other type returns `Ok(())`, so
+    /// callers may invoke this unconditionally.
+    ///
+    /// # Errors
+    /// [`DatetimeRangeError`] with the first offending text.
+    pub fn check_datetime_range(
+        &self,
+        value: &crate::value::Value,
+    ) -> Result<(), DatetimeRangeError> {
+        use crate::value::Value;
+        match (self, value) {
+            (DataType::DateTime | DataType::Timestamp, Value::String(text))
+                if crate::datetime::is_out_of_range(text) =>
+            {
+                Err(DatetimeRangeError {
+                    value: text.clone(),
+                })
+            }
+            (DataType::List(inner), Value::List(items)) => items
+                .iter()
+                .try_for_each(|item| inner.check_datetime_range(item)),
+            (DataType::Map(_, inner), Value::Map(entries)) => entries
+                .values()
+                .try_for_each(|item| inner.check_datetime_range(item)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a column of this type stores `value` as it is, without loss:
+    /// what [`Self::accepts`] admits, at the declared vector dimensions and
+    /// within the range of a timestamp.
+    #[must_use]
+    pub fn stores_as_is(&self, value: &crate::value::Value) -> bool {
+        self.accepts(value)
+            && self.check_vector_dims(value).is_ok()
+            && self.check_datetime_range(value).is_ok()
+    }
+
     /// Rewrites `value` into the form a flushed row of a column of this type
     /// reads back as.
     ///
@@ -634,6 +677,43 @@ impl DataType {
         }
     }
 }
+
+/// A date and time no declared `DATETIME` or `TIMESTAMP` property can hold.
+///
+/// Produced by [`DataType::check_datetime_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatetimeRangeError {
+    /// The value, as text.
+    value: String,
+}
+
+impl DatetimeRangeError {
+    /// The refusal of the value for `property`, declared as `declared`: the
+    /// type error a write of any other value the type cannot hold gets.
+    #[must_use]
+    pub fn for_property(&self, property: &str, declared: &DataType) -> crate::api::error::UniError {
+        crate::api::error::UniError::Type {
+            expected: format!(
+                "TypeError: property '{property}' is declared {declared:?} but {self}"
+            ),
+            actual: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for DatetimeRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is outside the supported range, {} to {}",
+            self.value,
+            crate::datetime::MIN_DATETIME,
+            crate::datetime::MAX_DATETIME
+        )
+    }
+}
+
+impl std::error::Error for DatetimeRangeError {}
 
 /// Why a value cannot be stored in a declared `VECTOR(dim)` or multi-vector column.
 ///

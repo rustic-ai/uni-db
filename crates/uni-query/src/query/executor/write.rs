@@ -4122,10 +4122,19 @@ impl Executor {
             );
         }
 
+        // A date and time outside the range of a timestamp arrives as text,
+        // which the column would store as NULL.
+        if let Err(e) = dt.check_datetime_range(&val) {
+            return Err(e.for_property(prop_name, dt).into());
+        }
+
         // Directly storable: scalars, the intentional `Int`→`Float`/`Int32` and
         // `Temporal`→`Timestamp` widenings, declared composite columns (`Map`/`List`/
         // `Vector`) receiving their matching value, and `Null` (always accepted).
-        if dt.accepts(&val) {
+        // Text for a `TIMESTAMP` is converted below: the column builder read only
+        // some of the forms, and stored NULL for the rest.
+        let timestamp_text = matches!(dt, DataType::Timestamp) && matches!(val, Value::String(_));
+        if dt.accepts(&val) && !timestamp_text {
             return Ok(dt.declared_form(val));
         }
 
@@ -4133,14 +4142,14 @@ impl Executor {
         // been wrapped in the matching Cypher temporal constructor.
         if matches!(val, Value::String(_)) {
             let ctor = match dt {
-                DataType::DateTime => Some("DATETIME"),
+                DataType::DateTime | DataType::Timestamp => Some("DATETIME"),
                 DataType::Date => Some("DATE"),
                 DataType::Time => Some("TIME"),
                 DataType::Duration => Some("DURATION"),
                 _ => None,
             };
             if let Some(name) = ctor {
-                return uni_query_functions::datetime::eval_datetime_function(
+                let coerced = uni_query_functions::datetime::eval_datetime_function(
                     name,
                     std::slice::from_ref(&val),
                 )
@@ -4153,7 +4162,15 @@ impl Executor {
                         ),
                         e,
                     )
-                });
+                })?;
+                // Text the range check above does not read as a date and time
+                // (a week date, say) can name one out of range too.
+                if let Err(e) = dt.check_datetime_range(&coerced) {
+                    return Err(e.for_property(prop_name, dt).into());
+                }
+                if matches!(coerced, Value::Temporal(_)) && dt.accepts(&coerced) {
+                    return Ok(coerced);
+                }
             }
         }
 

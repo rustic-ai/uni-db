@@ -620,6 +620,23 @@ components the map leaves out, so `date({date: d, day: 28})` and
 Beside `week`, `year` is the week-based year; `weekYear` (only when
 projecting a date) means the same and is not given with `year`.
 
+### Datetimes outside the supported range
+
+A `datetime` or `localdatetime` is a 64-bit count of nanoseconds, from
+`1677-09-21T00:12:43.145224192Z` to `2262-04-11T23:47:16.854775807Z`. The
+constructors accept an instant outside that range but return it as text:
+
+- **Written to a declared `DATETIME` or `TIMESTAMP` property**, it is a type
+  error that names the property, the value and the range.
+- **Written to an undeclared property**, it is stored as that text. Declaring
+  the property as `DATETIME` later is refused while such a value is there.
+- **Compared with a datetime**, it gives `NULL`, as text compared with any other
+  type does, so `WHERE` drops the row.
+
+A `date` covers every year: `date('1600-01-01') < date('2000-01-01')` is `true`,
+and a declared `DATE` property stores it. For a time of day in those years, use
+an [interval](temporal-intervals.md).
+
 ### DISTINCT
 
 ```cypher

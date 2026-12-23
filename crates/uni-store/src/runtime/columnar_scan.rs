@@ -715,12 +715,14 @@ pub fn build_property_column_static(
                             builder.append_value(nanos_since_epoch);
                         }
                         uni_common::TemporalValue::Date { days_since_epoch } => {
-                            builder.append_value(days_since_epoch as i64 * 86_400_000_000_000);
+                            builder.append_option(
+                                i64::from(days_since_epoch).checked_mul(86_400_000_000_000),
+                            );
                         }
                         _ => builder.append_null(),
                     },
                     Some(Value::String(s)) => match uni_common::datetime::parse_datetime_utc(&s) {
-                        Ok(dt) => builder.append_value(dt.timestamp_nanos_opt().unwrap_or(0)),
+                        Ok(dt) => builder.append_option(dt.timestamp_nanos_opt()),
                         Err(_) => builder.append_null(),
                     },
                     Some(Value::Int(n)) => {

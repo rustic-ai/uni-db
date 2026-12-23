@@ -126,7 +126,7 @@ impl<'a> PropertyColumnBuilder<'a> {
                     let Some(value) = get_row_props(i).get(name) else {
                         continue;
                     };
-                    if stored_as_is(declared, value) {
+                    if declared.stores_as_is(value) {
                         continue;
                     }
                     let value =
@@ -155,13 +155,6 @@ impl<'a> PropertyColumnBuilder<'a> {
 
         Ok(columns)
     }
-}
-
-/// Whether the column converters store `value` in a column declared
-/// `declared` without loss: what [`uni_common::DataType::accepts`] admits, at
-/// the declared vector dimensions.
-fn stored_as_is(declared: &uni_common::DataType, value: &Value) -> bool {
-    declared.accepts(value) && declared.check_vector_dims(value).is_ok()
 }
 
 /// `column` with the nulls of deleted rows replaced by an all-zero value of
