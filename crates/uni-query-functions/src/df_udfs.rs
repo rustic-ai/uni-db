@@ -58,7 +58,7 @@ pub use float_cmp::{
     CYPHER_FIRST_SEEN_UDAF, CYPHER_FLOAT_KEY_UDF, CYPHER_VALUE_KEY_UDF, FloatCmp,
     canonical_cypher_value, canonical_cypher_value_key, canonical_float,
     create_cypher_first_seen_udaf, create_cypher_float_compare_udf, create_cypher_float_key_udf,
-    create_cypher_value_key_udf,
+    create_cypher_value_key_udf, nested_value_needs_key,
 };
 pub use join_key::encode_cypher_join_key;
 pub use sort_key::encode_cypher_sort_key;
@@ -2307,21 +2307,14 @@ macro_rules! downcast_arr {
     };
 }
 
-/// Convert a string slice to `Value`, attempting JSON parse for object/array/quoted-string prefixes.
-fn string_to_value(s: &str) -> Value {
-    if (s.starts_with('{') || s.starts_with('[') || s.starts_with('"'))
-        && let Ok(obj) = serde_json::from_str::<serde_json::Value>(s)
-    {
-        return Value::from(obj);
-    }
-    Value::String(s.to_string())
-}
-
 /// Extract a `uni_common::Value` directly from an Arrow array at a given row.
 ///
 /// This bypasses the `ScalarValue` intermediate allocation for common types,
 /// significantly reducing overhead in UDF execution. Falls back to the
 /// `ScalarValue::try_from_array` -> `scalar_to_value` path for complex types.
+///
+/// Text is text, whatever it looks like: a string that reads as JSON used to
+/// be parsed here, so `reverse('[1,2]')` returned the list `[2, 1]`.
 fn get_value_from_array(
     arr: &ArrayRef,
     row: usize,
@@ -2362,9 +2355,11 @@ fn get_value_from_array(
         }
         DataType::Int64 => Ok(Value::Int(downcast_arr!(arr, Int64Array).value(row))),
         DataType::Float64 => Ok(Value::Float(downcast_arr!(arr, Float64Array).value(row))),
-        DataType::Utf8 => Ok(string_to_value(downcast_arr!(arr, StringArray).value(row))),
-        DataType::LargeUtf8 => Ok(string_to_value(
-            downcast_arr!(arr, LargeStringArray).value(row),
+        DataType::Utf8 => Ok(Value::String(
+            downcast_arr!(arr, StringArray).value(row).to_owned(),
+        )),
+        DataType::LargeUtf8 => Ok(Value::String(
+            downcast_arr!(arr, LargeStringArray).value(row).to_owned(),
         )),
         DataType::Boolean => Ok(Value::Bool(downcast_arr!(arr, BooleanArray).value(row))),
         // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
@@ -2597,14 +2592,8 @@ fn timestamp_nanos_to_value(nanos: i64, tz: Option<&Arc<str>>) -> DFResult<Value
 /// Convert a single `ScalarValue` to `uni_common::Value`.
 pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
     match scalar {
+        // Never parsed: text that looks like JSON is still text.
         ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            // Try to parse as JSON ONLY if it looks like a JSON object, array or quoted string.
-            // This avoids misinterpreting unquoted strings that happen to be numbers/bools.
-            if (s.starts_with('{') || s.starts_with('[') || s.starts_with('"'))
-                && let Ok(obj) = serde_json::from_str::<serde_json::Value>(s)
-            {
-                return Ok(Value::from(obj));
-            }
             Ok(Value::String(s.clone()))
         }
         ScalarValue::Binary(Some(b)) => {
@@ -3617,28 +3606,19 @@ where
     let right = &args.args[1];
 
     // Helper to extract string from scalar (including CypherValue-encoded)
-    let extract_string = |scalar: &ScalarValue| -> Option<String> {
-        match scalar {
+    let extract_string = |scalar: &ScalarValue| -> DFResult<Option<String>> {
+        Ok(match scalar {
             ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
-            ScalarValue::LargeBinary(Some(bytes)) => {
-                // Decode CypherValue and extract string if present
-                match uni_common::cypher_value_codec::decode(bytes) {
-                    Ok(uni_common::Value::String(s)) => Some(s),
-                    _ => None,
-                }
-            }
-            ScalarValue::Utf8(None)
-            | ScalarValue::LargeUtf8(None)
-            | ScalarValue::LargeBinary(None)
-            | ScalarValue::Null => None,
+            ScalarValue::LargeBinary(Some(bytes)) => cypher_string(bytes)?,
+            // NULL, or a value that is no string.
             _ => None,
-        }
+        })
     };
 
     match (left, right) {
         (ColumnarValue::Scalar(l_scalar), ColumnarValue::Scalar(r_scalar)) => {
-            let l_str = extract_string(l_scalar);
-            let r_str = extract_string(r_scalar);
+            let l_str = extract_string(l_scalar)?;
+            let r_str = extract_string(r_scalar)?;
 
             match (l_str, r_str) {
                 (Some(l), Some(r)) => Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(op(
@@ -3649,7 +3629,7 @@ where
         }
         (ColumnarValue::Array(l_arr), ColumnarValue::Scalar(r_scalar)) => {
             // Check right scalar first (extract string, including from CypherValue)
-            let r_val = extract_string(r_scalar);
+            let r_val = extract_string(r_scalar)?;
 
             if r_val.is_none() {
                 // If rhs is null or non-string, result is all null
@@ -3671,14 +3651,10 @@ where
                 // CypherValue-encoded array - decode each element
                 arr.iter()
                     .map(|opt_bytes| {
-                        opt_bytes.and_then(|bytes| {
-                            match uni_common::cypher_value_codec::decode(bytes) {
-                                Ok(uni_common::Value::String(s)) => Some(op(&s, &pattern)),
-                                _ => None,
-                            }
-                        })
+                        let text = opt_bytes.map(cypher_string).transpose()?.flatten();
+                        Ok(text.map(|s| op(&s, &pattern)))
                     })
-                    .collect::<BooleanArray>()
+                    .collect::<DFResult<BooleanArray>>()?
             } else {
                 // Left array is not string -> return nulls
                 arrow_array::new_null_array(&DataType::Boolean, l_arr.len())
@@ -3692,7 +3668,7 @@ where
         }
         (ColumnarValue::Scalar(l_scalar), ColumnarValue::Array(r_arr)) => {
             // Check left scalar first (extract string, including from CypherValue)
-            let l_val = extract_string(l_scalar);
+            let l_val = extract_string(l_scalar)?;
 
             if l_val.is_none() {
                 let nulls = arrow_array::new_null_array(&DataType::Boolean, r_arr.len());
@@ -3712,14 +3688,10 @@ where
                 // CypherValue-encoded array - decode each element
                 arr.iter()
                     .map(|opt_bytes| {
-                        opt_bytes.and_then(|bytes| {
-                            match uni_common::cypher_value_codec::decode(bytes) {
-                                Ok(uni_common::Value::String(s)) => Some(op(&target, &s)),
-                                _ => None,
-                            }
-                        })
+                        let text = opt_bytes.map(cypher_string).transpose()?.flatten();
+                        Ok(text.map(|s| op(&target, &s)))
                     })
-                    .collect::<BooleanArray>()
+                    .collect::<DFResult<BooleanArray>>()?
             } else {
                 // Right array is not string -> return nulls
                 arrow_array::new_null_array(&DataType::Boolean, r_arr.len())
@@ -3741,42 +3713,28 @@ where
             }
 
             // Helper to extract string from each row (handles Utf8, LargeUtf8, and LargeBinary/CypherValue)
-            let extract_string_at = |arr: &dyn Array, idx: usize| -> Option<String> {
+            let extract_string_at = |arr: &dyn Array, idx: usize| -> DFResult<Option<String>> {
+                if arr.is_null(idx) {
+                    return Ok(None);
+                }
                 if let Some(str_arr) = arr.as_any().downcast_ref::<StringArray>() {
-                    if str_arr.is_null(idx) {
-                        return None;
-                    }
-                    str_arr.value(idx).to_string().into()
+                    Ok(Some(str_arr.value(idx).to_string()))
                 } else if let Some(str_arr) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                    if str_arr.is_null(idx) {
-                        return None;
-                    }
-                    str_arr.value(idx).to_string().into()
+                    Ok(Some(str_arr.value(idx).to_string()))
                 } else if let Some(bin_arr) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-                    if bin_arr.is_null(idx) {
-                        return None;
-                    }
-                    let bytes = bin_arr.value(idx);
-                    match uni_common::cypher_value_codec::decode(bytes) {
-                        Ok(uni_common::Value::String(s)) => Some(s),
-                        _ => None,
-                    }
+                    cypher_string(bin_arr.value(idx))
                 } else {
-                    None
+                    Ok(None)
                 }
             };
 
-            let result: BooleanArray = (0..l_arr.len())
+            let result = (0..l_arr.len())
                 .map(|idx| {
-                    match (
-                        extract_string_at(l_arr.as_ref(), idx),
-                        extract_string_at(r_arr.as_ref(), idx),
-                    ) {
-                        (Some(l_str), Some(r_str)) => Some(op(&l_str, &r_str)),
-                        _ => None,
-                    }
+                    let l_str = extract_string_at(l_arr.as_ref(), idx)?;
+                    let r_str = extract_string_at(r_arr.as_ref(), idx)?;
+                    Ok(l_str.zip(r_str).map(|(l, r)| op(&l, &r)))
                 })
-                .collect();
+                .collect::<DFResult<BooleanArray>>()?;
 
             Ok(ColumnarValue::Array(Arc::new(result)))
         }
@@ -3863,6 +3821,19 @@ fn apply_comparison_op(ord: std::cmp::Ordering, op: &BinaryOp) -> bool {
         (Ordering::Equal, BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::GtEq) => true,
         (Ordering::Greater, BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::NotEq) => true,
         _ => false,
+    }
+}
+
+/// The string a CypherValue blob holds, or `None` for a value of another type.
+///
+/// # Errors
+///
+/// For a blob that does not decode. It read as "not a string", so a string
+/// predicate over it answered NULL.
+fn cypher_string(bytes: &[u8]) -> DFResult<Option<String>> {
+    match uni_common::cypher_value_codec::decode(bytes).map_err(|e| cv_decode_error(&e))? {
+        Value::String(s) => Ok(Some(s)),
+        _ => Ok(None),
     }
 }
 
@@ -7058,7 +7029,7 @@ impl DistinctAccumulator {
                 "DISTINCT aggregate updated after it was evaluated".to_string(),
             ));
         }
-        if self.seen.insert(self.equivalence_key(&tuple)) {
+        if self.seen.insert(self.equivalence_key(&tuple)?) {
             self.order.push(tuple);
         }
         Ok(())
@@ -7072,20 +7043,30 @@ impl DistinctAccumulator {
     /// and `sum(DISTINCT x)` over `[1.0, 1]` was `2.0`. The class decides
     /// membership only: the tuple kept is the first one seen, as
     /// `RETURN DISTINCT` keeps it.
-    fn equivalence_key(&self, tuple: &[ScalarValue]) -> Vec<ScalarValue> {
+    fn equivalence_key(&self, tuple: &[ScalarValue]) -> DFResult<Vec<ScalarValue>> {
         tuple
             .iter()
             .zip(&self.cypher_values)
-            .map(|(value, &cypher_value)| match value {
-                ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
-                    canonical_cypher_value_key(bytes)
-                        .map_or_else(|| value.clone(), |c| ScalarValue::LargeBinary(Some(c)))
-                }
-                ScalarValue::Float64(Some(f)) => ScalarValue::Float64(Some(canonical_float(*f))),
-                ScalarValue::Float32(Some(f)) => {
-                    ScalarValue::Float32(Some(canonical_float(f64::from(*f)) as f32))
-                }
-                other => other.clone(),
+            .map(|(value, &cypher_value)| {
+                Ok(match value {
+                    ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
+                        canonical_cypher_value_key(bytes)?
+                            .map_or_else(|| value.clone(), |c| ScalarValue::LargeBinary(Some(c)))
+                    }
+                    ScalarValue::Float64(Some(f)) => {
+                        ScalarValue::Float64(Some(canonical_float(*f)))
+                    }
+                    ScalarValue::Float32(Some(f)) => {
+                        ScalarValue::Float32(Some(canonical_float(f64::from(*f)) as f32))
+                    }
+                    other if nested_value_needs_key(&other.data_type()) => {
+                        ScalarValue::LargeBinary(float_cmp::nested_value_key(
+                            &other.to_array_of_size(1)?,
+                            0,
+                        )?)
+                    }
+                    other => other.clone(),
+                })
             })
             .collect()
     }
@@ -7190,13 +7171,13 @@ pub fn distinct_udaf(inner: AggregateUDF) -> AggregateUDF {
 /// inline.
 ///
 /// The criterion is bytes, not element count, because bytes are what gets
-/// copied: interning costs one registry insert per group and saves
-/// `encoded_len - 9` bytes on every row the list is carried onto. An element
-/// count is a poor proxy for that — twenty entities is ~6 KB (LDBC IC3, whose
-/// list a 32-element threshold skipped entirely) while thirty-two small
-/// integers is ~160 bytes. Below this the list stays on the path it has always
-/// taken, which bounds what this change can regress.
-const COLLECT_INTERN_MIN_BYTES: usize = 1024;
+/// copied: interning costs one registry insert per group and saves nearly the
+/// whole encoding on every row the list is carried onto. An element count is a
+/// poor proxy for that — twenty entities is ~6 KB (LDBC IC3, whose list a
+/// 32-element threshold skipped entirely) while thirty-two small integers is
+/// ~160 bytes. Below this the list stays on the path it has always taken, which
+/// bounds what this change can regress.
+const COLLECT_INTERN_MIN_BYTES: usize = uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
 
 /// Custom UDAF for Cypher collect() that filters nulls and returns [] (not null)
 /// when all inputs are null.
@@ -7408,7 +7389,7 @@ impl DfAccumulator for CypherCollectAccumulator {
         let val = Value::List(self.values.clone());
         let bytes = uni_common::cypher_value_codec::encode(&val);
         // Past the threshold the list travels as a handle, so every operator
-        // above copies 9 bytes per row rather than the whole encoding.
+        // above copies 17 bytes per row rather than the whole encoding.
         // `decode` resolves it transparently, so consumers are unchanged.
         //
         // The encoding above is measured and then dropped on this path. That is

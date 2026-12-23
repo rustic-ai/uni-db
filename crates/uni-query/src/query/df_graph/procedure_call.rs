@@ -515,7 +515,9 @@ fn procedure_value_type_to_arrow(
         ProcedureValueType::Integer => DataType::Int64,
         ProcedureValueType::Float | ProcedureValueType::Number => DataType::Float64,
         ProcedureValueType::Boolean => DataType::Boolean,
-        ProcedureValueType::String | ProcedureValueType::Any => DataType::Utf8,
+        ProcedureValueType::String => DataType::Utf8,
+        // An untyped output keeps each value as it is, tagged.
+        ProcedureValueType::Any => DataType::LargeBinary,
     }
 }
 
@@ -1237,6 +1239,10 @@ async fn finalize_procedure_stream(
 /// planner schema or the yields are the identity, otherwise a by-name column
 /// reprojection. Factoring it out lets the streaming path apply the same
 /// projection to each batch without buffering the whole result.
+///
+/// Each column takes its output name, the alias when there is one: a per-row
+/// call (`Apply`) reads the batch by column name, so `YIELD type AS t` left
+/// under the name `type` was NULL there.
 fn project_procedure_batch(
     batch: RecordBatch,
     yield_items: &[(String, Option<String>)],

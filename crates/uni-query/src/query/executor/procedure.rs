@@ -371,8 +371,7 @@ fn arrow_scalar_to_value(
             // can produce. Erroring here breaks every such plugin at the CALL
             // site — see `undecodable_bytes_fall_back_instead_of_erroring`,
             // which pins this contract.
-            Ok(uni_common::cypher_value_codec::decode(bytes)
-                .unwrap_or_else(|_| Value::Bytes(bytes.to_vec())))
+            uni_common::cypher_value_codec::decode_or_opaque(bytes).map_err(|e| e.to_string())
         }
         other => Err(format!(
             "unsupported Arrow type in plugin procedure output: {other:?}"

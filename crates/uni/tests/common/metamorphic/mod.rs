@@ -13,9 +13,13 @@
 //!   evaluator for what both forms get wrong.
 //! - [`binding`] — a query's rows do not depend on its conjunct order or on
 //!   the names of its variables and aliases (the Cypher guard for #300).
+//! - [`value_transport`] — a value comes back from every write and read route
+//!   as the value, and of the type, that went in;
+//!   [`value_transport_boundaries`] does the same at COPY, Locy and plugins,
+//!   and [`large_value_transport`] for lists long enough to be interned.
 //!
-//! All consume the [`seed`] fixture and the `diff` row-bag comparator, and
-//! build queries via `querygen`.
+//! The generated ones consume the [`seed`] fixture and the `diff` row-bag
+//! comparator, and build queries via `querygen`.
 //!
 //! # Case budgets
 //!
@@ -36,6 +40,7 @@
 pub mod binding;
 pub mod dense;
 pub mod dqp;
+pub mod large_value_transport;
 pub mod multi;
 pub mod norec;
 pub mod placement;
@@ -43,6 +48,8 @@ pub mod seed;
 pub mod sparse;
 pub mod structural;
 pub mod tlp;
+pub mod value_transport;
+pub mod value_transport_boundaries;
 
 use std::future::Future;
 use std::pin::Pin;

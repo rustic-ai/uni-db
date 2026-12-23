@@ -25,7 +25,7 @@ use uni_store::storage::manager::StorageManager;
 
 use super::GraphExecutionContext;
 use super::procedure_call::map_yield_to_canonical;
-use super::unwind::arrow_to_json_value;
+use super::unwind::{arrow_to_json_value, batch_cell_value};
 use crate::query::df_graph::MutationContext;
 use crate::query::executor::procedure::ProcedureRegistry;
 
@@ -33,9 +33,9 @@ use crate::query::executor::procedure::ProcedureRegistry;
 /// encoding.
 ///
 /// A handle is only meaningful while the query scope that registered it is
-/// alive, and results outlive that scope — `execute_datafusion_with_plan`
-/// returns its batches and drops the planner that owns the scope. So the
-/// engine's boundary is where handles stop: call this before results escape.
+/// alive, and a plan's output outlives that scope: the planner that owns it is
+/// dropped when the batches are returned. So the edge of a plan is where handles
+/// stop, the statement's and a sub-plan's alike.
 ///
 /// Cheap when there is nothing to do — a column with no handle in it is passed
 /// through by `Arc` rather than rebuilt — and it operates on the *final* row
@@ -45,41 +45,22 @@ use crate::query::executor::procedure::ProcedureRegistry;
 ///
 /// If a handle can no longer be resolved, which means its scope ended early.
 pub(crate) fn materialize_handles_in_batches(batches: &mut [RecordBatch]) -> DFResult<()> {
-    use arrow_array::LargeBinaryArray;
-    use uni_common::cypher_value_codec::{is_handle, materialize};
-
     for batch in batches.iter_mut() {
-        let mut replaced: Option<Vec<ArrayRef>> = None;
-        for (idx, col) in batch.columns().iter().enumerate() {
-            let Some(lb) = col.as_any().downcast_ref::<LargeBinaryArray>() else {
-                continue;
-            };
-            if !(0..lb.len()).any(|i| !lb.is_null(i) && is_handle(lb.value(i))) {
-                continue;
-            }
-            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(lb.len());
-            for i in 0..lb.len() {
-                if lb.is_null(i) {
-                    out.push(None);
-                    continue;
-                }
-                let bytes = materialize(lb.value(i)).map_err(crate::typed_error::df_error)?;
-                out.push(Some(bytes.into_owned()));
-            }
-            let rebuilt: ArrayRef = Arc::new(LargeBinaryArray::from_iter(out));
-            if let Some(slot) = replaced
-                .get_or_insert_with(|| batch.columns().to_vec())
-                .get_mut(idx)
-            {
-                *slot = rebuilt;
+        let mut columns = batch.columns().to_vec();
+        let mut replaced = false;
+        for column in &mut columns {
+            if let Some(whole) = uni_plugin::handles::materialize_array(column)? {
+                *column = whole;
+                replaced = true;
             }
         }
-        if let Some(columns) = replaced {
+        if replaced {
             *batch = RecordBatch::try_new(batch.schema(), columns).map_err(arrow_err)?;
         }
     }
     Ok(())
 }
+
 use crate::query::df_planner::HybridPhysicalPlanner;
 use crate::query::executor::core::{OperatorStats, collect_plan_metrics};
 use crate::query::planner::LogicalPlan;
@@ -397,7 +378,15 @@ pub fn column_as_vid_array(
         && let DataType::Struct(fields) = arr.data_type()
         && let Some((vid_idx, _)) = fields.find("_vid")
     {
-        return column_as_vid_array(arr.column(vid_idx).as_ref());
+        let vids = column_as_vid_array(arr.column(vid_idx).as_ref())?;
+        // A null entity is marked on the struct; its `_vid` child still holds a
+        // placeholder 0. Without the parent's nulls a null node read as the
+        // vertex 0, and a traversal from it walked that vertex's edges.
+        let nulls = arrow::buffer::NullBuffer::union(arr.nulls(), vids.nulls());
+        return Ok(std::borrow::Cow::Owned(UInt64Array::new(
+            vids.values().clone(),
+            nulls,
+        )));
     }
 
     // Support CypherValue-encoded Node values in LargeBinary columns
@@ -1383,58 +1372,11 @@ pub fn large_list_of_cv_to_cv_array(
     Ok(Arc::new(builder.finish()))
 }
 
-/// Convert a single Arrow array element at `idx` to `serde_json::Value`.
-///
-/// Handles the common scalar types (UInt64, Int64, Float64, Utf8, Boolean, LargeBinary).
-/// Returns `serde_json::Value::Null` for null values or unsupported types.
-///
-/// # Errors
-///
-/// A `LargeBinary` element that does not decode.
-fn arrow_element_to_json(
-    col: &dyn datafusion::arrow::array::Array,
-    idx: usize,
-) -> DFResult<serde_json::Value> {
-    use datafusion::arrow::array::{
-        BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
-    };
-
-    if col.is_null(idx) {
-        return Ok(serde_json::Value::Null);
-    }
-
-    Ok(
-        if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
-            serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-        } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-            serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-        } else if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-            serde_json::Number::from_f64(arr.value(idx))
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null)
-        } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-            serde_json::Value::String(arr.value(idx).to_string())
-        } else if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
-            serde_json::Value::Bool(arr.value(idx))
-        } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-            uni_common::cypher_value_codec::decode(arr.value(idx))
-                .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "a list element failed to decode: {e}"
-                    ))
-                })?
-                .into()
-        } else {
-            serde_json::Value::Null
-        },
-    )
-}
-
 /// Convert a typed `LargeListArray` to a `LargeBinaryArray` of CypherValue arrays.
 ///
 /// Each row in the input `LargeListArray` contains zero or more elements of a
-/// specific type (Int64, Float64, Utf8, Boolean, or nested LargeBinary). This
-/// function converts each row into a JSON array and encodes it as a CypherValue blob.
+/// specific type. This function converts each row into a list value and encodes
+/// it as a CypherValue blob.
 ///
 /// If the inner type is already `LargeBinary` (CypherValue), delegates to
 /// `large_list_of_cv_to_cv_array()`.
@@ -1443,11 +1385,11 @@ fn arrow_element_to_json(
 ///
 /// # Errors
 ///
-/// Returns a `DataFusionError::Execution` if CypherValue encoding fails.
+/// Returns an error if an element cannot be decoded.
 pub fn typed_large_list_to_cv_array(
     list: &datafusion::arrow::array::LargeListArray,
 ) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::{LargeBinaryBuilder, StructArray};
+    use datafusion::arrow::array::LargeBinaryBuilder;
 
     let values = list.values();
 
@@ -1455,57 +1397,6 @@ pub fn typed_large_list_to_cv_array(
     if values.data_type() == &DataType::LargeBinary {
         return large_list_of_cv_to_cv_array(list);
     }
-
-    // Build the element converter. For Struct arrays, we need to iterate over
-    // fields; for the common scalar arrays, use arrow_element_to_json directly;
-    // every other element type goes through the canonical decoder.
-    type ElemFn = Box<dyn Fn(usize) -> datafusion::error::Result<uni_common::Value>>;
-    let elem_to_value: ElemFn = match values.data_type() {
-        DataType::UInt64
-        | DataType::Int64
-        | DataType::Float64
-        | DataType::Utf8
-        | DataType::Boolean => {
-            let values = values.clone();
-            Box::new(move |idx| Ok(arrow_element_to_json(values.as_ref(), idx)?.into()))
-        }
-        DataType::Struct(_) => {
-            let typed = values
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "Expected StructArray".to_string(),
-                    )
-                })?;
-            let fields: Vec<_> = typed.fields().iter().cloned().collect();
-            let columns: Vec<_> = (0..typed.num_columns())
-                .map(|i| typed.column(i).clone())
-                .collect();
-            let nulls = typed.nulls().cloned();
-            Box::new(move |idx| {
-                if nulls.as_ref().is_some_and(|n| n.is_null(idx)) {
-                    return Ok(uni_common::Value::Null);
-                }
-                let mut map = serde_json::Map::new();
-                for (field_idx, field) in fields.iter().enumerate() {
-                    let value = arrow_element_to_json(columns[field_idx].as_ref(), idx)?;
-                    map.insert(field.name().clone(), value);
-                }
-                Ok(serde_json::Value::Object(map).into())
-            })
-        }
-        // Anything else — the `Null` element type of an empty list literal,
-        // temporals, narrower numerics — used to be rejected outright, so
-        // `c.v = []` with `c.v` a CypherValue failed to run.
-        _ => {
-            let values = values.clone();
-            Box::new(move |idx| {
-                uni_store::storage::arrow_convert::arrow_to_value(values.as_ref(), idx, None)
-                    .map_err(crate::typed_error::df_error)
-            })
-        }
-    };
 
     let mut builder = LargeBinaryBuilder::new();
 
@@ -1517,8 +1408,10 @@ pub fn typed_large_list_to_cv_array(
 
         let start = list.offsets()[row_idx] as usize;
         let end = list.offsets()[row_idx + 1] as usize;
+        // Through the canonical decoder, not JSON, which has no NaN and no
+        // infinity: `[y IN $xs | y]` turned both into null.
         let elements = (start..end)
-            .map(&elem_to_value)
+            .map(|idx| arrow_to_json_value(values.as_ref(), idx))
             .collect::<datafusion::error::Result<Vec<_>>>()?;
 
         let uni_val = uni_common::Value::List(elements);
@@ -2129,7 +2022,14 @@ async fn execute_subplan_planned_with(
     // when this call returns: the batches become the caller's, and the caller
     // has its own reservation for whatever it goes on to retain.
     let mut reservation = operator_reservation("RecursiveCTEExec", 0, &task_ctx);
-    let all_batches = collect_all_partitions(&execution_plan, task_ctx, &mut reservation).await?;
+    let mut all_batches =
+        collect_all_partitions(&execution_plan, task_ctx, &mut reservation).await?;
+
+    // `planner` owns the scope of whatever the body interned, and ends here.
+    // The scope is not the enclosing statement's: a body runs once per outer
+    // row, and what each run interned would be held until the statement ended,
+    // for lists as well that never leave the body.
+    materialize_handles_in_batches(&mut all_batches)?;
 
     Ok((all_batches, execution_plan))
 }
@@ -2147,7 +2047,7 @@ pub fn extract_row_params(batch: &RecordBatch, row_idx: usize) -> DFResult<HashM
     (0..batch.num_columns())
         .map(|col_idx| {
             let col_name = schema.field(col_idx).name().clone();
-            let val = arrow_to_json_value(batch.column(col_idx).as_ref(), row_idx)?;
+            let val = batch_cell_value(batch, col_idx, row_idx)?;
             Ok((col_name, val))
         })
         .collect()
@@ -2174,10 +2074,13 @@ fn infer_procedure_call_schema(
             },
             "uni.schema.edgeTypes" | "uni.schema.relationshipTypes" => match name {
                 "propertyCount" => DataType::Int64,
+                "sourceLabels" | "targetLabels" => DataType::LargeBinary,
                 _ => DataType::Utf8,
             },
+            "uni.schema.indexes" if name == "properties" => DataType::LargeBinary,
             "uni.schema.constraints" => match name {
                 "enabled" => DataType::Boolean,
+                "properties" => DataType::LargeBinary,
                 _ => DataType::Utf8,
             },
             "uni.schema.labelInfo" => match name {
@@ -2191,7 +2094,7 @@ fn infer_procedure_call_schema(
             n if super::procedure_call::is_node_yield_procedure_static(n) => {
                 super::procedure_call::canonical_search_type(map_yield_to_canonical(name))
             }
-            // uni.schema.indexes, unknown procedures, and fallback: all Utf8
+            // Other uni.schema.indexes yields, unknown procedures, and fallback: all Utf8
             _ => DataType::Utf8,
         }
     };
@@ -2940,6 +2843,25 @@ mod tests {
     use super::*;
     use arrow_array::{LargeBinaryArray, UInt64Array};
     use arrow_schema::Schema;
+
+    /// A null node is no vertex, whatever its placeholder `_vid` child holds.
+    ///
+    /// The null of an absent entity is on the struct; the child is written as
+    /// 0, and read alone it named the vertex 0.
+    #[test]
+    fn a_null_node_struct_has_no_vid() {
+        let vid = Arc::new(Field::new("_vid", DataType::UInt64, false));
+        let nodes = arrow_array::StructArray::new(
+            vec![vid].into(),
+            vec![Arc::new(UInt64Array::from(vec![7, 0, 0])) as arrow_array::ArrayRef],
+            Some(vec![true, false, true].into()),
+        );
+        let vids = column_as_vid_array(&nodes).expect("a node struct has vids");
+        assert_eq!(
+            vids.iter().collect::<Vec<_>>(),
+            vec![Some(7), None, Some(0)]
+        );
+    }
 
     /// Every type reaching `extract_scalar_key`'s catch-all is formattable.
     ///

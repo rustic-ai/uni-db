@@ -299,3 +299,4 @@ pub mod crdt_type_unification;
 pub mod crdt_declared_form_in_l0;
 // Timeouts and TTLs that are no point in time (`Duration::MAX`) mean "no limit".
 pub mod extreme_durations;
+pub mod string_storage_matrix;

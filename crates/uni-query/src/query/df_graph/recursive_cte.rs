@@ -18,7 +18,7 @@
 //! 3. Output all accumulated rows as a single-column list
 
 use crate::query::df_graph::common::{arrow_err, compute_plan_properties, execute_subplan};
-use crate::query::df_graph::unwind::arrow_to_json_value;
+use crate::query::df_graph::unwind::batch_cell_value;
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
 use crate::query::planner::LogicalPlan;
 use arrow_array::RecordBatch;
@@ -235,12 +235,12 @@ fn batches_to_values(batches: &[RecordBatch]) -> DFResult<Vec<Value>> {
 
         for row_idx in 0..batch.num_rows() {
             if num_cols == 1 {
-                values.push(arrow_to_json_value(batch.column(0).as_ref(), row_idx)?);
+                values.push(batch_cell_value(batch, 0, row_idx)?);
             } else {
                 let mut map = Vec::new();
                 for col_idx in 0..num_cols {
                     let col_name = schema.field(col_idx).name().clone();
-                    let val = arrow_to_json_value(batch.column(col_idx).as_ref(), row_idx)?;
+                    let val = batch_cell_value(batch, col_idx, row_idx)?;
                     map.push((col_name, val));
                 }
                 values.push(Value::Map(map.into_iter().collect()));

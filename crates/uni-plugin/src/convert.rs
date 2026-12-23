@@ -34,7 +34,8 @@
 //! itself in the declared type or the call fails with a typed error.
 //!
 //! Arguments and results declared `CypherValue`, `Vector` or not declared at
-//! all pass through unchanged.
+//! all pass through unchanged, except that an interned value arrives whole
+//! ([`crate::handles`]).
 
 use std::fmt;
 
@@ -563,11 +564,13 @@ fn convert_columnar(
     callee: &Callee<'_>,
     slot: Slot<'_>,
 ) -> DFResult<ColumnarValue> {
+    // Unconverted is not untouched: a callee cannot read a reference into the
+    // query's memory (`crate::handles`).
     let Some(ArgType::Primitive(target)) = declared else {
-        return Ok(col);
+        return crate::handles::materialize_columnar(col);
     };
     if &col.data_type() == target {
-        return Ok(col);
+        return crate::handles::materialize_columnar(col);
     }
     match col {
         ColumnarValue::Scalar(s) => {
@@ -639,8 +642,10 @@ pub fn convert_arg_arrays(
         .iter()
         .enumerate()
         .map(|(i, a)| match declared_arg_type(declared, i) {
-            Some(ArgType::Primitive(target)) => convert_array(a, target, callee, Slot::Arg(i)),
-            _ => Ok(std::sync::Arc::clone(a)),
+            Some(ArgType::Primitive(target)) if a.data_type() != target => {
+                convert_array(a, target, callee, Slot::Arg(i))
+            }
+            _ => Ok(crate::handles::materialize_array(a)?.unwrap_or_else(|| a.clone())),
         })
         .collect()
 }

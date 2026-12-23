@@ -34,7 +34,7 @@
 //! | 12 | Time | msgpack i64 (nanoseconds since midnight) |
 //! | 13 | DateTime | msgpack i64 (nanoseconds since epoch) |
 //! | 14 | Duration | msgpack {months, days, nanos} |
-//! | 15 | Handle | 8-byte id of an interned value (see [`handle`]) |
+//! | 15 | Handle | process nonce and id of an interned value (see [`handle`]); never stored |
 //! | 16 | Vector | msgpack array of f32 |
 //! | 17 | LocalTime | msgpack i64 (nanoseconds since midnight) |
 //! | 18 | LocalDateTime | msgpack i64 (nanoseconds since epoch) |
@@ -67,13 +67,13 @@ pub const TAG_DATE: u8 = 11;
 pub const TAG_TIME: u8 = 12;
 pub const TAG_DATETIME: u8 = 13;
 pub const TAG_DURATION: u8 = 14;
-/// An interned value: an 8-byte id naming an entry in [`handle`]'s registry.
+/// An interned value: an id naming an entry in [`handle`]'s registry.
 ///
 /// A `collect()` of *n* entities is one opaque blob, and every operator above
 /// copies its input columns forward once per output row — so a traversal
 /// re-materialises the whole list per fan-out row, `rows × list_size` bytes,
 /// which is what OOM-kills LDBC IC3 and IC12 at SF1. A handle makes the copy
-/// 9 bytes regardless of the list's size. See the module docs on [`handle`].
+/// 17 bytes regardless of the list's size. See the module docs on [`handle`].
 pub const TAG_HANDLE: u8 = 15;
 pub const TAG_VECTOR: u8 = 16;
 pub const TAG_LOCALTIME: u8 = 17;
@@ -87,7 +87,7 @@ pub mod handle {
     //!
     //! [`super::TAG_HANDLE`] blobs carry an id into the registry here instead
     //! of the value's own bytes, so `arrow::compute::take` and
-    //! `ScalarValue::to_array_of_size` copy 9 bytes per row rather than the
+    //! `ScalarValue::to_array_of_size` copy 17 bytes per row rather than the
     //! whole encoding. [`super::decode`] resolves a handle transparently, which
     //! is why none of its ~45 call sites had to change.
     //!
@@ -101,27 +101,111 @@ pub mod handle {
     //!
     //! Lifetime is bounded by [`HandleScope`], not by the process: the scope
     //! owns every id registered through it and removes them on drop. One scope
-    //! lives for one query execution.
+    //! lives for one plan's execution, a sub-plan's (`CALL { }`, `EXISTS { }`, a
+    //! Locy rule body) included: a body that runs once per outer row releases
+    //! what it interned with the row, instead of holding it to the end of the
+    //! statement.
     //!
     //! # A handle must never escape
     //!
     //! It is meaningless in another process and dangling after its scope ends,
-    //! so it must not reach durable storage, a plugin, or a returned result.
-    //! Use [`super::materialize`] at those boundaries. Resolution fails loudly rather
-    //! than yielding `Null`, so an escape is a visible error and never a
-    //! silently wrong answer.
+    //! so it must not reach durable storage, a plugin, a returned result or the
+    //! plan around a sub-plan. Use [`super::materialize`] at those boundaries.
+    //! Resolution fails loudly rather than yielding `Null`, so an escape is a
+    //! visible error and never a silently wrong answer.
+    //!
+    //! # A handle is not a key
+    //!
+    //! Two equal values interned apart have different handles, and an interned
+    //! value and an equal inline one always differ. So nothing may group,
+    //! deduplicate, join or look up by the bytes of a `LargeBinary` value: key
+    //! it by `uni_query_functions`' `canonical_cypher_value_key` (what
+    //! `DISTINCT`, grouping, `UNION` and `PARTITION BY` do) or decode it. Bytes
+    //! are no key without handles either: `1` and `1.0` are equal and encode
+    //! apart. The canonical key of a long value is a digest, computed once per
+    //! interned value.
+    //!
+    //! # Process nonce
+    //!
+    //! A blob carries a random number drawn once per process next to the id.
+    //! Ids restart at 1 in every process, so with the id alone a handle that
+    //! had been stored resolved, in a later process, to whatever unrelated value
+    //! was live under the same id.
 
     use std::collections::HashMap;
+    use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock, RwLock};
 
+    use crate::api::error::UniError;
     use crate::value::Value;
+
+    /// Encoded length from which a value is worth interning.
+    ///
+    /// Bytes, because bytes are what a carried value costs per row.
+    pub const INTERN_MIN_BYTES: usize = 1024;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-    fn registry() -> &'static RwLock<HashMap<u64, Arc<Value>>> {
-        static REGISTRY: OnceLock<RwLock<HashMap<u64, Arc<Value>>>> = OnceLock::new();
+    fn registry() -> &'static RwLock<HashMap<u64, Arc<Interned>>> {
+        static REGISTRY: OnceLock<RwLock<HashMap<u64, Arc<Interned>>>> = OnceLock::new();
         REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    /// The number that marks this process's handles.
+    pub(super) fn nonce() -> u64 {
+        static NONCE: OnceLock<u64> = OnceLock::new();
+        *NONCE.get_or_init(|| {
+            // `RandomState` is seeded by the operating system.
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            hasher.finish()
+        })
+    }
+
+    /// A value held by the registry.
+    #[derive(Debug)]
+    pub struct Interned {
+        repr: Repr,
+        group_key: OnceLock<Vec<u8>>,
+    }
+
+    #[derive(Debug)]
+    enum Repr {
+        Value(Arc<Value>),
+        /// Self-contained codec bytes. A decoded list of integers takes many
+        /// times its encoding, which matters when many values are interned.
+        Encoded(Box<[u8]>),
+    }
+
+    impl Interned {
+        /// The value itself.
+        ///
+        /// # Errors
+        ///
+        /// If the value was interned as bytes that do not decode.
+        pub fn value(&self) -> Result<Value, UniError> {
+            match &self.repr {
+                Repr::Value(v) => Ok(v.as_ref().clone()),
+                Repr::Encoded(bytes) => super::decode(bytes),
+            }
+        }
+
+        /// The value's grouping key, computed by `compute` on the first use.
+        ///
+        /// Kept beside the value because a carried value is grouped on once per
+        /// row, and computing the key reads all of it.
+        ///
+        /// # Errors
+        ///
+        /// As [`Self::value`].
+        pub fn group_key(&self, compute: impl FnOnce(Value) -> Vec<u8>) -> Result<&[u8], UniError> {
+            if let Some(key) = self.group_key.get() {
+                return Ok(key);
+            }
+            let key = compute(self.value()?);
+            Ok(self.group_key.get_or_init(|| key))
+        }
     }
 
     /// Owns the ids registered through it and releases them when dropped.
@@ -141,9 +225,29 @@ pub mod handle {
 
         /// Intern `value`, returning the id that names it.
         pub fn register(&self, value: Arc<Value>) -> u64 {
+            self.insert(Repr::Value(value))
+        }
+
+        /// Intern `encoded` when it is long enough to be worth it.
+        ///
+        /// Returns the bytes a row should carry: a handle's, or `encoded`
+        /// itself. `encoded` must be a self-contained encoding.
+        #[must_use]
+        pub fn intern_encoded(&self, encoded: Vec<u8>) -> Vec<u8> {
+            if encoded.len() < INTERN_MIN_BYTES {
+                return encoded;
+            }
+            super::encode_handle(self.insert(Repr::Encoded(encoded.into_boxed_slice())))
+        }
+
+        fn insert(&self, repr: Repr) -> u64 {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let entry = Arc::new(Interned {
+                repr,
+                group_key: OnceLock::new(),
+            });
             if let Ok(mut reg) = registry().write() {
-                reg.insert(id, value);
+                reg.insert(id, entry);
             }
             if let Ok(mut ids) = self.ids.write() {
                 ids.push(id);
@@ -180,7 +284,7 @@ pub mod handle {
     }
 
     /// The interned value for `id`, or `None` if no live scope owns it.
-    pub fn resolve(id: u64) -> Option<Arc<Value>> {
+    pub fn resolve(id: u64) -> Option<Arc<Interned>> {
         registry().read().ok()?.get(&id).cloned()
     }
 }
@@ -243,28 +347,104 @@ pub fn encode(value: &Value) -> Vec<u8> {
     buf
 }
 
-/// Encode a reference to an interned value: `[TAG_HANDLE][id as 8 LE bytes]`.
+/// Length of a handle blob: the tag, the process nonce and the id.
+const HANDLE_LEN: usize = 17;
+
+/// Length of the handle blobs of releases 4.0.0 to 6.0.0: the tag and the id.
+const LEGACY_HANDLE_LEN: usize = 9;
+
+/// Encode a reference to an interned value:
+/// `[TAG_HANDLE][nonce as 8 LE bytes][id as 8 LE bytes]`.
 ///
-/// Nine bytes regardless of how large the interned value is — that is the
+/// Seventeen bytes regardless of how large the interned value is — that is the
 /// entire point. See [`handle`] for the lifetime rules, and [`materialize`]
 /// for the boundaries at which this must be turned back into real bytes.
 pub fn encode_handle(id: u64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(9);
+    let mut buf = Vec::with_capacity(HANDLE_LEN);
     buf.push(TAG_HANDLE);
+    buf.extend_from_slice(&handle::nonce().to_le_bytes());
     buf.extend_from_slice(&id.to_le_bytes());
     buf
 }
 
-/// Whether `bytes` is a handle blob rather than a self-contained encoding.
+/// The id in `bytes`, if they are a handle this process made.
+fn own_handle_id(bytes: &[u8]) -> Option<u64> {
+    let payload = bytes
+        .strip_prefix(&[TAG_HANDLE])
+        .filter(|p| p.len() == HANDLE_LEN - 1)?;
+    let (nonce, id) = payload.split_at(8);
+    (nonce == handle::nonce().to_le_bytes())
+        .then(|| id.try_into().ok().map(u64::from_le_bytes))
+        .flatten()
+}
+
+/// Whether `bytes` is a handle blob of this process, live or not.
+///
+/// The process nonce makes a false match on other bytes impossible in
+/// practice, so this may be asked of raw bytes too.
 pub fn is_handle(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&TAG_HANDLE)
+    own_handle_id(bytes).is_some()
+}
+
+/// The interned entry `bytes` names, or `None` if they are not a handle.
+///
+/// # Errors
+///
+/// For any other [`TAG_HANDLE`] blob: a handle whose scope has ended, one
+/// another process made, or one that is malformed.
+pub fn resolve_handle(bytes: &[u8]) -> Result<Option<std::sync::Arc<handle::Interned>>, UniError> {
+    if bytes.first() != Some(&TAG_HANDLE) {
+        return Ok(None);
+    }
+    let message = match own_handle_id(bytes) {
+        Some(id) => match handle::resolve(id) {
+            Some(entry) => return Ok(Some(entry)),
+            None => format!(
+                "interned value {id} is no longer live — a handle escaped the query scope \
+                 that owned it"
+            ),
+        },
+        None if bytes.len() == LEGACY_HANDLE_LEN => "a query-internal reference was stored \
+             in place of a value by a release between 4.0.0 and 6.0.0; the value itself \
+             was not stored and cannot be recovered"
+            .to_string(),
+        None => format!(
+            "a query-internal reference of {} bytes was not made by this process",
+            bytes.len()
+        ),
+    };
+    Err(UniError::Storage {
+        message,
+        source: None,
+    })
+}
+
+/// Refuse `value` if it holds a handle's bytes.
+///
+/// For the write paths. [`encode`] cannot emit a handle, but one that some
+/// decoder mistook for opaque bytes reaches it as a [`Value::Bytes`], and was
+/// stored that way.
+///
+/// # Errors
+///
+/// When a handle of this process is found, at any depth of lists and maps.
+pub fn refuse_handle(value: &Value) -> Result<(), UniError> {
+    match value {
+        Value::Bytes(bytes) if is_handle(bytes) => Err(UniError::Storage {
+            message: "a query-internal reference reached a write in place of its value".to_string(),
+            source: None,
+        }),
+        Value::List(items) => items.iter().try_for_each(refuse_handle),
+        Value::Map(map) => map.values().try_for_each(refuse_handle),
+        _ => Ok(()),
+    }
 }
 
 /// Resolve any handle in `bytes` into a self-contained encoding.
 ///
 /// Call this at every boundary a handle must not cross — durable storage, the
-/// plugin/IPC surface, and returned results. Bytes that contain no handle are
-/// returned unchanged, so this is safe to apply broadly.
+/// plugin/IPC surface, a sub-plan's output and returned results. Bytes that are
+/// not a handle are returned unchanged, so this is safe to apply broadly.
 ///
 /// # Errors
 ///
@@ -276,6 +456,29 @@ pub fn materialize(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, UniError>
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     Ok(std::borrow::Cow::Owned(encode(&decode(bytes)?)))
+}
+
+/// Decode `bytes`, or take them as opaque bytes if they are no codec value.
+///
+/// For a column nothing marks as holding one or the other. A blob of a
+/// handle's shape is an error, not opaque bytes: read as such, a list that had
+/// outlived its scope came back as the bytes of its handle, and a write stored
+/// them.
+///
+/// # Errors
+///
+/// For a blob of the shape of a handle that does not resolve.
+pub fn decode_or_opaque(bytes: &[u8]) -> Result<Value, UniError> {
+    match decode(bytes) {
+        Ok(value) => Ok(value),
+        Err(e)
+            if bytes.first() == Some(&TAG_HANDLE)
+                && matches!(bytes.len(), HANDLE_LEN | LEGACY_HANDLE_LEN) =>
+        {
+            Err(e)
+        }
+        Err(_) => Ok(Value::Bytes(bytes.to_vec())),
+    }
 }
 
 /// Decode tagged MessagePack bytes to a Value.
@@ -294,22 +497,10 @@ pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
         // Resolved through the registry rather than parsed. Fails loudly on a
         // dangling id: a handle that outlived its scope is a scoping bug, and
         // returning Null here would turn it into a wrong answer.
-        TAG_HANDLE => {
-            let id_bytes: [u8; 8] = payload.try_into().map_err(|_| UniError::Storage {
-                message: format!("handle payload must be 8 bytes, got {}", payload.len()),
-                source: None,
-            })?;
-            let id = u64::from_le_bytes(id_bytes);
-            handle::resolve(id)
-                .map(|v| (*v).clone())
-                .ok_or_else(|| UniError::Storage {
-                    message: format!(
-                        "interned value {id} is no longer live — a handle escaped the query \
-                         scope that owned it"
-                    ),
-                    source: None,
-                })
-        }
+        TAG_HANDLE => match resolve_handle(bytes)? {
+            Some(entry) => entry.value(),
+            None => unreachable!("the tag was just matched"),
+        },
         TAG_BOOL => Ok(Value::Bool(decode_msgpack(payload, "bool")?)),
         TAG_INT => Ok(Value::Int(decode_msgpack(payload, "int")?)),
         TAG_FLOAT => Ok(Value::Float(decode_msgpack(payload, "float")?)),
@@ -1256,15 +1447,15 @@ mod handle_tests {
         assert_eq!(decode(&encode_handle(id)).unwrap(), v);
     }
 
-    /// The reason for the whole design: the blob a row carries is 9 bytes
+    /// The reason for the whole design: the blob a row carries is 17 bytes
     /// however large the value is, so replicating it costs nothing.
     #[test]
     fn a_handle_blob_does_not_grow_with_the_value() {
         let scope = HandleScope::new();
         let small = scope.register(Arc::new(list_of(1)));
         let large = scope.register(Arc::new(list_of(10_000)));
-        assert_eq!(encode_handle(small).len(), 9);
-        assert_eq!(encode_handle(large).len(), 9);
+        assert_eq!(encode_handle(small).len(), HANDLE_LEN);
+        assert_eq!(encode_handle(large).len(), HANDLE_LEN);
         assert!(
             encode(&list_of(10_000)).len() > 10_000,
             "the inline encoding is what we are avoiding"
@@ -1349,6 +1540,77 @@ mod handle_tests {
             materialize(&plain).unwrap(),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// A stored handle from an earlier process names an id that may be live
+    /// here under another value. It resolved to that value; now neither the
+    /// 9-byte form of releases 4.0.0 to 6.0.0 nor a foreign nonce does.
+    #[test]
+    fn a_handle_of_another_process_never_resolves() {
+        let scope = HandleScope::new();
+        let id = scope.register(Arc::new(list_of(8)));
+
+        let mut legacy = vec![TAG_HANDLE];
+        legacy.extend_from_slice(&id.to_le_bytes());
+        let mut foreign = encode_handle(id);
+        foreign[1] ^= 0xFF;
+        for (blob, says) in [
+            (legacy, "cannot be recovered"),
+            (foreign, "not made by this process"),
+            (vec![TAG_HANDLE], "not made by this process"),
+        ] {
+            assert!(!is_handle(&blob));
+            let err = decode(&blob).expect_err("must not resolve");
+            assert!(err.to_string().contains(says), "{blob:?}: {err}");
+        }
+    }
+
+    /// Opaque bytes stay readable, a handle's shape does not pass for them.
+    #[test]
+    fn a_dead_handle_is_not_opaque_bytes() {
+        let dead = {
+            let scope = HandleScope::new();
+            encode_handle(scope.register(Arc::new(list_of(8))))
+        };
+        assert!(decode_or_opaque(&dead).is_err());
+        let mut legacy = vec![TAG_HANDLE];
+        legacy.extend_from_slice(&3u64.to_le_bytes());
+        assert!(decode_or_opaque(&legacy).is_err());
+
+        for raw in [vec![0xFF, 0xFE], vec![TAG_HANDLE, 1, 2, 3]] {
+            assert_eq!(decode_or_opaque(&raw).unwrap(), Value::Bytes(raw));
+        }
+        assert_eq!(
+            decode_or_opaque(&encode(&Value::Int(3))).unwrap(),
+            Value::Int(3)
+        );
+    }
+
+    #[test]
+    fn a_write_refuses_a_handle_at_any_depth() {
+        let scope = HandleScope::new();
+        let blob = Value::Bytes(encode_handle(scope.register(Arc::new(list_of(8)))));
+        let nested = Value::Map(HashMap::from([(
+            "k".to_string(),
+            Value::List(vec![blob.clone()]),
+        )]));
+        assert!(refuse_handle(&blob).is_err());
+        assert!(refuse_handle(&nested).is_err());
+        assert!(refuse_handle(&Value::Bytes(vec![TAG_HANDLE; 17])).is_ok());
+        assert!(refuse_handle(&list_of(8)).is_ok());
+    }
+
+    #[test]
+    fn encoded_bytes_are_interned_from_the_threshold() {
+        let scope = HandleScope::new();
+        let small = encode(&list_of(2));
+        assert_eq!(scope.intern_encoded(small.clone()), small);
+        assert!(scope.is_empty());
+
+        let v = list_of(1000);
+        let blob = scope.intern_encoded(encode(&v));
+        assert!(is_handle(&blob));
+        assert_eq!(decode(&blob).unwrap(), v);
     }
 
     /// Materialized bytes must survive their scope — that is what makes them

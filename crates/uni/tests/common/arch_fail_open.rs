@@ -96,28 +96,14 @@ fn budget(rule: &str) -> Vec<(&'static str, usize)> {
         // `store_utils` IS the typed classifier, and `resilient_store` documents
         // in a comment why the string form was wrong. Both are tests//docs of
         // the rule rather than violations of it.
-        // A plugin yielding opaque bytes produces an unmarked LargeBinary
-        // column, because no loader stamps `uni_raw_bytes` on a yield field.
-        // Erroring there breaks every such plugin at the CALL site; the
-        // contract is pinned by
-        // `undecodable_bytes_fall_back_instead_of_erroring`.
-        "a stored-blob decode" => vec![
-            ("crates/uni-query/src/query/executor/procedure.rs", 1),
-            // Same ambiguity, one layer down. A `LargeBinary` column carries
-            // either a CypherValue or raw `Bytes`, and only the field's
-            // `uni_raw_bytes` marker separates them — so this arm can only
-            // sniff, and it degrades to `Value::Bytes`, which carries the
-            // payload, rather than to `Value::Null`, which was a legal value
-            // and the actual defect. The arms that do know their type (BTIC,
-            // the shape mismatches, the terminal fallback) error.
-            //
-            // The reach of that sniff is bounded by callers passing the hint:
-            // `type_hint_for_field` exists for exactly that, and every caller
-            // with a `Field` in scope now uses it. What remains is callers that
-            // genuinely hold only an `ArrayRef` — a UDF handed one column, a
-            // Locy output tuple — where nothing has recorded which kind it is.
-            ("crates/uni-store/src/storage/arrow_convert.rs", 1),
-        ],
+        // None. An unmarked `LargeBinary` column carries either a CypherValue
+        // or a plugin's raw bytes, and reading it goes through
+        // `cypher_value_codec::decode_or_opaque`, which hands back undecodable
+        // bytes as `Value::Bytes` (pinned by
+        // `undecodable_bytes_fall_back_instead_of_erroring`) but refuses a
+        // reference to an interned value. The two sites that swallowed the
+        // decode error themselves stored such references as bytes (#372).
+        "a stored-blob decode" => Vec::new(),
         "contains(\"not found\")" => vec![
             ("crates/uni-store/src/store_utils.rs", 1),
             ("crates/uni-store/src/storage/resilient_store.rs", 2),

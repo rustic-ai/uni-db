@@ -53,13 +53,13 @@ use uni_common::core::id::Vid;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_plugin::metered::OperatorMeter;
 use uni_store::backend::types::{CmpOp, FilterExpr, Scalar};
+pub(crate) use uni_store::runtime::columnar_scan::{
+    BlobEncoding, build_property_column_static, property_field, resolve_property_type,
+};
 use uni_store::runtime::columnar_scan::{
     L0PropertyPrefilter, build_overflow_property_column, drop_superseded_pushdown_rows,
     extract_from_overflow_blob, filter_deleted_rows, filter_l0_label_overwrites,
     filter_l0_tombstones, merge_lance_and_l0, mvcc_dedup_to_option, resolve_l0_property,
-};
-pub(crate) use uni_store::runtime::columnar_scan::{
-    build_property_column_static, property_field, resolve_property_type,
 };
 
 /// Graph scan execution plan.
@@ -2988,8 +2988,14 @@ fn map_to_schemaless_output_schema(
                 // nothing distinguished that from the property genuinely being
                 // absent (#233). The enclosing function already returns a
                 // `DFResult`, so the failure has somewhere to go.
-                let col = build_property_column_static(&vids, &prop_values, prop, &expected_type)
-                    .map_err(|e| {
+                let col = build_property_column_static(
+                    &vids,
+                    &prop_values,
+                    prop,
+                    &expected_type,
+                    BlobEncoding::Tagged,
+                )
+                .map_err(|e| {
                     crate::typed_error::df_error_with(
                         format!("building column for property '{prop}': {e}"),
                         e,

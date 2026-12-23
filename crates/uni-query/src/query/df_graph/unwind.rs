@@ -761,14 +761,14 @@ impl GraphUnwindStream {
         col_name: &str,
         row_idx: usize,
     ) -> DFResult<Value> {
-        let col = batch.column_by_name(col_name).ok_or_else(|| {
+        let col_idx = batch.schema().index_of(col_name).map_err(|_| {
             datafusion::error::DataFusionError::Execution(format!(
                 "Column '{}' not found for UNWIND",
                 col_name
             ))
         })?;
 
-        arrow_to_json_value(col.as_ref(), row_idx)
+        batch_cell_value(batch, col_idx, row_idx)
     }
 
     /// Build output batch from expansions.
@@ -980,7 +980,32 @@ impl RecordBatchStream for GraphUnwindStream {
     }
 }
 
+/// The value of column `col_idx` of `batch` at `row`.
+///
+/// Reads the column's field as well as its array: a declared `Bytes` column
+/// holds raw bytes, and only its field's marker tells them from a tagged value.
+///
+/// # Errors
+///
+/// As [`arrow_to_json_value`].
+pub(crate) fn batch_cell_value(batch: &RecordBatch, col_idx: usize, row: usize) -> DFResult<Value> {
+    use uni_store::runtime::columnar_scan::BlobEncoding;
+
+    let array = batch.column(col_idx).as_ref();
+    if BlobEncoding::of_field(batch.schema().field(col_idx)) == BlobEncoding::Raw {
+        return uni_store::storage::arrow_convert::arrow_to_value(
+            array,
+            row,
+            Some(&uni_common::DataType::Bytes),
+        )
+        .map_err(crate::typed_error::df_error);
+    }
+    arrow_to_json_value(array, row)
+}
+
 /// Convert an Arrow array value at a specific row to `uni_common::Value`.
+///
+/// For a column of a batch use [`batch_cell_value`], which knows raw bytes.
 ///
 /// # Errors
 ///
@@ -1064,7 +1089,7 @@ pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Val
         if let Ok(uni_val) = uni_common::cypher_value_codec::decode(bytes) {
             return Ok(uni_val);
         }
-        // Fallback: try plain JSON text
+        // Fallback: try plain JSON text, which never begins with a codec tag
         if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(bytes) {
             return Ok(Value::from(parsed));
         }
@@ -1072,11 +1097,19 @@ pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Val
         // holds a CypherValue rather than opaque bytes, so the payload is
         // returned as bytes — the canonical decoder's documented contract
         // (`arrow_to_value`) — not as `NULL`, which lost it.
-        return Ok(Value::Bytes(bytes.to_vec()));
+        return uni_common::cypher_value_codec::decode_or_opaque(bytes)
+            .map_err(crate::typed_error::df_error);
     }
 
     // Struct — convert fields to a Map so keys()/properties() UDFs work
-    if let Some(s) = any.downcast_ref::<arrow_array::StructArray>() {
+    // A struct that encodes a value (a DateTime, a Time, a sparse vector) is not
+    // one: read as a map, a `time(...)` crossing `CALL { }` came out as
+    // `{nanos_since_midnight, offset_seconds}`. It takes the canonical decoder.
+    if let Some(s) = any.downcast_ref::<arrow_array::StructArray>()
+        && !uni_common::core::schema::is_datetime_struct(array.data_type())
+        && !uni_common::core::schema::is_time_struct(array.data_type())
+        && !uni_common::core::schema::is_sparse_vector_struct(array.data_type())
+    {
         let mut map = HashMap::new();
         for (field, child) in s.fields().iter().zip(s.columns()) {
             map.insert(

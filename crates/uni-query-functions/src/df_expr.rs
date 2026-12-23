@@ -956,10 +956,8 @@ fn translate_list_literal(items: &[Expr], context: Option<&TranslationContext>) 
         || has_temporal
         || has_int_and_float
     {
-        // Try to convert all items to JSON values for CypherValue encoding
-        if let Some(json_array) = try_items_to_json(items) {
-            let uni_val: uni_common::Value = serde_json::Value::Array(json_array).into();
-            let cv_bytes = uni_common::cypher_value_codec::encode(&uni_val);
+        if let Some(values) = literal_values(items) {
+            let cv_bytes = uni_common::cypher_value_codec::encode(&Value::List(values));
             return Ok(lit(ScalarValue::LargeBinary(Some(cv_bytes))));
         }
         // Non-literal items (e.g. variables): delegate to _make_cypher_list UDF
@@ -1054,10 +1052,9 @@ fn translate_in_expression(
     // DataFusion's native in_list() requires homogeneous types and would fail
     // for cases like `1 IN ['1', 2]`.
     if let Expr::List(items) = list {
-        if let Some(json_array) = try_items_to_json(items) {
-            // All-literal list -> encode directly as CypherValue (no round-trip through string)
-            let uni_val: uni_common::Value = serde_json::Value::Array(json_array).into();
-            let cv_bytes = uni_common::cypher_value_codec::encode(&uni_val);
+        if let Some(values) = literal_values(items) {
+            // All-literal list -> encode directly as CypherValue
+            let cv_bytes = uni_common::cypher_value_codec::encode(&Value::List(values));
             let list_literal = lit(ScalarValue::LargeBinary(Some(cv_bytes)));
             Ok(dummy_udf_expr("_cypher_in", vec![left_expr, list_literal]))
         } else {
@@ -1073,7 +1070,7 @@ fn translate_in_expression(
         let right_expr = cypher_expr_to_df(list, context)?;
 
         // Use _cypher_in UDF for dynamic arrays. This handles all list
-        // representations (native List, Utf8 json-encoded, LargeBinary CypherValue)
+        // representations (native List, LargeBinary CypherValue)
         // uniformly via Value-level conversion, and implements full Cypher
         // 3-valued IN semantics (null propagation).
         if matches!(right_expr, DfExpr::Literal(ScalarValue::Null, _)) {
@@ -1168,34 +1165,25 @@ fn translate_map_projection(
     Ok(dummy_udf_expr("_map_project", args))
 }
 
-/// Try to convert a slice of Cypher expressions to JSON values.
-/// Returns `None` if any item is not a compile-time-evaluable literal/list/map.
-fn try_expr_to_json(expr: &Expr) -> Option<serde_json::Value> {
+/// The value of a literal, or of a list or map made only of literals.
+///
+/// Returns `None` if any item is not known at compile time.
+fn literal_value(expr: &Expr) -> Option<Value> {
     match expr {
-        Expr::Literal(CypherLiteral::Null) => Some(serde_json::Value::Null),
-        Expr::Literal(CypherLiteral::Bool(b)) => Some(serde_json::Value::Bool(*b)),
-        Expr::Literal(CypherLiteral::Integer(i)) => {
-            Some(serde_json::Value::Number(serde_json::Number::from(*i)))
-        }
-        Expr::Literal(CypherLiteral::Float(f)) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .or(Some(serde_json::Value::Null)),
-        Expr::Literal(CypherLiteral::String(s)) => Some(serde_json::Value::String(s.clone())),
-        Expr::List(items) => try_items_to_json(items).map(serde_json::Value::Array),
-        Expr::Map(entries) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in entries {
-                map.insert(k.clone(), try_expr_to_json(v)?);
-            }
-            Some(serde_json::Value::Object(map))
-        }
+        Expr::Literal(lit) => Some(lit.to_value()),
+        Expr::List(items) => literal_values(items).map(Value::List),
+        Expr::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| Some((k.clone(), literal_value(v)?)))
+            .collect::<Option<_>>()
+            .map(Value::Map),
         _ => None,
     }
 }
 
-/// Try to convert a list of Cypher expressions to JSON values.
-fn try_items_to_json(items: &[Expr]) -> Option<Vec<serde_json::Value>> {
-    items.iter().map(try_expr_to_json).collect()
+/// The values of `items`, if every one is a literal ([`literal_value`]).
+fn literal_values(items: &[Expr]) -> Option<Vec<Value>> {
+    items.iter().map(literal_value).collect()
 }
 
 /// Convert a CypherLiteral to a DataFusion scalar value.
@@ -1425,7 +1413,9 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
         Value::SparseVector { .. } => Ok(ScalarValue::LargeBinary(Some(
             uni_common::cypher_value_codec::encode(value),
         ))),
-        Value::Bytes(b) => Ok(ScalarValue::LargeBinary(Some(b.clone()))),
+        // Tagged like every other value: a scalar carries no field to mark raw
+        // bytes on, so verbatim bytes that spell a tagged value were read as it
+        // (`RETURN $b` with the bytes 02 05 returned the integer 5).
         // Graph entities encode as CypherValue, like `Value::Vector` above.
         //
         // They used to fall into the JSON catch-all below, which puts a JSON
@@ -1437,13 +1427,11 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
         Value::Node(_) | Value::Edge(_) | Value::Path(_) => Ok(ScalarValue::LargeBinary(Some(
             uni_common::cypher_value_codec::encode(value),
         ))),
-        // For other complex types, fall back to JSON encoding
-        other => {
-            let json_val: serde_json::Value = other.clone().into();
-            let json_str = serde_json::to_string(&json_val)
-                .map_err(|e| anyhow!("Failed to serialize value: {}", e))?;
-            Ok(ScalarValue::LargeBinary(Some(json_str.into_bytes())))
-        }
+        // Anything else in the same tagged encoding. A binary vector was JSON
+        // text and came back as a list.
+        other => Ok(ScalarValue::LargeBinary(Some(
+            uni_common::cypher_value_codec::encode(other),
+        ))),
     }
 }
 
@@ -4443,10 +4431,12 @@ fn coerce_aggregate_function(
             // a bit-exact float comparison gets wrong for `-0.0` / `0.0` and
             // for NaNs of either sign; key the argument on its class.
             //
-            // Not for `collect`, whose accumulator dedups by class itself: the
-            // key would replace each value, so `collect(DISTINCT x)` over
-            // `[1.0, 1]` listed the class key `1` rather than the first value
-            // seen, `1.0`, which `RETURN DISTINCT` keeps.
+            // The key replaces the value, so a CypherValue, list or map is
+            // keyed for `count` alone, which reads no value. Every other
+            // aggregate over one dedups by class itself (`distinct_udaf`, and
+            // `collect`'s accumulator) and folds the first value seen: keyed,
+            // `collect(DISTINCT x)` over `[1.0, 1]` listed `1` rather than
+            // `1.0`, and a long list's key is a digest, not a list.
             Ok(
                 if !agg.params.distinct || agg.func.name() == "_cypher_collect" {
                     a
@@ -4458,7 +4448,11 @@ fn coerce_aggregate_function(
                     )
                 }) {
                     dummy_udf_expr(crate::df_udfs::CYPHER_FLOAT_KEY_UDF, vec![a])
-                } else if is_decodable_cypher_value(&a, schema) {
+                } else if agg.func.name() == "count"
+                    && (is_decodable_cypher_value(&a, schema)
+                        || a.get_type(schema)
+                            .is_ok_and(|t| crate::df_udfs::nested_value_needs_key(&t)))
+                {
                     dummy_udf_expr(crate::df_udfs::CYPHER_VALUE_KEY_UDF, vec![a])
                 } else {
                     a

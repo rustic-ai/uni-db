@@ -55,7 +55,9 @@ use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 use crate::procedures_plugin::host_args::{arg, arg_with_default};
 use crate::query::df_graph::common::edge_struct_fields;
 use crate::query::df_graph::procedure_call::map_yield_to_canonical;
-use crate::query::df_graph::scan::{build_property_column_static, resolve_property_type};
+use crate::query::df_graph::scan::{
+    BlobEncoding, build_property_column_static, resolve_property_type,
+};
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
 // Rust guideline compliant
@@ -300,18 +302,18 @@ fn build_vnode_columns(
                         let col_name = format!("{}.{}", output_name, prop_name);
                         // Use the expected_schema's declared type so we
                         // emit the exact Arrow type the planner expects.
-                        let data_type = expected_schema
+                        let (data_type, blob) = expected_schema
                             .field_with_name(&col_name)
-                            .map(|f| f.data_type().clone())
-                            .unwrap_or_else(|_| resolve_property_type(prop_name, None));
-                        let col =
-                            build_property_column_static(&vids, &props_map, prop_name, &data_type)
-                                .map_err(|e| {
-                                    FnError::new(
-                                        0x830,
-                                        format!("vNode property column `{prop_name}`: {e}"),
-                                    )
-                                })?;
+                            .map(|f| (f.data_type().clone(), BlobEncoding::of_field(f)))
+                            .unwrap_or_else(|_| {
+                                (resolve_property_type(prop_name, None), BlobEncoding::Tagged)
+                            });
+                        let col = build_property_column_static(
+                            &vids, &props_map, prop_name, &data_type, blob,
+                        )
+                        .map_err(|e| {
+                            FnError::new(0x830, format!("vNode property column `{prop_name}`: {e}"))
+                        })?;
                         cols.push(col);
                     }
                 }

@@ -16,7 +16,7 @@ use crate::query::df_graph::quantifier::{QuantifierExecExpr, QuantifierType};
 use crate::query::df_graph::raw_bytes_marker;
 use crate::query::df_graph::reduce::ReduceExecExpr;
 use crate::query::df_graph::similar_to_expr::SimilarToExecExpr;
-use crate::query::df_graph::unwind::arrow_to_json_value;
+use crate::query::df_graph::unwind::batch_cell_value;
 use crate::query::similar_to::SimilarToError;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::BooleanBuilder;
@@ -3431,6 +3431,11 @@ fn body_bound_vars(query: &Query) -> HashSet<String> {
 /// CypherValue — an entity bound by `UNWIND`, which has no `{name}._vid` /
 /// `{name}._eid` column. Decided by value: the column's type alone does not
 /// say what it holds.
+///
+/// A column holding nothing but nulls counts as one. It may be an entity that
+/// is absent in every row of this batch (`endNode(e)` of an unmatched `e`), and
+/// a pattern naming it refers to that absent entity. Taken for a shadowed value
+/// instead, the name was free in the body and matched every node of the graph.
 fn cypher_value_entity_columns(
     batch: &arrow_array::RecordBatch,
 ) -> datafusion::error::Result<HashSet<String>> {
@@ -3441,17 +3446,20 @@ fn cypher_value_entity_columns(
         if name.contains('.') || name.starts_with('_') || *f.data_type() != DataType::LargeBinary {
             continue;
         }
-        let col = batch.column(i);
-        for row in 0..col.len() {
-            if !col.is_null(row)
-                && matches!(
-                    arrow_to_json_value(col.as_ref(), row)?,
-                    Value::Node(_) | Value::Edge(_)
-                )
-            {
-                out.insert(name.clone());
-                break;
+        let mut only_nulls = true;
+        let mut entity = false;
+        for row in 0..batch.num_rows() {
+            match batch_cell_value(batch, i, row)? {
+                Value::Null => {}
+                Value::Node(_) | Value::Edge(_) => {
+                    entity = true;
+                    break;
+                }
+                _ => only_nulls = false,
             }
+        }
+        if entity || only_nulls {
+            out.insert(name.clone());
         }
     }
     Ok(out)
@@ -4035,9 +4043,8 @@ fn collect_single_column(
                 batch.num_columns()
             )));
         }
-        let column = batch.column(0);
         for row in 0..batch.num_rows() {
-            out.push(arrow_to_json_value(column, row)?);
+            out.push(batch_cell_value(batch, 0, row)?);
         }
     }
     Ok(out)
@@ -4237,9 +4244,8 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
                             if b.num_columns() == 0 {
                                 continue;
                             }
-                            let col = b.column(0);
                             for i in 0..b.num_rows() {
-                                let v = arrow_to_json_value(col.as_ref(), i)?;
+                                let v = batch_cell_value(b, 0, i)?;
                                 row_values.push(Some(uni_common::cypher_value_codec::encode(&v)));
                             }
                         }

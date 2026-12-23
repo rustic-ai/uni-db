@@ -42,7 +42,8 @@ use crate::query::df_graph::nfa::{
 };
 use crate::query::df_graph::pred_dag::{PathEnumerator, PredecessorDag};
 use crate::query::df_graph::scan::{
-    PrefetchedProps, build_property_column_static, property_field, resolve_property_type,
+    BlobEncoding, PrefetchedProps, build_property_column_static, property_field,
+    resolve_property_type,
 };
 use crate::query::planner::COL_FWD;
 use arrow::compute::take;
@@ -1002,7 +1003,7 @@ fn fallback_prop_type(
     prop_name: &str,
     label_candidates: Option<&[String]>,
     graph_ctx: &GraphExecutionContext,
-) -> arrow::datatypes::DataType {
+) -> (arrow::datatypes::DataType, BlobEncoding) {
     let uni_schema = graph_ctx.storage().schema_manager().schema();
     label_candidates
         .and_then(|labels| {
@@ -1012,9 +1013,18 @@ fn fallback_prop_type(
                 std::slice::from_ref(&prop_name.to_string()),
             )
         })
-        .map_or(arrow::datatypes::DataType::LargeBinary, |merged| {
-            uni_store::runtime::columnar_scan::resolve_property_type(prop_name, Some(&merged))
-        })
+        .map_or(
+            (
+                arrow::datatypes::DataType::LargeBinary,
+                BlobEncoding::Tagged,
+            ),
+            |merged| {
+                (
+                    resolve_property_type(prop_name, Some(&merged)),
+                    BlobEncoding::of_property(prop_name, Some(&merged)),
+                )
+            },
+        )
 }
 
 /// Group target vids by which candidate label each one carries.
@@ -1192,9 +1202,14 @@ async fn build_target_property_columns(
 
         for prop_name in target_properties {
             let data_type = resolve_property_type(prop_name, label_props);
-            let column =
-                build_property_column_static(target_vids, &props_map, prop_name, &data_type)
-                    .map_err(exec_err)?;
+            let column = build_property_column_static(
+                target_vids,
+                &props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, label_props),
+            )
+            .map_err(exec_err)?;
             columns.push(column);
         }
     } else {
@@ -1282,10 +1297,15 @@ async fn build_target_property_columns(
                 // they agree, so the fallback has to produce that same type --
                 // emitting `LargeBinary` under an `Int64` field fails the batch
                 // with "column types must match schema types".
-                let data_type = fallback_prop_type(prop_name, label_candidates, graph_ctx);
-                let column =
-                    build_property_column_static(target_vids, props_map, prop_name, &data_type)
-                        .map_err(exec_err)?;
+                let (data_type, blob) = fallback_prop_type(prop_name, label_candidates, graph_ctx);
+                let column = build_property_column_static(
+                    target_vids,
+                    props_map,
+                    prop_name,
+                    &data_type,
+                    blob,
+                )
+                .map_err(exec_err)?;
                 columns.push(column);
             }
         }
@@ -1485,8 +1505,14 @@ async fn build_edge_columns(
                 continue;
             }
             let data_type = resolve_edge_property_type(prop_name, edge_type_props);
-            let column = build_property_column_static(&vid_keys, &props_map, prop_name, &data_type)
-                .map_err(exec_err)?;
+            let column = build_property_column_static(
+                &vid_keys,
+                &props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, edge_type_props),
+            )
+            .map_err(exec_err)?;
             columns.push(column);
         }
     }
@@ -6729,9 +6755,14 @@ async fn hydrate_vlp_target_properties(
 
             for prop_name in &target_properties {
                 let data_type = resolve_property_type(prop_name, label_props);
-                let column =
-                    build_property_column_static(&target_vids, &props_map, prop_name, &data_type)
-                        .map_err(exec_err)?;
+                let column = build_property_column_static(
+                    &target_vids,
+                    &props_map,
+                    prop_name,
+                    &data_type,
+                    BlobEncoding::of_property(prop_name, label_props),
+                )
+                .map_err(exec_err)?;
                 property_columns.push(column);
             }
         }
@@ -6801,6 +6832,7 @@ async fn hydrate_vlp_target_properties(
                     &props_map,
                     prop_name,
                     &arrow::datatypes::DataType::LargeBinary,
+                    BlobEncoding::Tagged,
                 )
                 .map_err(exec_err)?;
                 property_columns.push(column);

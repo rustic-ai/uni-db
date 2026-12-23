@@ -194,14 +194,7 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
 }
 
 pub(crate) fn literal_to_value(lit: &CypherLiteral) -> Value {
-    match lit {
-        CypherLiteral::Null => Value::Null,
-        CypherLiteral::Bool(b) => Value::Bool(*b),
-        CypherLiteral::Integer(i) => Value::Int(*i),
-        CypherLiteral::Float(f) => Value::Float(*f),
-        CypherLiteral::String(s) => Value::String(s.clone()),
-        CypherLiteral::Bytes(b) => Value::Bytes(b.clone()),
-    }
+    lit.to_value()
 }
 
 fn get_property(value: &Value, property: &str) -> Value {

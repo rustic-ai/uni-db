@@ -2398,11 +2398,17 @@ CALL uni.schema.relationshipTypes()
 YIELD type, sourceLabels, targetLabels, propertyCount
 RETURN type
 
+// sourceLabels and targetLabels are lists
+CALL uni.schema.relationshipTypes()
+YIELD type, sourceLabels
+WHERE 'Paper' IN sourceLabels
+RETURN type
+
 // List all edge types (alias)
 CALL uni.schema.edgeTypes()
 YIELD type, sourceLabels, targetLabels, propertyCount
 
-// List all indexes
+// List all indexes; `properties` is a list
 CALL uni.schema.indexes()
 YIELD name, type, label, properties, state
 WHERE type = 'VECTOR'

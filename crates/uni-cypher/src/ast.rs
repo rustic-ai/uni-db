@@ -628,6 +628,15 @@ pub enum CypherLiteral {
 }
 
 impl CypherLiteral {
+    /// The literal that evaluates to exactly `value`, whatever its type.
+    ///
+    /// For values Cypher has no literal syntax for: temporals, bytes, vectors
+    /// and entities.
+    #[must_use]
+    pub fn tagged(value: &Value) -> Self {
+        Self::Bytes(uni_common::cypher_value_codec::encode(value))
+    }
+
     /// Convert to `uni_common::Value` for the executor.
     pub fn to_value(&self) -> Value {
         match self {

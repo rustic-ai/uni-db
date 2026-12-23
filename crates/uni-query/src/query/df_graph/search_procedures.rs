@@ -30,7 +30,7 @@ use crate::query::df_graph::procedure_call::{
     create_empty_batch, extract_optional_filter, map_yield_to_canonical, positional_arg_error,
     require_string_arg,
 };
-use crate::query::df_graph::scan::resolve_property_type;
+use crate::query::df_graph::scan::{BlobEncoding, resolve_property_type};
 use crate::query::executor::procedure_host::QueryProcedureHost;
 use uni_query_functions::similar_to::normalize_bm25;
 
@@ -1300,7 +1300,11 @@ fn build_node_yield_columns(
         for prop_name in props {
             let data_type = resolve_property_type(prop_name, label_props);
             let column = crate::query::df_graph::scan::build_property_column_static(
-                vids, props_map, prop_name, &data_type,
+                vids,
+                props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, label_props),
             )
             .map_err(exec_err)?;
             columns.push(column);

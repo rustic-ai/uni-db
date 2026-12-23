@@ -83,6 +83,57 @@ pub fn property_field(
     }
 }
 
+/// What the cells of a `LargeBinary` property column hold.
+///
+/// Raw bytes and tagged values share that Arrow type, so a column builder
+/// cannot tell which one its reader expects from the type alone. The caller,
+/// which knows how it declares the column's field, says so: guessing from the
+/// value stored a list such as `[2, 5]` as the two bytes `02 05`, which read
+/// back as the integer 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobEncoding {
+    /// Every value in the tagged value encoding.
+    Tagged,
+    /// The bytes of a declared `Bytes` property, verbatim. The column's field
+    /// carries the `uni_raw_bytes` marker ([`property_field`]).
+    Raw,
+}
+
+impl BlobEncoding {
+    /// The encoding of a property of declared type `uni_type`; an undeclared
+    /// one is tagged.
+    #[must_use]
+    pub fn of_type(uni_type: Option<&uni_common::DataType>) -> Self {
+        match uni_type {
+            Some(uni_common::DataType::Bytes) => Self::Raw,
+            _ => Self::Tagged,
+        }
+    }
+
+    /// The encoding of property `prop` among the declared `props`.
+    #[must_use]
+    pub fn of_property(
+        prop: &str,
+        props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
+    ) -> Self {
+        Self::of_type(props.and_then(|p| p.get(prop)).map(|m| &m.r#type))
+    }
+
+    /// The encoding `field` advertises through its raw-bytes marker.
+    #[must_use]
+    pub fn of_field(field: &Field) -> Self {
+        if field
+            .metadata()
+            .get("uni_raw_bytes")
+            .is_some_and(|v| v == "true")
+        {
+            Self::Raw
+        } else {
+            Self::Tagged
+        }
+    }
+}
+
 /// Push `col_name` into `columns` if not already present.
 ///
 /// Avoids the verbose `!columns.contains(&col_name.to_string())` pattern
@@ -227,6 +278,9 @@ pub fn append_value_as_cypher_binary(
 /// 2. Overflow_json properties
 /// 3. L0 buffer properties
 ///
+/// `raw_bytes` names the projected properties declared `Bytes`, whose columns
+/// hold the bytes themselves rather than a tagged value.
+///
 /// # Precondition
 ///
 /// `projected_properties` must already contain every declared property the
@@ -249,6 +303,7 @@ pub fn build_all_props_column_for_schema_scan(
     vid_arr: &UInt64Array,
     overflow_arr: Option<&arrow_array::LargeBinaryArray>,
     projected_properties: &[String],
+    raw_bytes: &HashSet<&str>,
     l0_ctx: &L0Context,
 ) -> anyhow::Result<ArrayRef> {
     // Collect schema-defined property column names (non-internal, non-overflow, non-_all_props)
@@ -257,6 +312,13 @@ pub fn build_all_props_column_for_schema_scan(
         .filter(|p| !is_reserved_property_name(p))
         .map(String::as_str)
         .collect();
+    // A raw `Bytes` column needs its declared type to decode: read as a tagged
+    // value, bytes that happen to spell one came back as that value.
+    let hint = |prop: &str| {
+        raw_bytes
+            .contains(prop)
+            .then_some(&uni_common::DataType::Bytes)
+    };
 
     let num_rows = batch.num_rows();
     let mut builder = arrow_array::builder::LargeBinaryBuilder::new();
@@ -269,7 +331,7 @@ pub fn build_all_props_column_for_schema_scan(
         // 1. Schema-defined columns
         for &prop in &schema_props {
             if let Some(col) = batch.column_by_name(prop) {
-                let val = arrow_convert::arrow_to_value(col.as_ref(), i, None)?;
+                let val = arrow_convert::arrow_to_value(col.as_ref(), i, hint(prop))?;
                 if !val.is_null() {
                     merged_props.insert(prop.to_string(), val);
                 }
@@ -402,6 +464,7 @@ pub fn build_l0_property_column(
     vid_data: &HashMap<u64, (Properties, u64)>,
     prop_name: &str,
     data_type: &DataType,
+    blob: BlobEncoding,
 ) -> anyhow::Result<ArrayRef> {
     // Convert to Vid keys for reuse of existing build_property_column_static
     let vid_keys: Vec<Vid> = vids.iter().map(|v| Vid::from(*v)).collect();
@@ -410,7 +473,7 @@ pub fn build_l0_property_column(
         .map(|(k, (props, _))| (Vid::from(*k), props.clone()))
         .collect();
 
-    build_property_column_static(&vid_keys, &props_map, prop_name, data_type)
+    build_property_column_static(&vid_keys, &props_map, prop_name, data_type, blob)
 }
 
 /// Build a numeric column from property values using the specified builder and extractor.
@@ -434,43 +497,41 @@ macro_rules! build_numeric_column {
 }
 
 /// Build an Arrow column from property values (static version).
+///
+/// `blob` says what a `LargeBinary` column's cells hold; it does not matter
+/// for any other `data_type`.
+///
+/// # Errors
+///
+/// Fails when a `Raw` column is given a value that is not bytes, or when the
+/// Arrow column cannot be assembled.
 pub fn build_property_column_static(
     vids: &[Vid],
     props_map: &HashMap<Vid, Properties>,
     prop_name: &str,
     data_type: &DataType,
+    blob: BlobEncoding,
 ) -> anyhow::Result<ArrayRef> {
     match data_type {
         DataType::LargeBinary => {
-            // Handle CypherValue binary columns (overflow_json and Json-typed properties).
             use arrow_array::builder::LargeBinaryBuilder;
             let mut builder = LargeBinaryBuilder::new();
 
             for vid in vids {
                 match get_property_value(vid, props_map, prop_name) {
                     Some(Value::Null) | None => builder.append_null(),
-                    Some(Value::Bytes(bytes)) => {
+                    Some(Value::Bytes(bytes)) if blob == BlobEncoding::Raw => {
                         builder.append_value(&bytes);
                     }
-                    Some(Value::List(arr)) if arr.iter().all(|v| v.as_u64().is_some()) => {
-                        // Potential raw CypherValue bytes stored as list<u8> from PropertyManager.
-                        // Guard against misclassifying normal integer lists (e.g. [42, 43]) as bytes.
-                        let bytes: Vec<u8> = arr
-                            .iter()
-                            .filter_map(|v| v.as_u64().map(|n| n as u8))
-                            .collect();
-                        if uni_common::cypher_value_codec::decode(&bytes).is_ok() {
-                            builder.append_value(&bytes);
-                        } else {
-                            builder.append_value(uni_common::cypher_value_codec::encode(
-                                &Value::List(arr),
-                            ));
-                        }
+                    Some(val) if blob == BlobEncoding::Raw => {
+                        anyhow::bail!(
+                            "property '{prop_name}' is declared Bytes but holds a {}",
+                            val.type_name()
+                        );
                     }
+                    // The value's own encoding, whatever it looks like: a list
+                    // of small integers is not a byte string.
                     Some(val) => {
-                        // Encode any other property value directly via the
-                        // CypherValue codec so typed values (temporals, including
-                        // BTIC, and nested lists/maps) round-trip losslessly.
                         builder.append_value(uni_common::cypher_value_codec::encode(&val));
                     }
                 }
@@ -996,6 +1057,7 @@ pub fn build_list_property_column(
                 &elements,
                 "item",
                 inner_field.data_type(),
+                BlobEncoding::of_field(inner_field),
             )?;
             Ok(Arc::new(arrow_array::ListArray::try_new(
                 inner_field.clone(),
@@ -2479,6 +2541,7 @@ pub fn build_l0_vertex_batch(
                     &props_by_vid,
                     col_name,
                     field.data_type(),
+                    BlobEncoding::of_property(col_name, label_props),
                 )?;
                 columns.push(col);
             }
@@ -2564,7 +2627,7 @@ pub fn build_labels_column_for_known_label(
 pub fn map_to_output_schema(
     batch: &RecordBatch,
     label: &str,
-    _variable: &str,
+    label_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
     projected_properties: &[String],
     output_schema: &SchemaRef,
     l0_ctx: &L0Context,
@@ -2641,11 +2704,17 @@ pub fn map_to_output_schema(
                 }
             } else {
                 // Need to merge: schema columns + overflow_json + L0 overlay
+                let raw_bytes: HashSet<&str> = projected_properties
+                    .iter()
+                    .filter(|p| BlobEncoding::of_property(p, label_props) == BlobEncoding::Raw)
+                    .map(String::as_str)
+                    .collect();
                 let col = build_all_props_column_for_schema_scan(
                     batch,
                     vid_arr,
                     overflow_arr,
                     projected_properties,
+                    &raw_bytes,
                     l0_ctx,
                 )?;
                 columns.push(col);
@@ -3105,8 +3174,7 @@ pub async fn columnar_scan_vertex_batch(
     let mapped = map_to_output_schema(
         &filtered,
         label,
-        // `map_to_output_schema` ignores this; the caller owns column naming.
-        "",
+        label_props,
         projected_properties,
         output_schema,
         l0_ctx,
@@ -3180,6 +3248,7 @@ mod tests {
             &vid_arr,
             Some(&overflow_arr),
             &["score".to_string()],
+            &HashSet::new(),
             &L0Context::empty(),
         )
         .expect("schema-scan props column must build");
@@ -3220,6 +3289,7 @@ mod tests {
             &vids,
             Some(&blob),
             &[],
+            &HashSet::new(),
             &L0Context::empty(),
         )
         .expect_err("the blob does not decode");
@@ -3227,6 +3297,46 @@ mod tests {
     }
 
     /// Helper to build a RecordBatch with _vid, _deleted, _version columns for testing.
+    /// A dynamic column stores each value tagged, whatever its bytes would
+    /// spell; a declared `Bytes` column stores the bytes.
+    ///
+    /// The list `[2, 5]` was stored as the bytes `02 05`, which decode to the
+    /// integer 5, and `[0, 1]` as a tagged null.
+    #[test]
+    fn a_blob_column_stores_what_its_encoding_says() {
+        let ints = |xs: &[i64]| Value::List(xs.iter().copied().map(Value::Int).collect());
+        for value in [
+            ints(&[2, 5]),
+            ints(&[0, 1]),
+            ints(&[256, 5]),
+            ints(&[]),
+            Value::Bytes(vec![2, 5]),
+            Value::String("[1]".to_string()),
+        ] {
+            let vid = Vid::from(1);
+            let props = HashMap::from([(vid, HashMap::from([("p".to_string(), value.clone())]))]);
+            let build = |blob| {
+                build_property_column_static(&[vid], &props, "p", &DataType::LargeBinary, blob)
+            };
+            let column = build(BlobEncoding::Tagged).expect("a tagged column takes any value");
+            assert_eq!(
+                arrow_convert::arrow_to_value(column.as_ref(), 0, None).expect("decode"),
+                value
+            );
+            let raw = build(BlobEncoding::Raw);
+            if let Value::Bytes(bytes) = &value {
+                let column = raw.expect("a raw column takes bytes");
+                let cells = column
+                    .as_any()
+                    .downcast_ref::<arrow_array::LargeBinaryArray>()
+                    .expect("LargeBinary");
+                assert_eq!(cells.value(0), bytes.as_slice());
+            } else {
+                assert!(raw.is_err(), "{value:?} is not bytes");
+            }
+        }
+    }
+
     fn make_mvcc_batch(vids: &[u64], versions: &[u64], deleted: &[bool]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("_vid", DataType::UInt64, false),
@@ -3493,7 +3603,7 @@ mod tests {
         let result = map_to_output_schema(
             &batch,
             "Person",
-            "n",
+            None,
             &["name".to_string()],
             &output_schema,
             &l0_ctx,

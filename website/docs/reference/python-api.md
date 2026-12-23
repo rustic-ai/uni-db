@@ -1527,6 +1527,20 @@ When defining properties with strings in `SchemaBuilder`:
 | `"json"` | `Any` | Arbitrary JSON-like value |
 | `"bytes"` | `bytes` | Raw byte buffer |
 
+### Value Limits
+
+A Python value is stored as it is or refused; it is never rounded or wrapped.
+
+| Python value | Result |
+|--------------|--------|
+| `int` beyond 64 bits | `OverflowError` |
+| `Decimal`, `Fraction` or another number with an exact 64-bit float, such as `Decimal("1.5")` | stored as a float |
+| The same with no exact 64-bit float, such as `Decimal("0.1")` | `ValueError`; pass `float(x)` to round it or `str(x)` to keep every digit |
+| `datetime` before 1677-09-21 or after 2262-04-11 | `OverflowError` |
+| `datetime` or `time` whose UTC offset has a fraction of a second | `ValueError` |
+
+A string is always a string, whatever it looks like: `"123"` and `"[1,2]"` are text.
+
 ### DataType Class
 
 For programmatic type definitions, use `uni_db.DataType`:

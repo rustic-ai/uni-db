@@ -201,10 +201,13 @@ mod cv_props {
         let encoded: HashMap<&String, String> = props
             .iter()
             .map(|(k, v)| {
+                // The last gate before disk, for a mutation no writer checked.
+                uni_common::cypher_value_codec::refuse_handle(v)
+                    .map_err(serde::ser::Error::custom)?;
                 let bytes = uni_common::cypher_value_codec::encode(v);
-                (k, format!("{CV_PREFIX}{}", engine.encode(bytes)))
+                Ok((k, format!("{CV_PREFIX}{}", engine.encode(bytes))))
             })
-            .collect();
+            .collect::<Result<_, S::Error>>()?;
         encoded.serialize(s)
     }
 

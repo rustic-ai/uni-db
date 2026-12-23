@@ -39,6 +39,7 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"
+blake3 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -23,6 +23,8 @@ use datafusion::scalar::ScalarValue;
 use rhai::{Dynamic, Scope};
 use smol_str::SmolStr;
 
+use uni_common::Value;
+
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin::traits::scalar::ArgType;
@@ -328,9 +330,71 @@ fn dynamic_to_scalar_loose(d: Dynamic) -> Result<ScalarValue, FnError> {
     if let Ok(s) = d.clone().into_string() {
         return Ok(ScalarValue::Utf8(Some(s)));
     }
-    // Fallback: encode as JSON LargeUtf8 for unsupported composite types.
-    let bytes = serde_json::to_string(&d).map_err(|e| FnError::new(0x13, e.to_string()))?;
-    Ok(ScalarValue::LargeUtf8(Some(bytes)))
+    tagged_scalar(&d)
+}
+
+/// `d` in the tagged value encoding, the engine's form of a dynamic value.
+///
+/// A composite result was JSON *text*, which was a map or a list only to the
+/// functions that parsed JSON-looking text, and a string everywhere else.
+///
+/// # Errors
+/// Returns [`FnError`] if `d` holds a value with no Cypher counterpart.
+fn tagged_scalar(d: &Dynamic) -> Result<ScalarValue, FnError> {
+    let value = dynamic_to_value(d)?;
+    Ok(ScalarValue::LargeBinary(
+        (!value.is_null()).then(|| uni_common::cypher_value_codec::encode(&value)),
+    ))
+}
+
+/// Convert a Rhai `Dynamic` to the Cypher value it denotes.
+///
+/// # Errors
+/// Returns [`FnError`] for a value with no Cypher counterpart (a function
+/// pointer, a timestamp, a host object).
+fn dynamic_to_value(d: &Dynamic) -> Result<Value, FnError> {
+    if d.is_unit() {
+        return Ok(Value::Null);
+    }
+    if let Ok(b) = d.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    if let Ok(i) = d.as_int() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = d.as_float() {
+        return Ok(Value::Float(f));
+    }
+    if let Ok(c) = d.as_char() {
+        return Ok(Value::String(c.to_string()));
+    }
+    if let Ok(s) = d.as_immutable_string_ref() {
+        return Ok(Value::String(s.to_string()));
+    }
+    if let Ok(items) = d.as_array_ref() {
+        return items
+            .iter()
+            .map(dynamic_to_value)
+            .collect::<Result<_, _>>()
+            .map(Value::List);
+    }
+    if let Ok(entries) = d.as_map_ref() {
+        return entries
+            .iter()
+            .map(|(k, v)| Ok((k.to_string(), dynamic_to_value(v)?)))
+            .collect::<Result<_, FnError>>()
+            .map(Value::Map);
+    }
+    if let Ok(blob) = d.as_blob_ref() {
+        return Ok(Value::Bytes(blob.to_vec()));
+    }
+    Err(FnError::new(
+        0x13,
+        format!(
+            "Rhai aggregate finalize: a {} has no Cypher value",
+            d.type_name()
+        ),
+    ))
 }
 
 /// Coerce a finalize result to the aggregate's declared return type.
@@ -340,14 +404,14 @@ fn dynamic_to_scalar_loose(d: Dynamic) -> Result<ScalarValue, FnError> {
 /// via `return_type()`. A unit result becomes a typed null of the declared
 /// type (not an untyped `ScalarValue::Null`), and numeric results are
 /// widened/narrowed to the target primitive (e.g. an `INT` finalize under a
-/// `Float64` return becomes `Float64`). A non-primitive declared return
-/// falls back to the value-directed [`dynamic_to_scalar_loose`].
+/// `Float64` return becomes `Float64`). A `CypherValue` return (`"map"`,
+/// `"object"`, `"any"`) is encoded by [`tagged_scalar`], whatever the value.
 ///
 /// # Errors
 /// Returns [`FnError`] if the value cannot be coerced to the declared type.
 fn dynamic_to_scalar_typed(name: &str, d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnError> {
     let ArgType::Primitive(dt) = ret else {
-        return dynamic_to_scalar_loose(d);
+        return tagged_scalar(&d);
     };
     coerce_dynamic_to_datatype(name, d, dt)
 }
@@ -411,17 +475,10 @@ fn coerce_dynamic_to_datatype(
             .into_string()
             .map(|s| ScalarValue::Utf8(Some(s)))
             .map_err(|_| type_err("string")),
-        DataType::LargeUtf8 => match d.clone().into_string() {
-            // A plain string returns verbatim; a composite value (map/array)
-            // is JSON-encoded, matching the aggregate "map"/"object"/"any"
-            // return convention in `build_agg_signature`.
-            Ok(s) => Ok(ScalarValue::LargeUtf8(Some(s))),
-            Err(_) => {
-                let bytes =
-                    serde_json::to_string(&d).map_err(|e| FnError::new(0x13, e.to_string()))?;
-                Ok(ScalarValue::LargeUtf8(Some(bytes)))
-            }
-        },
+        DataType::LargeUtf8 => d
+            .into_string()
+            .map(|s| ScalarValue::LargeUtf8(Some(s)))
+            .map_err(|_| type_err("string")),
         DataType::Null => Ok(ScalarValue::Null),
         // Other declared types: best-effort value-directed conversion.
         _ => dynamic_to_scalar_loose(d),
@@ -447,11 +504,9 @@ pub fn build_agg_signature(
         .iter()
         .map(|s| type_name_to_argtype(s))
         .collect::<Result<_, _>>()?;
-    // Return type for aggregates: aggregates often return a map; fall
-    // back to LargeUtf8 when the wire-name maps to nothing we can encode
-    // as a primitive (e.g. "map").
+    // An aggregate may return a map or a list, which is no Arrow primitive.
     let return_type = match returns.trim().to_ascii_lowercase().as_str() {
-        "map" | "object" | "any" => ArgType::Primitive(DataType::LargeUtf8),
+        "map" | "object" | "any" => ArgType::CypherValue,
         _ => type_name_to_argtype(returns)?,
     };
     Ok(AggSignature {

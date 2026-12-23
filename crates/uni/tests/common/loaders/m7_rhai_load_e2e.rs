@@ -77,3 +77,61 @@ async fn load_rhai_plugin_rejects_bad_script() {
     let msg = format!("{err}");
     assert!(msg.contains("rhai"), "error should mention rhai: {msg}");
 }
+
+/// A string that crosses a returning subquery reaches a script function that
+/// declares a string argument (#375). The value arrived in the engine's dynamic
+/// encoding, which the script bridge refused: "expected Utf8 array, got
+/// LargeBinary".
+#[tokio::test]
+async fn a_string_returned_by_a_subquery_reaches_a_rhai_scalar() -> anyhow::Result<()> {
+    const PLUGIN: &str = r#"
+        fn uni_manifest() {
+            #{
+                id: "probe.strings", version: "0.1.0", determinism: "pure",
+                scalar_fns: [#{ name: "lengthof", args: ["string"], returns: "int" }],
+            }
+        }
+        fn lengthof(x) { x.len() }
+    "#;
+    let db = uni_db::Uni::in_memory().build().await?;
+    let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
+    db.load_rhai_plugin(&uni_plugin_rhai::RhaiLoader::new(), PLUGIN, &caps)?;
+    // The reported shapes: a literal, bound or unwound.
+    for source in ["WITH 'abc' AS x", "UNWIND ['abc'] AS x"] {
+        for binding in ["WITH x AS y", "CALL { WITH x RETURN x AS y }"] {
+            for arg in ["y", "toString(y)"] {
+                let q = format!("{source} {binding} RETURN probe.strings.lengthof({arg}) AS n");
+                let rows = db.session().query(&q).await?;
+                assert_eq!(rows.rows()[0].get::<i64>("n")?, 3, "{q}");
+            }
+        }
+    }
+    let long = "x".repeat(3000);
+    for source in [
+        "WITH $s AS x",
+        "UNWIND [$s] AS x",
+        "UNWIND [$s, 1] AS x WITH x LIMIT 1",
+    ] {
+        for binding in [
+            "WITH x AS y",
+            "CALL { WITH x RETURN x AS y }",
+            "CALL { WITH x UNWIND [x] AS z RETURN z AS y }",
+            "CALL { WITH x WITH collect(x) AS l RETURN l[0] AS y }",
+        ] {
+            for arg in ["y", "toString(y)"] {
+                for s in ["abc", "123", "[1]", &long] {
+                    let q = format!("{source} {binding} RETURN probe.strings.lengthof({arg}) AS n");
+                    let rows = db
+                        .session()
+                        .query_with(&q)
+                        .param("s", s.to_owned())
+                        .fetch_all()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{q}: {e}"))?;
+                    assert_eq!(rows.rows()[0].get::<i64>("n")?, s.len() as i64, "{q}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

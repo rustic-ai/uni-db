@@ -382,3 +382,35 @@ async fn in_query_procedure_call_node_yield_after_match() -> Result<()> {
     assert_eq!(ids.len(), 2, "each row's call mints its own node");
     Ok(())
 }
+
+/// `YIELD x AS y` names the column `y` in a per-row call, as in a standalone
+/// one; the column kept its own name there, and `y` was NULL.
+#[tokio::test]
+async fn in_query_procedure_call_yields_under_the_alias() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("P")
+        .done()
+        .edge_type("E", &["P"], &["P"])
+        .apply()
+        .await?;
+    for (yields, returns) in [
+        ("type AS t", "t"),
+        ("type AS t, propertyCount AS n", "t"),
+        ("type, propertyCount AS n", "type"),
+        // The alias of one yield is the name of another.
+        (
+            "type AS propertyCount, propertyCount AS type",
+            "propertyCount",
+        ),
+    ] {
+        for prefix in ["", "UNWIND [1, 2] AS i "] {
+            let q =
+                format!("{prefix}CALL uni.schema.edgeTypes() YIELD {yields} RETURN {returns} AS r");
+            let rows = bag(&db, &q).await?;
+            let want = vec!["[String(\"E\")]"; if prefix.is_empty() { 1 } else { 2 }];
+            assert_eq!(rows, want, "{q}");
+        }
+    }
+    Ok(())
+}

@@ -62,6 +62,7 @@ pub mod circuit_breaker;
 pub mod convert;
 pub mod errors;
 pub mod fs_guard;
+pub mod handles;
 pub mod hex;
 pub mod host;
 pub mod host_services;

@@ -130,14 +130,7 @@ pub fn eval_expr(expr: &Expr, params: &HashMap<String, Value>) -> Result<Value, 
 }
 
 fn lit_to_value(lit: &CypherLiteral) -> Value {
-    match lit {
-        CypherLiteral::Null => Value::Null,
-        CypherLiteral::Bool(b) => Value::Bool(*b),
-        CypherLiteral::Integer(i) => Value::Int(*i),
-        CypherLiteral::Float(f) => Value::Float(*f),
-        CypherLiteral::String(s) => Value::String(s.clone()),
-        CypherLiteral::Bytes(b) => Value::Bytes(b.clone()),
-    }
+    lit.to_value()
 }
 
 fn type_name(v: &Value) -> &'static str {

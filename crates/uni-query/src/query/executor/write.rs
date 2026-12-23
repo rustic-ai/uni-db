@@ -2213,8 +2213,10 @@ impl Executor {
     /// On a declared label that scan filters the per-label table by the key
     /// columns, and an undeclared key has none: it lives in `overflow_json`,
     /// so the scan failed with `No field named …` once the label had been
-    /// flushed. Such a pattern takes the general path, which reads the
-    /// overflow properties. A schemaless label is always eligible: its lookup
+    /// flushed. A `CypherValue` key's column holds tagged values, which no
+    /// literal compares with: the scan failed with "could not convert to
+    /// literal of type 'LargeBinary'". Either pattern takes the general path,
+    /// which decodes the properties. A schemaless label is always eligible: its lookup
     /// decodes each row's full property map.
     fn merge_keys_are_stored_columns(&self, node: &NodePattern, label: &str) -> bool {
         let schema = self.storage.schema_manager().schema();
@@ -2228,7 +2230,12 @@ impl Executor {
             .map(|(_, props)| props);
         match &node.properties {
             Some(Expr::Map(entries)) => entries.iter().all(|(k, _)| {
-                k == "ext_id" || declared.is_some_and(|props| props.contains_key(k.as_str()))
+                k == "ext_id"
+                    || declared
+                        .and_then(|props| props.get(k.as_str()))
+                        .is_some_and(|meta| {
+                            meta.r#type != uni_common::core::schema::DataType::CypherValue
+                        })
             }),
             _ => true,
         }
@@ -5287,6 +5294,11 @@ impl Executor {
     }
 
     /// Convert a runtime Value back to an AST literal expression.
+    ///
+    /// A value with no literal syntax (a temporal, bytes, a vector) becomes a
+    /// tagged literal, which evaluates to that value. It used to become the
+    /// literal NULL, so a MERGE on a date never matched and created a
+    /// duplicate every time.
     fn value_to_literal_expr(value: &Value) -> Expr {
         match value {
             Value::Int(i) => Expr::Literal(CypherLiteral::Integer(*i)),
@@ -5303,7 +5315,7 @@ impl Executor {
                     .map(|(k, v)| (k.clone(), Self::value_to_literal_expr(v)))
                     .collect(),
             ),
-            _ => Expr::Literal(CypherLiteral::Null),
+            other => Expr::Literal(CypherLiteral::tagged(other)),
         }
     }
 

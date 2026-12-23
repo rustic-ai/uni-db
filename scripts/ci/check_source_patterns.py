@@ -1213,6 +1213,10 @@ SWALLOW_SKIP = ("crates/uni-tck/", "crates/uni-locy-tck/")
 
 # (path, function) -> (allowed occurrences, reason).
 SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("bindings/uni-db/src/convert.rs", "number_from_py"): (
+        1,
+        "not an int: read as a float next, whose own failure decides",
+    ),
     ("crates/uni/src/api/bulk_events.rs", "announce"): (
         1,
         "a load already durable, whose trigger registry cannot be read: logged, and "

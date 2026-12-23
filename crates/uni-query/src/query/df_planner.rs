@@ -7032,10 +7032,7 @@ impl HybridPhysicalPlanner {
                     for (_, field_name) in &expanded_fields {
                         let prop_name = &field_name[prefix.len()..];
                         struct_args.push(lit(prop_name.to_string()));
-                        // Use Column::from_name to avoid dot-parsing (b._vid != table b, col _vid)
-                        struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                            field_name.as_str(),
-                        )));
+                        struct_args.push(Self::entity_property_column(&schema, field_name));
                     }
 
                     let struct_expr = match ["_vid", "_eid"].iter().find(|id| {
@@ -8579,13 +8576,21 @@ impl HybridPhysicalPlanner {
                                 }
                             }
 
-                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| {
-                                    crate::typed_error::anyhow_with(
-                                        format!("Failed to create physical expr: {}", e),
-                                        e,
-                                    )
-                                })
+                            let arg =
+                                create_physical_expr(&df_expr, &df_schema, state.execution_props())
+                                    .map_err(|e| {
+                                        crate::typed_error::anyhow_with(
+                                            format!("Failed to create physical expr: {}", e),
+                                            e,
+                                        )
+                                    })?;
+                            // `count` reads no value, only which are equal, so
+                            // it counts keys, as the grouped `count` does.
+                            if window_distinct && name_lower == "count" {
+                                float_equivalence_key(arg, df_schema.as_arrow())
+                            } else {
+                                Ok(arg)
+                            }
                         })
                         .collect::<Result<Vec<_>>>()?
                 };
@@ -8597,14 +8602,18 @@ impl HybridPhysicalPlanner {
                     .iter()
                     .map(|e| {
                         let df_expr = cypher_expr_to_df(e, tx_ctx.as_ref())?;
-                        create_physical_expr(&df_expr, &df_schema, state.execution_props()).map_err(
-                            |e| {
-                                crate::typed_error::anyhow_with(
-                                    format!("Failed to create physical expr: {}", e),
-                                    e,
-                                )
-                            },
-                        )
+                        let expr =
+                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
+                                .map_err(|e| {
+                                    crate::typed_error::anyhow_with(
+                                        format!("Failed to create physical expr: {}", e),
+                                        e,
+                                    )
+                                })?;
+                        // Partitions are groups, so they are keyed as groups
+                        // are: a partition compares encoded bytes, in which
+                        // equal values may differ.
+                        float_equivalence_key(expr, df_schema.as_arrow())
                     })
                     .collect::<Result<Vec<_>>>()?;
 
@@ -9071,6 +9080,25 @@ impl HybridPhysicalPlanner {
             .unwrap_or(entity)
     }
 
+    /// The column `name` of `schema` as a field of an entity struct.
+    ///
+    /// `named_struct` keeps its arguments' types and drops their metadata, so
+    /// the raw-bytes marker of a declared `Bytes` property would be lost: read
+    /// back through the entity, bytes that spell a tagged value came out as
+    /// that value. Such a column goes in tagged instead.
+    fn entity_property_column(schema: &SchemaRef, name: &str) -> DfExpr {
+        use uni_store::runtime::columnar_scan::BlobEncoding;
+
+        // `from_name` does not parse the dot (`b._vid` is not table `b`).
+        let column = DfExpr::Column(datafusion::common::Column::from_name(name));
+        match schema.field_with_name(name) {
+            Ok(field) if BlobEncoding::of_field(field) == BlobEncoding::Raw => {
+                crate::query::df_expr::scalar_to_large_binary_expr(column)
+            }
+            _ => column,
+        }
+    }
+
     fn add_structural_projection(
         &self,
         input: Arc<dyn ExecutionPlan>,
@@ -9111,9 +9139,10 @@ impl HybridPhysicalPlanner {
 
         for prop in properties {
             struct_args.push(lit(prop.clone()));
-            struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                format!("{}.{}", variable, prop),
-            )));
+            struct_args.push(Self::entity_property_column(
+                &input_schema,
+                &format!("{variable}.{prop}"),
+            ));
         }
 
         // If no properties, still create an empty struct to represent the entity
@@ -9262,9 +9291,10 @@ impl HybridPhysicalPlanner {
 
         for prop in properties {
             struct_args.push(lit(prop.clone()));
-            struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                format!("{}.{}", variable, prop),
-            )));
+            struct_args.push(Self::entity_property_column(
+                &input_schema,
+                &format!("{variable}.{prop}"),
+            ));
         }
 
         let struct_expr =
@@ -12089,8 +12119,12 @@ fn wrap_with_unary_udf(
 /// `_cypher_float_key` maps each class to one bit pattern and keeps the type,
 /// so the group's output column is unchanged apart from showing `0.0` for a
 /// group of zeros. A `CypherValue` column has the same defect through its
-/// encoded bytes and is keyed by `_cypher_value_key`. Other expressions are
-/// returned as they are.
+/// encoded bytes, among which a long `collect()` is a reference that differs
+/// between equal lists (#372), and is keyed by `_cypher_value_key`; so is a
+/// native list or map that holds floats or CypherValues
+/// (`nested_value_needs_key`). Those keys are a `LargeBinary` that is not the
+/// value: emit the value itself, never the key ([`equivalence_group_key`]).
+/// Other expressions are returned as they are.
 ///
 /// # Errors
 ///
@@ -12111,6 +12145,11 @@ fn float_equivalence_key(
         DataType::LargeBinary if !field.metadata().contains_key("uni_raw_bytes") => {
             let udf = Arc::new(crate::query::df_udfs::create_cypher_value_key_udf());
             Ok(wrap_with_unary_udf(expr, udf, dt))
+        }
+        // A list or map of such values holds their bytes.
+        _ if crate::query::df_udfs::nested_value_needs_key(&dt) => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_value_key_udf());
+            Ok(wrap_with_unary_udf(expr, udf, DataType::LargeBinary))
         }
         _ => Ok(expr),
     }
@@ -12145,8 +12184,11 @@ fn equivalence_group_key(
 ) -> Result<EquivalenceGroupKey> {
     let field = expr.return_field(schema)?;
     let key = float_equivalence_key(Arc::clone(&expr), schema)?;
-    if field.data_type() != &DataType::LargeBinary || field.metadata().contains_key("uni_raw_bytes")
-    {
+    let value_is_its_key = match field.data_type() {
+        DataType::LargeBinary => field.metadata().contains_key("uni_raw_bytes"),
+        nested => !crate::query::df_udfs::nested_value_needs_key(nested),
+    };
+    if value_is_its_key {
         return Ok((key, None));
     }
     let first_seen = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(

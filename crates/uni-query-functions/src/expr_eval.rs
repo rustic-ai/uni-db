@@ -502,9 +502,6 @@ fn add_temporal_duration_to_value(val: &Value, dur: &CypherDuration) -> Result<V
             }
         }
         Value::String(s) => {
-            if let Some(tv) = temporal_from_json_wrapper_str(s) {
-                return add_temporal_duration_typed(&tv, dur);
-            }
             let ttype = classify_temporal(s)
                 .ok_or_else(|| anyhow!("Cannot classify temporal value: {}", s))?;
             let result_str = match ttype {
@@ -1087,16 +1084,13 @@ pub(crate) fn temporal_partial_cmp(
 /// Extract a `TemporalValue` from any `Value` variant that can represent one.
 ///
 /// Handles `Value::Temporal`, `Value::Map` (JSON-serialized temporal wrappers),
-/// and `Value::String` — first tries JSON wrapper format
-/// (`{"Date":{"days_since_epoch":0}}`), then falls back to human-readable
-/// ISO 8601 strings like `"2024-01-15"` or `"12:35:15+05:00"`.
+/// and `Value::String` in ISO 8601 form, like `"2024-01-15"` or
+/// `"12:35:15+05:00"`. Text in the wrapper's JSON form is only text.
 pub fn temporal_from_value(v: &Value) -> Option<TemporalValue> {
     match v {
         Value::Temporal(tv) => Some(tv.clone()),
         Value::Map(map) => temporal_from_map_wrapper(map),
-        Value::String(s) => {
-            temporal_from_json_wrapper_str(s).or_else(|| temporal_from_human_readable_str(s))
-        }
+        Value::String(s) => temporal_from_human_readable_str(s),
         _ => None,
     }
 }
@@ -1181,66 +1175,6 @@ pub fn temporal_from_map_wrapper(
             months,
             days,
             nanos,
-        });
-    }
-    None
-}
-
-fn temporal_from_json_wrapper_str(s: &str) -> Option<TemporalValue> {
-    let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
-    let obj = parsed.as_object()?;
-    if obj.len() != 1 {
-        return None;
-    }
-
-    let as_i32 = |o: &serde_json::Map<String, serde_json::Value>, key: &str| {
-        o.get(key)
-            .and_then(serde_json::Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-    };
-    let as_i64 = |o: &serde_json::Map<String, serde_json::Value>, key: &str| {
-        o.get(key).and_then(serde_json::Value::as_i64)
-    };
-
-    if let Some(inner) = obj.get("Date").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Date {
-            days_since_epoch: as_i32(inner, "days_since_epoch")?,
-        });
-    }
-    if let Some(inner) = obj.get("LocalTime").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::LocalTime {
-            nanos_since_midnight: as_i64(inner, "nanos_since_midnight")?,
-        });
-    }
-    if let Some(inner) = obj.get("Time").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Time {
-            nanos_since_midnight: as_i64(inner, "nanos_since_midnight")?,
-            offset_seconds: as_i32(inner, "offset_seconds")?,
-        });
-    }
-    if let Some(inner) = obj
-        .get("LocalDateTime")
-        .and_then(serde_json::Value::as_object)
-    {
-        return Some(TemporalValue::LocalDateTime {
-            nanos_since_epoch: as_i64(inner, "nanos_since_epoch")?,
-        });
-    }
-    if let Some(inner) = obj.get("DateTime").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::DateTime {
-            nanos_since_epoch: as_i64(inner, "nanos_since_epoch")?,
-            offset_seconds: as_i32(inner, "offset_seconds")?,
-            timezone_name: inner
-                .get("timezone_name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-        });
-    }
-    if let Some(inner) = obj.get("Duration").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Duration {
-            months: as_i64(inner, "months")?,
-            days: as_i64(inner, "days")?,
-            nanos: as_i64(inner, "nanos")?,
         });
     }
     None

@@ -329,20 +329,19 @@ pub(crate) fn new_node_properties(
     Ok(props)
 }
 
-/// A property value as the literal a CREATE stores it from.
+/// A property value as the literal a `CREATE` stores it from.
 ///
-/// Unlike [`value_to_expr`], collections and temporals keep their type: a
-/// list stays a list, so a vector-typed property is converted to its declared
-/// form by the write path as any Cypher-written list is.
+/// Unlike [`value_to_expr`], every value keeps its type. A list stays a list, and a vector is written
+/// as one, so the write path converts it to the property's declared form as it
+/// does any Cypher-written list. An entity cannot be a property; it is its
+/// canonical text.
 fn property_value_to_expr(v: &Value) -> Expr {
-    use uni_common::TemporalValue;
-    let call = |name: &str, text: String| Expr::FunctionCall {
-        name: name.to_string(),
-        args: vec![Expr::Literal(CypherLiteral::String(text))],
-        distinct: false,
-        window_spec: None,
-    };
     match v {
+        Value::Null => Expr::Literal(CypherLiteral::Null),
+        Value::Bool(b) => Expr::Literal(CypherLiteral::Bool(*b)),
+        Value::Int(i) => Expr::Literal(CypherLiteral::Integer(*i)),
+        Value::Float(f) => Expr::Literal(CypherLiteral::Float(*f)),
+        Value::String(s) => Expr::Literal(CypherLiteral::String(s.clone())),
         Value::List(items) => Expr::List(items.iter().map(property_value_to_expr).collect()),
         Value::Map(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -359,16 +358,12 @@ fn property_value_to_expr(v: &Value) -> Expr {
                 .map(|f| Expr::Literal(CypherLiteral::Float(f64::from(*f))))
                 .collect(),
         ),
-        Value::Temporal(t) => match t {
-            TemporalValue::Date { .. } => call("date", t.to_string()),
-            TemporalValue::LocalTime { .. } => call("localtime", t.to_string()),
-            TemporalValue::Time { .. } => call("time", t.to_string()),
-            TemporalValue::LocalDateTime { .. } => call("localdatetime", t.to_string()),
-            TemporalValue::DateTime { .. } => call("datetime", t.to_string()),
-            TemporalValue::Duration { .. } => call("duration", t.to_string()),
-            _ => value_to_expr(v),
-        },
-        other => value_to_expr(other),
+        // Not `Debug`: this literal is persisted, and a `Debug` rendering of a
+        // map-bearing value follows `HashMap` order.
+        Value::Node(_) | Value::Edge(_) | Value::Path(_) => {
+            Expr::Literal(CypherLiteral::String(v.canonical_string()))
+        }
+        other => Expr::Literal(CypherLiteral::tagged(other)),
     }
 }
 

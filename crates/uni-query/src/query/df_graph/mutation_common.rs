@@ -30,6 +30,7 @@ use uni_common::{Path, Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
 use uni_plugin::metered::OperatorMeter;
 use uni_store::QueryContext;
+use uni_store::runtime::columnar_scan::BlobEncoding;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::arrow_convert;
@@ -357,9 +358,10 @@ fn edge_eid_and_type(val: &Value) -> Option<(Eid, String)> {
 
 /// Convert RecordBatches to row-based HashMaps for mutation processing.
 ///
-/// Handles special metadata on fields:
-/// - `cv_encoded=true`: Parse string value as JSON to restore original type
-/// - DateTime/Time struct types: Decode to temporal values
+/// A field's marker or struct layout selects the decoding
+/// ([`arrow_convert::field_type_hint`]). A decoded string is that string: a
+/// second pass that parsed it as JSON made `UNWIND ['123'] AS c CREATE (:A
+/// {code: c})` store the integer 123.
 ///
 /// NOTE: This does NOT merge system fields (like `n._vid`) into bare variable
 /// maps. The raw column names are preserved so that `rows_to_batches` can
@@ -377,28 +379,12 @@ pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Va
 
             for (col_idx, field) in schema.fields().iter().enumerate() {
                 let column = batch.column(col_idx);
-                // Infer Uni DataType from Arrow type for DateTime/Time struct decoding
-                let data_type = if uni_common::core::schema::is_datetime_struct(field.data_type()) {
-                    Some(&uni_common::DataType::DateTime)
-                } else if uni_common::core::schema::is_time_struct(field.data_type()) {
-                    Some(&uni_common::DataType::Time)
-                } else {
-                    None
-                };
-                let mut value = arrow_convert::arrow_to_value(column.as_ref(), row_idx, data_type)?
-                    .canonical_entity();
-
-                // Check if this field contains JSON-encoded values (e.g., from UNWIND)
-                // Parse JSON string to restore the original type
-                if field
-                    .metadata()
-                    .get("cv_encoded")
-                    .is_some_and(|v| v == "true")
-                    && let Value::String(s) = &value
-                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
-                {
-                    value = Value::from(parsed);
-                }
+                let value = arrow_convert::arrow_to_value(
+                    column.as_ref(),
+                    row_idx,
+                    arrow_convert::field_type_hint(field),
+                )?
+                .canonical_entity();
 
                 row.insert(field.name().clone(), value);
             }
@@ -638,7 +624,10 @@ fn value_column_to_arrow(
         .get("cv_encoded")
         .is_some_and(|v| v == "true");
 
-    if *arrow_type == DataType::LargeBinary || is_cv_encoded {
+    if BlobEncoding::of_field(field) == BlobEncoding::Raw {
+        // A declared `Bytes` column, whose readers take the cells verbatim.
+        Ok(encode_as_raw_binary(values))
+    } else if *arrow_type == DataType::LargeBinary || is_cv_encoded {
         Ok(encode_as_large_binary(values))
     } else if *arrow_type == DataType::Binary {
         // A `Binary` column is a CRDT column (the only declared type stored as
@@ -682,6 +671,24 @@ fn encode_as_crdt_binary(values: &[Value]) -> arrow_array::ArrayRef {
         match uni_store::storage::arrow_convert::crdt_value_to_msgpack(v) {
             Some(bytes) => builder.append_value(&bytes),
             None => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+/// Encode the values of a raw-bytes column.
+///
+/// Such a column is declared `Bytes`, and a write to it accepts nothing but
+/// bytes and null; anything else falls back to the tagged encoding, which a
+/// raw reader returns as bytes rather than losing.
+fn encode_as_raw_binary(values: &[Value]) -> arrow_array::ArrayRef {
+    let mut builder =
+        arrow_array::builder::LargeBinaryBuilder::with_capacity(values.len(), values.len() * 64);
+    for v in values {
+        match v {
+            Value::Null => builder.append_null(),
+            Value::Bytes(b) => builder.append_value(b),
+            other => builder.append_value(uni_common::cypher_value_codec::encode(other)),
         }
     }
     Arc::new(builder.finish())
@@ -1274,7 +1281,7 @@ impl WriteMark {
                     if changed(r) {
                         super::apply::value_to_single_row_array(
                             after[r].get(name).unwrap_or(&Value::Null),
-                            field.data_type(),
+                            field,
                         )
                     } else {
                         Ok(batch.column(idx).slice(r, 1))

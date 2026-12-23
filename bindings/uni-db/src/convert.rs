@@ -34,7 +34,10 @@ fn split_time_of_day(nanos_since_midnight: i64) -> (i64, i64, i64, i64) {
 ///
 /// # Errors
 ///
-/// Returns an error if any component attribute cannot be read from `dt`.
+/// Returns an error if any component attribute cannot be read from `dt`, and
+/// an `OverflowError` for a datetime outside the range a 64-bit nanosecond
+/// count holds (1677-09-21 to 2262-04-11). Unchecked, the year 2300 wrapped
+/// around to 1715.
 fn wall_clock_nanos_since_epoch(dt: &Bound<'_, PyAny>) -> PyResult<i64> {
     let ordinal: i64 = dt.call_method0("toordinal")?.extract()?;
     let epoch_ordinal: i64 = 719163; // date(1970, 1, 1).toordinal()
@@ -43,11 +46,94 @@ fn wall_clock_nanos_since_epoch(dt: &Bound<'_, PyAny>) -> PyResult<i64> {
     let minute: i64 = dt.getattr("minute")?.extract()?;
     let second: i64 = dt.getattr("second")?.extract()?;
     let microsecond: i64 = dt.getattr("microsecond")?.extract()?;
-    Ok(days * 86_400_000_000_000
-        + hour * 3_600_000_000_000
+    let time_of_day = hour * 3_600_000_000_000
         + minute * 60_000_000_000
         + second * 1_000_000_000
-        + microsecond * 1_000)
+        + microsecond * 1_000;
+    // Through i128: at the lower bound the day's start is out of range while
+    // the datetime itself is not.
+    i64::try_from(i128::from(days) * 86_400_000_000_000 + i128::from(time_of_day))
+        .map_err(|_| datetime_out_of_range(dt))
+}
+
+/// The refusal of a datetime no nanosecond timestamp can hold.
+fn datetime_out_of_range(dt: &Bound<'_, PyAny>) -> PyErr {
+    pyo3::exceptions::PyOverflowError::new_err(format!(
+        "datetime {dt} is outside the supported range \
+         (1677-09-21T00:12:43.145225 to 2262-04-11T23:47:16.854775 UTC)"
+    ))
+}
+
+/// The UTC offset of an aware `datetime` or `time`, in whole seconds.
+///
+/// # Errors
+///
+/// A `ValueError` for an offset with a fraction of a second, which the engine
+/// cannot hold; truncating it moved the instant.
+fn utc_offset_seconds(value: &Bound<'_, PyAny>) -> PyResult<i32> {
+    // `datetime.time.utcoffset()` takes NO arguments, unlike `tzinfo`'s.
+    let offset = value.call_method0("utcoffset")?;
+    if offset.is_none() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the time zone of {value} has no fixed UTC offset; give a datetime, \
+             or a time with a fixed-offset zone"
+        )));
+    }
+    let seconds = offset.call_method0("total_seconds")?.extract::<f64>()?;
+    if seconds.fract() != 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the UTC offset of {value} is not a whole number of seconds"
+        )));
+    }
+    // An offset is strictly between -24 h and 24 h.
+    Ok(seconds as i32)
+}
+
+/// A Python number as the engine's `Int` or `Float`, or `None` for an object
+/// that is not a number.
+///
+/// Shared by the value and the JSON conversion, so a number is accepted or
+/// refused the same way as a parameter and as an option.
+///
+/// # Errors
+///
+/// An `OverflowError` for an integer beyond 64 bits, and a `ValueError` for a
+/// number (a `Decimal`, a `Fraction`) with no exact 64-bit float. Both used to
+/// be rounded without a word: `2**63 + 1` was stored as `9.223372036854775808e18`.
+fn number_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
+    use pyo3::exceptions::{PyOverflowError, PyValueError};
+
+    let py = obj.py();
+    match obj.extract::<i64>() {
+        Ok(i) => return Ok(Some(Value::Int(i))),
+        Err(e) if e.is_instance_of::<PyOverflowError>(py) => {
+            return Err(PyOverflowError::new_err(format!(
+                "integer {obj} is outside the 64-bit range \
+                 (-9223372036854775808 to 9223372036854775807); \
+                 pass a str or a float to store it as one"
+            )));
+        }
+        Err(_) => {}
+    }
+    let float = match obj.extract::<f64>() {
+        Ok(f) => f,
+        Err(e)
+            if e.is_instance_of::<PyOverflowError>(py) || e.is_instance_of::<PyValueError>(py) =>
+        {
+            return Err(e);
+        }
+        Err(_) => return Ok(None),
+    };
+    // A Python float is the value itself. Anything else converted through
+    // `__float__`, which rounds; Python compares both sides exactly.
+    if !obj.is_instance_of::<pyo3::types::PyFloat>() && !float.is_nan() && !obj.eq(float)? {
+        return Err(PyValueError::new_err(format!(
+            "{} {obj} has no exact 64-bit float; pass float(x) to round it, \
+             or str(x) to keep every digit",
+            obj.get_type().name()?
+        )));
+    }
+    Ok(Some(Value::Float(float)))
 }
 
 /// Build a Python `datetime.timezone` with the given UTC offset in seconds.
@@ -279,11 +365,10 @@ pub fn py_object_to_json(py: Python, obj: &Py<PyAny>) -> PyResult<serde_json::Va
     if let Ok(b) = obj.extract::<bool>(py) {
         return Ok(serde_json::Value::Bool(b));
     }
-    if let Ok(i) = obj.extract::<i64>(py) {
-        return Ok(serde_json::json!(i));
-    }
-    if let Ok(f) = obj.extract::<f64>(py) {
-        return Ok(serde_json::json!(f));
+    match number_from_py(obj.bind(py))? {
+        Some(Value::Int(i)) => return Ok(serde_json::json!(i)),
+        Some(Value::Float(f)) => return Ok(serde_json::json!(f)),
+        _ => {}
     }
     if let Ok(s) = obj.extract::<String>(py) {
         return Ok(serde_json::Value::String(s));
@@ -349,6 +434,13 @@ pub fn json_value_to_py(py: Python, val: &serde_json::Value) -> PyResult<Py<PyAn
 }
 
 /// Convert a Python object to a Uni Value.
+///
+/// # Errors
+///
+/// A `TypeError` for a type with no counterpart; an `OverflowError` for an
+/// integer beyond 64 bits or a datetime outside the nanosecond range; a
+/// `ValueError` for a number or a UTC offset the engine cannot hold exactly.
+/// A value is refused, never rounded or wrapped.
 pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
     if obj.is_none(py) {
         return Ok(Value::Null);
@@ -379,12 +471,12 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
         } else {
             // Aware: `DateTime.nanos_since_epoch` is the true UTC instant, i.e.
             // the local wall-clock minus the UTC offset.
-            let utcoffset = bound.call_method0("utcoffset")?;
-            let offset_seconds: i32 =
-                utcoffset.call_method0("total_seconds")?.extract::<f64>()? as i32;
+            let offset_seconds = utc_offset_seconds(bound)?;
             let tz_name: Option<String> =
                 bound.call_method0("tzname")?.extract::<Option<String>>()?;
-            let instant_nanos = wall_nanos - (offset_seconds as i64) * 1_000_000_000;
+            let instant_nanos = wall_nanos
+                .checked_sub(i64::from(offset_seconds) * 1_000_000_000)
+                .ok_or_else(|| datetime_out_of_range(bound))?;
             return Ok(Value::Temporal(TemporalValue::DateTime {
                 nanos_since_epoch: instant_nanos,
                 offset_seconds,
@@ -418,11 +510,7 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
                 nanos_since_midnight: nanos,
             }));
         } else {
-            // `datetime.time.utcoffset()` takes NO arguments (unlike
-            // `datetime.datetime.utcoffset()`); passing one raises `TypeError`.
-            let utcoffset = bound.call_method0("utcoffset")?;
-            let offset_seconds: i32 =
-                utcoffset.call_method0("total_seconds")?.extract::<f64>()? as i32;
+            let offset_seconds = utc_offset_seconds(bound)?;
             return Ok(Value::Temporal(TemporalValue::Time {
                 nanos_since_midnight: nanos,
                 offset_seconds,
@@ -454,11 +542,8 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
     if let Ok(b) = obj.extract::<bool>(py) {
         return Ok(Value::Bool(b));
     }
-    if let Ok(i) = obj.extract::<i64>(py) {
-        return Ok(Value::Int(i));
-    }
-    if let Ok(f) = obj.extract::<f64>(py) {
-        return Ok(Value::Float(f));
+    if let Some(number) = number_from_py(bound)? {
+        return Ok(number);
     }
     if let Ok(s) = obj.extract::<String>(py) {
         return Ok(Value::String(s));

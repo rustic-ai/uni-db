@@ -156,6 +156,23 @@
   `plan_optional_input`, which tags the rows below the nodes the clause scans for
   itself. `metamorphic::placement` is the oracle for all three.
 
+## Interned values — invariants
+- **A handle (`TAG_HANDLE`) lives inside one plan's execution and nowhere else.**
+  A sub-plan is a plan of its own: `execute_subplan_planned_with` and the
+  statement's exits in `executor/read.rs` call `materialize_handles_in_batches`
+  before the scope that owns the values ends. A new way to run a sub-plan must
+  do the same.
+- **It never reaches storage, the WAL, a plugin or a result.** Plugin arguments
+  go through `uni_plugin::convert`, which materializes them; writes go through
+  `Writer::put_in_declared_form`, which refuses one.
+- **An unresolved handle is an error at every decoder.** Use
+  `cypher_value_codec::decode`, or `decode_or_opaque` where an unmarked column may
+  hold raw bytes; never `decode(..).unwrap_or(Bytes / Null)`.
+- **Equal values have one key, not one encoding.** Never group, deduplicate, join
+  or look up by a `LargeBinary` value's bytes: use `_cypher_value_key` /
+  `canonical_cypher_value_key`, or decode. A handle differs from the equal inline
+  value and from the handle of an equal list, and `1` encodes unlike `1.0`.
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`

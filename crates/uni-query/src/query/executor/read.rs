@@ -1096,8 +1096,9 @@ impl Executor {
 
     /// Converts DataFusion RecordBatches to row-based HashMap format.
     ///
-    /// Handles special metadata on fields:
-    /// - `cv_encoded=true`: Parse the string value as JSON to restore original type
+    /// A field's marker or struct layout selects the decoding
+    /// ([`arrow_convert::field_type_hint`]); a decoded string is returned as it
+    /// is, never parsed again.
     ///
     /// Also normalizes path structures to user-facing format (converts _vid to _id).
     pub(crate) fn record_batches_to_rows(
@@ -1125,40 +1126,12 @@ impl Executor {
 
                 for (col_idx, field) in schema.fields().iter().enumerate() {
                     let column = batch.column(col_idx);
-                    // Recover the Uni DataType so LargeBinary/struct columns decode
-                    // correctly. Raw `Bytes` columns are tagged with `uni_raw_bytes` at
-                    // scan time (scan.rs `property_field`) because `Bytes`, `CypherValue`,
-                    // and `Duration` all map to Arrow `LargeBinary` and are otherwise
-                    // indistinguishable here; without this hint a raw `Bytes` value would
-                    // be run through the CypherValue codec and corrupted (issue #93).
-                    let data_type = if field
-                        .metadata()
-                        .get("uni_raw_bytes")
-                        .is_some_and(|v| v == "true")
-                    {
-                        Some(&uni_common::DataType::Bytes)
-                    } else if uni_common::core::schema::is_datetime_struct(field.data_type()) {
-                        Some(&uni_common::DataType::DateTime)
-                    } else if uni_common::core::schema::is_time_struct(field.data_type()) {
-                        Some(&uni_common::DataType::Time)
-                    } else {
-                        None
-                    };
-                    let mut value =
-                        arrow_convert::arrow_to_value(column.as_ref(), row_idx, data_type)?
-                            .canonical_entity();
-
-                    // Check if this field contains JSON-encoded values (e.g., from UNWIND)
-                    // Parse JSON string to restore the original type
-                    if field
-                        .metadata()
-                        .get("cv_encoded")
-                        .is_some_and(|v| v == "true")
-                        && let Value::String(s) = &value
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
-                    {
-                        value = Value::from(parsed);
-                    }
+                    let mut value = arrow_convert::arrow_to_value(
+                        column.as_ref(),
+                        row_idx,
+                        arrow_convert::field_type_hint(field),
+                    )?
+                    .canonical_entity();
 
                     // Normalize path structures to user-facing format
                     value = Self::normalize_path_if_needed(value);

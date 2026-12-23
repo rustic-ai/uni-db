@@ -38,7 +38,7 @@ use super::GraphExecutionContext;
 use crate::query::df_graph::common::{
     block_on_scoped, build_path_struct_field, column_as_vid_array, exec_err,
 };
-use crate::query::df_graph::scan::build_property_column_static;
+use crate::query::df_graph::scan::{BlobEncoding, build_property_column_static};
 
 /// A single hop derived from the pattern's elements.
 #[derive(Debug, Clone)]
@@ -349,6 +349,7 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                             &props_map,
                             prop,
                             &DataType::LargeBinary,
+                            BlobEncoding::Tagged,
                         )
                         .map_err(exec_err)?
                     };
@@ -425,6 +426,7 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                             &props_map,
                             prop,
                             &DataType::LargeBinary,
+                            BlobEncoding::Tagged,
                         )
                         .map_err(exec_err)?
                     };

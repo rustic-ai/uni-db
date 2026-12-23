@@ -38,7 +38,7 @@ use crate::query::df_graph::common::{
     arrow_err, calculate_score, compute_plan_properties, evaluate_simple_expr, exec_err,
     labels_data_type,
 };
-use crate::query::df_graph::scan::{property_field, resolve_property_type};
+use crate::query::df_graph::scan::{BlobEncoding, property_field, resolve_property_type};
 
 /// Vector-retrieval source for a [`GraphVectorKnnExec`].
 ///
@@ -946,7 +946,11 @@ async fn build_result_batch(
         for prop_name in target_properties {
             let data_type = resolve_property_type(prop_name, label_props);
             let column = crate::query::df_graph::scan::build_property_column_static(
-                vids, &props_map, prop_name, &data_type,
+                vids,
+                &props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, label_props),
             )
             .map_err(exec_err)?;
             columns.push(column);

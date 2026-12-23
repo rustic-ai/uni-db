@@ -32,7 +32,7 @@ use arrow_array::builder::{
     BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder, UInt64Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -46,6 +46,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::core::schema::Schema as UniSchema;
+use uni_common::cypher_value_codec::handle::HandleScope;
 use uni_common::{Edge, Node, Value};
 use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
@@ -499,7 +500,6 @@ async fn run_apply(
     //    `kept_input_indices`) + subquery columns. Input columns whose name is
     //    overridden by a subquery RETURN are dropped here so the merged
     //    `output_schema` matches the data layout.
-    let num_input_cols = kept_input_indices.len();
     let num_output_cols = output_schema.fields().len();
     // Accumulate per-column arrays for all output rows
     let mut column_arrays: Vec<Vec<ArrayRef>> = vec![Vec::new(); num_output_cols];
@@ -662,9 +662,9 @@ async fn run_apply(
                 &input_row_arrays,
                 sub_row,
                 output_schema,
-                num_input_cols,
                 kept_input_overrides,
                 is_unit_subquery,
+                graph_ctx.handle_scope(),
             )?;
             output_rows += 1;
         }
@@ -721,6 +721,7 @@ fn single_row_typed_column(val: &Value, data_type: &DataType) -> DFResult<ArrayR
         &props,
         SLOT,
         data_type,
+        uni_store::runtime::columnar_scan::BlobEncoding::Tagged,
     )
     .map_err(crate::typed_error::df_error)?;
     if column.data_type() != data_type {
@@ -732,8 +733,14 @@ fn single_row_typed_column(val: &Value, data_type: &DataType) -> DFResult<ArrayR
     Ok(column)
 }
 
-/// Convert a single Value to a single-row Arrow array of the given type.
-pub(crate) fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DFResult<ArrayRef> {
+/// Convert a single Value to a single-row Arrow array of `field`'s type.
+///
+/// Takes the field, not its type alone: a declared `Bytes` column holds the
+/// bytes verbatim and only its field's marker tells it from a tagged one.
+pub(crate) fn value_to_single_row_array(val: &Value, field: &Field) -> DFResult<ArrayRef> {
+    use uni_store::runtime::columnar_scan::BlobEncoding;
+
+    let data_type = field.data_type();
     Ok(match data_type {
         DataType::UInt64 => single_row_array(
             UInt64Builder::with_capacity(1),
@@ -749,11 +756,12 @@ pub(crate) fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DF
         DataType::Null => Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
         DataType::LargeBinary => {
             let mut b = arrow_array::builder::LargeBinaryBuilder::with_capacity(1, 64);
-            if val.is_null() {
-                b.append_null();
-            } else {
-                let cv_bytes = uni_common::cypher_value_codec::encode(val);
-                b.append_value(&cv_bytes);
+            match val {
+                Value::Null => b.append_null(),
+                Value::Bytes(raw) if BlobEncoding::of_field(field) == BlobEncoding::Raw => {
+                    b.append_value(raw);
+                }
+                other => b.append_value(uni_common::cypher_value_codec::encode(other)),
             }
             Arc::new(b.finish()) as ArrayRef
         }
@@ -786,6 +794,43 @@ pub(crate) fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DF
                 }
             }
             Arc::new(b.finish()) as ArrayRef
+        }
+        // A list of CypherValues (`COLLECT { }`, a mixed list): each element
+        // is encoded. The typed builder below covers declared types only.
+        DataType::List(item) | DataType::LargeList(item)
+            if item.data_type() == &DataType::LargeBinary =>
+        {
+            let items = match val {
+                Value::List(items) => Some(items.as_slice()),
+                Value::Null => None,
+                other => Some(std::slice::from_ref(other)),
+            };
+            let encoded: arrow_array::LargeBinaryArray = items
+                .unwrap_or_default()
+                .iter()
+                .map(|v| (!v.is_null()).then(|| uni_common::cypher_value_codec::encode(v)))
+                .collect();
+            let len = items.map_or(0, <[Value]>::len);
+            let nulls = arrow::buffer::NullBuffer::from(vec![items.is_some()]);
+            let encoded = Arc::new(encoded) as ArrayRef;
+            let item = Arc::clone(item);
+            if matches!(data_type, DataType::LargeList(_)) {
+                let offsets = arrow::buffer::OffsetBuffer::from_lengths([len]);
+                Arc::new(arrow_array::LargeListArray::try_new(
+                    item,
+                    offsets,
+                    encoded,
+                    Some(nulls),
+                )?) as ArrayRef
+            } else {
+                let offsets = arrow::buffer::OffsetBuffer::from_lengths([len]);
+                Arc::new(arrow_array::ListArray::try_new(
+                    item,
+                    offsets,
+                    encoded,
+                    Some(nulls),
+                )?) as ArrayRef
+            }
         }
         // A struct that encodes a *value* -- a DateTime, a Time, a sparse
         // vector -- is not an entity; it goes to the typed builder below.
@@ -823,10 +868,7 @@ pub(crate) fn value_to_single_row_array(val: &Value, data_type: &DataType) -> DF
                     Value::Node(_) | Value::Edge(_) => val.entity_property(name),
                     _ => Value::Null,
                 };
-                child_arrays.push(value_to_single_row_array(
-                    &child_val,
-                    child_field.data_type(),
-                )?);
+                child_arrays.push(value_to_single_row_array(&child_val, child_field)?);
             }
             let pairs: Vec<(Arc<arrow_schema::Field>, ArrayRef)> =
                 fields.iter().cloned().zip(child_arrays).collect();
@@ -862,9 +904,9 @@ fn append_cross_join_row(
     input_row_arrays: &[ArrayRef],
     sub_row: &HashMap<String, Value>,
     output_schema: &SchemaRef,
-    num_input_cols: usize,
     kept_input_overrides: &[Option<(String, String)>],
     is_unit_subquery: bool,
+    scope: &HandleScope,
 ) -> DFResult<()> {
     // Add input columns (Arrow-native), with per-column refresh from sub_row
     // when applicable (see fn-doc).
@@ -883,10 +925,10 @@ fn append_cross_join_row(
             let extracted = sub_row.get(var).map(|v| v.entity_property(prop));
             let field = &output_schema.fields()[col_idx];
             if let Some(val) = extracted.filter(|v| !v.is_null()) {
-                let new_arr = value_to_single_row_array(&val, field.data_type())?;
+                let new_arr = value_to_single_row_array(&val, field)?;
                 column_arrays[col_idx].push(new_arr);
             } else if field.is_nullable() {
-                let new_arr = value_to_single_row_array(&Value::Null, field.data_type())?;
+                let new_arr = value_to_single_row_array(&Value::Null, field)?;
                 column_arrays[col_idx].push(new_arr);
             } else {
                 column_arrays[col_idx].push(arr.clone());
@@ -926,7 +968,7 @@ fn append_cross_join_row(
                 sub_row.get(field.name()).cloned()
             };
             if let Some(val) = refreshed {
-                let new_arr = value_to_single_row_array(&val, field.data_type())?;
+                let new_arr = value_to_single_row_array(&val, field)?;
                 column_arrays[col_idx].push(new_arr);
                 continue;
             }
@@ -935,6 +977,7 @@ fn append_cross_join_row(
     }
 
     // Add subquery columns using Value -> Arrow conversion
+    let num_input_cols = input_row_arrays.len();
     let num_output_cols = output_schema.fields().len();
     for (col_arr, field) in column_arrays[num_input_cols..num_output_cols]
         .iter_mut()
@@ -942,7 +985,16 @@ fn append_cross_join_row(
     {
         let col_name = field.name();
         let val = sub_row.get(col_name).cloned().unwrap_or(Value::Null);
-        let arr = value_to_single_row_array(&val, field.data_type())?;
+        let arr = match &val {
+            // A list the body returned is carried like one collected here: a
+            // clause that fans the row out copies a reference, not the list.
+            // It is interned encoded, so it costs what the column would have.
+            Value::List(_) if field.data_type() == &DataType::LargeBinary => {
+                let blob = scope.intern_encoded(uni_common::cypher_value_codec::encode(&val));
+                Arc::new(arrow_array::LargeBinaryArray::from_vec(vec![&blob])) as ArrayRef
+            }
+            _ => value_to_single_row_array(&val, field)?,
+        };
         col_arr.push(arr);
     }
     Ok(())

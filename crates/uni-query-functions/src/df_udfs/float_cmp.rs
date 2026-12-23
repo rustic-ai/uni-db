@@ -27,6 +27,8 @@
 
 use super::*;
 use arrow::compute::kernels::cast::cast;
+use uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
+use uni_common::cypher_value_codec::{TAG_FLOAT, is_handle};
 
 /// One of the six comparison operators, applied to two floats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -402,18 +404,66 @@ impl ScalarUDFImpl for CypherFloatKeyUdf {
 /// replaced by its integer when it is integral and fits `i64`, and by
 /// [`canonical_float`] otherwise, and the value re-encoded. Nested values are tagged
 /// blobs, so a value with no `TAG_FLOAT` byte anywhere holds no float and is
-/// skipped without decoding; other kinds (entities, vectors, handles) are left
-/// alone, as is anything that fails to decode.
-pub fn canonical_cypher_value_key(bytes: &[u8]) -> Option<Vec<u8>> {
-    use uni_common::cypher_value_codec::{TAG_FLOAT, TAG_LIST, TAG_MAP, decode, encode};
-    let tag = *bytes.first()?;
-    if !matches!(tag, TAG_FLOAT | TAG_LIST | TAG_MAP) || !bytes.contains(&TAG_FLOAT) {
-        return None;
+/// skipped without decoding; other kinds (entities, vectors) are left alone, as
+/// is anything that fails to decode.
+///
+/// A canonical encoding of [`INTERN_MIN_BYTES`] or more is replaced by its
+/// digest, whether the value came inline or as a handle. A `collect()` that
+/// long travels as a handle, whose own bytes differ between two equal lists,
+/// so `DISTINCT` kept both. A handle's digest is computed once and kept beside
+/// the value, so grouping on a carried list reads it once, not once per row.
+///
+/// # Errors
+///
+/// For a handle that does not resolve.
+pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Vec<u8>>> {
+    use uni_common::cypher_value_codec::{TAG_LIST, TAG_MAP, decode, encode, resolve_handle};
+
+    let external =
+        |e: uni_common::UniError| datafusion::error::DataFusionError::External(Box::new(e));
+    // Asked first, because `bytes` may be opaque: only this process's own
+    // handles are resolved.
+    if is_handle(bytes)
+        && let Some(entry) = resolve_handle(bytes).map_err(external)?
+    {
+        let key = entry
+            .group_key(|value| {
+                let canonical = encode(&canonical_value(value, &mut false));
+                long_key(&canonical).unwrap_or(canonical)
+            })
+            .map_err(external)?;
+        return Ok(Some(key.to_vec()));
     }
-    let value = decode(bytes).ok()?;
-    let mut changed = false;
-    let canonical = canonical_value(value, &mut changed);
-    changed.then(|| encode(&canonical))
+    let holds_float = matches!(bytes.first(), Some(&(TAG_FLOAT | TAG_LIST | TAG_MAP)))
+        && bytes.contains(&TAG_FLOAT);
+    let canonical = holds_float
+        .then(|| decode(bytes).ok())
+        .flatten()
+        .and_then(|value| {
+            let mut changed = false;
+            let canonical = canonical_value(value, &mut changed);
+            changed.then(|| encode(&canonical))
+        });
+    Ok(long_key(canonical.as_deref().unwrap_or(bytes)).or(canonical))
+}
+
+/// The digest that stands for a canonical encoding too long to group on.
+///
+/// Its first byte is no codec tag, so it equals no encoding.
+fn long_key(canonical: &[u8]) -> Option<Vec<u8>> {
+    const DIGEST_KEY: u8 = 0xFF;
+
+    (canonical.len() >= INTERN_MIN_BYTES).then(|| {
+        let mut key = Vec::with_capacity(1 + blake3::OUT_LEN);
+        key.push(DIGEST_KEY);
+        key.extend_from_slice(blake3::hash(canonical).as_bytes());
+        key
+    })
+}
+
+/// Whether [`canonical_cypher_value_key`] may differ from `bytes` themselves.
+fn may_need_key(bytes: &[u8]) -> bool {
+    bytes.len() >= INTERN_MIN_BYTES || bytes.contains(&TAG_FLOAT) || is_handle(bytes)
 }
 
 /// The one representative of `f`'s equivalence class among all numbers.
@@ -482,13 +532,55 @@ fn canonical_value(value: Value, changed: &mut bool) -> Value {
 /// Name of the UDF [`create_cypher_value_key_udf`] builds.
 pub const CYPHER_VALUE_KEY_UDF: &str = "_cypher_value_key";
 
-/// Build the `_cypher_value_key` UDF: `LargeBinary -> LargeBinary` through
-/// [`canonical_cypher_value_key`], the CypherValue counterpart of
-/// `_cypher_float_key`.
+/// Build the `_cypher_value_key` UDF: any value to its grouping key, a
+/// `LargeBinary`, the counterpart of `_cypher_float_key` for values without a
+/// type-preserving key.
+///
+/// A CypherValue goes through [`canonical_cypher_value_key`]. A native list or
+/// map (`[xs, 1]`, `{l: xs}`) is keyed as the value it holds: its own bytes hold
+/// the encodings of its elements, which differ between equal values.
 pub fn create_cypher_value_key_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherValueKeyUdf {
-        signature: Signature::exact(vec![DataType::LargeBinary], Volatility::Immutable),
+        signature: Signature::any(1, Volatility::Immutable),
     })
+}
+
+/// Whether a column of type `t` is grouped on by `_cypher_value_key`.
+///
+/// Of the types other than CypherValue itself, those are lists and maps with a
+/// float or a CypherValue somewhere inside. An entity groups on its identity
+/// and a temporal struct on its instant, so neither is one.
+#[must_use]
+pub fn nested_value_needs_key(t: &DataType) -> bool {
+    use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
+    fn varies(t: &DataType) -> bool {
+        matches!(
+            t,
+            DataType::LargeBinary | DataType::Float64 | DataType::Float32
+        ) || nested_value_needs_key(t)
+    }
+    match t {
+        DataType::List(f) | DataType::LargeList(f) => varies(f.data_type()),
+        DataType::Struct(fields) => {
+            let has = |name| fields.find(name).is_some();
+            let entity = has("_vid")
+                || has("_eid")
+                || (has("nodes") && (has("relationships") || has("edges")));
+            !(entity || is_datetime_struct(t) || is_time_struct(t) || is_sparse_vector_struct(t))
+                && fields.iter().any(|f| varies(f.data_type()))
+        }
+        _ => false,
+    }
+}
+
+/// The key of row `row` of a native list or map column.
+pub(super) fn nested_value_key(array: &ArrayRef, row: usize) -> DFResult<Option<Vec<u8>>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let value = canonical_cypher_value(get_value_from_array(array, row, None)?);
+    let canonical = uni_common::cypher_value_codec::encode(&value);
+    Ok(Some(long_key(&canonical).unwrap_or(canonical)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -517,36 +609,33 @@ impl ScalarUDFImpl for CypherValueKeyUdf {
         };
         match arg {
             ColumnarValue::Scalar(ScalarValue::LargeBinary(v)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(
-                    v.as_ref()
-                        .map(|b| canonical_cypher_value_key(b).unwrap_or_else(|| b.clone())),
-                )))
+                let key = match v {
+                    Some(b) => Some(canonical_cypher_value_key(b)?.unwrap_or_else(|| b.clone())),
+                    None => None,
+                };
+                Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(key)))
             }
-            ColumnarValue::Array(a) => {
-                let a = a
-                    .as_any()
-                    .downcast_ref::<LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "_cypher_value_key(): expected LargeBinary, got {}",
-                            a.data_type()
-                        ))
-                    })?;
-                if !a
-                    .iter()
-                    .flatten()
-                    .any(|b| b.contains(&uni_common::cypher_value_codec::TAG_FLOAT))
-                {
+            ColumnarValue::Array(array) => {
+                let Some(a) = array.as_any().downcast_ref::<LargeBinaryArray>() else {
+                    let keys = (0..array.len())
+                        .map(|row| nested_value_key(array, row))
+                        .collect::<DFResult<LargeBinaryArray>>()?;
+                    return Ok(ColumnarValue::Array(Arc::new(keys)));
+                };
+                if !a.iter().flatten().any(may_need_key) {
                     return Ok(ColumnarValue::Array(Arc::new(a.clone())));
                 }
                 let out: LargeBinaryArray = a
                     .iter()
-                    .map(|v| v.map(|b| canonical_cypher_value_key(b).unwrap_or_else(|| b.to_vec())))
-                    .collect();
+                    .map(|v| {
+                        v.map(|b| Ok(canonical_cypher_value_key(b)?.unwrap_or_else(|| b.to_vec())))
+                            .transpose()
+                    })
+                    .collect::<DFResult<_>>()?;
                 Ok(ColumnarValue::Array(Arc::new(out)))
             }
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_value_key(): expected LargeBinary, got {other:?}"
+            ColumnarValue::Scalar(other) => Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(
+                nested_value_key(&other.to_array_of_size(1)?, 0)?,
             ))),
         }
     }
@@ -566,7 +655,7 @@ pub const CYPHER_FIRST_SEEN_UDAF: &str = "_cypher_first_seen";
 /// field, metadata included.
 pub fn create_cypher_first_seen_udaf() -> datafusion::logical_expr::AggregateUDF {
     datafusion::logical_expr::AggregateUDF::from(CypherFirstSeenUdaf {
-        signature: Signature::exact(vec![DataType::LargeBinary], Volatility::Immutable),
+        signature: Signature::any(1, Volatility::Immutable),
     })
 }
 
@@ -584,8 +673,8 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
         &self.signature
     }
 
-    fn return_type(&self, _args: &[DataType]) -> DFResult<DataType> {
-        Ok(DataType::LargeBinary)
+    fn return_type(&self, args: &[DataType]) -> DFResult<DataType> {
+        Ok(args.first().cloned().unwrap_or(DataType::LargeBinary))
     }
 
     fn return_field(
@@ -601,9 +690,12 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
 
     fn accumulator(
         &self,
-        _acc_args: datafusion::logical_expr::function::AccumulatorArgs,
+        acc_args: datafusion::logical_expr::function::AccumulatorArgs,
     ) -> DFResult<Box<dyn datafusion::logical_expr::Accumulator>> {
-        Ok(Box::new(FirstSeenAccumulator { first: None }))
+        Ok(Box::new(FirstSeenAccumulator {
+            first: None,
+            absent: ScalarValue::try_from(acc_args.return_field.data_type())?,
+        }))
     }
 
     fn state_fields(
@@ -613,7 +705,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
         Ok(vec![
             Arc::new(arrow::datatypes::Field::new(
                 format!("{}_value", args.name),
-                DataType::LargeBinary,
+                args.return_field.data_type().clone(),
                 true,
             )),
             Arc::new(arrow::datatypes::Field::new(
@@ -626,23 +718,12 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
 }
 
 /// The first value of the group: `None` until a row arrives, then the row's
-/// value (`Some(None)` for a null).
+/// value, which may be a null.
 #[derive(Debug)]
 struct FirstSeenAccumulator {
-    first: Option<Option<Vec<u8>>>,
-}
-
-impl FirstSeenAccumulator {
-    fn binary(arr: &ArrayRef) -> DFResult<&LargeBinaryArray> {
-        arr.as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "{CYPHER_FIRST_SEEN_UDAF}(): expected LargeBinary, got {}",
-                    arr.data_type()
-                ))
-            })
-    }
+    first: Option<ScalarValue>,
+    /// The null of the column's type, for a group no row reached.
+    absent: ScalarValue,
 }
 
 impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
@@ -651,8 +732,7 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
             && let Some(arr) = values.first()
             && !arr.is_empty()
         {
-            let a = Self::binary(arr)?;
-            self.first = Some(a.is_valid(0).then(|| a.value(0).to_vec()));
+            self.first = Some(owned_scalar(arr, 0)?);
         }
         Ok(())
     }
@@ -666,7 +746,6 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
                 "{CYPHER_FIRST_SEEN_UDAF}(): expected 2 state columns"
             )));
         };
-        let values = Self::binary(values)?;
         let seen = seen
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -676,35 +755,137 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
                 ))
             })?;
         if let Some(i) = (0..seen.len()).find(|&i| seen.is_valid(i) && seen.value(i)) {
-            self.first = Some(values.is_valid(i).then(|| values.value(i).to_vec()));
+            self.first = Some(owned_scalar(values, i)?);
         }
         Ok(())
     }
 
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
-        Ok(vec![
-            ScalarValue::LargeBinary(self.first.clone().flatten()),
-            ScalarValue::Boolean(Some(self.first.is_some())),
-        ])
+        let seen = ScalarValue::Boolean(Some(self.first.is_some()));
+        Ok(vec![self.evaluate()?, seen])
     }
 
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        Ok(ScalarValue::LargeBinary(self.first.clone().flatten()))
+        Ok(self.first.clone().unwrap_or_else(|| self.absent.clone()))
     }
 
     fn size(&self) -> usize {
-        std::mem::size_of_val(self)
-            + self
-                .first
-                .as_ref()
-                .and_then(|v| v.as_ref())
-                .map_or(0, Vec::capacity)
+        std::mem::size_of_val(self) + self.first.as_ref().map_or(0, ScalarValue::size)
     }
+}
+
+/// Row `row` of `array`, holding none of the batch it came from.
+fn owned_scalar(array: &ArrayRef, row: usize) -> DFResult<ScalarValue> {
+    let mut value = ScalarValue::try_from_array(array, row)?;
+    value.compact();
+    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_of(array: ArrayRef) -> Vec<Option<Vec<u8>>> {
+        let rows = array.len();
+        let udf = create_cypher_value_key_udf();
+        let out = udf
+            .invoke_with_args(datafusion::logical_expr::ScalarFunctionArgs {
+                arg_fields: vec![Arc::new(arrow::datatypes::Field::new(
+                    "v",
+                    array.data_type().clone(),
+                    true,
+                ))],
+                args: vec![ColumnarValue::Array(array)],
+                number_rows: rows,
+                return_field: Arc::new(arrow::datatypes::Field::new(
+                    "k",
+                    DataType::LargeBinary,
+                    true,
+                )),
+                config_options: Arc::new(datafusion::config::ConfigOptions::default()),
+            })
+            .expect("keyed")
+            .into_array(rows)
+            .expect("array");
+        let out = out
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .expect("LargeBinary");
+        out.iter().map(|k| k.map(<[u8]>::to_vec)).collect()
+    }
+
+    /// Equal lists have one key however each is carried: interned apart, inline,
+    /// or inside a native list, on either side of the interning threshold.
+    #[test]
+    fn equal_values_have_one_key_however_carried() {
+        use uni_common::cypher_value_codec::{encode, handle::HandleScope};
+        let scope = HandleScope::default();
+        for n in [2i64, 1_000] {
+            let ints = uni_common::Value::List((0..n).map(uni_common::Value::Int).collect());
+            let floats = uni_common::Value::List(
+                (0..n).map(|i| uni_common::Value::Float(i as f64)).collect(),
+            );
+            let other = uni_common::Value::List((1..=n).map(uni_common::Value::Int).collect());
+            let blobs = [
+                scope.intern_encoded(encode(&ints)),
+                scope.intern_encoded(encode(&ints)),
+                encode(&ints),
+                encode(&floats),
+                encode(&other),
+            ];
+            let flat: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(&blobs));
+            let field = Arc::new(arrow::datatypes::Field::new(
+                "item",
+                DataType::LargeBinary,
+                true,
+            ));
+            let nested: ArrayRef = Arc::new(arrow::array::ListArray::new(
+                field,
+                arrow::buffer::OffsetBuffer::from_lengths([1; 5]),
+                Arc::clone(&flat),
+                None,
+            ));
+            assert!(nested_value_needs_key(nested.data_type()));
+            for column in [flat, nested] {
+                let keys = key_of(column);
+                assert!(keys[..4].iter().all(|k| *k == keys[0]), "{n}: {keys:?}");
+                assert_ne!(keys[4], keys[0], "{n}");
+            }
+        }
+    }
+
+    /// Entities and temporal values keep the identity they group on.
+    #[test]
+    fn entities_and_plain_lists_group_as_they_are() {
+        use arrow::datatypes::{Field, Fields};
+        let list = |t| DataType::List(Arc::new(Field::new("item", t, true)));
+        let row = |names: &[(&str, DataType)]| {
+            DataType::Struct(
+                names
+                    .iter()
+                    .map(|(n, t)| Field::new(*n, t.clone(), true))
+                    .collect::<Fields>(),
+            )
+        };
+        let entity = row(&[("_vid", DataType::UInt64), ("p", DataType::LargeBinary)]);
+        for plain in [
+            entity.clone(),
+            list(entity),
+            list(DataType::Int64),
+            row(&[("a", DataType::Utf8)]),
+            DataType::Struct(uni_common::core::schema::datetime_struct_fields()),
+        ] {
+            assert!(!nested_value_needs_key(&plain), "{plain}");
+        }
+        for keyed in [
+            list(DataType::LargeBinary),
+            list(DataType::Float64),
+            row(&[("l", list(DataType::LargeBinary))]),
+            row(&[("a", DataType::Float64), ("b", DataType::Int64)]),
+        ] {
+            assert!(nested_value_needs_key(&keyed), "{keyed}");
+        }
+    }
 
     const SAMPLES: [f64; 8] = [
         -0.0,
@@ -766,7 +947,7 @@ mod tests {
         use uni_common::cypher_value_codec::encode;
         let key = |v: &Value| {
             let b = encode(v);
-            canonical_cypher_value_key(&b).unwrap_or(b)
+            canonical_cypher_value_key(&b).unwrap().unwrap_or(b)
         };
         assert_eq!(key(&Value::Float(-0.0)), key(&Value::Float(0.0)));
         assert_eq!(key(&Value::Float(-f64::NAN)), key(&Value::Float(f64::NAN)));
@@ -781,8 +962,16 @@ mod tests {
             ]))
         );
         assert_ne!(key(&Value::Float(1.0)), key(&Value::Float(-1.0)));
-        assert!(canonical_cypher_value_key(&encode(&Value::Int(3))).is_none());
-        assert!(canonical_cypher_value_key(&encode(&Value::Float(2.5))).is_none());
+        assert!(
+            canonical_cypher_value_key(&encode(&Value::Int(3)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            canonical_cypher_value_key(&encode(&Value::Float(2.5)))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The array paths, scalar-on-either-side included, propagate nulls.

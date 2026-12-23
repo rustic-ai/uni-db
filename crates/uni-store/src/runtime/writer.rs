@@ -21,7 +21,7 @@ use crate::storage::delta::{L1Entry, Op};
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::manager::StorageManager;
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
 use metrics;
 use parking_lot::{Mutex as PlMutex, RwLock};
@@ -3555,12 +3555,18 @@ impl Writer {
     ///
     /// # Errors
     /// A declared CRDT property holds an invalid payload, another variant, or
-    /// a value that is not a CRDT.
+    /// a value that is not a CRDT; or a property holds a reference into a
+    /// query's memory instead of a value (`cypher_value_codec::refuse_handle`).
+    /// Every write path passes here, which is why that is checked here.
     pub fn put_in_declared_form<'a>(
         schema: &uni_common::core::schema::Schema,
         owners: impl IntoIterator<Item = &'a str>,
         properties: &mut Properties,
     ) -> Result<()> {
+        for (key, value) in properties.iter() {
+            uni_common::cypher_value_codec::refuse_handle(value)
+                .with_context(|| format!("property '{key}'"))?;
+        }
         for owner in owners {
             let Some(props_meta) = schema.properties.get(owner) else {
                 continue;

@@ -209,6 +209,22 @@ fn raw_bytes_hint(metadata: &HashMap<String, String>) -> Option<&'static DataTyp
     }
 }
 
+/// The type to decode a column of `field` under, when its Arrow type alone does
+/// not say: raw `Bytes` (by its marker), a `DateTime` or a `Time` struct.
+///
+/// `Bytes`, `CypherValue` and `Duration` all map to `LargeBinary`; without the
+/// hint a raw value would be run through the tagged codec and corrupted.
+#[must_use]
+pub fn field_type_hint(field: &Field) -> Option<&'static DataType> {
+    if schema::is_datetime_struct(field.data_type()) {
+        Some(&DataType::DateTime)
+    } else if schema::is_time_struct(field.data_type()) {
+        Some(&DataType::Time)
+    } else {
+        raw_bytes_hint(field.metadata())
+    }
+}
+
 /// Extracts the raw-`Bytes` element hint from a list-like Arrow type's child field.
 fn list_child_bytes_hint(dt: &ArrowDataType) -> Option<&'static DataType> {
     match dt {
@@ -294,11 +310,16 @@ pub fn arrow_to_value(
                         offset_col.as_any().downcast_ref::<Int32Array>(),
                     )
                 {
-                    // Check field-level nulls before calling .value()
-                    if nanos_arr.is_null(row) || offset_arr.is_null(row) {
+                    if nanos_arr.is_null(row) {
                         return Ok(Value::Null);
                     }
                     let nanos = nanos_arr.value(row);
+                    if offset_arr.is_null(row) {
+                        // No offset: a LocalTime, as for DateTime above.
+                        return Ok(Value::Temporal(uni_common::TemporalValue::LocalTime {
+                            nanos_since_midnight: nanos,
+                        }));
+                    }
                     let offset = offset_arr.value(row);
                     return Ok(Value::Temporal(uni_common::TemporalValue::Time {
                         nanos_since_midnight: nanos,
@@ -665,10 +686,16 @@ pub fn arrow_to_value(
                 }
             });
 
-            if let (Some(Some(nanos)), Some(Some(offset))) = (nanos_opt, offset_opt) {
-                return Ok(Value::Temporal(uni_common::TemporalValue::Time {
-                    nanos_since_midnight: nanos,
-                    offset_seconds: offset,
+            if let (Some(Some(nanos)), Some(offset)) = (nanos_opt, offset_opt) {
+                return Ok(Value::Temporal(match offset {
+                    Some(offset_seconds) => uni_common::TemporalValue::Time {
+                        nanos_since_midnight: nanos,
+                        offset_seconds,
+                    },
+                    // No offset: a LocalTime.
+                    None => uni_common::TemporalValue::LocalTime {
+                        nanos_since_midnight: nanos,
+                    },
                 }));
             }
         }
@@ -678,7 +705,7 @@ pub fn arrow_to_value(
         for (field, child) in s.fields().iter().zip(s.columns()) {
             map.insert(
                 field.name().clone(),
-                arrow_to_value(child.as_ref(), row, None)?,
+                arrow_to_value(child.as_ref(), row, raw_bytes_hint(field.metadata()))?,
             );
         }
         return Ok(Value::Map(map));
@@ -769,8 +796,7 @@ pub fn arrow_to_value(
         // payload, where the previous `Value::Null` was a legal value that made
         // an unreadable property indistinguishable from an absent one. The
         // typed path below — where `data_type` does say CypherValue — errors.
-        return Ok(uni_common::cypher_value_codec::decode(bytes)
-            .unwrap_or_else(|_| Value::Bytes(bytes.to_vec())));
+        return Ok(uni_common::cypher_value_codec::decode_or_opaque(bytes)?);
     }
 
     // FixedSizeBinary(24) — BTIC temporal interval
@@ -3143,6 +3169,23 @@ mod tests {
         // Check third value is valid
         let decoded_2 = arrow_to_value(arr_ref.as_ref(), 2, Some(&DataType::Time)).unwrap();
         assert_eq!(decoded_2, values[2]);
+    }
+
+    /// A `localtime` is stored in the Time struct with a null offset. With the
+    /// column's type hint that read as NULL, without it as a map.
+    #[test]
+    fn a_time_struct_without_an_offset_is_a_local_time() {
+        let value = Value::Temporal(TemporalValue::LocalTime {
+            nanos_since_midnight: 43_200_000_000_001,
+        });
+        let column = values_to_time_struct_array(&[value.clone(), Value::Null]);
+        for hint in [Some(&DataType::Time), None] {
+            assert_eq!(arrow_to_value(column.as_ref(), 0, hint).unwrap(), value);
+            assert_eq!(
+                arrow_to_value(column.as_ref(), 1, hint).unwrap(),
+                Value::Null
+            );
+        }
     }
 
     // Tests for extract_vector_f32_values

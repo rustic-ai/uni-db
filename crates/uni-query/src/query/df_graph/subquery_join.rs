@@ -43,7 +43,7 @@ use uni_plugin::metered::OperatorMeter;
 
 use crate::query::decorrelate::SubqueryAggregate;
 use crate::query::df_graph::common::{arrow_err, compute_plan_properties, operator_reservation};
-use crate::query::df_graph::unwind::arrow_to_json_value;
+use crate::query::df_graph::unwind::batch_cell_value;
 
 /// One appended column.
 #[derive(Debug, Clone)]
@@ -297,7 +297,7 @@ impl Table {
                 };
                 for (o, out) in probe.outputs.iter().enumerate() {
                     let value = match out.value {
-                        Some(c) => Some(arrow_to_json_value(batch.column(c), row)?),
+                        Some(c) => Some(batch_cell_value(&batch, c, row)?),
                         None => None,
                     };
                     match out.aggregate {

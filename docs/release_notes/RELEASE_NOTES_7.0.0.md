@@ -26,6 +26,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
 - **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
+- **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
+- **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
 - **Rust 1.97 is the minimum** (it was 1.96).
 
 ## Breaking changes
@@ -78,6 +80,9 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Durations and dates out of range are errors.** A duration whose months or days exceed 32 bits, or a date shifted out of range, panicked or gave the wrong date.
 - **Statements deeper than 2,500 clauses or 4,096 chained operators are refused** with a syntax error (`UniError::Parse`). Pattern hops and MATCH paths count as clauses, a UNION branch as two; list items and `CREATE` do not count. Statements near these sizes used to overflow the stack (#374). Replace a long `OR` chain with `IN $list`, and split a long statement.
 - **`PROFILE` reports unmeasured values as `None`.** `actual_rows` and `time_ms` are optional, and `time_ms` is the operator's own time without its children's. Handle `None`; it used to read as 0.
+
+- **A string that looks like JSON is a string everywhere.** `UNWIND ['1', 2] AS x RETURN x` returned the integer 1 and `reverse('[1,2]')` the list `[2, 1]`; they return `'1'` and `']2,1['`. Text that starts with `{`, `[` or `"` is no longer read as a map, list or unquoted string by functions, comparisons, `ORDER BY` or `DISTINCT`. Pass a list or a map where you mean one. See [Strings stored as other types](#strings-stored-as-other-types).
+- **The schema procedures return lists.** `properties` of `uni.schema.indexes` and `uni.schema.constraints`, and `sourceLabels` / `targetLabels` of `uni.schema.edgeTypes`, are lists of strings; they were the lists' JSON text. Drop any JSON parsing of them. `row_json` of a declared procedure is still text.
 
 ### Search and vector indexes
 
@@ -174,6 +179,9 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Type stubs match the runtime.** A type checker may report `LocyConfig.classifier_aliases` (a method), `fetch_one()` (`Row | None`), `LocyResult.incomplete` (`dict | None`) and `apply_with` (not awaitable).
 - **`python -m uni_db recommend` names only published wheels**: `uni-db-cuda` on Linux x86_64 only.
 
+- **A number the engine cannot hold exactly is refused.** An `int` beyond 64 bits raises `OverflowError`; a `Decimal`, `Fraction` or other number with no exact 64-bit float raises `ValueError`. Both were rounded to a float. Pass `float(x)` or `str(x)`.
+- **A `datetime` outside 1677-09-21 to 2262-04-11 raises `OverflowError`**; it wrapped around, so the year 2300 was stored as 1715. A UTC offset with a fraction of a second raises `ValueError`; it was truncated, which moved the instant.
+
 ### Pydantic OGM
 
 - **`sync_schema()` declares existing models too, in one change, and raises `SchemaError` on any failure**, with nothing applied. It skipped existing labels and swallowed index failures. Make the model match the stored schema.
@@ -201,6 +209,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Values must fit the declared type exactly**, for arguments and results of every plugin and user function, and for every loader. `2.5` for an integer is a `TypeError`; a type that never converts is refused at planning where it is known. Values used to be truncated, rounded, stringified or nulled. Convert explicitly, or declare `CypherValue`.
 - **Functions and aggregates declared from Cypher return their declared type exactly.** An `int` function whose body yields `2.5` fails. Use `toInteger(...)`, `round(...)` or `toString(...)` in the body.
 - **Custom functions receive values, not text**, for `Int32`, `Float32`, date and timestamp columns.
+- **A Rhai aggregate that returns `"map"`, `"object"` or `"any"` returns that value**: a map, a list or a string. It returned a map or list as JSON text. Its declared type is `CypherValue`, not `LargeUtf8`.
 - **Session plugins shadow instance plugins** of the same name on every surface; aggregates, window functions and generators resolved the other way. Rename one if you relied on that.
 - **Zero-argument aggregates must implement `update_rows`**; a native one that implements only `update_batch` is refused at its first batch.
 - **Trigger declarations are validated.** A malformed event filter or a `WHEN` predicate that does not compile is refused. A stored trigger with a malformed filter is listed inactive; drop and re-declare it.
@@ -261,6 +270,45 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - Recovery no longer takes an unreadable table version for "not yet published", which could apply an interrupted bulk load twice.
 - Pending index rebuilds are no longer dropped when their queue cannot be read at open; the open fails instead.
 
+- A `localtime` in a declared `TIME` property no longer reads as `null`. The stored value was intact and is read again after upgrading, unless a statement copied the `null` over it.
+
+### Strings stored as other types
+
+A statement that bound a string to a variable of its own could store it as another type. The code is the same in every tagged release, from 0.1.0 to 6.0.0; the effect was confirmed on the published wheels from 2.3.0 to 6.0.0.
+
+- **What was changed.** A string that is itself a JSON value: numbers without a leading zero (`'123'`, `'-1'`, `'1.50'`, `'1e5'`), `'true'` and `'false'`, `'null'`, and text such as `'[1,2]'` or `'"x"'`. `'007'` (it is not valid JSON), `'NaN'` and ordinary words were kept. Text that reads as a map (`'{"a":1}'`) was usually refused, because a map cannot be an undeclared property.
+- **Where.** The string had to be an element of a list that `UNWIND` expanded: a parameter, a comprehension, a `collect()`, or a literal list of mixed types. `CREATE`, `MERGE`, `SET` and `SET +=` then stored the other type, on nodes and relationships, and a `MERGE` on the string looked for the other value. A property of an unwound map (`UNWIND $rows AS r CREATE (:A {code: r.code})`), a literal and a plain `$param` were stored correctly, as were bulk loads and `COPY FROM`.
+- **On a property declared `STRING`** the statement mostly failed, with "declared String but got an incompatible value". Two cases were stored wrong without an error: `'null'` was stored as `null`, and a quoted text such as `'"x"'` lost its quotes. Releases before 2.0.0 did not check the type.
+- **Reads were affected too, with nothing stored wrong.** An undeclared relationship property and a property declared as any value (`CypherValue`) read a stored `'123'` as `123`. They read correctly again.
+- **It cannot be undone automatically.** A stored `123` does not say whether it was written as `'123'` or `123`, and `'1.50'` and `'1e5'` lost their spelling. Reload the affected values from their source. This lists every value of a property that should hold text and does not; use your own label and property, or a relationship pattern:
+
+  ```cypher
+  MATCH (n:A)
+  WHERE n.code IS NOT NULL AND (n.code STARTS WITH '') IS NULL
+  RETURN id(n) AS id, n.code AS stored
+  ```
+
+  A `'null'` was not stored at all, so look for `n.code IS NULL` too, and text that lost its quotes cannot be told from text that had none. Where every such value was a whole number written without a leading zero, a plus sign or spaces, `SET n.code = toString(n.code)` on those rows restores the text.
+- **Declare such properties `STRING`.** The write check refuses any other type.
+
+### Lists returned by a subquery
+
+In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CALL { }`, or another subquery, returned it and its encoding took 1 KB or more: nine strings of 120 characters, or about 400 integers (#372). Without the subquery, and for shorter lists, the result was right. 3.4.0 and earlier are not affected.
+
+- **In a query** the caller got nine bytes in 5.0.0 to 6.0.0 and `null` in 4.x. `size()` and `reduce()` in the same query read those too, so counts were wrong without an error.
+- **In a write**, `CREATE`, `MERGE` and `SET` stored the nine bytes, or in 4.x nothing, in place of the list, on undeclared properties and on properties declared as any value or as bytes. A property declared as a list refused the write in 5.0.0 and later.
+- **The nine bytes are a number that referred to the running query's memory.** Read from a property declared `BYTES`, they could return a list that belonged to another query running in the same process, or fail with "a handle escaped". Any other `BYTES` value that begins with the byte `0x0F` failed the same way. Stored bytes are now always read as the bytes they are.
+- **The lists cannot be recovered.** Find the properties, and load them again from their source. The bytes are `0x0F` and a small number, so this query finds them (Python; use your own label and property, or a relationship pattern):
+
+  ```python
+  refs = [b"\x0f" + i.to_bytes(8, "little") for i in range(1, 1_000_000)]
+  session.query("MATCH (n:T) WHERE n.v IN $refs RETURN id(n) AS id", {"refs": refs})
+  ```
+
+  A list that was stored inside another list is found by `WHERE any(x IN n.v WHERE x IN $refs)`, on a property that holds lists.
+
+  The number restarts with each process and grows by one with each large list. Raise the bound for a process that ran for a long time. In a store written by 4.x look for `n.v IS NULL` where a list is expected.
+
 ### Wrong answers
 
 - A batch insert compares its keys with rows of its own label only, and by value. An unflushed `:Company {email: 'x'}` refused a `:Person {email: 'x'}`, and two different vectors of one length were duplicates.
@@ -273,6 +321,21 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - Edges of a flush that failed or was cancelled (a statement timeout, a dropped future) stay readable. Later flushes hid them until the database was reopened.
 - `SET n:Label` is refused when the label declares a property with a type that cannot hold the vertex's value. It was accepted, and the next flush failed for every write in it.
 
+- `DISTINCT`, grouping, `UNION` and `count(DISTINCT x)` treat two equal lists of 1 KB or more from `collect()` as one value. Each was a value of its own.
+- `DISTINCT` and grouping treat equal maps as one value when a number is an integer in one and a float in the other (`{a: 1}` and `{a: 1.0}`), as they do for lists. `PARTITION BY` does so for numbers, lists and maps; it made a partition of each.
+- A list from `COLLECT { }` can be imported into a `CALL { }`. It failed with "value_to_single_row_array: built Utf8".
+- A string that a subquery returns reaches a plugin function that declares a string argument. It failed with "expected Utf8 array, got LargeBinary" (#375).
+- A plugin that takes any value receives a large collected list itself, not a reference to it.
+- A list of small integers is read as the list. `[2, 5]` came back as `5` and `[0, 1]` as `null` from the end node of a variable-length or untyped relationship, from a pattern comprehension, and from an undeclared property of a declared label at the end of a relationship. The stored value was right.
+- `MERGE` on a date, time, duration, byte or vector value taken from a variable or a parameter finds the node that holds it. It compared with `null`, so each run created another node.
+- `MERGE` on a property declared as any value works once the label has been flushed; it failed with "could not convert to literal".
+- `YIELD x AS y` in a procedure call inside a query returns the value under `y`; it returned `null`. A standalone `CALL` was right.
+- A `null` from `endNode()`, `startNode()` or an unwound list is no node in `EXISTS { }`, in a pattern predicate and in a pattern comprehension. The name was taken as unbound there, so the pattern matched any node.
+- `NaN` and the infinities survive a list comprehension; they became `null`.
+- A `time` or `datetime` with a zone that crosses `CALL { }` or `COLLECT { }` stays one; it became a map.
+- `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`.
+- A binary vector passed as a parameter stays one; it became a list.
+- `DERIVE` stores bytes, durations and binary vectors as such, not as their text.
 - `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
 - Quantified path patterns find stored edges on hops in the other direction.
 - A transaction keeps seeing an edge that a later transaction updated.
