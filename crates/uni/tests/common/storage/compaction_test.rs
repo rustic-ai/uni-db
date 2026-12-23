@@ -265,7 +265,7 @@ async fn test_compaction_procedures() -> anyhow::Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
         assert_eq!(results.len(), 1);
 
@@ -287,7 +287,7 @@ async fn test_compaction_procedures() -> anyhow::Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
         assert_eq!(results.len(), 1);
 

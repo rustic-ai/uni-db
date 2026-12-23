@@ -134,7 +134,7 @@ pub struct HybridPhysicalPlanner {
     last_flush_version: AtomicU64,
 
     /// Query parameters for expression translation.
-    params: HashMap<String, uni_common::Value>,
+    params: uni_common::Params,
 
     /// Correlated outer values from Apply input rows (for subquery correlation).
     /// These take precedence over parameters during variable resolution to prevent
@@ -253,7 +253,7 @@ fn is_binary_arrow(dt: &arrow_schema::DataType) -> bool {
 fn ext_id_equality(
     filter: Option<&Expr>,
     variable: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<String> {
     let filter = filter?;
     if let Expr::BinaryOp { left, op, right } = filter {
@@ -454,7 +454,7 @@ impl HybridPhysicalPlanner {
         l0: Arc<RwLock<L0Buffer>>,
         property_manager: Arc<PropertyManager>,
         planner_env: Arc<crate::query::planner::PlannerEnv>,
-        params: HashMap<String, uni_common::Value>,
+        params: uni_common::Params,
     ) -> Self {
         let schema = Arc::clone(&planner_env.schema);
         let graph_ctx = Arc::new(GraphExecutionContext::new(
@@ -615,7 +615,7 @@ impl HybridPhysicalPlanner {
         l0_context: L0Context,
         property_manager: Arc<PropertyManager>,
         planner_env: Arc<crate::query::planner::PlannerEnv>,
-        params: HashMap<String, uni_common::Value>,
+        params: uni_common::Params,
         outer_values: HashMap<String, uni_common::Value>,
     ) -> Self {
         let schema = Arc::clone(&planner_env.schema);
@@ -994,7 +994,8 @@ impl HybridPhysicalPlanner {
             // not lost (exhaustive; no `_ => {}` so a new variant must be
             // classified here — the #131 bug class).
             LogicalPlan::FusedIndexScanWrapped { inner, .. }
-            | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+            | LogicalPlan::MultiplicityInsensitive { input: inner }
+            | LogicalPlan::DropColumns { input: inner, .. } => {
                 self.collect_variable_labels(inner, labels);
             }
             LogicalPlan::ShortestPath { input, .. }
@@ -1097,6 +1098,8 @@ impl HybridPhysicalPlanner {
         // survive any downstream optimization bailout. See
         // `merge_unwind_in_filters` for the rationale.
         let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
+        // Last, so no pass above has to see through the nodes it adds.
+        let logical_rewritten = crate::query::planner::drop_unread_columns(logical_rewritten);
 
         // Collect all properties needed anywhere in the plan tree. Resolves
         // WITH-passthrough markers (issue #134 family), records which UNWIND
@@ -1321,6 +1324,7 @@ impl HybridPhysicalPlanner {
             }
             LogicalPlan::Project { .. }
             | LogicalPlan::Filter { .. }
+            | LogicalPlan::DropColumns { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Traverse { .. }
             | LogicalPlan::TraverseMainByType { .. } => inherited,
@@ -1341,6 +1345,10 @@ impl HybridPhysicalPlanner {
         match logical {
             LogicalPlan::MultiplicityInsensitive { input } => {
                 self.plan_internal(input, all_properties)
+            }
+            LogicalPlan::DropColumns { input, unread } => {
+                let rows = self.plan_internal(input, all_properties)?;
+                crate::query::df_graph::common::drop_columns(rows, unread)
             }
             // === Graph Operations ===
             // Phase 5b followup: `FusedIndexScanWrapped` is a
@@ -2159,7 +2167,7 @@ impl HybridPhysicalPlanner {
     fn extract_vid_from_cypher_filter(
         filter: Option<&Expr>,
         variable: &str,
-        params: &HashMap<String, uni_common::Value>,
+        params: &uni_common::Params,
     ) -> Option<Vec<u64>> {
         use uni_cypher::ast::BinaryOp;
         let filter = filter?;
@@ -2249,7 +2257,7 @@ impl HybridPhysicalPlanner {
         ))
     }
 
-    fn resolve_vid_value(expr: &Expr, params: &HashMap<String, uni_common::Value>) -> Option<u64> {
+    fn resolve_vid_value(expr: &Expr, params: &uni_common::Params) -> Option<u64> {
         match expr {
             Expr::Literal(CypherLiteral::Integer(v)) if *v >= 0 => Some(*v as u64),
             Expr::Parameter(name) => match params.get(name) {
@@ -10064,7 +10072,8 @@ pub(crate) fn collect_variable_kinds(
         // Phase 5b followup: recurse into the wrapped node so the
         // wrapped operator's variable still gets collected.
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
-        | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+        | LogicalPlan::MultiplicityInsensitive { input: inner }
+        | LogicalPlan::DropColumns { input: inner, .. } => {
             collect_variable_kinds(inner, kinds);
         }
         // An unbound import is a single parameter value, as an aliased
@@ -10395,6 +10404,7 @@ fn collect_mutation_node_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         LogicalPlan::Traverse { input, .. }
         | LogicalPlan::TraverseMainByType { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
@@ -10527,6 +10537,7 @@ fn collect_mutation_edge_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         LogicalPlan::Traverse { input, .. }
         | LogicalPlan::TraverseMainByType { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
@@ -10750,6 +10761,13 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
         | LogicalPlan::MultiplicityInsensitive { input: inner } => {
             collect_plan_variables_into(inner, out);
+        }
+        LogicalPlan::DropColumns { input, unread } => {
+            out.extend(
+                collect_plan_variables(input)
+                    .into_iter()
+                    .filter(|name| !unread.drops_variable(name)),
+            );
         }
         // Leaf node scans — each binds one node variable (+ `_vid`).
         LogicalPlan::Scan { variable, .. }
@@ -11397,7 +11415,7 @@ where
 fn extract_static_unwind_values(
     plan: &LogicalPlan,
     target_var: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Vec<Expr>> {
     walk_static_unwind_chain(plan, target_var, &mut |expr| {
         materialize_unwind_source(expr, params)
@@ -11410,7 +11428,7 @@ fn extract_static_unwind_field_values(
     plan: &LogicalPlan,
     target_var: &str,
     field: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Vec<Expr>> {
     walk_static_unwind_chain(plan, target_var, &mut |expr| {
         materialize_unwind_source_field(expr, params, field)
@@ -11418,10 +11436,7 @@ fn extract_static_unwind_field_values(
 }
 
 /// Materialize a UNWIND source `Expr` into a vec of literal `Expr`s if possible.
-fn materialize_unwind_source(
-    expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
-) -> Option<Vec<Expr>> {
+fn materialize_unwind_source(expr: &Expr, params: &uni_common::Params) -> Option<Vec<Expr>> {
     match expr {
         Expr::List(items) => {
             if items.len() > MAX_UNWIND_IN_PUSHDOWN_VALUES {
@@ -11464,7 +11479,7 @@ fn materialize_unwind_source(
 /// See issue #55 (PR #4).
 fn materialize_unwind_source_field(
     expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
     field: &str,
 ) -> Option<Vec<Expr>> {
     match expr {
@@ -11546,7 +11561,7 @@ fn build_in_pushdown(
     unwind_side_expr: &Expr,
     scan_side_expr: &Expr,
     unwind_subplan: &LogicalPlan,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Expr> {
     // Identify the UNWIND variable (and optional field) on the unwind side.
     let (unwind_var, field) = match unwind_side_expr {
@@ -11798,10 +11813,7 @@ fn merge_filter(existing: Option<Expr>, predicate: Expr) -> Option<Expr> {
 /// The IN-list filters merged on the first pass are not equi-join
 /// predicates against the (now-already-filtered) subtree's UNWIND, so
 /// the second pass extracts nothing new.
-fn merge_unwind_in_filters(
-    plan: &LogicalPlan,
-    params: &HashMap<String, uni_common::Value>,
-) -> LogicalPlan {
+fn merge_unwind_in_filters(plan: &LogicalPlan, params: &uni_common::Params) -> LogicalPlan {
     match plan {
         // Target shape: Filter wrapping a CrossJoin — try IN-list pushdown.
         LogicalPlan::Filter {
@@ -12536,7 +12548,7 @@ mod tests {
                 map_entry("x", int_lit(2)),
             ]),
         ]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         let values = result.expect("literal-map UNWIND should produce an IN-list");
         assert_eq!(values.len(), 2);
@@ -12558,7 +12570,7 @@ mod tests {
             Expr::Map(vec![map_entry("k", str_lit("a"))]),
             Expr::Map(vec![map_entry("k", str_lit("b"))]),
         ]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let values = materialize_unwind_source_field(&unwind_expr, &params, "k")
             .expect("literal-map UNWIND should produce an IN-list");
         assert_eq!(values.len(), 2);
@@ -12573,7 +12585,7 @@ mod tests {
             "nid",
             Expr::Parameter("p".to_string()),
         )])]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(result.is_none(), "non-literal value at field should bail");
     }
@@ -12582,7 +12594,7 @@ mod tests {
     fn materialize_unwind_field_rejects_when_target_field_missing() {
         // `UNWIND [{other: 64}, ...] ... = u.nid` — no `nid` entry.
         let unwind_expr = Expr::List(vec![Expr::Map(vec![map_entry("other", int_lit(64))])]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(
             result.is_none(),
@@ -12595,7 +12607,7 @@ mod tests {
         // `UNWIND [64, 65] AS u ... = u.nid` — items are bare ints, not
         // maps. We're projecting `.nid` from a non-map.
         let unwind_expr = Expr::List(vec![int_lit(64), int_lit(65)]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(
             result.is_none(),
@@ -12611,7 +12623,7 @@ mod tests {
             .map(|i| Expr::Map(vec![map_entry("nid", int_lit(i as i64))]))
             .collect();
         let unwind_expr = Expr::List(items);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(result.is_none(), "oversized list should bail");
     }
@@ -12620,7 +12632,7 @@ mod tests {
     fn materialize_unwind_field_param_form_still_works() {
         // Regression guard: the param branch must still work after the
         // literal branch change.
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert(
             "updates".to_string(),
             uni_common::Value::List(vec![
@@ -12739,7 +12751,7 @@ mod tests {
             "n",
             eq_property_predicate("n", "name", "u"),
         );
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let rewritten = merge_unwind_in_filters(&plan, &params);
         assert_scan_filter_is_in_list(&rewritten, "Item");
     }
@@ -12758,7 +12770,7 @@ mod tests {
             "n",
             eq_property_predicate("n", "name", "u"),
         );
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let pass1 = merge_unwind_in_filters(&plan, &params);
         let pass2 = merge_unwind_in_filters(&pass1, &params);
 
@@ -12798,7 +12810,7 @@ mod tests {
             right: Box::new(str_lit("x")),
         };
         let plan = make_filter_crossjoin_scan(unwind_source, "u", 1, "Item", "n", starts_with);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let rewritten = merge_unwind_in_filters(&plan, &params);
 
         // The Scan's filter should remain None (no equi-pair → no
@@ -12870,7 +12882,7 @@ mod tests {
             predicate: eq_property_predicate("n", "name", "u"),
             optional_variables: HashSet::new(),
         };
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let rewritten = merge_unwind_in_filters(&plan, &params);
 
         // Navigate to the Item scan (via outer Filter → CrossJoin.right

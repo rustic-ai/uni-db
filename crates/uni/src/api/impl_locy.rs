@@ -224,7 +224,7 @@ pub(crate) fn check_program_parameters(
             names.push(name.clone());
         }
     }
-    crate::api::impl_query::check_parameters(&names, params)
+    crate::api::impl_query::check_parameters(&names, |name| params.contains_key(name))
 }
 
 /// Rebuilds a fresh registry by recompiling each source in order.
@@ -1246,7 +1246,7 @@ impl<'a> LocyEngine<'a> {
         }
 
         let (session_ctx, planner, _prop_mgr) = df_executor
-            .create_datafusion_planner(&self.db.properties, &config.params)
+            .create_datafusion_planner(&self.db.properties, &config.params.clone().into())
             .await
             .map_err(|e| map_native_df_error(e, limits))?;
 
@@ -1475,7 +1475,7 @@ impl<'a> LocyEngine<'a> {
             &compiled,
             planner.graph_ctx().clone(),
             planner.session_ctx().clone(),
-            config.params.clone(),
+            config.params.clone().into(),
             self.tx_l0_override.clone(),
             read_snapshot.clone(),
             self.cancel.clone(),
@@ -2042,7 +2042,7 @@ impl<'a> LocyEngine<'a> {
         }
 
         let (session_ctx, planner, _) = df_executor
-            .create_datafusion_planner(&self.db.properties, &config.params)
+            .create_datafusion_planner(&self.db.properties, &config.params.clone().into())
             .await
             .map_err(|e| map_native_df_error(e, limits))?;
         let exec_plan = planner
@@ -2292,7 +2292,7 @@ struct NativeExecutionAdapter<'a> {
     session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
     /// Query parameters threaded from LocyConfig; passed to execute_subplan so
     /// that $param references in rule MATCH WHERE clauses are resolved.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     /// Private transaction L0 override for commit-time serialization.
     tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     /// Pinned MVCC read snapshot (C1 frozen L0 generations + C2 version-pinned
@@ -2374,7 +2374,7 @@ impl<'a> NativeExecutionAdapter<'a> {
         compiled: &'a CompiledProgram,
         graph_ctx: Arc<uni_query::query::df_graph::GraphExecutionContext>,
         session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
         cancel: crate::api::impl_query::CancelScope,
@@ -2741,7 +2741,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
     async fn execute_mutation(
         &self,
         ast: Query,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> std::result::Result<usize, LocyError> {
         // Advanced before running: a mutation that fails part way may still
         // have written.
@@ -3485,7 +3485,8 @@ fn dispatch_native_command<'a>(
                     if ctx.tx_l0_override.is_some() {
                         for query in &output.queries {
                             footprint.extend(&uni_locy::incremental::query_footprint(query));
-                            ctx.execute_mutation(query.clone(), HashMap::new()).await?;
+                            ctx.execute_mutation(query.clone(), uni_common::Params::new())
+                                .await?;
                         }
                     }
 

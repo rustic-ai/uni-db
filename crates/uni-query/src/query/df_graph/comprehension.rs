@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, filter, filter_record_batch, take};
+use datafusion::arrow::compute::{cast, filter, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::logical_expr::ColumnarValue;
@@ -224,12 +224,8 @@ impl PhysicalExpr for ListComprehensionExecExpr {
         }
         let indices = indices_builder.finish();
 
-        let mut inner_columns = Vec::with_capacity(batch.num_columns() + 1);
-        for col in batch.columns() {
-            let taken = take(col, &indices, None)
-                .map_err(|e| crate::typed_error::df_error_with(format!("Take failed: {}", e), e))?;
-            inner_columns.push(taken);
-        }
+        let mut inner_columns =
+            super::common::repeat_outer_columns(batch, &indices, &self.outer_refs)?;
 
         let mut inner_fields = batch.schema().fields().to_vec();
         let loop_field = Arc::new(Field::new(

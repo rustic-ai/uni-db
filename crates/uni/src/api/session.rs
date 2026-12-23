@@ -526,7 +526,7 @@ impl Session {
             .plugin_context()
             .scope(self.db.execute_internal_with_config(
                 cypher,
-                params.clone(),
+                params.clone().into(),
                 self.statement_config(),
                 self.cancel_scope(None),
                 self.replacement_scans_enabled(),
@@ -1565,7 +1565,7 @@ impl Session {
         // the planner resolves procedures (their `YIELD` names, the
         // replacement-scan gate) against the registries in scope.
         self.plugin_context()
-            .scope(self.execute_cached_in_scope(cypher, params))
+            .scope(self.execute_cached_in_scope(cypher, params.into()))
             .await
     }
 
@@ -1573,7 +1573,7 @@ impl Session {
     async fn execute_cached_in_scope(
         &self,
         cypher: &str,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<QueryResult> {
         on_statement_stack(
             cypher,
@@ -1586,7 +1586,7 @@ impl Session {
     async fn execute_cached_in_scope_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<QueryResult> {
         let schema_version = self.db.schema.schema().schema_version;
         let text_key = plan_cache_key(cypher);
@@ -1617,7 +1617,9 @@ impl Session {
             // durations to report.
             // The deep clone for the owned plan happens here, off the cache mutex.
             self.plan_cache_metrics.hits.fetch_add(1, Ordering::Relaxed);
-            crate::api::impl_query::check_parameters(&parameters, &params)?;
+            crate::api::impl_query::check_parameters(&parameters, |name| {
+                params.contains_key(name)
+            })?;
             let plan = Arc::unwrap_or_clone(plan);
             return self
                 .db
@@ -1868,7 +1870,7 @@ impl<'a> QueryBuilder<'a> {
                 .plugin_context()
                 .scope(self.session.db.execute_internal_with_config_and_token(
                     &self.cypher,
-                    params,
+                    params.into(),
                     db_config,
                     self.session.cancel_scope(self.cancellation_token),
                     self.session.replacement_scans_enabled(),
@@ -1899,7 +1901,7 @@ impl<'a> QueryBuilder<'a> {
             .plugin_context()
             .scope(self.session.db.execute_cursor_internal_with_config(
                 &self.cypher,
-                params,
+                params.into(),
                 db_config,
                 self.session.cancel_scope(self.cancellation_token),
                 self.session.replacement_scans_enabled(),
@@ -1924,7 +1926,7 @@ impl<'a> QueryBuilder<'a> {
             .plugin_context()
             .scope(self.session.db.explain_internal(
                 &self.cypher,
-                params,
+                params.into(),
                 self.session.replacement_scans_enabled(),
             ))
             .await
@@ -1942,7 +1944,7 @@ impl<'a> QueryBuilder<'a> {
             .plugin_context()
             .scope(self.session.db.profile_internal(
                 &self.cypher,
-                params,
+                params.into(),
                 self.session.cancel_scope(self.cancellation_token),
                 self.session.query_overrides(self.timeout, self.max_memory),
                 self.session.replacement_scans_enabled(),
@@ -2137,7 +2139,7 @@ impl PlanCache {
     /// so the hot parameterized-ingest path is unaffected. Collisions of the
     /// derived key are still caught by the per-entry query-text compare in
     /// [`PlanCache::get`].
-    pub(crate) fn effective_key(&self, text_key: u64, params: &HashMap<String, Value>) -> u64 {
+    pub(crate) fn effective_key(&self, text_key: u64, params: &uni_common::Params) -> u64 {
         let Some(names) = self.folded_params.get(&text_key) else {
             return text_key;
         };
@@ -2512,14 +2514,17 @@ pub(crate) fn run_before_query_hooks_raw(
     query_type: QueryType,
     params: &HashMap<String, Value>,
 ) -> Result<()> {
-    let legacy_ctx = HookContext {
-        session_id: session_id.to_string(),
-        query_text: query_text.to_string(),
-        query_type,
-        params: params.clone(),
-    };
-    for hook in hooks {
-        hook.before_query(&legacy_ctx)?;
+    // The context owns a copy of the parameters; make it for a hook only.
+    if !hooks.is_empty() {
+        let legacy_ctx = HookContext {
+            session_id: session_id.to_string(),
+            query_text: query_text.to_string(),
+            query_type,
+            params: params.clone(),
+        };
+        for hook in hooks {
+            hook.before_query(&legacy_ctx)?;
+        }
     }
 
     let registry_hooks = db.plugin_registry.hooks();

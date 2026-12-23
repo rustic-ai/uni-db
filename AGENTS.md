@@ -173,6 +173,29 @@
   `canonical_cypher_value_key`, or decode. A handle differs from the equal inline
   value and from the handle of an equal list, and `1` encodes unlike `1.0`.
 
+## Required columns and per-row values — invariants
+- **A column nothing reads is dropped where rows are multiplied**
+  (`planner/required.rs`, `LogicalPlan::DropColumns`). A new `LogicalPlan` variant
+  lists in `reads_of_node` every name its operator reads, including names it looks
+  up by convention rather than by expression; a missed one is dropped below it.
+  When unsure, set `everything`. An operator that copies input columns into several
+  output rows belongs among the fan-out arms of `narrow`, with a case in
+  `memory::fan_out`. `metamorphic::placement` and `bugs::unread_columns` compare
+  the pass on and off.
+- **An operator that repeats a column per output row closes its batch at
+  `common::CHUNK_BYTES`** (`GraphUnwindExec`, `GraphApplyExec`): what is read above
+  it is still copied, so the batch must stay bounded.
+- **An expression evaluated against an expanded batch copies only the outer columns
+  its body reads** (`common::repeat_outer_columns`); an expression that reads the
+  batch by name must have no children, so `outer_column_refs` takes it to read all.
+- **Do not copy a value to look at it.** The row evaluator (`executor/evaluate.rs`)
+  answers with `Cow<Value>`; add a new access form beside `Property` and
+  `ArrayIndex` with `part`, and a case in `memory::per_row_copies`. Statement
+  parameters are `uni_common::Params`, never a `HashMap<String, Value>` field.
+- **Nothing a `PluginRegistry` holds may hold the registry strongly.** A procedure
+  that needs it keeps a `Weak` (`uni_plugin_custom`'s `HomeRegistry`); the cycle
+  kept every closed database in memory. `memory::open_shutdown` checks.
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`

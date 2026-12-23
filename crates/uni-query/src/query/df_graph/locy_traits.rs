@@ -149,7 +149,7 @@ pub trait LocyExecutionContext: DerivedFactSource {
     async fn execute_mutation(
         &self,
         ast: Query,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<usize, LocyError>;
 
     /// Fork the current Locy L0 buffer for hypothetical reasoning.

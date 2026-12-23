@@ -462,7 +462,7 @@ pub fn find_plugin_scalar(
 pub fn invoke_plugin_scalar_row(
     entry: &uni_plugin::registry::ScalarEntry,
     name: &str,
-    args: &[uni_common::Value],
+    args: &[&uni_common::Value],
 ) -> anyhow::Result<uni_common::Value> {
     use datafusion::scalar::ScalarValue;
     use uni_plugin::convert::{Callee, convert_args, convert_result};

@@ -55,7 +55,7 @@ pub struct MutationContext {
     pub prop_manager: Arc<PropertyManager>,
 
     /// Query parameters (e.g., `$param` references in Cypher).
-    pub params: HashMap<String, Value>,
+    pub params: uni_common::Params,
 
     /// Query context for L0 buffer visibility.
     pub query_ctx: Option<uni_store::QueryContext>,

@@ -90,7 +90,7 @@ impl Executor {
         &self,
         plan: &LogicalPlan,
         prop_manager: &uni_store::runtime::property_manager::PropertyManager,
-        params: &std::collections::HashMap<String, uni_common::Value>,
+        params: &uni_common::Params,
     ) -> Result<()> {
         self.check_row_evaluated_functions(plan)?;
         if self.is_ddl_or_admin(plan) {

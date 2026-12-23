@@ -98,7 +98,7 @@ const DERIVE_BATCH_SIZE: usize = 10_000;
 /// A statement writing one or more DERIVE facts.
 struct DeriveStatement {
     query: Query,
-    params: HashMap<String, uni_common::Value>,
+    params: uni_common::Params,
     /// The facts the statement writes.
     facts: usize,
 }
@@ -152,13 +152,13 @@ fn batch_derive_statements(queries: Vec<Query>) -> Vec<DeriveStatement> {
         match group {
             Group::Single(query) => statements.push(DeriveStatement {
                 query,
-                params: HashMap::new(),
+                params: uni_common::Params::new(),
                 facts: 1,
             }),
             Group::Batch { first, rows, .. } if rows.len() == 1 => {
                 statements.push(DeriveStatement {
                     query: first,
-                    params: HashMap::new(),
+                    params: uni_common::Params::new(),
                     facts: 1,
                 });
             }
@@ -166,7 +166,7 @@ fn batch_derive_statements(queries: Vec<Query>) -> Vec<DeriveStatement> {
                 for chunk in rows.chunks(DERIVE_BATCH_SIZE) {
                     statements.push(DeriveStatement {
                         query: template.clone(),
-                        params: HashMap::from([(
+                        params: uni_common::Params::from([(
                             DERIVE_FACTS_PARAM.to_string(),
                             Value::List(chunk.to_vec()),
                         )]),

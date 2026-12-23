@@ -26,7 +26,9 @@
 //! ```
 
 use crate::query::df_graph::QueryBudget;
-use crate::query::df_graph::common::{arrow_err, batch_bytes, compute_plan_properties, exec_err};
+use crate::query::df_graph::common::{
+    CHUNK_BYTES, arrow_err, batch_bytes, compute_plan_properties, exec_err, slice_bytes,
+};
 use arrow::compute::take;
 use arrow_array::builder::{
     BooleanBuilder, Float64Builder, Int64Builder, LargeBinaryBuilder, StringBuilder,
@@ -47,6 +49,8 @@ use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_cypher::ast::{CypherLiteral, Expr};
 use uni_plugin::metered::OperatorMeter;
+
+use crate::query::planner::UnreadColumns;
 
 /// Result of UNWIND element type inference.
 struct ElementTypeInfo {
@@ -73,7 +77,7 @@ pub struct GraphUnwindExec {
     variable: String,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema.
     schema: SchemaRef,
@@ -93,6 +97,11 @@ pub struct GraphUnwindExec {
     /// DataFusion rebuilds plans for its own reasons, so this was reachable
     /// without anyone inserting anything.
     drop_source: Option<String>,
+
+    /// The columns a `DropColumns` above this operator removes, merged into
+    /// `kept` so they are not copied per element first. Kept for the reason
+    /// `drop_source` is.
+    unread: Option<UnreadColumns>,
 
     /// The query's deadline and cancellation token, checked as the list is
     /// expanded. `None` leaves the operator unbounded.
@@ -132,7 +141,7 @@ impl GraphUnwindExec {
         input: Arc<dyn ExecutionPlan>,
         expr: Expr,
         variable: impl Into<String>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Self {
         Self::new_dropping_source(input, expr, variable, params, None)
     }
@@ -163,10 +172,39 @@ impl GraphUnwindExec {
         input: Arc<dyn ExecutionPlan>,
         expr: Expr,
         variable: impl Into<String>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         drop_source: Option<&str>,
     ) -> Self {
-        let variable = variable.into();
+        Self::narrowed(input, expr, variable.into(), params, drop_source, None)
+    }
+
+    /// This operator without the columns `unread` covers in its output.
+    ///
+    /// `None` when that leaves no column to count the rows by.
+    pub(crate) fn without_columns(&self, unread: &UnreadColumns) -> Option<Self> {
+        if unread.covers(&self.variable) {
+            return None;
+        }
+        let mut narrowed = Self::narrowed(
+            Arc::clone(&self.input),
+            self.expr.clone(),
+            self.variable.clone(),
+            self.params.clone(),
+            self.drop_source.as_deref(),
+            Some(unread.clone()),
+        );
+        narrowed.budget = self.budget.clone();
+        Some(narrowed)
+    }
+
+    fn narrowed(
+        input: Arc<dyn ExecutionPlan>,
+        expr: Expr,
+        variable: String,
+        params: uni_common::Params,
+        drop_source: Option<&str>,
+        unread: Option<UnreadColumns>,
+    ) -> Self {
         let input_schema = input.schema();
 
         // Input column indices that survive into the output. The bare column
@@ -176,6 +214,7 @@ impl GraphUnwindExec {
             .filter(|&i| {
                 let name = input_schema.field(i).name();
                 drop_source.is_none_or(|src| name != src && !name.starts_with(&format!("{src}.")))
+                    && !unread.as_ref().is_some_and(|unread| unread.covers(name))
             })
             .collect();
 
@@ -190,6 +229,7 @@ impl GraphUnwindExec {
             schema,
             kept,
             drop_source: drop_source.map(str::to_string),
+            unread,
             budget: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -311,16 +351,17 @@ impl ExecutionPlan for GraphUnwindExec {
             ));
         }
 
-        // Through `new_dropping_source`, not `new`: the plain constructor keeps
+        // Through `narrowed`, not `new`: the plain constructor keeps
         // every input column, so rebuilding through it would discard this
         // operator's pruning and change its output schema. Recomputed against
         // the new child rather than copied, so a reshaped child is handled.
-        let mut rebuilt = Self::new_dropping_source(
+        let mut rebuilt = Self::narrowed(
             Arc::clone(&children[0]),
             self.expr.clone(),
             self.variable.clone(),
             self.params.clone(),
             self.drop_source.as_deref(),
+            self.unread.clone(),
         );
         rebuilt.budget = self.budget.clone();
         Ok(Arc::new(rebuilt))
@@ -373,7 +414,7 @@ struct GraphUnwindStream {
     expr: Expr,
 
     /// Query parameters.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema.
     schema: SchemaRef,
@@ -482,13 +523,16 @@ impl GraphUnwindStream {
     /// return with `true` means the batch produced no rows at all.
     fn fill_chunk(&self, pending: &mut Pending) -> DFResult<(Vec<(usize, Value)>, bool)> {
         let mut expansions: Vec<(usize, Value)> = Vec::new(); // (input_row_idx, list_element)
+        let mut repeated_bytes = 0;
 
         loop {
             if let Some((row_idx, items)) = pending.rest.as_mut() {
                 let row_idx = *row_idx;
+                let row_bytes = self.kept_row_bytes(&pending.batch, row_idx);
                 while let Some(item) = items.next_value()? {
                     expansions.push((row_idx, item));
-                    if expansions.len() >= self.chunk_size {
+                    repeated_bytes += row_bytes;
+                    if expansions.len() >= self.chunk_size || repeated_bytes >= CHUNK_BYTES {
                         return Ok((expansions, false));
                     }
                 }
@@ -752,6 +796,14 @@ impl GraphUnwindStream {
                 other.to_string_repr()
             ))),
         }
+    }
+
+    /// Bytes of the columns one output row copies from input row `row`.
+    fn kept_row_bytes(&self, batch: &RecordBatch, row: usize) -> usize {
+        self.kept
+            .iter()
+            .map(|&column| slice_bytes(&batch.column(column).slice(row, 1)))
+            .sum()
     }
 
     /// Get a column value as JSON for a specific row.
@@ -1341,7 +1393,7 @@ mod tests {
                 Expr::Literal(CypherLiteral::Integer(2)),
                 Expr::Literal(CypherLiteral::Integer(3)),
             ]),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1407,7 +1459,7 @@ mod tests {
                     Expr::Literal(CypherLiteral::String("hello".to_string())),
                 ),
             ]),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1475,7 +1527,7 @@ mod tests {
         let stream = GraphUnwindStream {
             input: Box::pin(empty_stream),
             expr: prop_expr.clone(),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1570,7 +1622,7 @@ mod tests {
         let stream = GraphUnwindStream {
             input: Box::pin(empty_stream),
             expr: expr.clone(),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // This harness only evaluates an expression; no column is dropped.
             kept: (0..schema.fields().len()).collect(),
             schema,
@@ -1688,7 +1740,7 @@ mod tests {
         let stream = GraphUnwindStream {
             input: Box::pin(adapter),
             expr,
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // Only the vid column is carried; the last output field is the
             // unwound variable, which the operator appends itself.
             kept: vec![0],
@@ -1859,7 +1911,7 @@ mod rebuild_tests {
             input.clone(),
             Expr::Variable("xs".to_string()),
             "n",
-            HashMap::new(),
+            uni_common::Params::new(),
             Some("xs"),
         );
         let before_schema = exec.schema();

@@ -4015,7 +4015,7 @@ impl UniBuilder {
             )
             .expect("builtin uni manifest must pass the default Disabled policy");
             let mut r = PluginRegistrar::new(plugin_id, &caps, &plugin_registry);
-            uni_plugin_builtin::procedures::periodic::register_into(&mut r, scheduler_ctrl)
+            uni_plugin_builtin::procedures::periodic::register_into(&mut r, &scheduler_ctrl)
                 .expect("uni.periodic.* registration");
             r.commit_to_registry().expect("uni.periodic.* commit");
         }

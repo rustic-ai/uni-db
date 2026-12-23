@@ -32,8 +32,8 @@
 
 // Rust guideline compliant
 
-use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use std::collections::HashMap;
@@ -80,7 +80,11 @@ pub enum PeriodicProc {
 #[derive(Debug)]
 pub struct PeriodicProcPlugin {
     proc: PeriodicProc,
-    scheduler: Arc<dyn SchedulerControl>,
+    /// Weak, because the plugin registry owns this procedure and the scheduler's
+    /// job host leads back to the registry through the storage manager. An `Arc`
+    /// kept both, the storage manager's caches included, for every database
+    /// opened and shut down (#371).
+    scheduler: Weak<dyn SchedulerControl>,
 }
 
 impl PeriodicProc {
@@ -252,10 +256,14 @@ impl PeriodicProc {
 }
 
 impl PeriodicProcPlugin {
-    /// Construct with a variant and a handle to the live scheduler.
+    /// Construct with a variant and a handle to the live scheduler, which the
+    /// caller keeps alive for as long as the procedure is to work.
     #[must_use]
-    pub fn new(proc: PeriodicProc, scheduler: Arc<dyn SchedulerControl>) -> Self {
-        Self { proc, scheduler }
+    pub fn new(proc: PeriodicProc, scheduler: &Arc<dyn SchedulerControl>) -> Self {
+        Self {
+            proc,
+            scheduler: Arc::downgrade(scheduler),
+        }
     }
 }
 
@@ -274,13 +282,17 @@ impl ProcedurePlugin for PeriodicProcPlugin {
         // authorization policy judges the caller (they used to run as an
         // anonymous session, so a caller denied a write could make it here).
         let caller = CallerContext::from_procedure(&ctx);
+        let scheduler = self
+            .scheduler
+            .upgrade()
+            .ok_or_else(|| FnError::new(0xB3E, "uni.periodic: the database is closed"))?;
         match self.proc {
-            PeriodicProc::Schedule => schedule_invoke(&*self.scheduler, args),
-            PeriodicProc::Cancel => cancel_invoke(&*self.scheduler, args),
-            PeriodicProc::List => list_invoke(&*self.scheduler),
-            PeriodicProc::Submit => submit_invoke(&*self.scheduler, &caller, args),
-            PeriodicProc::Iterate => iterate_invoke(&*self.scheduler, &caller, args),
-            PeriodicProc::Commit => commit_invoke(&*self.scheduler),
+            PeriodicProc::Schedule => schedule_invoke(&*scheduler, args),
+            PeriodicProc::Cancel => cancel_invoke(&*scheduler, args),
+            PeriodicProc::List => list_invoke(&*scheduler),
+            PeriodicProc::Submit => submit_invoke(&*scheduler, &caller, args),
+            PeriodicProc::Iterate => iterate_invoke(&*scheduler, &caller, args),
+            PeriodicProc::Commit => commit_invoke(&*scheduler),
         }
     }
 }
@@ -288,7 +300,7 @@ impl ProcedurePlugin for PeriodicProcPlugin {
 /// Register `uni.periodic.*` procedures into `r`.
 ///
 /// Pass `scheduler` so the procedures' `invoke()` bodies can reach the
-/// live scheduler.
+/// live scheduler. They do not keep it alive.
 ///
 /// # Errors
 ///
@@ -296,13 +308,13 @@ impl ProcedurePlugin for PeriodicProcPlugin {
 /// already taken.
 pub fn register_into(
     r: &mut PluginRegistrar<'_>,
-    scheduler: Arc<dyn SchedulerControl>,
+    scheduler: &Arc<dyn SchedulerControl>,
 ) -> Result<(), PluginError> {
     for proc in PeriodicProc::ALL {
         r.procedure(
             proc.qname(),
             proc.signature_cached().clone(),
-            Arc::new(PeriodicProcPlugin::new(*proc, Arc::clone(&scheduler))),
+            Arc::new(PeriodicProcPlugin::new(*proc, scheduler)),
         )?;
     }
     Ok(())
@@ -688,7 +700,7 @@ mod tests {
     }
 
     fn plugin(proc: PeriodicProc, rec: Arc<RecordingScheduler>) -> PeriodicProcPlugin {
-        PeriodicProcPlugin::new(proc, rec)
+        PeriodicProcPlugin::new(proc, &(rec as Arc<dyn SchedulerControl>))
     }
 
     #[tokio::test]
@@ -781,7 +793,10 @@ mod tests {
             capabilities: uni_plugin::CapabilitySet::default(),
         };
         let rec = Arc::new(RecordingScheduler::default());
-        let p = PeriodicProcPlugin::new(PeriodicProc::Submit, rec.clone());
+        let p = PeriodicProcPlugin::new(
+            PeriodicProc::Submit,
+            &(rec.clone() as Arc<dyn SchedulerControl>),
+        );
         let _ = p
             .invoke(
                 ProcedureContext::default().with_principal(&principal),
@@ -794,7 +809,10 @@ mod tests {
             driver_rows: (1..=3).collect(),
             ..Default::default()
         });
-        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, it.clone());
+        let p = PeriodicProcPlugin::new(
+            PeriodicProc::Iterate,
+            &(it.clone() as Arc<dyn SchedulerControl>),
+        );
         let _ = p
             .invoke(
                 ProcedureContext::default().with_principal(&principal),
@@ -887,7 +905,10 @@ mod tests {
             driver_rows: (1..=5).collect(),
             ..Default::default()
         });
-        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, rec.clone());
+        let p = PeriodicProcPlugin::new(
+            PeriodicProc::Iterate,
+            &(rec.clone() as Arc<dyn SchedulerControl>),
+        );
         let _ = p
             .invoke(
                 ProcedureContext::default(),
@@ -925,7 +946,10 @@ mod tests {
             fail_batch_len: Some(1),
             ..Default::default()
         });
-        let p = PeriodicProcPlugin::new(PeriodicProc::Iterate, rec.clone());
+        let p = PeriodicProcPlugin::new(
+            PeriodicProc::Iterate,
+            &(rec.clone() as Arc<dyn SchedulerControl>),
+        );
         match p.invoke(
             ProcedureContext::default(),
             &iterate_args(r#"{"batchSize": 2}"#),

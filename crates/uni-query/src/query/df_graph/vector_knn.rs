@@ -113,7 +113,7 @@ pub struct GraphVectorKnnExec {
     optional: bool,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Target vertex properties to materialize.
     target_properties: Vec<String>,
@@ -168,7 +168,7 @@ impl GraphVectorKnnExec {
         property: impl Into<String>,
         query_expr: Expr,
         k: usize,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         target_properties: Vec<String>,
     ) -> Self {
         let variable = variable.into();
@@ -216,7 +216,7 @@ impl GraphVectorKnnExec {
         property: impl Into<String>,
         query_expr: Expr,
         k: usize,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         target_properties: Vec<String>,
         kind: IndexKind,
         handle: Arc<dyn IndexHandle>,
@@ -984,8 +984,13 @@ mod tests {
             Expr::Literal(CypherLiteral::Float(0.3)),
         ]);
 
-        let result =
-            evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new(), &|_, _| None).unwrap();
+        let result = evaluate_simple_expr(
+            &expr,
+            &uni_common::Params::new(),
+            &HashMap::new(),
+            &|_, _| None,
+        )
+        .unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 3);
@@ -997,7 +1002,7 @@ mod tests {
     #[test]
     fn test_evaluate_parameter() {
         let expr = Expr::Parameter("query".to_string());
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert(
             "query".to_string(),
             Value::List(vec![Value::Float(0.1), Value::Float(0.2)]),
@@ -1042,7 +1047,8 @@ mod tests {
         );
 
         let result =
-            evaluate_simple_expr(&expr, &HashMap::new(), &variables, &|_, _| None).unwrap();
+            evaluate_simple_expr(&expr, &uni_common::Params::new(), &variables, &|_, _| None)
+                .unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 2);
@@ -1076,8 +1082,13 @@ mod tests {
             neg(Expr::Literal(CypherLiteral::Integer(2))),
         ]);
         assert!(crate::query::df_graph::common::is_simple_evaluable(&expr));
-        let result =
-            evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new(), &|_, _| None).unwrap();
+        let result = evaluate_simple_expr(
+            &expr,
+            &uni_common::Params::new(),
+            &HashMap::new(),
+            &|_, _| None,
+        )
+        .unwrap();
         assert_eq!(
             result,
             Value::List(vec![Value::Float(-1.0), Value::Float(-0.5), Value::Int(-2)])
@@ -1087,7 +1098,7 @@ mod tests {
     /// Negating `i64::MIN` overflows: an error, never a wrapped value.
     #[test]
     fn test_evaluate_negation_overflow_errors() {
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert("m".to_string(), Value::Int(i64::MIN));
         let expr = neg(Expr::Parameter("m".to_string()));
         assert!(evaluate_simple_expr(&expr, &params, &HashMap::new(), &|_, _| None).is_err());

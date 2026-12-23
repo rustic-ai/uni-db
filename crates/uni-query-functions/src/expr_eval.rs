@@ -7,6 +7,7 @@
 //! to reduce cognitive complexity and improve maintainability.
 
 use anyhow::{Result, anyhow};
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use uni_common::{TemporalValue, Value};
 
@@ -1279,7 +1280,7 @@ fn eval_size(arg: &Value) -> Result<Value> {
 /// A value that is not the right kind of entity is NULL. `type()` of an edge
 /// carried by its numeric type id is an error: naming it needs the schema,
 /// which only the executor's own `type()` has.
-fn eval_entity_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_entity_function(name: &str, args: &[&Value]) -> Result<Value> {
     let [arg] = args else {
         return Err(anyhow!(
             "{}() requires exactly 1 argument",
@@ -1411,19 +1412,19 @@ fn eval_relationships(arg: &Value) -> Result<Value> {
 }
 
 /// Evaluate list/collection functions: SIZE, KEYS, HEAD, TAIL, LAST, LENGTH, NODES, RELATIONSHIPS
-fn eval_list_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_list_function(name: &str, args: &[&Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(anyhow!("{}() requires 1 argument", name));
     }
     match name {
-        "SIZE" => eval_size(&args[0]),
-        "KEYS" => eval_keys(&args[0]),
-        "HEAD" => eval_head(&args[0]),
-        "TAIL" => eval_tail(&args[0]),
-        "LAST" => eval_last(&args[0]),
-        "LENGTH" => eval_length(&args[0]),
-        "NODES" => eval_nodes(&args[0]),
-        "RELATIONSHIPS" => eval_relationships(&args[0]),
+        "SIZE" => eval_size(args[0]),
+        "KEYS" => eval_keys(args[0]),
+        "HEAD" => eval_head(args[0]),
+        "TAIL" => eval_tail(args[0]),
+        "LAST" => eval_last(args[0]),
+        "LENGTH" => eval_length(args[0]),
+        "NODES" => eval_nodes(args[0]),
+        "RELATIONSHIPS" => eval_relationships(args[0]),
         _ => Err(anyhow!("Unknown list function: {}", name)),
     }
 }
@@ -1542,15 +1543,15 @@ pub(crate) fn eval_toboolean(arg: &Value) -> Result<Value> {
 }
 
 /// Evaluate type conversion functions: TOINTEGER, TOFLOAT, TOSTRING, TOBOOLEAN
-fn eval_type_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_type_function(name: &str, args: &[&Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(anyhow!("{}() requires 1 argument", name));
     }
     match name {
-        "TOINTEGER" | "TOINT" => eval_tointeger(&args[0]),
-        "TOFLOAT" => eval_tofloat(&args[0]),
-        "TOSTRING" => eval_tostring(&args[0]),
-        "TOBOOLEAN" | "TOBOOL" => eval_toboolean(&args[0]),
+        "TOINTEGER" | "TOINT" => eval_tointeger(args[0]),
+        "TOFLOAT" => eval_tofloat(args[0]),
+        "TOSTRING" => eval_tostring(args[0]),
+        "TOBOOLEAN" | "TOBOOL" => eval_toboolean(args[0]),
         _ => Err(anyhow!("Unknown type function: {}", name)),
     }
 }
@@ -1603,7 +1604,7 @@ fn eval_sign(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_power(args: &[Value]) -> Result<Value> {
+fn eval_power(args: &[&Value]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("power() requires 2 arguments"));
     }
@@ -1631,7 +1632,7 @@ where
     }
 }
 
-fn eval_atan2(args: &[Value]) -> Result<Value> {
+fn eval_atan2(args: &[&Value]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("atan2() requires 2 arguments"));
     }
@@ -1647,18 +1648,18 @@ fn eval_atan2(args: &[Value]) -> Result<Value> {
 }
 
 /// Helper to require exactly one argument for a function.
-fn require_one_arg<'a>(name: &str, args: &'a [Value]) -> Result<&'a Value> {
+fn require_one_arg<'a>(name: &str, args: &[&'a Value]) -> Result<&'a Value> {
     if args.len() != 1 {
         return Err(anyhow!("{} requires 1 argument", name));
     }
-    Ok(&args[0])
+    Ok(args[0])
 }
 
 /// Evaluate math functions: ABS, CEIL, FLOOR, ROUND, SQRT, SIGN, LOG, LOG10, EXP, POWER, SIN, COS, TAN, etc.
 ///
 /// Single-argument trig/math functions that simply delegate to `eval_unary_numeric_op`
 /// are inlined here to reduce unnecessary indirection.
-fn eval_math_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_math_function(name: &str, args: &[&Value]) -> Result<Value> {
     match name {
         // Single-argument functions with dedicated implementations
         "ABS" => eval_abs(require_one_arg(name, args)?),
@@ -1729,32 +1730,32 @@ where
     }
 }
 
-fn eval_toupper(args: &[Value]) -> Result<Value> {
+fn eval_toupper(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("toUpper", args)?;
     eval_unary_string_op(arg, "toUpper", |s| s.to_uppercase())
 }
 
-fn eval_tolower(args: &[Value]) -> Result<Value> {
+fn eval_tolower(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("toLower", args)?;
     eval_unary_string_op(arg, "toLower", |s| s.to_lowercase())
 }
 
-fn eval_trim(args: &[Value]) -> Result<Value> {
+fn eval_trim(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("trim", args)?;
     eval_unary_string_op(arg, "trim", |s| s.trim().to_string())
 }
 
-fn eval_ltrim(args: &[Value]) -> Result<Value> {
+fn eval_ltrim(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("ltrim", args)?;
     eval_unary_string_op(arg, "ltrim", |s| s.trim_start().to_string())
 }
 
-fn eval_rtrim(args: &[Value]) -> Result<Value> {
+fn eval_rtrim(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("rtrim", args)?;
     eval_unary_string_op(arg, "rtrim", |s| s.trim_end().to_string())
 }
 
-fn eval_reverse(args: &[Value]) -> Result<Value> {
+fn eval_reverse(args: &[&Value]) -> Result<Value> {
     let arg = require_one_arg("reverse", args)?;
     match arg {
         Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
@@ -1764,7 +1765,7 @@ fn eval_reverse(args: &[Value]) -> Result<Value> {
     }
 }
 
-fn eval_replace(args: &[Value]) -> Result<Value> {
+fn eval_replace(args: &[&Value]) -> Result<Value> {
     if args.len() != 3 {
         return Err(anyhow!("replace() requires 3 arguments"));
     }
@@ -1777,15 +1778,15 @@ fn eval_replace(args: &[Value]) -> Result<Value> {
     }
 }
 
-pub fn eval_split(args: &[Value]) -> Result<Value> {
+pub fn eval_split<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("split() requires 2 arguments"));
     }
     // Cypher propagates null from *any* argument, not just the first.
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.borrow().is_null()) {
         return Ok(Value::Null);
     }
-    match (&args[0], &args[1]) {
+    match (args[0].borrow(), args[1].borrow()) {
         (Value::String(s), Value::String(delimiter)) => {
             let parts: Vec<Value> = s
                 .split(delimiter.as_str())
@@ -1797,16 +1798,17 @@ pub fn eval_split(args: &[Value]) -> Result<Value> {
     }
 }
 
-pub(crate) fn eval_substring(args: &[Value]) -> Result<Value> {
+pub(crate) fn eval_substring<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
         return Err(anyhow!("substring() requires 2 or 3 arguments"));
     }
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.borrow().is_null()) {
         return Ok(Value::Null);
     }
-    match &args[0] {
+    match args[0].borrow() {
         Value::String(s) => {
             let start_i = args[1]
+                .borrow()
                 .as_i64()
                 .ok_or_else(|| anyhow!("substring() start must be an integer"))?;
             // Cypher requires a non-negative start; reject before the `as usize`
@@ -1819,6 +1821,7 @@ pub(crate) fn eval_substring(args: &[Value]) -> Result<Value> {
             let start = start_i as usize;
             let len = if args.len() == 3 {
                 let len_i = args[2]
+                    .borrow()
                     .as_i64()
                     .ok_or_else(|| anyhow!("substring() length must be an integer"))?;
                 // A negative length used to cast to `usize::MAX` and then clamp,
@@ -1868,34 +1871,34 @@ fn char_count_arg(func: &str, v: &Value) -> Result<usize> {
     Ok(n as usize)
 }
 
-fn eval_left(args: &[Value]) -> Result<Value> {
+fn eval_left(args: &[&Value]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("left() requires 2 arguments"));
     }
     // Null in, null out — as `substring` already does, rather than erroring
     // on a null count.
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.is_null()) {
         return Ok(Value::Null);
     }
     match &args[0] {
         Value::String(s) => {
-            let len = char_count_arg("left", &args[1])?;
+            let len = char_count_arg("left", args[1])?;
             Ok(Value::String(s.chars().take(len).collect()))
         }
         _ => Err(anyhow!("left() expects a string and integer")),
     }
 }
 
-fn eval_right(args: &[Value]) -> Result<Value> {
+fn eval_right(args: &[&Value]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("right() requires 2 arguments"));
     }
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.is_null()) {
         return Ok(Value::Null);
     }
     match &args[0] {
         Value::String(s) => {
-            let len = char_count_arg("right", &args[1])?;
+            let len = char_count_arg("right", args[1])?;
             let chars: Vec<char> = s.chars().collect();
             let start = chars.len().saturating_sub(len);
             Ok(Value::String(chars[start..].iter().collect()))
@@ -1905,7 +1908,7 @@ fn eval_right(args: &[Value]) -> Result<Value> {
 }
 
 /// Shared implementation for lpad/rpad. `pad_left` controls direction.
-fn eval_pad(func_name: &str, args: &[Value], pad_left: bool) -> Result<Value> {
+fn eval_pad(func_name: &str, args: &[&Value], pad_left: bool) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
         return Err(anyhow!("{}() requires 2 or 3 arguments", func_name));
     }
@@ -1979,16 +1982,16 @@ fn eval_pad(func_name: &str, args: &[Value], pad_left: bool) -> Result<Value> {
     Ok(Value::String(result))
 }
 
-fn eval_lpad(args: &[Value]) -> Result<Value> {
+fn eval_lpad(args: &[&Value]) -> Result<Value> {
     eval_pad("lpad", args, true)
 }
 
-fn eval_rpad(args: &[Value]) -> Result<Value> {
+fn eval_rpad(args: &[&Value]) -> Result<Value> {
     eval_pad("rpad", args, false)
 }
 
 /// Evaluate string functions: TOUPPER, TOLOWER, TRIM, LTRIM, RTRIM, REVERSE, REPLACE, SPLIT, SUBSTRING, LEFT, RIGHT, LPAD, RPAD
-fn eval_string_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_string_function(name: &str, args: &[&Value]) -> Result<Value> {
     match name {
         "TOUPPER" | "UPPER" => eval_toupper(args),
         "TOLOWER" | "LOWER" => eval_tolower(args),
@@ -2008,13 +2011,13 @@ fn eval_string_function(name: &str, args: &[Value]) -> Result<Value> {
 }
 
 /// Evaluate the RANGE function
-fn eval_range_function(args: &[Value]) -> Result<Value> {
+fn eval_range_function(args: &[&Value]) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
         return Err(anyhow!("range() requires 2 or 3 arguments"));
     }
     // Null in, null out: an absent bound or step is not a wrong type, and it
     // wins over every other check, including a zero step.
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.is_null()) {
         return Ok(Value::Null);
     }
     let int_arg = |v: &Value, name: &str| {
@@ -2022,10 +2025,10 @@ fn eval_range_function(args: &[Value]) -> Result<Value> {
             anyhow!("ArgumentError: InvalidArgumentType - range() {name} must be an integer")
         })
     };
-    let start = int_arg(&args[0], "start")?;
-    let end = int_arg(&args[1], "end")?;
+    let start = int_arg(args[0], "start")?;
+    let end = int_arg(args[1], "end")?;
     let step = if args.len() == 3 {
-        int_arg(&args[2], "step")?
+        int_arg(args[2], "step")?
     } else {
         1
     };
@@ -2066,29 +2069,35 @@ pub fn eval_scalar_function(
     args: &[Value],
     custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
 ) -> Result<Value> {
-    eval_scalar_function_with(name, args, custom_fns, &|_, _| None)
+    let args: Vec<&Value> = args.iter().collect();
+    eval_scalar_function_with(name, &args, custom_fns, &|_, _| None)
 }
 
 /// A lookup for functions no built-in arm implements, consulted before the
 /// custom-function registry: `Some(result)` when it implements `name`.
-pub type ScalarFallback<'a> = dyn Fn(&str, &[Value]) -> Option<Result<Value>> + 'a;
+pub type ScalarFallback<'a> = dyn Fn(&str, &[&Value]) -> Option<Result<Value>> + 'a;
 
 /// [`eval_scalar_function`], consulting `fallback` (the statement's plugin
 /// registries) for a name no built-in implements, before `custom_fns`.
+///
+/// The arguments are references: `size($rows)` evaluated once per row must not
+/// copy `$rows` once per row (#370). Only the functions that build their result
+/// from an owned argument list copy it.
 pub fn eval_scalar_function_with(
     name: &str,
-    args: &[Value],
+    args: &[&Value],
     custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
     fallback: &ScalarFallback<'_>,
 ) -> Result<Value> {
     let name_upper = name.to_uppercase();
+    let owned = || args.iter().map(|&arg| arg.clone()).collect::<Vec<_>>();
 
     match name_upper.as_str() {
         // Null-handling functions
         "COALESCE" => {
             for arg in args {
                 if !arg.is_null() {
-                    return Ok(arg.clone());
+                    return Ok((*arg).clone());
                 }
             }
             Ok(Value::Null)
@@ -2173,10 +2182,10 @@ pub fn eval_scalar_function_with(
         | "DURATION.BETWEEN"
         | "DURATION.INMONTHS"
         | "DURATION.INDAYS"
-        | "DURATION.INSECONDS" => eval_datetime_function(&name_upper, args),
+        | "DURATION.INSECONDS" => eval_datetime_function(&name_upper, &owned()),
 
         // Spatial functions
-        "POINT" | "DISTANCE" | "POINT.WITHINBBOX" => eval_spatial_function(&name_upper, args),
+        "POINT" | "DISTANCE" | "POINT.WITHINBBOX" => eval_spatial_function(&name_upper, &owned()),
 
         "RANGE" => eval_range_function(args),
 
@@ -2191,7 +2200,7 @@ pub fn eval_scalar_function_with(
             } else {
                 "cosine"
             };
-            eval_vector_distance(&args[0], &args[1], metric)
+            eval_vector_distance(args[0], args[1], metric)
         }
 
         // Bitwise functions
@@ -2210,20 +2219,20 @@ pub fn eval_scalar_function_with(
             if args.len() != 2 {
                 return Err(anyhow!("vector_similarity takes 2 arguments"));
             }
-            eval_vector_similarity(&args[0], &args[1])
+            eval_vector_similarity(args[0], args[1])
         }
 
         "SPARSE_SIMILAR_TO" => {
             if args.len() != 2 {
                 return Err(anyhow!("sparse_similar_to takes 2 arguments"));
             }
-            crate::similar_to::eval_sparse_similar_to_pure(&args[0], &args[1])
+            crate::similar_to::eval_sparse_similar_to_pure(args[0], args[1])
         }
 
         // BTIC functions — dispatch via is_btic_function check
-        _ if is_btic_function(&name_upper) => eval_btic_function(&name_upper, args),
+        _ if is_btic_function(&name_upper) => eval_btic_function(&name_upper, &owned()),
 
-        "CRDT_VALUES" => eval_crdt_values(args),
+        "CRDT_VALUES" => eval_crdt_values(&owned()),
 
         _ => {
             // A registered plugin function, then the custom function
@@ -2232,7 +2241,7 @@ pub fn eval_scalar_function_with(
                 return result;
             }
             if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
-                return func(args).map_err(|e| anyhow!("{}", e));
+                return func(&owned()).map_err(|e| anyhow!("{}", e));
             }
             if uni_cypher::ast::is_builtin_aggregate_name(name) {
                 // An aggregate reaching the row evaluator; error normalization
@@ -2252,7 +2261,7 @@ pub fn eval_scalar_function_with(
 ///
 /// If `valid_to` is NULL or missing, the interval is open-ended (valid indefinitely).
 /// If `valid_from` is NULL or missing, the entity is considered invalid.
-fn eval_valid_at(args: &[Value]) -> Result<Value> {
+fn eval_valid_at(args: &[&Value]) -> Result<Value> {
     if args.len() != 4 {
         return Err(anyhow!(
             "validAt requires 4 arguments: node, start_prop, end_prop, time"
@@ -2925,7 +2934,7 @@ fn extract_point_ms(val: &Value) -> Result<i64> {
 }
 
 /// Evaluate bitwise functions (uni_bitwise_*)
-fn eval_bitwise_function(name: &str, args: &[Value]) -> Result<Value> {
+fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
     let require_int = |v: &Value, fname: &str| -> Result<i64> {
         v.as_i64()
             .ok_or_else(|| anyhow!("{} requires integer arguments", fname))
@@ -2935,8 +2944,8 @@ fn eval_bitwise_function(name: &str, args: &[Value]) -> Result<Value> {
         if args.len() != 2 {
             return Err(anyhow!("{} requires exactly 2 arguments", fname));
         }
-        let l = require_int(&args[0], fname)?;
-        let r = require_int(&args[1], fname)?;
+        let l = require_int(args[0], fname)?;
+        let r = require_int(args[1], fname)?;
         Ok(Value::Int(op(l, r)))
     };
 
@@ -2954,8 +2963,8 @@ fn eval_bitwise_function(name: &str, args: &[Value]) -> Result<Value> {
             if args.len() != 2 {
                 return Err(anyhow!("{} requires exactly 2 arguments", fname));
             }
-            let l = require_int(&args[0], fname)?;
-            let r = require_int(&args[1], fname)?;
+            let l = require_int(args[0], fname)?;
+            let r = require_int(args[1], fname)?;
             crate::df_udfs::checked_bit_shift(fname, l, r, left)
                 .map(Value::Int)
                 .map_err(|e| anyhow!(e))
@@ -2964,7 +2973,7 @@ fn eval_bitwise_function(name: &str, args: &[Value]) -> Result<Value> {
             if args.len() != 1 {
                 return Err(anyhow!("uni_bitwise_not requires exactly 1 argument"));
             }
-            Ok(Value::Int(!require_int(&args[0], "uni_bitwise_not")?))
+            Ok(Value::Int(!require_int(args[0], "uni_bitwise_not")?))
         }
         _ => Err(anyhow!("Unknown bitwise function: {}", name)),
     }

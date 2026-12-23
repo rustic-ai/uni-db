@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::{DataType, SchemaManager};
@@ -69,7 +68,7 @@ async fn setup_person_graph(
 #[tokio::test]
 async fn test_cypher_exists() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) = setup_person_graph(&[], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     // Create data: Alice->Bob, Charlie
     let query = "CREATE (a:Person {name: 'Alice'}) CREATE (b:Person {name: 'Bob'}) CREATE (c:Person {name: 'Charlie'}) CREATE (a)-[:KNOWS]->(b)";
@@ -104,7 +103,7 @@ async fn test_cypher_exists() -> anyhow::Result<()> {
 async fn test_exists_correlated_property() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) =
         setup_person_graph(&[], &["city"]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     // Alice(NYC) -> Bob(NYC), Alice -> Charlie(SF)
     let create = "\
@@ -136,7 +135,7 @@ async fn test_exists_correlated_property() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_exists_mutation_rejected() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) = setup_person_graph(&[], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let create = "CREATE (a:Person {name: 'Alice'}) CREATE (b:Person {name: 'Bob'}) CREATE (a)-[:KNOWS]->(b)";
     let ast = uni_cypher::parse(create)?;
@@ -172,7 +171,7 @@ async fn test_exists_mutation_rejected() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_exists_full_subquery() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) = setup_person_graph(&[], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let create = "CREATE (a:Person {name: 'Alice'}) CREATE (b:Person {name: 'Bob'}) CREATE (c:Person {name: 'Charlie'}) CREATE (a)-[:KNOWS]->(b)";
     let ast = uni_cypher::parse(create)?;
@@ -196,7 +195,7 @@ async fn test_exists_full_subquery() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_exists_negated_pattern() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) = setup_person_graph(&[], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let create = "\
         CREATE (a:Person {name: 'Alice'}) \
@@ -226,7 +225,7 @@ async fn test_exists_negated_pattern() -> anyhow::Result<()> {
 async fn test_exists_with_rel_type_filter() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) =
         setup_person_graph(&["LIKES"], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let create = "\
         CREATE (a:Person {name: 'Alice'}) \
@@ -256,7 +255,7 @@ async fn test_exists_with_rel_type_filter() -> anyhow::Result<()> {
 async fn test_exists_with_rel_variable() -> anyhow::Result<()> {
     let (_storage, _writer, executor, prop_manager, planner) =
         setup_person_graph(&["LIKES"], &[]).await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let create = "\
         CREATE (a:Person {name: 'Alice'}) \

@@ -30,6 +30,16 @@ use uni_cypher::ast::{
 };
 
 mod pushdown;
+mod renamed_parameters;
+mod required;
+
+#[doc(inline)]
+pub use required::UnreadColumns;
+pub(crate) use required::{
+    calls_unrepeatable_function, count_unread_column_drop, drop_unread_columns,
+};
+#[doc(hidden)]
+pub use required::{set_unread_column_dropping, unread_column_drops};
 
 use pushdown::{Edit, Reader, bound_by};
 
@@ -1085,6 +1095,26 @@ fn contains_aggregate_recursive(expr: &Expr) -> bool {
     found
 }
 
+/// Whether the built-in `name` answers differently for the same arguments.
+fn is_unrepeatable_builtin(name: &str) -> bool {
+    ["rand", "random", "randomuuid", "timestamp"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether every function `expr` calls is a built-in that is a function of its
+/// arguments. A dotted name is a plugin's or a temporal one, which may not be.
+fn is_repeatable(expr: &Expr) -> bool {
+    if let Expr::FunctionCall { name, .. } = expr
+        && (name.contains('.') || is_unrepeatable_builtin(name))
+    {
+        return false;
+    }
+    let mut all = true;
+    expr.for_each_child(&mut |child| all = all && is_repeatable(child));
+    all
+}
+
 /// Check if an expression contains a non-deterministic function (e.g. rand()).
 fn contains_non_deterministic(expr: &Expr) -> bool {
     if matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("rand")) {
@@ -1282,10 +1312,7 @@ impl ConstNumber {
     }
 }
 
-fn eval_const_numeric_expr(
-    expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
-) -> Result<ConstNumber> {
+fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<ConstNumber> {
     match expr {
         Expr::Literal(CypherLiteral::Integer(n)) => Ok(ConstNumber::Int(*n)),
         Expr::Literal(CypherLiteral::Float(f)) => Ok(ConstNumber::Float(*f)),
@@ -1381,7 +1408,7 @@ fn eval_const_numeric_expr(
 fn parse_non_negative_integer(
     expr: &Expr,
     clause_name: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Result<Option<usize>> {
     let referenced_vars = collect_expr_variables(expr);
     if !referenced_vars.is_empty() {
@@ -2196,6 +2223,16 @@ pub enum LogicalPlan {
     MultiplicityInsensitive {
         input: Box<LogicalPlan>,
     },
+    /// Removes columns nothing above reads from the rows of `input`.
+    ///
+    /// Put around the operators that multiply rows by `drop_unread_columns`
+    /// when a statement is planned physically; no planner of clauses makes one.
+    /// Changes no row, only what each carries.
+    DropColumns {
+        input: Box<LogicalPlan>,
+        /// What goes.
+        unread: UnreadColumns,
+    },
     /// Lookup vertices by ext_id using the main vertices table.
     /// Used when a query references ext_id without specifying a label.
     ExtIdLookup {
@@ -2815,6 +2852,7 @@ macro_rules! logical_plan_children {
             | LogicalPlan::BindZeroLengthPath { input, .. }
             | LogicalPlan::BindPath { input, .. }
             | LogicalPlan::MultiplicityInsensitive { input }
+            | LogicalPlan::DropColumns { input, .. }
             | LogicalPlan::LocyFold { input, .. }
             | LogicalPlan::LocyBestBy { input, .. }
             | LogicalPlan::LocyPriority { input, .. }
@@ -3211,11 +3249,7 @@ impl CountExpr {
     ///
     /// A missing parameter (`ParameterMissing`), or a value that is not a
     /// non-negative integer, exactly as bound planning reports them.
-    pub fn resolve(
-        &self,
-        clause: &str,
-        params: &HashMap<String, uni_common::Value>,
-    ) -> Result<usize> {
+    pub fn resolve(&self, clause: &str, params: &uni_common::Params) -> Result<usize> {
         match self {
             Self::Const(n) => Ok(*n),
             Self::Param(expr) => {
@@ -3233,7 +3267,7 @@ impl CountExpr {
 pub(crate) fn resolve_count(
     count: Option<&CountExpr>,
     clause: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Result<Option<usize>> {
     count.map(|c| c.resolve(clause, params)).transpose()
 }
@@ -3244,7 +3278,7 @@ pub enum ParamBinding {
     /// The parameters are known: `LIMIT $k` folds to a constant, and the
     /// fold is recorded (`QueryPlanner::folded_limit_skip_params`) so a plan
     /// cache keys on the folded value.
-    Bound(Arc<HashMap<String, uni_common::Value>>),
+    Bound(uni_common::Params),
     /// The parameters arrive at execution (`prepare`): a parameter in
     /// `SKIP`/`LIMIT` is kept as [`CountExpr::Param`].
     Deferred,
@@ -3253,13 +3287,13 @@ pub enum ParamBinding {
 impl ParamBinding {
     /// Bind `params`.
     #[must_use]
-    pub fn bound(params: HashMap<String, uni_common::Value>) -> Self {
-        Self::Bound(Arc::new(params))
+    pub fn bound(params: impl Into<uni_common::Params>) -> Self {
+        Self::Bound(params.into())
     }
 
     /// The bound parameters, or an empty map under [`Self::Deferred`].
-    fn values(&self) -> &HashMap<String, uni_common::Value> {
-        static EMPTY: LazyLock<HashMap<String, uni_common::Value>> = LazyLock::new(HashMap::new);
+    fn values(&self) -> &uni_common::Params {
+        static EMPTY: LazyLock<uni_common::Params> = LazyLock::new(uni_common::Params::new);
         match self {
             Self::Bound(params) => params,
             Self::Deferred => &EMPTY,
@@ -3337,7 +3371,7 @@ impl PlannerEnv {
         Self {
             schema,
             plugin_registry: Arc::new(uni_plugin::PluginRegistry::new()),
-            params: ParamBinding::Bound(Arc::new(HashMap::new())),
+            params: ParamBinding::Bound(uni_common::Params::new()),
             cardinality: None,
             index_keys_vouched: true,
             replacement_scans: false,
@@ -3592,7 +3626,7 @@ impl QueryPlanner {
                 let mut names = Vec::new();
                 collect_expr_parameters(expr, &mut names);
                 if names.is_empty() {
-                    return parse_non_negative_integer(expr, clause, &HashMap::new())
+                    return parse_non_negative_integer(expr, clause, &uni_common::Params::new())
                         .map(|n| CountExpr::Const(n.unwrap_or(0)));
                 }
                 if !collect_expr_variables(expr).is_empty() {
@@ -10810,6 +10844,7 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         LogicalPlan::Limit { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Filter { input, .. } => projection_columns(input),
         // Both branches are validated to carry the same column names when the
@@ -12874,7 +12909,8 @@ fn collect_properties_recursive(
         }
         LogicalPlan::FusedIndexScan { filter: None, .. } => {}
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
-        | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+        | LogicalPlan::MultiplicityInsensitive { input: inner }
+        | LogicalPlan::DropColumns { input: inner, .. } => {
             collect_properties_recursive(inner, properties, kinds);
         }
         LogicalPlan::Explain { plan } => {
@@ -15088,7 +15124,7 @@ fn push_candidate_usage(
 fn push_keyed_usage(
     strategy: &crate::query::pushdown::PushdownStrategy,
     label_name: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
     vouched: bool,
     usage: &mut Vec<IndexUsage>,
 ) {

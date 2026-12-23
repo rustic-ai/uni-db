@@ -356,7 +356,7 @@ async fn vnode_typed_yield_round_trips_through_cypher_expression() {
     ));
 
     let rows = executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .expect("execute");
 
@@ -422,7 +422,7 @@ async fn run_cypher(cypher: &str) -> Vec<std::collections::HashMap<String, uni_c
         100,
     ));
     executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .expect("execute")
 }

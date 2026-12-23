@@ -82,7 +82,7 @@ async fn execute_cypher(
     let query = uni_cypher::parse(cypher).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, prop_manager, &HashMap::new())
+        .execute(plan, prop_manager, &Default::default())
         .await
         .unwrap()
 }

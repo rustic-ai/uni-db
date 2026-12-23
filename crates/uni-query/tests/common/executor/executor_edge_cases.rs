@@ -2,7 +2,6 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use arrow_array::{RecordBatch, StringArray, TimestampNanosecondArray};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_common::core::id::Vid;
@@ -75,7 +74,7 @@ async fn test_execute_match_no_results() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -156,7 +155,7 @@ async fn test_execute_match_with_null_properties() {
     let sql = "MATCH (n:Person) WHERE n.age IS NULL RETURN n.name";
     let plan = planner.plan(uni_cypher::parse(sql).unwrap()).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -170,7 +169,7 @@ async fn test_execute_match_with_null_properties() {
     let sql = "MATCH (n:Person) WHERE n.name IS NULL RETURN n.age";
     let plan = planner.plan(uni_cypher::parse(sql).unwrap()).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -189,7 +188,7 @@ async fn test_aggregation_empty_group() {
     let sql = "MATCH (n:Person) RETURN count(n), sum(n.age)";
     let plan = planner.plan(uni_cypher::parse(sql).unwrap()).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 

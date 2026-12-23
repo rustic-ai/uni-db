@@ -238,12 +238,8 @@ impl PhysicalExpr for QuantifierExecExpr {
         }
         let indices = indices_builder.finish();
 
-        let mut inner_columns = Vec::with_capacity(batch.num_columns() + 1);
-        for col in batch.columns() {
-            let taken = datafusion::arrow::compute::take(col, &indices, None)
-                .map_err(|e| crate::typed_error::df_error_with(format!("Take failed: {e}"), e))?;
-            inner_columns.push(taken);
-        }
+        let mut inner_columns =
+            super::common::repeat_outer_columns(batch, &indices, &self.outer_refs)?;
 
         let mut inner_fields = batch.schema().fields().to_vec();
         let loop_field = Arc::new(Field::new(

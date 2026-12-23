@@ -88,7 +88,7 @@ async fn run_query(
     let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(uni_cypher::parse(cypher)?)?;
     Ok(executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?)
 }
 

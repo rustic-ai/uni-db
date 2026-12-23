@@ -296,13 +296,16 @@ impl PreparedQuery {
         // the live `Session::query` / `Transaction::execute` paths — a cached
         // prepared handle must not bypass an `AuthzPolicy` or hook (review #5b).
         self.guards.run(&self.db, &self.query_text, &params)?;
-        crate::api::impl_query::check_parameters(&self.parameters, &params)?;
+        crate::api::impl_query::check_parameters(&self.parameters, |name| {
+            params.contains_key(name)
+        })?;
         if let Some(statement) = statement {
             statement
                 .gate()
                 .lock_for_update(&self.query_text, &params)
                 .await?;
         }
+        let params = uni_common::Params::from(params);
         // Execute under the preparing caller's plugin context, as the live
         // paths do.
         self.guards
@@ -319,7 +322,7 @@ impl PreparedQuery {
     async fn execute_unguarded(
         &self,
         statement: Option<&Statement>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<QueryResult> {
         if let Some(statement) = statement {
             let tx = statement.view();

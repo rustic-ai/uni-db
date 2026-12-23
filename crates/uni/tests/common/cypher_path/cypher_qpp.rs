@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::{DataType, SchemaManager};
@@ -86,7 +85,7 @@ async fn run_query_count(
     prop_manager: &PropertyManager,
     query: &str,
 ) -> anyhow::Result<usize> {
-    let params = HashMap::new();
+    let params = Default::default();
     let ast = uni_cypher::parse(query)?;
     let plan = planner.plan(ast)?;
     let results = executor.execute(plan, prop_manager, &params).await?;
@@ -98,7 +97,7 @@ async fn test_qpp_single_hop_regression() -> anyhow::Result<()> {
     // Single-hop QPP should behave identically to VLP
     // ((a)-[:LINK]->(b)){2,4} == (a)-[:LINK*2..4]->(b)
     let (_storage, _writer, executor, prop_manager, planner) = setup_qpp_graph().await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     // Create a chain: P1 -> P2 -> P3 -> P4 -> P5
     let setup = r#"
@@ -142,7 +141,7 @@ async fn test_qpp_two_hop_basic() -> anyhow::Result<()> {
     // Two-hop QPP: ((a)-[:KNOWS]->(b)-[:WORKS_AT]->(c)){1,2}
     // Each iteration: Person -KNOWS-> Person -WORKS_AT-> Company
     let (_storage, _writer, executor, prop_manager, planner) = setup_qpp_graph().await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     // Graph: Alice -KNOWS-> Bob -WORKS_AT-> AcmeCo
     //        Bob -KNOWS-> Charlie -WORKS_AT-> WidgetCo
@@ -180,7 +179,7 @@ async fn test_qpp_with_label_constraint() -> anyhow::Result<()> {
     // ((a)-[:KNOWS]->(b:Person)){1,3}
     // This should filter intermediate nodes to only Person labels
     let (_storage, _writer, executor, prop_manager, planner) = setup_qpp_graph().await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     // Chain: P1 -> P2 -> P3 -> P4
     let setup = r#"
@@ -214,7 +213,7 @@ async fn test_qpp_with_label_constraint() -> anyhow::Result<()> {
 async fn test_qpp_no_match() -> anyhow::Result<()> {
     // QPP with non-existent edge type should return empty
     let (_storage, _writer, executor, prop_manager, planner) = setup_qpp_graph().await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let setup = r#"
         CREATE (p1:Person {name: 'P1'})
@@ -242,7 +241,7 @@ async fn test_qpp_no_match() -> anyhow::Result<()> {
 async fn test_qpp_zero_iterations() -> anyhow::Result<()> {
     // QPP with {0,2} should include the source as a zero-length result
     let (_storage, _writer, executor, prop_manager, planner) = setup_qpp_graph().await?;
-    let params = HashMap::new();
+    let params = Default::default();
 
     let setup = r#"
         CREATE (p1:Person {name: 'P1'})

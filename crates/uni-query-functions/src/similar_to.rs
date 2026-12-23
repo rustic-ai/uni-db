@@ -17,6 +17,7 @@ use arrow_array::{Array, FixedSizeListArray, cast::AsArray};
 use arrow_schema::DataType;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
+use std::borrow::Borrow;
 use uni_common::Value;
 use uni_common::core::schema::{DistanceMetric, Schema};
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
@@ -615,17 +616,17 @@ pub fn check_fts_k_applies(
 /// # Errors
 ///
 /// Arity other than 2 or 3, a refused option, or a scoring error.
-pub fn eval_similar_to_pure_args(args: &[Value]) -> Result<Value> {
+pub fn eval_similar_to_pure_args<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     match args.len() {
         2 => {}
         3 => {
-            let opts = parse_options(&args[2])?;
+            let opts = parse_options(args[2].borrow())?;
             validate_options(&opts, 1)?;
             check_fts_k_applies(&opts, false)?;
         }
         count => return Err(SimilarToError::InvalidArity { count }.into()),
     }
-    eval_similar_to_pure(&args[0], &args[1])
+    eval_similar_to_pure(args[0].borrow(), args[1].borrow())
 }
 
 /// Validate per-pair type compatibility.

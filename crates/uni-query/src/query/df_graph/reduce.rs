@@ -199,11 +199,8 @@ impl PhysicalExpr for ReduceExecExpr {
 
             // Construct inner batch for active rows
             // 1. Take outer columns using active_indices
-            let mut inner_columns = Vec::with_capacity(batch.num_columns() + 2);
-            for col in batch.columns() {
-                let taken = datafusion::arrow::compute::take(col, &active_indices, None)?;
-                inner_columns.push(taken);
-            }
+            let mut inner_columns =
+                super::common::repeat_outer_columns(batch, &active_indices, &self.outer_refs)?;
 
             // Construct inner schema with accumulator and variable fields
             let mut inner_fields = batch.schema().fields().to_vec();

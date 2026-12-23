@@ -251,7 +251,7 @@ pub struct GraphProcedureCallExec {
     yield_items: Vec<(String, Option<String>)>,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Outer values from correlated context (e.g. MATCH variables).
     outer_values: HashMap<String, Value>,
@@ -289,7 +289,7 @@ impl GraphProcedureCallExec {
         procedure_name: String,
         arguments: Vec<Expr>,
         yield_items: Vec<(String, Option<String>)>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         outer_values: HashMap<String, Value>,
         target_properties: HashMap<String, Vec<String>>,
     ) -> Self {
@@ -576,16 +576,16 @@ impl ExecutionPlan for GraphProcedureCallExec {
             .graph_ctx
             .parent_executor()
             .and_then(|e| e.custom_function_registry.clone());
-        let functions = |name: &str, args: &[Value]| {
+        let functions = |name: &str, args: &[&Value]| {
             crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), name)
                 .map(|entry| {
                     crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, name, args)
                 })
                 .or_else(|| {
-                    custom
-                        .as_ref()
-                        .and_then(|r| r.get(name))
-                        .map(|f| f(args).map_err(anyhow::Error::new))
+                    custom.as_ref().and_then(|r| r.get(name)).map(|f| {
+                        let args: Vec<Value> = args.iter().map(|&arg| arg.clone()).collect();
+                        f(&args).map_err(anyhow::Error::new)
+                    })
                 })
         };
         let mut evaluated_args = Vec::with_capacity(self.arguments.len());

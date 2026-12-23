@@ -21,13 +21,13 @@
 //! An input with no rows yields no rows; the subquery does not run.
 
 use crate::query::df_graph::common::{
-    arrow_err, collect_input_partitions, compute_plan_properties, execute_subplan,
+    CHUNK_BYTES, arrow_err, collect_input_partitions, compute_plan_properties, execute_subplan,
     execute_subplan_with_outer_row, execute_subplan_with_properties, extract_row_params,
-    operator_reservation,
+    operator_reservation, slice_bytes,
 };
 use crate::query::df_graph::mutation_common::WriteMark;
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
-use crate::query::planner::LogicalPlan;
+use crate::query::planner::{LogicalPlan, UnreadColumns};
 use arrow_array::builder::{
     BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder, UInt64Builder,
 };
@@ -78,7 +78,7 @@ pub struct GraphApplyExec {
     schema_info: Arc<UniSchema>,
 
     /// Query parameters.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema (merged: surviving input columns + subquery columns).
     /// Subquery fields override input fields of the same name.
@@ -131,7 +131,7 @@ impl GraphApplyExec {
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         kept_input_indices: Vec<usize>,
         kept_input_overrides: Vec<Option<(String, String)>>,
@@ -155,6 +155,45 @@ impl GraphApplyExec {
             metrics: ExecutionPlanMetricsSet::new(),
             subplan_properties: None,
         }
+    }
+
+    /// This operator without the input columns `unread` covers in its output.
+    ///
+    /// The sub-plan still sees them: they leave after it has run. `None` when
+    /// that leaves no column to count the rows by.
+    pub(crate) fn without_columns(&self, unread: &UnreadColumns) -> Option<Self> {
+        let inputs = self.kept_input_indices.len();
+        let kept: Vec<usize> = (0..self.output_schema.fields().len())
+            .filter(|&i| i >= inputs || !unread.covers(self.output_schema.field(i).name()))
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let from_input: Vec<usize> = kept.iter().copied().filter(|&i| i < inputs).collect();
+        let schema = Arc::new(self.output_schema.project(&kept).ok()?);
+        let mut narrowed = Self::new(
+            Arc::clone(&self.input_exec),
+            self.subquery_plan.clone(),
+            Arc::clone(&self.graph_ctx),
+            Arc::clone(&self.session_ctx),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.schema_info),
+            self.params.clone(),
+            schema,
+            from_input
+                .iter()
+                .map(|&i| self.kept_input_indices[i])
+                .collect(),
+            from_input
+                .iter()
+                .map(|&i| self.kept_input_overrides[i].clone())
+                .collect(),
+            self.mutation_ctx.clone(),
+        );
+        narrowed
+            .subplan_properties
+            .clone_from(&self.subplan_properties);
+        Some(narrowed)
     }
 
     /// Plan each row's procedure sub-plan with `properties` — the properties
@@ -354,6 +393,7 @@ fn is_procedure_call(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Scan { .. }
         | LogicalPlan::FusedIndexScan { .. }
         | LogicalPlan::MultiplicityInsensitive { .. }
+        | LogicalPlan::DropColumns { .. }
         | LogicalPlan::ExtIdLookup { .. }
         | LogicalPlan::ScanAll { .. }
         | LogicalPlan::ScanMainByLabels { .. }
@@ -419,15 +459,15 @@ fn is_procedure_call(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Build an owned, canonical cache key for a row's correlation parameters.
+/// Build a canonical cache key for a row's correlation parameters.
 ///
 /// A `BTreeMap` makes the key order-independent and gives real `Hash` + `Eq`
 /// over `Value`. The previous implementation keyed the dedup cache by a bare
 /// `u64` `DefaultHasher` digest of `format!("{val:?}")` with NO equality
 /// re-check, so any hash collision (or two values whose Debug renders
 /// identically) returned another row's subquery results. (review H7)
-fn canonical_params_key(params: &HashMap<String, Value>) -> BTreeMap<String, Value> {
-    params.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+fn canonical_params_key(params: &HashMap<String, Value>) -> BTreeMap<&str, &Value> {
+    params.iter().map(|(k, v)| (k.as_str(), v)).collect()
 }
 
 /// Run the apply operation: execute input, correlate subquery, merge results.
@@ -442,14 +482,14 @@ async fn run_apply(
     session_ctx: &Arc<RwLock<SessionContext>>,
     storage: &Arc<StorageManager>,
     schema_info: &Arc<UniSchema>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     output_schema: &SchemaRef,
     kept_input_indices: &[usize],
     kept_input_overrides: &[Option<(String, String)>],
     mutation_ctx: Option<&Arc<MutationContext>>,
     subplan_properties: Option<&HashMap<String, std::collections::HashSet<String>>>,
     meter: &OperatorMeter,
-) -> DFResult<RecordBatch> {
+) -> DFResult<AppliedRows> {
     let apply_start = std::time::Instant::now();
     let is_proc_call = is_procedure_call(subquery_plan);
     tracing::debug!("run_apply: is_procedure_call={}", is_proc_call);
@@ -478,6 +518,11 @@ async fn run_apply(
     // answers differently on each call (`uni.create.uuid()`), is the
     // procedure's business, and a cache hit ran it once for two equal rows.
     let subquery_has_writes = subquery_plan.contains_writes() || is_proc_call;
+    // A body that answers differently each time runs once per row, too. Two rows
+    // that differ only in a column nothing reads look alike here
+    // (`planner::required`), and shared one `rand()`.
+    let answers_vary =
+        subquery_has_writes || crate::query::planner::calls_unrepeatable_function(subquery_plan);
     let is_unit_subquery = output_schema.fields().len() == kept_input_indices.len();
 
     // 3. No input rows, no output rows. The body runs once per input row, so
@@ -486,7 +531,9 @@ async fn run_apply(
     // correlated body failed with `Unresolved parameter`). A standalone
     // `CALL { … }` is not this case: its input is the one-row `Empty`.
     if entries.is_empty() {
-        return Ok(RecordBatch::new_empty(output_schema.clone()));
+        return Ok(AppliedRows::whole(RecordBatch::new_empty(
+            output_schema.clone(),
+        )));
     }
 
     // The body's node and relationship imports, bound to the input row's
@@ -508,14 +555,18 @@ async fn run_apply(
     let mut subplan_executions = 0;
 
     // Cache to deduplicate subplan executions for identical row parameters.
-    // Keyed by the owned, sorted params (real Hash + Eq) — not a bare u64 hash —
+    // Keyed by the sorted params (real Hash + Eq) — not a bare u64 hash —
     // so a hash collision can never serve a different row's results. (review H7)
-    let mut subplan_cache: HashMap<BTreeMap<String, Value>, Vec<HashMap<String, Value>>> =
+    let mut subplan_cache: HashMap<BTreeMap<&str, &Value>, Vec<HashMap<String, Value>>> =
         HashMap::new();
     // Rows emitted, counted apart from the column accumulators: an output
     // with no columns (a standalone unit `CALL { CREATE … }`) has none to
     // count them by.
     let mut output_rows: usize = 0;
+    // Where output batches end: one is closed after `CHUNK_BYTES` of input
+    // columns, which its rows repeat.
+    let mut batch_ends: Vec<usize> = Vec::new();
+    let mut repeated_bytes: usize = 0;
     let mut cache_hits = 0;
 
     // A writing body runs once per outer row, and each run must see the
@@ -545,27 +596,18 @@ async fn run_apply(
         // For procedure calls (CALL...YIELD), pass row_params as outer_values to avoid
         // shadowing user parameters. For regular subqueries (CALL { ... }), merge them
         // into parameters for backward compatibility with correlated variables.
-        let (sub_params, sub_outer_values) = if is_procedure_call(subquery_plan) {
-            // Procedure call: keep params separate from outer values
-            (params.clone(), row_params.clone())
-        } else {
-            // Regular subquery: merge outer values into params (old behavior)
-            let mut merged = params.clone();
-            merged.extend(row_params.clone());
-            (merged, HashMap::new())
-        };
+        let mut sub_params = params.clone();
+        if !is_proc_call {
+            sub_params.extend(row_params.clone());
+        }
 
         // Check cache for identical row params. NEVER dedup a subquery that
         // WRITES: its side effects (e.g. `UNWIND [1,1,1] AS x CALL { CREATE (:N) }`)
         // must run once per outer row, so a params-keyed cache hit would execute
         // them only once. The cache is read-only-subquery-only.
-        let params_key = canonical_params_key(row_params);
-        let cached = if subquery_has_writes {
-            None
-        } else {
-            subplan_cache.get(&params_key)
-        };
-        let sub_rows = if let Some(cached_rows) = cached {
+        let sub_rows = if !answers_vary
+            && let Some(cached_rows) = subplan_cache.get(&canonical_params_key(row_params))
+        {
             // Cache hit: reuse previous results
             cache_hits += 1;
             tracing::debug!("run_apply: cache hit for row params, skipping execute_subplan");
@@ -577,7 +619,7 @@ async fn run_apply(
                 execute_subplan_with_properties(
                     subquery_plan,
                     &sub_params,
-                    &sub_outer_values,
+                    row_params,
                     graph_ctx,
                     session_ctx,
                     storage,
@@ -590,7 +632,7 @@ async fn run_apply(
                 execute_subplan(
                     subquery_plan,
                     &sub_params,
-                    &sub_outer_values,
+                    row_params,
                     graph_ctx,
                     session_ctx,
                     storage,
@@ -625,14 +667,16 @@ async fn run_apply(
             );
 
             let rows = batches_to_row_maps(&sub_batches)?;
-            // Only memoize read-only subqueries (see above).
-            if !subquery_has_writes {
-                subplan_cache.insert(params_key, rows.clone());
+            // Only memoize read-only subqueries (see above). Without
+            // writes, `refreshed` is `None` and the row is in `entries`.
+            if !answers_vary {
+                subplan_cache.insert(canonical_params_key(&entries[index].2), rows.clone());
             }
             rows
         };
 
         let input_row_arrays = slice_kept_row(batch, row_idx, kept_input_indices);
+        let row_bytes: usize = input_row_arrays.iter().map(slice_bytes).sum();
 
         if sub_rows.is_empty() {
             if is_unit_subquery {
@@ -667,19 +711,33 @@ async fn run_apply(
                 graph_ctx.handle_scope(),
             )?;
             output_rows += 1;
+            repeated_bytes += row_bytes;
+            if repeated_bytes >= CHUNK_BYTES {
+                batch_ends.push(output_rows);
+                repeated_bytes = 0;
+            }
         }
     }
 
-    // 5. Concatenate all accumulated arrays per column
-    let result = concat_column_arrays(&column_arrays, output_schema, output_rows);
-    // The clauses after this one see the writes of every run, an earlier
-    // row's included.
-    let result = match (&write_mark, result) {
-        (Some((mark, m)), Ok(batch)) => {
+    // 5. Hand the accumulated arrays on, to be concatenated batch by batch.
+    if batch_ends.last() != Some(&output_rows) {
+        batch_ends.push(output_rows);
+    }
+    let result = match &write_mark {
+        // The clauses after this one see the writes of every run, an earlier
+        // row's included.
+        Some((mark, m)) => {
+            let batch = concat_column_arrays(&column_arrays, output_schema, 0..output_rows)?;
             mark.refresh_batch(&batch, &m.writer, &m.prop_manager, m.query_ctx.as_ref())
                 .await
+                .map(AppliedRows::whole)
         }
-        (_, result) => result,
+        None => Ok(AppliedRows {
+            whole: None,
+            column_arrays,
+            batch_ends: batch_ends.into(),
+            emitted: 0,
+        }),
     };
 
     let apply_elapsed = apply_start.elapsed();
@@ -1000,8 +1058,43 @@ fn append_cross_join_row(
     Ok(())
 }
 
-/// Concatenate per-column array accumulators into a single `RecordBatch` of
-/// `rows` rows.
+/// What an apply produced, one array per output row and column.
+///
+/// The arrays of the input's columns are slices of the input: a value repeated
+/// in a thousand rows is held once until its rows are concatenated, so that is
+/// done one bounded batch at a time.
+struct AppliedRows {
+    /// A batch already built, instead of the arrays.
+    whole: Option<RecordBatch>,
+    column_arrays: Vec<Vec<ArrayRef>>,
+    /// Row counts at which the remaining batches end.
+    batch_ends: std::collections::VecDeque<usize>,
+    /// Rows in the batches before them.
+    emitted: usize,
+}
+
+impl AppliedRows {
+    fn whole(batch: RecordBatch) -> Self {
+        Self {
+            whole: Some(batch),
+            column_arrays: Vec::new(),
+            batch_ends: std::collections::VecDeque::new(),
+            emitted: 0,
+        }
+    }
+
+    /// The next batch, or `None` after the last.
+    fn next_batch(&mut self, schema: &SchemaRef) -> Option<DFResult<RecordBatch>> {
+        if let Some(batch) = self.whole.take() {
+            return Some(Ok(batch));
+        }
+        let end = self.batch_ends.pop_front()?;
+        let rows = std::mem::replace(&mut self.emitted, end)..end;
+        Some(concat_column_arrays(&self.column_arrays, schema, rows))
+    }
+}
+
+/// Concatenates the arrays of the output rows `rows` into one `RecordBatch`.
 ///
 /// Returns an empty batch if no rows were accumulated. An output with no
 /// columns (a standalone unit subquery, `CALL { CREATE … } RETURN 1`) is a
@@ -1010,23 +1103,24 @@ fn append_cross_join_row(
 fn concat_column_arrays(
     column_arrays: &[Vec<ArrayRef>],
     output_schema: &SchemaRef,
-    rows: usize,
+    rows: std::ops::Range<usize>,
 ) -> DFResult<RecordBatch> {
-    if rows == 0 {
+    if rows.is_empty() {
         return Ok(RecordBatch::new_empty(output_schema.clone()));
     }
     if column_arrays.is_empty() {
         return RecordBatch::try_new_with_options(
             output_schema.clone(),
             Vec::new(),
-            &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len())),
         )
         .map_err(arrow_err);
     }
 
     let mut final_columns: Vec<ArrayRef> = Vec::with_capacity(column_arrays.len());
     for arrays in column_arrays {
-        let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        let refs: Vec<&dyn arrow_array::Array> =
+            arrays[rows.clone()].iter().map(|a| a.as_ref()).collect();
         let concatenated = arrow::compute::concat(&refs).map_err(arrow_err)?;
         final_columns.push(concatenated);
     }
@@ -1041,7 +1135,9 @@ fn concat_column_arrays(
 /// Stream state for the apply operation.
 enum ApplyStreamState {
     /// The apply computation is running.
-    Running(Pin<Box<dyn std::future::Future<Output = DFResult<RecordBatch>> + Send>>),
+    Running(Pin<Box<dyn std::future::Future<Output = DFResult<AppliedRows>> + Send>>),
+    /// The rows are being handed on.
+    Emitting(AppliedRows),
     /// Computation completed.
     Done,
 }
@@ -1056,19 +1152,22 @@ impl Stream for ApplyStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.state {
-            ApplyStreamState::Running(fut) => match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(batch)) => {
-                    self.state = ApplyStreamState::Done;
-                    Poll::Ready(Some(Ok(batch)))
-                }
-                Poll::Ready(Err(e)) => {
-                    self.state = ApplyStreamState::Done;
-                    Poll::Ready(Some(Err(e)))
-                }
-                Poll::Pending => Poll::Pending,
-            },
-            ApplyStreamState::Done => Poll::Ready(None),
+        loop {
+            let schema = Arc::clone(&self.schema);
+            match &mut self.state {
+                ApplyStreamState::Running(fut) => match std::task::ready!(fut.as_mut().poll(cx)) {
+                    Ok(rows) => self.state = ApplyStreamState::Emitting(rows),
+                    Err(e) => {
+                        self.state = ApplyStreamState::Done;
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                },
+                ApplyStreamState::Emitting(rows) => match rows.next_batch(&schema) {
+                    Some(batch) => return Poll::Ready(Some(batch)),
+                    None => self.state = ApplyStreamState::Done,
+                },
+                ApplyStreamState::Done => return Poll::Ready(None),
+            }
         }
     }
 }
@@ -1095,9 +1194,8 @@ mod tests {
     /// identical params (regardless of insertion order) collapse to one.
     #[test]
     fn test_canonical_params_key_distinguishes_by_value() {
-        let a = canonical_params_key(&params(&[("x", Value::Int(1))]));
-        let b = canonical_params_key(&params(&[("x", Value::Int(2))]));
-        let c = canonical_params_key(&params(&[("x", Value::Int(1))]));
+        let rows = [1, 2, 1].map(|x| params(&[("x", Value::Int(x))]));
+        let [a, b, c] = rows.each_ref().map(canonical_params_key);
         assert_ne!(a, b, "different values must yield different keys");
         assert_eq!(a, c, "equal values must yield equal keys");
 
@@ -1107,7 +1205,7 @@ mod tests {
         assert_eq!(canonical_params_key(&m1), canonical_params_key(&m2));
 
         // Used as a real cache key: two distinct rows never alias each other.
-        let mut cache: HashMap<BTreeMap<String, Value>, &str> = HashMap::new();
+        let mut cache: HashMap<BTreeMap<&str, &Value>, &str> = HashMap::new();
         cache.insert(a.clone(), "row-1");
         cache.insert(b.clone(), "row-2");
         assert_eq!(cache.get(&a), Some(&"row-1"));

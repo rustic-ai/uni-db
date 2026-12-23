@@ -400,7 +400,7 @@ impl Executor {
         schema: &uni_common::core::schema::Schema,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -453,7 +453,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -956,7 +956,13 @@ impl Executor {
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
         let value = self
-            .evaluate_expr(expr, &HashMap::new(), &prop_manager, &HashMap::new(), None)
+            .evaluate_expr(
+                expr,
+                &HashMap::new(),
+                &prop_manager,
+                &uni_common::Params::new(),
+                None,
+            )
             .await
             .map_err(|e| {
                 crate::typed_error::anyhow_with(
@@ -1147,7 +1153,7 @@ impl Executor {
         label_name: &str,
         properties: &mut HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<()> {
         let schema = self.storage.schema_manager().schema();
@@ -1564,7 +1570,7 @@ impl Executor {
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
         let batches = self
-            .execute_datafusion(plan, &prop_manager, &HashMap::new())
+            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
             .await?;
         let count = self
             .record_batches_to_rows(batches)?
@@ -1875,7 +1881,7 @@ impl Executor {
         let plan = planner.plan(uni_cypher::parse(cypher)?)?;
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
-        self.execute_datafusion(plan, &prop_manager, &HashMap::new())
+        self.execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
             .await
     }
 
@@ -2802,7 +2808,7 @@ impl Executor {
         on_match: Option<&SetClause>,
         on_create: Option<&SetClause>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0_override: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         writer: &Writer,
@@ -3014,7 +3020,7 @@ impl Executor {
         on_match: Option<&SetClause>,
         on_create: Option<&SetClause>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0_override: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<Vec<HashMap<String, Value>>> {
@@ -3657,7 +3663,7 @@ impl Executor {
         on_create: Option<&SetClause>,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<HashMap<String, HashMap<String, Value>>> {
         let mut seed: HashMap<String, HashMap<String, Value>> = HashMap::new();
@@ -3693,7 +3699,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         // Per-variable properties to gap-fill into newly-created nodes before
@@ -4248,7 +4254,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -4631,7 +4637,7 @@ impl Executor {
         mut pv: PendingVertexSet,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
@@ -4700,7 +4706,7 @@ impl Executor {
         pending_e: &mut HashMap<String, PendingEdgeSet>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        _params: &HashMap<String, Value>,
+        _params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         _prefetched: &Prefetch,
@@ -5272,7 +5278,7 @@ impl Executor {
         properties: &Option<Expr>,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Option<Expr>> {
         let entries = match properties {
@@ -5357,7 +5363,7 @@ impl Executor {
         pattern: &Pattern,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // Construct a LogicalPlan for the MATCH part of MERGE
@@ -6008,7 +6014,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {

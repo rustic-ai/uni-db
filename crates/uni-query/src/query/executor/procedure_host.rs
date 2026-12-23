@@ -476,7 +476,7 @@ impl QueryProcedureHost {
     pub async fn execute_inner_query(
         &self,
         cypher: &str,
-        params: &HashMap<String, uni_common::Value>,
+        params: &uni_common::Params,
         mode: ProcedureMode,
     ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
         use uni_store::runtime::l0_manager::L0Manager;

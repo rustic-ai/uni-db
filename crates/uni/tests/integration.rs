@@ -59,6 +59,9 @@ mod l0_snapshot_e2e;
 mod locy;
 #[path = "common/metamorphic/mod.rs"]
 mod metamorphic;
+// What statements and databases cost in memory; installs the counting allocator.
+#[path = "common/memory/mod.rs"]
+mod memory;
 #[path = "common/perf/mod.rs"]
 mod perf;
 #[path = "common/querygen/mod.rs"]

@@ -503,7 +503,7 @@ impl Transaction {
         self.gate.lock_for_update(cypher, &HashMap::new()).await?;
         let fut = self.db.execute_internal_with_tx_l0(
             cypher,
-            HashMap::new(),
+            uni_common::Params::new(),
             self.tx_l0.clone(),
             Some(self.id_reservoir.clone()),
             self.read_snapshot(),
@@ -768,7 +768,7 @@ impl Transaction {
             db.execute_ast_internal_with_tx_l0(
                 query,
                 "<locy-apply>",
-                derived.mutation_params.clone(),
+                derived.mutation_params.clone().into(),
                 config.clone(),
                 tx_l0.clone(),
                 cancel.clone(),
@@ -1873,7 +1873,7 @@ impl Transaction {
         // dropped here altogether.
         let fut = self.db.execute_internal_with_tx_l0(
             cypher,
-            params,
+            params.into(),
             self.tx_l0.clone(),
             Some(self.id_reservoir.clone()),
             self.read_snapshot(),
@@ -2043,7 +2043,7 @@ impl<'a> ExecuteBuilder<'a> {
         let overrides = self.overrides();
         let fut = self.tx.db.profile_internal_with_tx_l0(
             &self.cypher,
-            self.params,
+            self.params.into(),
             self.tx.tx_l0.clone(),
             Some(self.tx.id_reservoir.clone()),
             self.tx.read_snapshot(),
@@ -2153,7 +2153,7 @@ impl<'a> TxQueryBuilder<'a> {
         let overrides = self.overrides();
         let fut = self.tx.db.profile_internal_with_tx_l0(
             &self.cypher,
-            self.params,
+            self.params.into(),
             self.tx.tx_l0.clone(),
             Some(self.tx.id_reservoir.clone()),
             self.tx.read_snapshot(),
@@ -2172,7 +2172,7 @@ impl<'a> TxQueryBuilder<'a> {
         let overrides = self.tx.statement_overrides(self.timeout, self.max_memory);
         let fut = self.tx.db.execute_internal_with_tx_l0(
             &self.cypher,
-            self.params,
+            self.params.into(),
             self.tx.tx_l0.clone(),
             Some(self.tx.id_reservoir.clone()),
             self.tx.read_snapshot(),
@@ -2214,7 +2214,7 @@ impl<'a> TxQueryBuilder<'a> {
         // executes after this call returns.
         let fut = self.tx.db.execute_cursor_internal_with_tx_l0(
             &self.cypher,
-            self.params,
+            self.params.into(),
             self.tx.tx_l0.clone(),
             Some(self.tx.id_reservoir.clone()),
             self.tx.read_snapshot(),

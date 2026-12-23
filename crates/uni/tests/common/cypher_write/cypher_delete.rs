@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::{DataType, SchemaManager};
@@ -46,7 +45,7 @@ async fn test_cypher_delete() -> anyhow::Result<()> {
     let prop_manager = PropertyManager::new(storage.clone(), storage.schema_manager_arc(), 1024);
     let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let planner = uni_query::PlannerEnv::detached(schema).planner();
-    let params = HashMap::new();
+    let params = Default::default();
 
     // 2. Create data: (Alice)-[:FOLLOWS]->(Bob)
     let query = "CREATE (u1:User {name: 'Alice'}) CREATE (u2:User {name: 'Bob'}) CREATE (u1)-[:FOLLOWS]->(u2)";

@@ -11,6 +11,7 @@
 //! Ported from `uni-locy/src/orchestrator/query.rs`. Uses `DerivedFactSource`
 //! instead of `CypherExecutor`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use uni_common::Value;
@@ -20,7 +21,7 @@ use uni_locy::{CompiledProgram, FactRow, LocyConfig, LocyError};
 
 use super::locy_delta::RowStore;
 
-use super::locy_eval::{eval_condition, eval_expr, value_cmp};
+use super::locy_eval::{Bindings, eval_bound, eval_bound_condition, value_cmp};
 use uni_query_functions::df_udfs::canonical_cypher_value;
 
 /// How many rows an in-memory QUERY evaluates between two checks of whether
@@ -109,8 +110,9 @@ pub fn evaluate_query(
             .map(str::to_string);
     if let Some(relation) = store_key.and_then(|k| derived_store.get(&k)) {
         let rows = relation.rows.clone();
-        let filtered = filter_where(rows, query.where_expr.as_ref(), &config.params, &mut check)?;
-        return apply_return_clause(filtered, &query.return_clause, &config.params, &mut check);
+        let params = uni_common::Params::from(config.params.clone());
+        let filtered = filter_where(rows, query.where_expr.as_ref(), &params, &mut check)?;
+        return apply_return_clause(filtered, &query.return_clause, &params, &mut check);
     }
 
     // Every rule the program defines has a published relation, empty when it
@@ -129,7 +131,7 @@ pub fn evaluate_query(
 fn apply_return_clause(
     rows: Vec<FactRow>,
     return_clause: &Option<uni_cypher::ast::ReturnClause>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     check: &mut Checkpoint<'_>,
 ) -> Result<Vec<FactRow>, LocyError> {
     let rc = match return_clause {
@@ -159,7 +161,7 @@ fn apply_return_clause(
         .into_iter()
         .map(|row| {
             check.row()?;
-            let merged = merge_params(&row, params);
+            let bindings = Bindings::with_params(&row, params);
             let mut new_row = FactRow::new();
             for item in &rc.items {
                 match item {
@@ -168,7 +170,7 @@ fn apply_return_clause(
                         break;
                     }
                     ReturnItem::Expr { expr, alias, .. } => {
-                        let value = eval_expr(expr, &merged)?;
+                        let value = eval_bound(expr, bindings)?.into_owned();
                         let name = alias.clone().unwrap_or_else(|| return_item_name(expr));
                         new_row.insert(name, value);
                     }
@@ -176,11 +178,13 @@ fn apply_return_clause(
             }
             let keys = match &rc.order_by {
                 Some(sort_items) => {
-                    let mut scope = merged;
-                    scope.extend(new_row.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let scope = Bindings {
+                        returned: Some(&new_row),
+                        ..bindings
+                    };
                     sort_items
                         .iter()
-                        .map(|item| eval_expr(&item.expr, &scope))
+                        .map(|item| eval_bound(&item.expr, scope).map(Cow::into_owned))
                         .collect::<Result<Vec<_>, LocyError>>()?
                 }
                 None => Vec::new(),
@@ -242,13 +246,14 @@ fn apply_return_clause(
 fn row_count_bound(
     expr: Option<&Expr>,
     clause: &str,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> Result<Option<usize>, LocyError> {
     let Some(expr) = expr else {
         return Ok(None);
     };
-    match eval_expr(expr, &merge_params(&FactRow::new(), params))? {
-        Value::Int(n) if n >= 0 => Ok(Some(n as usize)),
+    let no_row = FactRow::new();
+    match &*eval_bound(expr, Bindings::with_params(&no_row, params))? {
+        Value::Int(n) if *n >= 0 => Ok(Some(*n as usize)),
         other => Err(LocyError::TypeError {
             message: format!("{clause} must be a non-negative integer, got {other:?}"),
         }),
@@ -274,7 +279,7 @@ const AGG_PLACEHOLDER: &str = "__locy_agg_";
 fn aggregate_return(
     rows: Vec<FactRow>,
     rc: &uni_cypher::ast::ReturnClause,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     check: &mut Checkpoint<'_>,
 ) -> Result<Aggregation, LocyError> {
     let item_exprs = rc.items.iter().filter_map(|item| match item {
@@ -329,16 +334,16 @@ fn aggregate_return(
     let mut groups: Vec<Vec<FactRow>> = Vec::new();
     for row in rows {
         check.row()?;
-        let merged = merge_params(&row, params);
+        let bindings = Bindings::with_params(&row, params);
         let key = keys
             .iter()
-            .map(|k| eval_expr(k, &merged))
+            .map(|k| eval_bound(k, bindings).map(Cow::into_owned))
             .collect::<Result<Vec<_>, _>>()?;
         let slot = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[slot].push(merged);
+        groups[slot].push(row);
     }
     if groups.is_empty() && keys.is_empty() {
         groups.push(Vec::new());
@@ -349,7 +354,10 @@ fn aggregate_return(
         check.row()?;
         let mut row = group.first().cloned().unwrap_or_default();
         for (i, agg) in aggregates.iter().enumerate() {
-            row.insert(format!("{AGG_PLACEHOLDER}{i}"), aggregate(agg, &group)?);
+            row.insert(
+                format!("{AGG_PLACEHOLDER}{i}"),
+                aggregate(agg, &group, params)?,
+            );
         }
         out.push(row);
     }
@@ -390,7 +398,11 @@ fn lift_aggregates(expr: Expr, aggregates: &mut Vec<Expr>) -> Expr {
 /// One aggregate over a group, with Cypher's semantics: NULLs are skipped,
 /// `sum` of nothing is 0 (an integer sum stays an integer), `avg`, `min` and
 /// `max` of nothing are NULL, and `collect` of nothing is `[]`.
-fn aggregate(expr: &Expr, group: &[FactRow]) -> Result<Value, LocyError> {
+fn aggregate(
+    expr: &Expr,
+    group: &[FactRow],
+    params: &uni_common::Params,
+) -> Result<Value, LocyError> {
     let Expr::FunctionCall {
         name,
         args,
@@ -414,7 +426,7 @@ fn aggregate(expr: &Expr, group: &[FactRow]) -> Result<Value, LocyError> {
     let mut values = Vec::with_capacity(group.len());
     let mut seen = std::collections::HashSet::new();
     for row in group {
-        let v = eval_expr(arg, row)?;
+        let v = eval_bound(arg, Bindings::with_params(row, params))?.into_owned();
         if !v.is_null() && (!*distinct || seen.insert(canonical_cypher_value(v.clone()))) {
             values.push(v);
         }
@@ -462,19 +474,9 @@ fn aggregate(expr: &Expr, group: &[FactRow]) -> Result<Value, LocyError> {
     }
 }
 
-/// Merge query parameters into a row so that `Expr::Parameter(name)` can
-/// resolve `$name` references during in-memory expression evaluation.
-///
-/// Row values take precedence — parameters only fill in keys that are absent.
-pub(super) fn merge_params(row: &FactRow, params: &HashMap<String, Value>) -> FactRow {
-    let mut merged: FactRow = params.clone();
-    merged.extend(row.iter().map(|(k, v)| (k.clone(), v.clone())));
-    merged
-}
-
 /// Apply a QUERY `WHERE` predicate to result rows.
 ///
-/// Params are injected per row so `$name` references resolve. A row is kept only
+/// `$name` references resolve against `params`. A row is kept only
 /// when the predicate evaluates to a truthy value; an evaluation error or a
 /// non-boolean result drops the row. Used uniformly by both the FOLD-rule and
 /// non-FOLD result paths so the filter is never bypassed.
@@ -490,7 +492,7 @@ pub(super) fn merge_params(row: &FactRow, params: &HashMap<String, Value>) -> Fa
 fn filter_where(
     rows: Vec<FactRow>,
     where_expr: Option<&Expr>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     check: &mut Checkpoint<'_>,
 ) -> Result<Vec<FactRow>, LocyError> {
     let Some(expr) = where_expr else {
@@ -499,8 +501,7 @@ fn filter_where(
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         check.row()?;
-        let merged = merge_params(&row, params);
-        if eval_condition(expr, &merged, "QUERY WHERE")? {
+        if eval_bound_condition(expr, Bindings::with_params(&row, params), "QUERY WHERE")? {
             kept.push(row);
         }
     }

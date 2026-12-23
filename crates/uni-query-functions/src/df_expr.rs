@@ -632,7 +632,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
 #[derive(Debug, Clone)]
 pub struct TranslationContext {
     /// Parameter values for query parameterization.
-    pub parameters: std::collections::HashMap<String, Value>,
+    pub parameters: uni_common::Params,
 
     /// Correlated outer values from Apply input rows (for subquery correlation).
     /// These take precedence over parameters during variable resolution to prevent
@@ -674,7 +674,7 @@ pub struct TranslationContext {
 impl Default for TranslationContext {
     fn default() -> Self {
         Self {
-            parameters: std::collections::HashMap::new(),
+            parameters: uni_common::Params::new(),
             outer_values: std::collections::HashMap::new(),
             variable_labels: std::collections::HashMap::new(),
             variable_kinds: std::collections::HashMap::new(),

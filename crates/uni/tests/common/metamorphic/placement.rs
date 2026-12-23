@@ -7,7 +7,10 @@
 //! variable. Moving the predicate to "the scan of that name" is wrong in each.
 //!
 //! Every generated [`Pipeline`] is run as written and with its predicates
-//! hidden, and both answers are compared with a brute-force evaluation.
+//! hidden, and both answers are compared with a brute-force evaluation. Both
+//! run again with unread columns carried along instead of dropped
+//! (`planner::required`): the generator's `WITH`s, `CALL`s and `UNWIND`s leave
+//! many, and what is dropped must never show.
 //!
 //! A failure prints the query; `PLACEMENT_REPORT=n` instead collects up to `n`
 //! distinct failures over the whole run, shortest first.
@@ -18,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
 use uni_db::{DataType, Uni, Value};
+use uni_query::query::planner::{set_unread_column_dropping, unread_column_drops};
 
 use super::{drive_on, smoke_cases, soak_cases};
 use crate::querygen::pipeline::{GRAPH, Pipeline, Val, World};
@@ -147,6 +151,8 @@ struct Coverage {
     /// Cases whose plan has a filter in more scans and hops as written than
     /// with the predicates hidden.
     placed: usize,
+    /// Cases that ran without a column their plan would otherwise carry.
+    narrowed: usize,
     failures: Vec<String>,
 }
 
@@ -181,19 +187,28 @@ async fn check(
     if hidden != written {
         queries.push(("hidden", &hidden));
     }
+    let drops = unread_column_drops();
     for (form, query) in queries {
-        match run(db, query).await {
-            Ok(got) if got == want => {}
-            Ok(got) => anyhow::bail!(report(form, query, &format!("{got:?}"))),
-            Err(e) => anyhow::bail!(report(form, query, &format!("error: {e:#}"))),
+        for (columns, dropping) in [("", true), (", unread columns kept", false)] {
+            set_unread_column_dropping(dropping);
+            let got = run(db, query).await;
+            set_unread_column_dropping(true);
+            let form = format!("{form}{columns}");
+            match got {
+                Ok(got) if got == want => {}
+                Ok(got) => anyhow::bail!(report(&form, query, &format!("{got:?}"))),
+                Err(e) => anyhow::bail!(report(&form, query, &format!("error: {e:#}"))),
+            }
         }
     }
+    let narrowed = unread_column_drops() > drops;
     let placed = hidden != written
         && placed_filters(db, &written).await? > placed_filters(db, &hidden).await?;
     let mut c = coverage.lock().unwrap();
     c.cases += 1;
     c.rejecting += usize::from(rejected > 0);
     c.placed += usize::from(placed);
+    c.narrowed += usize::from(narrowed);
     Ok(())
 }
 
@@ -233,6 +248,16 @@ fn sweep(cases: u32) -> Coverage {
 /// Measured over 1,000 cases: 19 % and 57 %. The floors sit far enough below
 /// for a smoke run of 64 cases not to fail by chance.
 fn assert_exercised(c: &Coverage) {
+    println!(
+        "{} cases: {} placed a predicate, {} rejected a row, {} dropped a column",
+        c.cases, c.placed, c.rejecting, c.narrowed
+    );
+    assert!(
+        c.narrowed * 8 >= c.cases,
+        "only {} of {} cases ran without a column nothing reads",
+        c.narrowed,
+        c.cases
+    );
     assert!(
         c.placed * 32 >= c.cases && c.rejecting * 4 >= c.cases,
         "the generator exercises too little: {} of {} cases place a predicate, {} reject a row",

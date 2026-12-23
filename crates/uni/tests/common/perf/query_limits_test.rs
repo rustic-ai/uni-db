@@ -3527,8 +3527,11 @@ async fn a_tx_cursor_reads_the_transactions_snapshot_like_fetch_all() -> Result<
 const PER_ROW_PROC_CEILING: usize = 700_000;
 const PROC_BODY: &str = "MATCH (x:X) RETURN x.pad AS p ORDER BY p DESC LIMIT 1";
 const JOIN_ALONE: &str = "MATCH (a:W), (b:W) WHERE a.k = b.k AND b.k = 0 RETURN count(*) AS c";
+/// Reads `a` and `b` after the call, so the joined rows are held while it runs:
+/// columns nothing reads are dropped before the call (#373), and the rows alone
+/// would fit beside the procedure.
 const JOIN_CALLING_PROC: &str = "MATCH (a:W), (b:W) WHERE a.k = b.k AND b.k = 0 \
-     CALL t.sorted() YIELD row_json RETURN count(*) AS c";
+     CALL t.sorted() YIELD row_json RETURN count(*) AS c, count(a.pad) AS a, count(b.pad) AS b";
 /// The join yields 441 rows and calls the procedure once per row, ~37 ms a
 /// call in a debug build: 16 s idle. Under the default 30 s query timeout the
 /// statement timed out on a loaded machine (workspace suite, load average

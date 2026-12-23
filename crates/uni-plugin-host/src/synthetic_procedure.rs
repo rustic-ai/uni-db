@@ -141,8 +141,7 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
             })?;
 
         // Build the params map from positional args by name.
-        let mut params: std::collections::HashMap<String, uni_common::Value> =
-            std::collections::HashMap::new();
+        let mut params = uni_common::Params::new();
         for (i, name) in self.param_names.iter().enumerate() {
             let arg = args.get(i).ok_or_else(|| {
                 FnError::new(

@@ -60,7 +60,7 @@ async fn test_backup_and_restore() -> anyhow::Result<()> {
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let result = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(result.len(), 1);

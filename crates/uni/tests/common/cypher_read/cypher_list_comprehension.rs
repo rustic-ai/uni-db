@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::SchemaManager;
@@ -38,7 +37,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -53,7 +52,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -68,7 +67,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -83,7 +82,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -98,7 +97,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -113,7 +112,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -128,7 +127,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -143,7 +142,7 @@ async fn test_list_comprehension_literals() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);

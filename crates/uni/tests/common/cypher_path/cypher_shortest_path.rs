@@ -106,7 +106,7 @@ async fn test_shortest_path_match() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -220,7 +220,7 @@ async fn test_all_shortest_paths_diamond() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(
@@ -328,7 +328,7 @@ async fn test_all_shortest_paths_only_shortest() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1, "Expected 1 shortest path (direct edge)");
@@ -391,7 +391,7 @@ async fn test_all_shortest_paths_no_path() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // A mandatory MATCH drops a pair with no path, as openCypher specifies.
@@ -408,7 +408,7 @@ async fn test_all_shortest_paths_no_path() -> anyhow::Result<()> {
                   RETURN length(p) as len";
     let plan = planner.plan(uni_cypher::parse(cypher)?)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
     assert_eq!(results.len(), 1, "Expected 1 result with null path");
     assert_eq!(results[0].get("len"), Some(&Value::Null));
@@ -466,7 +466,7 @@ async fn test_all_shortest_paths_same_node() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // source == target with *0.. should return 1 result with length 0

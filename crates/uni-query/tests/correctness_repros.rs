@@ -85,7 +85,7 @@ impl Harness {
         let planner = uni_query::PlannerEnv::detached(self.schema_manager.schema()).planner();
         let plan = planner.plan(query)?;
         self.executor
-            .execute(plan, &self.prop_manager, &HashMap::new())
+            .execute(plan, &self.prop_manager, &Default::default())
             .await
     }
 

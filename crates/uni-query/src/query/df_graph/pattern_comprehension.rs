@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, filter, filter_record_batch, take};
+use datafusion::arrow::compute::{cast, filter, filter_record_batch};
 use datafusion::common::Result as DFResult;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ColumnarValue;
@@ -285,12 +285,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
 
         // Step 3: Build flat inner batch
         let indices_array = UInt32Array::from(expansion.row_indices.clone());
-        let mut inner_columns: Vec<ArrayRef> = Vec::new();
-
-        // Replicate outer columns
-        for col in batch.columns() {
-            inner_columns.push(take(col, &indices_array, None)?);
-        }
+        let mut inner_columns: Vec<ArrayRef> =
+            super::common::repeat_outer_columns(batch, &indices_array, &self.outer_refs)?;
 
         // Add target VID columns for each step
         for (step_idx, step) in self.traversal_steps.iter().enumerate() {

@@ -169,7 +169,7 @@ fn run_algo_benchmark(c: &mut Criterion, name: &str, query: &str) {
                         let plan = ctx.planner.plan(ast).unwrap();
                         let res = ctx
                             .executor
-                            .execute(plan, &ctx.prop_manager, &HashMap::new())
+                            .execute(plan, &ctx.prop_manager, &Default::default())
                             .await
                             .unwrap();
                         assert!(!res.is_empty());

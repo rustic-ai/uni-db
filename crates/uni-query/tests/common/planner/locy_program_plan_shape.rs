@@ -18,7 +18,6 @@
 
 // Rust guideline compliant
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
@@ -62,7 +61,7 @@ async fn planner(path: &std::path::Path) -> (HybridPhysicalPlanner, u16) {
             l0,
             property_manager,
             Arc::new(uni_query::PlannerEnv::detached(schema)),
-            HashMap::new(),
+            uni_common::Params::new(),
         ),
         label_id,
     )

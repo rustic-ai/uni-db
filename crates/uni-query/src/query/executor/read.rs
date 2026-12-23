@@ -2,34 +2,11 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::query::WINDOW_FUNCTIONS;
-use crate::query::datetime::{classify_temporal, eval_datetime_function, parse_datetime_utc};
-use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_vector_similarity};
+use crate::query::datetime::{classify_temporal, eval_datetime_function};
 use crate::query::planner::LogicalPlan;
 use crate::types::Value;
 use anyhow::{Result, anyhow};
 
-/// Convert a `Value` to `chrono::DateTime<Utc>`, handling both `Value::Temporal` and `Value::String`.
-fn value_to_datetime_utc(val: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    match val {
-        Value::Temporal(tv) => {
-            use uni_common::TemporalValue;
-            match tv {
-                TemporalValue::DateTime {
-                    nanos_since_epoch, ..
-                }
-                | TemporalValue::LocalDateTime {
-                    nanos_since_epoch, ..
-                } => Some(chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch)),
-                TemporalValue::Date { days_since_epoch } => {
-                    chrono::DateTime::from_timestamp(*days_since_epoch as i64 * 86400, 0)
-                }
-                _ => None,
-            }
-        }
-        Value::String(s) => parse_datetime_utc(s).ok(),
-        _ => None,
-    }
-}
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use metrics;
@@ -39,10 +16,7 @@ use std::time::Instant;
 use tracing::instrument;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
-use uni_cypher::ast::{
-    BinaryOp, ConstraintTarget as AstConstraintTarget, Expr, MapProjectionItem, Quantifier,
-    ShowConstraints, UnaryOp,
-};
+use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -58,91 +32,7 @@ use parking_lot::RwLock as SyncRwLock;
 use arrow_array::RecordBatch;
 
 use super::core::*;
-
-/// Number of system fields on an edge map: `_eid`, `_src`, `_dst`, `_type`, `_type_name`.
-const EDGE_SYSTEM_FIELD_COUNT: usize = 5;
-/// Number of system fields on a vertex map: `_vid`, `_label`, `_uid`.
-const VERTEX_SYSTEM_FIELD_COUNT: usize = 3;
-
-/// Hydrate an entity map (vertex or edge) with properties if not already loaded.
-///
-/// This is the fallback for pushdown hydration - if the entity only has system fields
-/// (indicating pushdown didn't load properties), we load all properties here.
-///
-/// System field counts:
-/// - Edge: 5 fields (_eid, _src, _dst, _type, _type_name)
-/// - Vertex: 3 fields (_vid, _label, _uid)
-async fn hydrate_entity_if_needed(
-    map: &mut HashMap<String, Value>,
-    prop_manager: &PropertyManager,
-    ctx: Option<&QueryContext>,
-) -> Result<()> {
-    // Which kind of entity this is, and its id, asked once. Reading `_eid` and
-    // `_vid` as integers meant a map spelling its id `_id`, or carrying the
-    // serde form `"Vid(7)"`, was hydrated as neither — so `n.prop` came back
-    // NULL after a pushdown that emitted only the system fields (#234).
-    let entity = uni_common::value::entity_ref_from_map(map);
-
-    // An ephemeral entity (`uni.create.vNode` / `vEdge`) has no stored row:
-    // whatever it carries is all there is, so there is nothing to hydrate.
-    match entity {
-        Some(uni_common::value::EntityRef::Vertex(vid)) if vid.is_ephemeral() => return Ok(()),
-        Some(uni_common::value::EntityRef::Edge(eid)) if eid.is_ephemeral() => return Ok(()),
-        _ => {}
-    }
-
-    // Check for edge entity
-    if let Some(uni_common::value::EntityRef::Edge(eid)) = entity {
-        let eid_u64 = eid.as_u64();
-        if map.len() <= EDGE_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating edge {} at execution time",
-                eid_u64
-            );
-            if let Some(props) = prop_manager
-                .get_all_edge_props_with_ctx(Eid::from(eid_u64), ctx)
-                .await?
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: edge {} already has {} properties",
-                eid_u64,
-                map.len() - EDGE_SYSTEM_FIELD_COUNT
-            );
-        }
-        return Ok(());
-    }
-
-    // Check for vertex entity
-    if let Some(uni_common::value::EntityRef::Vertex(vid)) = entity {
-        let vid_u64 = vid.as_u64();
-        if map.len() <= VERTEX_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating vertex {} at execution time",
-                vid_u64
-            );
-            if let Some(props) = prop_manager
-                .get_all_vertex_props_with_ctx(Vid::from(vid_u64), ctx)
-                .await?
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: vertex {} already has {} properties",
-                vid_u64,
-                map.len() - VERTEX_SYSTEM_FIELD_COUNT
-            );
-        }
-    }
-    Ok(())
-}
+use super::evaluate::Scope;
 
 /// Promote a VID-string placeholder variable to a `Map`, draining its
 /// dotted system/property columns (`var.<prop>`) into the new map.
@@ -284,8 +174,8 @@ impl Executor {
     /// Scans all values in the row, looking for a node (Map or Node) whose VID
     /// matches the target. Returns the full node value if found, or a bare
     /// `Value::Node` carrying just the identity as fallback.
-    fn find_node_by_vid(row: &HashMap<String, Value>, target_vid: Vid) -> Value {
-        for val in row.values() {
+    pub(super) fn find_node_by_vid(scope: Scope<'_>, target_vid: Vid) -> Value {
+        for val in scope.values() {
             if let Ok(vid) = Self::vid_from_value(val)
                 && vid == target_vid
             {
@@ -307,7 +197,7 @@ impl Executor {
     pub async fn create_datafusion_planner(
         &self,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Arc<SyncRwLock<SessionContext>>,
         HybridPhysicalPlanner,
@@ -819,7 +709,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<Vec<RecordBatch>> {
         let (batches, _plan) = self
             .execute_datafusion_with_plan(plan, prop_manager, params)
@@ -845,7 +735,7 @@ impl Executor {
         &self,
         plan: &LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Arc<SyncRwLock<SessionContext>>,
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -918,7 +808,7 @@ impl Executor {
         &self,
         plan: &LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<()> {
         if plan.contains_writes() && self.writer.is_some() {
             let (_session, _plan, _planner) = self
@@ -954,7 +844,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: Arc<PropertyManager>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let (session_ctx, execution_plan, planner) = self
             .prepare_datafusion_execution(&plan, &prop_manager, &params)
@@ -1003,7 +893,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Vec<RecordBatch>,
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -1040,7 +930,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         merge_variables: Vec<String>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let (session_ctx, planner, _prop_manager_arc) =
@@ -1298,7 +1188,7 @@ impl Executor {
         &'a self,
         plan: LogicalPlan,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
     ) -> BoxFuture<'a, Result<Vec<HashMap<String, Value>>>> {
         Box::pin(async move {
             let query_type = Self::get_plan_type(&plan);
@@ -1351,6 +1241,7 @@ impl Executor {
             LogicalPlan::FusedIndexScan { .. } => "read_fused_index_scan",
             LogicalPlan::FusedIndexScanWrapped { .. } => "read_fused_index_scan_wrapped",
             LogicalPlan::MultiplicityInsensitive { .. } => "read_multiplicity_insensitive",
+            LogicalPlan::DropColumns { .. } => "read_drop_columns",
             LogicalPlan::ExtIdLookup { .. } => "read_extid_lookup",
             LogicalPlan::Traverse { .. } => "read_traverse",
             LogicalPlan::TraverseMainByType { .. } => "read_traverse_main",
@@ -1549,7 +1440,7 @@ impl Executor {
         self,
         plan: LogicalPlan,
         prop_manager: Arc<PropertyManager>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> BoxStream<'static, Result<Vec<HashMap<String, Value>>>> {
         let this = self;
         let this_for_ctx = this.clone();
@@ -1593,1197 +1484,11 @@ impl Executor {
             .boxed()
     }
 
-    pub(crate) fn evaluate_expr<'a>(
-        &'a self,
-        expr: &'a Expr,
-        row: &'a HashMap<String, Value>,
-        prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
-        ctx: Option<&'a QueryContext>,
-    ) -> BoxFuture<'a, Result<Value>> {
-        let this = self;
-        Box::pin(async move {
-            // First check if the expression itself is already pre-computed in the row
-            let repr = expr.to_string_repr();
-            if let Some(val) = row.get(&repr) {
-                return Ok(val.clone());
-            }
-
-            match expr {
-                Expr::PatternComprehension { .. } => {
-                    // Handled by DataFusion path via PatternComprehensionExecExpr
-                    Err(anyhow::anyhow!(
-                        "Pattern comprehensions are handled by DataFusion executor"
-                    ))
-                }
-                Expr::CollectSubquery(query) => {
-                    // The twin of `CountSubquery` below: plan the body with the
-                    // current row's variables in scope so a correlated
-                    // reference resolves, run it, and gather the single column
-                    // it returns.
-                    let planner = this.subquery_planner();
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-                    let plan = planner
-                        .plan_with_scope(*query.clone(), vars_in_scope)
-                        .map_err(|e| {
-                            crate::typed_error::anyhow_with(
-                                format!("COLLECT subquery planning failed: {e}"),
-                                e,
-                            )
-                        })?;
-
-                    let mut sub_params = params.clone();
-                    sub_params.extend(row.clone());
-                    let results = this
-                        .execute(plan, prop_manager, &sub_params)
-                        .await
-                        .map_err(|e| {
-                            crate::typed_error::anyhow_with(
-                                format!("COLLECT subquery execution failed: {e}"),
-                                e,
-                            )
-                        })?;
-
-                    let mut collected = Vec::with_capacity(results.len());
-                    for mut result_row in results {
-                        // openCypher requires the body to return exactly one
-                        // column; anything else is a query error rather than an
-                        // arbitrary pick.
-                        if result_row.len() != 1 {
-                            return Err(anyhow!(
-                                "COLLECT {{ … }} must return exactly one column, got {}",
-                                result_row.len()
-                            ));
-                        }
-                        let (_, value) = result_row.drain().next().expect("one column");
-                        collected.push(value);
-                    }
-                    Ok(Value::List(collected))
-                }
-                Expr::Variable(name) => {
-                    if let Some(val) = row.get(name) {
-                        Ok(val.clone())
-                    } else if let Some(vid_val) = row.get(&format!("{}._vid", name)) {
-                        // Fallback: scan results may have system columns like "d._vid"
-                        // without a materialized "d" Map. Return the VID so Property
-                        // evaluation can fetch properties from storage.
-                        Ok(vid_val.clone())
-                    } else {
-                        Ok(params.get(name).cloned().unwrap_or(Value::Null))
-                    }
-                }
-                // A parameter the caller did not supply is an error, never a
-                // NULL: a write would store or overwrite with that NULL.
-                Expr::Parameter(name) => params.get(name).cloned().ok_or_else(|| {
-                    anyhow::Error::new(uni_common::UniError::ParameterMissing {
-                        names: vec![name.to_string()],
-                    })
-                }),
-                Expr::Property(var_expr, prop_name) => {
-                    // Fast path: if the base is a Variable, try flat-key lookup first.
-                    // DataFusion scan results use flat keys like "d.embedding" rather than
-                    // nested maps, so "d.embedding" won't be found via Variable("d") -> Property.
-                    if let Expr::Variable(var_name) = var_expr.as_ref() {
-                        let flat_key = format!("{}.{}", var_name, prop_name);
-                        if let Some(val) = row.get(flat_key.as_str()) {
-                            return Ok(val.clone());
-                        }
-                    }
-
-                    let base_val = this
-                        .evaluate_expr(var_expr, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle system properties _vid and _id directly
-                    if (prop_name == "_vid" || prop_name == "_id")
-                        && let Ok(vid) = Self::vid_from_value(&base_val)
-                    {
-                        return Ok(Value::Int(vid.as_u64() as i64));
-                    }
-
-                    // Handle Value::Node - access properties directly or via prop manager
-                    if let Value::Node(node) = &base_val {
-                        // Handle system properties
-                        if prop_name == "_vid" || prop_name == "_id" {
-                            return Ok(Value::Int(node.vid.as_u64() as i64));
-                        }
-                        if prop_name == "_labels" {
-                            return Ok(Value::List(
-                                node.labels
-                                    .iter()
-                                    .map(|l| Value::String(l.clone()))
-                                    .collect(),
-                            ));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = node.properties.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to storage lookup
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(node.vid, prop_name, ctx)
-                            .await;
-                    }
-
-                    // Handle Value::Edge - access properties directly or via prop manager
-                    if let Value::Edge(edge) = &base_val {
-                        // Handle system properties
-                        if prop_name == "_eid" || prop_name == "_id" {
-                            return Ok(Value::Int(edge.eid.as_u64() as i64));
-                        }
-                        if prop_name == "_type" {
-                            return Ok(Value::String(edge.edge_type.clone()));
-                        }
-                        if prop_name == "_src" {
-                            return Ok(Value::Int(edge.src.as_u64() as i64));
-                        }
-                        if prop_name == "_dst" {
-                            return Ok(Value::Int(edge.dst.as_u64() as i64));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = edge.properties.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to storage lookup
-                        return prop_manager.get_edge_prop(edge.eid, prop_name, ctx).await;
-                    }
-
-                    // If base_val is an object (node/edge), check its properties first
-                    // This handles properties from CREATE/MERGE that may not be persisted yet
-                    if let Value::Map(map) = &base_val {
-                        // First check top-level (for system properties like _id, _label, etc.)
-                        if let Some(val) = map.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Then the entity's property container (`_all_props`, or a
-                        // serialised entity's `properties`)
-                        if let Some(props) = uni_common::value::entity_property_container(map)
-                            && let Some(val) = props.get(prop_name.as_str())
-                        {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to a storage lookup, whichever encoding carries
-                        // the identity. `_id` used to be read only as a *string*,
-                        // so a map spelling its id `_id` as an integer resolved to
-                        // neither vertex nor edge and the whole property access
-                        // returned NULL — a wrong answer with no error (#234).
-                        return match uni_common::value::entity_ref_from_map(map) {
-                            Some(uni_common::value::EntityRef::Vertex(vid)) => {
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                                    .await
-                            }
-                            Some(uni_common::value::EntityRef::Edge(eid)) => {
-                                prop_manager.get_edge_prop(eid, prop_name, ctx).await
-                            }
-                            None => Ok(Value::Null),
-                        };
-                    }
-
-                    // If base_val is just a VID, fetch from property manager
-                    if let Ok(vid) = Self::vid_from_value(&base_val) {
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                            .await;
-                    }
-
-                    if base_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Check if base_val is a temporal value and prop_name is a temporal accessor
-                    {
-                        use crate::query::datetime::{
-                            eval_duration_accessor, eval_temporal_accessor, is_duration_accessor,
-                            is_duration_string, is_temporal_accessor, is_temporal_string,
-                        };
-
-                        // Handle Value::Temporal directly (no string parsing needed)
-                        if let Value::Temporal(tv) = &base_val {
-                            if matches!(tv, uni_common::TemporalValue::Duration { .. }) {
-                                if is_duration_accessor(prop_name) {
-                                    // Convert to string for the existing accessor logic
-                                    return eval_duration_accessor(
-                                        &base_val.to_string(),
-                                        prop_name,
-                                    );
-                                }
-                            } else if is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(&base_val.to_string(), prop_name);
-                            }
-                        }
-
-                        // Handle Value::String temporal (backward compat)
-                        if let Value::String(s) = &base_val {
-                            if is_temporal_string(s) && is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(s, prop_name);
-                            }
-                            if is_duration_string(s) && is_duration_accessor(prop_name) {
-                                return eval_duration_accessor(s, prop_name);
-                            }
-                        }
-                    }
-
-                    Err(anyhow!(
-                        "Cannot access property '{}' on {:?}",
-                        prop_name,
-                        base_val
-                    ))
-                }
-                Expr::ArrayIndex {
-                    array: arr_expr,
-                    index: idx_expr,
-                } => {
-                    let arr_val = this
-                        .evaluate_expr(arr_expr, row, prop_manager, params, ctx)
-                        .await?;
-                    let idx_val = this
-                        .evaluate_expr(idx_expr, row, prop_manager, params, ctx)
-                        .await?;
-
-                    if let Value::List(arr) = &arr_val {
-                        // Handle signed indices (allow negative)
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 {
-                                // Negative index: -1 = last element, -2 = second to last, etc.
-                                let positive_idx = arr.len() as i64 + i;
-                                if positive_idx < 0 {
-                                    return Ok(Value::Null); // Out of bounds
-                                }
-                                positive_idx as usize
-                            } else {
-                                i as usize
-                            };
-                            if idx < arr.len() {
-                                return Ok(arr[idx].clone());
-                            }
-                            return Ok(Value::Null);
-                        } else if idx_val.is_null() {
-                            return Ok(Value::Null);
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // A declared `VECTOR` reads back as `Value::Vector`; it
-                    // indexes like the list of floats it was written as.
-                    if let Value::Vector(vec) = &arr_val {
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 { vec.len() as i64 + i } else { i };
-                            return Ok(usize::try_from(idx)
-                                .ok()
-                                .and_then(|i| vec.get(i))
-                                .map_or(Value::Null, |f| Value::Float(f64::from(*f))));
-                        } else if idx_val.is_null() {
-                            return Ok(Value::Null);
-                        }
-                        return Err(anyhow::anyhow!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            idx_val
-                        ));
-                    }
-                    if let Value::Map(map) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            return Ok(map.get(key).cloned().unwrap_or(Value::Null));
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentValue - Map index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Node: n['name'] returns property
-                    if let Value::Node(node) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            // Check in-memory properties first
-                            if let Some(val) = node.properties.get(key) {
-                                return Ok(val.clone());
-                            }
-                            // Fallback to property manager
-                            return prop_manager
-                                .get_vertex_prop_with_ctx(node.vid, key, ctx)
-                                .await;
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Node index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Edge: e['property'] returns property
-                    if let Value::Edge(edge) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            // Check in-memory properties first
-                            if let Some(val) = edge.properties.get(key) {
-                                return Ok(val.clone());
-                            }
-                            // Fallback to property manager
-                            return prop_manager.get_edge_prop(edge.eid, key, ctx).await;
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Edge index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on VID (integer): n['name'] where n is a VID
-                    if let Ok(vid) = Self::vid_from_value(&arr_val)
-                        && let Some(key) = idx_val.as_str()
-                    {
-                        return prop_manager.get_vertex_prop_with_ctx(vid, key, ctx).await;
-                    }
-                    if arr_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    Err(anyhow!(
-                        "TypeError: InvalidArgumentType - cannot index into {:?}",
-                        arr_val
-                    ))
-                }
-                Expr::ArraySlice { array, start, end } => {
-                    let mut arr_val = this
-                        .evaluate_expr(array, row, prop_manager, params, ctx)
-                        .await?;
-                    // A `VECTOR` slices like its list of floats, into a list.
-                    if let Value::Vector(vec) = &arr_val {
-                        arr_val =
-                            Value::List(vec.iter().map(|f| Value::Float(f64::from(*f))).collect());
-                    }
-
-                    if let Value::List(arr) = &arr_val {
-                        let len = arr.len();
-
-                        // Evaluate start index (default to 0), null → null result
-                        let start_idx = if let Some(s) = start {
-                            let v = this
-                                .evaluate_expr(s, row, prop_manager, params, ctx)
-                                .await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(0);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            0
-                        };
-
-                        // Evaluate end index (default to length), null → null result
-                        let end_idx = if let Some(e) = end {
-                            let v = this
-                                .evaluate_expr(e, row, prop_manager, params, ctx)
-                                .await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(len as i64);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            len
-                        };
-
-                        // Return sliced array
-                        if start_idx >= end_idx {
-                            return Ok(Value::List(vec![]));
-                        }
-                        let end_idx = end_idx.min(len);
-                        return Ok(Value::List(arr[start_idx..end_idx].to_vec()));
-                    }
-
-                    if arr_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    Err(anyhow!("Cannot slice {:?}", arr_val))
-                }
-                Expr::Literal(lit) => Ok(lit.to_value()),
-                Expr::List(items) => {
-                    let mut vals = Vec::new();
-                    for item in items {
-                        vals.push(
-                            this.evaluate_expr(item, row, prop_manager, params, ctx)
-                                .await?,
-                        );
-                    }
-                    Ok(Value::List(vals))
-                }
-                Expr::Map(items) => {
-                    let mut map = HashMap::new();
-                    for (key, value_expr) in items {
-                        let val = this
-                            .evaluate_expr(value_expr, row, prop_manager, params, ctx)
-                            .await?;
-                        map.insert(key.clone(), val);
-                    }
-                    Ok(Value::Map(map))
-                }
-                Expr::Exists { query, .. } => {
-                    // Plan and execute subquery; failures return false (pattern doesn't match)
-                    let planner = this.subquery_planner();
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-
-                    match planner.plan_with_scope(*query.clone(), vars_in_scope) {
-                        Ok(plan) => {
-                            let mut sub_params = params.clone();
-                            sub_params.extend(row.clone());
-
-                            match this.execute(plan, prop_manager, &sub_params).await {
-                                Ok(results) => Ok(Value::Bool(!results.is_empty())),
-                                Err(e) => {
-                                    log::debug!("EXISTS subquery execution failed: {}", e);
-                                    Ok(Value::Bool(false))
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("EXISTS subquery planning failed: {}", e);
-                            Ok(Value::Bool(false))
-                        }
-                    }
-                }
-                Expr::CountSubquery(query) => {
-                    // Similar to Exists but returns count
-                    let planner = this.subquery_planner();
-
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-
-                    match planner.plan_with_scope(*query.clone(), vars_in_scope) {
-                        Ok(plan) => {
-                            let mut sub_params = params.clone();
-                            sub_params.extend(row.clone());
-
-                            match this.execute(plan, prop_manager, &sub_params).await {
-                                Ok(results) => Ok(Value::from(results.len() as i64)),
-                                Err(e) => Err(crate::typed_error::anyhow_with(
-                                    format!("Subquery execution failed: {}", e),
-                                    e,
-                                )),
-                            }
-                        }
-                        Err(e) => Err(crate::typed_error::anyhow_with(
-                            format!("Subquery planning failed: {}", e),
-                            e,
-                        )),
-                    }
-                }
-                Expr::Quantifier {
-                    quantifier,
-                    variable,
-                    list,
-                    predicate,
-                } => {
-                    // Quantifier expression evaluation (ALL/ANY/SINGLE/NONE)
-                    //
-                    // This is the primary execution path for quantifiers because DataFusion
-                    // does not support lambda functions yet. Queries with quantifiers attempt
-                    // DataFusion translation first, fail (see df_expr.rs:289), then fall back
-                    // to this fallback executor path.
-                    //
-                    // This is intentional design - we get correct semantics with row-by-row
-                    // evaluation until DataFusion adds lambda support.
-                    //
-                    // See: https://github.com/apache/datafusion/issues/14205
-
-                    // Evaluate the list expression
-                    let list_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match list_val {
-                        Value::List(arr) => arr,
-                        _ => return Err(anyhow!("Quantifier expects a list, got: {:?}", list_val)),
-                    };
-
-                    // Evaluate predicate for each item
-                    let mut satisfied_count = 0;
-                    for item in &items {
-                        // Create new row with bound variable
-                        let mut item_row = row.clone();
-                        item_row.insert(variable.clone(), item.clone());
-
-                        // Evaluate predicate with bound variable
-                        let pred_result = this
-                            .evaluate_expr(predicate, &item_row, prop_manager, params, ctx)
-                            .await?;
-
-                        // Check if predicate is satisfied
-                        if let Value::Bool(true) = pred_result {
-                            satisfied_count += 1;
-                        }
-                    }
-
-                    // Return based on quantifier type
-                    let result = match quantifier {
-                        Quantifier::All => satisfied_count == items.len(),
-                        Quantifier::Any => satisfied_count > 0,
-                        Quantifier::Single => satisfied_count == 1,
-                        Quantifier::None => satisfied_count == 0,
-                    };
-
-                    Ok(Value::Bool(result))
-                }
-                Expr::ListComprehension {
-                    variable,
-                    list,
-                    where_clause,
-                    map_expr,
-                } => {
-                    // List comprehension evaluation: [x IN list WHERE pred | expr]
-                    //
-                    // Similar to quantifiers, this requires lambda-like evaluation
-                    // which DataFusion doesn't support yet. This is the primary execution path.
-
-                    // Evaluate the list expression
-                    let list_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match list_val {
-                        Value::List(arr) => arr,
-                        _ => {
-                            return Err(anyhow!(
-                                "List comprehension expects a list, got: {:?}",
-                                list_val
-                            ));
-                        }
-                    };
-
-                    // Collect mapped values
-                    let mut results = Vec::new();
-                    for item in &items {
-                        // Create new row with bound variable
-                        let mut item_row = row.clone();
-                        item_row.insert(variable.clone(), item.clone());
-
-                        // Apply WHERE filter if present
-                        if let Some(predicate) = where_clause {
-                            let pred_result = this
-                                .evaluate_expr(predicate, &item_row, prop_manager, params, ctx)
-                                .await?;
-
-                            // Skip items that don't match the filter
-                            if !matches!(pred_result, Value::Bool(true)) {
-                                continue;
-                            }
-                        }
-
-                        // Apply map expression
-                        let mapped_val = this
-                            .evaluate_expr(map_expr, &item_row, prop_manager, params, ctx)
-                            .await?;
-                        results.push(mapped_val);
-                    }
-
-                    Ok(Value::List(results))
-                }
-                Expr::BinaryOp { left, op, right } => {
-                    // Short-circuit evaluation for AND/OR
-                    match op {
-                        BinaryOp::And => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            // Short-circuit: if left is false, don't evaluate right
-                            if let Some(false) = l_val.as_bool() {
-                                return Ok(Value::Bool(false));
-                            }
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                        BinaryOp::Or => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            // Short-circuit: if left is true, don't evaluate right
-                            if let Some(true) = l_val.as_bool() {
-                                return Ok(Value::Bool(true));
-                            }
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                        BinaryOp::Regex => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            // `=~` under this query's backtrack limit, deadline
-                            // and cancellation.
-                            let deadline = ctx.and_then(|c| c.deadline);
-                            let token = ctx.and_then(|c| c.cancellation_token.clone());
-                            let interrupt: uni_query_functions::expr_eval::RegexInterrupt =
-                                Arc::new(move || {
-                                    crate::query::df_graph::common::check_deadline(
-                                        token.as_ref(),
-                                        deadline,
-                                    )
-                                    .err()
-                                    .map(|e| e.to_string())
-                                });
-                            let runtime =
-                                Arc::new(uni_query_functions::expr_eval::RegexRuntime::new(
-                                    this.config.regex_backtrack_limit,
-                                    Some(interrupt),
-                                ));
-                            uni_query_functions::expr_eval::REGEX_RUNTIME
-                                .sync_scope(runtime, || eval_binary_op(&l_val, op, &r_val))
-                        }
-                        _ => {
-                            // For all other operators, evaluate both sides
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                    }
-                }
-                Expr::In { expr, list } => {
-                    let l_val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    let r_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-                    eval_in_op(&l_val, &r_val)
-                }
-                Expr::UnaryOp { op, expr } => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    match op {
-                        UnaryOp::Not => {
-                            // Three-valued logic: NOT null = null
-                            match val.as_bool() {
-                                Some(b) => Ok(Value::Bool(!b)),
-                                None if val.is_null() => Ok(Value::Null),
-                                None => Err(anyhow!(
-                                    "InvalidArgumentType: NOT requires a boolean argument"
-                                )),
-                            }
-                        }
-                        UnaryOp::Neg => {
-                            // `-null` is null, like every other arithmetic
-                            // operator on a null operand.
-                            if val.is_null() {
-                                Ok(Value::Null)
-                            } else if let Some(i) = val.as_i64() {
-                                i.checked_neg().map(Value::Int).ok_or_else(|| {
-                                    anyhow!("ArithmeticError: integer overflow negating {i}")
-                                })
-                            } else if let Some(f) = val.as_f64() {
-                                Ok(Value::Float(-f))
-                            } else {
-                                Err(anyhow!("Cannot negate non-numeric value: {:?}", val))
-                            }
-                        }
-                    }
-                }
-                Expr::IsNull(expr) => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    Ok(Value::Bool(val.is_null()))
-                }
-                Expr::IsNotNull(expr) => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    Ok(Value::Bool(!val.is_null()))
-                }
-                Expr::IsUnique(_) => {
-                    // IS UNIQUE is only valid in constraint definitions, not in query expressions
-                    Err(anyhow!(
-                        "IS UNIQUE can only be used in constraint definitions"
-                    ))
-                }
-                Expr::Case {
-                    expr,
-                    when_then,
-                    else_expr,
-                } => {
-                    if let Some(base_expr) = expr {
-                        let base_val = this
-                            .evaluate_expr(base_expr, row, prop_manager, params, ctx)
-                            .await?;
-                        for (w, t) in when_then {
-                            let w_val = this
-                                .evaluate_expr(w, row, prop_manager, params, ctx)
-                                .await?;
-                            if base_val == w_val {
-                                return this.evaluate_expr(t, row, prop_manager, params, ctx).await;
-                            }
-                        }
-                    } else {
-                        for (w, t) in when_then {
-                            let w_val = this
-                                .evaluate_expr(w, row, prop_manager, params, ctx)
-                                .await?;
-                            if w_val.as_bool() == Some(true) {
-                                return this.evaluate_expr(t, row, prop_manager, params, ctx).await;
-                            }
-                        }
-                    }
-                    if let Some(e) = else_expr {
-                        return this.evaluate_expr(e, row, prop_manager, params, ctx).await;
-                    }
-                    Ok(Value::Null)
-                }
-                Expr::Wildcard => Ok(Value::Null),
-                Expr::FunctionCall { name, args, .. } => {
-                    // `id`, `elementId`, `labels` and `properties` are
-                    // `eval_scalar_function`'s, through the generic path below,
-                    // so every row evaluator answers them alike. `type()`
-                    // stays here: an edge carried by its type id is named
-                    // through the schema.
-                    // Special case: type() returns the relationship type name
-                    if name.eq_ignore_ascii_case("TYPE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("type() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        // Through the accessor. Reading `_type` out of a map
-                        // by hand meant a native `Value::Edge` — every edge the
-                        // write path now binds — fell straight through to
-                        // `Null`, silently.
-                        match val.edge_type_ref() {
-                            Some(uni_common::value::EdgeTypeRef::Name(name)) => {
-                                return Ok(Value::String(name));
-                            }
-                            Some(uni_common::value::EdgeTypeRef::Id(type_id)) => {
-                                if let Some(name) = this
-                                    .storage
-                                    .schema_manager()
-                                    .edge_type_name_by_id_unified(type_id)
-                                {
-                                    return Ok(Value::String(name));
-                                }
-                            }
-                            None => {}
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: startNode() returns the start node of a relationship
-                    if name.eq_ignore_ascii_case("STARTNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("startNode() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        // A nested `_startNode` is a whole node the plan
-                        // already resolved; prefer it over re-deriving one.
-                        if let Value::Map(map) = &val
-                            && let Some(start_node) = map.get("_startNode")
-                        {
-                            return Ok(start_node.clone());
-                        }
-                        if let Some((Some(src), _)) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(row, src));
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: endNode() returns the end node of a relationship
-                    if name.eq_ignore_ascii_case("ENDNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("endNode() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        if let Value::Map(map) = &val
-                            && let Some(end_node) = map.get("_endNode")
-                        {
-                            return Ok(end_node.clone());
-                        }
-                        if let Some((_, Some(dst))) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(row, dst));
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: hasLabel() checks if a node has a specific label
-                    // Used for WHERE n:Label predicates
-                    if name.eq_ignore_ascii_case("HASLABEL") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("hasLabel() requires exactly 2 arguments"));
-                        }
-                        let node_val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let label_val = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?;
-
-                        let label_to_check = label_val.as_str().ok_or_else(|| {
-                            anyhow!("Second argument to hasLabel must be a string")
-                        })?;
-
-                        // Both arms this replaced matched `Value::Map` and read
-                        // `_labels` by hand — the first even claimed to "handle
-                        // proper Value::Node", which it did not: a natively
-                        // encoded node fell to the catch-all and answered
-                        // `false`.
-                        let has_label = node_val
-                            .entity_labels()
-                            .is_some_and(|labels| labels.iter().any(|l| l == label_to_check));
-                        return Ok(Value::Bool(has_label));
-                    }
-
-                    // Quantifier functions (ANY/ALL/NONE/SINGLE) as function calls are not supported.
-                    // These should be parsed as Expr::Quantifier instead.
-                    if matches!(
-                        name.to_uppercase().as_str(),
-                        "ANY" | "ALL" | "NONE" | "SINGLE"
-                    ) {
-                        return Err(anyhow!(
-                            "{}() with list comprehensions is not yet supported. Use MATCH with WHERE instead.",
-                            name.to_lowercase()
-                        ));
-                    }
-
-                    // Special case: COALESCE needs short-circuit evaluation
-                    if name.eq_ignore_ascii_case("COALESCE") {
-                        for arg in args {
-                            let val = this
-                                .evaluate_expr(arg, row, prop_manager, params, ctx)
-                                .await?;
-                            if !val.is_null() {
-                                return Ok(val);
-                            }
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: vector_similarity has dedicated implementation
-                    if name.eq_ignore_ascii_case("vector_similarity") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("vector_similarity takes 2 arguments"));
-                        }
-                        let v1 = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let v2 = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?;
-                        return eval_vector_similarity(&v1, &v2);
-                    }
-
-                    // Special case: uni.validAt handles node fetching
-                    if name.eq_ignore_ascii_case("uni.temporal.validAt")
-                        || name.eq_ignore_ascii_case("uni.validAt")
-                        || name.eq_ignore_ascii_case("validAt")
-                    {
-                        if args.len() != 4 {
-                            return Err(anyhow!("validAt requires 4 arguments"));
-                        }
-                        let node_val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let start_prop = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?
-                            .as_str()
-                            .ok_or(anyhow!("start_prop must be string"))?
-                            .to_string();
-                        let end_prop = this
-                            .evaluate_expr(&args[2], row, prop_manager, params, ctx)
-                            .await?
-                            .as_str()
-                            .ok_or(anyhow!("end_prop must be string"))?
-                            .to_string();
-                        let time_val = this
-                            .evaluate_expr(&args[3], row, prop_manager, params, ctx)
-                            .await?;
-
-                        let query_time = value_to_datetime_utc(&time_val).ok_or_else(|| {
-                            anyhow!("time argument must be a datetime value or string")
-                        })?;
-
-                        // Fetch temporal property values - supports both vertices and edges
-                        let valid_from_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
-                                Some(
-                                    prop_manager
-                                        .get_vertex_prop_with_ctx(vid, &start_prop, ctx)
-                                        .await?,
-                                )
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                Some(prop_manager.get_edge_prop(eid, &start_prop, ctx).await?)
-                            } else if let Value::Map(map) = &node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
-                                map.get(&start_prop).cloned()
-                            } else {
-                                return Ok(Value::Bool(false));
-                            };
-
-                        let valid_from = match valid_from_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => dt,
-                                None if v.is_null() => return Ok(Value::Bool(false)),
-                                None => {
-                                    return Err(anyhow!(
-                                        "Property {} must be a datetime value or string",
-                                        start_prop
-                                    ));
-                                }
-                            },
-                            None => return Ok(Value::Bool(false)),
-                        };
-
-                        let valid_to_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
-                                Some(
-                                    prop_manager
-                                        .get_vertex_prop_with_ctx(vid, &end_prop, ctx)
-                                        .await?,
-                                )
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                Some(prop_manager.get_edge_prop(eid, &end_prop, ctx).await?)
-                            } else if let Value::Map(map) = &node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
-                                map.get(&end_prop).cloned()
-                            } else {
-                                return Ok(Value::Bool(false));
-                            };
-
-                        let valid_to = match valid_to_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => Some(dt),
-                                None if v.is_null() => None,
-                                None => {
-                                    return Err(anyhow!(
-                                        "Property {} must be a datetime value or null",
-                                        end_prop
-                                    ));
-                                }
-                            },
-                            None => None,
-                        };
-
-                        let is_valid = valid_from <= query_time
-                            && valid_to.map(|vt| query_time < vt).unwrap_or(true);
-                        return Ok(Value::Bool(is_valid));
-                    }
-
-                    // For all other functions, evaluate arguments then call helper
-                    let mut evaluated_args = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let mut val = this
-                            .evaluate_expr(arg, row, prop_manager, params, ctx)
-                            .await?;
-
-                        // Eagerly hydrate edge/vertex maps if pushdown hydration didn't load properties.
-                        // Functions like validAt() need access to properties like valid_from/valid_to.
-                        if let Value::Map(ref mut map) = val {
-                            hydrate_entity_if_needed(map, prop_manager, ctx).await?;
-                        }
-
-                        evaluated_args.push(val);
-                    }
-                    // A plugin scalar resolves here as it does on the
-                    // DataFusion path: the session registry in scope, then
-                    // the instance registry.
-                    let instance = self
-                        .procedure_registry
-                        .as_ref()
-                        .and_then(|pr| pr.plugin_registry());
-                    let plugin_fallback = |fname: &str, fargs: &[Value]| {
-                        crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), fname)
-                            .map(|entry| {
-                                crate::query::df_udfs_plugin::invoke_plugin_scalar_row(
-                                    &entry, fname, fargs,
-                                )
-                            })
-                    };
-                    uni_query_functions::expr_eval::eval_scalar_function_with(
-                        name,
-                        &evaluated_args,
-                        self.custom_function_registry.as_deref(),
-                        &plugin_fallback,
-                    )
-                }
-                Expr::Reduce {
-                    accumulator,
-                    init,
-                    variable,
-                    list,
-                    expr,
-                } => {
-                    let mut acc = self
-                        .evaluate_expr(init, row, prop_manager, params, ctx)
-                        .await?;
-                    let list_val = self
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    if let Value::List(items) = list_val {
-                        for item in items {
-                            // Create a temporary scope/row with accumulator and variable
-                            // For simplicity in fallback executor, we can construct a new row map
-                            // merging current row + new variables.
-                            let mut scope = row.clone();
-                            scope.insert(accumulator.clone(), acc.clone());
-                            scope.insert(variable.clone(), item);
-
-                            acc = self
-                                .evaluate_expr(expr, &scope, prop_manager, params, ctx)
-                                .await?;
-                        }
-                    } else {
-                        return Err(anyhow!("REDUCE list argument must evaluate to a list"));
-                    }
-                    Ok(acc)
-                }
-                Expr::ValidAt { .. } => {
-                    // VALID_AT should have been transformed to a function call in the planner
-                    Err(anyhow!(
-                        "VALID_AT expression should have been transformed to function call in planner"
-                    ))
-                }
-
-                Expr::LabelCheck { expr, labels } => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    // Both encodings, through the accessors. This matched on
-                    // `Value::Map` alone, so `WHERE n:Person` against a natively
-                    // encoded node fell to the catch-all and answered `false` —
-                    // a predicate that silently excludes every row.
-                    if matches!(val, Value::Null) {
-                        return Ok(Value::Null);
-                    }
-                    if let Some(node_labels) = val.entity_labels() {
-                        let has_all = labels
-                            .iter()
-                            .all(|want| node_labels.iter().any(|have| have == want));
-                        return Ok(Value::Bool(has_all));
-                    }
-                    if let Some(edge_type) = val.edge_type_ref() {
-                        // An edge has exactly one type, so more than one label
-                        // can never all match.
-                        if labels.len() != 1 {
-                            return Ok(Value::Bool(false));
-                        }
-                        let name = match edge_type {
-                            uni_common::value::EdgeTypeRef::Name(n) => Some(n),
-                            uni_common::value::EdgeTypeRef::Id(id) => this
-                                .storage
-                                .schema_manager()
-                                .edge_type_name_by_id_unified(id),
-                        };
-                        return Ok(Value::Bool(name.as_deref() == Some(labels[0].as_str())));
-                    }
-                    Ok(Value::Bool(false))
-                }
-
-                Expr::MapProjection { base, items } => {
-                    let base_value = this
-                        .evaluate_expr(base, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Extract properties from the base object
-                    let properties = match &base_value {
-                        Value::Map(map) => map,
-                        _ => {
-                            return Err(anyhow!(
-                                "Map projection requires object, got {:?}",
-                                base_value
-                            ));
-                        }
-                    };
-
-                    let mut result_map = HashMap::new();
-
-                    for item in items {
-                        match item {
-                            MapProjectionItem::Property(prop) => {
-                                if let Some(value) = properties.get(prop.as_str()) {
-                                    result_map.insert(prop.clone(), value.clone());
-                                }
-                            }
-                            MapProjectionItem::AllProperties => {
-                                // Include all properties except the engine's reserved fields
-                                for (key, value) in properties.iter() {
-                                    if !uni_common::core::schema::is_reserved_property_name(key) {
-                                        result_map.insert(key.clone(), value.clone());
-                                    }
-                                }
-                            }
-                            MapProjectionItem::LiteralEntry(key, expr) => {
-                                let value = this
-                                    .evaluate_expr(expr, row, prop_manager, params, ctx)
-                                    .await?;
-                                result_map.insert(key.clone(), value);
-                            }
-                            MapProjectionItem::Variable(var_name) => {
-                                // Variable selector: include the value of the variable in the result
-                                // e.g., person{.name, friend} includes the value of 'friend' variable
-                                if let Some(value) = row.get(var_name.as_str()) {
-                                    result_map.insert(var_name.clone(), value.clone());
-                                }
-                            }
-                        }
-                    }
-
-                    Ok(Value::Map(result_map))
-                }
-            }
-        })
-    }
-
     pub(crate) fn execute_subplan<'a>(
         &'a self,
         plan: LogicalPlan,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> BoxFuture<'a, Result<Vec<HashMap<String, Value>>>> {
         Box::pin(async move {
@@ -3251,8 +1956,11 @@ impl Executor {
                     self.execute_project(matches, &projections, prop_manager, params, ctx)
                         .await
                 }
-                // A planning hint only; the rows are the input's.
-                LogicalPlan::MultiplicityInsensitive { input } => {
+                // A planning hint only; the rows are the input's. So are those of
+                // `DropColumns`, which this path, with a row per map, gains
+                // nothing from.
+                LogicalPlan::MultiplicityInsensitive { input }
+                | LogicalPlan::DropColumns { input, .. } => {
                     self.execute_subplan(*input, prop_manager, params, ctx)
                         .await
                 }
@@ -3415,7 +2123,7 @@ impl Executor {
         scope: &mut HashMap<String, Value>,
         writer: &uni_store::runtime::writer::Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
@@ -3498,7 +2206,7 @@ impl Executor {
         scope: &mut HashMap<String, Value>,
         writer: &uni_store::runtime::writer::Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
@@ -3796,7 +2504,7 @@ impl Executor {
         group_by: &[Expr],
         aggregates: &[Expr],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before aggregation
@@ -3860,7 +2568,7 @@ impl Executor {
         mut rows: Vec<HashMap<String, Value>>,
         window_exprs: &[Expr],
         _prop_manager: &PropertyManager,
-        _params: &HashMap<String, Value>,
+        _params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before window computation
@@ -4231,7 +2939,7 @@ impl Executor {
         group_by: &[Expr],
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<Value>> {
         let mut key_vals = Vec::new();
@@ -4251,7 +2959,7 @@ impl Executor {
         aggregates: &[Expr],
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<()> {
         for (i, agg_expr) in aggregates.iter().enumerate() {
@@ -4284,7 +2992,7 @@ impl Executor {
         initial: LogicalPlan,
         recursive: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use std::collections::HashSet;
@@ -4401,7 +3109,7 @@ impl Executor {
         rows: Vec<HashMap<String, Value>>,
         order_by: &[uni_cypher::ast::SortItem],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before potentially expensive sort
@@ -4595,7 +3303,7 @@ impl Executor {
         input_rows: Vec<HashMap<String, Value>>,
         projections: &[(Expr, Option<String>)],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut results = Vec::new();
@@ -4620,7 +3328,7 @@ impl Executor {
         expr: &Expr,
         variable: &str,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut results = Vec::new();
@@ -4645,7 +3353,7 @@ impl Executor {
         input_rows: Vec<HashMap<String, Value>>,
         subquery: &LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // No input rows, no output rows: the subquery runs once per input row.
@@ -4819,7 +3527,7 @@ impl Executor {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let left_rows = self
@@ -4847,7 +3555,7 @@ impl Executor {
         right: Box<LogicalPlan>,
         all: bool,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut left_rows = self

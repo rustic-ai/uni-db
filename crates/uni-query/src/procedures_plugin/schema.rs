@@ -111,7 +111,7 @@ async fn label_node_count(host: &QueryProcedureHost, label: &str) -> anyhow::Res
         label.replace('`', "``")
     );
     let rows = host
-        .execute_inner_query(&cypher, &HashMap::new(), ProcedureMode::Read)
+        .execute_inner_query(&cypher, &uni_common::Params::new(), ProcedureMode::Read)
         .await?;
     match rows.first().and_then(|r| r.get("c")) {
         Some(Value::Int(c)) => Ok(*c),

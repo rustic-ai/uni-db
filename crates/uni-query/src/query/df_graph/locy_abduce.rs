@@ -701,7 +701,8 @@ async fn validate_modification(
         })?;
 
     // Execute the mutation
-    ctx.execute_mutation(mutation_query, HashMap::new()).await?;
+    ctx.execute_mutation(mutation_query, uni_common::Params::new())
+        .await?;
     stats.mutations_executed += 1;
 
     // Re-evaluate strata, reusing those the modification cannot affect.

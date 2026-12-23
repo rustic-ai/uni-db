@@ -2,7 +2,6 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use anyhow::Result;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::{DataType, SchemaManager};
@@ -51,7 +50,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(q)?;
         let plan = planner.plan(query)?;
         executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
     }
 
@@ -64,7 +63,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(ddl)?;
         let plan = planner.plan(query)?;
         executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
     }
 
@@ -80,7 +79,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);
@@ -96,7 +95,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);
@@ -112,7 +111,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);

@@ -279,12 +279,38 @@ impl ProcedurePlugin for ListDeclaredProcedure {
     }
 }
 
+/// The registry a procedure of this module is registered in.
+///
+/// Weak, because the registry owns the procedure: an `Arc` back to it made a
+/// cycle, and every database opened and shut down left its whole plugin
+/// registry in memory (#371).
+#[derive(Debug, Clone)]
+pub(crate) struct HomeRegistry(std::sync::Weak<PluginRegistry>);
+
+impl HomeRegistry {
+    fn new(registry: &Arc<PluginRegistry>) -> Self {
+        Self(Arc::downgrade(registry))
+    }
+
+    /// For a procedure that only records declarations and never installs one.
+    fn none() -> Self {
+        Self(std::sync::Weak::new())
+    }
+
+    /// The registry, unless its database is gone.
+    fn get(&self) -> Result<Arc<PluginRegistry>, FnError> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| FnError::new(0xB0A, "the plugin registry was dropped with its database"))
+    }
+}
+
 /// Implementation of `uni.plugin.dropDeclared`.
 #[derive(Debug)]
 pub struct DropDeclaredProcedure {
     store: Arc<DeclaredPluginStore>,
     persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
+    registry: HomeRegistry,
 }
 
 impl DropDeclaredProcedure {
@@ -298,7 +324,7 @@ impl DropDeclaredProcedure {
         Self {
             store,
             persistence,
-            registry,
+            registry: HomeRegistry::new(&registry),
         }
     }
 }
@@ -329,7 +355,7 @@ impl ProcedurePlugin for DropDeclaredProcedure {
             // the registry.
             let pid = PluginId::new(declared_plugin_id(&qname));
             if let Ok(qn) = QName::parse(&qname) {
-                self.registry.remove_named_unique(&pid, &qn);
+                self.registry.get()?.remove_named_unique(&pid, &qn);
             }
             self.persistence
                 .delete(&qname)
@@ -348,7 +374,7 @@ impl ProcedurePlugin for DropDeclaredProcedure {
 pub struct DeclareFunctionProcedure {
     store: Arc<DeclaredPluginStore>,
     persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
+    registry: HomeRegistry,
 }
 
 impl DeclareFunctionProcedure {
@@ -362,7 +388,7 @@ impl DeclareFunctionProcedure {
         Self {
             store,
             persistence,
-            registry,
+            registry: HomeRegistry::new(&registry),
         }
     }
 }
@@ -420,11 +446,11 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
         if is_redeclare {
             let pid = uni_plugin::PluginId::new(declared_plugin_id(&qname));
             if let Ok(qn) = QName::parse(&qname) {
-                self.registry.remove_named_unique(&pid, &qn);
+                self.registry.get()?.remove_named_unique(&pid, &qn);
             }
         }
 
-        match install_function_into_registry(&self.registry, &record) {
+        match install_function_into_registry(&self.registry.get()?, &record) {
             Ok(()) => {}
             Err(CustomError::NativeShadow(_)) => {
                 let mut record = record.clone();
@@ -680,7 +706,7 @@ impl Plugin for SyntheticScalarPlugin {
 pub struct DeclareAggregateProcedure {
     store: Arc<DeclaredPluginStore>,
     persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
+    registry: HomeRegistry,
 }
 
 impl DeclareAggregateProcedure {
@@ -694,7 +720,7 @@ impl DeclareAggregateProcedure {
         Self {
             store,
             persistence,
-            registry,
+            registry: HomeRegistry::new(&registry),
         }
     }
 }
@@ -749,7 +775,7 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
             .declare(record.clone())
             .map_err(custom_to_fn_err)?;
 
-        match crate::aggregate::install_aggregate_into_registry(&self.registry, &record) {
+        match crate::aggregate::install_aggregate_into_registry(&self.registry.get()?, &record) {
             Ok(()) => {}
             Err(CustomError::NativeShadow(_)) => {
                 let mut record = record.clone();
@@ -793,7 +819,7 @@ macro_rules! declare_kind_procedure {
         pub struct $name {
             store: Arc<DeclaredPluginStore>,
             persistence: Arc<dyn Persistence>,
-            registry: Arc<uni_plugin::PluginRegistry>,
+            registry: HomeRegistry,
             synthesizer: Option<Arc<dyn crate::ProcedureBodySynthesizer>>,
             /// WS-A trigger synthesizer, used only by the
             /// `declareTrigger` variant of this macro.
@@ -807,7 +833,7 @@ macro_rules! declare_kind_procedure {
                 Self {
                     store,
                     persistence,
-                    registry: Arc::new(uni_plugin::PluginRegistry::new()),
+                    registry: HomeRegistry::none(),
                     synthesizer: None,
                     trigger_synthesizer: None,
                 }
@@ -826,7 +852,7 @@ macro_rules! declare_kind_procedure {
                 Self {
                     store,
                     persistence,
-                    registry,
+                    registry: HomeRegistry::new(&registry),
                     synthesizer: Some(synthesizer),
                     trigger_synthesizer: None,
                 }
@@ -845,7 +871,7 @@ macro_rules! declare_kind_procedure {
                 Self {
                     store,
                     persistence,
-                    registry,
+                    registry: HomeRegistry::new(&registry),
                     synthesizer: None,
                     trigger_synthesizer: Some(trigger_synthesizer),
                 }
@@ -947,11 +973,12 @@ macro_rules! declare_kind_procedure {
                     // would fail on restart replay.
                     match self.trigger_synthesizer.as_ref() {
                         Some(synth) => {
+                            let registry = self.registry.get()?;
                             // Checked before anything is installed: a
                             // predicate that does not compile against the
                             // database's plugins is refused here, not at the
                             // next commit or event.
-                            if let Err(reason) = synth.check(&record, &self.registry) {
+                            if let Err(reason) = synth.check(&record, &registry) {
                                 let _ = self.store.drop_declared(&qname);
                                 return Err(FnError::new(
                                     0xB31,
@@ -959,7 +986,7 @@ macro_rules! declare_kind_procedure {
                                 ));
                             }
                             match crate::procedures::install_synthesized_trigger(
-                                &self.registry,
+                                &registry,
                                 &record,
                                 synth.as_ref(),
                             ) {
@@ -1016,8 +1043,9 @@ macro_rules! declare_kind_procedure {
                     // so subsequent `CALL <qname>(...)` invocations
                     // dispatch through it.
                     if let Some(synth) = self.synthesizer.as_ref() {
+                        let registry = self.registry.get()?;
                         if let Err(e) = crate::procedures::install_synthesized_procedure(
-                            &self.registry,
+                            &registry,
                             &record,
                             synth.as_ref(),
                         ) {

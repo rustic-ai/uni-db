@@ -138,7 +138,7 @@ async fn test_cypher_aggregation() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -150,7 +150,7 @@ async fn test_cypher_aggregation() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -168,7 +168,7 @@ async fn test_cypher_aggregation() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].get("SUM(n.amount)"), Some(&Value::Float(60.0)));

@@ -333,7 +333,7 @@ impl Executor {
         format: &str,
         options: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<usize> {
         check_format(format, "TO")?;
         let target = self.resolve_copy_target(identifier);
@@ -377,7 +377,7 @@ impl Executor {
         &self,
         target: &CopyTarget,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<Vec<ExportRow>> {
         let name = quote_identifier(target.name());
         let (cypher, id_keys): (String, &[&str]) = match target {

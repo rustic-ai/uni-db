@@ -153,7 +153,7 @@ async fn test_pushdown_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -219,7 +219,7 @@ async fn test_or_pushdown_execution() -> anyhow::Result<()> {
     let plan = planner.plan(query)?;
 
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);
@@ -282,7 +282,7 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -296,7 +296,7 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -431,7 +431,7 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
     }
 
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -553,7 +553,7 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Execute and verify results
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     // Only active people: Alice and Charlie
@@ -647,7 +647,7 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Execute and verify results
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     // Bob (35) and Charlie (45) have age > 30

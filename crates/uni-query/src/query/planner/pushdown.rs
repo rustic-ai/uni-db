@@ -170,6 +170,7 @@ fn role(plan: &LogicalPlan, var: &str, reader: Reader<'_>, crosses_operators: bo
         | LogicalPlan::FusedIndexScan { .. }
         | LogicalPlan::FusedIndexScanWrapped { .. }
         | LogicalPlan::MultiplicityInsensitive { .. }
+        | LogicalPlan::DropColumns { .. }
         | LogicalPlan::ExtIdLookup { .. }
         | LogicalPlan::VectorKnn { .. }
         | LogicalPlan::ProcedureCall { .. }
@@ -527,22 +528,6 @@ fn call_input<'p>(
 /// It stays when it reads no variable, or reads some that cannot be listed (a
 /// subquery), or when evaluating it for fewer rows could change its answer.
 fn movable_variables(conjunct: &Expr) -> Option<HashSet<String>> {
-    /// Whether every function called is a built-in that is a function of its
-    /// arguments. A dotted name is a plugin's or a temporal one, which may
-    /// not be.
-    fn repeatable(expr: &Expr) -> bool {
-        if let Expr::FunctionCall { name, .. } = expr
-            && (name.contains('.')
-                || ["rand", "random", "randomuuid", "timestamp"]
-                    .iter()
-                    .any(|f| name.eq_ignore_ascii_case(f)))
-        {
-            return false;
-        }
-        let mut all = true;
-        expr.for_each_child(&mut |child| all = all && repeatable(child));
-        all
-    }
     crate::query::df_graph::expr_compiler::free_variables(conjunct)
-        .filter(|reads| !reads.is_empty() && repeatable(conjunct))
+        .filter(|reads| !reads.is_empty() && is_repeatable(conjunct))
 }

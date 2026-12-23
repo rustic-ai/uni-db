@@ -213,15 +213,13 @@ async fn execute_foreach_inner(
     // entity it binds that an earlier body wrote -- through any variable, a
     // body `MERGE`'s included -- is read back into it (see `WriteMark`).
     let mark = WriteMark::take(writer, mutation_ctx.tx_l0_override.as_ref());
-    for row in &rows {
-        let mut row = row.clone();
+    for mut row in rows {
         mark.refresh_rows(std::slice::from_mut(&mut row), 1, writer, pm, ctx)
             .await
             .map_err(|e| df_err("refreshing written entities", e))?;
-        let row = &row;
         // Evaluate the list expression
         let list_val = exec
-            .evaluate_expr(&list_expr, row, pm, params, ctx)
+            .evaluate_expr(&list_expr, &row, pm, params, ctx)
             .await
             .map_err(|e| df_err("list evaluation failed", e))?;
 
@@ -245,7 +243,7 @@ async fn execute_foreach_inner(
         // because all three iterations read the row's original `seen = 0`.
         // openCypher requires a later iteration to observe an earlier one's
         // writes. Reachable only since #176 gave the clause a front end.
-        let mut scope = row.clone();
+        let mut scope = row;
         for (i, item) in items.into_iter().enumerate() {
             scope.insert(variable.clone(), item);
             // An iteration sees the writes of the iterations before it. Those

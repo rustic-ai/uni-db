@@ -104,7 +104,7 @@ async fn test_cypher_filtering() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -119,7 +119,7 @@ async fn test_cypher_filtering() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);
@@ -136,7 +136,7 @@ async fn test_cypher_filtering() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);

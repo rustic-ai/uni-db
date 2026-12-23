@@ -6,6 +6,7 @@
 //! Ported from `uni-locy/src/orchestrator/eval.rs`. Used by SLG, QUERY, EXPLAIN,
 //! ASSUME, ABDUCE, and DERIVE in the native command dispatch path.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use arrow_array::RecordBatch;
@@ -53,8 +54,22 @@ pub fn eval_locy_expr(
 ///
 /// [`LocyError`] when the condition fails to evaluate or is not boolean.
 pub fn eval_condition(expr: &Expr, bindings: &FactRow, context: &str) -> Result<bool, LocyError> {
-    match eval_expr(expr, bindings)? {
-        Value::Bool(b) => Ok(b),
+    let bindings = Bindings {
+        returned: None,
+        row: bindings,
+        params: None,
+    };
+    eval_bound_condition(expr, bindings, context)
+}
+
+/// [`eval_condition`] over a row and parameters.
+pub(super) fn eval_bound_condition(
+    expr: &Expr,
+    bindings: Bindings<'_>,
+    context: &str,
+) -> Result<bool, LocyError> {
+    match &*eval_bound(expr, bindings)? {
+        Value::Bool(b) => Ok(*b),
         Value::Null => Ok(false),
         other => Err(LocyError::TypeError {
             message: format!("{context} must be a boolean, got {other:?}"),
@@ -62,15 +77,90 @@ pub fn eval_condition(expr: &Expr, bindings: &FactRow, context: &str) -> Result<
     }
 }
 
+/// What the names in an expression mean: the columns of a row and the query's
+/// parameters, a column first.
+///
+/// The parameters used to be copied into every row, and a `$list` with them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bindings<'a> {
+    /// Columns that hide those of `row`: a `RETURN`'s, for its `ORDER BY`.
+    pub returned: Option<&'a FactRow>,
+    pub row: &'a FactRow,
+    pub params: Option<&'a uni_common::Params>,
+}
+
+impl<'a> Bindings<'a> {
+    /// The columns of `row` and `params`.
+    pub(super) fn with_params(row: &'a FactRow, params: &'a uni_common::Params) -> Self {
+        Self {
+            returned: None,
+            row,
+            params: Some(params),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a Value> {
+        self.returned
+            .and_then(|row| row.get(name))
+            .or_else(|| self.row.get(name))
+            .or_else(|| self.params?.get(name))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &'a Value> + use<'a> {
+        let params = self.params.into_iter().flat_map(|params| params.iter());
+        self.returned
+            .into_iter()
+            .flat_map(|row| row.values())
+            .chain(self.row.values())
+            .chain(params.map(|(_, value)| value))
+    }
+}
+
 /// Evaluate a Cypher expression given variable bindings.
 pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
+    let bindings = Bindings {
+        returned: None,
+        row: bindings,
+        params: None,
+    };
+    eval_bound(expr, bindings).map(Cow::into_owned)
+}
+
+/// [`eval_expr`] over a row and parameters, borrowing a value that exists.
+pub(super) fn eval_bound<'a>(
+    expr: &'a Expr,
+    bindings: Bindings<'a>,
+) -> Result<Cow<'a, Value>, LocyError> {
     match expr {
-        Expr::Literal(lit) => Ok(literal_to_value(lit)),
-        Expr::Variable(name) => Ok(bindings.get(name).cloned().unwrap_or(Value::Null)),
+        Expr::Variable(name) => Ok(bindings
+            .get(name)
+            .map_or(Cow::Owned(Value::Null), Cow::Borrowed)),
+        Expr::Parameter(name) => bindings.get(name).map(Cow::Borrowed).ok_or_else(|| {
+            let missing = uni_common::UniError::ParameterMissing {
+                names: vec![name.clone()],
+            };
+            LocyError::executor(missing.to_string(), missing)
+        }),
         Expr::Property(expr, property) => {
-            let base = eval_expr(expr, bindings)?;
-            Ok(get_property(&base, property))
+            let base = eval_bound(expr, bindings)?;
+            let own = match base {
+                Cow::Borrowed(value) => own_property(value, property).map(Cow::Borrowed),
+                Cow::Owned(_) => None,
+            };
+            Ok(own.unwrap_or_else(|| Cow::Owned(get_property(&base, property))))
         }
+        _ => eval_new(expr, bindings).map(Cow::Owned),
+    }
+}
+
+/// Evaluates an expression whose value does not exist yet.
+fn eval_new(expr: &Expr, bindings: Bindings<'_>) -> Result<Value, LocyError> {
+    let eval_expr = |expr| eval_bound(expr, bindings);
+    match expr {
+        Expr::Variable(_) | Expr::Parameter(_) | Expr::Property(..) => {
+            unreachable!("`eval_bound` answers these")
+        }
+        Expr::Literal(lit) => Ok(literal_to_value(lit)),
         Expr::BinaryOp { left, op, right } => {
             // A non-boolean literal operand of a logical operator is the type
             // error Cypher's planner raises at compile time, whatever the
@@ -85,8 +175,8 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
                     message: format!("{op} requires boolean arguments, got {operand:?}"),
                 });
             }
-            let l = eval_expr(left, bindings)?;
-            let r = eval_expr(right, bindings)?;
+            let l = eval_expr(left)?;
+            let r = eval_expr(right)?;
             eval_binary_op(&l, op, &r)
         }
         Expr::UnaryOp { op, expr } => {
@@ -95,42 +185,37 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
                     message: format!("NOT requires a boolean argument, got {expr:?}"),
                 });
             }
-            let v = eval_expr(expr, bindings)?;
+            let v = eval_expr(expr)?;
             eval_unary_op(op, &v)
         }
         Expr::FunctionCall { name, args, .. } => {
-            let evaluated_args: Result<Vec<Value>, _> =
-                args.iter().map(|a| eval_expr(a, bindings)).collect();
-            let evaluated_args = evaluated_args?;
+            let evaluated_args = args.iter().map(eval_expr).collect::<Result<Vec<_>, _>>()?;
+            let evaluated_args: Vec<&Value> = evaluated_args.iter().map(|arg| &**arg).collect();
             let upper = name.to_uppercase();
             if upper == "STARTNODE" || upper == "ENDNODE" {
                 return endpoint_node(&upper, &evaluated_args, bindings);
             }
             eval_function(name, &evaluated_args)
         }
-        Expr::Parameter(name) => bindings.get(name).cloned().ok_or_else(|| {
-            let missing = uni_common::UniError::ParameterMissing {
-                names: vec![name.clone()],
-            };
-            LocyError::executor(missing.to_string(), missing)
-        }),
         Expr::IsNull(inner) => {
-            let v = eval_expr(inner, bindings)?;
+            let v = eval_expr(inner)?;
             Ok(Value::Bool(v.is_null()))
         }
         Expr::IsNotNull(inner) => {
-            let v = eval_expr(inner, bindings)?;
+            let v = eval_expr(inner)?;
             Ok(Value::Bool(!v.is_null()))
         }
         Expr::List(items) => {
-            let vals: Result<Vec<Value>, _> =
-                items.iter().map(|i| eval_expr(i, bindings)).collect();
+            let vals: Result<Vec<Value>, _> = items
+                .iter()
+                .map(|i| eval_expr(i).map(Cow::into_owned))
+                .collect();
             Ok(Value::List(vals?))
         }
         Expr::Map(entries) => {
             let mut map = HashMap::new();
             for (k, v) in entries {
-                map.insert(k.clone(), eval_expr(v, bindings)?);
+                map.insert(k.clone(), eval_expr(v)?.into_owned());
             }
             Ok(Value::Map(map))
         }
@@ -145,11 +230,11 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
             // branch, or Null when absent. Equality reuses `eval_binary_op` so
             // null/type semantics match the rest of the engine.
             let operand_val = match operand {
-                Some(o) => Some(eval_expr(o, bindings)?),
+                Some(o) => Some(eval_expr(o)?),
                 None => None,
             };
             for (when, then) in when_then {
-                let when_val = eval_expr(when, bindings)?;
+                let when_val = eval_expr(when)?;
                 let matched = match &operand_val {
                     Some(o) => eval_binary_op(o, &BinaryOp::Eq, &when_val)?
                         .as_bool()
@@ -157,17 +242,17 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
                     None => when_val.as_bool().unwrap_or(false),
                 };
                 if matched {
-                    return eval_expr(then, bindings);
+                    return eval_expr(then).map(Cow::into_owned);
                 }
             }
             match else_expr {
-                Some(e) => eval_expr(e, bindings),
+                Some(e) => eval_expr(e).map(Cow::into_owned),
                 None => Ok(Value::Null),
             }
         }
         Expr::In { expr, list } => {
-            let needle = eval_expr(expr, bindings)?;
-            let haystack = eval_expr(list, bindings)?;
+            let needle = eval_expr(expr)?;
+            let haystack = eval_expr(list)?;
             // `IN` is three-valued: null when nothing matched but a comparison
             // was unknown. The hand-rolled `any(values_equal)` this replaced
             // could only answer true or false, so `NOT (x IN ['a', null])`
@@ -178,12 +263,12 @@ pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
             // comparison, NaN handling, recursive list/map descent and the
             // raw-id fallback (an entity tested against a list of bare vids),
             // none of which `values_equal` does.
-            match haystack {
+            match &*haystack {
                 // `x IN null` is null, not an error. The list expression is
                 // allowed to evaluate to null — a missing property, an unset
                 // parameter — and Cypher propagates rather than failing.
                 Value::Null => Ok(Value::Null),
-                haystack => uni_query_functions::expr_eval::eval_in_op(&needle, &haystack)
+                haystack => uni_query_functions::expr_eval::eval_in_op(&needle, haystack)
                     .map_err(|e| LocyError::evaluation(e.to_string(), e)),
             }
         }
@@ -197,11 +282,21 @@ pub(crate) fn literal_to_value(lit: &CypherLiteral) -> Value {
     lit.to_value()
 }
 
-fn get_property(value: &Value, property: &str) -> Value {
+/// The property as `value` carries it.
+fn own_property<'v>(value: &'v Value, property: &str) -> Option<&'v Value> {
     match value {
-        Value::Node(n) => n.properties.get(property).cloned().unwrap_or(Value::Null),
-        Value::Edge(e) => e.properties.get(property).cloned().unwrap_or(Value::Null),
-        Value::Map(m) => m.get(property).cloned().unwrap_or(Value::Null),
+        Value::Node(n) => n.properties.get(property),
+        Value::Edge(e) => e.properties.get(property),
+        Value::Map(m) => m.get(property),
+        _ => None,
+    }
+}
+
+fn get_property(value: &Value, property: &str) -> Value {
+    if let Some(own) = own_property(value, property) {
+        return own.clone();
+    }
+    match value {
         // Temporal component accessors (`d.days`, `dt.year`, …) so that the
         // in-memory evaluator matches Cypher. Without this, a Duration produced
         // by `duration.inDays(...)` in a YIELD value column had `.days` resolve
@@ -289,7 +384,7 @@ fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, L
 /// `startNode(e)` / `endNode(e)`: the endpoint as the row binds it, or a node
 /// carrying only its identity when the row binds no such node, as the Cypher
 /// executor answers.
-fn endpoint_node(name: &str, args: &[Value], bindings: &FactRow) -> Result<Value, LocyError> {
+fn endpoint_node(name: &str, args: &[&Value], bindings: Bindings<'_>) -> Result<Value, LocyError> {
     let [edge] = args else {
         return Err(LocyError::EvaluationError {
             message: format!("{}() requires exactly 1 argument", name.to_lowercase()),
@@ -314,11 +409,11 @@ fn endpoint_node(name: &str, args: &[Value], bindings: &FactRow) -> Result<Value
         }))
 }
 
-fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
+fn eval_function(name: &str, args: &[&Value]) -> Result<Value, LocyError> {
     let upper = name.to_uppercase();
     match upper.as_str() {
         "TOINTEGER" | "TOINT" => {
-            let v = args.first().unwrap_or(&Value::Null);
+            let v = args.first().copied().unwrap_or(&Value::Null);
             match v {
                 Value::Int(i) => Ok(Value::Int(*i)),
                 Value::Float(f) => Ok(Value::Int(*f as i64)),
@@ -334,7 +429,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             }
         }
         "TOFLOAT" => {
-            let v = args.first().unwrap_or(&Value::Null);
+            let v = args.first().copied().unwrap_or(&Value::Null);
             match v {
                 Value::Float(f) => Ok(Value::Float(*f)),
                 Value::Int(i) => Ok(Value::Float(*i as f64)),
@@ -347,7 +442,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             }
         }
         "TOSTRING" => {
-            let v = args.first().unwrap_or(&Value::Null);
+            let v = args.first().copied().unwrap_or(&Value::Null);
             match v {
                 Value::String(s) => Ok(Value::String(s.clone())),
                 Value::Int(i) => Ok(Value::String(i.to_string())),
@@ -360,7 +455,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             }
         }
         "ABS" => {
-            let v = args.first().unwrap_or(&Value::Null);
+            let v = args.first().copied().unwrap_or(&Value::Null);
             match v {
                 Value::Int(i) => Ok(Value::Int(i.abs())),
                 Value::Float(f) => Ok(Value::Float(f.abs())),
@@ -370,7 +465,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
         "COALESCE" => {
             for a in args {
                 if !a.is_null() {
-                    return Ok(a.clone());
+                    return Ok((*a).clone());
                 }
             }
             Ok(Value::Null)
@@ -387,7 +482,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
                         message: format!("vector_similarity takes 2 arguments, got {}", args.len()),
                     });
                 }
-                crate::query::similar_to::eval_similar_to_pure(&args[0], &args[1])
+                crate::query::similar_to::eval_similar_to_pure(args[0], args[1])
             } else {
                 crate::query::similar_to::eval_similar_to_pure_args(args)
             };
@@ -407,7 +502,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
             // automatically available in Locy, plugin scalars included (the
             // registries in scope, session first). Both sides use
             // uni_common::Value, so no type conversion is needed.
-            let plugin_fallback = |fname: &str, fargs: &[Value]| {
+            let plugin_fallback = |fname: &str, fargs: &[&Value]| {
                 crate::query::df_udfs_plugin::find_plugin_scalar(None, fname).map(|entry| {
                     crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, fname, fargs)
                 })
@@ -428,7 +523,7 @@ fn eval_function(name: &str, args: &[Value]) -> Result<Value, LocyError> {
 /// then the instance one (both task-locals, set by
 /// [`crate::PluginContext::scope`]). This is what makes the otherwise-dead
 /// `LocyPredicate` trait reachable from Locy.
-fn try_dispatch_locy_predicate(name: &str, args: &[Value]) -> Option<Result<Value, LocyError>> {
+fn try_dispatch_locy_predicate(name: &str, args: &[&Value]) -> Option<Result<Value, LocyError>> {
     let entry = crate::resolve_plugin_in_scope(None, |registry| {
         uni_plugin::QName::candidate_splits(name).find_map(|cand| registry.locy_predicate(&cand))
     })?;
@@ -441,12 +536,14 @@ fn try_dispatch_locy_predicate(name: &str, args: &[Value]) -> Option<Result<Valu
 fn invoke_locy_predicate(
     entry: &uni_plugin::registry::LocyPredicateEntry,
     name: &str,
-    args: &[Value],
+    args: &[&Value],
 ) -> Result<Value, LocyError> {
     use arrow_array::Array;
 
-    let columnar: Vec<datafusion::logical_expr::ColumnarValue> =
-        args.iter().map(value_to_single_row_columnar).collect();
+    let columnar: Vec<datafusion::logical_expr::ColumnarValue> = args
+        .iter()
+        .map(|arg| value_to_single_row_columnar(arg))
+        .collect();
     // Arguments cross the plugin boundary under `uni_plugin::convert`, as on
     // the columnar path (`PluginPredicateUdf`).
     let columnar = uni_plugin::convert::convert_args(
@@ -989,21 +1086,21 @@ mod predicate_dispatch_tests {
     fn invoke_bridges_value_to_bool() {
         let e = entry();
         assert_eq!(
-            invoke_locy_predicate(&e, "is_positive", &[Value::Float(2.0)]).unwrap(),
+            invoke_locy_predicate(&e, "is_positive", &[&Value::Float(2.0)]).unwrap(),
             Value::Bool(true)
         );
         assert_eq!(
-            invoke_locy_predicate(&e, "is_positive", &[Value::Float(-1.0)]).unwrap(),
+            invoke_locy_predicate(&e, "is_positive", &[&Value::Float(-1.0)]).unwrap(),
             Value::Bool(false)
         );
         // An integer converts to the declared `Float64` (the plugin-boundary
         // contract); it used to arrive as an `Int64Array` the predicate
         // rejected. A string never converts and is a typed error.
         assert_eq!(
-            invoke_locy_predicate(&e, "is_positive", &[Value::Int(5)]).unwrap(),
+            invoke_locy_predicate(&e, "is_positive", &[&Value::Int(5)]).unwrap(),
             Value::Bool(true)
         );
-        let err = invoke_locy_predicate(&e, "is_positive", &[Value::String("5".into())])
+        let err = invoke_locy_predicate(&e, "is_positive", &[&Value::String("5".into())])
             .expect_err("a string is not a Float64");
         assert!(err.to_string().contains("InvalidArgumentType"), "{err}");
     }
@@ -1012,7 +1109,7 @@ mod predicate_dispatch_tests {
     fn dispatch_returns_none_without_session_registry() {
         // Outside a session scope there is no registry, so dispatch declines and
         // the caller falls back to the scalar path.
-        assert!(try_dispatch_locy_predicate("anything.at_all", &[Value::Int(1)]).is_none());
+        assert!(try_dispatch_locy_predicate("anything.at_all", &[&Value::Int(1)]).is_none());
     }
 }
 

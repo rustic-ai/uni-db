@@ -257,6 +257,22 @@ pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
     BatchFootprint::new().add(batch)
 }
 
+/// Bytes of repeated input columns after which an operator closes a batch.
+///
+/// A batch is otherwise closed at the session's batch size, 8192 rows. A column
+/// of 256 KiB values that something above reads made that one 2 GiB batch. Small
+/// rows never reach this first.
+pub(crate) const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes `array` refers to, not those of the buffers it is a slice of.
+///
+/// 0 for a layout Arrow cannot measure: such a column does not close a batch.
+pub(crate) fn slice_bytes(array: &arrow_array::ArrayRef) -> usize {
+    arrow_array::Array::to_data(array)
+        .get_slice_memory_size()
+        .unwrap_or(0)
+}
+
 /// Register a memory-pool consumer for one operator instance (#261).
 ///
 /// The name reaches the user verbatim in a `ResourcesExhausted` message, and
@@ -499,6 +515,53 @@ pub fn used_edge_id_arrays<'a>(
     Ok(used)
 }
 
+/// `rows` without the columns `unread` covers.
+///
+/// An operator that copies its input's columns into several rows drops them
+/// itself, before the copy; above any other operator this is a projection. When
+/// nothing is left, one constant column stays to count the rows by: operators
+/// that build batches column by column have no other way to.
+pub(crate) fn drop_columns(
+    rows: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    unread: &crate::query::planner::UnreadColumns,
+) -> anyhow::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    use super::{apply::GraphApplyExec, unwind::GraphUnwindExec};
+    use datafusion::physical_expr::expressions::{Column, lit};
+    use datafusion::physical_plan::PhysicalExpr;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let schema = rows.schema();
+    let mut kept: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !unread.covers(field.name()))
+        .map(|(index, field)| {
+            let column = Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
+            (column, field.name().clone())
+        })
+        .collect();
+    if kept.len() == schema.fields().len() {
+        return Ok(rows);
+    }
+    crate::query::planner::count_unread_column_drop();
+    if let Some(unwind) = rows.downcast_ref::<GraphUnwindExec>()
+        && let Some(narrowed) = unwind.without_columns(unread)
+    {
+        return Ok(Arc::new(narrowed));
+    }
+    if let Some(apply) = rows.downcast_ref::<GraphApplyExec>()
+        && let Some(narrowed) = apply.without_columns(unread)
+    {
+        return Ok(Arc::new(narrowed));
+    }
+    if kept.is_empty() {
+        let first = unread.variables().next().unwrap_or_default();
+        kept.push((lit(true), format!("__row_of_{first}")));
+    }
+    Ok(Arc::new(ProjectionExec::try_new(kept, rows)?))
+}
+
 /// The outer columns that expressions hidden from `children()` read, as
 /// `Column`s against `outer`.
 ///
@@ -518,11 +581,15 @@ pub fn outer_column_refs(
     inner_names: &[&str],
 ) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::expressions::{Column, Literal};
 
     let mut indices = std::collections::BTreeSet::new();
+    let mut opaque = false;
     for expr in hidden {
         let _ = expr.apply(|e| {
+            // `EXISTS`, a pattern predicate and a subquery comprehension read
+            // the batch by name and have no children to say what.
+            opaque |= e.children().is_empty() && !e.is::<Column>() && !e.is::<Literal>();
             if let Some(col) = e.downcast_ref::<Column>()
                 && col.index() < outer.fields().len()
                 && outer.field(col.index()).name() == col.name()
@@ -533,11 +600,61 @@ pub fn outer_column_refs(
             Ok(TreeNodeRecursion::Continue)
         });
     }
+    if opaque {
+        indices.extend(
+            (0..outer.fields().len())
+                .filter(|&index| !inner_names.contains(&outer.field(index).name().as_str())),
+        );
+    }
     indices
         .into_iter()
         .map(|idx| {
             Arc::new(Column::new(outer.field(idx).name(), idx))
                 as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+        })
+        .collect()
+}
+
+/// The columns of `batch` with row `indices[i]` at position `i`, for the rows a
+/// list's elements or a pattern's matches are evaluated against.
+///
+/// Only the columns `outer_refs` names (see [`outer_column_refs`]) are copied.
+/// Copying all of them made `[x IN xs | x]` cost every other column of the row
+/// once per element (#373). The rest keep their place with NULLs, or with empty
+/// values where NULL is not allowed.
+pub(crate) fn repeat_outer_columns(
+    batch: &arrow_array::RecordBatch,
+    indices: &arrow_array::UInt32Array,
+    outer_refs: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
+) -> datafusion::error::Result<Vec<arrow_array::ArrayRef>> {
+    use datafusion::physical_expr::expressions::Column;
+
+    // By name: a projection above may have renumbered the references, and
+    // `batch` is back in the compiled layout.
+    let read: std::collections::HashSet<&str> = outer_refs
+        .iter()
+        .filter_map(|expr| expr.downcast_ref::<Column>())
+        .map(Column::name)
+        .collect();
+    let rows = arrow_array::Array::len(indices);
+    batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            let data_type = field.data_type();
+            // As cheap to copy as to blank out.
+            if !read.contains(field.name().as_str()) && !data_type.is_primitive() {
+                if field.is_nullable() {
+                    return Ok(arrow_array::new_null_array(data_type, rows));
+                }
+                if let Ok(empty) = datafusion::scalar::ScalarValue::new_default(data_type) {
+                    return empty.to_array_of_size(rows);
+                }
+            }
+            arrow::compute::take(column, indices, None)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Take failed: {e}"), e))
         })
         .collect()
 }
@@ -1668,7 +1785,7 @@ pub(crate) async fn collect_input_partitions(
 )]
 pub async fn execute_subplan(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1703,7 +1820,7 @@ pub async fn execute_subplan(
 )]
 pub async fn execute_subplan_with_outer_row(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_row: RecordBatch,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1753,7 +1870,7 @@ pub async fn execute_subplan_with_outer_row(
 )]
 pub async fn execute_locy_clause_body(
     body: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
     storage: &Arc<StorageManager>,
@@ -1796,7 +1913,7 @@ pub async fn execute_locy_clause_body(
 )]
 pub async fn execute_subplan_collecting(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1832,7 +1949,7 @@ pub async fn execute_subplan_collecting(
 /// references in nested pattern-predicate EXISTS.
 pub async fn execute_subplan_with_outer_vars(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1875,7 +1992,7 @@ pub async fn execute_subplan_with_outer_vars(
 )]
 pub async fn execute_subplan_with_properties(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1907,7 +2024,7 @@ pub async fn execute_subplan_with_properties(
 )]
 async fn execute_subplan_planned_with(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -2460,7 +2577,7 @@ pub(crate) fn is_simple_evaluable(expr: &Expr) -> bool {
 /// [`is_simple_evaluable`] says which expressions need no `outer_values`.
 pub(crate) fn evaluate_simple_expr(
     expr: &Expr,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     functions: &uni_query_functions::expr_eval::ScalarFallback<'_>,
 ) -> DFResult<Value> {
@@ -2530,7 +2647,7 @@ pub(crate) fn evaluate_simple_expr(
             let result = if uni_query_functions::expr_eval::is_scalar_function(name) {
                 uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
             } else {
-                functions(name, &values).unwrap_or_else(|| {
+                functions(name, &values.iter().collect::<Vec<_>>()).unwrap_or_else(|| {
                     Err(anyhow::Error::new(crate::query::df_expr::unknown_function(
                         name,
                     )))

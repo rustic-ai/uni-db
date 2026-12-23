@@ -218,7 +218,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                 } => {
                     // Materialise the projection by running the two
                     // inner queries against the outer L0 snapshot.
-                    let inner_params = std::collections::HashMap::new();
+                    let inner_params = uni_common::Params::new();
                     let node_rows = host
                         .execute_inner_query(
                             &node_query,
@@ -952,7 +952,7 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                     weight_column,
                     include_reverse,
                 } => {
-                    let params = std::collections::HashMap::new();
+                    let params = uni_common::Params::new();
                     let node_rows = host
                         .execute_inner_query(
                             &node_query,

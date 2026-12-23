@@ -82,12 +82,8 @@ pub(crate) fn into_parse_error(e: impl std::fmt::Display) -> UniError {
 /// Checked from the statement text rather than at first evaluation, which
 /// would name only the first parameter it happened to reach, and none at all
 /// for one in a branch no row evaluated.
-pub(crate) fn check_parameters(names: &[String], params: &HashMap<String, ApiValue>) -> Result<()> {
-    let missing: Vec<String> = names
-        .iter()
-        .filter(|n| !params.contains_key(n.as_str()))
-        .cloned()
-        .collect();
+pub(crate) fn check_parameters(names: &[String], is_bound: impl Fn(&str) -> bool) -> Result<()> {
+    let missing: Vec<String> = names.iter().filter(|n| !is_bound(n)).cloned().collect();
     if missing.is_empty() {
         Ok(())
     } else {
@@ -694,7 +690,7 @@ impl QueryOverrides {
 async fn run_profile(
     executor: &uni_query::Executor,
     plan: LogicalPlan,
-    params: &HashMap<String, ApiValue>,
+    params: &uni_common::Params,
     cypher: &str,
     cancel: &CancelScope,
     config: &UniConfig,
@@ -826,7 +822,10 @@ impl crate::api::UniInner {
     /// A procedure host built from components derives its inner queries'
     /// executors from it (`QueryProcedureHost::with_parent_executor`).
     pub(crate) fn background_executor(&self) -> Arc<uni_query::Executor> {
-        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(HashMap::new()), false));
+        let env = Arc::new(self.planner_env(
+            uni_query::ParamBinding::bound(uni_common::Params::new()),
+            false,
+        ));
         Arc::new(self.statement_executor(self.config.clone(), &env))
     }
 
@@ -859,10 +858,10 @@ impl crate::api::UniInner {
         &self,
         ast: &uni_cypher::ast::Query,
         names: &[String],
-        params: &HashMap<String, ApiValue>,
+        params: &uni_common::Params,
         cypher: &str,
     ) -> Result<()> {
-        let Err(missing) = check_parameters(names, params) else {
+        let Err(missing) = check_parameters(names, |name| params.contains_key(name)) else {
             return Ok(());
         };
         let (ast, _) = split_time_travel(ast.clone());
@@ -881,7 +880,7 @@ impl crate::api::UniInner {
     pub(crate) fn parse_checking_parameters(
         &self,
         cypher: &str,
-        params: &HashMap<String, ApiValue>,
+        params: &uni_common::Params,
     ) -> Result<uni_cypher::ast::Query> {
         let (ast, names) = uni_cypher::parse_with_parameters(cypher).map_err(into_parse_error)?;
         self.check_statement_parameters(&ast, &names, params, cypher)?;
@@ -907,7 +906,7 @@ impl crate::api::UniInner {
     pub(crate) async fn explain_internal(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
         on_statement_stack(
@@ -921,7 +920,7 @@ impl crate::api::UniInner {
     async fn explain_internal_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
         let ast = uni_cypher::parse(cypher).map_err(into_parse_error)?;
@@ -953,7 +952,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_cypher::ast::Query,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
         let env = Arc::new(self.planner_env(
@@ -1010,7 +1009,7 @@ impl crate::api::UniInner {
     pub(crate) async fn profile_internal(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         cancel: CancelScope,
         overrides: QueryOverrides,
         replacement_scans: bool,
@@ -1026,7 +1025,7 @@ impl crate::api::UniInner {
     async fn profile_internal_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         cancel: CancelScope,
         overrides: QueryOverrides,
         replacement_scans: bool,
@@ -1058,7 +1057,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_cypher::ast::Query,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         cancel: CancelScope,
         overrides: QueryOverrides,
         replacement_scans: bool,
@@ -1106,7 +1105,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_cursor_internal_with_config(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1128,7 +1127,7 @@ impl crate::api::UniInner {
     async fn execute_cursor_internal_with_config_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1159,7 +1158,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_cypher::ast::Query,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1197,7 +1196,7 @@ impl crate::api::UniInner {
         &self,
         executor: uni_query::Executor,
         logical_plan: LogicalPlan,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         cypher: &str,
         config: &UniConfig,
         cancel: CancelScope,
@@ -1389,7 +1388,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_internal(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
     ) -> Result<QueryResult> {
         self.execute_internal_with_config(
             cypher,
@@ -1416,7 +1415,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_internal_with_tx_l0(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1446,7 +1445,7 @@ impl crate::api::UniInner {
     async fn execute_internal_with_tx_l0_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1475,7 +1474,7 @@ impl crate::api::UniInner {
 
         let (logical_plan_raw, parse_time, plan_time, plan_cache_hit) =
             if let Some((plan, parameters)) = cached_plan {
-                check_parameters(&parameters, &params)?;
+                check_parameters(&parameters, |name| params.contains_key(name))?;
                 (
                     plan,
                     std::time::Duration::ZERO,
@@ -1637,7 +1636,7 @@ impl crate::api::UniInner {
     pub(crate) async fn profile_internal_with_tx_l0(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1667,7 +1666,7 @@ impl crate::api::UniInner {
     async fn profile_internal_with_tx_l0_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1742,7 +1741,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_cursor_internal_with_tx_l0(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1772,7 +1771,7 @@ impl crate::api::UniInner {
     async fn execute_cursor_internal_with_tx_l0_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
@@ -1809,7 +1808,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_internal_with_config(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1831,7 +1830,7 @@ impl crate::api::UniInner {
     async fn execute_internal_with_config_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1866,7 +1865,7 @@ impl crate::api::UniInner {
     pub(crate) async fn execute_internal_with_config_and_token(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1888,7 +1887,7 @@ impl crate::api::UniInner {
     async fn execute_internal_with_config_and_token_on_stack(
         &self,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -1931,7 +1930,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_query::CypherQuery,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         cancel: CancelScope,
@@ -1950,7 +1949,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_query::CypherQuery,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         cancel: CancelScope,
@@ -2027,7 +2026,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_query::CypherQuery,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -2051,7 +2050,7 @@ impl crate::api::UniInner {
         &self,
         ast: uni_query::CypherQuery,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
         replacement_scans: bool,
@@ -2163,7 +2162,7 @@ impl crate::api::UniInner {
         plan: uni_query::LogicalPlan,
         env: &Arc<uni_query::PlannerEnv>,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
@@ -2180,7 +2179,7 @@ impl crate::api::UniInner {
         plan: uni_query::LogicalPlan,
         env: &Arc<uni_query::PlannerEnv>,
         cypher: &str,
-        params: HashMap<String, ApiValue>,
+        params: uni_common::Params,
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryResult> {

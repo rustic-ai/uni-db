@@ -228,6 +228,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`UniError::recover` and `recover_anyhow` read a typed error from an error's source chain.** They replace the message classifiers (`constraint_from_message`, `parameter_missing_from_message` and the others), which are removed.
 - **New variants break exhaustive matches**: `SchemaChange::AddUniqueConstraint`, `LocyError::Engine`, `NlpExtractError::InvalidOption`. `SimilarToError` option errors are now `SimilarToError::Option`.
 - **`OperatorStats::actual_rows` and `time_ms` are `Option`.**
+- **`uni-query` takes statement parameters as `uni_common::Params`**, not `HashMap<String, Value>`; `Params::from(map)` converts. The `param` and `params` methods of `uni-db` are unchanged. `expr_eval::eval_scalar_function_with` and `ScalarFallback` take `&[&Value]`.
+- **`LogicalPlan` has a `DropColumns` variant.**
 - **`LogicalPlan::Apply` has no `input_filter`**, and `GraphApplyExec::new` does not take one. Put a `Filter` on the input.
 - **`FnError` has a private field.** Build it with `FnError::new` or `FnError::retryable`, and attach the error it reports with `with_cause`.
 - **`SchedulerControl` and `HostCypherExecutor` methods take a `&CallerContext` first**, and `HostCypherExecutor` returns `UniError`. `JobHost::compact_storage` returns an error by default.
@@ -382,6 +384,9 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 ### Other fixes
 
 - OGM: an assignment that validation refuses no longer marks the entity as changed. An unknown field name made every later `commit()` raise.
+- A write that reads one element of a long list or map parameter per row (`UNWIND $rows AS i CREATE (:N {v: $l[i]})`, and the same in `MERGE`, `SET`, `FOREACH` and `CALL {}`) no longer copies the whole parameter for every row. Time was proportional to rows times length. `WITH $l AS l` in front no longer changes that (#370).
+- A value that nothing reads after it is no longer copied into every row an `UNWIND`, `MATCH`, `CALL` or list comprehension makes. One unread 256 KiB value cost about 280 MiB at 1,024 rows. A value that is read after an `UNWIND` or a reading `CALL {}` is still copied per row, but in batches of about 16 MiB (#373).
+- `CALL { RETURN rand() AS r }` runs once per row. Rows with equal values shared one result.
 - A `NOT NULL` auto-embedded column can be bulk-loaded and works with `defer_embeddings`. A row without source text is still refused.
 - Indexes left `ONLINE` or `BUILDING` with nothing built are rebuilt at the next writable open, and a failed build is listed as `FAILED` or `STALE` instead of `ONLINE`.
 - Compaction starts as soon as a flush reaches `max_l1_runs`; frequent flushes used to stall writes for seconds. Compacting a label with a JSON full-text or multi-vector index no longer hangs.

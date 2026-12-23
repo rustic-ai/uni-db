@@ -81,7 +81,7 @@ async fn test_pagerank_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -152,7 +152,7 @@ async fn test_wcc_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -240,7 +240,7 @@ async fn test_shortest_path_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -385,7 +385,7 @@ async fn test_louvain_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 6);
@@ -479,7 +479,7 @@ async fn test_scc_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 4);
@@ -646,7 +646,7 @@ async fn test_label_propagation_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 6);
@@ -724,7 +724,7 @@ async fn test_betweenness_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 5);
@@ -797,7 +797,7 @@ async fn test_node_similarity_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // Should find pair (0, 1) or (1, 0)
@@ -868,7 +868,7 @@ async fn test_closeness_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -948,7 +948,7 @@ async fn test_triangle_count_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     for row in results {
@@ -1023,7 +1023,7 @@ async fn test_kcore_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     let mut cores = HashMap::new();
@@ -1096,7 +1096,7 @@ async fn test_random_walk_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -1165,7 +1165,7 @@ async fn test_apsp_procedure() -> anyhow::Result<()> {
     let plan = planner.plan(query_ast)?;
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // Pairs: (0,1,1), (0,2,2), (1,2,1). Total 3.

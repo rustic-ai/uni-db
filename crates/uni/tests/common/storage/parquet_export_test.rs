@@ -88,9 +88,7 @@ async fn test_parquet_export() -> anyhow::Result<()> {
     let executor = Executor::root(storage.clone());
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
-    let result = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
-        .await;
+    let result = executor.execute(plan, &prop_mgr, &Default::default()).await;
 
     // This should fail currently or just do nothing/CSV if logic is missing
     assert!(result.is_ok(), "Export failed: {:?}", result.err());

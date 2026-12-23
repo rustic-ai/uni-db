@@ -31,7 +31,6 @@
 
 // Rust guideline compliant
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, Int64Array, StringArray, UInt8Array};
@@ -191,7 +190,7 @@ impl TriggerPlugin for SyntheticTriggerPlugin {
         // No rows: nothing to do (the router only calls `fire` with a
         // non-empty filtered batch, but stay defensive).
         for row in 0..row_count {
-            let mut params: HashMap<String, uni_common::Value> = HashMap::new();
+            let mut params = uni_common::Params::new();
             if let Some(c) = vid_col
                 && !c.is_null(row)
             {

@@ -1951,7 +1951,7 @@ pub(crate) async fn columnar_scan_vertex_batch_static(
 pub(crate) fn schemaless_l0_prefilter(
     filter: Option<&uni_cypher::ast::Expr>,
     variable: &str,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> Option<L0PropertyPrefilter> {
     use uni_cypher::ast::{BinaryOp, Expr};
 
@@ -1966,18 +1966,14 @@ pub(crate) fn schemaless_l0_prefilter(
             _ => None,
         }
     }
-    fn constant(e: &Expr, params: &HashMap<String, Value>) -> Option<Value> {
+    fn constant(e: &Expr, params: &uni_common::Params) -> Option<Value> {
         match e {
             Expr::Literal(lit) => Some(lit.to_value()),
             Expr::Parameter(name) => params.get(name).cloned(),
             _ => None,
         }
     }
-    fn leaf(
-        e: &Expr,
-        variable: &str,
-        params: &HashMap<String, Value>,
-    ) -> Option<(String, Vec<Value>)> {
+    fn leaf(e: &Expr, variable: &str, params: &uni_common::Params) -> Option<(String, Vec<Value>)> {
         match e {
             Expr::BinaryOp {
                 left,
@@ -2027,7 +2023,7 @@ pub(crate) fn schemaless_l0_prefilter(
     fn first(
         e: &Expr,
         variable: &str,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Option<(String, Vec<Value>)> {
         match e {
             Expr::BinaryOp {

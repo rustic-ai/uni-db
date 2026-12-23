@@ -582,7 +582,7 @@ impl Executor {
         arg: &Expr,
         description: &str,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<String> {
         let empty_row = HashMap::new();
@@ -599,7 +599,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // Only a classified built-in reaches the arms below; see
@@ -967,7 +967,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // M4: Plugin path — consult the framework PluginRegistry
@@ -1042,7 +1042,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use datafusion::logical_expr::ColumnarValue;
@@ -1183,7 +1183,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use futures::StreamExt;
@@ -1290,7 +1290,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let empty_row = HashMap::new();

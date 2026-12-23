@@ -342,7 +342,7 @@ pub struct CypherPhysicalExprCompiler<'a> {
     /// Storage manager for EXISTS subquery execution.
     storage: Option<Arc<StorageManager>>,
     /// Query parameters for EXISTS subquery execution.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     /// Entity variable names from outer scopes (for nested EXISTS).
     /// A target variable in a pattern predicate that appears here is a
     /// correlated reference requiring per-row evaluation, not a fresh binding.
@@ -358,7 +358,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             uni_schema: None,
             session_ctx: None,
             storage: None,
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             outer_entity_vars: HashSet::new(),
         }
     }
@@ -538,7 +538,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         uni_schema: Arc<UniSchema>,
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         outer_entity_vars: HashSet<String>,
     ) -> Self {
         self.graph_ctx = Some(graph_ctx);
@@ -3473,7 +3473,7 @@ struct ExistsExecExpr {
     session_ctx: Arc<RwLock<SessionContext>>,
     storage: Arc<StorageManager>,
     uni_schema: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     /// Entity variable names from outer scopes, threaded into nested subplans
     /// so the inner expression compiler can detect correlated references.
     outer_entity_vars: HashSet<String>,
@@ -3502,7 +3502,7 @@ impl ExistsExecExpr {
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
         uni_schema: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         outer_entity_vars: HashSet<String>,
     ) -> Self {
         Self {
@@ -3984,7 +3984,7 @@ struct PatternComprehensionSubqueryExpr {
     session_ctx: Arc<RwLock<SessionContext>>,
     storage: Arc<StorageManager>,
     uni_schema: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     outer_entity_vars: HashSet<String>,
 }
 

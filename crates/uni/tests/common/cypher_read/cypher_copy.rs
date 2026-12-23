@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -69,7 +68,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(2));
@@ -81,7 +80,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
                 "MATCH (n:Person) RETURN n.name ORDER BY n.name",
             )?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res.len(), 2);
@@ -108,7 +107,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(1));
@@ -120,7 +119,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
                 "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN a.name, b.name, r.since",
             )?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res.len(), 1);
@@ -135,7 +134,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(2));
@@ -183,7 +182,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(2));
@@ -194,7 +193,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
                 "MATCH (n:Person) WHERE n.name = 'Charlie' RETURN n.age",
             )?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res.len(), 1);
@@ -269,7 +268,7 @@ async fn test_parquet_import() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(2));
@@ -281,7 +280,7 @@ async fn test_parquet_import() -> anyhow::Result<()> {
                 "MATCH (n:Person) WHERE n.name = 'Charlie' RETURN n.age",
             )?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res.len(), 1);
@@ -293,7 +292,7 @@ async fn test_parquet_import() -> anyhow::Result<()> {
                 "MATCH (n:Person) WHERE n.name = 'Dave' RETURN n.age",
             )?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res.len(), 1);

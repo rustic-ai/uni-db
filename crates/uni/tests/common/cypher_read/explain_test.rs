@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::SchemaManager;
@@ -38,7 +37,9 @@ async fn test_explain() -> anyhow::Result<()> {
     let executor = Executor::root(storage.clone());
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
-    let result = executor.execute(plan, &prop_mgr, &HashMap::new()).await?;
+    let result = executor
+        .execute(plan, &prop_mgr, &Default::default())
+        .await?;
 
     assert_eq!(result.len(), 1);
     let plan_str = result[0].get("plan").unwrap().as_str().unwrap();

@@ -300,3 +300,6 @@ pub mod crdt_declared_form_in_l0;
 // Timeouts and TTLs that are no point in time (`Duration::MAX`) mean "no limit".
 pub mod extreme_durations;
 pub mod string_storage_matrix;
+
+// Columns nothing above a row-multiplying operator reads are dropped below it (#373).
+pub mod unread_columns;

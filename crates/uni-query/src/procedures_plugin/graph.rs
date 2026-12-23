@@ -309,7 +309,7 @@ impl ProcedurePlugin for ProjectProcedure {
                     weight_column,
                     include_reverse,
                 } => {
-                    let inner_params = std::collections::HashMap::new();
+                    let inner_params = uni_common::Params::new();
                     let node_rows = host
                         .execute_inner_query(
                             &node_query,

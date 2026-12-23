@@ -2,7 +2,6 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::api::Uni;
-use std::collections::HashMap;
 use std::path::Path;
 use uni_common::core::schema::{
     AnalyzerConfig, ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType,
@@ -1904,7 +1903,10 @@ impl Uni {
 
         // Data labels (covers schemaless labels that aren't in the schema)
         let query = "MATCH (n) RETURN DISTINCT labels(n) AS labels";
-        let result = self.inner.execute_internal(query, HashMap::new()).await?;
+        let result = self
+            .inner
+            .execute_internal(query, uni_common::Params::new())
+            .await?;
         for row in result.rows() {
             all_labels.extend(row.get::<Vec<String>>("labels")?);
         }
@@ -1953,7 +1955,10 @@ impl Uni {
             // subject to neither failure.
             let quoted = quote_cypher_identifier(name);
             let query = format!("MATCH (n:{quoted}) RETURN count(n) AS cnt");
-            let result = self.inner.execute_internal(&query, HashMap::new()).await?;
+            let result = self
+                .inner
+                .execute_internal(&query, uni_common::Params::new())
+                .await?;
             let count = counted(&result)?;
 
             Ok(Some(crate::api::schema::LabelInfo {
@@ -2001,7 +2006,10 @@ impl Uni {
         let count = {
             let quoted = quote_cypher_identifier(name);
             let query = format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS cnt");
-            let result = self.inner.execute_internal(&query, HashMap::new()).await?;
+            let result = self
+                .inner
+                .execute_internal(&query, uni_common::Params::new())
+                .await?;
             counted(&result)?
         };
 

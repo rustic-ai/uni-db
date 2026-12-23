@@ -1478,7 +1478,7 @@ impl Executor {
     pub async fn profile(
         &self,
         plan: crate::query::planner::LogicalPlan,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(Vec<HashMap<String, Value>>, ProfileOutput)> {
         // Generate ExplainOutput first, under the statement's own planning
         // environment: a planner built from the schema alone estimated 100

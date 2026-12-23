@@ -3,7 +3,6 @@
 
 //! Integration tests for DataFusion schemaless operations (ScanAll, TraverseMainByType).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_common::core::schema::{DataType, SchemaManager};
@@ -78,7 +77,7 @@ async fn test_scan_all_df_execution() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -88,7 +87,7 @@ async fn test_scan_all_df_execution() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -113,7 +112,7 @@ async fn test_scan_all_with_filter() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -123,7 +122,7 @@ async fn test_scan_all_with_filter() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -144,7 +143,7 @@ async fn test_scan_all_empty_graph() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -173,7 +172,7 @@ async fn test_traverse_main_by_type_df_execution() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -183,7 +182,7 @@ async fn test_traverse_main_by_type_df_execution() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -210,7 +209,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -219,7 +218,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
     assert_eq!(results.len(), 1, "Alice follows Bob");
@@ -229,7 +228,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
     assert_eq!(results.len(), 1, "Charlie follows Alice");
@@ -251,7 +250,7 @@ async fn test_optional_traverse_main_by_type() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -261,7 +260,7 @@ async fn test_optional_traverse_main_by_type() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -287,7 +286,7 @@ async fn test_schemaless_create_unknown_label() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -298,7 +297,7 @@ async fn test_schemaless_create_unknown_label() {
     let query = uni_cypher::parse(match_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -317,7 +316,7 @@ async fn test_schemaless_aggregation() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -326,7 +325,7 @@ async fn test_schemaless_aggregation() {
     let query = uni_cypher::parse(match_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 

@@ -3593,6 +3593,55 @@ needs it.
 Oracle: `metamorphic::placement` runs generated multi-clause queries as written,
 with every predicate hidden from placement, and against a brute-force evaluator.
 
+**A column nothing reads is dropped where rows are multiplied (#373, #184).**
+`UNWIND $p AS p MATCH (r:Item) RETURN count(r)` copied `p` into every `r` row: 280
+MiB for one unread 256 KiB value and 1,024 rows. `planner/required.rs`
+(`drop_unread_columns`) is the last logical pass, run by
+`HybridPhysicalPlanner::plan`. It walks from the root with the names read above
+each node and wraps the operators that emit several rows per input row
+(`Unwind`, the traversals and shortest paths, `CrossJoin`, `Apply`,
+`SubqueryCall`) in `LogicalPlan::DropColumns`: their input, for what neither they
+nor anything above reads, and an `Unwind`, `Apply` or `SubqueryCall` itself, for
+what it reads last (the list, the arguments). `common::drop_columns` lowers it: a
+projection, except that `GraphUnwindExec` and `GraphApplyExec` leave the columns
+out themselves, before copying. When no column is left, one constant stays to
+count the rows by. Of an entity, unread properties go and the identity stays.
+
+`reads_of_node` lists what each node reads and matches every variant. What is not
+read by name keeps its columns: `DISTINCT`, `UNION` branches and `*` read
+everything; so do `startNode` / `endNode`, which search the row; a relationship
+reads the ids of its end nodes; Locy bodies are left alone; and nothing is
+dropped inside an `OPTIONAL MATCH` clause, whose operators recognize its columns
+by name. A `CALL {}` body with `rand()` is not served from the
+per-row cache, since rows that differed only in a dropped column now look alike.
+List comprehensions, quantifiers, `reduce` and pattern comprehensions copy per
+element only the outer columns their body reads (`common::repeat_outer_columns`).
+
+Before that pass, `planner/renamed_parameters.rs` reads `l` as `$l` after
+`WITH $l AS l`, so the list is never a column (#370). An aggregate's arguments are
+rewritten too, under a projection that restores the aggregates' names, when every
+grouping key is a plain variable.
+
+`set_unread_column_dropping(false)` switches both off for differential tests:
+`metamorphic::placement` runs every generated query both ways,
+`bugs::unread_columns` the constructs above, and `memory::fan_out` bounds peak
+bytes for each operator. What is read above the operator is still copied into
+every row. `UNWIND` and a reading `CALL {}` close an output batch once the copies
+reach `common::CHUNK_BYTES` (16 MiB), so the rows never exist all at once unless
+something above holds them; traversals and cross joins do not.
+
+**Values are read by reference, one row at a time.** The write clauses evaluate
+their property maps and `SET` values per row (`executor/evaluate.rs`). The
+evaluator returns `Cow<Value>`: a parameter, a column, a loop variable or a part
+of one is borrowed, and the caller copies what it keeps. `$l[i]` copied all of `$l`
+per row (#370). A loop variable is linked into the `Scope`, not inserted into a
+copy of the row, and a subquery gets only the columns it mentions
+(`uni_cypher::visit::Mentions`). Scalar functions take `&[&Value]`. A statement's
+parameters are `uni_common::Params`, shared by its plan nodes and sub-plans;
+adding a binding per outer row copies no other value. `memory::per_row_copies`
+asserts for every write clause and access form that allocation does not grow with
+rows times parameter length.
+
 `plan_match_clause` makes the same rule hold for the pattern's own syntax
 before planning. In an OPTIONAL clause, labels and a property map on a node an
 earlier clause bound (`OPTIONAL MATCH (a:L {x: 1})-->(b)`) are moved into the

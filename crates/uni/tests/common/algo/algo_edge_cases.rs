@@ -72,7 +72,7 @@ async fn test_pagerank_dangling_nodes() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);
@@ -173,7 +173,7 @@ async fn test_shortest_path_unreachable() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // Should return no rows
@@ -232,7 +232,7 @@ async fn test_wcc_singletons() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -338,7 +338,7 @@ async fn test_louvain_disconnected() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 4);
@@ -483,7 +483,7 @@ async fn test_algo_grid_graph() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -537,7 +537,7 @@ async fn test_shortest_path_self() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);

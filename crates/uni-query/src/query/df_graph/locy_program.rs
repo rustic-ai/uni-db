@@ -42,7 +42,6 @@ use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::Expr;
 use uni_locy::{ClassifierRegistry, CommandResult, FactRow, RuntimeWarning, SemiringKind};
@@ -163,7 +162,7 @@ pub struct LocyProgramExec {
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -296,7 +295,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -349,7 +348,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -402,7 +401,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -458,7 +457,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -834,7 +833,7 @@ impl RecordBatchStream for ProgramStream {
 async fn execute_cypher_inline(
     query: &uni_cypher::ast::Query,
     schema_info: &Arc<UniSchema>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: &Arc<StorageManager>,
@@ -903,7 +902,7 @@ async fn run_program(
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     output_schema: SchemaRef,
     max_iterations: usize,
     timeout: Duration,

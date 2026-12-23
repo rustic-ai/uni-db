@@ -103,7 +103,7 @@ async fn test_cypher_vector_search() -> anyhow::Result<()> {
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let results = executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
     println!("Results: {:?}", results);
     println!(

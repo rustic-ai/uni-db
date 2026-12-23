@@ -610,7 +610,7 @@ struct FoldViewState {
     /// The query's bound parameters, so a `REQUIRE` that references `$name`
     /// resolves on the per-iteration snapshot exactly as it does on the final
     /// answer (#273).
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     /// KEY-grouped snapshot of `facts`, in the rule's contribution schema.
     folded: Vec<RecordBatch>,
     /// Whole-row set from the previous merge, for change detection.
@@ -703,7 +703,7 @@ impl FixpointState {
         has_priority: bool,
         probability_epsilon: f64,
         require: Vec<Expr>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) {
         self.fold_view = Some(FoldViewState {
             bindings,
@@ -2232,7 +2232,7 @@ async fn run_fixpoint_loop(
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     registry: Arc<DerivedScanRegistry>,
     output_schema: SchemaRef,
     max_derived_bytes: usize,
@@ -2692,7 +2692,7 @@ struct FoldRuleCtx<'a> {
     task_ctx: &'a Arc<TaskContext>,
     strict_probability_domain: bool,
     probability_epsilon: f64,
-    params: &'a HashMap<String, Value>,
+    params: &'a uni_common::Params,
 }
 
 /// A converged rule's published facts: its pre-fold rows corrected by
@@ -2750,7 +2750,7 @@ async fn fold_rule_output(
 
 /// What [`evaluate_clause_once`] needs from the fixpoint loop.
 struct ClauseEvalCtx<'a> {
-    params: &'a HashMap<String, Value>,
+    params: &'a uni_common::Params,
     graph_ctx: &'a Arc<GraphExecutionContext>,
     session_ctx: &'a Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: &'a Arc<StorageManager>,
@@ -5601,7 +5601,7 @@ impl ExecutionPlan for DerivedScanExec {
 /// `None` when the program bound no parameters, which keeps the existing
 /// zero-allocation path for the overwhelmingly common case.
 fn translation_context_for_params(
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> Option<crate::query::df_expr::TranslationContext> {
     if params.is_empty() {
         return None;
@@ -5622,7 +5622,7 @@ fn apply_having_filter(
     having_exprs: &[Expr],
     schema: &SchemaRef,
     task_ctx: &Arc<TaskContext>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> DFResult<Vec<RecordBatch>> {
     use arrow::compute::{and, filter_record_batch};
     use arrow_array::BooleanArray;
@@ -5745,7 +5745,7 @@ fn apply_post_fold_projection(
     specs: &[(String, Expr)],
     schema: &SchemaRef,
     task_ctx: &Arc<TaskContext>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> DFResult<Vec<RecordBatch>> {
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::LogicalPlanBuilder;
@@ -5873,7 +5873,7 @@ pub(crate) async fn apply_post_fixpoint_chain(
     post_ops: Option<&mut Vec<OperatorStats>>,
     // The query's bound parameters, for the `$name` references a post-FOLD
     // REQUIRE / WHERE / YIELD expression compiles at execution time (#273).
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> DFResult<Vec<RecordBatch>> {
     let out = apply_post_fixpoint_chain_inner(
         facts,
@@ -5907,7 +5907,7 @@ async fn apply_post_fixpoint_chain_inner(
     // collector otherwise walks — which is why the registry recorded them
     // unobservable however often they ran.
     mut post_ops: Option<&mut Vec<OperatorStats>>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> DFResult<Vec<RecordBatch>> {
     if !rule.has_fold && !rule.has_best_by && !rule.has_priority && rule.having.is_empty() {
         return Ok(facts);
@@ -6120,7 +6120,7 @@ pub struct FixpointExec {
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     derived_scan_registry: Arc<DerivedScanRegistry>,
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -6191,7 +6191,7 @@ impl FixpointExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         derived_scan_registry: Arc<DerivedScanRegistry>,
         output_schema: SchemaRef,
         max_derived_bytes: usize,
@@ -6247,7 +6247,7 @@ impl FixpointExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         derived_scan_registry: Arc<DerivedScanRegistry>,
         output_schema: SchemaRef,
         max_derived_bytes: usize,
@@ -6304,7 +6304,7 @@ impl FixpointExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         derived_scan_registry: Arc<DerivedScanRegistry>,
         output_schema: SchemaRef,
         max_derived_bytes: usize,

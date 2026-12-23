@@ -455,6 +455,165 @@ fn visit_opt<V: Visitor + ?Sized>(visitor: &mut V, expr: Option<&Expr>) {
     }
 }
 
+/// The names a query or expression mentions, in any scope.
+///
+/// Whoever hands a subquery its outer row, or drops a column nothing reads,
+/// asks this. It over-reports on purpose: a name bound inside is listed too,
+/// because telling the scopes apart is the planner's work and a missed name is
+/// a wrong answer.
+///
+/// # Examples
+///
+/// ```
+/// let query = uni_cypher::parse("MATCH (a)-[r:T]->(b {k: $p}) RETURN b.v AS v").unwrap();
+/// let read = uni_cypher::visit::Mentions::of_query(&query);
+/// assert!(["a", "r", "b", "v"].iter().all(|name| read.contains(name)));
+/// assert!(!read.contains("p"));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Mentions {
+    names: std::collections::HashSet<String>,
+    everything: bool,
+}
+
+impl Mentions {
+    /// The names `query` mentions.
+    #[must_use]
+    pub fn of_query(query: &Query) -> Self {
+        let mut mentions = Self::default();
+        mentions.visit_query(query);
+        mentions
+    }
+
+    /// Whether `name` is mentioned, or everything in scope is (`RETURN *`).
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.everything || self.names.contains(name)
+    }
+
+    /// Whether everything in scope is read, by a `*` item.
+    #[must_use]
+    pub fn everything(&self) -> bool {
+        self.everything
+    }
+
+    /// The names mentioned; not all of them when [`Self::everything`].
+    #[must_use]
+    pub fn names(&self) -> &std::collections::HashSet<String> {
+        &self.names
+    }
+
+    fn add(&mut self, name: &str) {
+        self.names.insert(name.to_string());
+    }
+
+    fn add_all<'n>(&mut self, names: impl IntoIterator<Item = &'n String>) {
+        self.names.extend(names.into_iter().cloned());
+    }
+
+    fn items(&mut self, items: &[ReturnItem]) {
+        for item in items {
+            match item {
+                ReturnItem::All => self.everything = true,
+                ReturnItem::Expr { alias, .. } => self.add_all(alias),
+            }
+        }
+    }
+
+    fn path(&mut self, path: &PathPattern) {
+        self.add_all(&path.variable);
+        for element in &path.elements {
+            if let PatternElement::Parenthesized { pattern, .. } = element {
+                self.path(pattern);
+            }
+        }
+    }
+}
+
+impl Visitor for Mentions {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn visit_clause(&mut self, clause: &Clause) {
+        match clause {
+            Clause::With(c) => self.items(&c.items),
+            Clause::Return(c) => self.items(&c.items),
+            Clause::WithRecursive(c) => {
+                self.add(&c.name);
+                self.items(&c.items);
+            }
+            Clause::Unwind(c) => self.add(&c.variable),
+            Clause::Foreach(c) => self.add(&c.variable),
+            Clause::Call(c) => {
+                for item in &c.yield_items {
+                    self.add(&item.name);
+                    self.add_all(&item.alias);
+                }
+            }
+            // Their names are in the patterns, items and expressions.
+            Clause::Match(_)
+            | Clause::Create(_)
+            | Clause::Merge(_)
+            | Clause::Delete(_)
+            | Clause::Set(_)
+            | Clause::Remove(_) => {}
+        }
+        walk_clause(self, clause);
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        for path in &pattern.paths {
+            self.path(path);
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_node_pattern(&mut self, node: &NodePattern) {
+        self.add_all(&node.variable);
+        walk_node_pattern(self, node);
+    }
+
+    fn visit_relationship_pattern(&mut self, relationship: &RelationshipPattern) {
+        self.add_all(&relationship.variable);
+        walk_relationship_pattern(self, relationship);
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn visit_set_item(&mut self, item: &SetItem) {
+        match item {
+            SetItem::Labels { variable, .. }
+            | SetItem::Variable { variable, .. }
+            | SetItem::VariablePlus { variable, .. } => self.add(variable),
+            SetItem::Property { .. } => {}
+        }
+        walk_set_item(self, item);
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn visit_remove_item(&mut self, item: &RemoveItem) {
+        match item {
+            RemoveItem::Labels { variable, .. } => self.add(variable),
+            RemoveItem::Property(_) => {}
+        }
+        walk_remove_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Variable(name) => self.add(name),
+            // `*` inside an expression is `count(*)`: it reads no column.
+            Expr::MapProjection { items, .. } => {
+                for item in items {
+                    if let MapProjectionItem::Variable(name) = item {
+                        self.add(name);
+                    }
+                }
+            }
+            Expr::PatternComprehension { path_variable, .. } => self.add_all(path_variable),
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
 /// Finds a write clause at any depth.
 #[derive(Default)]
 struct WriteFinder {

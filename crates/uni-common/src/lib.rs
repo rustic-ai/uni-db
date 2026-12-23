@@ -14,6 +14,7 @@ pub mod deadline;
 pub mod locy;
 pub mod muvera;
 pub mod options;
+pub mod params;
 pub mod sync;
 pub mod value;
 pub mod vector_index_opts;
@@ -46,6 +47,8 @@ pub use core::fork::{ForkId, ForkInfo, ForkRegistryFile, ForkStatus, SchemaDelta
 pub use core::id::{Eid, UniId, Vid};
 pub use core::schema::{CrdtType, DataType, Schema};
 pub use graph::simple_graph::SimpleGraph;
+#[doc(inline)]
+pub use params::Params;
 pub use uni_btic;
 pub use uni_sparse_vector;
 #[doc(inline)]

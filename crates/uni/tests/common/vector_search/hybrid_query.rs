@@ -247,7 +247,7 @@ async fn test_hybrid_vector_graph_query() -> anyhow::Result<()> {
 
     let executor = Executor::root(storage.clone());
     let results = executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // 6. Verify

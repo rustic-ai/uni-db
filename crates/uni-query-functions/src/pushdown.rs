@@ -205,7 +205,7 @@ impl KeyedPredicate {
     #[must_use]
     pub fn lance_bound(
         &self,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         statement_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<FilterExpr> {
         let bound = self.key_bound(params, statement_time)?;
@@ -225,7 +225,7 @@ impl KeyedPredicate {
     #[must_use]
     pub fn key_bound(
         &self,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         statement_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<KeyBound> {
         use uni_store::storage::index_keys::constant_key;
@@ -1832,7 +1832,7 @@ fn foldable_temporal_function(name: &str) -> Option<String> {
 #[must_use]
 pub fn fold_constant_operand(
     expr: &Expr,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     statement_time: chrono::DateTime<chrono::Utc>,
 ) -> Option<Value> {
     match expr {
@@ -2113,7 +2113,7 @@ fn value_to_expr(v: &Value) -> Option<Expr> {
 /// time with the resolved value sidesteps that — values come from already-
 /// authenticated query params and are emitted via the same string-escaping
 /// path as inline literals.
-pub fn substitute_params(expr: &Expr, params: &HashMap<String, Value>) -> Option<Expr> {
+pub fn substitute_params(expr: &Expr, params: &uni_common::Params) -> Option<Expr> {
     Some(match expr {
         Expr::Parameter(name) => value_to_expr(params.get(name)?)?,
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
@@ -2748,7 +2748,7 @@ mod keyed_tests {
 
     #[test]
     fn folds_constructors_on_constant_arguments() {
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let lit = call("datetime", vec![string("2026-01-01T13:00:00+01:00")]);
         assert_eq!(
             fold_constant_operand(&lit, &params, noon())
@@ -2809,7 +2809,7 @@ mod keyed_tests {
 
     #[test]
     fn bounds_render_on_the_key_column_and_refuse_other_types() {
-        let params = HashMap::from([
+        let params = uni_common::Params::from([
             (
                 "s".to_string(),
                 Value::String("2026-01-01T12:00:00Z".into()),
@@ -2945,7 +2945,7 @@ mod keyed_tests {
         let analyzer = IndexAwareAnalyzer::new(&schema);
         let keyed = |e: Expr| analyzer.analyze(&e, "n", 1).keyed_predicates;
         let c = || call("btic", vec![string("1985")]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         for name in [
             "btic_overlaps",
             "BTIC_CONTAINS",
@@ -3090,7 +3090,7 @@ mod keyed_tests {
         use uni_common::core::schema::DataType;
         let schema = keyed_schema(KeyKind::TimeUtc, DataType::Time);
         let analyzer = IndexAwareAnalyzer::new(&schema);
-        let params = HashMap::from([(
+        let params = uni_common::Params::from([(
             "t".to_string(),
             Value::Temporal(TemporalValue::Time {
                 nanos_since_midnight: 0,
@@ -3219,7 +3219,7 @@ mod keyed_tests {
             assert_eq!(keyed.len(), 1, "{value:?} {operand:?}");
             assert_eq!(keyed[0].property, "p.k");
             assert_eq!(
-                keyed[0].lance_bound(&HashMap::new(), noon()),
+                keyed[0].lance_bound(&uni_common::Params::new(), noon()),
                 want.map(|s| FilterExpr::Or(vec![
                     FilterExpr::compare(column.clone(), CmpOp::LtEq, s),
                     FilterExpr::IsNull(column.clone()),
@@ -3252,12 +3252,12 @@ mod keyed_tests {
             DataType::Point(PointType::Cartesian2D),
         );
         let analyzer = IndexAwareAnalyzer::new(&schema);
-        let bound = |e: Expr, params: &HashMap<String, Value>| {
+        let bound = |e: Expr, params: &uni_common::Params| {
             let found = analyzer.analyze(&e, "n", 1).keyed_predicates;
             assert!(found.len() <= 1);
             found.first().and_then(|k| k.key_bound(params, noon()))
         };
-        let none = HashMap::new();
+        let none = uni_common::Params::new();
         let bbox = call(
             "point.withinBBox",
             vec![property(), xy(0.0, -0.0), xy(2.0, 3.0)],
@@ -3270,7 +3270,7 @@ mod keyed_tests {
         ]);
         assert_eq!(bound(bbox, &none), Some(want.clone()));
         // Corners as parameters: a map, as `point()` returns it.
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         for (name, x, y) in [("ll", 0.0, 0.0), ("ur", 2.0, 3.0)] {
             params.insert(
                 name.to_string(),
@@ -3318,7 +3318,7 @@ mod keyed_tests {
             BinaryOp::Lt,
             Expr::Parameter("r".into()),
         );
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert("c".to_string(), params_point(1.0, 1.0));
         params.insert("r".to_string(), Value::Int(2));
         assert!(bound(center_param.clone(), &params).is_some());
@@ -3369,7 +3369,7 @@ mod keyed_tests {
 
     #[test]
     fn point_constructor_folds_on_constant_maps_only() {
-        let none = HashMap::new();
+        let none = uni_common::Params::new();
         let folded = fold_constant_operand(&xy(1.0, 2.0), &none, noon()).unwrap();
         assert_eq!(folded, params_point(1.0, 2.0));
         assert!(is_row_independent(&xy(1.0, 2.0)));

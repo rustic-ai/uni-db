@@ -93,7 +93,7 @@ async fn test_edge_export_failure() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(1));

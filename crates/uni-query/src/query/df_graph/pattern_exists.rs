@@ -14,7 +14,6 @@
 //! matching path exists for that row's anchor node.
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -72,7 +71,7 @@ pub struct PatternExistsExecExpr {
     /// checking for the existence of *any* neighbor.
     bound_target_columns: Vec<Option<String>>,
     /// Parameters from the outer query for resolving `$param` references.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 }
 
 impl Clone for PatternExistsExecExpr {
@@ -98,7 +97,7 @@ impl PatternExistsExecExpr {
         input_schema: Arc<Schema>,
         target_property_predicates: Vec<Vec<PropertyPredicate>>,
         bound_target_columns: Vec<Option<String>>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Self {
         Self {
             graph_ctx,

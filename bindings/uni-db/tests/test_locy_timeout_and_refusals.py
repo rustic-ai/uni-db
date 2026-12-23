@@ -51,8 +51,9 @@ def _entities(n, query_timeout, cyclic=False):
 
 @pytest.fixture(scope="module")
 def slow_db():
-    # 250^3 rows to count: comfortably past a 250 ms database default.
-    return _entities(250, query_timeout=0.25)
+    # 800^3 rows to count: comfortably past a 250 ms database default. 250^3
+    # takes 150 ms, since no unread column is copied into the counted rows.
+    return _entities(800, query_timeout=0.25)
 
 
 def test_the_database_default_still_bounds_an_unconfigured_program(slow_db):

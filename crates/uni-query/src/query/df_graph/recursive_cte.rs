@@ -72,7 +72,7 @@ pub struct RecursiveCTEExec {
     schema_info: Arc<UniSchema>,
 
     /// Query parameters (will be extended with CTE working table).
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema (single column: the CTE name containing JSON-encoded values).
     output_schema: SchemaRef,
@@ -108,7 +108,7 @@ impl RecursiveCTEExec {
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         mutation_ctx: Option<Arc<MutationContext>>,
     ) -> Self {
         // Output schema: single column named after CTE, containing a LargeList<Int64>.
@@ -286,7 +286,7 @@ async fn run_cte_loop(
     session_ctx: &Arc<RwLock<SessionContext>>,
     storage: &Arc<StorageManager>,
     schema_info: &Arc<UniSchema>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     output_schema: &SchemaRef,
     mutation_ctx: Option<&Arc<MutationContext>>,
 ) -> DFResult<RecordBatch> {
