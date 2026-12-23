@@ -1735,37 +1735,24 @@ fn check_shared_neural_inputs(
     }
 }
 
+/// Calls `f` on every function call in the clause's own scope.
+///
+/// The positions [`InvocationLifter::lift_expr`] rewrites, so a model call that
+/// is lifted is a model call that was checked.
 fn walk_function_calls<F>(expr: &Expr, f: &mut F) -> Result<(), LocyCompileError>
 where
     F: FnMut(&str, usize) -> Result<(), LocyCompileError>,
 {
-    match expr {
-        Expr::FunctionCall { name, args, .. } => {
-            f(name, args.len())?;
-            for a in args {
-                walk_function_calls(a, f)?;
-            }
-            Ok(())
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            walk_function_calls(left, f)?;
-            walk_function_calls(right, f)
-        }
-        Expr::UnaryOp { expr: inner, .. } => walk_function_calls(inner, f),
-        Expr::List(items) => {
-            for i in items {
-                walk_function_calls(i, f)?;
-            }
-            Ok(())
-        }
-        Expr::Map(entries) => {
-            for (_, v) in entries {
-                walk_function_calls(v, f)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+    if let Expr::FunctionCall { name, args, .. } = expr {
+        f(name, args.len())?;
     }
+    let mut result = Ok(());
+    expr.for_each_child_in_scope(&mut |child| {
+        if result.is_ok() {
+            result = walk_function_calls(child, f);
+        }
+    });
+    result
 }
 
 // ─── Slice 3: model invocation extraction + YIELD rewriting ─────────────────
@@ -2097,46 +2084,19 @@ impl<'a> InvocationLifter<'a> {
                 let _ = (distinct, window_spec);
                 Ok(Expr::Variable(synthetic))
             }
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-                window_spec,
-            } => {
-                let new_args = args
-                    .iter()
-                    .map(|a| self.lift_expr(a))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Expr::FunctionCall {
-                    name: name.clone(),
-                    args: new_args,
-                    distinct: *distinct,
-                    window_spec: window_spec.clone(),
-                })
+            _ => {
+                let mut result = Ok(());
+                let lifted = expr.clone().map_children_in_scope(&mut |child| {
+                    if result.is_err() {
+                        return child;
+                    }
+                    self.lift_expr(&child).unwrap_or_else(|e| {
+                        result = Err(e);
+                        child
+                    })
+                });
+                result.map(|()| lifted)
             }
-            Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp {
-                left: Box::new(self.lift_expr(left)?),
-                op: *op,
-                right: Box::new(self.lift_expr(right)?),
-            }),
-            Expr::UnaryOp { op, expr: inner } => Ok(Expr::UnaryOp {
-                op: *op,
-                expr: Box::new(self.lift_expr(inner)?),
-            }),
-            Expr::List(items) => Ok(Expr::List(
-                items
-                    .iter()
-                    .map(|e| self.lift_expr(e))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )),
-            Expr::Map(entries) => Ok(Expr::Map(
-                entries
-                    .iter()
-                    .map(|(k, v)| self.lift_expr(v).map(|nv| (k.clone(), nv)))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )),
-            // Leaf or non-recursive shapes — no model call can hide.
-            _ => Ok(expr.clone()),
         }
     }
 

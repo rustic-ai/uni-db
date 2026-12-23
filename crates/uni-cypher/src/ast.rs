@@ -694,6 +694,16 @@ impl From<&str> for CypherLiteral {
     }
 }
 
+/// What an expression reads from its scope; see [`Expr::free_variables`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeVariables {
+    /// Each name once, in reading order.
+    pub names: Vec<String>,
+    /// `false` when the expression holds a subquery, a pattern comprehension or
+    /// a window, whose reads are not in `names`.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Literal(CypherLiteral),
@@ -1159,6 +1169,99 @@ impl Expr {
             Expr::Variable(v) => Some(v.clone()),
             _ => None,
         }
+    }
+
+    /// The variables this expression reads from the scope it stands in.
+    ///
+    /// A name bound inside (a comprehension's, quantifier's or `reduce`'s own
+    /// variable) is not read from outside; a name its body reads is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_cypher::parse_expression;
+    ///
+    /// let free = parse_expression("[x IN xs WHERE x > a.k | x + b]").unwrap().free_variables();
+    /// assert_eq!(free.names, ["xs", "a", "b"]);
+    /// assert!(free.complete);
+    /// ```
+    #[must_use]
+    pub fn free_variables(&self) -> FreeVariables {
+        fn add(name: &str, bound: &[&str], out: &mut FreeVariables) {
+            if !bound.contains(&name) && !out.names.iter().any(|n| n == name) {
+                out.names.push(name.to_string());
+            }
+        }
+        /// Walks `exprs` with `names` bound as well.
+        fn within<'e>(
+            names: &[&'e str],
+            exprs: impl IntoIterator<Item = &'e Expr>,
+            bound: &[&str],
+            out: &mut FreeVariables,
+        ) {
+            let bound: Vec<&str> = bound.iter().chain(names).copied().collect();
+            for expr in exprs {
+                walk(expr, &bound, out);
+            }
+        }
+        fn walk(expr: &Expr, bound: &[&str], out: &mut FreeVariables) {
+            match expr {
+                Expr::Variable(name) => return add(name, bound, out),
+                // Which of the pattern's names are fresh is not told by the
+                // expression alone, and a subquery hides whole clauses.
+                Expr::PatternComprehension { .. }
+                | Expr::Exists { .. }
+                | Expr::CountSubquery(_)
+                | Expr::CollectSubquery(_) => {
+                    out.complete = false;
+                    return;
+                }
+                Expr::MapProjection { items, .. } => {
+                    for item in items {
+                        if let MapProjectionItem::Variable(name) = item {
+                            add(name, bound, out);
+                        }
+                    }
+                }
+                // Its partition and order expressions are not child expressions.
+                Expr::FunctionCall { window_spec, .. } => {
+                    out.complete &= window_spec.is_none();
+                }
+                _ => {}
+            }
+            expr.for_each_child_in_scope(&mut |child| walk(child, bound, out));
+            match expr {
+                Expr::ListComprehension {
+                    variable,
+                    where_clause,
+                    map_expr,
+                    ..
+                } => within(
+                    &[variable],
+                    where_clause.iter().chain([map_expr]).map(|e| &**e),
+                    bound,
+                    out,
+                ),
+                Expr::Quantifier {
+                    variable,
+                    predicate,
+                    ..
+                } => within(&[variable], [&**predicate], bound, out),
+                Expr::Reduce {
+                    accumulator,
+                    variable,
+                    expr,
+                    ..
+                } => within(&[accumulator, variable], [&**expr], bound, out),
+                _ => {}
+            }
+        }
+        let mut out = FreeVariables {
+            names: Vec::new(),
+            complete: true,
+        };
+        walk(self, &[], &mut out);
+        out
     }
 
     /// Substitute all occurrences of a variable with a new variable name.

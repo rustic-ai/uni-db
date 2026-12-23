@@ -40,6 +40,7 @@ rewrite/
 ├── rule.rs             # RewriteRule trait and constraint types
 ├── registry.rs         # Global rule registry
 ├── walker.rs           # Expression tree walker
+├── calls.rs            # Shared walk over every function call in a query
 ├── function_rename.rs  # Function-name substitution walker (ReplacementScanProvider rewrites)
 ├── context.rs          # Rewrite context and configuration
 ├── error.rs            # Error types

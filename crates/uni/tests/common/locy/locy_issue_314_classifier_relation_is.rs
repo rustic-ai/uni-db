@@ -259,3 +259,26 @@ async fn issue_314_explain_keeps_model_provenance() -> Result<()> {
     }
     Ok(())
 }
+
+/// A model call is run wherever the clause evaluates it, not only under
+/// operators, calls, lists and maps.
+#[tokio::test]
+async fn a_model_call_nested_in_any_expression_is_run() -> Result<()> {
+    for value in [
+        "CASE WHEN n.route_days > 5 THEN delivery_model(n.route_days) ELSE 0.0 END",
+        "CASE delivery_model(n.route_days) WHEN 0.7 THEN 0.7 ELSE 0.0 END",
+        "[delivery_model(n.route_days), 0.0][0]",
+        "CASE WHEN delivery_model(n.route_days) IN [0.7] THEN 0.7 ELSE 0.0 END",
+        "CASE WHEN delivery_model(n.route_days) IS NULL THEN 0.0 ELSE 0.7 END",
+    ] {
+        let program = format!(
+            "{MODEL}CREATE RULE predicted AS MATCH (n:Supply) YIELD KEY n, {value} AS probability PROB \n\
+             QUERY predicted RETURN n.id AS requirement, probability"
+        );
+        match run(&program).await {
+            Ok(got) => assert_eq!(got, [("S".to_string(), 0.7)], "{value}"),
+            Err(e) => panic!("{value}: {e:#}"),
+        }
+    }
+    Ok(())
+}

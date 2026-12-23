@@ -28,6 +28,7 @@
 /// # Adding New Rules
 ///
 /// See `rules/README.md` for a guide on implementing custom rewrite rules.
+mod calls;
 pub mod context;
 pub mod error;
 pub mod function_rename;
