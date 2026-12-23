@@ -2,14 +2,14 @@
 // Copyright 2024-2026 Dragonscale Team
 
 //! The write clauses evaluate expressions one row at a time, reads by columns.
-//! Both must give one answer.
+//! Both must give one answer, and neither may answer for a failure.
 
 // Rust guideline compliant
 
 use std::collections::HashMap;
 
 use anyhow::Result;
-use uni_db::{Uni, Value};
+use uni_db::{Uni, UniError, Value};
 
 /// A null key selects nothing from a map, a node or a relationship.
 #[tokio::test]
@@ -75,5 +75,30 @@ async fn a_null_key_selects_null_in_writes_as_in_reads() -> Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A subquery that fails is an error in a write clause, not "nothing found".
+#[tokio::test]
+async fn a_failed_exists_in_a_write_clause_is_an_error() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:S {a: 1})").await?;
+    tx.commit().await?;
+    let tx = db.session().tx().await?;
+    let outcome = tx
+        .execute("MATCH (s:S) CREATE (:Out {v: EXISTS { MATCH (x:S) WHERE x.a / 0 = 1 RETURN x }})")
+        .await
+        .map(|_| ());
+    let rows = tx.query("MATCH (o:Out) RETURN o.v").await;
+    assert!(
+        outcome.is_err() && !matches!(outcome, Err(UniError::Internal(_))),
+        "{outcome:?}, stored {:?}",
+        rows.map(|r| r
+            .rows()
+            .iter()
+            .map(|r| r.values().to_vec())
+            .collect::<Vec<_>>())
+    );
     Ok(())
 }

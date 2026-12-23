@@ -316,6 +316,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 
 #### Constraints and writes
 
+- **A subquery that fails inside a write clause is an error.** `CREATE (:A {v: EXISTS { ... }})` stored `false` when the subquery could not be planned or run; it fails with the subquery's error now.
 - `map[null]`, `node[null]` and `relationship[null]` are `null` in a write clause, as they are in a read. `CREATE` and `SET` refused them with a type error.
 - A batch insert compares its keys with rows of its own label only, and by value. An unflushed `:Company {email: 'x'}` refused a `:Person {email: 'x'}`, and two different vectors of one length were duplicates.
 - A key that `SET` or `REMOVE` took from an edge is free at once. The edge kept it until the next flush.

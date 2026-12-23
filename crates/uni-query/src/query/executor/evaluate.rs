@@ -821,25 +821,28 @@ impl Executor {
                     Ok(Value::Map(map))
                 }
                 Expr::Exists { query, .. } => {
-                    // Plan and execute subquery; failures return false (pattern doesn't match)
-                    let planner = this.subquery_planner();
+                    // A subquery that cannot be planned or run is an error:
+                    // `false` would claim that nothing matches.
                     let (vars_in_scope, sub_params) = scope.for_subquery(query, params);
-
-                    match planner.plan_with_scope(*query.clone(), vars_in_scope) {
-                        Ok(plan) => {
-                            match this.execute(plan, prop_manager, &sub_params).await {
-                                Ok(results) => Ok(Value::Bool(!results.is_empty())),
-                                Err(e) => {
-                                    log::debug!("EXISTS subquery execution failed: {}", e);
-                                    Ok(Value::Bool(false))
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("EXISTS subquery planning failed: {}", e);
-                            Ok(Value::Bool(false))
-                        }
-                    }
+                    let plan = this
+                        .subquery_planner()
+                        .plan_with_scope(*query.clone(), vars_in_scope)
+                        .map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("EXISTS subquery planning failed: {e}"),
+                                e,
+                            )
+                        })?;
+                    let results = this
+                        .execute(plan, prop_manager, &sub_params)
+                        .await
+                        .map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("EXISTS subquery execution failed: {e}"),
+                                e,
+                            )
+                        })?;
+                    Ok(Value::Bool(!results.is_empty()))
                 }
                 Expr::CountSubquery(query) => {
                     // Similar to Exists but returns count
