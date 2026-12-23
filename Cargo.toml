@@ -189,6 +189,9 @@ ulid = { version = "1.2", features = ["serde"] }
 chrono = "0.4.45"
 chrono-tz = "0.10"
 rustc-hash = "2.1"
+# Recursions as deep as the caller's data grow their stack instead of
+# overflowing it.
+stacker = "0.1"
 bytes = "1.11"
 parking_lot = "0.12"
 rand = "0.10"

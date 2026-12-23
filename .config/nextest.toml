@@ -73,6 +73,13 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'test(locy_operator_parity_matches_cypher)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# The deepest statements the parser accepts (`deep_statements`, #374). Planning
+# is quadratic in the depth: a debug build beside other builds took 24-62 s for
+# most of them, and longer for the ones that run many statements.
+[[profile.default.overrides]]
+filter = 'test(/cypher_read::deep_statements/)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # CI profile: keep running after failures so one broken test surfaces the
 # full failure set in a single pipeline run. Select with `--profile ci`.
 [profile.ci]

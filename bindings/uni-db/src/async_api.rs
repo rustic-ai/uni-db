@@ -6,6 +6,7 @@
 
 use crate::convert;
 use crate::core::{self, OpenMode};
+use crate::shared::Shared;
 use crate::types::*;
 use ::uni_db::Uni;
 use pyo3::IntoPyObjectExt;
@@ -557,6 +558,7 @@ impl AsyncDatabase {
         let rule_plugins = session.rules().clone_plugin_context();
         let params_arc = session.params().clone_store_arc();
         AsyncSession {
+            cancel: session.cancel_handle(),
             inner: Arc::new(tokio::sync::Mutex::new(session)),
             rule_registry_arc: rule_reg,
             rule_plugins,
@@ -1949,7 +1951,7 @@ impl AsyncTransaction {
             inner: self.inner.clone(),
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -1966,7 +1968,7 @@ impl AsyncTransaction {
             inner: self.inner.clone(),
             program: program.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_iterations: None,
             locy_config: None,
             cancellation_token: None,
@@ -2028,7 +2030,7 @@ impl AsyncTransaction {
                 .build()
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
             Ok(AsyncStreamingAppender {
-                inner: Arc::new(std::sync::Mutex::new(Some(appender))),
+                inner: Arc::new(Shared::new(Some(appender))),
             })
         })
     }
@@ -2062,8 +2064,18 @@ impl AsyncTransaction {
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let token = self.cancellation_token.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
+            let mut guard = match inner.try_lock() {
+                Ok(guard) => guard,
+                // Another task is still running a statement on this
+                // transaction. What it does is rolled back anyway, so stop it
+                // instead of waiting for it to finish.
+                Err(_) => {
+                    token.cancel();
+                    inner.lock().await
+                }
+            };
             if let Some(tx) = guard.take() {
                 // Transaction still active — roll it back.
                 // The Rust Drop impl will also auto-rollback, but explicit is clearer.
@@ -2175,13 +2187,30 @@ impl AsyncTxBulkWriterBuilder {
                 .map_err(crate::exceptions::anyhow_to_pyerr)?;
             let load_id = real_writer.load_id().to_string();
             Ok(AsyncBulkWriter {
-                inner: Arc::new(std::sync::Mutex::new(
-                    crate::builders::BulkWriterState::new(real_writer),
-                )),
+                inner: Arc::new(Shared::new(crate::builders::BulkWriterState::new(
+                    real_writer,
+                ))),
                 load_id,
             })
         })
     }
+}
+
+/// Runs `f` on a shared writer on a blocking thread.
+///
+/// A blocking thread because the writers need `&mut` for the whole operation
+/// and are not `Sync` (`BulkWriter` holds a progress callback), so they cannot
+/// be held across an `.await`.
+async fn run_shared<T: Send + 'static, R: Send + 'static>(
+    shared: Arc<Shared<T>>,
+    f: impl FnOnce(&mut T, &tokio::runtime::Handle) -> PyResult<R> + Send + 'static,
+) -> PyResult<R> {
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        shared.with_detached(|value| f(value, &runtime))
+    })
+    .await
+    .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
 }
 
 // ============================================================================
@@ -2193,12 +2222,12 @@ impl AsyncTxBulkWriterBuilder {
 /// Async counterpart of the sync
 /// [`StreamingAppender`](crate::builders::StreamingAppender): `append`,
 /// `write_batch`, `finish`, and `abort` return awaitables. The core appender
-/// requires owned/`&mut` access and is held in `Arc<std::sync::Mutex<Option<..>>>`,
-/// so its async work runs via `spawn_blocking` + `block_on` to avoid blocking the
-/// event loop. Use as an async context manager for auto-abort on error.
+/// requires owned/`&mut` access, so its async work runs in [`run_shared`] to
+/// avoid blocking the event loop. Use as an async context manager for
+/// auto-abort on error.
 #[pyclass]
 pub struct AsyncStreamingAppender {
-    inner: Arc<std::sync::Mutex<Option<::uni_db::StreamingAppender>>>,
+    inner: Arc<Shared<Option<::uni_db::StreamingAppender>>>,
 }
 
 #[pymethods]
@@ -2216,20 +2245,13 @@ impl AsyncStreamingAppender {
         }
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let appender = guard.as_mut().ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-                })?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(appender.append(rust_props))
+            run_shared(inner, move |slot, runtime| {
+                let appender = crate::builders::active_appender(slot)?;
+                runtime
+                    .block_on(appender.append(rust_props))
                     .map_err(crate::exceptions::uni_error_to_pyerr)
             })
             .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
-            Ok(())
         })
     }
 
@@ -2247,20 +2269,13 @@ impl AsyncStreamingAppender {
         let record_batch = crate::builders::record_batch_from_pyarrow(batch)?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let appender = guard.as_mut().ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-                })?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(appender.write_batch(&record_batch))
+            run_shared(inner, move |slot, runtime| {
+                let appender = crate::builders::active_appender(slot)?;
+                runtime
+                    .block_on(appender.write_batch(&record_batch))
                     .map_err(crate::exceptions::uni_error_to_pyerr)
             })
             .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
-            Ok(())
         })
     }
 
@@ -2268,19 +2283,13 @@ impl AsyncStreamingAppender {
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let stats = tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let appender = guard.take().ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-                })?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(appender.finish())
+            let stats = run_shared(inner, |slot, runtime| {
+                let appender = crate::builders::take_appender(slot)?;
+                runtime
+                    .block_on(appender.finish())
                     .map_err(crate::exceptions::uni_error_to_pyerr)
             })
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
+            .await?;
             Ok(BulkStats::from(&stats))
         })
     }
@@ -2289,33 +2298,23 @@ impl AsyncStreamingAppender {
     fn abort<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Take the appender out under the lock, then drop the guard before
-            // awaiting the async rollback so the non-Send guard never crosses an
-            // await point.
-            let appender = {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                guard.take()
-            };
-            if let Some(appender) = appender {
-                appender
-                    .abort()
-                    .await
-                    .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            }
-            Ok(())
+            run_shared(inner, |slot, runtime| match slot.take() {
+                Some(appender) => runtime
+                    .block_on(appender.abort())
+                    .map_err(crate::exceptions::uni_error_to_pyerr),
+                None => Ok(()),
+            })
+            .await
         })
     }
 
     /// Number of rows currently buffered.
-    fn buffered_count(&self) -> PyResult<usize> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        guard.as_ref().map(|a| a.buffered_count()).ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
+    ///
+    /// Not awaitable: while an `append` or `write_batch` is running it blocks
+    /// the calling thread, though not the interpreter, until that has ended.
+    fn buffered_count(&self, py: Python<'_>) -> PyResult<usize> {
+        self.inner.with(py, |slot| {
+            Ok(crate::builders::active_appender(slot)?.buffered_count())
         })
     }
 
@@ -2335,19 +2334,13 @@ impl AsyncStreamingAppender {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Take the appender out under the lock, then drop the guard before
-            // awaiting the async rollback so the non-Send guard never crosses an
-            // await point.
-            let appender = {
-                let mut guard = inner.lock().unwrap();
-                guard.take()
-            };
-            if let Some(appender) = appender {
-                appender
-                    .abort()
-                    .await
-                    .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            }
+            run_shared(inner, |slot, runtime| match slot.take() {
+                Some(appender) => runtime
+                    .block_on(appender.abort())
+                    .map_err(crate::exceptions::uni_error_to_pyerr),
+                None => Ok(()),
+            })
+            .await?;
             Ok(false)
         })
     }
@@ -2432,7 +2425,7 @@ impl AsyncTxAppenderBuilder {
                 .build()
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
             Ok(AsyncStreamingAppender {
-                inner: Arc::new(std::sync::Mutex::new(Some(appender))),
+                inner: Arc::new(Shared::new(Some(appender))),
             })
         })
     }
@@ -2500,10 +2493,12 @@ impl AsyncSessionTemplateBuilder {
         mut slf: PyRefMut<'py, Self>,
         seconds: f64,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let timeout = convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Builder already consumed")
         })?;
-        slf.inner = Some(builder.query_timeout(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.query_timeout(timeout));
         Ok(slf)
     }
 
@@ -2512,10 +2507,12 @@ impl AsyncSessionTemplateBuilder {
         mut slf: PyRefMut<'py, Self>,
         seconds: f64,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let timeout = convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Builder already consumed")
         })?;
-        slf.inner = Some(builder.transaction_timeout(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.transaction_timeout(timeout));
         Ok(slf)
     }
 
@@ -2552,6 +2549,7 @@ impl AsyncSessionTemplate {
         let rule_plugins = session.rules().clone_plugin_context();
         let params_arc = session.params().clone_store_arc();
         AsyncSession {
+            cancel: session.cancel_handle(),
             inner: Arc::new(tokio::sync::Mutex::new(session)),
             rule_registry_arc: rule_reg,
             rule_plugins,
@@ -2572,6 +2570,9 @@ impl AsyncSessionTemplate {
 #[pyclass]
 pub struct AsyncSession {
     pub(crate) inner: Arc<tokio::sync::Mutex<::uni_db::Session>>,
+    /// Cancels without `inner`, which the statement to cancel holds until it
+    /// ends.
+    cancel: ::uni_db::SessionCancelHandle,
     pub(crate) rule_registry_arc: std::sync::Arc<std::sync::RwLock<::uni_db::LocyRuleRegistry>>,
     /// The plugin context the rule registry compiles against (the session's
     /// registry, then the instance one), captured with the registry.
@@ -2796,15 +2797,12 @@ impl AsyncSession {
     /// Create a new async transaction for multi-statement writes.
     #[pyo3(signature = (timeout=None))]
     fn tx<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = timeout.map(convert::duration_from_seconds).transpose()?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = inner.lock().await;
-            let tx = if let Some(secs) = timeout {
-                guard
-                    .tx_with()
-                    .timeout(std::time::Duration::from_secs_f64(secs))
-                    .start()
-                    .await
+            let tx = if let Some(timeout) = timeout {
+                guard.tx_with().timeout(timeout).start().await
             } else {
                 guard.tx().await
             }
@@ -2851,7 +2849,7 @@ impl AsyncSession {
     fn tx_with(&self) -> AsyncTransactionBuilder {
         AsyncTransactionBuilder {
             session: self.inner.clone(),
-            timeout_secs: None,
+            timeout: None,
             isolation_level: None,
         }
     }
@@ -3040,11 +3038,13 @@ impl AsyncSession {
     }
 
     /// Cancel in-progress operations on this session.
+    ///
+    /// Does not wait for them: they raise `UniCancelledError` in the tasks
+    /// that await them.
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let cancel = self.cancel.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let guard = inner.lock().await;
-            guard.cancel();
+            cancel.cancel();
             Ok(())
         })
     }
@@ -3218,7 +3218,7 @@ impl AsyncSession {
             inner: self.inner.clone(),
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -3230,7 +3230,7 @@ impl AsyncSession {
             inner: self.inner.clone(),
             program: program.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_iterations: None,
             locy_config: None,
             cancellation_token: None,
@@ -3240,12 +3240,9 @@ impl AsyncSession {
 
     /// Get the session's cancellation token.
     fn cancellation_token<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let token = self.cancel.token();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let guard = inner.lock().await;
-            Ok(crate::types::PyCancellationToken {
-                inner: guard.cancellation_token(),
-            })
+            Ok(crate::types::PyCancellationToken { inner: token })
         })
     }
 
@@ -3264,10 +3261,9 @@ impl AsyncSession {
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let cancel = self.cancel.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let guard = inner.lock().await;
-            guard.cancel();
+            cancel.cancel();
             Ok(false) // Don't suppress exceptions
         })
     }
@@ -3394,16 +3390,16 @@ impl AsyncCommitStream {
 #[pyclass(name = "AsyncTransactionBuilder")]
 pub struct AsyncTransactionBuilder {
     session: Arc<tokio::sync::Mutex<::uni_db::Session>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     isolation_level: Option<String>,
 }
 
 #[pymethods]
 impl AsyncTransactionBuilder {
     /// Set transaction timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set isolation level (currently only "serialized" is supported).
@@ -3415,13 +3411,13 @@ impl AsyncTransactionBuilder {
     /// Start the transaction.
     fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let session = self.session.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let isolation_level = self.isolation_level.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = session.lock().await;
             let mut builder = guard.tx_with();
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(ref level) = isolation_level {
                 match level.to_lowercase().as_str() {
@@ -3459,15 +3455,15 @@ impl AsyncTransactionBuilder {
 
 /// Async bulk writer for high-throughput data ingestion.
 ///
-/// Uses `std::sync::Mutex` + `spawn_blocking` because `BulkWriter`'s progress
-/// callback (`Box<dyn Fn + Send>`) is not `Sync`, so it can't be held across
-/// `.await` points in a `tokio::sync::Mutex`.
+/// Tasks and threads may share one writer: their calls run one after the
+/// other. A call made from the writer's own `on_progress` callback raises
+/// `RuntimeError`.
 #[pyclass]
 pub struct AsyncBulkWriter {
     // Shares `BulkWriterState` with the sync wrapper: abort-after-commit must
     // raise while abort-after-abort stays a no-op, and `Option` cannot tell
     // those apart. See crate::builders::BulkWriterState.
-    inner: Arc<std::sync::Mutex<crate::builders::BulkWriterState>>,
+    inner: Arc<Shared<crate::builders::BulkWriterState>>,
     /// The load's id; see the sync `BulkWriter`.
     load_id: String,
 }
@@ -3499,18 +3495,13 @@ impl AsyncBulkWriter {
         }
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // BulkWriter is !Sync (progress callback), use spawn_blocking
-            let vids = tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let writer = guard.active_mut("bulk")?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(writer.insert_vertices(&label, rust_props))
+            let vids = run_shared(inner, move |state, runtime| {
+                let writer = state.active_mut("bulk")?;
+                runtime
+                    .block_on(writer.insert_vertices(&label, rust_props))
                     .map_err(crate::exceptions::anyhow_to_pyerr)
             })
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
+            .await?;
             Ok(vids.into_iter().map(|v| v.as_u64()).collect::<Vec<_>>())
         })
     }
@@ -3536,67 +3527,52 @@ impl AsyncBulkWriter {
         }
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let writer = guard.active_mut("bulk")?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(writer.insert_edges(&edge_type, rust_edges))
-                    .map_err(crate::exceptions::anyhow_to_pyerr)
+            run_shared(inner, move |state, runtime| {
+                let writer = state.active_mut("bulk")?;
+                runtime
+                    .block_on(writer.insert_edges(&edge_type, rust_edges))
+                    .map_err(crate::exceptions::anyhow_to_pyerr)?;
+                Ok(())
             })
             .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
-            Ok(())
         })
     }
 
     /// Get current bulk load statistics.
-    fn stats(&self) -> PyResult<BulkStats> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let writer = guard.active_ref("bulk")?;
-        let s = writer.stats();
-        Ok(BulkStats::from(s))
+    ///
+    /// This and the two getters below are not awaitable: while an insert is
+    /// running they block the calling thread, though not the interpreter,
+    /// until it has ended.
+    fn stats(&self, py: Python<'_>) -> PyResult<BulkStats> {
+        self.inner.with(py, |state| {
+            Ok(BulkStats::from(state.active_mut("bulk")?.stats()))
+        })
     }
 
     /// Get labels that have been written to.
-    fn touched_labels(&self) -> PyResult<Vec<String>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let writer = guard.active_ref("bulk")?;
-        Ok(writer.touched_labels())
+    fn touched_labels(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.inner
+            .with(py, |state| Ok(state.active_mut("bulk")?.touched_labels()))
     }
 
     /// Get edge types that have been written to.
-    fn touched_edge_types(&self) -> PyResult<Vec<String>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let writer = guard.active_ref("bulk")?;
-        Ok(writer.touched_edge_types())
+    fn touched_edge_types(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.inner.with(py, |state| {
+            Ok(state.active_mut("bulk")?.touched_edge_types())
+        })
     }
 
     /// Commit all pending data and rebuild indexes.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let stats = tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let writer = guard.take_for_commit()?;
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(writer.commit())
+            let stats = run_shared(inner, |state, runtime| {
+                let writer = state.take_for_commit()?;
+                runtime
+                    .block_on(writer.commit())
                     .map_err(crate::exceptions::anyhow_to_pyerr)
             })
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
+            .await?;
             Ok(BulkStats::from(&stats))
         })
     }
@@ -3605,20 +3581,13 @@ impl AsyncBulkWriter {
     fn abort<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                if let Some(writer) = guard.take_for_abort()? {
-                    let rt = tokio::runtime::Handle::current();
-                    rt.block_on(writer.abort())
-                        .map_err(crate::exceptions::anyhow_to_pyerr)?;
-                }
-                Ok::<_, PyErr>(())
+            run_shared(inner, |state, runtime| match state.take_for_abort()? {
+                Some(writer) => runtime
+                    .block_on(writer.abort())
+                    .map_err(crate::exceptions::anyhow_to_pyerr),
+                None => Ok(()),
             })
             .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))??;
-            Ok(())
         })
     }
 
@@ -3638,17 +3607,15 @@ impl AsyncBulkWriter {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut guard = inner.lock().unwrap();
-                // Only auto-abort a still-active load; `take_for_abort` on a
-                // committed one is an error and __aexit__ must not raise it.
-                if let Ok(Some(writer)) = guard.take_for_abort() {
-                    let rt = tokio::runtime::Handle::current();
-                    let _ = rt.block_on(writer.abort());
+            run_shared(inner, |state, runtime| {
+                // A failed abort is not raised over the exception, if any,
+                // that ended the block.
+                if let Some(writer) = state.take_if_active() {
+                    let _ = runtime.block_on(writer.abort());
                 }
+                Ok(())
             })
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+            .await?;
             Ok(false)
         })
     }
@@ -3732,7 +3699,8 @@ impl AsyncQueryCursor {
         let cursor = self.cursor.clone();
         let buffer = self.buffer.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut rows = Vec::with_capacity(n);
+            // Not `with_capacity(n)`: `n` is the caller's, and usually an upper bound.
+            let mut rows = Vec::new();
             for _ in 0..n {
                 match next_row_async(&cursor, &buffer).await {
                     Ok(Some(row)) => rows.push(row),
@@ -3833,7 +3801,7 @@ pub struct AsyncSessionQueryBuilder {
     inner: Arc<tokio::sync::Mutex<::uni_db::Session>>,
     cypher: String,
     params: HashMap<String, Py<PyAny>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_memory: Option<usize>,
     cancellation_token: Option<crate::types::PyCancellationToken>,
 }
@@ -3856,9 +3824,9 @@ impl AsyncSessionQueryBuilder {
     }
 
     /// Set query timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum memory in bytes.
@@ -3881,7 +3849,7 @@ impl AsyncSessionQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -3890,8 +3858,8 @@ impl AsyncSessionQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -3912,7 +3880,7 @@ impl AsyncSessionQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -3921,8 +3889,8 @@ impl AsyncSessionQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -3948,7 +3916,7 @@ impl AsyncSessionQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -3957,8 +3925,8 @@ impl AsyncSessionQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -3988,14 +3956,14 @@ impl AsyncSessionQueryBuilder {
             inner,
             cypher,
             params,
-            timeout_secs,
+            timeout,
             max_memory,
             cancellation_token,
         } = self;
         let rust_params = convert::convert_params_ref(py, params)?;
         let inner = inner.clone();
         let cypher = cypher.clone();
-        let timeout_secs = *timeout_secs;
+        let timeout = *timeout;
         let max_memory = *max_memory;
         let cancel_token = cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4004,8 +3972,8 @@ impl AsyncSessionQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4030,7 +3998,7 @@ impl AsyncSessionQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4039,8 +4007,8 @@ impl AsyncSessionQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4068,7 +4036,7 @@ pub struct AsyncSessionLocyBuilder {
     inner: Arc<tokio::sync::Mutex<::uni_db::Session>>,
     program: String,
     params: HashMap<String, Py<PyAny>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_iterations: Option<usize>,
     locy_config: Option<::uni_locy::LocyConfig>,
     cancellation_token: Option<crate::types::PyCancellationToken>,
@@ -4093,9 +4061,9 @@ impl AsyncSessionLocyBuilder {
     }
 
     /// Set evaluation timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum fixpoint iterations.
@@ -4141,7 +4109,7 @@ impl AsyncSessionLocyBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let program = self.program.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_iterations = self.max_iterations;
         let max_memory = self.max_memory;
         let locy_config = self.locy_config.clone();
@@ -4161,8 +4129,8 @@ impl AsyncSessionLocyBuilder {
                     if let Some(c) = locy_config {
                         builder = builder.with_config(c);
                     }
-                    if let Some(t) = timeout_secs {
-                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    if let Some(t) = timeout {
+                        builder = builder.timeout(t);
                     }
                     if let Some(n) = max_iterations {
                         builder = builder.max_iterations(n);
@@ -4192,7 +4160,7 @@ impl AsyncSessionLocyBuilder {
             inner,
             program,
             params,
-            timeout_secs,
+            timeout,
             max_iterations,
             locy_config,
             cancellation_token,
@@ -4201,7 +4169,7 @@ impl AsyncSessionLocyBuilder {
         let rust_params = convert::convert_params_ref(py, params)?;
         let inner = inner.clone();
         let program = program.clone();
-        let timeout_secs = *timeout_secs;
+        let timeout = *timeout;
         let max_iterations = *max_iterations;
         let locy_config = locy_config.clone();
         let cancel_token = cancellation_token.as_ref().map(|ct| ct.inner.clone());
@@ -4217,8 +4185,8 @@ impl AsyncSessionLocyBuilder {
                     if let Some(config) = locy_config {
                         builder = builder.with_config(config);
                     }
-                    if let Some(t) = timeout_secs {
-                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    if let Some(t) = timeout {
+                        builder = builder.timeout(t);
                     }
                     if let Some(n) = max_iterations {
                         builder = builder.max_iterations(n);
@@ -4247,7 +4215,7 @@ impl AsyncSessionLocyBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let program = self.program.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_iterations = self.max_iterations;
         let max_memory = self.max_memory;
         let locy_config = self.locy_config.clone();
@@ -4267,8 +4235,8 @@ impl AsyncSessionLocyBuilder {
                     if let Some(c) = locy_config {
                         builder = builder.with_config(c);
                     }
-                    if let Some(t) = timeout_secs {
-                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    if let Some(t) = timeout {
+                        builder = builder.timeout(t);
                     }
                     if let Some(n) = max_iterations {
                         builder = builder.max_iterations(n);
@@ -4305,7 +4273,7 @@ pub struct AsyncTxQueryBuilder {
     inner: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
     cypher: String,
     params: HashMap<String, Py<PyAny>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_memory: Option<usize>,
     /// Mirrors the sync `TxQueryBuilder`; the cross-language surfaces must not
     /// drift apart.
@@ -4321,9 +4289,9 @@ impl AsyncTxQueryBuilder {
     }
 
     /// Set query timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Cap the memory this query may use, in bytes.
@@ -4346,7 +4314,7 @@ impl AsyncTxQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4356,8 +4324,8 @@ impl AsyncTxQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(&k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4382,7 +4350,7 @@ impl AsyncTxQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4392,8 +4360,8 @@ impl AsyncTxQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(&k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4414,7 +4382,7 @@ impl AsyncTxQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4424,8 +4392,8 @@ impl AsyncTxQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(&k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4451,7 +4419,7 @@ impl AsyncTxQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4461,8 +4429,8 @@ impl AsyncTxQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(&k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4486,7 +4454,7 @@ impl AsyncTxQueryBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4496,8 +4464,8 @@ impl AsyncTxQueryBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(&k, v);
             }
-            if let Some(t) = timeout_secs {
-                builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
             }
             if let Some(m) = max_memory {
                 builder = builder.max_memory(m);
@@ -4525,7 +4493,7 @@ pub struct AsyncTxExecuteBuilder {
     inner: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
     cypher: String,
     params: HashMap<String, Py<PyAny>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_memory: Option<usize>,
     cancellation_token: Option<crate::types::PyCancellationToken>,
 }
@@ -4539,7 +4507,7 @@ impl AsyncTxExecuteBuilder {
             inner,
             cypher,
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -4549,12 +4517,12 @@ impl AsyncTxExecuteBuilder {
 /// Apply an execute builder's options to the Rust `ExecuteBuilder`.
 fn apply_execute_options(
     mut builder: ::uni_db::ExecuteBuilder<'_>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_memory: Option<usize>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
 ) -> ::uni_db::ExecuteBuilder<'_> {
-    if let Some(t) = timeout_secs {
-        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
     }
     if let Some(m) = max_memory {
         builder = builder.max_memory(m);
@@ -4574,9 +4542,9 @@ impl AsyncTxExecuteBuilder {
     }
 
     /// Set execution timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Cap the memory this mutation may reserve, in bytes.
@@ -4599,7 +4567,7 @@ impl AsyncTxExecuteBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4609,7 +4577,7 @@ impl AsyncTxExecuteBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            let builder = apply_execute_options(builder, timeout_secs, max_memory, cancel_token);
+            let builder = apply_execute_options(builder, timeout, max_memory, cancel_token);
             let result = builder
                 .run()
                 .await
@@ -4629,7 +4597,7 @@ impl AsyncTxExecuteBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let cypher = self.cypher.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -4639,7 +4607,7 @@ impl AsyncTxExecuteBuilder {
             for (k, v) in rust_params {
                 builder = builder.param(k, v);
             }
-            let builder = apply_execute_options(builder, timeout_secs, max_memory, cancel_token);
+            let builder = apply_execute_options(builder, timeout, max_memory, cancel_token);
             let (result, profile) = builder
                 .profile()
                 .await
@@ -4667,7 +4635,7 @@ pub struct AsyncTxLocyBuilder {
     inner: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
     program: String,
     params: HashMap<String, Py<PyAny>>,
-    timeout_secs: Option<f64>,
+    timeout: Option<std::time::Duration>,
     max_iterations: Option<usize>,
     locy_config: Option<::uni_locy::LocyConfig>,
     cancellation_token: Option<crate::types::PyCancellationToken>,
@@ -4683,9 +4651,9 @@ impl AsyncTxLocyBuilder {
     }
 
     /// Set evaluation timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum fixpoint iterations.
@@ -4731,7 +4699,7 @@ impl AsyncTxLocyBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let program = self.program.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_iterations = self.max_iterations;
         let max_memory = self.max_memory;
         let locy_config = self.locy_config.clone();
@@ -4752,8 +4720,8 @@ impl AsyncTxLocyBuilder {
                     if let Some(c) = locy_config {
                         builder = builder.with_config(c);
                     }
-                    if let Some(t) = timeout_secs {
-                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    if let Some(t) = timeout {
+                        builder = builder.timeout(t);
                     }
                     if let Some(n) = max_iterations {
                         builder = builder.max_iterations(n);
@@ -4783,7 +4751,7 @@ impl AsyncTxLocyBuilder {
         let rust_params = convert::convert_params_ref(py, &self.params)?;
         let inner = self.inner.clone();
         let program = self.program.clone();
-        let timeout_secs = self.timeout_secs;
+        let timeout = self.timeout;
         let max_iterations = self.max_iterations;
         let max_memory = self.max_memory;
         let locy_config = self.locy_config.clone();
@@ -4804,8 +4772,8 @@ impl AsyncTxLocyBuilder {
                     if let Some(c) = locy_config {
                         builder = builder.with_config(c);
                     }
-                    if let Some(t) = timeout_secs {
-                        builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+                    if let Some(t) = timeout {
+                        builder = builder.timeout(t);
                     }
                     if let Some(n) = max_iterations {
                         builder = builder.max_iterations(n);
@@ -5333,6 +5301,7 @@ impl AsyncForkBuilder {
             let rule_plugins = forked.rules().clone_plugin_context();
             let params_arc = forked.params().clone_store_arc();
             Ok(AsyncSession {
+                cancel: forked.cancel_handle(),
                 inner: Arc::new(tokio::sync::Mutex::new(forked)),
                 rule_registry_arc: rule_reg,
                 rule_plugins,

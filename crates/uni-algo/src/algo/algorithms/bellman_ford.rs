@@ -8,7 +8,7 @@
 //! Detects negative cycles.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, shortens};
 use uni_common::core::id::Vid;
 
 pub struct BellmanFord;
@@ -96,7 +96,7 @@ impl Algorithm for BellmanFord {
                     1.0
                 };
 
-                if dist[u] + weight < dist[v] {
+                if shortens(dist[u] + weight, dist[v], weight) {
                     has_negative_cycle = true;
                     break;
                 }

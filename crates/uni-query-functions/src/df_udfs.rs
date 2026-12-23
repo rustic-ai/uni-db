@@ -2807,11 +2807,9 @@ fn value_to_columnar(val: &Value) -> DFResult<ColumnarValue> {
                     days,
                     nanos,
                 } => ScalarValue::IntervalMonthDayNano(Some(
-                    arrow::datatypes::IntervalMonthDayNano {
-                        months: *months as i32,
-                        days: *days as i32,
-                        nanoseconds: *nanos,
-                    },
+                    crate::datetime::to_interval(*months, *days, *nanos).map_err(|e| {
+                        datafusion::error::DataFusionError::Execution(e.to_string())
+                    })?,
                 )),
                 TemporalValue::Btic { lo, hi, meta } => {
                     let btic = uni_btic::Btic::new(*lo, *hi, *meta).map_err(|e| {

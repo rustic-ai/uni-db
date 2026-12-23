@@ -7,7 +7,7 @@
 //! Uses Johnson's algorithm with SCC decomposition optimization.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::{Algorithm, Scc, SccConfig};
+use crate::algo::algorithms::{Algorithm, Scc, SccConfig, on_growing_stack};
 use std::collections::{HashMap, HashSet};
 use uni_common::core::id::Vid;
 
@@ -48,16 +48,18 @@ impl Algorithm for ElementaryCircuits {
         let scc_res = Scc::run(graph, SccConfig::default());
 
         let mut scc_map: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut component = vec![0u64; graph.vertex_count()];
         for (vid, cid) in scc_res.components {
             if let Some(slot) = graph.to_slot(vid) {
                 scc_map.entry(cid).or_default().push(slot);
+                component[slot as usize] = cid;
             }
         }
 
         let mut cycles = Vec::new();
         let mut count = 0;
 
-        for nodes in scc_map.values() {
+        for (&cid, nodes) in &scc_map {
             if nodes.len() < 2 {
                 // Check self loop
                 if nodes.len() == 1 {
@@ -83,13 +85,10 @@ impl Algorithm for ElementaryCircuits {
             let mut scc_nodes = nodes.clone();
             scc_nodes.sort(); // Process in order
 
-            for (i, &start_node) in scc_nodes.iter().enumerate() {
+            for &start_node in &scc_nodes {
                 if count >= config.limit {
                     break;
                 }
-
-                // Subgraph induced by {v | v >= start_node}
-                let sub_scc = &scc_nodes[i..];
 
                 // DFS state
                 let mut stack = Vec::new();
@@ -98,7 +97,8 @@ impl Algorithm for ElementaryCircuits {
 
                 let mut ctx = CircuitCtx {
                     graph,
-                    scc_nodes: sub_scc,
+                    component: &component,
+                    scc: cid,
                     stack: &mut stack,
                     blocked: &mut blocked,
                     block_map: &mut block_map,
@@ -117,13 +117,24 @@ impl Algorithm for ElementaryCircuits {
 
 struct CircuitCtx<'a> {
     graph: &'a GraphProjection,
-    scc_nodes: &'a [u32],
+    /// The strongly connected component of every slot.
+    component: &'a [u64],
+    /// The component being searched.
+    scc: u64,
     stack: &'a mut Vec<Vid>,
     blocked: &'a mut HashSet<u32>,
     block_map: &'a mut HashMap<u32, HashSet<u32>>,
     cycles: &'a mut Vec<Vec<Vid>>,
     config: &'a ElementaryCircuitsConfig,
     count: &'a mut usize,
+}
+
+impl CircuitCtx<'_> {
+    /// Whether `v` is in the subgraph searched from `start_node`: the slots of
+    /// this component from `start_node` up.
+    fn contains(&self, v: u32, start_node: u32) -> bool {
+        v >= start_node && self.component[v as usize] == self.scc
+    }
 }
 
 fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
@@ -145,7 +156,7 @@ fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
 
     // Neighbors in SCC
     for &v in ctx.graph.out_neighbors(u) {
-        if !ctx.scc_nodes.contains(&v) {
+        if !ctx.contains(v, start_node) {
             continue;
         }
 
@@ -158,7 +169,7 @@ fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
             }
         } else if !ctx.blocked.contains(&v) {
             if ctx.stack.len() < ctx.config.max_length {
-                if circuit(v, start_node, ctx) {
+                if on_growing_stack(|| circuit(v, start_node, ctx)) {
                     found = true;
                 }
             } else {
@@ -172,7 +183,7 @@ fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
         unblock(u, ctx.blocked, ctx.block_map);
     } else {
         for &v in ctx.graph.out_neighbors(u) {
-            if ctx.scc_nodes.contains(&v) {
+            if ctx.contains(v, start_node) {
                 ctx.block_map.entry(v).or_default().insert(u);
             }
         }
@@ -183,12 +194,11 @@ fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
 }
 
 fn unblock(u: u32, blocked: &mut HashSet<u32>, block_map: &mut HashMap<u32, HashSet<u32>>) {
-    blocked.remove(&u);
-    if let Some(list) = block_map.remove(&u) {
-        for w in list {
-            if blocked.contains(&w) {
-                unblock(w, blocked, block_map);
-            }
+    let mut pending = vec![u];
+    while let Some(u) = pending.pop() {
+        blocked.remove(&u);
+        if let Some(list) = block_map.remove(&u) {
+            pending.extend(list.into_iter().filter(|w| blocked.contains(w)));
         }
     }
 }

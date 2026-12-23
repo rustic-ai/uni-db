@@ -97,16 +97,24 @@ pub fn classify_temporal(s: &str) -> Option<TemporalType> {
         return is_iso_duration_shaped(base).then_some(TemporalType::Duration);
     }
 
+    // Compared byte by byte: this runs on any text, and a character of
+    // several bytes may straddle the places a digit would have.
+    let bytes = base.as_bytes();
+    let digits_at = |at: std::ops::Range<usize>| {
+        bytes
+            .get(at)
+            .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+    };
+
     // Check for date component (YYYY-MM-DD pattern)
-    let has_date = base.len() >= 10
-        && base.as_bytes().get(4) == Some(&b'-')
-        && base.as_bytes().get(7) == Some(&b'-')
-        && base[..4].bytes().all(|b| b.is_ascii_digit())
-        && base[5..7].bytes().all(|b| b.is_ascii_digit())
-        && base[8..10].bytes().all(|b| b.is_ascii_digit());
+    let has_date = digits_at(0..4)
+        && bytes.get(4) == Some(&b'-')
+        && digits_at(5..7)
+        && bytes.get(7) == Some(&b'-')
+        && digits_at(8..10);
 
     // Check for T separator indicating datetime
-    let has_t = has_date && base.len() > 10 && base.as_bytes().get(10) == Some(&b'T');
+    let has_t = has_date && bytes.get(10) == Some(&b'T');
 
     if has_date && has_t {
         // Has both date and time components
@@ -120,10 +128,7 @@ pub fn classify_temporal(s: &str) -> Option<TemporalType> {
         Some(TemporalType::Date)
     } else {
         // Try time patterns: HH:MM:SS or HH:MM:SS.fff
-        let has_time = base.len() >= 5
-            && base.as_bytes().get(2) == Some(&b':')
-            && base[..2].bytes().all(|b| b.is_ascii_digit())
-            && base[3..5].bytes().all(|b| b.is_ascii_digit());
+        let has_time = digits_at(0..2) && bytes.get(2) == Some(&b':') && digits_at(3..5);
 
         if has_time {
             if has_timezone_suffix(base) {
@@ -144,17 +149,15 @@ fn has_timezone_suffix(s: &str) -> bool {
     }
     // Look for +HH:MM or -HH:MM at the end, accounting for possible [timezone]
     // Find last occurrence of + or - that could be a timezone offset
-    for (i, b) in s.bytes().enumerate().rev() {
-        if b == b'+' || b == b'-' {
-            let after = &s[i + 1..];
-            if after.len() >= 4
-                && after[..2].bytes().all(|b| b.is_ascii_digit())
-                && after.as_bytes().get(2) == Some(&b':')
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate().rev() {
+        if matches!(b, b'+' | b'-') {
+            // +HH:M.. or +HHMM
+            if let [h1, h2, third, fourth, ..] = bytes[i + 1..]
+                && h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && (third == b':' || (third.is_ascii_digit() && fourth.is_ascii_digit()))
             {
-                return true;
-            }
-            // Could be +HHMM format
-            if after.len() >= 4 && after[..4].bytes().all(|b| b.is_ascii_digit()) {
                 return true;
             }
         }
@@ -512,7 +515,7 @@ pub fn duration_to_micros(val: &Value) -> Result<i64> {
     match val {
         Value::String(s) => {
             let duration = parse_duration_to_cypher(s)?;
-            Ok(duration.to_micros())
+            duration.to_micros()
         }
         Value::Int(i) => Ok(*i),
         _ => Err(anyhow!("Expected duration value")),
@@ -603,7 +606,10 @@ fn parse_datetime_style_duration(s: &str) -> Result<CypherDuration> {
         .map_err(|_| anyhow!("Invalid months"))?;
     let day_val: i64 = date_parts[2].parse().map_err(|_| anyhow!("Invalid days"))?;
 
-    let months = years * 12 + month_val;
+    let months = years
+        .checked_mul(12)
+        .and_then(|m| m.checked_add(month_val))
+        .ok_or_else(duration_out_of_range)?;
     let days = day_val;
 
     // Parse time part: HH:MM:SS.fff
@@ -621,14 +627,52 @@ fn parse_datetime_style_duration(s: &str) -> Result<CypherDuration> {
         let seconds: f64 = time_parts[2]
             .parse()
             .map_err(|_| anyhow!("Invalid seconds"))?;
-        (hours * 3600.0 * NANOS_PER_SECOND as f64
-            + minutes * 60.0 * NANOS_PER_SECOND as f64
-            + seconds * NANOS_PER_SECOND as f64) as i64
+        whole_component(
+            hours * 3600.0 * NANOS_PER_SECOND as f64
+                + minutes * 60.0 * NANOS_PER_SECOND as f64
+                + seconds * NANOS_PER_SECOND as f64,
+        )?
     } else {
         0
     };
 
-    Ok(CypherDuration::new(months, days, nanos))
+    CypherDuration::constructed(months, days, nanos)
+}
+
+/// A whole duration component, or an error where 64 bits cannot hold it.
+///
+/// `as i64` would turn it into the largest component instead.
+fn whole_component(value: f64) -> Result<i64> {
+    // 2^63 is exact as a float; `i64::MAX` is not.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if value > -LIMIT && value < LIMIT {
+        Ok(value as i64)
+    } else {
+        Err(duration_out_of_range())
+    }
+}
+
+/// The column form of a duration.
+///
+/// # Errors
+///
+/// Fails if `months` or `days` does not fit the 32 bits a column has for each.
+pub(crate) fn to_interval(
+    months: i64,
+    days: i64,
+    nanos: i64,
+) -> Result<arrow::datatypes::IntervalMonthDayNano> {
+    let narrow = |n: i64| i32::try_from(n).map_err(|_| duration_out_of_range());
+    Ok(arrow::datatypes::IntervalMonthDayNano::new(
+        narrow(months)?,
+        narrow(days)?,
+        nanos,
+    ))
+}
+
+/// The error for a duration component past its range.
+fn duration_out_of_range() -> anyhow::Error {
+    anyhow!("ArgumentError: duration out of range")
 }
 
 /// Parse ISO 8601 duration format to CypherDuration (preserves month/day/time components).
@@ -646,6 +690,10 @@ fn parse_iso8601_duration_cypher(s: &str) -> Result<CypherDuration> {
     let mut months: i64 = 0;
     let mut days: i64 = 0;
     let mut nanos: i64 = 0;
+    let add = |total: &mut i64, part: i64| -> Result<()> {
+        *total = total.checked_add(part).ok_or_else(duration_out_of_range)?;
+        Ok(())
+    };
     let mut in_time_part = false;
     let mut num_buf = String::new();
     let mut saw_designator = false;
@@ -676,56 +724,71 @@ fn parse_iso8601_duration_cypher(s: &str) -> Result<CypherDuration> {
             match c {
                 'Y' | 'y' => {
                     // Cascade: whole years → months, fractional years → via average Gregorian year
-                    let whole = num.trunc() as i64;
+                    let whole = whole_component(num.trunc())?;
                     let frac = num.fract();
-                    months += whole * 12;
+                    months = whole
+                        .checked_mul(12)
+                        .and_then(|m| months.checked_add(m))
+                        .ok_or_else(duration_out_of_range)?;
                     if frac != 0.0 {
                         // Fractional year → fractional months → cascade
                         let frac_months = frac * 12.0;
                         let whole_frac_months = frac_months.trunc() as i64;
                         let frac_frac_months = frac_months.fract();
-                        months += whole_frac_months;
+                        add(&mut months, whole_frac_months)?;
                         // Cascade remaining fractional months via average Gregorian month (2,629,746 seconds)
                         let frac_secs = frac_frac_months * 2_629_746.0;
                         let extra_days = (frac_secs / SECONDS_PER_DAY as f64).trunc() as i64;
                         let remaining_secs =
                             frac_secs - (extra_days as f64 * SECONDS_PER_DAY as f64);
-                        days += extra_days;
-                        nanos += (remaining_secs * NANOS_PER_SECOND as f64) as i64;
+                        add(&mut days, extra_days)?;
+                        add(
+                            &mut nanos,
+                            whole_component(remaining_secs * NANOS_PER_SECOND as f64)?,
+                        )?;
                     }
                 }
                 'M' if !in_time_part => {
                     // Cascade: whole months, fractional months → days + nanos via average Gregorian month
-                    let whole = num.trunc() as i64;
+                    let whole = whole_component(num.trunc())?;
                     let frac = num.fract();
-                    months += whole;
+                    add(&mut months, whole)?;
                     if frac != 0.0 {
                         let frac_secs = frac * 2_629_746.0;
                         let extra_days = (frac_secs / SECONDS_PER_DAY as f64).trunc() as i64;
                         let remaining_secs =
                             frac_secs - (extra_days as f64 * SECONDS_PER_DAY as f64);
-                        days += extra_days;
-                        nanos += (remaining_secs * NANOS_PER_SECOND as f64) as i64;
+                        add(&mut days, extra_days)?;
+                        add(
+                            &mut nanos,
+                            whole_component(remaining_secs * NANOS_PER_SECOND as f64)?,
+                        )?;
                     }
                 }
                 'W' | 'w' => {
                     // Cascade: weeks to days, fractional days to nanos
                     let total_days_f = num * 7.0;
-                    let whole = total_days_f.trunc() as i64;
+                    let whole = whole_component(total_days_f.trunc())?;
                     let frac = total_days_f.fract();
-                    days += whole;
-                    nanos += (frac * NANOS_PER_DAY as f64) as i64;
+                    add(&mut days, whole)?;
+                    add(&mut nanos, whole_component(frac * NANOS_PER_DAY as f64)?)?;
                 }
                 'D' | 'd' => {
                     // Cascade: whole days, fractional days to nanos
-                    let whole = num.trunc() as i64;
+                    let whole = whole_component(num.trunc())?;
                     let frac = num.fract();
-                    days += whole;
-                    nanos += (frac * NANOS_PER_DAY as f64) as i64;
+                    add(&mut days, whole)?;
+                    add(&mut nanos, whole_component(frac * NANOS_PER_DAY as f64)?)?;
                 }
-                'H' | 'h' => nanos += (num * 3600.0 * NANOS_PER_SECOND as f64) as i64,
-                'M' | 'm' if in_time_part => nanos += (num * 60.0 * NANOS_PER_SECOND as f64) as i64,
-                'S' | 's' => nanos += (num * NANOS_PER_SECOND as f64) as i64,
+                'H' | 'h' => add(
+                    &mut nanos,
+                    whole_component(num * 3600.0 * NANOS_PER_SECOND as f64)?,
+                )?,
+                'M' | 'm' if in_time_part => add(
+                    &mut nanos,
+                    whole_component(num * 60.0 * NANOS_PER_SECOND as f64)?,
+                )?,
+                'S' | 's' => add(&mut nanos, whole_component(num * NANOS_PER_SECOND as f64)?)?,
                 _ => return Err(anyhow!("Invalid ISO 8601 duration designator: {}", c)),
             }
         }
@@ -744,7 +807,7 @@ fn parse_iso8601_duration_cypher(s: &str) -> Result<CypherDuration> {
         return Err(anyhow!("Invalid ISO 8601 duration: no components"));
     }
 
-    Ok(CypherDuration::new(months, days, nanos))
+    CypherDuration::constructed(months, days, nanos)
 }
 
 // ============================================================================
@@ -1133,7 +1196,7 @@ fn parse_as_utc(s: &str) -> Result<DateTime<Utc>> {
 
     if let Some(tz) = tz_info {
         let offset = tz.offset_for_local(&local_ndt)?;
-        let utc_ndt = local_ndt - Duration::seconds(offset.local_minus_utc() as i64);
+        let utc_ndt = add_seconds(local_ndt, -i64::from(offset.local_minus_utc()))?;
         Ok(DateTime::<Utc>::from_naive_utc_and_offset(utc_ndt, Utc))
     } else {
         Ok(DateTime::<Utc>::from_naive_utc_and_offset(local_ndt, Utc))
@@ -1870,11 +1933,11 @@ fn build_date_from_week(year: i32, week: u32, day_of_week: u32) -> Result<NaiveD
 
     // Find Monday of week 1
     let iso_week_day = jan4.weekday().num_days_from_monday();
-    let week1_monday = jan4 - Duration::days(iso_week_day as i64);
+    let week1_monday = add_days(jan4, -i64::from(iso_week_day))?;
 
     // Calculate target date
     let days_offset = ((week - 1) * 7 + (day_of_week - 1)) as i64;
-    Ok(week1_monday + Duration::days(days_offset))
+    add_days(week1_monday, days_offset)
 }
 
 /// Compute the 1-based day-of-quarter for a given date.
@@ -1896,7 +1959,7 @@ fn build_date_from_quarter(year: i32, quarter: u32, day_of_quarter: u32) -> Resu
         .ok_or_else(|| anyhow!("Invalid quarter start"))?;
 
     // Add days (day_of_quarter is 1-based)
-    let result = quarter_start + Duration::days((day_of_quarter - 1) as i64);
+    let result = add_days(quarter_start, i64::from(day_of_quarter) - 1)?;
 
     // Validate the result is still in the same quarter
     let result_quarter = (result.month() - 1) / 3 + 1;
@@ -2186,6 +2249,21 @@ fn parse_time_string(s: &str) -> Result<NaiveTime> {
         .map_err(|_| anyhow!("Invalid time format"))
 }
 
+/// Splits a trailing `[timezone name]` off a temporal string.
+///
+/// # Errors
+///
+/// Fails if the bracket is not closed at the end of the string.
+fn split_timezone_name(s: &str) -> Result<(&str, Option<String>)> {
+    let Some((base, rest)) = s.split_once('[') else {
+        return Ok((s, None));
+    };
+    let name = rest
+        .strip_suffix(']')
+        .ok_or_else(|| anyhow!("Unclosed timezone name in '{s}'"))?;
+    Ok((base, Some(name.to_string())))
+}
+
 /// Parse a string as time with timezone, preferring time interpretation over date.
 ///
 /// This is used by `eval_time` where the input is known to be a time value.
@@ -2193,12 +2271,7 @@ fn parse_time_string(s: &str) -> Result<NaiveTime> {
 /// that would otherwise be misinterpreted as a date (year 2140, February).
 fn parse_time_string_with_tz(s: &str) -> Result<(NaiveTime, Option<TimezoneInfo>)> {
     // Strip bracketed timezone suffix
-    let (datetime_part, tz_name) = if let Some(bracket_pos) = s.find('[') {
-        let tz_name = s[bracket_pos + 1..s.len() - 1].to_string();
-        (&s[..bracket_pos], Some(tz_name))
-    } else {
-        (s, None)
-    };
+    let (datetime_part, tz_name) = split_timezone_name(s)?;
 
     // Try plain time formats first (no timezone)
     if let Ok(time) = try_parse_naive_time(datetime_part) {
@@ -2328,8 +2401,9 @@ fn parse_timezone_offset(tz: &str) -> Result<i32> {
         return Ok(0);
     }
 
-    // Must start with + or - and have at least HH (3 chars total)
-    if tz.len() >= 3 && (tz.starts_with('+') || tz.starts_with('-')) {
+    // Must start with + or - and have at least HH (3 chars total). ASCII only,
+    // since the fields below are cut out by position.
+    if tz.is_ascii() && tz.len() >= 3 && (tz.starts_with('+') || tz.starts_with('-')) {
         let sign = if tz.starts_with('-') { -1 } else { 1 };
         let hours: i32 = tz[1..3]
             .parse()
@@ -2407,11 +2481,7 @@ fn eval_datetime(args: &[Value]) -> Result<Value> {
                 }
                 None => (0, None),
             };
-            Ok(datetime_value_from_local_and_offset(
-                &ndt,
-                offset_secs,
-                tz_name,
-            ))
+            datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
         }
         Value::Temporal(TemporalValue::DateTime { .. }) => Ok(args[0].clone()),
         // Cross-type: convert any temporal to datetime (add UTC timezone)
@@ -2433,7 +2503,7 @@ fn eval_datetime(args: &[Value]) -> Result<Value> {
                 TemporalValue::Time { offset_seconds, .. } => *offset_seconds,
                 _ => 0,
             };
-            Ok(datetime_value_from_local_and_offset(&ndt, offset, None))
+            datetime_value_from_local_and_offset(&ndt, offset, None)
         }
         Value::Map(map) => {
             check_temporal_map(TemporalMapKind::DateTime, map)?;
@@ -2541,11 +2611,11 @@ fn datetime_value_from_local_and_offset(
     local_ndt: &NaiveDateTime,
     offset_seconds: i32,
     timezone_name: Option<String>,
-) -> Value {
-    let utc_ndt = *local_ndt - Duration::seconds(offset_seconds as i64);
+) -> Result<Value> {
+    let utc_ndt = add_seconds(*local_ndt, -i64::from(offset_seconds))?;
     let utc_dt = DateTime::<Utc>::from_naive_utc_and_offset(utc_ndt, Utc);
 
-    if let Some(nanos) = utc_dt.timestamp_nanos_opt() {
+    Ok(if let Some(nanos) = utc_dt.timestamp_nanos_opt() {
         Value::Temporal(TemporalValue::DateTime {
             nanos_since_epoch: nanos,
             offset_seconds,
@@ -2580,7 +2650,7 @@ fn datetime_value_from_local_and_offset(
             }
         };
         Value::String(rendered)
-    }
+    })
 }
 
 /// The instant described by `epochMillis` or `epochSeconds`, if either is given.
@@ -2621,7 +2691,7 @@ fn eval_datetime_from_map(map: &HashMap<String, Value>, with_timezone: bool) -> 
         return Ok(if with_timezone {
             // The epoch is defined in UTC, so the offset is zero and there is no
             // named zone to attach.
-            datetime_value_from_local_and_offset(&ndt, 0, None)
+            datetime_value_from_local_and_offset(&ndt, 0, None)?
         } else {
             localdatetime_value_from_naive(&ndt)
         });
@@ -2664,11 +2734,7 @@ fn eval_datetime_from_map(map: &HashMap<String, Value>, with_timezone: bool) -> 
                     (0, None) // Default to UTC, not source tz
                 };
 
-            return Ok(datetime_value_from_local_and_offset(
-                &ndt,
-                offset_secs,
-                tz_name,
-            ));
+            return datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name);
         } else {
             return Ok(localdatetime_value_from_naive(&ndt));
         }
@@ -2729,39 +2795,27 @@ fn eval_datetime_from_map(map: &HashMap<String, Value>, with_timezone: bool) -> 
             if let Some(ref src_tz) = source_tz {
                 // Timezone CONVERSION: source local → UTC → target local
                 let src_offset = src_tz.offset_for_local(&ndt)?;
-                let utc_ndt = ndt - Duration::seconds(src_offset.local_minus_utc() as i64);
+                let utc_ndt = add_seconds(ndt, -i64::from(src_offset.local_minus_utc()))?;
                 let target_offset = tz_info.offset_for_utc(&utc_ndt);
                 let offset_secs = target_offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                let target_local_ndt = utc_ndt + Duration::seconds(offset_secs as i64);
-                Ok(datetime_value_from_local_and_offset(
-                    &target_local_ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                let target_local_ndt = add_seconds(utc_ndt, i64::from(offset_secs))?;
+                datetime_value_from_local_and_offset(&target_local_ndt, offset_secs, tz_name)
             } else {
                 // Source has no timezone: just assign target timezone
                 let offset = tz_info.offset_for_local(&ndt)?;
                 let offset_secs = offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                Ok(datetime_value_from_local_and_offset(
-                    &ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
             }
         } else if let Some(ref tz) = source_tz {
             let offset = tz.offset_for_local(&ndt)?;
             let offset_secs = offset.local_minus_utc();
             let tz_name = tz.name().map(|s| s.to_string());
-            Ok(datetime_value_from_local_and_offset(
-                &ndt,
-                offset_secs,
-                tz_name,
-            ))
+            datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
         } else {
             // No timezone at all: default to UTC
-            Ok(datetime_value_from_local_and_offset(&ndt, 0, None))
+            datetime_value_from_local_and_offset(&ndt, 0, None)
         }
     } else {
         // localdatetime - no timezone
@@ -2835,39 +2889,27 @@ fn eval_datetime_from_date_and_time(
             if let Some(ref src_tz) = source_tz {
                 // Timezone CONVERSION: source local → UTC → target local
                 let src_offset = src_tz.offset_for_local(&ndt)?;
-                let utc_ndt = ndt - Duration::seconds(src_offset.local_minus_utc() as i64);
+                let utc_ndt = add_seconds(ndt, -i64::from(src_offset.local_minus_utc()))?;
                 let target_offset = tz_info.offset_for_utc(&utc_ndt);
                 let offset_secs = target_offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                let target_local_ndt = utc_ndt + Duration::seconds(offset_secs as i64);
-                Ok(datetime_value_from_local_and_offset(
-                    &target_local_ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                let target_local_ndt = add_seconds(utc_ndt, i64::from(offset_secs))?;
+                datetime_value_from_local_and_offset(&target_local_ndt, offset_secs, tz_name)
             } else {
                 // Source has no timezone: just assign target timezone
                 let offset = tz_info.offset_for_local(&ndt)?;
                 let offset_secs = offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                Ok(datetime_value_from_local_and_offset(
-                    &ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
             }
         } else if let Some(ref tz) = source_tz {
             let offset = tz.offset_for_local(&ndt)?;
             let offset_secs = offset.local_minus_utc();
             let tz_name = tz.name().map(|s| s.to_string());
-            Ok(datetime_value_from_local_and_offset(
-                &ndt,
-                offset_secs,
-                tz_name,
-            ))
+            datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
         } else {
             // No timezone at all: default to UTC
-            Ok(datetime_value_from_local_and_offset(&ndt, 0, None))
+            datetime_value_from_local_and_offset(&ndt, 0, None)
         }
     } else {
         Ok(localdatetime_value_from_naive(&ndt))
@@ -2926,39 +2968,27 @@ fn eval_datetime_from_projection(
             if let Some(ref src_tz) = source_tz {
                 // Timezone CONVERSION: source local → UTC → target local
                 let src_offset = src_tz.offset_for_local(&ndt)?;
-                let utc_ndt = ndt - Duration::seconds(src_offset.local_minus_utc() as i64);
+                let utc_ndt = add_seconds(ndt, -i64::from(src_offset.local_minus_utc()))?;
                 let target_offset = tz_info.offset_for_utc(&utc_ndt);
                 let offset_secs = target_offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                let target_local_ndt = utc_ndt + Duration::seconds(offset_secs as i64);
-                Ok(datetime_value_from_local_and_offset(
-                    &target_local_ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                let target_local_ndt = add_seconds(utc_ndt, i64::from(offset_secs))?;
+                datetime_value_from_local_and_offset(&target_local_ndt, offset_secs, tz_name)
             } else {
                 // Source has no timezone: just assign
                 let offset = tz_info.offset_for_local(&ndt)?;
                 let offset_secs = offset.local_minus_utc();
                 let tz_name = tz_info.name().map(|s| s.to_string());
-                Ok(datetime_value_from_local_and_offset(
-                    &ndt,
-                    offset_secs,
-                    tz_name,
-                ))
+                datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
             }
         } else if let Some(ref tz) = source_tz {
             let offset = tz.offset_for_local(&ndt)?;
             let offset_secs = offset.local_minus_utc();
             let tz_name = tz.name().map(|s| s.to_string());
-            Ok(datetime_value_from_local_and_offset(
-                &ndt,
-                offset_secs,
-                tz_name,
-            ))
+            datetime_value_from_local_and_offset(&ndt, offset_secs, tz_name)
         } else {
             // No timezone: default to UTC
-            Ok(datetime_value_from_local_and_offset(&ndt, 0, None))
+            datetime_value_from_local_and_offset(&ndt, 0, None)
         }
     } else {
         Ok(localdatetime_value_from_naive(&ndt))
@@ -3013,6 +3043,11 @@ fn iso_weekday(d: u32) -> Option<Weekday> {
 /// - `YYYY-DDD` (separator ordinal date)
 /// - `YYYY-MM`  (separator year-month)
 fn try_parse_compact_date(s: &str) -> Option<NaiveDate> {
+    // The fields are cut out by position, so no character may take two bytes.
+    if !s.is_ascii() {
+        return None;
+    }
+
     // 1. Separator ISO week dates: YYYY-Www-D (10 chars) or YYYY-Www (8 chars)
     if let Some(w_pos) = s.find("-W") {
         if w_pos == 4 {
@@ -3119,8 +3154,8 @@ fn try_parse_compact_time(s: &str) -> Option<NaiveTime> {
         (s, None)
     };
 
-    // Integer part must be all digits
-    if !integer_part.chars().all(|c| c.is_ascii_digit()) {
+    // Both parts must be all digits
+    if !s.is_ascii() || !integer_part.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
 
@@ -3209,12 +3244,7 @@ pub fn parse_datetime_with_tz(s: &str) -> Result<(NaiveDate, NaiveTime, Option<T
     let today = Utc::now().date_naive();
 
     // Check for named timezone suffix like [Europe/Stockholm]
-    let (datetime_part, tz_name) = if let Some(bracket_pos) = s.find('[') {
-        let tz_name = s[bracket_pos + 1..s.len() - 1].to_string();
-        (&s[..bracket_pos], Some(tz_name))
-    } else {
-        (s, None)
-    };
+    let (datetime_part, tz_name) = split_timezone_name(s)?;
 
     // Try parsing as full datetime with timezone
     if let Ok(dt) = DateTime::parse_from_rfc3339(datetime_part) {
@@ -3393,6 +3423,20 @@ impl CypherDuration {
         }
     }
 
+    /// A duration as a query constructs one.
+    ///
+    /// Columns hold months and days in 32 bits each, far past the range of a
+    /// date. A larger count would come back from one as another number, so
+    /// there is no such duration.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `months` or `days` does not fit 32 bits.
+    fn constructed(months: i64, days: i64, nanos: i64) -> Result<Self> {
+        to_interval(months, days, nanos)?;
+        Ok(Self::new(months, days, nanos))
+    }
+
     /// Convert this duration to a `Value::Temporal(TemporalValue::Duration)`.
     pub fn to_temporal_value(&self) -> Value {
         Value::Temporal(TemporalValue::Duration {
@@ -3404,17 +3448,11 @@ impl CypherDuration {
 
     /// Create from total microseconds (loses calendar semantics).
     pub fn from_micros(micros: i64) -> Self {
-        let total_nanos = micros * 1000;
-        let total_secs = total_nanos / NANOS_PER_SECOND;
-        let remaining_nanos = total_nanos % NANOS_PER_SECOND;
-
-        let days = total_secs / (24 * 3600);
-        let day_secs = total_secs % (24 * 3600);
-
+        // Days first: the whole count in nanoseconds may not fit 64 bits.
         Self {
             months: 0,
-            days,
-            nanos: day_secs * NANOS_PER_SECOND + remaining_nanos,
+            days: micros / MICROS_PER_DAY,
+            nanos: (micros % MICROS_PER_DAY) * 1_000,
         }
     }
 
@@ -3481,12 +3519,15 @@ impl CypherDuration {
     }
 
     /// Get total as microseconds (for arithmetic operations).
-    pub fn to_micros(&self) -> i64 {
-        let month_days = self.months * 30; // Approximate
-        let total_days = month_days + self.days;
-        let day_micros = total_days * MICROS_PER_DAY;
-        let nano_micros = self.nanos / 1000;
-        day_micros + nano_micros
+    ///
+    /// # Errors
+    ///
+    /// Fails if the total does not fit 64 bits.
+    pub fn to_micros(&self) -> Result<i64> {
+        let month_days = i128::from(self.months) * 30; // Approximate
+        let total_days = month_days + i128::from(self.days);
+        let total = total_days * i128::from(MICROS_PER_DAY) + i128::from(self.nanos / 1000);
+        i64::try_from(total).map_err(|_| duration_out_of_range())
     }
 
     /// Component-wise addition of two durations.
@@ -3508,8 +3549,17 @@ impl CypherDuration {
     }
 
     /// Negate all components.
-    pub fn negate(&self) -> CypherDuration {
-        CypherDuration::new(-self.months, -self.days, -self.nanos)
+    ///
+    /// # Errors
+    ///
+    /// Fails if a component is `i64::MIN`, which has no negation.
+    pub fn negate(&self) -> Result<CypherDuration> {
+        let neg = |n: i64| n.checked_neg().ok_or_else(duration_out_of_range);
+        Ok(CypherDuration::new(
+            neg(self.months)?,
+            neg(self.days)?,
+            neg(self.nanos)?,
+        ))
     }
 
     /// Multiply duration by a factor with fractional cascading.
@@ -3533,26 +3583,53 @@ impl CypherDuration {
 // Calendar-Aware Duration Arithmetic
 // ============================================================================
 
+/// The error for a result no date can hold.
+fn out_of_range() -> anyhow::Error {
+    anyhow!("ArgumentError: date arithmetic out of range")
+}
+
+/// `date` moved by `days`, or an error where there is no such date.
+///
+/// `chrono::Duration::days` panics on a count it cannot hold in milliseconds,
+/// and adding a duration panics past the last date.
+fn add_days(date: NaiveDate, days: i64) -> Result<NaiveDate> {
+    Duration::try_days(days)
+        .and_then(|d| date.checked_add_signed(d))
+        .ok_or_else(out_of_range)
+}
+
+/// `ndt` moved by `seconds`, or an error where there is no such instant.
+fn add_seconds(ndt: NaiveDateTime, seconds: i64) -> Result<NaiveDateTime> {
+    Duration::try_seconds(seconds)
+        .and_then(|d| ndt.checked_add_signed(d))
+        .ok_or_else(out_of_range)
+}
+
 /// Add months to a date with day-of-month clamping.
 ///
 /// If the resulting month has fewer days than the source day,
 /// the day is clamped to the last day of the month.
 /// For example, `Jan 31 + 1 month = Feb 28` (or Feb 29 in leap years).
-pub fn add_months_to_date(date: NaiveDate, months: i64) -> NaiveDate {
+///
+/// # Errors
+///
+/// Fails if the result is before the first or after the last date.
+pub fn add_months_to_date(date: NaiveDate, months: i64) -> Result<NaiveDate> {
     if months == 0 {
-        return date;
+        return Ok(date);
     }
 
-    let total_months = date.year() as i64 * 12 + (date.month() as i64 - 1) + months;
-    let new_year = total_months.div_euclid(12) as i32;
+    let total_months = (i64::from(date.year()) * 12 + i64::from(date.month0()))
+        .checked_add(months)
+        .ok_or_else(out_of_range)?;
+    let new_year = i32::try_from(total_months.div_euclid(12)).map_err(|_| out_of_range())?;
     let new_month = (total_months.rem_euclid(12) + 1) as u32;
 
     // Clamp day to valid range for the new month
     let max_day = days_in_month(new_year, new_month);
     let new_day = date.day().min(max_day);
 
-    NaiveDate::from_ymd_opt(new_year, new_month, new_day)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(new_year, new_month, 1).unwrap())
+    NaiveDate::from_ymd_opt(new_year, new_month, new_day).ok_or_else(out_of_range)
 }
 
 /// Get number of days in a given month.
@@ -3578,19 +3655,15 @@ pub fn add_cypher_duration_to_date(date_str: &str, dur: &CypherDuration) -> Resu
     let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
 
     // Step 1: Add months with clamping
-    let after_months = add_months_to_date(date, dur.months);
+    let after_months = add_months_to_date(date, dur.months)?;
 
     // Step 2: Add days (checked: out-of-range yields an error, not a panic)
-    let after_days = after_months
-        .checked_add_signed(Duration::days(dur.days))
-        .ok_or_else(|| anyhow!("date arithmetic out of range"))?;
+    let after_days = add_days(after_months, dur.days)?;
 
     // Step 3: Add nanos (overflow into extra full days; sub-day remainder is discarded for dates)
     // Use truncating division (/) so negative sub-day nanos don't subtract an extra day.
     let extra_days = dur.nanos / NANOS_PER_DAY;
-    let result = after_days
-        .checked_add_signed(Duration::days(extra_days))
-        .ok_or_else(|| anyhow!("date arithmetic out of range"))?;
+    let result = add_days(after_days, extra_days)?;
 
     Ok(result.format("%Y-%m-%d").to_string())
 }
@@ -3640,11 +3713,9 @@ pub fn add_cypher_duration_to_localdatetime(dt_str: &str, dur: &CypherDuration) 
         .map_err(|_| anyhow!("Invalid localdatetime: {}", dt_str))?;
 
     // Step 1: Add months with clamping
-    let after_months = add_months_to_date(ndt.date(), dur.months);
+    let after_months = add_months_to_date(ndt.date(), dur.months)?;
     // Step 2: Add days (checked)
-    let after_days = after_months
-        .checked_add_signed(Duration::days(dur.days))
-        .ok_or_else(|| anyhow!("localdatetime arithmetic out of range"))?;
+    let after_days = add_days(after_months, dur.days)?;
     // Step 3: Add nanos to time (checked)
     let result_ndt = NaiveDateTime::new(after_days, ndt.time())
         .checked_add_signed(Duration::nanoseconds(dur.nanos))
@@ -3658,11 +3729,9 @@ pub fn add_cypher_duration_to_datetime(dt_str: &str, dur: &CypherDuration) -> Re
     let (date, time, tz_info) = parse_datetime_with_tz(dt_str)?;
 
     // Step 1: Add months with clamping
-    let after_months = add_months_to_date(date, dur.months);
+    let after_months = add_months_to_date(date, dur.months)?;
     // Step 2: Add days (checked)
-    let after_days = after_months
-        .checked_add_signed(Duration::days(dur.days))
-        .ok_or_else(|| anyhow!("datetime arithmetic out of range"))?;
+    let after_days = add_days(after_months, dur.days)?;
     // Step 3: Add nanos to the datetime (checked)
     let ndt = NaiveDateTime::new(after_days, time)
         .checked_add_signed(Duration::nanoseconds(dur.nanos))
@@ -3763,7 +3832,7 @@ fn eval_duration_from_map(map: &HashMap<String, Value>) -> Result<Value> {
 
     // Cascade fractional months to days + remaining nanos.
     // Uses the average Gregorian month: 2629746 seconds (= 365.2425 * 86400 / 12).
-    let whole_months = months_f.trunc() as i64;
+    let whole_months = whole_component(months_f.trunc())?;
     let frac_months = months_f.fract();
     let frac_month_seconds = frac_months * 2_629_746.0;
     let extra_days_from_months = (frac_month_seconds / SECONDS_PER_DAY as f64).trunc();
@@ -3780,7 +3849,7 @@ fn eval_duration_from_map(map: &HashMap<String, Value>) -> Result<Value> {
     }
 
     // Cascade fractional days to nanos (1 day = 24h in nanos)
-    let whole_days = days_f.trunc() as i64;
+    let whole_days = whole_component(days_f.trunc())?;
     let frac_days = days_f.fract();
     nanos_f += frac_days * NANOS_PER_DAY as f64;
 
@@ -3804,7 +3873,8 @@ fn eval_duration_from_map(map: &HashMap<String, Value>) -> Result<Value> {
         nanos_f += n;
     }
 
-    let duration = CypherDuration::new(whole_months, whole_days, nanos_f.trunc() as i64);
+    let duration =
+        CypherDuration::constructed(whole_months, whole_days, whole_component(nanos_f.trunc())?)?;
     Ok(Value::Temporal(TemporalValue::Duration {
         months: duration.months,
         days: duration.days,
@@ -4034,7 +4104,7 @@ fn truncate_date_to_unit(date: NaiveDate, unit: &str) -> Result<NaiveDate> {
             let jan4 =
                 NaiveDate::from_ymd_opt(week_year, 1, 4).ok_or_else(|| anyhow!("Invalid date"))?;
             let iso_week_day = jan4.weekday().num_days_from_monday();
-            Ok(jan4 - Duration::days(iso_week_day as i64))
+            add_days(jan4, -i64::from(iso_week_day))
         }
         "quarter" => {
             let quarter = (date.month() - 1) / 3;
@@ -4047,7 +4117,7 @@ fn truncate_date_to_unit(date: NaiveDate, unit: &str) -> Result<NaiveDate> {
         "week" => {
             // Truncate to Monday of current week
             let weekday = date.weekday().num_days_from_monday();
-            Ok(date - Duration::days(weekday as i64))
+            add_days(date, -i64::from(weekday))
         }
         "day" => Ok(date),
         _ => Err(anyhow!("Unknown truncation unit for date: {}", unit)),
@@ -4063,7 +4133,7 @@ fn apply_date_adjustments(date: NaiveDate, map: &HashMap<String, Value>) -> Resu
         // Calculate the offset from Monday
         let current_dow = result.weekday().num_days_from_monday() as i64 + 1;
         let diff = dow - current_dow;
-        result += Duration::days(diff);
+        result = add_days(result, diff)?;
     }
 
     if let Some(month) = map.get("month").and_then(|v| v.as_i64()) {
@@ -4265,13 +4335,13 @@ fn truncate_datetime(
         } else if let Some(ref tz) = effective_tz {
             let offset = tz.offset_for_local(&ndt)?;
             let offset_secs = offset.local_minus_utc();
-            Ok(datetime_value_from_local_and_offset(
+            datetime_value_from_local_and_offset(
                 &ndt,
                 offset_secs,
                 tz.name().map(|s| s.to_string()),
-            ))
+            )
         } else {
-            Ok(datetime_value_from_local_and_offset(&ndt, 0, None))
+            datetime_value_from_local_and_offset(&ndt, 0, None)
         }
     }
 }
@@ -4344,7 +4414,7 @@ fn apply_datetime_adjustments(
     if let Some(dow) = map.get("dayOfWeek").and_then(|v| v.as_i64()) {
         let current_dow = adjusted_date.weekday().num_days_from_monday() as i64 + 1;
         let diff = dow - current_dow;
-        adjusted_date += Duration::days(diff);
+        adjusted_date = add_days(adjusted_date, diff)?;
     }
 
     let adjusted_time = NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)
@@ -4357,13 +4427,9 @@ fn apply_datetime_adjustments(
     } else if let Some(tz) = tz_info {
         let offset = tz.offset_for_local(&ndt)?;
         let offset_secs = offset.local_minus_utc();
-        Ok(datetime_value_from_local_and_offset(
-            &ndt,
-            offset_secs,
-            tz.name().map(|s| s.to_string()),
-        ))
+        datetime_value_from_local_and_offset(&ndt, offset_secs, tz.name().map(|s| s.to_string()))
     } else {
-        Ok(datetime_value_from_local_and_offset(&ndt, 0, None))
+        datetime_value_from_local_and_offset(&ndt, 0, None)
     }
 }
 
@@ -4673,9 +4739,9 @@ fn calendar_months_between(start: &NaiveDate, end: &NaiveDate) -> i64 {
 }
 
 /// Compute the remaining days after removing whole months.
-fn remaining_days_after_months(start: &NaiveDate, end: &NaiveDate, months: i64) -> i64 {
-    let after_months = add_months_to_date(*start, months);
-    end.signed_duration_since(after_months).num_days()
+fn remaining_days_after_months(start: &NaiveDate, end: &NaiveDate, months: i64) -> Result<i64> {
+    let after_months = add_months_to_date(*start, months)?;
+    Ok(end.signed_duration_since(after_months).num_days())
 }
 
 fn eval_duration_between(args: &[Value]) -> Result<Value> {
@@ -4710,7 +4776,7 @@ fn eval_duration_between(args: &[Value]) -> Result<Value> {
     if start.ttype == TemporalType::Date && end.ttype == TemporalType::Date {
         let months = calendar_months_between(&start.local_date, &end.local_date);
         let remaining_days =
-            remaining_days_after_months(&start.local_date, &end.local_date, months);
+            remaining_days_after_months(&start.local_date, &end.local_date, months)?;
         let dur = CypherDuration::new(months, remaining_days, 0);
         return Ok(dur.to_temporal_value());
     }
@@ -4736,7 +4802,7 @@ fn eval_duration_between(args: &[Value]) -> Result<Value> {
         };
 
         let months = calendar_months_between(&s_date, &e_date);
-        let date_after_months = add_months_to_date(s_date, months);
+        let date_after_months = add_months_to_date(s_date, months)?;
         let start_dt = NaiveDateTime::new(date_after_months, s_time);
         let end_dt = NaiveDateTime::new(e_date, e_time);
         let remaining_nanos = end_dt
@@ -4768,7 +4834,7 @@ fn eval_duration_between(args: &[Value]) -> Result<Value> {
         };
 
         let months = calendar_months_between(&s_date, &e_date);
-        let date_after_months = add_months_to_date(s_date, months);
+        let date_after_months = add_months_to_date(s_date, months)?;
         let start_dt = NaiveDateTime::new(date_after_months, s_time);
         let end_dt = NaiveDateTime::new(e_date, e_time);
         let remaining = end_dt.signed_duration_since(start_dt);
@@ -4924,7 +4990,7 @@ fn normalize_local_to_utc(ndt: NaiveDateTime, tz: Tz) -> Result<NaiveDateTime> {
         chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest.naive_utc()),
         chrono::LocalResult::None => {
             // In a DST gap, shift forward by 1 hour and retry.
-            let shifted = ndt + chrono::Duration::hours(1);
+            let shifted = add_seconds(ndt, 3_600)?;
             match tz.from_local_datetime(&shifted) {
                 chrono::LocalResult::Single(dt) => Ok(dt.naive_utc()),
                 chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest.naive_utc()),
@@ -4995,7 +5061,7 @@ fn eval_duration_in_seconds(args: &[Value]) -> Result<Value> {
                 // Both have fixed offsets: use UTC normalization.
                 if date_override.is_some() {
                     let offset = pt.utc_offset_secs.unwrap_or(0);
-                    Ok(local_ndt - chrono::Duration::seconds(offset as i64))
+                    add_seconds(local_ndt, -i64::from(offset))
                 } else {
                     Ok(pt.utc_datetime)
                 }
@@ -5101,7 +5167,7 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
                     } else {
                         0
                     };
-                    let utc_ndt = local_ndt - chrono::Duration::seconds(offset_secs as i64);
+                    let utc_ndt = add_seconds(local_ndt, -i64::from(offset_secs))?;
                     Ok(ParsedTemporal {
                         local_date: date,
                         local_time: time,
@@ -5150,7 +5216,7 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
                         0
                     };
                     let local_ndt = NaiveDateTime::new(epoch_date, time);
-                    let utc_ndt = local_ndt - chrono::Duration::seconds(offset_secs as i64);
+                    let utc_ndt = add_seconds(local_ndt, -i64::from(offset_secs))?;
                     Ok(ParsedTemporal {
                         local_date: epoch_date,
                         local_time: time,
@@ -5183,7 +5249,7 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
             let ttype = tv.temporal_type();
             match tv {
                 TemporalValue::Date { days_since_epoch } => {
-                    let d = epoch_date + chrono::Duration::days(*days_since_epoch as i64);
+                    let d = add_days(epoch_date, i64::from(*days_since_epoch))?;
                     let ndt = NaiveDateTime::new(d, midnight);
                     Ok(ParsedTemporal {
                         local_date: d,
@@ -5214,7 +5280,7 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
                 } => {
                     let time = nanos_to_time(*nanos_since_midnight);
                     let local_ndt = NaiveDateTime::new(epoch_date, time);
-                    let utc_ndt = local_ndt - chrono::Duration::seconds(*offset_seconds as i64);
+                    let utc_ndt = add_seconds(local_ndt, -i64::from(*offset_seconds))?;
                     Ok(ParsedTemporal {
                         local_date: epoch_date,
                         local_time: time,
@@ -5275,6 +5341,86 @@ fn parse_temporal_value_typed(val: &Value) -> Result<ParsedTemporal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every place that cuts a temporal string by position is given one with
+    /// a multi-byte character at every position, whole and truncated.
+    #[test]
+    fn multi_byte_characters_never_split() {
+        let shapes = [
+            "2020-01-02",
+            "2020-01-02T03:04:05.123456789+01:00:00[Europe/Paris]",
+            "20200102T030405.123456789+0100",
+            "2020-W10-3",
+            "2020W103",
+            "2020-010",
+            "2020010",
+            "12:30:45.123456789-01:30",
+            "123045.123456789Z",
+            "12:30[",
+            "P2020-01-02T03:04:05",
+            "P1Y2M3W4DT5H6M7.5S",
+        ];
+        for shape in shapes {
+            for at in 0..=shape.len() {
+                for (inserted, rest) in [("\u{e9}", at), ("\u{20ac}", at), ("\u{e9}", at + 1)] {
+                    let rest = shape.get(rest..).unwrap_or_default();
+                    for text in [
+                        format!("{}{inserted}{rest}", &shape[..at]),
+                        format!("{}{inserted}", &shape[..at]),
+                        shape[..at].to_string(),
+                    ] {
+                        let _ = classify_temporal(&text);
+                        let value = Value::String(text);
+                        for function in [
+                            "DATE",
+                            "TIME",
+                            "LOCALTIME",
+                            "DATETIME",
+                            "LOCALDATETIME",
+                            "DURATION",
+                        ] {
+                            // Whatever the answer, it is one.
+                            let _ = eval_datetime_function(function, std::slice::from_ref(&value));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A duration no component can hold, or a date none can reach, is an error.
+    #[test]
+    fn out_of_range_arithmetic_is_an_error() {
+        let day = NaiveDate::from_ymd_opt(2020, 1, 31).unwrap();
+        assert_eq!(
+            add_months_to_date(day, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2020, 2, 29).unwrap()
+        );
+        // 2^32 years: the year comes back to 2020 when narrowed to 32 bits.
+        for months in [i64::MIN, -12 * 300_000, 12 * 300_000, 12 << 32, i64::MAX] {
+            assert!(add_months_to_date(day, months).is_err(), "{months} months");
+        }
+        for days in [i64::MIN, -200_000_000, 200_000_000, i64::MAX] {
+            assert!(add_days(day, days).is_err(), "{days} days");
+        }
+        assert!(CypherDuration::new(i64::MIN, 0, 0).negate().is_err());
+        assert!(CypherDuration::new(i64::MAX, 0, 0).to_micros().is_err());
+        for micros in [i64::MIN, -86_400_000_001, -1, 0, 86_400_000_001, i64::MAX] {
+            let there_and_back = CypherDuration::from_micros(micros).to_micros();
+            assert_eq!(there_and_back.unwrap(), micros);
+        }
+        for text in [
+            "P9223372036854775807Y",
+            "P9223372036854774784M9223372036854774784M",
+            "P9223372036854775808D",
+            "P4294967296M",
+            "P4294967296D",
+            "PT9223372037S",
+            "P9223372036854775807-01-01",
+        ] {
+            assert!(parse_duration_to_cypher(text).is_err(), "{text}");
+        }
+    }
 
     /// `datetime()` / `localdatetime()` filled a missing date component from
     /// `Utc::now()`, so `datetime(localtime('12:00'))` answered with today's
@@ -5643,12 +5789,12 @@ mod tests {
     fn test_add_months_to_date_clamping() {
         // Jan 31 + 1 month = Feb 28 (non-leap year)
         let date = NaiveDate::from_ymd_opt(2023, 1, 31).unwrap();
-        let result = add_months_to_date(date, 1);
+        let result = add_months_to_date(date, 1).unwrap();
         assert_eq!(result, NaiveDate::from_ymd_opt(2023, 2, 28).unwrap());
 
         // Jan 31 + 1 month in leap year = Feb 29
         let date = NaiveDate::from_ymd_opt(2024, 1, 31).unwrap();
-        let result = add_months_to_date(date, 1);
+        let result = add_months_to_date(date, 1).unwrap();
         assert_eq!(result, NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
     }
 

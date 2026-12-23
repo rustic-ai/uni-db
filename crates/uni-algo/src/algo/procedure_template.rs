@@ -4,7 +4,7 @@
 //! Template for graph algorithm procedures to reduce boilerplate.
 
 use crate::algo::ProjectionBuilder;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeCycleError};
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -180,10 +180,54 @@ pub(crate) fn vid_pair_rows<T: serde::Serialize>(
         .collect()
 }
 
+/// The refusal of a negative edge weight, naming the option that chose it.
+///
+/// Carries the `InvalidOption:` tag, so the API reports
+/// `UniError::InvalidArgument`.
+pub(crate) fn negative_weight<A: GraphAlgoAdapter>(e: &impl std::fmt::Display) -> anyhow::Error {
+    let key = weight_option::<A>();
+    let advice = if A::READS_DISTANCES {
+        "; uni.algo.bellmanFord computes shortest paths over negative weights"
+    } else {
+        ""
+    };
+    OptionError::new(
+        A::NAME,
+        Some(key),
+        OptionErrorKind::OutOfRange,
+        format!("option '{key}' must name a property that is never negative, but {e}{advice}"),
+    )
+    .into()
+}
+
+/// The refusal of a graph with a negative cycle; see [`negative_weight`].
+pub(crate) fn negative_cycle<A: GraphAlgoAdapter>(e: &NegativeCycleError) -> anyhow::Error {
+    let key = weight_option::<A>();
+    OptionError::new(
+        A::NAME,
+        Some(key),
+        OptionErrorKind::Invalid,
+        format!("option '{key}' gives edge weights with no answer: {e}"),
+    )
+    .into()
+}
+
+/// The name of the option that chose the edge weights.
+fn weight_option<A: GraphAlgoAdapter>() -> &'static str {
+    let args = A::specific_args();
+    A::weight_arg_index()
+        .and_then(|i| args.get(i))
+        .map_or("weightProperty", |(name, _, _)| *name)
+}
+
 /// Adapter trait for specific graph algorithms.
 pub trait GraphAlgoAdapter: Send + Sync + 'static {
     /// Name of the procedure (e.g., "algo.pageRank").
     const NAME: &'static str;
+
+    /// Whether edge weights are distances, so that `bellmanFord` is the
+    /// alternative to name when a negative one is refused.
+    const READS_DISTANCES: bool = false;
 
     /// The underlying algorithm.
     type Algo: Algorithm;
@@ -256,6 +300,21 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
     }
 }
 
+/// Runs `algorithm` on the blocking pool.
+///
+/// Every algorithm behind a procedure starts here, so this is where a
+/// statement's deadline and cancellation reach one.
+///
+/// # Errors
+///
+/// Fails if the algorithm panics.
+pub(crate) async fn run_blocking<A: Algorithm>(
+    projection: crate::algo::GraphProjection,
+    config: A::Config,
+) -> Result<A::Result> {
+    Ok(tokio::task::spawn_blocking(move || A::run(&projection, config)).await?)
+}
+
 /// Generic implementation of `AlgoProcedure` for any `GraphAlgoAdapter`.
 pub struct GenericAlgoProcedure<A: GraphAlgoAdapter> {
     _marker: PhantomData<A>,
@@ -322,9 +381,7 @@ where
         let specific_args = args[2..].to_vec();
         let stream = async_stream::try_stream! {
             let config = A::to_config(specific_args)?;
-            let result = tokio::task::spawn_blocking(move || {
-                A::Algo::run(&projection, config)
-            }).await?;
+            let result = run_blocking::<A::Algo>(projection, config).await?;
             let rows = A::map_result(result)?;
             for row in rows {
                 yield row;

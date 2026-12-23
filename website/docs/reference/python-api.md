@@ -364,7 +364,8 @@ result = session.query(
     {"min": 21}
 )
 
-# Builder pattern with timeout
+# Builder pattern with timeout (seconds; negative, NaN, infinite or
+# unrepresentable values raise ValueError)
 result = (
     session.query_with("MATCH (n:Person) WHERE n.age > $min RETURN n")
     .param("min", 21)
@@ -477,7 +478,7 @@ session.add_hook("audit", AuditHook())
 | `session.capabilities()` | `SessionCapabilities` | Session capabilities snapshot |
 | `session.id()` | `str` | Session identifier |
 | `session.cancellation_token()` | `CancellationToken` | Cooperative cancellation token |
-| `session.cancel()` | `None` | Cancel in-progress operations |
+| `session.cancel()` | `None` | Cancel in-progress operations; does not wait for them |
 
 Context manager support cancels in-progress operations on exit:
 
@@ -845,7 +846,7 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | `.async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background (default `False`) |
 | `.validate_constraints(bool)` | Enable/disable constraint validation |
 | `.max_buffer_size_bytes(n)` | Maximum in-memory buffer size |
-| `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`) |
+| `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`). It runs inside the insert or commit: calling the same writer from it raises `RuntimeError`, and an exception it raises goes to `sys.unraisablehook` while the load goes on |
 | `.skip_before_triggers(bool)` | Load even though a synchronous before-trigger subscribes to what it writes, without running that trigger (by default such a load is refused) |
 | `.build()` | Build the `BulkWriter` |
 
@@ -861,6 +862,11 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | `.commit()` | `BulkStats` | Commit data and rebuild indexes (see the outcomes below) |
 | `.abort()` | `None` | Discard uncommitted changes |
 | `.load_id` *(property)* | `str` | The load's id; readable before and after `commit()`/`abort()` |
+
+Threads (and, on `AsyncBulkWriter`, tasks) may share one writer or streaming appender; their
+calls run one after the other. On the async classes `stats()`, `touched_labels()`,
+`touched_edge_types()` and `buffered_count()` are plain methods: called while an insert is
+running, they block the calling thread, and so an event loop, until the insert has ended.
 
 `BulkStats` carries `load_id` and `warnings` (steps after the commit point that
 failed without affecting the load). What `commit()` raising means:

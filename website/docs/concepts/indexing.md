@@ -492,6 +492,7 @@ Edge cases:
 - A blank query matches nothing.
 - A query, or a parenthesised group, whose every term is negated (`-legacy`) is an error: it has nothing to rank.
 - An unbalanced quote or parenthesis, or `AND` / `OR` / `NOT` without an operand, is an error.
+- Parentheses and negations nest at most 64 levels deep; a deeper query is refused.
 - A phrase on an index built without positions (an `ngram` index, or `with_positions: false`) is an error naming the index's missing positions.
 
 ```cypher

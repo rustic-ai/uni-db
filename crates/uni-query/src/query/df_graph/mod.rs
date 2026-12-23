@@ -43,6 +43,7 @@ pub mod catalog_scan;
 pub mod common;
 pub mod comprehension;
 pub mod deadline_guard;
+pub(crate) mod deep_stack_exec;
 pub mod edge_source_scan;
 pub mod endpoint_hydrate;
 mod exists_decorrelate;
@@ -1237,8 +1238,8 @@ impl GraphExecutionContext {
             );
         }
 
-        if record_reads {
-            self.record_neighbor_reads(vid, &neighbors);
+        if record_reads && let Some(tx_guard) = tx_guard {
+            Self::record_neighbor_reads(tx_guard, vid, &neighbors);
         }
 
         neighbors
@@ -1250,12 +1251,13 @@ impl GraphExecutionContext {
     /// only then), so read-only and analytical traversals pay nothing. Recording
     /// the source plus each neighbour vid and edge id gives item-level
     /// antidependency coverage for traversals, matching the keyed read paths.
-    fn record_neighbor_reads(&self, src: Vid, neighbors: &[(Vid, Eid)]) {
-        let Some(tx_l0) = &self.l0_context.transaction_l0 else {
-            return;
-        };
-        let guard = tx_l0.read();
-        let Some(read_set) = &guard.occ_read_set else {
+    ///
+    /// Takes the transaction's buffer already locked. Locking it here again
+    /// deadlocked with a writer queued between the two reads: the lock is
+    /// fair, so the second read waited for the writer and the writer for the
+    /// first.
+    fn record_neighbor_reads(tx_l0: &L0Buffer, src: Vid, neighbors: &[(Vid, Eid)]) {
+        let Some(read_set) = &tx_l0.occ_read_set else {
             return;
         };
         let mut rs = read_set.lock();
@@ -1344,6 +1346,73 @@ impl GraphExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One traversal takes the transaction buffer's read lock once.
+    ///
+    /// Taken twice, a writer that queues between the two deadlocks it: the
+    /// lock lets no new reader past a waiting writer. Runs on threads of its
+    /// own, so a hang fails the test instead of stalling it.
+    #[tokio::test]
+    async fn neighbors_are_read_under_one_lock_while_writers_queue() {
+        use uni_common::core::schema::SchemaManager;
+        use uni_store::runtime::l0::OccReadSet;
+
+        const TRAVERSALS: usize = 50_000;
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(
+            SchemaManager::load(dir.path().join("schema.json"))
+                .await
+                .unwrap(),
+        );
+        let edge_type = schema.add_edge_type("R", vec![], vec![]).unwrap();
+        let storage = Arc::new(
+            StorageManager::new(
+                dir.path().join("storage").to_str().unwrap(),
+                Arc::clone(&schema),
+            )
+            .await
+            .unwrap(),
+        );
+        let properties = Arc::new(PropertyManager::new(
+            Arc::clone(&storage),
+            schema,
+            uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
+        ));
+        let read_set = Arc::new(parking_lot::Mutex::new(OccReadSet::default()));
+        let mut buffer = L0Buffer::new(0, None);
+        buffer.occ_read_set = Some(Arc::clone(&read_set));
+        let tx_l0 = Arc::new(RwLock::new(buffer));
+        let mut l0 = L0Context::with_current(Arc::new(RwLock::new(L0Buffer::new(0, None))));
+        l0.transaction_l0 = Some(Arc::clone(&tx_l0));
+        let env = Arc::new(crate::query::planner::PlannerEnv::detached(
+            storage.schema_manager().schema(),
+        ));
+        let ctx = GraphExecutionContext::with_l0_context(storage, l0, properties, env);
+        ctx.ensure_adjacency_warmed(&[edge_type], Direction::Outgoing)
+            .await
+            .unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !writer_stop.load(Ordering::Relaxed) {
+                drop(tx_l0.write());
+            }
+        });
+        std::thread::spawn(move || {
+            for _ in 0..TRAVERSALS {
+                ctx.get_neighbors(Vid::from(7), edge_type, Direction::Outgoing);
+            }
+            let _ = done.send(());
+        });
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        // `Timeout` is the deadlock; `Disconnected` a panic in the traversal.
+        assert_eq!(outcome, Ok(()), "the traversal did not finish");
+        // The source is recorded as read even with no neighbours.
+        assert!(read_set.lock().vertices.contains(&Vid::from(7)));
+    }
 
     #[test]
     fn test_l0_context_empty() {

@@ -73,6 +73,10 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Session template timeouts apply on every path.** `query_timeout` and `transaction_timeout` were read by `query_with` and `tx_with` only. A short template timeout can now raise `UniError::Timeout` elsewhere.
 - **`uni.periodic.iterate`** yields integer `batches` and `total`, and refuses unknown options, a non-positive `batchSize`, `parallel: true`, options that are not a JSON object, and a driver query that writes. A failing batch stops the run and earlier batches stay committed. A typed error is returned as the statement's own; the batch number and committed count are then in the log.
 - **`uni.math.round(x, precision)` refuses a fractional `precision`**; it was truncated.
+- **`VALID_AT` binds before `AND`, `OR` and `XOR`.** `e VALID_AT t AND x` is `(e VALID_AT t) AND x`; it was read as `e VALID_AT (t AND x)`. To pass a boolean expression as the time, put it in parentheses.
+- **A variable-length pattern over a declared type with a lower bound above 65,534 hops is refused.** An upper bound above it is lowered to 65,534, with a warning if that cut off paths; such bounds used to wrap around and give wrong rows.
+- **Durations and dates out of range are errors.** A duration whose months or days exceed 32 bits, or a date shifted out of range, panicked or gave the wrong date.
+- **Statements deeper than 2,500 clauses or 4,096 chained operators are refused** with a syntax error (`UniError::Parse`). Pattern hops and MATCH paths count as clauses, a UNION branch as two; list items and `CREATE` do not count. Statements near these sizes used to overflow the stack (#374). Replace a long `OR` chain with `IN $list`, and split a long statement.
 - **`PROFILE` reports unmeasured values as `None`.** `actual_rows` and `time_ms` are optional, and `time_ms` is the operator's own time without its children's. Handle `None`; it used to read as 0.
 
 ### Search and vector indexes
@@ -88,7 +92,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`similar_to` fusion is named `'mean'`.** The multi-source default computes the same numbers as before. `method: 'rrf'` over several sources is refused; use `'mean'`, `'weighted'` or `CALL uni.search`.
 - **Vector index options are strict.** An unknown or miscased type such as `'HNSW'` built IVF_PQ and is now refused, as are unknown keys, a parameter of another index type, and numbers of the wrong type or out of range. Use the lowercase type names. The `embedding` option is checked the same way.
 - **Full-text options are typed.** A value of the wrong type, `ngram_min` / `ngram_max` without the `ngram` tokenizer, both spellings of one option, and unknown keys are refused.
-- **`uni.fts.query` reads query syntax**: `AND`, `OR`, `NOT`, `-term`, quoted phrases and parentheses. A malformed or all-negated query is an error, as is a phrase on an index without positions.
+- **`uni.fts.query` reads query syntax**: `AND`, `OR`, `NOT`, `-term`, quoted phrases and parentheses, nested up to 64 levels. A malformed or all-negated query is an error, as is a phrase on an index without positions.
 - **The `ngram` tokenizer means the same in Cypher and Python.** In Cypher it no longer drops stop words or stems; pass `stopwords: true` / `stemmer: true` for that. In Python the default range is 3 to 3, not 2 to 4; pass `ngram_min` / `ngram_max`.
 - **An analyzer's unset `max_token_length` is 40 bytes**, as documented; it was unlimited. Pass a value to index longer tokens. Existing indexes keep their terms until rebuilt.
 - **NLP procedure options** (`uni.nlp.*`) fail with `InvalidArgument`, not `Query`. `uni.nlp.entities` refuses the relation options, and a `rel_offsets` value must be a finite 32-bit float.
@@ -101,6 +105,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Weights must be read and must agree.** Refused: a graph weight on an algorithm that reads none, one that disagrees with the config, and a config weight with a Cypher or named graph.
 - **`includeReverse` that contradicts the algorithm is refused**, as is a named projection without in-edges for an algorithm that reads them.
 - **`uni.graph.project` refuses any key in its config map**, which it never read.
+- **Negative weights are computed or refused.** `allPairsShortestPath`, `diameter` and `metrics` compute them and refuse a negative cycle, on which they never ended. `bidirectionalDijkstra`, `kShortestPaths`, `harmonicCentrality`, `maxFlow`, `fordFulkerson` and `randomWalk` refuse them with `InvalidArgument`, as `dijkstra` does; some returned wrong results.
+- **`uni.algo.dijkstra` with an `endNode` returns that node's row, or none** when it is unreachable or past `maxDistance`. It used to return rows for other nodes.
 - **`shortestPath`, `astar` and `allSimplePaths` refuse a graph map.** Call them positionally.
 - **Plugin algorithms and `uni.algo.gcpagerank` read projection keys strictly.** A mistyped scope used to leave the projection covering the whole graph; it is now `InvalidArgument`.
 
@@ -154,6 +160,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 
 - **Cursors return `Row`, not `dict`.** Indexing, `get`, `in` and `len` work as before. Call `row.to_dict()` where you need `items()`, `keys()` or `values()`.
 - **Engine errors that were a bare `UniError` have their own class**, all subclasses of `UniError`: `UniTransactionRollbackOnlyError`, `UniGraphComputeIncompleteError`, `UniTriggerRejectedError`, `UniAuthenticationError`, `UniAuthorizationDeniedError`, `UniEphemeralWriteError`, `UniForkNameInvalidError`, `UniBulkLoadBlockedByTriggerError`, `UniBulkLoadUnsupportedError` and `UniForkWritesNotYetSupportedError`. A fork drop that times out raises `UniTimeoutError`.
+- **Invalid timeouts raise `ValueError`.** A negative, NaN, infinite or too large timeout, interval or TTL raised a `PanicException`, which `except Exception` does not catch.
 - **Index config dicts raise `ValueError`** for an unknown key or full-text tokenizer.
 - **Plugin `grants` raise `ValueError`** for an unknown name; it was dropped.
 - **`Xervo.generate` refuses message keys** other than `role` and `content`.
@@ -214,6 +221,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`L0Manager::get_pending_flush`, `QueryContext::pending_flush_l0s`, `L0Context::pending_flush_l0s` and `SnapshotView::extra` are `PendingBuffers`**, not `Vec`. It has no plain iterator: call `newest_first()` or `oldest_first()`. `Writer::unique_key_exists_full_horizon`, `Writer::unique_edge_key_exists_full_horizon` and `PropertyManager::flushed_edge_key_conflict` are removed; use `Writer::horizon_probe`. `L0Buffer::constraint_keys_by_vid` holds `KeySlot`s.
 - **`EntitySnapshot::lance_version` and `StorageManager::get_edge_version_by_id` are removed.** Use `StorageManager::snapshot_version_hwm()`. Older manifests still load.
 - **`SimilarToOptions::k` is removed** and `fts_k` is `Option<f32>`. `build_vector_index_type` returns a `Result`. `LoadOutcome::pool` in `uni-plugin-wasm` is an `Option`.
+- **Algorithm results.** `Algorithm::Result` is a `Result` for the algorithms that can refuse a weight, `DijkstraResult::distances` holds only the target when one is given, and `next_session_epoch` returns an `EpochLease`. `CypherDuration::{negate, to_micros}` and `add_months_to_date` return a `Result`.
+- **`EpochFencedReload::wait_for_drain` and `DrainError::Timeout` are removed.** The wait never waited for anything.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
 
 ## Security
@@ -302,6 +311,18 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - DDL `DEFAULT` values apply to new rows on every write path.
 - OGM: `Field(alias=...)` and `eager=True` work, `Vector[N] | None` fields are nullable, and edges can be created between nodes added in the same transaction.
 - `uni import <name>` runs the importer it names.
+- Parse time no longer doubles with each level of nested relationship patterns, function calls or list literals, in valid or malformed queries. `(a)-[{k: ...}]-(b)` nested 20 deep took minutes.
+- Queries nested under a map key or in variables named `end`, nested `LIST<...>` types and chained `ASSUME ... THEN ASSUME` programs are refused at 200 levels instead of overflowing the stack. Many uses of a property or label named `case` in one query are no longer refused.
+- A long chain of clauses, `UNION` branches or operators no longer crashes the process (#374).
+- Graph algorithms no longer overflow the stack on long chains, and `uni.algo.maxMatching` no longer takes exponential time on some graphs. `uni.algo.betweenness` is right with more than 2^64 shortest paths.
+- `ORDER BY` over non-ASCII strings, non-ASCII temporal text and a `CHECK` on a non-ASCII property no longer panic.
+- Graph-compute calls no longer fail for good after 65,535 sessions.
+- Python threads sharing a bulk writer or an appender, and async getters during a load with `on_progress`, no longer freeze the interpreter. An error in a progress callback goes to `sys.unraisablehook`; it was dropped.
+- `AsyncSession.cancel()` no longer waits for the query it cancels, and leaving an async transaction block stops a statement still running on it.
+- `fetch_many(n)` no longer reserves memory for `n` rows up front.
+- A `Duration::MAX` timeout or a TTL past the year 9999 means no limit; both panicked.
+- A traversal no longer deadlocks with a write on another thread in the same transaction.
+- Variable-length patterns over an undeclared relationship type honour the time limit, the memory limit and `LIMIT`. They listed every path first, and a small dense graph could use up all memory and abort the process.
 
 ## Features
 
@@ -309,6 +330,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Inverted and JSON full-text prefilters.** `ANY(x IN n.p WHERE x IN $list)` uses an inverted index, and `CONTAINS` on JSON uses a JSON full-text index. `uni.fts.query` searches JSON columns.
 - **Unique constraints in the schema builder**: `.unique(...)` on labels and edge types, in Rust and Python. `uni.schema.createConstraint` accepts edge types.
 - **Plugin management**: `Uni::plugins()` and `Uni::remove_plugin` cover plugins from every loader and are available in Python.
+- **`Session::cancel_handle()`** cancels a session's queries from code that has no access to the session.
 - **`UniBuilder::function(name, f)`** registers a custom function before the open, so trigger predicates can call it during recovery. `recovery_trigger_skips()` lists triggers that missed recovered commits.
 - **Triggers can call plugin scalar functions and custom functions** in their predicates.
 - **Cache metrics** in `DatabaseMetrics`: `adjacency_cache_bytes`, `adjacency_cache_evictions`, `adjacency_cache_warms`, `property_cache_bytes` and others.

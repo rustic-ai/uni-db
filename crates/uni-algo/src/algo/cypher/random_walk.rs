@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, RandomWalk, RandomWalkConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, parse_vid_arg,
+    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, opt_u64, parse_vid_arg,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::{Result, anyhow};
@@ -73,6 +73,7 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_weight::<Self>(&e))?;
         Ok(result
             .walks
             .into_iter()

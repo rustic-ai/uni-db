@@ -6,8 +6,8 @@
 //! Computes maximum flow from source to sink using BFS to find augmenting paths.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
 use crate::algo::algorithms::residual::build_residual;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
 use uni_common::core::id::Vid;
 
 pub struct FordFulkerson;
@@ -33,26 +33,28 @@ pub struct FordFulkersonResult {
 
 impl Algorithm for FordFulkerson {
     type Config = FordFulkersonConfig;
-    type Result = FordFulkersonResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<FordFulkersonResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "ford_fulkerson"
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         let source = match graph.to_slot(config.source) {
             Some(s) => s as usize,
-            None => return FordFulkersonResult { max_flow: 0.0 },
+            None => return Ok(FordFulkersonResult { max_flow: 0.0 }),
         };
         let sink = match graph.to_slot(config.sink) {
             Some(s) => s as usize,
-            None => return FordFulkersonResult { max_flow: 0.0 },
+            None => return Ok(FordFulkersonResult { max_flow: 0.0 }),
         };
 
         if source == sink {
-            return FordFulkersonResult {
+            return Ok(FordFulkersonResult {
                 max_flow: f64::INFINITY,
-            };
+            });
         }
 
         let n = graph.vertex_count();
@@ -114,7 +116,7 @@ impl Algorithm for FordFulkerson {
             max_flow += path_flow;
         }
 
-        FordFulkersonResult { max_flow }
+        Ok(FordFulkersonResult { max_flow })
     }
 }
 
@@ -137,7 +139,7 @@ mod tests {
             sink: Vid::from(2),
         };
 
-        let result = FordFulkerson::run(&graph, config);
+        let result = FordFulkerson::run(&graph, config).expect("no negative weight");
         assert_eq!(result.max_flow, 5.0);
     }
 }

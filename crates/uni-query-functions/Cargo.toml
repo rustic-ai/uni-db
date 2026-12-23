@@ -29,7 +29,7 @@ arrow-row = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
 regex-automata = { workspace = true }
-stacker = "0.1"
+stacker = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 rand = { workspace = true }

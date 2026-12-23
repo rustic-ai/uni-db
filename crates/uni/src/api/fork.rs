@@ -58,7 +58,7 @@ impl<'a> ForkBuilder<'a> {
 
     /// Phase 4a: set a wall-clock TTL on the fork. The background
     /// sweeper drops the fork (cascade) once `Utc::now()` passes
-    /// `created_at + ttl`. Override of `UniConfig::fork_default_ttl`
+    /// `created_at + ttl` (never, when that is past the year 9999). Override of `UniConfig::fork_default_ttl`
     /// for this fork only.
     ///
     /// Has no effect when the fork already exists (open-or-create
@@ -307,6 +307,20 @@ fn bulk_publish_wait() -> Duration {
     FORK_BULK_PUBLISH_WAIT
 }
 
+/// When a fork created at `now` with `ttl` expires.
+///
+/// `None`, never, for an end past the year 9999: `now + ttl` panics once it
+/// leaves chrono's range, and no reader of the date (RFC 3339, Python's
+/// `datetime`) can hold a later year.
+fn expiry(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl: Duration,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::Datelike;
+    now.checked_add_signed(chrono::Duration::from_std(ttl).ok()?)
+        .filter(|end| end.year() <= 9999)
+}
+
 async fn create_fork_2pc(
     parent: &Session,
     registry: &Arc<ForkRegistryHandle>,
@@ -465,11 +479,7 @@ async fn create_fork_2pc(
     info.parent_fork_id = parent.fork_scope().map(|s| s.fork_id());
     // Phase 4a: stamp TTL expiry at create time. The sweeper reads
     // `ttl_expires_at` and drops once `Utc::now()` is past it.
-    if let Some(d) = ttl
-        && let Ok(chrono_d) = chrono::Duration::from_std(d)
-    {
-        info.ttl_expires_at = Some(chrono::Utc::now() + chrono_d);
-    }
+    info.ttl_expires_at = ttl.and_then(|ttl| expiry(chrono::Utc::now(), ttl));
 
     // Crash/race seam: the fork point is captured but the fork is not yet
     // registered, so a restore running now cannot see it.

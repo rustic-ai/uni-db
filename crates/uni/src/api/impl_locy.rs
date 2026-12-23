@@ -20,6 +20,7 @@ use uni_locy::{
 use uni_query::QueryMetrics;
 
 use crate::api::locy_result::LocyResult;
+use crate::api::statement_stack::{on_stack, stack_for_locy};
 use uni_query::query::df_graph::locy_ast_builder::build_match_return_query;
 use uni_query::query::df_graph::locy_delta::{RowRelation, RowStore};
 use uni_query::query::df_graph::locy_derive::CollectedDeriveOutput;
@@ -553,6 +554,37 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
     max_memory: Option<usize>,
     plugins: uni_query::PluginContext,
 ) -> Result<LocyResult> {
+    on_stack(
+        stack_for_locy(program),
+        evaluate_with_db_and_config_capturing_on_stack(
+            db,
+            program,
+            config,
+            rule_registry,
+            profile_capture,
+            cancel,
+            max_memory,
+            plugins,
+        ),
+    )
+    .await
+}
+
+/// [`evaluate_with_db_and_config_capturing`], with the stack the statement needs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The session evaluation's program, registry, profile slot and per-call scope (cancellation, memory bound, plugin context)"
+)]
+async fn evaluate_with_db_and_config_capturing_on_stack(
+    db: &Arc<crate::api::UniInner>,
+    program: &str,
+    config: &LocyConfig,
+    rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
+    profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
+    cancel: crate::api::impl_query::CancelScope,
+    max_memory: Option<usize>,
+    plugins: uni_query::PluginContext,
+) -> Result<LocyResult> {
     // A read-only handle picks up newer flushes, as a Cypher query does.
     db.storage.refresh_read_cut().await;
     // Compile with the given registry
@@ -750,8 +782,10 @@ impl<'a> LocyEngine<'a> {
         program: &str,
         config: &LocyConfig,
     ) -> Result<CompiledProgram> {
-        self.compile_with_parameters(program, config)
-            .map(|(compiled, _)| compiled)
+        uni_query::deep_stack::run(stack_for_locy(program), || {
+            self.compile_with_parameters(program, config)
+                .map(|(compiled, _)| compiled)
+        })
     }
 
     /// [`Self::compile_only_with_config`], also returning every parameter
@@ -934,6 +968,21 @@ impl<'a> LocyEngine<'a> {
     /// engine's principal, with `program` (its source text) as the resource
     /// path. Locy consulted no policy at all before.
     pub(crate) async fn evaluate_compiled_capturing(
+        &self,
+        compiled: CompiledProgram,
+        program: &str,
+        config: &LocyConfig,
+        profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
+    ) -> Result<LocyResult> {
+        on_stack(
+            stack_for_locy(program),
+            self.evaluate_compiled_capturing_on_stack(compiled, program, config, profile_capture),
+        )
+        .await
+    }
+
+    /// [`Self::evaluate_compiled_capturing`], with the stack the statement needs.
+    async fn evaluate_compiled_capturing_on_stack(
         &self,
         compiled: CompiledProgram,
         program: &str,
@@ -1285,7 +1334,7 @@ impl<'a> LocyEngine<'a> {
         // consulted it, so a run that finished just inside its deadline went
         // on converting, hydrating and answering commands unbounded (a
         // 1200-item cross join: 2.6 s against a 614 ms timeout).
-        let deadline = start + limits.timeout;
+        let deadline = uni_common::deadline::deadline_after(start, limits.timeout);
         if let Some(mut detail) = incomplete_slot.read().ok().and_then(|g| g.clone())
             && !config.allow_partial
         {
@@ -2361,7 +2410,7 @@ impl<'a> NativeExecutionAdapter<'a> {
     /// `records_provenance`, started at `start` with the budget `timeout`.
     fn with_budget(mut self, records_provenance: bool, start: Instant, timeout: Duration) -> Self {
         self.records_provenance = records_provenance;
-        self.deadline = Some(start + timeout);
+        self.deadline = Some(uni_common::deadline::deadline_after(start, timeout));
         self.budget = Some((start, timeout));
         self
     }

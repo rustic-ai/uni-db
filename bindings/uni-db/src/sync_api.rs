@@ -6,6 +6,7 @@
 use crate::builders::SchemaBuilder;
 use crate::convert;
 use crate::core;
+use crate::shared::Shared;
 use crate::types::*;
 use ::uni_db::Uni;
 use pyo3::prelude::*;
@@ -78,7 +79,8 @@ impl QueryCursor {
     /// Fetch up to `n` rows.
     #[pyo3(signature = (n))]
     fn fetch_many(&self, py: Python, n: usize) -> PyResult<Vec<Py<PyAny>>> {
-        let mut result = Vec::with_capacity(n);
+        // Not `with_capacity(n)`: `n` is the caller's, and usually an upper bound.
+        let mut result = Vec::new();
         for _ in 0..n {
             match self.next_row(py)? {
                 Some(row) => result.push(convert::row_to_py(py, &row)?),
@@ -310,7 +312,7 @@ impl Transaction {
             tx: slf,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -322,7 +324,7 @@ impl Transaction {
             tx: slf,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -334,7 +336,7 @@ impl Transaction {
             tx: slf,
             program: program.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_iterations: None,
             locy_config: None,
             cancellation_token: None,
@@ -436,7 +438,7 @@ impl Transaction {
             .build()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         Ok(crate::builders::StreamingAppender {
-            inner: std::sync::Mutex::new(Some(appender)),
+            inner: Shared::new(Some(appender)),
         })
     }
 
@@ -565,7 +567,7 @@ impl TxBulkWriterBuilder {
             .map_err(crate::exceptions::anyhow_to_pyerr)?;
         let load_id = real_writer.load_id().to_string();
         Ok(crate::builders::BulkWriter {
-            inner: std::sync::Mutex::new(crate::builders::BulkWriterState::new(real_writer)),
+            inner: Shared::new(crate::builders::BulkWriterState::new(real_writer)),
             load_id,
         })
     }
@@ -638,7 +640,7 @@ impl TxAppenderBuilder {
             .build()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         Ok(crate::builders::StreamingAppender {
-            inner: std::sync::Mutex::new(Some(appender)),
+            inner: Shared::new(Some(appender)),
         })
     }
 }

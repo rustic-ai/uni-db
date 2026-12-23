@@ -113,8 +113,9 @@ lists it as a non-optional dependency, and with `NotInstalled` for an unknown id
 also requires its version to satisfy the `version_req` of every installed dependent (else
 `InUse`). The new plugin's `register()` is staged and its `init()` runs while the old instance
 still serves. Then the old registrations are evicted, the new ones commit, the CRDT compatibility
-check runs, in-flight references drain, the old instance's `shutdown()` runs, and the generation
-is bumped. Every refusal leaves the old plugin installed, registered and `Active` under its old
+check runs, the old instance's `shutdown()` runs, and the generation is bumped. Neither `reload` nor
+`remove_plugin` waits for statements that already resolved the old instance: they finish on it, so
+`shutdown()` can run while they call it. Every refusal leaves the old plugin installed, registered and `Active` under its old
 generation; a new instance whose `init()` succeeded is shut down. A plugin loaded through a guest
 loader cannot be reloaded with a native object (`GuestReload`): remove it and load the new
 artifact.

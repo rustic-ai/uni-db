@@ -7,7 +7,7 @@
 //! Requires `include_reverse` in GraphProjection.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use uni_common::core::id::Vid;
@@ -38,13 +38,15 @@ pub struct BidirectionalDijkstraResult {
 
 impl Algorithm for BidirectionalDijkstra {
     type Config = BidirectionalDijkstraConfig;
-    type Result = BidirectionalDijkstraResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<BidirectionalDijkstraResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "bidirectional_dijkstra"
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         if !graph.has_reverse() {
             // Fallback or error? Usually should error if algorithm requires reverse.
             // But we can just return None or panic.
@@ -53,17 +55,17 @@ impl Algorithm for BidirectionalDijkstra {
 
         let source_slot = match graph.to_slot(config.source) {
             Some(s) => s,
-            None => return BidirectionalDijkstraResult { distance: None },
+            None => return Ok(BidirectionalDijkstraResult { distance: None }),
         };
         let target_slot = match graph.to_slot(config.target) {
             Some(s) => s,
-            None => return BidirectionalDijkstraResult { distance: None },
+            None => return Ok(BidirectionalDijkstraResult { distance: None }),
         };
 
         if source_slot == target_slot {
-            return BidirectionalDijkstraResult {
+            return Ok(BidirectionalDijkstraResult {
                 distance: Some(0.0),
-            };
+            });
         }
 
         let n = graph.vertex_count();
@@ -171,9 +173,9 @@ impl Algorithm for BidirectionalDijkstra {
             }
         }
 
-        BidirectionalDijkstraResult {
+        Ok(BidirectionalDijkstraResult {
             distance: if mu < f64::INFINITY { Some(mu) } else { None },
-        }
+        })
     }
 }
 
@@ -240,7 +242,7 @@ mod tests {
             target: Vid::from(2),
         };
 
-        let result = BidirectionalDijkstra::run(&graph, config);
+        let result = BidirectionalDijkstra::run(&graph, config).expect("no negative weight");
         assert_eq!(result.distance, Some(2.0));
     }
 }

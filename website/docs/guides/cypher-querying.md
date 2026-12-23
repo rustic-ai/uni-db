@@ -1328,6 +1328,9 @@ WHERE e VALID_AT datetime('2024-06-15T12:00:00Z')
 RETURN e.name
 ```
 
+`VALID_AT` binds like any other comparison: `e VALID_AT t AND e.active` means
+`(e VALID_AT t) AND e.active`.
+
 ### Custom Property Names
 
 Specify custom property names if your schema differs:
@@ -2062,6 +2065,10 @@ YIELD path, cost
 CALL uni.algo.allPairsShortestPath(['Station'], ['CONNECTS'])
 YIELD sourceNodeId, targetNodeId, distance
 ```
+
+With `endNode`, `uni.algo.dijkstra` returns one row for that node, or no row when it cannot be reached or is farther than `maxDistance`. Without it, it returns every node within `maxDistance`.
+
+`uni.algo.bellmanFord`, `sssp`, `allPairsShortestPath`, `diameter` and `metrics` accept negative edge weights, and fail on a cycle of negative weight, where no shortest path exists. `dijkstra`, `bidirectionalDijkstra`, `kShortestPaths` and `harmonicCentrality` are undefined for a negative distance, `maxFlow` and `fordFulkerson` for a negative capacity, and `randomWalk` for a negative probability: they refuse one with an `InvalidArgument` error that names the edge.
 
 ### Similarity & Traversal Algorithms
 

@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, KShortestPaths, KShortestPathsConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg, req_u64,
+    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, parse_vid_arg, req_u64,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
@@ -15,6 +15,7 @@ pub struct KShortestPathsAdapter;
 
 impl GraphAlgoAdapter for KShortestPathsAdapter {
     const NAME: &'static str = "uni.algo.kShortestPaths";
+    const READS_DISTANCES: bool = true;
     type Algo = KShortestPaths;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
@@ -45,6 +46,7 @@ impl GraphAlgoAdapter for KShortestPathsAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_weight::<Self>(&e))?;
         Ok(result
             .paths
             .into_iter()

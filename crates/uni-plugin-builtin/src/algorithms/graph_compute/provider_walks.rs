@@ -262,7 +262,7 @@ impl AlgorithmProvider for GraphComputeWalksProvider {
             // Walks emit their own `nodeId` data column, so — unlike gcpagerank —
             // the session installs NO expected-columns contract (the host does
             // not prepend a `nodeId` here).
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 super::next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("gcwalks: {e}")))?,
                 budget,

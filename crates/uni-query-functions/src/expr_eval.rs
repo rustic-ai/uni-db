@@ -742,7 +742,7 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
             return add_temporal_duration_typed(tv, &dur);
         }
         if is_duration_value(right) {
-            let dur = parse_duration_from_value(right)?.negate();
+            let dur = parse_duration_from_value(right)?.negate()?;
             return add_temporal_duration_typed(tv, &dur);
         }
     }
@@ -783,7 +783,7 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
 
         match (l_type, r_type) {
             (Some(lt), Some(TemporalType::Duration)) if lt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(r)?.negate();
+                let dur = parse_duration_to_cypher(r)?.negate()?;
                 return add_temporal_duration_to_value(left, &dur);
             }
             (Some(TemporalType::Duration), Some(TemporalType::Duration)) => {

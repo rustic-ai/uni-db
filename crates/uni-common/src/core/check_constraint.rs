@@ -204,8 +204,7 @@ fn split_comparison(expression: &str) -> Option<(&str, &str, &str)> {
 
     // First operator occurrence, longest match at each position. A value
     // cannot precede the operator, so no quote tracking is needed.
-    let bytes = expr.as_bytes();
-    let (idx, op) = (0..bytes.len()).find_map(|i| {
+    let (idx, op) = expr.char_indices().find_map(|(i, _)| {
         OPERATORS
             .iter()
             .find(|o| expr[i..].starts_with(**o))
@@ -254,10 +253,11 @@ fn strip_outer_parens(s: &str) -> &str {
 /// so any wrapper syntax of the form `Name(...)` arrives intact. See the
 /// module docs on the dropped `Number(...)` arm.
 fn parse_target(val_str: &str) -> Value {
-    if (val_str.starts_with('\'') && val_str.ends_with('\''))
-        || (val_str.starts_with('"') && val_str.ends_with('"'))
+    if let Some(text) = ['\'', '"']
+        .iter()
+        .find_map(|&q| val_str.strip_prefix(q)?.strip_suffix(q))
     {
-        return Value::String(val_str[1..val_str.len() - 1].to_string());
+        return Value::String(text.to_string());
     }
     if let Ok(n) = val_str.parse::<i64>() {
         return Value::Int(n);
@@ -325,6 +325,25 @@ mod tests {
 
         let p = props(&[("score", Value::Int(5))]);
         assert!(evaluate("(n.score = 5.0)", &p).unwrap());
+    }
+
+    /// A property name, or a value, may hold characters of several bytes.
+    #[test]
+    fn non_ascii_operands_are_split_at_characters() {
+        let p = props(&[("gr\u{f6}\u{df}e", Value::Int(5))]);
+        assert!(evaluate("n.gr\u{f6}\u{df}e >= 5", &p).unwrap());
+        assert!(!evaluate("(n.gr\u{f6}\u{df}e > 5)", &p).unwrap());
+        assert_eq!(
+            supported_property("n.gr\u{f6}\u{df}e = '\u{20ac}'").unwrap(),
+            "gr\u{f6}\u{df}e"
+        );
+    }
+
+    /// A lone quote is not a quoted literal.
+    #[test]
+    fn a_lone_quote_is_compared_as_text() {
+        let p = props(&[("q", Value::String("'".to_string()))]);
+        assert!(evaluate("q = '", &p).unwrap());
     }
 
     /// Non-numeric operands keep strict structural equality.

@@ -8,7 +8,7 @@
 //! It uses a heuristic function `h(n)` to estimate the cost from node `n` to the goal.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
 use std::collections::{BinaryHeap, HashMap};
 use uni_common::core::id::Vid;
 
@@ -74,32 +74,34 @@ pub struct AStarResult {
 
 impl Algorithm for AStar {
     type Config = AStarConfig;
-    type Result = AStarResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<AStarResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "astar"
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         let source_slot = match graph.to_slot(config.source) {
             Some(slot) => slot,
             None => {
-                return AStarResult {
+                return Ok(AStarResult {
                     distance: None,
                     path: None,
                     visited_count: 0,
-                };
+                });
             }
         };
 
         let target_slot = match graph.to_slot(config.target) {
             Some(slot) => slot,
             None => {
-                return AStarResult {
+                return Ok(AStarResult {
                     distance: None,
                     path: None,
                     visited_count: 0,
-                };
+                });
             }
         };
 
@@ -146,11 +148,11 @@ impl Algorithm for AStar {
                 }
                 path.reverse();
 
-                return AStarResult {
+                return Ok(AStarResult {
                     distance: Some(dist),
                     path: Some(path),
                     visited_count,
-                };
+                });
             }
 
             // Lazy deletion / check if we found a better g_score already that makes this entry stale
@@ -197,11 +199,11 @@ impl Algorithm for AStar {
         }
 
         // Path not found
-        AStarResult {
+        Ok(AStarResult {
             distance: None,
             path: None,
             visited_count,
-        }
+        })
     }
 }
 
@@ -232,7 +234,7 @@ mod tests {
             heuristic,
         };
 
-        let result = AStar::run(&graph, config);
+        let result = AStar::run(&graph, config).expect("no negative weight");
 
         assert_eq!(result.distance, Some(2.0));
         assert!(result.path.is_some());
@@ -280,7 +282,7 @@ mod tests {
             heuristic,
         };
 
-        let result = AStar::run(&graph, config);
+        let result = AStar::run(&graph, config).expect("no negative weight");
         assert_eq!(result.distance, Some(2.0));
         // Path could be either, but A* with correct heuristic finds optimal.
     }

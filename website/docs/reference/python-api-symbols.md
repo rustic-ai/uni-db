@@ -333,7 +333,7 @@ An async query session with scoped variables.
 | `async clear_hooks() -> None` | — |
 | `async watch() -> AsyncCommitStream` | — |
 | `async watch_with() -> WatchBuilder` | — |
-| `async cancel() -> None` | — |
+| `async cancel() -> None` | Cancel the statements in flight, without waiting for them; they |
 | `async cancellation_token() -> CancellationToken` | — |
 | `async id() -> str` | — |
 | `async capabilities() -> SessionCapabilities` | — |
@@ -500,7 +500,7 @@ Async builder for configuring bulk data loading within a transaction.
 | `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | — |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
 | `skip_before_triggers(skip: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `async build() -> AsyncBulkWriter` | — |
 
@@ -2324,7 +2324,7 @@ Builder for configuring bulk data loading within a transaction.
 | `async_indexes(async_: bool) -> TxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> TxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> TxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | — |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
 | `skip_before_triggers(skip: bool) -> TxBulkWriterBuilder` | — |
 | `build() -> BulkWriter` | — |
 

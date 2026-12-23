@@ -22,6 +22,7 @@ use crate::api::hooks::{HookContext, QueryType, SessionHook};
 use crate::api::impl_locy::LocyRuleRegistry;
 use crate::api::locy_result::LocyResult;
 use crate::api::retry::RetryOptions;
+use crate::api::statement_stack::{on_statement_stack, stack_for};
 use crate::api::transaction::{IsolationLevel, Transaction};
 use uni_common::{Result, UniError, Value};
 use uni_query::{ExecuteResult, ExplainOutput, ProfileOutput, QueryCursor, QueryResult, Row};
@@ -141,6 +142,40 @@ pub struct SessionMetrics {
     pub plan_cache_size: usize,
 }
 
+/// Cancels a [`Session`]'s in-flight queries without access to the session.
+///
+/// Created by [`Session::cancel_handle`]. Clones, and the session itself,
+/// share one state: whichever cancels, the session's current queries stop and
+/// it stays usable for new ones.
+#[derive(Clone, Debug)]
+pub struct SessionCancelHandle {
+    /// The token of the statements issued now; replaced once cancelled.
+    token: Arc<parking_lot::RwLock<CancellationToken>>,
+}
+
+impl SessionCancelHandle {
+    fn new(token: CancellationToken) -> Self {
+        Self {
+            token: Arc::new(parking_lot::RwLock::new(token)),
+        }
+    }
+
+    /// Cancels the session's in-flight queries; see [`Session::cancel`].
+    ///
+    /// Does not wait for them to stop.
+    pub fn cancel(&self) {
+        let mut token = self.token.write();
+        token.cancel();
+        *token = CancellationToken::new();
+    }
+
+    /// Returns the session's current token; see [`Session::cancellation_token`].
+    #[must_use]
+    pub fn token(&self) -> CancellationToken {
+        self.token.read().clone()
+    }
+}
+
 /// A database session — the primary scope for reads.
 ///
 /// All data access goes through sessions. Sessions hold scoped query parameters
@@ -199,9 +234,8 @@ pub struct Session {
     pub(crate) metrics_inner: Arc<SessionMetricsInner>,
     /// Timestamp when this session was created.
     created_at: Instant,
-    /// Cancellation token for cooperative query cancellation.
-    /// Behind `Arc<RwLock<>>` so `cancel()` can take `&self`.
-    cancellation_token: Arc<std::sync::RwLock<CancellationToken>>,
+    /// Cooperative cancellation of this session's statements.
+    cancel: SessionCancelHandle,
     /// Transparent plan cache for parsed/planned queries (shared across clones).
     plan_cache: Arc<std::sync::Mutex<PlanCache>>,
     /// Atomic plan cache hit/miss counters.
@@ -257,7 +291,7 @@ impl Session {
             active_write_guard: Arc::new(AtomicBool::new(false)),
             metrics_inner: Arc::new(SessionMetricsInner::new()),
             created_at: Instant::now(),
-            cancellation_token: Arc::new(std::sync::RwLock::new(cancellation_token)),
+            cancel: SessionCancelHandle::new(cancellation_token),
             plan_cache: Arc::new(std::sync::Mutex::new(PlanCache::new(1000))),
             plan_cache_metrics: Arc::new(PlanCacheMetrics {
                 hits: AtomicU64::new(0),
@@ -1239,16 +1273,39 @@ impl Session {
     /// so the session remains usable.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub fn cancel(&self) {
-        let mut token = self.cancellation_token.write().unwrap();
-        token.cancel();
-        *token = CancellationToken::new();
+        self.cancel.cancel();
+    }
+
+    /// Get a handle that cancels this session's queries without the session.
+    ///
+    /// For a caller that keeps the session behind a lock: the query to cancel
+    /// holds that lock until it ends, so [`Self::cancel`] cannot be reached
+    /// in time.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(session: uni_db::Session) -> uni_db::Result<()> {
+    /// let handle = session.cancel_handle();
+    /// let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
+    /// let running = tokio::spawn({
+    ///     let session = session.clone();
+    ///     async move { session.lock().await.query("MATCH (a), (b) RETURN count(*)").await }
+    /// });
+    /// handle.cancel();
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn cancel_handle(&self) -> SessionCancelHandle {
+        self.cancel.clone()
     }
 
     /// Get a clone of this session's cancellation token.
     ///
     /// Useful for external cancellation (e.g. from a timeout task).
     pub fn cancellation_token(&self) -> CancellationToken {
-        self.cancellation_token.read().unwrap().clone()
+        self.cancel.token()
     }
 
     /// The cancellation scope statements issued on this session run under.
@@ -1518,6 +1575,19 @@ impl Session {
         cypher: &str,
         params: HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_cached_in_scope_on_stack(cypher, params),
+        )
+        .await
+    }
+
+    /// [`Self::execute_cached_in_scope`], with the stack the statement needs.
+    async fn execute_cached_in_scope_on_stack(
+        &self,
+        cypher: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         let schema_version = self.db.schema.schema().schema_version;
         let text_key = plan_cache_key(cypher);
 
@@ -1608,8 +1678,12 @@ impl Session {
         let plan_time = plan_start.elapsed();
 
         // Cache the entry under the effective key (folding in any LIMIT/SKIP
-        // parameter values the planner baked into this plan).
-        if let Ok(mut cache) = self.plan_cache.lock() {
+        // parameter values the planner baked into this plan). Not a deep plan:
+        // the cache drops an entry on whatever stack the statement that evicts
+        // it has.
+        if stack_for(cypher) == 0
+            && let Ok(mut cache) = self.plan_cache.lock()
+        {
             cache.note_folded_params(text_key, folded);
             let key = cache.effective_key(text_key, &params);
             cache.insert(
@@ -1934,7 +2008,7 @@ impl Clone for Session {
             active_write_guard: Arc::new(AtomicBool::new(false)),
             metrics_inner: Arc::new(SessionMetricsInner::new()),
             created_at: Instant::now(),
-            cancellation_token: Arc::new(std::sync::RwLock::new(CancellationToken::new())),
+            cancel: SessionCancelHandle::new(CancellationToken::new()),
             plan_cache: self.plan_cache.clone(),
             plan_cache_metrics: self.plan_cache_metrics.clone(),
             hooks: self.hooks.clone(),

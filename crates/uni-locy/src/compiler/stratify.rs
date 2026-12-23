@@ -40,7 +40,19 @@ pub fn stratify(graph: &DependencyGraph) -> Result<StratificationResult, LocyCom
     let mut rules: Vec<&str> = graph.all_rules.iter().map(|s| s.as_str()).collect();
     rules.sort();
 
-    let sccs = tarjan(&rules, &adj);
+    let position: HashMap<&str, usize> = rules.iter().enumerate().map(|(i, r)| (*r, i)).collect();
+    let edges: Vec<Vec<usize>> = rules
+        .iter()
+        .map(|r| {
+            let mut to: Vec<usize> = adj[r].iter().map(|t| position[t]).collect();
+            to.sort_unstable();
+            to
+        })
+        .collect();
+    let sccs: Vec<HashSet<String>> = tarjan(&edges)
+        .into_iter()
+        .map(|scc| scc.into_iter().map(|i| rules[i].to_string()).collect())
+        .collect();
 
     // Build scc_map
     let mut scc_map: HashMap<String, usize> = HashMap::new();
@@ -135,125 +147,71 @@ pub fn stratify(graph: &DependencyGraph) -> Result<StratificationResult, LocyCom
 
 // ─── Tarjan's SCC ────────────────────────────────────────────────────────────
 
-/// Iterative Tarjan SCC.
+/// The strongly connected components of a graph, dependencies first.
 ///
-/// Uses an explicit work stack so the recursion depth is no longer bounded
-/// by the program's thread stack. Locy programs with thousands of mutually
-/// dependent rules (e.g. long linear dependency chains) would previously
-/// risk stack overflow in the recursive form; the iterative version is
-/// bounded only by heap.
-fn tarjan(nodes: &[&str], adj: &HashMap<&str, HashSet<&str>>) -> Vec<HashSet<String>> {
-    // Per-node bookkeeping.
-    let mut index_counter: usize = 0;
-    let mut scc_stack: Vec<&str> = Vec::new();
-    let mut on_stack: HashSet<&str> = HashSet::new();
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    let mut lowlink: HashMap<&str, usize> = HashMap::new();
-    let mut sccs: Vec<HashSet<String>> = Vec::new();
+/// `edges[v]` lists what node `v` depends on. The search keeps its own work
+/// stack, so its depth is bounded by the heap and not by the thread's stack: a
+/// program may chain thousands of rules. Nodes and edges are visited in the
+/// order given, so the result is deterministic.
+pub(crate) fn tarjan(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = edges.len();
+    let mut next = 0;
+    let mut index: Vec<Option<usize>> = vec![None; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut sccs = Vec::new();
 
-    /// One iterative call frame, encoding the state of an in-flight
-    /// `strongconnect(v)`: we are currently iterating `v`'s neighbours,
-    /// with `cursor` neighbours already processed.
-    struct Frame<'a> {
-        v: &'a str,
-        neighbours: Vec<&'a str>,
-        cursor: usize,
-    }
-
-    let snapshot_neighbours = |v: &str| -> Vec<&str> {
-        adj.get(v)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
-    };
-
-    // Iterate the input slice in caller-provided order so behaviour matches
-    // the previous recursive implementation, which used direct recursion in
-    // the same order.
-    for &root in nodes {
-        if index.contains_key(root) {
+    for root in 0..n {
+        if index[root].is_some() {
             continue;
         }
-
-        let mut work: Vec<Frame<'_>> = Vec::new();
-
-        // Visit `root` and push its frame.
-        index.insert(root, index_counter);
-        lowlink.insert(root, index_counter);
-        index_counter += 1;
-        scc_stack.push(root);
-        on_stack.insert(root);
-        work.push(Frame {
-            v: root,
-            neighbours: snapshot_neighbours(root),
-            cursor: 0,
-        });
-
-        while let Some(frame) = work.last_mut() {
-            // Process the next outgoing edge of `frame.v`.
-            if frame.cursor < frame.neighbours.len() {
-                let w = frame.neighbours[frame.cursor];
-                frame.cursor += 1;
-                if !index.contains_key(w) {
-                    // Recurse into `w`: visit, then push its frame and
-                    // resume `frame` (with cursor already advanced) on
-                    // unwind.
-                    index.insert(w, index_counter);
-                    lowlink.insert(w, index_counter);
-                    index_counter += 1;
-                    scc_stack.push(w);
-                    on_stack.insert(w);
-                    work.push(Frame {
-                        v: w,
-                        neighbours: snapshot_neighbours(w),
-                        cursor: 0,
-                    });
-                } else if on_stack.contains(w) {
-                    let v = frame.v;
-                    let w_idx = index[w];
-                    let v_low = lowlink[v];
-                    if w_idx < v_low {
-                        lowlink.insert(v, w_idx);
-                    }
+        // A node being searched, and how many of its edges are done.
+        let mut work = vec![(root, 0)];
+        while let Some((v, cursor)) = work.last_mut() {
+            let v = *v;
+            if *cursor == 0 {
+                index[v] = Some(next);
+                low[v] = next;
+                next += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            } else {
+                // Back from the edge searched last.
+                let w = edges[v][*cursor - 1];
+                if on_stack[w] {
+                    low[v] = low[v].min(low[w]);
                 }
+            }
+            let unvisited = loop {
+                let Some(&w) = edges[v].get(*cursor) else {
+                    break None;
+                };
+                *cursor += 1;
+                match index[w] {
+                    None => break Some(w),
+                    Some(i) if on_stack[w] => low[v] = low[v].min(i),
+                    Some(_) => {}
+                }
+            };
+            if let Some(w) = unvisited {
+                work.push((w, 0));
                 continue;
             }
-
-            // All neighbours processed: finalize `v`.
-            let v = frame.v;
-            let v_low = lowlink[v];
-            let v_idx = index[v];
-
-            if v_low == v_idx {
-                let mut scc = HashSet::new();
-                loop {
-                    // The SCC stack is nonempty by construction: `v` was
-                    // pushed when its frame was created and has not yet
-                    // been popped.
-                    let w = scc_stack
-                        .pop()
-                        .expect("Tarjan SCC stack underflow — invariant violated");
-                    on_stack.remove(w);
-                    scc.insert(w.to_string());
+            if Some(low[v]) == index[v] {
+                let mut scc = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    scc.push(w);
                     if w == v {
                         break;
                     }
                 }
                 sccs.push(scc);
             }
-
-            // Pop `frame` and propagate `v`'s lowlink up to the parent
-            // (mirrors the post-recursive update in the original code).
             work.pop();
-            if let Some(parent) = work.last_mut() {
-                let p = parent.v;
-                let p_low = lowlink[p];
-                if v_low < p_low {
-                    lowlink.insert(p, v_low);
-                }
-            }
         }
     }
-
     sccs
 }
 

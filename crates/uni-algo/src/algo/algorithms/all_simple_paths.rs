@@ -7,7 +7,7 @@
 //! Depth-First Search with backtracking.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct AllSimplePaths;
@@ -115,7 +115,7 @@ fn dfs(
         if !visited[v as usize] {
             visited[v as usize] = true;
             path.push(v);
-            dfs(graph, v, target, config, path, visited, paths);
+            on_growing_stack(|| dfs(graph, v, target, config, path, visited, paths));
             path.pop();
             visited[v as usize] = false;
         }

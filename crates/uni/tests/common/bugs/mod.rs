@@ -297,3 +297,5 @@ pub mod decorrelation_differential;
 pub mod crdt_type_unification;
 // A declared CRDT property holds its declared form before a flush.
 pub mod crdt_declared_form_in_l0;
+// Timeouts and TTLs that are no point in time (`Duration::MAX`) mean "no limit".
+pub mod extreme_durations;

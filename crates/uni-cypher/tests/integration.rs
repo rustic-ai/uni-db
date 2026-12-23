@@ -2,9 +2,11 @@
 // binary to minimize compile/link time. See docs/test_layout.md.
 // Add new integration tests as a `mod` here, NOT as a new tests/*.rs file.
 
+mod ambiguous_prefix_readings;
 mod docs_snippets;
 mod locy_command_trailing_clauses;
 mod locy_fold_count_star;
+mod nesting_guard_names_and_types;
 mod parse_depth_limit;
 mod parser_backtracking_regression;
 mod path_quantifier_range;

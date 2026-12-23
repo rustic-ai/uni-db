@@ -162,6 +162,7 @@ BUILDER_NOT_BOUND = {
     'UniBuilder.storage_option': 'Python storage_options(dict) sets one or more raw options',
     'UniBuilder.xervo_catalog': 'Python xervo_catalog_from_str/from_file parse the same model catalog',
     'Session.add_python_plugin': 'native PythonPluginBuilder adapter; Python plugin() decorator performs this',
+    'Session.cancel_handle': 'for a Rust caller that locks its Session; AsyncSession uses it, so its cancel() needs no lock',
     'Session.finalize_python_plugin': 'native PythonPluginBuilder adapter; Python decorator completion performs this',
     'Session.instance_plugin_registry': 'native plugin registry reference',
     'Session.plugin_registry': 'native plugin registry reference',

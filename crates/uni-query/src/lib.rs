@@ -45,6 +45,7 @@ pub use query::executor::{CustomFunctionRegistry, CustomScalarFn, Executor, Resu
 // per-query execution paths with `scoped_with_session_plugin_registry`;
 // the executor consults `current_session_plugin_registry` at the UDF /
 // procedure / Locy-aggregate resolution sites.
+pub use query::deep_stack;
 pub use query::df_udfs_plugin::{
     CURRENT_PRINCIPAL, SESSION_PLUGIN_REGISTRY, current_principal, current_session_plugin_registry,
     maybe_scope_with_principal, scoped_with_principal, scoped_with_session_context,

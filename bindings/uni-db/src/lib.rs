@@ -30,6 +30,7 @@ pub mod classifier;
 pub mod convert;
 pub mod core;
 pub mod exceptions;
+mod shared;
 pub mod sparse;
 pub mod sync_api;
 pub mod types;

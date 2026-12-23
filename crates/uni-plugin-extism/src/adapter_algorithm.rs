@@ -133,7 +133,7 @@ impl AlgorithmProvider for ExtismAlgorithm {
             // *every* bound projection — a guest with named scopes can do O(V+E)
             // work on each, so sizing from the primary alone under-budgets it.
             let budget = WorkBudget::resolve(work_cap, bound.total_vertices(), bound.total_edges());
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("extism algorithm: {e}")))?,
                 budget,

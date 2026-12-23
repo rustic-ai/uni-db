@@ -911,7 +911,10 @@ impl Executor {
     fn context_deadline(&self) -> Option<Instant> {
         match &self.inherited_deadline {
             Some(clock) => clock.effective(),
-            None => Some(Instant::now() + self.config.query_timeout),
+            None => Some(uni_common::deadline::deadline_after(
+                Instant::now(),
+                self.config.query_timeout,
+            )),
         }
     }
 

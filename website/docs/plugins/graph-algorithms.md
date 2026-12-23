@@ -439,7 +439,7 @@ Together these express reachability or SpMV over a random edge subset (percolati
 
 | Kernel | Returns |
 | --- | --- |
-| `random_walks(g, seeds, len, n, p, q, seed)` | node2vec-biased walks. |
+| `random_walks(g, seeds, len, n, p, q, seed)` | node2vec-biased walks. A negative edge weight is an error. |
 | `walk_visit_counts(walks, g)` | `[V]` visit histogram. |
 | `sample(prob, seed, iter)` | Reproducible `Bernoulli(prob[v])` mask. Same counter-hash stream as walk seeding, so results are bitwise-identical across runs and threads; a fresh `iter` decorrelates. |
 | `emit_walks(walks)` | Emit ragged walk rows. |

@@ -20,11 +20,20 @@
 //! A negation excludes rows and does not score. Every group, the query
 //! included, needs a term that is not negated: `-fox` alone has nothing to
 //! rank and is refused. A blank query matches nothing. An unbalanced quote or
-//! parenthesis, or an operator with no operand, is an error.
+//! parenthesis, or an operator with no operand, is an error, and so is a query
+//! nested more than [`MAX_NESTING`] levels deep.
 
 // Rust guideline compliant
 
 use anyhow::{Result, anyhow, bail};
+use uni_common::options::{OptionError, OptionErrorKind};
+
+/// The most levels parentheses and negations may nest.
+///
+/// Parsing, and every walk of the parsed query, recurses once per level, so
+/// the depth is limited here instead of by the stack. No search a person or a
+/// program writes comes near it.
+pub const MAX_NESTING: usize = 64;
 
 /// A parsed full-text query.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,13 +114,18 @@ enum Token {
 /// # Errors
 /// Returns an error for an unbalanced quote or parenthesis, an operator
 /// without an operand, or a group (the query included) whose every member is
-/// negated.
+/// negated. A query nested more than [`MAX_NESTING`] levels deep is refused
+/// with an [`OptionError`].
 pub fn parse_fts_query(query: &str) -> Result<Option<FtsQueryNode>> {
     let tokens = lex(query)?;
     if tokens.is_empty() {
         return Ok(None);
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let node = parser.or_expr()?;
     if let Some(tok) = parser.peek() {
         return Err(match tok {
@@ -175,6 +189,8 @@ fn lex(query: &str) -> Result<Vec<Token>> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How many groups and negations enclose the current token.
+    depth: usize,
 }
 
 impl Parser {
@@ -186,6 +202,27 @@ impl Parser {
         let t = self.tokens.get(self.pos).cloned();
         self.pos += 1;
         t
+    }
+
+    /// Parses one level deeper: the inside of a group or of a negation.
+    fn nested(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<FtsQueryNode>,
+    ) -> Result<FtsQueryNode> {
+        if self.depth == MAX_NESTING {
+            // Without the query's text, which is long when it gets here.
+            return Err(OptionError::new(
+                "full-text query",
+                Some("query"),
+                OptionErrorKind::Invalid,
+                format!("parentheses and negations nest more than {MAX_NESTING} levels deep"),
+            )
+            .into());
+        }
+        self.depth += 1;
+        let node = parse(self);
+        self.depth -= 1;
+        node
     }
 
     /// Whether the next token can start an operand.
@@ -246,7 +283,7 @@ impl Parser {
                 if !self.starts_operand() {
                     bail!("{op} needs a term after it");
                 }
-                Ok(FtsQueryNode::Not(Box::new(self.unary()?)))
+                Ok(FtsQueryNode::Not(Box::new(self.nested(Self::unary)?)))
             }
             _ => self.primary(),
         }
@@ -260,7 +297,7 @@ impl Parser {
                 if matches!(self.peek(), Some(Token::RParen)) {
                     bail!("empty parentheses");
                 }
-                let inner = self.or_expr()?;
+                let inner = self.nested(Self::or_expr)?;
                 match self.next() {
                     Some(Token::RParen) => Ok(inner),
                     _ => bail!("unbalanced parenthesis '('"),
@@ -417,6 +454,19 @@ mod tests {
             parse_fts_query("quick AND (-fox)").unwrap().unwrap(),
             And(vec![term("quick"), not(term("fox"))])
         );
+    }
+
+    #[test]
+    fn nesting_is_limited() {
+        let parens = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        let nots = |n: usize| format!("b {}a", "NOT ".repeat(n));
+        for nest in [&parens as &dyn Fn(usize) -> String, &nots] {
+            parse_fts_query(&nest(MAX_NESTING)).expect("at the limit");
+            let err = parse_fts_query(&nest(MAX_NESTING + 1)).expect_err("past it");
+            assert!(err.downcast_ref::<OptionError>().is_some(), "typed: {err}");
+        }
+        // Groups side by side do not nest.
+        parse_fts_query(&"(a) ".repeat(1_000)).expect("one level");
     }
 
     #[test]

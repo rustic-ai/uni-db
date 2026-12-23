@@ -14,10 +14,8 @@
 //! Complexity: O(V * (V + E)) or O(V * (V + E) * log V).
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, Distances, NegativeCycleError};
 use rayon::prelude::*;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use uni_common::core::id::Vid;
 
 pub struct GraphMetrics;
@@ -35,7 +33,8 @@ pub struct GraphMetricsResult {
 
 impl Algorithm for GraphMetrics {
     type Config = GraphMetricsConfig;
-    type Result = GraphMetricsResult;
+    /// An error when a cycle has negative weight.
+    type Result = Result<GraphMetricsResult, NegativeCycleError>;
 
     fn name() -> &'static str {
         "graph_metrics"
@@ -44,19 +43,20 @@ impl Algorithm for GraphMetrics {
     fn run(graph: &GraphProjection, _config: Self::Config) -> Self::Result {
         let n = graph.vertex_count();
         if n == 0 {
-            return GraphMetricsResult {
+            return Ok(GraphMetricsResult {
                 diameter: 0.0,
                 radius: 0.0,
                 eccentricities: Vec::new(),
                 center: Vec::new(),
                 periphery: Vec::new(),
-            };
+            });
         }
 
         // Compute eccentricity for all nodes in parallel
+        let search = Distances::new(graph)?;
         let eccentricities: Vec<f64> = (0..n)
             .into_par_iter()
-            .map(|i| compute_eccentricity(graph, i as u32))
+            .map(|i| compute_eccentricity(&search, i as u32))
             .collect();
 
         // Filter out INFINITY (disconnected components)
@@ -76,13 +76,13 @@ impl Algorithm for GraphMetrics {
             .collect();
 
         if valid_eccs.is_empty() {
-            return GraphMetricsResult {
+            return Ok(GraphMetricsResult {
                 diameter: 0.0,
                 radius: 0.0,
                 eccentricities: Vec::new(),
                 center: Vec::new(),
                 periphery: Vec::new(),
-            };
+            });
         }
 
         let diameter = valid_eccs.iter().fold(0.0f64, |a, &b| a.max(b));
@@ -104,56 +104,26 @@ impl Algorithm for GraphMetrics {
             }
         }
 
-        GraphMetricsResult {
+        Ok(GraphMetricsResult {
             diameter,
             radius,
             eccentricities: ecc_mapped,
             center,
             periphery,
-        }
+        })
     }
 }
 
-fn compute_eccentricity(graph: &GraphProjection, start: u32) -> f64 {
-    // Dijkstra (handles weighted and unweighted if weights=1.0)
-    let n = graph.vertex_count();
-    let mut dist = vec![f64::INFINITY; n];
-    let mut heap = BinaryHeap::new();
-
-    dist[start as usize] = 0.0;
-    heap.push(Reverse((0.0f64.to_bits(), start)));
-
-    let mut max_dist = 0.0;
-
-    while let Some(Reverse((d_bits, u))) = heap.pop() {
-        let d = f64::from_bits(d_bits);
-        if d > dist[u as usize] {
-            continue;
-        }
-        if d > max_dist {
-            max_dist = d;
-        }
-
-        for (i, &v) in graph.out_neighbors(u).iter().enumerate() {
-            let weight = if graph.has_weights() {
-                graph.out_weight(u, i)
-            } else {
-                1.0
-            };
-            let new_dist = d + weight;
-            if new_dist < dist[v as usize] {
-                dist[v as usize] = new_dist;
-                heap.push(Reverse((new_dist.to_bits(), v)));
-            }
-        }
-    }
-
-    // Check if we visited all? If graph is disconnected, max_dist is max of connected component.
-    // If we strictly define eccentricity as max distance to ANY node, it's infinity if disconnected.
-    // But for "Graph Metrics" in graph analysis tools, usually it's per component or largest component.
-    // Let's return max_dist (max reachable).
-
-    max_dist
+/// The largest distance from `start` to a vertex it reaches.
+///
+/// Unreachable vertices are left out, so a graph of several components has
+/// finite metrics.
+fn compute_eccentricity(search: &Distances<'_>, start: u32) -> f64 {
+    search
+        .search_from(start)
+        .into_iter()
+        .filter(|d| d.is_finite())
+        .fold(0.0, f64::max)
 }
 
 #[cfg(test)]
@@ -182,7 +152,8 @@ mod tests {
         ];
         let graph = build_test_graph(vids, edges);
 
-        let result = GraphMetrics::run(&graph, GraphMetricsConfig::default());
+        let result =
+            GraphMetrics::run(&graph, GraphMetricsConfig::default()).expect("no negative cycle");
 
         assert_eq!(result.diameter, 3.0);
         assert_eq!(result.radius, 2.0);

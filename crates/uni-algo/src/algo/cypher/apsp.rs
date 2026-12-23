@@ -4,7 +4,7 @@
 //! uni.algo.allPairsShortestPath procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, AllPairsShortestPath, AllPairsShortestPathConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, negative_cycle};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ impl GraphAlgoAdapter for AllPairsShortestPathAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_cycle::<Self>(&e))?;
         Ok(result
             .distances
             .into_iter()

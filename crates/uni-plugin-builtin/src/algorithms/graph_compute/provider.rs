@@ -215,7 +215,7 @@ impl AlgorithmProvider for GraphComputePageRankProvider {
             // with Timeout (0x867) once this instant passes, checked in `charge`.
             let deadline_at = deadline_ms
                 .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 super::next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("gcpagerank: {e}")))?,
                 budget,

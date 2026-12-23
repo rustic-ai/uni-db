@@ -7,8 +7,10 @@
 //! Edge weights in GraphProjection are treated as capacities.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
 use crate::algo::algorithms::residual::{ResidualEdge, build_residual};
+use crate::algo::algorithms::{
+    Algorithm, NegativeWeightError, on_growing_stack, require_non_negative_weights,
+};
 use uni_common::core::id::Vid;
 
 pub struct Dinic;
@@ -37,37 +39,39 @@ pub struct DinicResult {
 
 impl Algorithm for Dinic {
     type Config = DinicConfig;
-    type Result = DinicResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<DinicResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "dinic"
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         let source = match graph.to_slot(config.source) {
             Some(s) => s as usize,
             None => {
-                return DinicResult {
+                return Ok(DinicResult {
                     max_flow: 0.0,
                     flow_edges: 0,
-                };
+                });
             }
         };
         let sink = match graph.to_slot(config.sink) {
             Some(s) => s as usize,
             None => {
-                return DinicResult {
+                return Ok(DinicResult {
                     max_flow: 0.0,
                     flow_edges: 0,
-                };
+                });
             }
         };
 
         if source == sink {
-            return DinicResult {
+            return Ok(DinicResult {
                 max_flow: f64::INFINITY,
                 flow_edges: 0,
-            };
+            });
         }
 
         let n = graph.vertex_count();
@@ -111,10 +115,10 @@ impl Algorithm for Dinic {
             .flatten()
             .filter(|e| e.cap > 0.0 && e.flow > 1e-9)
             .count();
-        DinicResult {
+        Ok(DinicResult {
             max_flow,
             flow_edges,
-        }
+        })
     }
 }
 
@@ -137,7 +141,8 @@ fn dfs(
             continue;
         }
 
-        let tr = dfs(e.to, sink, pushed.min(e.cap - e.flow), adj, level, ptr);
+        let (to, room) = (e.to, pushed.min(e.cap - e.flow));
+        let tr = on_growing_stack(|| dfs(to, sink, room, adj, level, ptr));
         if let Some(tr) = tr {
             if tr == 0.0 {
                 continue;
@@ -172,7 +177,7 @@ mod tests {
             sink: Vid::from(2),
         };
 
-        let result = Dinic::run(&graph, config);
+        let result = Dinic::run(&graph, config).expect("no negative weight");
         assert_eq!(result.max_flow, 5.0);
         // Both forward edges (0->1 and 1->2) carry flow of 5.
         assert_eq!(result.flow_edges, 2);

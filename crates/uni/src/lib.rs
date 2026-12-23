@@ -62,7 +62,8 @@ pub use api::schema::{
     VectorMetric,
 };
 pub use api::session::{
-    Session, SessionCapabilities, SessionMetrics, TransactionBuilder, WriteLeaseSummary,
+    Session, SessionCancelHandle, SessionCapabilities, SessionMetrics, TransactionBuilder,
+    WriteLeaseSummary,
 };
 pub use api::sync::{
     ApplyBuilderSync, ExecuteBuilderSync, LocyBuilderSync, QueryBuilderSync, RuleRegistrySync,

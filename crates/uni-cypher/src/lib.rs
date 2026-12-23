@@ -6,8 +6,8 @@ pub mod visit;
 
 pub use ast::is_builtin_aggregate_name;
 pub use grammar::{
-    ParseError, parse, parse_expression, parse_locy, parse_locy_with_parameters,
-    parse_with_parameters,
+    ParseError, StatementDepth, locy_statement_depth, parse, parse_expression, parse_locy,
+    parse_locy_with_parameters, parse_with_parameters, statement_depth,
 };
 
 #[cfg(test)]

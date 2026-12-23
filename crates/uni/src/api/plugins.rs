@@ -871,13 +871,13 @@ impl Uni {
             .map(|entry| uni_plugin::PluginHandle::new(id.clone(), entry.generation))
     }
 
-    /// Remove an installed plugin, draining in-flight references first.
+    /// Remove an installed plugin.
     ///
     /// Works for plugins installed with [`Self::add_plugin`] and for those
     /// loaded through a guest loader. Evicts the plugin's registry
-    /// footprint, drives `EpochFencedReload::begin_drain → wait_for_drain
-    /// → finalize`, then runs the plugin's `shutdown()` (panics contained)
-    /// and drops the entry.
+    /// footprint, so no new statement resolves it, then runs the plugin's
+    /// `shutdown()` (panics contained) and drops the entry. Does not wait for
+    /// statements that already resolved it: they finish on the old instance.
     ///
     /// # Errors
     ///
@@ -899,9 +899,9 @@ impl Uni {
     /// manifest against its registrations), its `register()` is staged and
     /// its `init()` runs while the old instance still serves. Then the old
     /// registry footprint is evicted, the new registrations are committed,
-    /// the per-kind reload discipline runs (CRDT schema-compat check), in-
-    /// flight references to the old instance drain, the old instance's
-    /// `shutdown()` runs, and the handle's generation is bumped.
+    /// the per-kind reload discipline runs (CRDT schema-compat check), the old
+    /// instance's `shutdown()` runs, and the handle's generation is bumped.
+    /// Statements that already resolved the old instance finish on it.
     ///
     /// # Errors
     ///
@@ -938,11 +938,7 @@ impl Uni {
         let _admin = self.inner.plugin_admin.lock.lock();
 
         // Step 1: validate handle + extract the live plugin / lifecycle /
-        // generation. We do **not** keep a clone of the entry around —
-        // the only `Arc<PluginLifecycle>` clones we want at drain time
-        // are (a) the driver's and (b) whichever in-flight captures
-        // still hold one. Holding extra clones here would inflate the
-        // strong-count and force the drain wait to time out.
+        // generation.
         let (old_plugin, old_lifecycle, old_generation, install_seq, guest) = {
             let map = self.inner.plugins.read();
             let entry = map.get(&plugin_id).ok_or_else(|| {
@@ -1062,13 +1058,7 @@ impl Uni {
             }
         }
 
-        // Step 7: replace (or remove) the host's `plugins` map entry
-        // **before** the drain wait so the map's `Arc<PluginLifecycle>`
-        // is no longer counted. After this, the only lifecycle Arcs
-        // outstanding from the host should be: (a) the driver's `old`
-        // ref, (b) our local `old_lifecycle`, plus any in-flight
-        // captures. Threshold=2 lets the wait succeed as soon as no
-        // in-flight capture survives.
+        // Step 7: replace (or remove) the host's `plugins` map entry.
         let new_handle = {
             let mut map = self.inner.plugins.write();
             if let Some(new) = new_plugin.clone() {
@@ -1092,27 +1082,13 @@ impl Uni {
             }
         };
 
-        // Step 8: wait for in-flight references to drain. Threshold 2
-        // accounts for the driver's own `old` Arc plus our local
-        // `old_lifecycle`. If captures outlast the wait, surface a
-        // warning but proceed — the new plugin is already live in the
-        // registry.
-        if let Err(e) = driver.wait_for_drain(
-            2,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_secs(30),
-        ) {
-            tracing::warn!(
-                plugin_id = %plugin_id,
-                error = %e,
-                "reload drain wait timed out; proceeding with cutover"
-            );
-        }
+        // Step 8: the old generation is removed. Statements that resolved the
+        // old instance keep it alive through their own `Arc` and finish on it.
         driver.finalize();
 
-        // Step 9: run shutdown on the old plugin object after the
-        // drain. Safe to call even if other Arcs outlive us because
-        // shutdown is on `&self` and `Plugin: Send + Sync`.
+        // Step 9: run shutdown on the old plugin object. Those statements may
+        // still be calling it: `shutdown` takes `&self`, and its contract is
+        // that calls can be in flight.
         shutdown_contained(old_plugin.as_ref());
 
         Ok(new_handle)

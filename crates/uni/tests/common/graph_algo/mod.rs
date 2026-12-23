@@ -1,6 +1,8 @@
 pub mod algo_registry_dispatch;
 pub mod algorithm_graph_ref_native;
 pub mod config_refusal;
+pub mod deep_graphs;
+pub mod graph_compute_epochs;
 pub mod graph_compute_l0_ladder;
 pub mod graph_compute_pagerank;
 pub mod named_projection;
@@ -9,3 +11,4 @@ pub mod projection_contract;
 pub mod reachability_provider;
 pub mod read_only_l0_recovery;
 pub mod relabeled_projection;
+pub mod weighted_paths;

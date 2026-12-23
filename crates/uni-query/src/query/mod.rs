@@ -13,6 +13,7 @@
 //! `uni_query::query::<name>::*`.
 
 pub mod decorrelate;
+pub mod deep_stack;
 pub mod df_graph;
 pub mod df_planner;
 pub mod df_udaf_plugin;

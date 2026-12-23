@@ -4,7 +4,7 @@
 //! uni.algo.diameter procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, GraphMetrics, GraphMetricsConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, negative_cycle};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ impl GraphAlgoAdapter for DiameterAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_cycle::<Self>(&e))?;
         Ok(vec![AlgoResultRow {
             values: vec![json!(result.diameter), Value::Null],
         }])

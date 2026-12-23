@@ -22,3 +22,4 @@ rand = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-stream = "0.3"
+stacker = { workspace = true }

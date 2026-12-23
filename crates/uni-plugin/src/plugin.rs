@@ -215,8 +215,10 @@ pub trait Plugin: Send + Sync + 'static {
     /// the commit that follows `init` fails, or at database teardown
     /// (`Uni::shutdown`, or when the last handle to the primary database
     /// is dropped), in reverse install order. A panic here is contained
-    /// and logged. The default does nothing; plugins holding external
-    /// resources (open files, network connections) override this.
+    /// and logged. Statements that resolved the plugin earlier may still be
+    /// calling it, so release only what those calls can do without. The
+    /// default does nothing; plugins holding external resources
+    /// (open files, network connections) override this.
     fn shutdown(&self) {}
 }
 

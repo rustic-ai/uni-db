@@ -5,6 +5,7 @@
 //!
 //! For light algorithms that don't need the full projection overhead.
 
+use crate::algo::algorithms::on_growing_stack;
 use std::collections::{HashMap, HashSet, VecDeque};
 use uni_common::core::id::{Eid, Vid};
 use uni_store::storage::adjacency_budget::CsrLeaseHolder;
@@ -315,18 +316,20 @@ impl<'a> DirectTraversal<'a> {
                 current_path.push(neighbor);
                 current_edges.push(eid);
 
-                self.enumerate_shortest_paths(
-                    neighbor,
-                    target,
-                    direction,
-                    target_dist,
-                    current_dist + 1,
-                    dist_from_source,
-                    current_path,
-                    current_edges,
-                    visited,
-                    all_paths,
-                );
+                on_growing_stack(|| {
+                    self.enumerate_shortest_paths(
+                        neighbor,
+                        target,
+                        direction,
+                        target_dist,
+                        current_dist + 1,
+                        dist_from_source,
+                        current_path,
+                        current_edges,
+                        visited,
+                        all_paths,
+                    );
+                });
 
                 current_path.pop();
                 current_edges.pop();

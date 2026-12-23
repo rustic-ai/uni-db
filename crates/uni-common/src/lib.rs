@@ -10,6 +10,7 @@ pub mod config;
 pub mod cypher_sum;
 pub mod cypher_value_codec;
 pub mod datetime;
+pub mod deadline;
 pub mod locy;
 pub mod muvera;
 pub mod options;

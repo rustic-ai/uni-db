@@ -122,6 +122,36 @@ allowlist entry carrying its reason. The rules:
                       with an unrelated struct can hide a dead field (the
                       check matches `.field`, not types).
 
+  binding-lock        a blocking `Mutex<..>` field (std or parking_lot, not
+                      tokio) in bindings/uni-db/src appears only in shared.rs
+                      and at the fields of BINDING_LOCK_ALLOWLIST. A guard
+                      held while the interpreter lock is released and taken
+                      back deadlocks the interpreter (two threads on one
+                      writer or appender froze it at 16 sites); `Shared<T>`
+                      hands out no guard, so it cannot be.
+
+  cancel-lock         in bindings/uni-db/src/async_api.rs, `cancel`,
+                      `cancellation_token` and `__aexit__` of AsyncSession and
+                      AsyncTransaction await no lock before they have
+                      cancelled: the statement to cancel holds that lock until
+                      it ends (`AsyncSession.cancel()` returned once the query
+                      it should have stopped had finished).
+
+  notify-order        in a file that calls `notify_waiters(`, every
+                      `.notified()` is followed by `.enable()` within
+                      NOTIFY_ENABLE_LINES lines. `notify_waiters` wakes only
+                      registered waiters, so a condition checked before
+                      `enable` can change unseen, and the wait then lasts
+                      until its timeout. A waiter in another file than its
+                      `notify_waiters` is not seen by this rule.
+
+  raw-seconds         no `from_secs_f64(` / `from_secs_f32(` in
+                      bindings/uni-db/src, and `try_from_secs_f64(` only in
+                      convert.rs (`duration_from_seconds`). The plain
+                      constructor panics on a negative, NaN, infinite or huge
+                      value, and a panic reaches Python as an exception that
+                      `except Exception` does not catch (40 sites).
+
 For failpoint-registry, the Rust test
 `fault_model::registry::failpoint_registry_is_complete` checks the same thing
 from inside the test binary; this guard runs without a build,
@@ -270,6 +300,44 @@ METER_CTOR = "OperatorMeter::new("
 METERED_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 
+BINDING_SRC = "bindings/uni-db/src"
+# A field or binding whose type holds a blocking mutex: `name: Arc<std::sync::Mutex<`.
+BINDING_LOCK = re.compile(
+    r"\b(\w+)\s*:\s*(?!:)[^,;={}()]*?(?<!tokio::sync::)\b(?:Fair|Reentrant)?Mutex\s*<"
+)
+# file -> reason; every field in it is allowed.
+BINDING_LOCK_FILES: dict[str, str] = {
+    f"{BINDING_SRC}/shared.rs": "Shared<T>, the wrapper itself",
+}
+# (path, field) -> reason.
+BINDING_LOCK_ALLOWLIST: dict[tuple[str, str], str] = {
+    (f"{BINDING_SRC}/sync_api.rs", "cursor"): (
+        "QueryCursor takes the cursor out before it releases the interpreter lock"
+    ),
+    (f"{BINDING_SRC}/sync_api.rs", "buffer"): (
+        "QueryCursor pops or refills the buffer without releasing the interpreter lock"
+    ),
+    (f"{BINDING_SRC}/types.rs", "lazy"): (
+        "PyLocyResult copies or takes the handle without releasing the interpreter lock"
+    ),
+    (f"{BINDING_SRC}/types.rs", "inner"): (
+        "PyCommitStream takes the stream out before it releases the interpreter lock"
+    ),
+}
+
+CANCEL_FILE = f"{BINDING_SRC}/async_api.rs"
+CANCEL_TYPES = ("AsyncSession", "AsyncTransaction")
+CANCEL_FNS = ("cancel", "cancellation_token", "__aexit__")
+LOCK_AWAIT = re.compile(r"\.(?:lock|read|write|lock_owned)\(\)\s*\.await")
+CANCEL_CALL = re.compile(r"\.cancel\(\)")
+
+NOTIFIED = re.compile(r"(\.notified\(\))")
+NOTIFY_ENABLE_LINES = 6
+
+RAW_SECONDS = re.compile(r"\b((?:try_)?from_secs_f(?:32|64))\s*\(")
+RAW_SECONDS_FILE = f"{BINDING_SRC}/convert.rs"
+
+
 def source_files(root: Path):
     for scan in SCAN_ROOTS:
         base = root / scan
@@ -411,6 +479,98 @@ def check_text_classifiers(root: Path) -> list[str]:
             problems.append(
                 f"text-classifier: `{name}` at {rel}:{line} parses a typed error back out of "
                 "its message"
+            )
+    return problems
+
+
+def binding_files(root: Path):
+    """(relative path, production text with literals blanked) of the binding."""
+    for path in sorted((root / BINDING_SRC).rglob("*.rs")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        cut = TEST_MOD.search(text)
+        yield (
+            path.relative_to(root).as_posix(),
+            blank_literals(text[: cut.start()] if cut else text),
+        )
+
+
+def check_binding_locks(root: Path) -> list[str]:
+    problems = []
+    seen: set[tuple[str, str]] = set()
+    present: set[str] = set()
+    for rel, code in binding_files(root):
+        present.add(rel)
+        if rel in BINDING_LOCK_FILES:
+            continue
+        for m in BINDING_LOCK.finditer(code):
+            field = m.group(1)
+            seen.add((rel, field))
+            if (rel, field) not in BINDING_LOCK_ALLOWLIST:
+                line = code.count("\n", 0, m.start()) + 1
+                problems.append(
+                    f"binding-lock: `{field}` at {rel}:{line} is a blocking mutex a method can "
+                    "hold while it waits for the interpreter lock"
+                )
+    for rel, field in sorted(set(BINDING_LOCK_ALLOWLIST) - seen):
+        if rel in present:
+            problems.append(f"binding-lock: allowlisted `{field}` is no longer a mutex in {rel}")
+    return problems
+
+
+def check_cancel_locks(root: Path) -> list[str]:
+    problems = []
+    for rel, code in binding_files(root):
+        if rel != CANCEL_FILE:
+            continue
+        for owner in CANCEL_TYPES:
+            for fn in CANCEL_FNS:
+                spec = f"{owner}::{fn}"
+                bodies = fn_bodies_for(code, spec)
+                if not bodies:
+                    problems.append(f"cancel-lock: `{spec}` is no longer defined in {rel}")
+                for start, end in bodies:
+                    cancelled = CANCEL_CALL.search(code, start, end)
+                    for m in LOCK_AWAIT.finditer(code, start, end):
+                        if cancelled and cancelled.start() < m.start():
+                            continue
+                        line = code.count("\n", 0, m.start()) + 1
+                        problems.append(
+                            f"cancel-lock: `{spec}` at {rel}:{line} waits for a lock the "
+                            "statement it should cancel may hold"
+                        )
+    return problems
+
+
+def check_notify_order(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "notify_waiters(" not in text:
+            continue
+        cut = TEST_MOD.search(text)
+        code = blank_literals(text[: cut.start()] if cut else text)
+        if "notify_waiters(" not in code:
+            continue
+        lines = code.splitlines()
+        rel = path.relative_to(root).as_posix()
+        for _what, line in production_matches(code, NOTIFIED):
+            if not any(".enable()" in later for later in lines[line : line + NOTIFY_ENABLE_LINES]):
+                problems.append(
+                    f"notify-order: `.notified()` at {rel}:{line} is not enabled before the "
+                    "condition is checked"
+                )
+    return problems
+
+
+def check_raw_seconds(root: Path) -> list[str]:
+    problems = []
+    for rel, code in binding_files(root):
+        for name, line in production_matches(code, RAW_SECONDS):
+            if name.startswith("try_") and rel == RAW_SECONDS_FILE:
+                continue
+            problems.append(
+                f"raw-seconds: `{name}(` at {rel}:{line} converts seconds outside "
+                "convert::duration_from_seconds"
             )
     return problems
 
@@ -991,6 +1151,10 @@ def main() -> int:
     plugin_scope_problems = check_plugin_scope(root)
     classifier_problems = check_text_classifiers(root)
     constraint_problems = check_constraint_keys(root)
+    binding_lock_problems = check_binding_locks(root)
+    cancel_lock_problems = check_cancel_locks(root)
+    notify_problems = check_notify_order(root)
+    raw_seconds_problems = check_raw_seconds(root)
     problems = (
         failpoint_problems
         + construction_problems
@@ -1001,6 +1165,10 @@ def main() -> int:
         + plugin_scope_problems
         + classifier_problems
         + constraint_problems
+        + binding_lock_problems
+        + cancel_lock_problems
+        + notify_problems
+        + raw_seconds_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -1060,6 +1228,25 @@ def main() -> int:
                 "and look plugins up with `uni_query::resolve_plugin_in_scope`; a new direct "
                 "site goes in PLUGIN_SCOPE_ALLOWLIST with its reason"
             )
+        if binding_lock_problems:
+            print(
+                "\nfix: keep the state in `crate::shared::Shared<T>` and work on it inside "
+                "`with` / `with_detached`; a mutex whose guard is never held across `py.detach` "
+                "or a callback goes in BINDING_LOCK_ALLOWLIST with its reason"
+            )
+        if cancel_lock_problems:
+            print(
+                "\nfix: cancel through a handle captured when the object was built "
+                "(`Session::cancel_handle`, `Transaction::cancellation_token`), not through the "
+                "locked session or transaction"
+            )
+        if notify_problems:
+            print(
+                "\nfix: `let notified = notify.notified(); tokio::pin!(notified); "
+                "notified.as_mut().enable();`, then check the condition, then await"
+            )
+        if raw_seconds_problems:
+            print("\nfix: convert the caller's seconds with `convert::duration_from_seconds`")
         return 1
     kinds = [entry[0] for entry in read_consumed(consumed)]
     print(
@@ -1071,6 +1258,8 @@ def main() -> int:
         f"constraint keys built only in runtime/constraints.rs; "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
+        f"binding locks go through Shared ({len(BINDING_LOCK_ALLOWLIST)} allowlisted), cancel "
+        f"waits for no lock, waiters register first, seconds are validated; "
         f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted); "
         f"inputs consumed: {kinds.count('destructure')} exhaustive destructures "
         f"({kinds.count('pending')} pending), {kinds.count('options')} option-map parsers, "

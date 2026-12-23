@@ -49,6 +49,7 @@ use uni_common::core::id::Vid;
 use uni_plugin::errors::FnError;
 
 use super::arena::GraphArena;
+use super::epoch::EpochLease;
 use super::error;
 use super::handle::{Handle, HandleKind};
 use super::table::HandleTable;
@@ -365,10 +366,26 @@ pub struct AlgoSession {
     /// excluded). When set, `emit` requires the emitted set to match it exactly
     /// — no missing, extra, or duplicate columns — failing `0x869` otherwise.
     expected_columns: Option<Vec<String>>,
+    /// Keeps the epoch of `table` from other sessions while this one lives.
+    lease: Option<EpochLease>,
 }
 
 impl AlgoSession {
-    /// Creates a session with the given epoch, work budget, and arena caps.
+    /// Creates a session with a leased epoch, a work budget, and arena caps.
+    ///
+    /// The session owns the lease, so no session open at the same time has its
+    /// epoch.
+    #[must_use]
+    pub fn with_epoch(lease: EpochLease, budget: WorkBudget, arena: Arena) -> Self {
+        let mut session = Self::new(lease.epoch(), budget, arena);
+        session.lease = Some(lease);
+        session
+    }
+
+    /// Creates a session with a fixed epoch, a work budget, and arena caps.
+    ///
+    /// Nothing keeps another session from having the same epoch: a session a
+    /// guest can reach needs [`AlgoSession::with_epoch`].
     #[must_use]
     pub fn new(epoch: u16, budget: WorkBudget, arena: Arena) -> Self {
         Self {
@@ -383,6 +400,7 @@ impl AlgoSession {
             emitted_pairs: Vec::new(),
             deadline: None,
             expected_columns: None,
+            lease: None,
         }
     }
 
@@ -1062,8 +1080,8 @@ pub trait GraphCompute {
     /// makes the sampling deterministic. Returns a [`HandleKind::Walks`] handle.
     ///
     /// # Errors
-    /// Returns a typed [`FnError`] on a bad handle, an unmapped seed, or exhausted
-    /// resources.
+    /// Returns a typed [`FnError`] on a bad handle, an unmapped seed, a negative
+    /// edge weight, or exhausted resources.
     #[allow(clippy::too_many_arguments, reason = "mirrors RandomWalkConfig fields")]
     fn random_walks(
         &mut self,
@@ -2545,7 +2563,8 @@ impl GraphCompute for AlgoSession {
             in_out_param: q,
             seed: Some(seed),
         };
-        let result = RandomWalk::run(&graph, config);
+        let result = RandomWalk::run(&graph, config)
+            .map_err(|e| error::arg_validation(format!("random_walks: {e}")))?;
         // Store walks as slot sequences (translate each Vid back to its slot).
         let mut walks: Vec<Vec<u32>> = Vec::with_capacity(result.walks.len());
         for walk in &result.walks {

@@ -2761,10 +2761,12 @@ impl PyWatchBuilder {
         mut slf: pyo3::PyRefMut<'py, Self>,
         seconds: f64,
     ) -> pyo3::PyResult<pyo3::PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let interval = crate::convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("WatchBuilder already consumed")
         })?;
-        slf.inner = Some(builder.debounce(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.debounce(interval));
         Ok(slf)
     }
 

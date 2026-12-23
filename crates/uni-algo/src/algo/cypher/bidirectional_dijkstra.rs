@@ -4,7 +4,9 @@
 //! uni.algo.bidirectionalDijkstra procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, BidirectionalDijkstra, BidirectionalDijkstraConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, parse_vid_arg,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -13,6 +15,7 @@ pub struct BidirectionalDijkstraAdapter;
 
 impl GraphAlgoAdapter for BidirectionalDijkstraAdapter {
     const NAME: &'static str = "uni.algo.bidirectionalDijkstra";
+    const READS_DISTANCES: bool = true;
     type Algo = BidirectionalDijkstra;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
@@ -35,6 +38,7 @@ impl GraphAlgoAdapter for BidirectionalDijkstraAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_weight::<Self>(&e))?;
         let mut rows = Vec::new();
         if let Some(d) = result.distance {
             rows.push(AlgoResultRow {

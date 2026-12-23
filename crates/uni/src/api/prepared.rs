@@ -14,10 +14,12 @@ use crate::api::UniInner;
 use crate::api::hooks::{QueryType, SessionHook};
 use crate::api::impl_locy::{LocyRuleRegistry, map_compile_error, merge_registered_rules};
 use crate::api::locy_result::LocyResult;
+use crate::api::statement_stack::{on_statement_stack, stack_for, stack_for_locy};
 use crate::api::tx_gate::{Statement, TxGate};
 use uni_common::{Result, UniError, Value};
 use uni_locy::LocyConfig;
 use uni_query::QueryResult;
+use uni_query::deep_stack::{self, DropOnStack};
 
 /// Authorization + before-query-hook context captured from the preparing
 /// `Session`/`Transaction`, so each prepared execution re-runs the same guards
@@ -135,7 +137,7 @@ pub struct PreparedQuery {
     guards: PreparedGuards,
     /// Every parameter the query references, checked on each execution.
     parameters: Vec<String>,
-    inner: std::sync::RwLock<PreparedQueryInner>,
+    inner: std::sync::RwLock<DropOnStack<PreparedQueryInner>>,
 }
 
 impl std::fmt::Debug for PreparedQuery {
@@ -229,9 +231,10 @@ impl PreparedQuery {
         // until execution instead of failing as "not a constant integer".
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
         // Planned under the caller's plugin context, as a live statement is.
+        let stack = stack_for(cypher);
         let plan = guards
             .plugins
-            .sync_scope(|| env.planner().plan(ast.clone()))
+            .sync_scope(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
             .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
 
         Ok(Self {
@@ -242,12 +245,15 @@ impl PreparedQuery {
             cancel,
             query_timeout,
             parameters,
-            inner: std::sync::RwLock::new(PreparedQueryInner {
-                ast,
-                plan,
-                env,
-                schema_version,
-            }),
+            inner: std::sync::RwLock::new(DropOnStack::new(
+                PreparedQueryInner {
+                    ast,
+                    plan,
+                    env,
+                    schema_version,
+                },
+                stack,
+            )),
         })
     }
 
@@ -301,7 +307,10 @@ impl PreparedQuery {
         // paths do.
         self.guards
             .plugins
-            .scope(self.execute_unguarded(statement, params))
+            .scope(on_statement_stack(
+                &self.query_text,
+                self.execute_unguarded(statement, params),
+            ))
             .await
     }
 
@@ -387,6 +396,7 @@ impl PreparedQuery {
             uni_query::ParamBinding::Deferred,
             inner.env.replacement_scans,
         );
+        // Runs under `on_statement_stack`, as all of an execution does.
         inner.plan = env
             .planner()
             .plan(inner.ast.clone())
@@ -693,18 +703,20 @@ fn compile_locy_with_registry(
     let external_names: Vec<String> = registry.rules.keys().cloned().collect();
     let modules = registry.modules.clone();
     drop(registry);
-    let compiled = uni_locy::compile_with_oracles_and_config(
-        &ast,
-        &modules,
-        &external_names,
-        &uni_locy::LocyConfig {
-            neural_predicates_preview: false,
-            ..Default::default()
-        },
-        &|name: &str| plugins.locy_monotonicity(name),
-        &|name: &str| plugins.locy_direction(name),
-        &|name: &str| plugins.is_plugin_aggregate(name),
-    )
+    let compiled = deep_stack::run(stack_for_locy(program), || {
+        uni_locy::compile_with_oracles_and_config(
+            &ast,
+            &modules,
+            &external_names,
+            &uni_locy::LocyConfig {
+                neural_predicates_preview: false,
+                ..Default::default()
+            },
+            &|name: &str| plugins.locy_monotonicity(name),
+            &|name: &str| plugins.locy_direction(name),
+            &|name: &str| plugins.is_plugin_aggregate(name),
+        )
+    })
     .map_err(|e| UniError::Query {
         message: format!("LocyCompileError: {e}"),
         query: None,

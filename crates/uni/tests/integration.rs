@@ -25,6 +25,9 @@ mod algo;
 mod api_paths;
 #[path = "common/bugs/mod.rs"]
 mod bugs;
+// Runs a test in a child process: hangs, stack overflows and memory exhaustion.
+#[path = "common/child_run.rs"]
+mod child_run;
 #[path = "common/crdt/mod.rs"]
 mod crdt;
 // Order-insensitive row-bag comparator shared by the metamorphic oracles.

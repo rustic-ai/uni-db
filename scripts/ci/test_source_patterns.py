@@ -66,6 +66,22 @@ MUST_REPORT = [
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
     # text-classifier.
     "text-classifier: `constraint_from_message` at crates/demo/src/classifier.rs:5",
+    # binding-lock.
+    "binding-lock: `inner` at bindings/uni-db/src/builders.rs:4",
+    "binding-lock: `shared` at bindings/uni-db/src/builders.rs:5",
+    "binding-lock: `short` at bindings/uni-db/src/builders.rs:6",
+    "binding-lock: `pl` at bindings/uni-db/src/builders.rs:7",
+    "binding-lock: allowlisted `lazy` is no longer a mutex in bindings/uni-db/src/types.rs",
+    # cancel-lock.
+    "cancel-lock: `AsyncSession::cancel` at bindings/uni-db/src/async_api.rs:6",
+    "cancel-lock: `AsyncSession::__aexit__` at bindings/uni-db/src/async_api.rs:17",
+    "cancel-lock: `AsyncTransaction::cancellation_token` is no longer defined",
+    # notify-order.
+    "notify-order: `.notified()` at crates/demo/src/notify.rs:8",
+    # raw-seconds.
+    "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/builders.rs:15",
+    "raw-seconds: `try_from_secs_f64(` at bindings/uni-db/src/builders.rs:19",
+    "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/convert.rs:8",
 ]
 MUST_NOT_REPORT = [
     "demo::registered",
@@ -119,6 +135,30 @@ MUST_NOT_REPORT = [
     "crates/demo/src/classifier.rs:9",
     "crates/demo/src/classifier.rs:16",
     "from_tagged_message",
+    # binding-lock: a tokio mutex, the wrapper, prose, a unit test, the
+    # wrapper's own file and an allowlisted field pass.
+    "binding-lock: `tasks`",
+    "binding-lock: `good`",
+    "binding-lock: `in_prose`",
+    "binding-lock: `in_unit_test`",
+    "bindings/uni-db/src/shared.rs",
+    "binding-lock: `inner` at bindings/uni-db/src/types.rs",
+    # cancel-lock: a lock in prose, in another method, after the
+    # cancellation, or in another type passes.
+    "`AsyncSession::cancellation_token`",
+    "`AsyncTransaction::cancel`",
+    "`AsyncTransaction::__aexit__`",
+    "AsyncBulkWriter",
+    # notify-order: a registered waiter, prose, a unit test, and a file that
+    # only calls `notify_one` pass.
+    "crates/demo/src/notify.rs:16",
+    "crates/demo/src/notify.rs:26",
+    "crates/demo/src/notify.rs:31",
+    "crates/demo/src/notify_one.rs",
+    # raw-seconds: the validated conversion, prose and a unit test pass.
+    "bindings/uni-db/src/convert.rs:4",
+    "bindings/uni-db/src/builders.rs:12",
+    "bindings/uni-db/src/builders.rs:28",
 ]
 
 

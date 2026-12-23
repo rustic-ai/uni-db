@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::api::statement_stack::{on_statement_stack, stack_for};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -909,6 +910,20 @@ impl crate::api::UniInner {
         params: HashMap<String, ApiValue>,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
+        on_statement_stack(
+            cypher,
+            self.explain_internal_on_stack(cypher, params, replacement_scans),
+        )
+        .await
+    }
+
+    /// [`Self::explain_internal`], with the stack the statement needs.
+    async fn explain_internal_on_stack(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        replacement_scans: bool,
+    ) -> Result<ExplainOutput> {
         let ast = uni_cypher::parse(cypher).map_err(into_parse_error)?;
         let (ast, tt_spec) = split_time_travel(ast);
 
@@ -1000,6 +1015,22 @@ impl crate::api::UniInner {
         overrides: QueryOverrides,
         replacement_scans: bool,
     ) -> Result<(QueryResult, ProfileOutput)> {
+        on_statement_stack(
+            cypher,
+            self.profile_internal_on_stack(cypher, params, cancel, overrides, replacement_scans),
+        )
+        .await
+    }
+
+    /// [`Self::profile_internal`], with the stack the statement needs.
+    async fn profile_internal_on_stack(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        cancel: CancelScope,
+        overrides: QueryOverrides,
+        replacement_scans: bool,
+    ) -> Result<(QueryResult, ProfileOutput)> {
         let ast = self.parse_checking_parameters(cypher, &params)?;
         let (ast, tt_spec) = split_time_travel(ast);
 
@@ -1073,6 +1104,28 @@ impl crate::api::UniInner {
     }
 
     pub(crate) async fn execute_cursor_internal_with_config(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        cancel: CancelScope,
+        replacement_scans: bool,
+    ) -> Result<QueryCursor> {
+        on_statement_stack(
+            cypher,
+            self.execute_cursor_internal_with_config_on_stack(
+                cypher,
+                params,
+                config,
+                cancel,
+                replacement_scans,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_cursor_internal_with_config`], with the stack the statement needs.
+    async fn execute_cursor_internal_with_config_on_stack(
         &self,
         cypher: &str,
         params: HashMap<String, ApiValue>,
@@ -1323,7 +1376,14 @@ impl crate::api::UniInner {
         // again to confirm exhaustion. The previous `map`/`flat_map` chain
         // tolerated it, so dropping the fuse turns a supported call into a
         // panic that crosses the pyo3 boundary.
-        QueryCursor::new(columns, Box::pin(guarded.fuse()))
+        let rows = guarded.fuse();
+        match stack_for(cypher) {
+            0 => QueryCursor::new(columns, Box::pin(rows)),
+            bytes => QueryCursor::new(
+                columns,
+                Box::pin(uni_query::deep_stack::OnStack::new(rows, bytes)),
+            ),
+        }
     }
 
     pub(crate) async fn execute_internal(
@@ -1354,6 +1414,36 @@ impl crate::api::UniInner {
         reason = "transaction read path already carries the full tx context"
     )]
     pub(crate) async fn execute_internal_with_tx_l0(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
+        read_snapshot: Option<uni_store::runtime::SnapshotView>,
+        cancel: CancelScope,
+        overrides: QueryOverrides,
+    ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_internal_with_tx_l0_on_stack(
+                cypher,
+                params,
+                tx_l0,
+                id_reservoir,
+                read_snapshot,
+                cancel,
+                overrides,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_internal_with_tx_l0`], with the stack the statement needs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transaction read path already carries the full tx context"
+    )]
+    async fn execute_internal_with_tx_l0_on_stack(
         &self,
         cypher: &str,
         params: HashMap<String, ApiValue>,
@@ -1421,7 +1511,12 @@ impl crate::api::UniInner {
                 // under the effective key (folding in any LIMIT/SKIP parameter
                 // values baked into this plan).
                 let lp = Arc::new(lp);
-                if let Ok(mut cache) = self.plan_cache.lock() {
+                //
+                // Not a deep plan: the cache drops an entry on whatever stack
+                // the statement that evicts it has.
+                if stack_for(cypher) == 0
+                    && let Ok(mut cache) = self.plan_cache.lock()
+                {
                     cache.note_folded_params(text_key, folded);
                     let key = cache.effective_key(text_key, &params);
                     cache.insert(
@@ -1470,7 +1565,7 @@ impl crate::api::UniInner {
         // `tokio::time::timeout` wrapped around this whole call, which bounded
         // planning too but could not loosen the database setting below it. The
         // deadline now lives here, once, at its effective value.
-        let deadline = total_start + timeout_duration;
+        let deadline = uni_common::deadline::deadline_after(total_start, timeout_duration);
         // The transaction's own scope reaches execution here. Without this the
         // token accepted by `TxQueryBuilder::cancellation_token` was discarded
         // for want of a parameter to put it in, and `Transaction::cancel()`
@@ -1540,6 +1635,36 @@ impl crate::api::UniInner {
         reason = "transaction profile path carries the same tx context as execute"
     )]
     pub(crate) async fn profile_internal_with_tx_l0(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
+        read_snapshot: Option<uni_store::runtime::SnapshotView>,
+        cancel: CancelScope,
+        overrides: QueryOverrides,
+    ) -> Result<(QueryResult, ProfileOutput)> {
+        on_statement_stack(
+            cypher,
+            self.profile_internal_with_tx_l0_on_stack(
+                cypher,
+                params,
+                tx_l0,
+                id_reservoir,
+                read_snapshot,
+                cancel,
+                overrides,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::profile_internal_with_tx_l0`], with the stack the statement needs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transaction profile path carries the same tx context as execute"
+    )]
+    async fn profile_internal_with_tx_l0_on_stack(
         &self,
         cypher: &str,
         params: HashMap<String, ApiValue>,
@@ -1624,6 +1749,36 @@ impl crate::api::UniInner {
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryCursor> {
+        on_statement_stack(
+            cypher,
+            self.execute_cursor_internal_with_tx_l0_on_stack(
+                cypher,
+                params,
+                tx_l0,
+                id_reservoir,
+                read_snapshot,
+                config,
+                cancel,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_cursor_internal_with_tx_l0`], with the stack the statement needs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transaction cursor path carries the same tx context as execute"
+    )]
+    async fn execute_cursor_internal_with_tx_l0_on_stack(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
+        read_snapshot: Option<uni_store::runtime::SnapshotView>,
+        config: UniConfig,
+        cancel: CancelScope,
+    ) -> Result<QueryCursor> {
         let ast = self.parse_checking_parameters(cypher, &params)?;
 
         let (ast, tt_spec) = split_time_travel(ast);
@@ -1659,6 +1814,28 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_internal_with_config_on_stack(
+                cypher,
+                params,
+                config,
+                cancel,
+                replacement_scans,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_internal_with_config`], with the stack the statement needs.
+    async fn execute_internal_with_config_on_stack(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        cancel: CancelScope,
+        replacement_scans: bool,
+    ) -> Result<QueryResult> {
         let total_start = Instant::now();
 
         // Single parse: extract time-travel clause if present
@@ -1687,6 +1864,28 @@ impl crate::api::UniInner {
 
     /// Like `execute_internal_with_config` but also accepts a cancellation token.
     pub(crate) async fn execute_internal_with_config_and_token(
+        &self,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        cancel: CancelScope,
+        replacement_scans: bool,
+    ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_internal_with_config_and_token_on_stack(
+                cypher,
+                params,
+                config,
+                cancel,
+                replacement_scans,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_internal_with_config_and_token`], with the stack the statement needs.
+    async fn execute_internal_with_config_and_token_on_stack(
         &self,
         cypher: &str,
         params: HashMap<String, ApiValue>,
@@ -1737,6 +1936,25 @@ impl crate::api::UniInner {
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_ast_internal_with_tx_l0_on_stack(
+                ast, cypher, params, config, tx_l0, cancel,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_ast_internal_with_tx_l0`], with the stack the statement needs.
+    async fn execute_ast_internal_with_tx_l0_on_stack(
+        &self,
+        ast: uni_query::CypherQuery,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+        cancel: CancelScope,
+    ) -> Result<QueryResult> {
         let total_start = Instant::now();
 
         let plan_start = Instant::now();
@@ -1757,7 +1975,7 @@ impl crate::api::UniInner {
 
         let exec_start = Instant::now();
         let timeout_duration = config.query_timeout;
-        let deadline = exec_start + timeout_duration;
+        let deadline = uni_common::deadline::deadline_after(exec_start, timeout_duration);
         // Mirrors `execute_ast_internal`: the executor's own token only reaches
         // operators that happen to call `check_timeout`, so correctness comes
         // from racing the scope against execution here. This twin was the one
@@ -1814,8 +2032,32 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_ast_internal_on_stack(
+                ast,
+                cypher,
+                params,
+                config,
+                cancel,
+                replacement_scans,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::execute_ast_internal`], with the stack the statement needs.
+    async fn execute_ast_internal_on_stack(
+        &self,
+        ast: uni_query::CypherQuery,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        cancel: CancelScope,
+        replacement_scans: bool,
+    ) -> Result<QueryResult> {
         let total_start = Instant::now();
-        let deadline = total_start + config.query_timeout;
+        let deadline = uni_common::deadline::deadline_after(total_start, config.query_timeout);
 
         let plan_start = Instant::now();
         let env = Arc::new(self.planner_env(
@@ -1925,6 +2167,23 @@ impl crate::api::UniInner {
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
+        on_statement_stack(
+            cypher,
+            self.execute_plan_internal_on_stack(plan, env, cypher, params, config, cancel),
+        )
+        .await
+    }
+
+    /// [`Self::execute_plan_internal`], with the stack the statement needs.
+    async fn execute_plan_internal_on_stack(
+        &self,
+        plan: uni_query::LogicalPlan,
+        env: &Arc<uni_query::PlannerEnv>,
+        cypher: &str,
+        params: HashMap<String, ApiValue>,
+        config: UniConfig,
+        cancel: CancelScope,
+    ) -> Result<QueryResult> {
         let total_start = Instant::now();
         let plan = env.finish(plan);
 
@@ -1936,7 +2195,7 @@ impl crate::api::UniInner {
         let projection_order = extract_projection_order(&plan);
 
         let exec_start = Instant::now();
-        let deadline = exec_start + config.query_timeout;
+        let deadline = uni_common::deadline::deadline_after(exec_start, config.query_timeout);
         let timeout_duration = config.query_timeout;
         // Race execution against the cancellation scope. Handing the token to
         // the executor is not sufficient on its own: it only reaches

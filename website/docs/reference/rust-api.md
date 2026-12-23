@@ -370,6 +370,7 @@ Deprecated: register hooks with `Uni::add_plugin(uni_plugin_host::hooks::Builtin
 | `capabilities()` | `SessionCapabilities` | Query what the session can do in its current mode. |
 | `cancel()` | `()` | Cancel all in-flight queries and Locy evaluations. Session remains usable after. |
 | `cancellation_token()` | `CancellationToken` | Get a clone of the session's cancellation token. |
+| `cancel_handle()` | `SessionCancelHandle` | A handle that cancels the session's queries without access to the session, for a session kept behind a lock. |
 
 ---
 

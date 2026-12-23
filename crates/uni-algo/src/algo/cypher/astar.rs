@@ -4,8 +4,8 @@
 //! uni.algo.astar procedure implementation.
 
 use crate::algo::ProjectionBuilder;
-use crate::algo::algorithms::{AStar, AStarConfig, Algorithm};
-use crate::algo::procedure_template::{arg_str, err_stream, parse_vid_arg};
+use crate::algo::algorithms::{AStar, AStarConfig};
+use crate::algo::procedure_template::{arg_str, err_stream, parse_vid_arg, run_blocking};
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -116,9 +116,7 @@ impl AlgoProcedure for AStarProcedure {
                 heuristic,
             };
 
-            let result = tokio::task::spawn_blocking(move || {
-                AStar::run(&projection, config)
-            }).await?;
+            let result = run_blocking::<AStar>(projection, config).await??;
 
             if let (Some(path), Some(cost)) = (result.path, result.distance) {
                 let path_json: Vec<Value> = path.into_iter().map(|v| json!(v.as_u64())).collect();

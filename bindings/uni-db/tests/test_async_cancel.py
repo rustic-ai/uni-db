@@ -284,3 +284,91 @@ def test_query_timeout_raises_uni_timeout_error():
     tx = session.tx()
     with pytest.raises(uni_db.UniTimeoutError):
         tx.query_with("MATCH (n:Node) RETURN n.i AS i").timeout(1e-9).fetch_all()
+
+
+# ---------------------------------------------------------------------------
+# AsyncSession: cancelling must not wait for the statement it cancels
+# ---------------------------------------------------------------------------
+#
+# Every AsyncSession statement holds the session's lock until it ends, and
+# `cancel()`, `cancellation_token()` and `__aexit__` used to take that lock.
+# Cancelling returned after the query had completed, with its full result.
+
+# Longer than any of the waits below, on a fast machine too.
+_LONG_QUERY = (
+    "UNWIND range(1, 1000) AS a UNWIND range(1, 1000) AS b "
+    "UNWIND range(1, 1000) AS c RETURN count(*) AS n"
+)
+# A hang is a failure, not a stuck test run.
+_WATCHDOG = 60.0
+
+
+async def _start_long_query(run):
+    """Run `_LONG_QUERY` through `run` in a task and let it take the lock."""
+
+    async def _run():
+        return await run(_LONG_QUERY)
+
+    task = asyncio.create_task(_run())
+    await asyncio.sleep(0.3)
+    assert not task.done(), "the query must still be running"
+    return task
+
+
+async def _assert_cancelled(task):
+    done, _ = await asyncio.wait([task], timeout=_WATCHDOG)
+    assert done, "the query was not cancelled"
+    assert isinstance(task.exception(), uni_db.UniCancelledError), task
+
+
+async def test_session_cancel_interrupts_the_query_in_flight():
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+    task = await _start_long_query(session.query)
+    await asyncio.wait_for(session.cancel(), timeout=5.0)
+    await _assert_cancelled(task)
+    # The session stays usable.
+    assert (await session.query("RETURN 1 AS x"))[0]["x"] == 1
+
+
+async def test_session_token_is_available_while_a_query_runs():
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+    task = await _start_long_query(session.query)
+    token = await asyncio.wait_for(session.cancellation_token(), timeout=5.0)
+    token.cancel()
+    await _assert_cancelled(task)
+
+
+async def test_leaving_a_session_block_cancels_the_query_in_flight():
+    db = await uni_db.AsyncUni.temporary()
+
+    async def leave():
+        async with db.session() as session:
+            return await _start_long_query(session.query)
+
+    task = await asyncio.wait_for(leave(), timeout=5.0)
+    await _assert_cancelled(task)
+
+
+async def test_leaving_a_transaction_block_stops_the_query_in_flight():
+    """The transaction is rolled back; what still runs on it is stopped."""
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+
+    async def leave():
+        async with await session.tx() as tx:
+            return await _start_long_query(tx.query)
+
+    task = await asyncio.wait_for(leave(), timeout=_WATCHDOG)
+    await _assert_cancelled(task)
+
+
+async def test_leaving_an_idle_transaction_block_cancels_nothing():
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+    async with await session.tx() as tx:
+        token = await tx.cancellation_token()
+        await tx.execute("CREATE (:N {id: 1})")
+        await tx.commit()
+    assert not token.is_cancelled()

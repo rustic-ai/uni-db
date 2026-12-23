@@ -8,7 +8,7 @@
 //! This implementation treats the graph as undirected if `include_reverse` was used in projection.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct ArticulationPoints;
@@ -86,7 +86,7 @@ fn find_aps(
             low[u as usize] = std::cmp::min(low[u as usize], disc[v as usize]);
         } else {
             children += 1;
-            find_aps(v, u, graph, disc, low, time, is_ap);
+            on_growing_stack(|| find_aps(v, u, graph, disc, low, time, is_ap));
             low[u as usize] = std::cmp::min(low[u as usize], low[v as usize]);
             if p != u32::MAX && low[v as usize] >= disc[u as usize] {
                 is_ap[u as usize] = true;

@@ -4,7 +4,7 @@
 //! Strongly Connected Components (SCC) Algorithm using Tarjan's algorithm.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct Scc;
@@ -85,7 +85,7 @@ fn strongconnect(v: u32, ctx: &mut TarjanContext) {
 
     for &w in ctx.graph.out_neighbors(v) {
         if ctx.indices[w as usize].is_none() {
-            strongconnect(w, ctx);
+            on_growing_stack(|| strongconnect(w, ctx));
             ctx.lowlink[v as usize] =
                 std::cmp::min(ctx.lowlink[v as usize], ctx.lowlink[w as usize]);
         } else if ctx.on_stack[w as usize] {

@@ -4,8 +4,10 @@
 //! uni.algo.allSimplePaths procedure implementation.
 
 use crate::algo::ProjectionBuilder;
-use crate::algo::algorithms::{Algorithm, AllSimplePaths, AllSimplePathsConfig};
-use crate::algo::procedure_template::{arg_string_list, arg_u64, err_stream, parse_vid_arg};
+use crate::algo::algorithms::{AllSimplePaths, AllSimplePathsConfig};
+use crate::algo::procedure_template::{
+    arg_string_list, arg_u64, err_stream, parse_vid_arg, run_blocking,
+};
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -103,9 +105,7 @@ impl AlgoProcedure for AllSimplePathsProcedure {
                 min_depth: 0,
             };
 
-            let result = tokio::task::spawn_blocking(move || {
-                AllSimplePaths::run(&projection, config)
-            }).await?;
+            let result = run_blocking::<AllSimplePaths>(projection, config).await?;
 
             for path in result.paths {
                 let path_json: Vec<Value> = path.into_iter().map(|v| json!(v.as_u64())).collect();

@@ -45,7 +45,7 @@ pub async fn query_builder_core(
     db: &Uni,
     cypher: &str,
     params: HashMap<String, Value>,
-    timeout_secs: Option<f64>,
+    timeout: Option<Duration>,
     max_memory: Option<usize>,
 ) -> Result<QueryResult, UniError> {
     let session = db.session();
@@ -53,8 +53,8 @@ pub async fn query_builder_core(
     for (k, v) in params {
         builder = builder.param(&k, v);
     }
-    if let Some(t) = timeout_secs {
-        builder = builder.timeout(Duration::from_secs_f64(t));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
     }
     if let Some(m) = max_memory {
         builder = builder.max_memory(m);
@@ -67,7 +67,7 @@ pub async fn query_cursor_core(
     db: &Uni,
     cypher: &str,
     params: HashMap<String, Value>,
-    timeout_secs: Option<f64>,
+    timeout: Option<Duration>,
     max_memory: Option<usize>,
 ) -> Result<QueryCursor, UniError> {
     let session = db.session();
@@ -75,8 +75,8 @@ pub async fn query_cursor_core(
     for (k, v) in params {
         builder = builder.param(&k, v);
     }
-    if let Some(t) = timeout_secs {
-        builder = builder.timeout(Duration::from_secs_f64(t));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
     }
     if let Some(m) = max_memory {
         builder = builder.max_memory(m);

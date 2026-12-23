@@ -101,6 +101,7 @@ pub fn assert_uses_any(ops: &[String], any_of: &[&str], ctx: &str) {
 /// under a `LIMIT` they may have pulled rows that never left them.
 pub const PASS_THROUGH_OPERATORS: &[&str] = &[
     "DeadlineGuardExec",
+    "DeepStackExec",
     "ReadSetRecordingExec",
     "OptionalSourceRowIdExec",
     "ProjectionExec",

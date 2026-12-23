@@ -24,3 +24,7 @@ pub mod qpp_inner_source_constraints;
 pub mod shortest_path_row_dependent_map;
 // Quantified per-hop maps read over the reachable region.
 pub mod qpp_region_map_oracle;
+// Schemaless variable-length patterns: limits, laziness, agreement with the typed operator.
+pub mod schemaless_variable_length;
+// Hop bounds past what the path automaton can number.
+pub mod hop_bound_limits;

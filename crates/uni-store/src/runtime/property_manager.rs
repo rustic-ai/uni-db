@@ -2621,8 +2621,7 @@ impl PropertyManager {
     fn parse_validated_crdt_value(val: &Value) -> Result<Value> {
         let parsed = Self::parse_crdt_value(val)?;
         uni_crdt::decode(&parsed).map_err(|e| {
-            let mut shown = parsed.to_string();
-            shown.truncate(120);
+            let shown: String = parsed.to_string().chars().take(120).collect();
             anyhow!("CRDT decode error: {e} (value: {shown})")
         })?;
         Ok(Value::from(parsed))
@@ -2650,4 +2649,20 @@ impl PropertyManager {
 fn retain_first_occurrences(columns: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     columns.retain(|c| seen.insert(c.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refused value is quoted up to 120 characters, whatever their width.
+    #[test]
+    fn an_invalid_crdt_value_is_quoted_at_a_character() {
+        for pad in 0..4 {
+            let text = format!("{}{}", "a".repeat(pad), "\u{20ac}".repeat(200));
+            let value = Value::String(format!("{{\"t\": \"nope\", \"d\": \"{text}\"}}"));
+            let err = PropertyManager::parse_validated_crdt_value(&value).expect_err("not a CRDT");
+            assert!(err.to_string().contains("CRDT decode error"), "{err}");
+        }
+    }
 }

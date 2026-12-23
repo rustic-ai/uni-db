@@ -6,7 +6,7 @@
 //! Finds the K shortest loop-less paths from source to target.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use uni_common::core::id::Vid;
@@ -36,22 +36,24 @@ pub struct KShortestPathsResult {
 
 impl Algorithm for KShortestPaths {
     type Config = KShortestPathsConfig;
-    type Result = KShortestPathsResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<KShortestPathsResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "k_shortest_paths"
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         let Some(source_slot) = graph.to_slot(config.source) else {
-            return KShortestPathsResult { paths: Vec::new() };
+            return Ok(KShortestPathsResult { paths: Vec::new() });
         };
         let Some(target_slot) = graph.to_slot(config.target) else {
-            return KShortestPathsResult { paths: Vec::new() };
+            return Ok(KShortestPathsResult { paths: Vec::new() });
         };
 
         if config.k == 0 {
-            return KShortestPathsResult { paths: Vec::new() };
+            return Ok(KShortestPathsResult { paths: Vec::new() });
         }
 
         let mut a: Vec<(Vec<u32>, f64)> = Vec::new();
@@ -59,7 +61,7 @@ impl Algorithm for KShortestPaths {
         // 1. First shortest path
         let (path0, cost0) = match run_dijkstra(graph, source_slot, target_slot, &HashSet::new()) {
             Some(res) => res,
-            None => return KShortestPathsResult { paths: Vec::new() },
+            None => return Ok(KShortestPathsResult { paths: Vec::new() }),
         };
         a.push((path0, cost0));
 
@@ -155,9 +157,9 @@ impl Algorithm for KShortestPaths {
             })
             .collect();
 
-        KShortestPathsResult {
+        Ok(KShortestPathsResult {
             paths: mapped_paths,
-        }
+        })
     }
 }
 
@@ -169,16 +171,17 @@ fn calculate_path_cost(graph: &GraphProjection, path: &[u32]) -> f64 {
         // Find edge weight
         // Linear scan of neighbors
         let neighbors = graph.out_neighbors(u);
-        let mut weight = 1.0;
-        if graph.has_weights() {
-            for (idx, &n) in neighbors.iter().enumerate() {
-                if n == v {
-                    weight = graph.out_weight(u, idx);
-                    break;
-                }
-            }
-        }
-        cost += weight;
+        // The cheapest of parallel edges, which is the one the search took.
+        cost += if graph.has_weights() {
+            neighbors
+                .iter()
+                .enumerate()
+                .filter(|&(_, &n)| n == v)
+                .map(|(idx, _)| graph.out_weight(u, idx))
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            1.0
+        };
     }
     cost
 }
@@ -287,7 +290,7 @@ mod tests {
             k: 2,
         };
 
-        let result = KShortestPaths::run(&graph, config);
+        let result = KShortestPaths::run(&graph, config).expect("no negative weight");
         assert_eq!(result.paths.len(), 2);
         assert_eq!(result.paths[0].1, 2.0);
         assert_eq!(result.paths[1].1, 2.0);

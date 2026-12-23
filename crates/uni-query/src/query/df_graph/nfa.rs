@@ -7,6 +7,12 @@ pub type NfaStateId = u16;
 /// Default maximum hops for unbounded VLP patterns (`*` without upper bound).
 pub const DEFAULT_MAX_HOPS: usize = 128;
 
+/// Most hops an automaton can hold.
+///
+/// Each hop has a state of its own, plus the start state, and both the ids and
+/// their count are [`NfaStateId`]s.
+pub const MAX_NFA_HOPS: usize = NfaStateId::MAX as usize - 1;
+
 /// Path traversal semantics controlling which paths are valid.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathMode {
@@ -214,10 +220,37 @@ pub struct PathNfa {
 }
 
 impl PathNfa {
+    /// States a chain of `hops` hops needs.
+    fn state_count(hops: usize) -> NfaStateId {
+        assert!(
+            hops <= MAX_NFA_HOPS,
+            "a path automaton holds {MAX_NFA_HOPS} hops, not {hops}"
+        );
+        (hops + 1) as NfaStateId
+    }
+
+    /// Whether another repetition of the pattern would exceed
+    /// [`MAX_NFA_HOPS`], so that the hop bound is this limit and not one the
+    /// query stated.
+    #[must_use]
+    pub fn is_at_hop_limit(&self) -> bool {
+        let per_repetition = self
+            .transitions
+            .iter()
+            .map(|t| t.edge_filter_slot + 1)
+            .max()
+            .unwrap_or(1);
+        self.transitions.len() + per_repetition > MAX_NFA_HOPS
+    }
+
     /// Compile a simple VLP pattern into a linear-chain NFA.
     ///
     /// Creates states `q0..q(max_hops)`, with transitions from `qi` to `qi+1`.
     /// Accepting states are `q(min_hops)..=q(max_hops)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_hops` exceeds [`MAX_NFA_HOPS`].
     pub fn from_vlp(
         edge_type_ids: Vec<u32>,
         direction: Direction,
@@ -238,7 +271,7 @@ impl PathNfa {
             };
         }
 
-        let num_states = (max_hops + 1) as u16;
+        let num_states = Self::state_count(max_hops);
 
         // Build transitions: q0->q1, q1->q2, ..., q(max-1)->q(max)
         let mut transitions = Vec::with_capacity(max_hops);
@@ -390,6 +423,11 @@ impl PathNfa {
     /// - Accepting at iteration boundaries: q4, q6, q8 (iterations 2, 3, 4)
     /// - State constraints: step\[0\].target_constraint at q1, q3, q5, q7;
     ///   step\[1\].target_constraint at q2, q4, q6, q8
+    ///
+    /// # Panics
+    ///
+    /// Panics if `steps` is empty, or if the hops in all exceed
+    /// [`MAX_NFA_HOPS`].
     pub fn from_qpp(steps: Vec<QppStep>, min_iterations: usize, max_iterations: usize) -> Self {
         assert!(!steps.is_empty(), "QPP must have at least one step");
 
@@ -409,7 +447,7 @@ impl PathNfa {
 
         let hops_per_iter = steps.len();
         let total_hops = hops_per_iter * max_iterations;
-        let num_states = (total_hops + 1) as u16;
+        let num_states = Self::state_count(total_hops);
 
         // Build transitions: one per hop, cycling through steps
         let mut transitions = Vec::with_capacity(total_hops);

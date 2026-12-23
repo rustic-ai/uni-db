@@ -312,7 +312,20 @@ comparison_tail = {
     | CONTAINS ~ additive_expression
     | STARTS ~ WITH ~ additive_expression
     | ENDS ~ WITH ~ additive_expression
-    | VALID_AT ~ ("(" ~ expression ~ ("," ~ string ~ "," ~ string)? ~ ")" | expression)
+    // The operand binds as tightly as any other operator's: `e VALID_AT t AND x`
+    // is `(e VALID_AT t) AND x`. The lookahead picks the reading, so neither
+    // parses the operand only to hand it to the other.
+    | VALID_AT ~ (
+        &valid_at_args_ahead ~ "(" ~ expression ~ "," ~ string ~ "," ~ string ~ ")"
+        | !valid_at_args_ahead ~ additive_expression
+    )
+}
+
+// `(<one expression>, 'start', 'end')`, lexically. No expression has a comma
+// outside brackets, so this decides exactly between the two operand forms.
+valid_at_args_ahead = @{
+    "(" ~ operand_scan_token+ ~ "," ~ ws_or_comment* ~ string
+    ~ ws_or_comment* ~ "," ~ ws_or_comment* ~ string ~ ws_or_comment* ~ ")"
 }
 
 additive_expression = { multiplicative_expression ~ ((plus | minus) ~ multiplicative_expression)* }
@@ -351,19 +364,60 @@ primary_expression = {
     literal
     | parameter
     | case_expression
-    | exists_expression
-    | count_subquery
-    | collect_subquery
-    | quantifier_expression
-    | reduce_expression
+    | &call_keyword_start ~ (
+        exists_expression
+        | count_subquery
+        | collect_subquery
+        | &quantifier_ahead ~ quantifier_expression
+        | &reduce_ahead ~ reduce_expression
+        | COUNT ~ "(" ~ DISTINCT? ~ count_args ~ ")" ~ window_spec?
+        | EXISTS ~ "(" ~ expression_list ~ ")"
+    )
     | list_expression                                         // Handles all [...] cases
     | map_literal
-    | pattern_expression                                       // Pattern as boolean: (n)-->(m)
-    | "(" ~ expression ~ ")"
-    | COUNT ~ "(" ~ DISTINCT? ~ count_args ~ ")" ~ window_spec?
-    | EXISTS ~ "(" ~ expression_list ~ ")"
-    | function_name                                           // Function names (including keywords)
-    | identifier                                              // Variable
+    | &"(" ~ (
+        !pattern_ahead ~ "(" ~ expression ~ ")"
+        | pattern_expression                                   // Pattern as boolean: (n)-->(m)
+    )
+    | !(&call_keyword_start ~ committed_call) ~ (function_name | identifier) // Function names (including keywords), variables
+}
+
+// Whether a name could be one of the keywords with a form of its own. Checked
+// before any of them, which spares every other name some twenty rule attempts.
+call_keyword_start = _{
+    ^"exists" | ^"count" | ^"collect" | ^"all" | ^"any" | ^"single" | ^"none" | ^"reduce"
+}
+
+// COUNT, EXISTS, REDUCE and the quantifiers have a special form and are ordinary
+// function names too. Trying the special form and then the call parses the same
+// arguments twice, which doubles the work per nesting level, so these decide
+// between the two up front.
+//
+// Exactly: `count()`, `count(DISTINCT)`, `exists()`, `exists(DISTINCT x)`,
+// `any(x IN xs)` and `reduce(a = 1)` are calls, and no argument list has a WHERE
+// or a separator `|` outside brackets.
+committed_call = @{
+    COUNT ~ ws_or_comment* ~ "(" ~ ws_or_comment* ~ !((DISTINCT ~ ws_or_comment*)? ~ ")")
+    | EXISTS ~ ws_or_comment* ~ "(" ~ ws_or_comment* ~ !(DISTINCT | ")")
+    | quantifier_ahead
+    | reduce_ahead
+}
+quantifier_ahead = @{
+    (ALL | ANY_KW | SINGLE | NONE) ~ ws_or_comment* ~ "(" ~ ws_or_comment* ~ identifier
+    ~ ws_or_comment* ~ IN ~ quantifier_scan_token* ~ WHERE
+}
+reduce_ahead = @{
+    REDUCE ~ ws_or_comment* ~ "(" ~ ws_or_comment* ~ identifier
+    ~ ws_or_comment* ~ "=" ~ comprehension_scan_token* ~ "|"
+}
+// One step of a quantifier's source. A name after `.`, `:` or `$` is taken
+// whole, so a property, label or parameter named `where` is not the keyword.
+quantifier_scan_token = @{
+    balanced_group | string | escaped_name | COMMENT | parameter
+    | comprehension_label_pipe
+    | ("." | ":") ~ ws_or_comment* ~ identifier_or_keyword
+    | !WHERE ~ ident_char+
+    | !("(" | ")" | "[" | "]" | "{" | "}" | "'" | "\"" | "`" | ident_char) ~ ANY
 }
 
 // Pattern used as expression (boolean test): (n)-->(m) returns true if pattern exists
@@ -386,50 +440,94 @@ primary_expression = {
 // parse, and leaves the malformed case (where both alternatives fail anyway)
 // exactly as slow.
 //
-// `pattern_ahead` answers the question up front with one linear scan. It is a
-// *necessary* condition only — the real parse still runs and still decides —
-// so it cannot accept anything this rule would have rejected. It only stops
-// the parser descending into an interior it is about to discard.
-pattern_expression = { &pattern_ahead ~ node_pattern ~ (relationship_pattern ~ node_pattern)+ }
-
-// Scan to the `)` that closes this `(`, then require the full chain of
-// `(relationship_pattern ~ node_pattern)+` to be lexically present. Each node
-// and relationship header is validated up to its properties/WHERE clause so
-// that expressions like `({k: ...}.k)-->(b)` or `(a {k: ...})--(1)` (subtraction
-// of `-1`) do not pass the lookahead, fail after parsing the first node's
-// nested properties, and re-parse the interior via `"(" ~ expression ~ ")"`.
-pattern_ahead = @{
-    node_ahead ~ (ws_or_comment* ~ rel_ahead ~ ws_or_comment* ~ node_ahead)+
+// `pattern_ahead` answers the question up front with one linear scan, and
+// `hop_ahead` does so for each further hop. Both are EXACT up to the nested
+// expressions: text they accept is a pattern unless one of the expressions in
+// it is malformed, and then every other reading contains the same malformed
+// expression. So a reading they rule out is never tried (`!pattern_ahead`
+// before the parenthesized expression, `!hop_ahead` after the last hop), and
+// nothing is parsed twice, whether the input is valid or not.
+//
+// Exactness is why properties are checked entry by entry (`properties_ahead`):
+// `(a {k})--(b)` and `(a)-[r {k}]-(b)` look like patterns, but `{k}` is a map
+// projection, so they are subtractions.
+pattern_expression = {
+    &pattern_ahead ~ node_pattern ~ relationship_pattern ~ node_pattern
+    ~ (&hop_ahead ~ relationship_pattern ~ node_pattern)* ~ !hop_ahead
 }
+
+pattern_ahead = @{ node_ahead ~ ws_or_comment* ~ rel_ahead ~ ws_or_comment* ~ node_ahead }
+// `node_ahead` and `rel_ahead` read the first hop. Being atomic, they allow no
+// whitespace inside a label list, a type list or a range, which is narrower than
+// the real rules: `RETURN (a: A)-->(b)` is refused, though `MATCH` accepts it.
+// Two dashes with a space between them subtract: `(a) - -(b)`.
 node_ahead = @{
     "(" ~ ws_or_comment*
     ~ (identifier ~ ws_or_comment*)?
     ~ (node_labels ~ ws_or_comment*)?
-    ~ (
-        (balanced_braces | parameter) ~ ws_or_comment* ~ (WHERE ~ ws_or_comment* ~ balanced_group_body)?
-        | WHERE ~ ws_or_comment* ~ balanced_group_body
-    )?
+    ~ (predicate_ahead ~ ws_or_comment*)?
     ~ ")"
 }
 rel_ahead = @{
-    "<-" ~ ws_or_comment* ~ rel_detail_ahead ~ ws_or_comment* ~ ("->" | "-")
-    | "-" ~ ws_or_comment* ~ rel_detail_ahead ~ ws_or_comment* ~ ("->" | "-")
-    | "<-->"
-    | "<--"
-    | "-->"
-    | "--"
+    ("<-" | "-") ~ ws_or_comment* ~ rel_detail_ahead ~ ws_or_comment* ~ ("->" | "-")
+    | "<-->" | "<--" | "-->" | "--"
 }
 rel_detail_ahead = @{
     "[" ~ ws_or_comment*
     ~ (identifier ~ ws_or_comment*)?
     ~ (relationship_types ~ ws_or_comment*)?
     ~ (range_literal ~ ws_or_comment*)?
-    ~ (
-        (balanced_braces | parameter) ~ ws_or_comment* ~ (WHERE ~ ws_or_comment* ~ balanced_group_body)?
-        | WHERE ~ ws_or_comment* ~ balanced_group_body
-    )?
+    ~ (predicate_ahead ~ ws_or_comment*)?
     ~ "]"
 }
+// A hop after the first, with whitespace wherever the real rules allow it.
+hop_ahead = @{
+    ("<-->" | ("<-" | "-") ~ ws_or_comment* ~ (hop_detail_ahead ~ ws_or_comment*)? ~ ("->" | "-"))
+    ~ ws_or_comment* ~ "(" ~ ws_or_comment*
+    ~ (identifier ~ ws_or_comment*)?
+    ~ (labels_ahead ~ ws_or_comment*)?
+    ~ (predicate_ahead ~ ws_or_comment*)?
+    ~ ")"
+}
+hop_detail_ahead = @{
+    "[" ~ ws_or_comment*
+    ~ (identifier ~ ws_or_comment*)?
+    ~ (types_ahead ~ ws_or_comment*)?
+    ~ (range_ahead ~ ws_or_comment*)?
+    ~ (predicate_ahead ~ ws_or_comment*)?
+    ~ "]"
+}
+labels_ahead = @{
+    ":" ~ ws_or_comment* ~ identifier_or_keyword
+    ~ (
+        (ws_or_comment* ~ "|" ~ ws_or_comment* ~ (":" ~ ws_or_comment*)? ~ identifier_or_keyword)+
+        | (ws_or_comment* ~ ":" ~ ws_or_comment* ~ identifier_or_keyword)*
+    )
+}
+types_ahead = @{
+    ":" ~ ws_or_comment* ~ identifier_or_keyword
+    ~ (ws_or_comment* ~ "|" ~ ws_or_comment* ~ (":" ~ ws_or_comment*)? ~ identifier_or_keyword)*
+}
+range_ahead = @{
+    "*" ~ (ws_or_comment* ~ integer)? ~ (ws_or_comment* ~ ".." ~ (ws_or_comment* ~ integer)?)?
+}
+predicate_ahead = @{
+    properties_ahead ~ (ws_or_comment* ~ WHERE ~ balanced_group_body)?
+    | WHERE ~ balanced_group_body
+}
+properties_ahead = @{
+    parameter
+    | "{" ~ ws_or_comment* ~ (entry_ahead ~ ("," ~ ws_or_comment* ~ entry_ahead)*)? ~ "}"
+}
+entry_ahead = @{
+    (string | identifier_or_keyword) ~ ws_or_comment* ~ ":" ~ operand_scan_token+
+}
+// One step of a single expression: anything but a comma outside brackets.
+operand_scan_token = @{
+    balanced_group | string | escaped_name | COMMENT
+    | !("(" | ")" | "[" | "]" | "{" | "}" | "'" | "\"" | "`" | ",") ~ ANY
+}
+balanced_group = @{ balanced_parens | balanced_brackets | balanced_braces }
 balanced_parens = @{
     "(" ~ balanced_group_body ~ ")"
 }
@@ -463,7 +561,7 @@ list_expression = {
     "[" ~ "]"                                                 // Empty list
     | "[" ~ &pattern_comprehension_ahead ~ pattern_comprehension_body ~ "]" // Pattern comprehension
     | "[" ~ list_comprehension_body ~ "]"                     // List comprehension, or a literal led by `x IN src`
-    | "[" ~ !(identifier ~ IN) ~ expression ~ ("," ~ expression)* ~ "]" // List literal
+    | "[" ~ !pattern_comprehension_ahead ~ !(identifier ~ IN) ~ expression ~ ("," ~ expression)* ~ "]" // List literal
 }
 
 // A pattern comprehension begins with `(id =)? (shortestPath(...) | (...))` and
@@ -613,15 +711,20 @@ node_labels = {
     )
 }
 
+// The detail is parsed once and the closing arrow decides the direction. One
+// alternative per direction parsed it up to four times, at every nesting level:
+// `(a)-[{k: (a)-[...]-(b)}]-(b)` took ten minutes at depth 20.
 relationship_pattern = {
-    arrow_left ~ "[" ~ relationship_detail ~ "]" ~ arrow_right // <-[]->, bidirectional with detail
-    | arrow_left ~ "[" ~ relationship_detail ~ "]" ~ minus      // <-[]-, incoming with detail
-    | minus ~ "[" ~ relationship_detail ~ "]" ~ arrow_right     // -[]->, outgoing with detail
-    | minus ~ "[" ~ relationship_detail ~ "]" ~ minus           // -[]-, undirected with detail
-    | arrow_bidirectional                                        // <-->, undirected shorthand
-    | arrow_left ~ minus                                         // <--, incoming
-    | minus ~ arrow_right                                        // -->, outgoing
-    | minus ~ minus                                              // --, undirected
+    arrow_bidirectional                                          // <-->, undirected shorthand
+    | arrow_left ~ (
+        "[" ~ relationship_detail ~ "]" ~ (arrow_right | minus)  // <-[]->, bidirectional; <-[]-, incoming
+        | minus                                                  // <--, incoming
+    )
+    | minus ~ (
+        "[" ~ relationship_detail ~ "]" ~ (arrow_right | minus)  // -[]->, outgoing; -[]-, undirected
+        | arrow_right                                            // -->, outgoing
+        | minus                                                  // --, undirected
+    )
 }
 
 relationship_detail = {

@@ -629,38 +629,27 @@ impl FlushCoordinator {
     /// The deadline therefore resets on every observed decrease, and only a
     /// genuine stall returns an error.
     pub async fn drain(&self, stall_timeout: std::time::Duration) -> Result<(), &'static str> {
-        let mut last = self.pending_flush_count();
-        if last == 0 {
-            return Ok(());
-        }
-        let mut deadline = tokio::time::Instant::now() + stall_timeout;
+        let mut last = usize::MAX;
+        let mut deadline = tokio::time::Instant::now();
         loop {
             let notified = self.drain_notify.notified();
-            tokio::select! {
-                _ = notified => {
-                    let now = self.pending_flush_count();
-                    if now == 0 {
-                        return Ok(());
-                    }
-                    if now < last {
-                        last = now;
-                        deadline = tokio::time::Instant::now() + stall_timeout;
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    let now = self.pending_flush_count();
-                    if now == 0 {
-                        return Ok(());
-                    }
-                    // Progress since the deadline was set: not a stall, extend.
-                    if now < last {
-                        last = now;
-                        deadline = tokio::time::Instant::now() + stall_timeout;
-                        continue;
-                    }
-                    return Err("pending flushes made no progress before deadline");
-                }
+            tokio::pin!(notified);
+            // Registered before the count is read, so a flush that ends
+            // between the two still wakes this waiter.
+            notified.as_mut().enable();
+            let now = self.pending_flush_count();
+            if now == 0 {
+                return Ok(());
             }
+            if now < last {
+                // Progress (or the first count): the wait starts over.
+                last = now;
+                deadline = tokio::time::Instant::now() + stall_timeout;
+            } else if tokio::time::Instant::now() >= deadline {
+                return Err("pending flushes made no progress before deadline");
+            }
+            // The outcome is read from the count above, whichever ended it.
+            let _ = tokio::time::timeout_at(deadline, notified).await;
         }
     }
 }

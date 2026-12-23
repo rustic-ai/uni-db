@@ -56,8 +56,8 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskCo
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
-use rustc_hash::FxHashSet;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -5147,7 +5147,7 @@ struct PathBudget {
     reservation: MemoryReservation,
     /// Bytes admitted since the last `try_grow`.
     pending: usize,
-    /// Paths admitted since the last deadline check.
+    /// Paths admitted, or steps walked, since the last deadline check.
     since_deadline_check: u32,
     /// Set when the pool refused or the deadline passed; enumeration then stops
     /// and the caller turns this into the query's error.
@@ -5156,14 +5156,14 @@ struct PathBudget {
 
 /// Grow the reservation once per this many bytes of admitted paths.
 const BUDGET_GROW_BYTES: usize = 1 << 20;
-/// Check the deadline once per this many admitted paths.
+/// Check the deadline once per this many admitted paths or walked steps.
 const BUDGET_DEADLINE_STRIDE: u32 = 4096;
 
 impl PathBudget {
-    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+    /// A budget over `pool`, reported there as `consumer`.
+    fn new(pool: &Arc<dyn MemoryPool>, consumer: &'static str) -> Self {
         Self {
-            reservation: MemoryConsumer::new("GraphVariableLengthTraverse[enumeration]")
-                .register(pool),
+            reservation: MemoryConsumer::new(consumer).register(pool),
             pending: 0,
             since_deadline_check: 0,
             error: None,
@@ -5188,6 +5188,13 @@ impl PathBudget {
             self.pending = 0;
         }
 
+        self.step(graph_ctx)
+    }
+
+    /// Accounts one step of the search and says whether it may continue.
+    ///
+    /// [`Self::admit`] alone would leave a search that finds nothing unbounded.
+    fn step(&mut self, graph_ctx: &GraphExecutionContext) -> ControlFlow<()> {
         self.since_deadline_check += 1;
         if self.since_deadline_check >= BUDGET_DEADLINE_STRIDE {
             self.since_deadline_check = 0;
@@ -5207,6 +5214,17 @@ impl PathBudget {
     fn take_error(&mut self) -> Option<datafusion::error::DataFusionError> {
         self.error.take()
     }
+}
+
+/// Report that a variable-length search stopped at the most hops the path
+/// automaton holds, fewer than the query asked for, with `frontier` vertices
+/// still able to go further.
+fn warn_hop_limit(graph_ctx: &GraphExecutionContext, max_hops: usize, frontier: usize) {
+    graph_ctx.push_warning(crate::types::QueryWarning::Other(format!(
+        "Variable-length pattern asks for more hops than the {max_hops} the search \
+         supports, and {frontier} vertices were still reachable at that depth; \
+         results are incomplete."
+    )));
 }
 
 /// Report that a variable-length search stopped at the *default* hop ceiling
@@ -5241,8 +5259,10 @@ impl GraphVariableLengthTraverseExecData {
             )));
     }
 
-    /// Report that the search stopped at the *default* hop ceiling with more of
-    /// the graph still reachable, so the rows below are incomplete.
+    /// Report that the search stopped at a hop ceiling the query did not state
+    /// with more of the graph still reachable, so the rows are incomplete: the
+    /// default for a pattern without an upper bound, or the most hops the
+    /// automaton holds.
     ///
     /// The safety caps already report their own truncation
     /// ([`Self::warn_search_truncated`]). This is the same consequence —
@@ -5250,8 +5270,12 @@ impl GraphVariableLengthTraverseExecData {
     /// door, and it was silent until now: a 150-vertex chain answered
     /// `MATCH p=(a)-[:R*]->(b)` with 100 paths, a longest length of 100, and an
     /// empty warnings list.
-    fn warn_default_hop_bound(&self, frontier: usize) {
-        warn_default_hop_bound(&self.graph_ctx, frontier);
+    fn warn_unstated_hop_bound(&self, frontier: usize) {
+        if self.max_hops == DEFAULT_MAX_HOPS {
+            warn_default_hop_bound(&self.graph_ctx, frontier);
+        } else if self.nfa.is_at_hop_limit() {
+            warn_hop_limit(&self.graph_ctx, self.max_hops, frontier);
+        }
     }
 
     /// Check if a vertex passes the target label filter.
@@ -5468,11 +5492,8 @@ impl GraphVariableLengthTraverseExecData {
         // ceiling was reached with work left. Only the third is silent, and
         // only when the ceiling is the one the planner supplied rather than one
         // the user wrote.
-        if !frontier.is_empty()
-            && depth >= self.max_hops as u32
-            && self.max_hops == DEFAULT_MAX_HOPS
-        {
-            self.warn_default_hop_bound(frontier.len());
+        if !frontier.is_empty() && depth >= self.max_hops as u32 {
+            self.warn_unstated_hop_bound(frontier.len());
         }
 
         (dag, accepting)
@@ -5565,8 +5586,8 @@ impl GraphVariableLengthTraverseExecData {
                     results.push((source, 0));
                 }
                 results.extend(found.endpoints);
-                if found.beyond_max > 0 && self.max_hops == DEFAULT_MAX_HOPS {
-                    self.warn_default_hop_bound(found.beyond_max);
+                if found.beyond_max > 0 {
+                    self.warn_unstated_hop_bound(found.beyond_max);
                 }
                 return results;
             }
@@ -5643,12 +5664,8 @@ impl GraphVariableLengthTraverseExecData {
         // ceiling was reached with work left. Only the third is silent, and
         // only when the ceiling is the one the planner supplied rather than one
         // the user wrote, and only when a trail could be longer than it.
-        if !frontier.is_empty()
-            && depth >= self.max_hops as u32
-            && self.max_hops == DEFAULT_MAX_HOPS
-            && trail_cap > self.max_hops
-        {
-            self.warn_default_hop_bound(frontier.len());
+        if !frontier.is_empty() && depth >= self.max_hops as u32 && trail_cap > self.max_hops {
+            self.warn_unstated_hop_bound(frontier.len());
         }
 
         results
@@ -5906,7 +5923,10 @@ impl Stream for GraphVariableLengthTraverseStream {
                     // new rows first would strand it.
                     let (take_rows, input, expansions) =
                         if let Some(mut parked) = self.paused_row.take() {
-                            let mut budget = PathBudget::new(&self.memory_pool);
+                            let mut budget = PathBudget::new(
+                                &self.memory_pool,
+                                "GraphVariableLengthTraverse[enumeration]",
+                            );
                             let mut expansions: Vec<VarLengthExpansion> = Vec::new();
                             let exhausted = self.drain_paused_row(
                                 &mut parked,
@@ -6200,7 +6220,10 @@ impl GraphVariableLengthTraverseStream {
         // source in a cyclic graph can exhaust it on its own.
         let mut expansions: Vec<VarLengthExpansion> = Vec::new();
         let mut paused: Option<Box<PausedRowEnumeration>> = None;
-        let mut budget = PathBudget::new(&self.memory_pool);
+        let mut budget = PathBudget::new(
+            &self.memory_pool,
+            "GraphVariableLengthTraverse[enumeration]",
+        );
 
         for (row_idx, source_vid) in source_vids.iter().enumerate() {
             let mut emitted_for_row = false;
@@ -7079,32 +7102,37 @@ impl ExecutionPlan for GraphVariableLengthTraverseMainExec {
         let reservation =
             MemoryConsumer::new(format!("GraphVariableLengthTraverseMainExec[{partition}]"))
                 .register(context.memory_pool());
+        let memory_pool = Arc::clone(context.memory_pool());
         // Read before `context` is moved into the input's `execute`.
-        let slice_size = context.session_config().batch_size().max(1);
+        let pass_size = context
+            .session_config()
+            .batch_size()
+            .max(MIN_TRAILS_PER_PASS);
         let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Build adjacency map from main edges table (async)
         let graph_ctx = self.graph_ctx.clone();
         let type_names = self.type_names.clone();
         let direction = self.direction;
+        let conditions = self.edge_property_conditions.clone();
         let load_fut = async move {
             // VLP frontier is unknown ahead of time: no source pushdown (whole-type).
-            build_edge_adjacency_map(&graph_ctx, &type_names, direction, None).await
+            let adjacency =
+                build_edge_adjacency_map(&graph_ctx, &type_names, direction, None).await?;
+            Ok(HopGraph::new(adjacency, &conditions))
         };
 
         Ok(
             meter.output(Box::pin(GraphVariableLengthTraverseMainStream {
-                slice_size,
-                // One row, for the reason given on the schema'd twin: retuning only
-                // reacts to a pass that already happened, so a wide first chunk is
-                // unbounded by construction.
-                rows_per_chunk: 1,
-                pending_rows: None,
+                pass_size,
+                held_rows: None,
+                memory_pool,
+                graph_bytes: 0,
+                taken: Vec::new(),
                 reservation,
                 input: input_stream,
                 source_column: self.source_column.clone(),
                 type_names: self.type_names.clone(),
-                direction: self.direction,
                 min_hops: self.min_hops,
                 max_hops: self.max_hops,
                 target_variable: self.target_variable.clone(),
@@ -7114,7 +7142,6 @@ impl ExecutionPlan for GraphVariableLengthTraverseMainExec {
                 graph_ctx: self.graph_ctx.clone(),
                 is_optional: self.is_optional,
                 bound_target_column: self.bound_target_column.clone(),
-                edge_property_conditions: self.edge_property_conditions.clone(),
                 used_edge_columns: self.used_edge_columns.clone(),
                 path_mode: self.path_mode.clone(),
                 output_mode: self.output_mode.clone(),
@@ -7132,49 +7159,251 @@ impl ExecutionPlan for GraphVariableLengthTraverseMainExec {
 /// State machine for VLP schemaless stream.
 enum VarLengthMainStreamState {
     /// Loading adjacency map from main edges table.
-    Loading(Pin<Box<dyn std::future::Future<Output = DFResult<EdgeAdjacencyMap>> + Send>>),
+    Loading(Pin<Box<dyn std::future::Future<Output = DFResult<HopGraph>> + Send>>),
     /// Processing input batches with loaded adjacency.
-    Processing(EdgeAdjacencyMap),
+    Processing(HopGraph),
     /// Fetching storage-backed properties for this batch's path entities before
     /// the synchronous column builders run. Mirrors the schema'd exec's state
     /// of the same purpose.
     PrefetchingProperties {
-        adjacency: EdgeAdjacencyMap,
+        graph: HopGraph,
         fut: Pin<Box<dyn std::future::Future<Output = DFResult<EntityPropertyCache>> + Send>>,
         input: RecordBatch,
         expansions: Vec<ExpansionRecord>,
     },
     /// Materializing properties for a batch.
     Materializing {
-        adjacency: EdgeAdjacencyMap,
+        graph: HopGraph,
         fut: Pin<Box<dyn std::future::Future<Output = DFResult<RecordBatch>> + Send>>,
     },
-    /// Expanding one row-chunk of the input batch held in `pending_rows`.
+    /// Listing the next output batch's trails from the rows in `held_rows`.
     ///
-    /// The schemaless twin of [`VarLengthStreamState::RowChunking`], and for
-    /// the same reason: the expansion set is the peak and it exists in full
-    /// before materialization begins, so only chunking the *input rows* bounds
-    /// construction (#241). Carries the adjacency because this stream keeps it
-    /// in the state rather than on the stream.
-    RowChunking(EdgeAdjacencyMap),
+    /// Carries the adjacency because this stream keeps it in the state rather
+    /// than on the stream.
+    Walking(HopGraph),
     /// Stream is done.
     Done,
 }
 
+/// The hops a schemaless variable-length pattern may take, as a walk reads them.
+///
+/// A walk looks at every neighbor list on its trail again and again, so vertices
+/// and relationships are numbered and it needs no hashing.
+struct HopGraph {
+    slots: FxHashMap<Vid, u32>,
+    /// Per slot, the hops out of that vertex.
+    hops: Vec<Vec<Hop>>,
+    relationships: FxHashMap<u64, u32>,
+}
+
+/// One hop: the vertex it ends at and the relationship it takes.
+#[derive(Clone, Copy)]
+struct Hop {
+    to: Vid,
+    /// `to`'s slot; `None` when nothing leaves it.
+    to_slot: Option<u32>,
+    eid: Eid,
+    /// `eid`'s number.
+    relationship: u32,
+}
+
+impl HopGraph {
+    /// Keeps the relationships of `adjacency` that satisfy the pattern's map
+    /// (e.g. `{year: 1988}`), which holds for every hop alike.
+    ///
+    /// Under Cypher equality, as in every other walk: structural `Value`
+    /// equality rejected `{w: 0}` on `w = 0.0` and matched NaN with NaN.
+    fn new(adjacency: EdgeAdjacencyMap, conditions: &[(String, UniValue)]) -> Self {
+        let slots: FxHashMap<Vid, u32> = adjacency.keys().copied().zip(0..).collect();
+        let mut hops = vec![Vec::new(); slots.len()];
+        let mut relationships = FxHashMap::default();
+        for (from, neighbors) in adjacency {
+            hops[slots[&from] as usize] = neighbors
+                .into_iter()
+                .filter(|(_, _, _, props, _)| map_matches(props, conditions))
+                .map(|(to, eid, ..)| {
+                    let next = relationships.len() as u32;
+                    Hop {
+                        to,
+                        to_slot: slots.get(&to).copied(),
+                        eid,
+                        relationship: *relationships.entry(eid.as_u64()).or_insert(next),
+                    }
+                })
+                .collect();
+        }
+        Self {
+            slots,
+            hops,
+            relationships,
+        }
+    }
+
+    fn slot(&self, vid: Vid) -> Option<u32> {
+        self.slots.get(&vid).copied()
+    }
+
+    fn hops_from(&self, slot: Option<u32>) -> &[Hop] {
+        slot.map_or(&[], |slot| &self.hops[slot as usize])
+    }
+
+    /// Approximate heap bytes held.
+    fn bytes(&self) -> usize {
+        /// A hash map entry, with its control byte and the room it keeps free.
+        const ENTRY: usize = 24;
+        let hops: usize = self.hops.iter().map(Vec::capacity).sum();
+        hops * std::mem::size_of::<Hop>()
+            + self.hops.capacity() * std::mem::size_of::<Vec<Hop>>()
+            + (self.slots.len() + self.relationships.len()) * ENTRY
+            + self.relationships.len() // `taken`, one byte each
+    }
+}
+
+/// The trails out of one source vertex, listed one at a time.
+///
+/// A depth-first walk that holds only the trail it is on. A cyclic graph has
+/// exponentially many trails, and this operator used to list all of a source's
+/// before emitting a row, so neither a limit nor a consumer that had enough
+/// could stop it.
+struct TrailWalk {
+    /// The vertices of the current trail, source first.
+    nodes: Vec<Vid>,
+    /// Its relationships, one fewer than `nodes`.
+    edges: Vec<Eid>,
+    /// Per vertex of `nodes`, its slot and the next of its hops to try.
+    positions: Vec<(Option<u32>, usize)>,
+    /// The numbers of `edges`.
+    relationships: Vec<u32>,
+    /// Whether the current trail is still to be offered to the caller.
+    unvisited: bool,
+    /// Trails that reached the hop ceiling with an admissible hop left.
+    beyond_max: usize,
+}
+
+/// What [`TrailWalk::advance`] did.
+enum WalkStep {
+    /// Moved to a trail whose length is in range.
+    Trail,
+    /// Used up its steps between two such trails.
+    Paused,
+    /// Went through every trail.
+    Finished,
+}
+
+impl TrailWalk {
+    fn new(source: Vid, graph: &HopGraph) -> Self {
+        Self {
+            nodes: vec![source],
+            edges: Vec::new(),
+            positions: vec![(graph.slot(source), 0)],
+            relationships: Vec::new(),
+            unvisited: true,
+            beyond_max: 0,
+        }
+    }
+
+    /// Moves to the next trail of `min..=max` hops, calling `step` before each
+    /// hop forward or back; a `Break` from it pauses the walk.
+    ///
+    /// `taken` marks the relationships the trail may not take: its own, which
+    /// this keeps up to date, and those the caller has marked.
+    fn advance(
+        &mut self,
+        graph: &HopGraph,
+        taken: &mut [bool],
+        min: usize,
+        max: usize,
+        mut step: impl FnMut() -> ControlFlow<()>,
+    ) -> WalkStep {
+        while let Some((slot, next)) = self.positions.last_mut() {
+            let hops = self.edges.len();
+            if std::mem::take(&mut self.unvisited) && (min..=max).contains(&hops) {
+                return WalkStep::Trail;
+            }
+            if step().is_break() {
+                return WalkStep::Paused;
+            }
+
+            let untried = &graph.hops_from(*slot)[*next..];
+            let found = untried
+                .iter()
+                .position(|hop| !taken[hop.relationship as usize]);
+            match found {
+                Some(skipped) if hops < max => {
+                    let hop = untried[skipped];
+                    *next += skipped + 1;
+                    taken[hop.relationship as usize] = true;
+                    self.nodes.push(hop.to);
+                    self.edges.push(hop.eid);
+                    self.relationships.push(hop.relationship);
+                    self.positions.push((hop.to_slot, 0));
+                    self.unvisited = true;
+                }
+                _ => {
+                    // At the ceiling, only note that the trail could go on.
+                    self.beyond_max += usize::from(found.is_some());
+                    self.nodes.pop();
+                    self.edges.pop();
+                    self.positions.pop();
+                    if let Some(relationship) = self.relationships.pop() {
+                        taken[relationship as usize] = false;
+                    }
+                }
+            }
+        }
+        WalkStep::Finished
+    }
+}
+
+/// An input batch and how far its rows have been walked.
+struct HeldRows {
+    batch: RecordBatch,
+    /// The row being walked; every row before it is complete.
+    row: usize,
+    /// The walk of `row`, once it has started.
+    walk: Option<TrailWalk>,
+    /// Whether `row` has matched anything yet, for OPTIONAL MATCH.
+    row_matched: bool,
+}
+
+/// Marks the relationships of `eids` that `graph` has.
+fn mark(taken: &mut [bool], graph: &HopGraph, eids: &FxHashSet<u64>, value: bool) {
+    for eid in eids {
+        if let Some(&relationship) = graph.relationships.get(eid) {
+            taken[relationship as usize] = value;
+        }
+    }
+}
+
+/// Fewest trails in a pass, whatever `execution_batch_size` asks for.
+///
+/// A schemaless hop above this operator reads its edges once per batch, so
+/// batches of a few rows would repeat that read for every few trails.
+const MIN_TRAILS_PER_PASS: usize = 1024;
+
+/// Steps one poll may walk before it lets other tasks run.
+const WALK_STEPS_PER_POLL: usize = 1 << 18;
+
 /// Stream for variable-length traversal on schemaless edges.
 struct GraphVariableLengthTraverseMainStream {
-    /// Target rows per output batch, and the expansion budget per pass.
-    slice_size: usize,
-    /// Input rows expanded per pass, retuned from the fan-out actually seen.
-    /// See [`retune_rows_per_chunk`].
-    rows_per_chunk: usize,
-    /// The input batch being consumed a row-chunk at a time, and where to
-    /// resume in it.
-    pending_rows: Option<(RecordBatch, usize)>,
+    /// Trails listed per pass, which become one output batch.
+    pass_size: usize,
+    /// The input batch being walked. A pass ends when it has a batch's worth
+    /// of trails, in the middle of a source's if need be, and the next one
+    /// resumes there: if nothing asks for more, nothing more is walked.
+    held_rows: Option<HeldRows>,
+    /// Pool each pass's [`PathBudget`] registers against.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Approximate size of the loaded graph.
+    graph_bytes: usize,
+    /// Per relationship of the graph, whether a walk may not take it now.
+    ///
+    /// Kept across sources, and all `false` between them: a new one per source
+    /// would cost each of them the size of the graph.
+    taken: Vec<bool>,
     input: SendableRecordBatchStream,
     source_column: String,
     type_names: Vec<String>,
-    direction: Direction,
     min_hops: usize,
     max_hops: usize,
     target_variable: String,
@@ -7185,15 +7414,14 @@ struct GraphVariableLengthTraverseMainStream {
     graph_ctx: Arc<GraphExecutionContext>,
     is_optional: bool,
     bound_target_column: Option<String>,
-    /// Edge property conditions to check during BFS.
-    edge_property_conditions: Vec<(String, UniValue)>,
     used_edge_columns: Vec<String>,
     path_mode: super::nfa::PathMode,
     output_mode: super::nfa::VlpOutputMode,
     schema: SchemaRef,
     state: VarLengthMainStreamState,
 
-    /// The query pool's accounting for the whole-type adjacency map.
+    /// The query pool's accounting for the whole-type adjacency map and the
+    /// trails of the batch being built.
     ///
     /// A variable-length frontier is not known ahead of time, so this operator
     /// loads the edge type's adjacency with **no source pushdown at all** and
@@ -7207,100 +7435,16 @@ struct GraphVariableLengthTraverseMainStream {
 type MainBfsResult = (Vid, usize, Vec<Vid>, Vec<Eid>);
 
 impl GraphVariableLengthTraverseMainStream {
-    /// Perform BFS from a source vertex using the adjacency map.
-    ///
-    /// `used_eids` contains edge IDs already bound by earlier pattern elements
-    /// in the same MATCH clause, enforcing cross-pattern relationship uniqueness
-    /// (Cypher semantics require all relationships in a MATCH to be distinct).
-    fn bfs(
-        &self,
-        source: Vid,
-        adjacency: &EdgeAdjacencyMap,
-        used_eids: &FxHashSet<u64>,
-    ) -> Vec<MainBfsResult> {
-        let mut results = Vec::new();
-        let mut queue: VecDeque<MainBfsResult> = VecDeque::new();
-        // Trails that reached the default ceiling with an admissible hop left:
-        // the rows are incomplete, and the user did not choose the bound.
-        let mut cut_at_default_bound = 0usize;
-        let check_default_bound = self.max_hops == DEFAULT_MAX_HOPS;
-
-        queue.push_back((source, 0, vec![source], vec![]));
-
-        while let Some((current, depth, node_path, edge_path)) = queue.pop_front() {
-            // Emit result if within hop range (including zero-length patterns)
-            if depth >= self.min_hops && depth <= self.max_hops {
-                results.push((current, depth, node_path.clone(), edge_path.clone()));
-            }
-
-            let at_ceiling = depth >= self.max_hops;
-            if at_ceiling && !check_default_bound {
-                continue;
-            }
-
-            // Get neighbors from adjacency map
-            if let Some(neighbors) = adjacency.get(&current) {
-                let is_undirected = matches!(self.direction, Direction::Both);
-                let mut seen_edges_at_hop: HashSet<u64> = HashSet::new();
-
-                for (neighbor, eid, _edge_type, props, _fwd) in neighbors {
-                    // Deduplicate edges for undirected patterns
-                    if is_undirected && !seen_edges_at_hop.insert(eid.as_u64()) {
-                        continue;
-                    }
-
-                    // Enforce relationship uniqueness per-path (Cypher semantics).
-                    if edge_path.contains(eid) {
-                        continue;
-                    }
-
-                    // Enforce cross-pattern relationship uniqueness: skip edges
-                    // already bound by earlier pattern elements in the same MATCH.
-                    if used_eids.contains(&eid.as_u64()) {
-                        continue;
-                    }
-
-                    // Check edge property conditions (e.g., {year: 1988}) under
-                    // Cypher equality, as every other walk does: structural
-                    // `Value` equality rejected `{w: 0}` on `w = 0.0` and
-                    // matched NaN with NaN. Nothing re-checks this.
-                    if !map_matches(props, &self.edge_property_conditions) {
-                        continue;
-                    }
-
-                    // At the ceiling, only note that the trail could go on.
-                    if at_ceiling {
-                        cut_at_default_bound += 1;
-                        break;
-                    }
-
-                    let mut new_node_path = node_path.clone();
-                    new_node_path.push(*neighbor);
-                    let mut new_edge_path = edge_path.clone();
-                    new_edge_path.push(*eid);
-                    queue.push_back((*neighbor, depth + 1, new_node_path, new_edge_path));
-                }
-            }
-        }
-
-        if cut_at_default_bound > 0 {
-            warn_default_hop_bound(&self.graph_ctx, cut_at_default_bound);
-        }
-
-        results
-    }
-
     /// Each endpoint a trail reaches, once, for a reachability consumer;
     /// `None` when the output mode needs paths or shortest distances cannot
-    /// decide (see `trail_reach`), and [`Self::bfs`] must list the trails.
+    /// decide (see `trail_reach`), and a [`TrailWalk`] must list the trails.
     ///
-    /// `bfs` enumerates every trail whatever the output mode, which on a
-    /// cyclic graph is exponential in the edge count; an undirected pattern
-    /// is cyclic as soon as it has one edge.
+    /// Listing trails is exponential in the edge count of a cyclic graph; an
+    /// undirected pattern is cyclic as soon as it has one edge.
     fn reachable_endpoints(
         &self,
         source: Vid,
-        adjacency: &EdgeAdjacencyMap,
+        graph: &HopGraph,
         used_eids: &FxHashSet<u64>,
     ) -> Option<Vec<MainBfsResult>> {
         if !matches!(self.output_mode, super::nfa::VlpOutputMode::Reachability)
@@ -7308,21 +7452,14 @@ impl GraphVariableLengthTraverseMainStream {
         {
             return None;
         }
-        let is_undirected = matches!(self.direction, Direction::Both);
-        // The same hop `bfs` takes: each relationship once, none bound
-        // elsewhere in the pattern, and only those the property map admits.
+        // The same hop a walk takes: no relationship bound elsewhere in the
+        // pattern. The map lists each relationship of a vertex once.
         let neighbors = |v: Vid| -> Vec<(Vid, Eid)> {
-            let mut seen: FxHashSet<u64> = FxHashSet::default();
-            adjacency
-                .get(&v)
-                .into_iter()
-                .flatten()
-                .filter(|(_, eid, _, props, _)| {
-                    (!is_undirected || seen.insert(eid.as_u64()))
-                        && !used_eids.contains(&eid.as_u64())
-                        && map_matches(props, &self.edge_property_conditions)
-                })
-                .map(|(w, eid, _, _, _)| (*w, *eid))
+            graph
+                .hops_from(graph.slot(v))
+                .iter()
+                .filter(|hop| !used_eids.contains(&hop.eid.as_u64()))
+                .map(|hop| (hop.to, hop.eid))
                 .collect()
         };
         let found = super::trail_reach::trail_endpoints(
@@ -7350,79 +7487,133 @@ impl GraphVariableLengthTraverseMainStream {
         Some(results)
     }
 
-    /// Run the BFS for one input batch and return it alongside the expansions.
+    /// Lists up to a batch's worth of matches, resuming where the last pass
+    /// over `held` stopped.
     ///
-    /// Split from column materialization so entity-struct columns can have
-    /// their properties pre-fetched from storage first — see
-    /// [`EntityPropertyCache`].
-    fn expand_batch(
+    /// Returns the matches and whether the rows are all complete. The matches
+    /// can be none although rows remain, when a long stretch of the walk finds
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool's refusal, or the query's timeout or cancellation, as
+    /// soon as either happens.
+    fn walk_rows(
         &self,
-        batch: RecordBatch,
-        adjacency: &EdgeAdjacencyMap,
-    ) -> DFResult<(RecordBatch, Vec<ExpansionRecord>)> {
+        held: &mut HeldRows,
+        graph: &HopGraph,
+        taken: &mut [bool],
+    ) -> DFResult<(Vec<ExpansionRecord>, bool)> {
+        let batch = &held.batch;
         let source_col = batch.column_by_name(&self.source_column).ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(format!(
                 "Source column '{}' not found in input batch",
                 self.source_column
             ))
         })?;
+        let sources = column_as_vid_array(source_col.as_ref())?;
 
-        let source_vid_cow = column_as_vid_array(source_col.as_ref())?;
-        let source_vids: &UInt64Array = &source_vid_cow;
-
-        // Read bound target VIDs if column exists
-        let bound_target_cow = self
+        // Bound target VIDs, for patterns whose target is already in scope.
+        let bound_targets = self
             .bound_target_column
             .as_ref()
             .and_then(|col| batch.column_by_name(col))
             .map(|c| column_as_vid_array(c.as_ref()))
             .transpose()?;
-        let expected_targets: Option<&UInt64Array> = bound_target_cow.as_deref();
 
         // Extract used edge columns for cross-pattern relationship uniqueness
-        let used_edge_arrays = super::common::used_edge_id_arrays(&batch, &self.used_edge_columns)?;
+        let used_edge_arrays = super::common::used_edge_id_arrays(batch, &self.used_edge_columns)?;
 
-        // Collect BFS results: (original_row_idx, target_vid, hop_count, node_path, edge_path)
+        let mut budget = PathBudget::new(
+            &self.memory_pool,
+            "GraphVariableLengthTraverseMainExec[enumeration]",
+        );
+        let mut steps_left = WALK_STEPS_PER_POLL;
         let mut expansions: Vec<ExpansionRecord> = Vec::new();
 
-        for (row_idx, source_opt) in source_vids.iter().enumerate() {
-            let mut emitted_for_row = false;
-
-            if let Some(source_u64) = source_opt {
-                let source = Vid::from(source_u64);
-
-                // Collect used edge IDs from previous hops for this row
-                let used_eids: FxHashSet<u64> = used_edge_arrays.for_row(row_idx).collect();
-
-                let bfs_results = self
-                    .reachable_endpoints(source, adjacency, &used_eids)
-                    .unwrap_or_else(|| self.bfs(source, adjacency, &used_eids));
-
-                for (target, hops, node_path, edge_path) in bfs_results {
-                    // Filter by bound target VID if set (for patterns where target is in scope).
-                    // NULL bound targets do not match anything.
-                    if let Some(targets) = expected_targets {
-                        if targets.is_null(row_idx) {
-                            continue;
-                        }
-                        let expected_vid = targets.value(row_idx);
-                        if target.as_u64() != expected_vid {
-                            continue;
+        while held.row < batch.num_rows() {
+            let row = held.row;
+            // `None` accepts any target. A NULL bound target equals none, so
+            // such a row matches nothing, like one whose source is NULL.
+            let target = match bound_targets.as_deref() {
+                Some(targets) if targets.is_null(row) => Some(None),
+                Some(targets) => Some(Some(targets.value(row))),
+                None => None,
+            };
+            if held.walk.is_none() && sources.is_valid(row) && target != Some(None) {
+                let source = Vid::from(sources.value(row));
+                let used_eids: FxHashSet<u64> = used_edge_arrays.for_row(row).collect();
+                match self.reachable_endpoints(source, graph, &used_eids) {
+                    Some(endpoints) => {
+                        for (vid, hops, nodes, edges) in endpoints {
+                            if target.is_none_or(|t| t == Some(vid.as_u64())) {
+                                expansions.push((row, vid, hops, nodes, edges));
+                                held.row_matched = true;
+                            }
                         }
                     }
-
-                    expansions.push((row_idx, target, hops, node_path, edge_path));
-                    emitted_for_row = true;
+                    None => {
+                        mark(taken, graph, &used_eids, true);
+                        held.walk = Some(TrailWalk::new(source, graph));
+                    }
                 }
             }
 
-            if self.is_optional && !emitted_for_row {
+            while let Some(walk) = held.walk.as_mut() {
+                let may_step = || {
+                    if steps_left == 0 {
+                        return ControlFlow::Break(());
+                    }
+                    steps_left -= 1;
+                    budget.step(&self.graph_ctx)
+                };
+                let step = walk.advance(graph, taken, self.min_hops, self.max_hops, may_step);
+                match step {
+                    WalkStep::Trail => {
+                        let end = walk.nodes[walk.nodes.len() - 1];
+                        if target.is_none_or(|t| t == Some(end.as_u64())) {
+                            let _ = budget.admit(&walk.nodes, &walk.edges, &self.graph_ctx);
+                            expansions.push((
+                                row,
+                                end,
+                                walk.edges.len(),
+                                walk.nodes.clone(),
+                                walk.edges.clone(),
+                            ));
+                            held.row_matched = true;
+                        }
+                    }
+                    WalkStep::Paused => {}
+                    WalkStep::Finished => {
+                        if walk.beyond_max > 0 && self.max_hops == DEFAULT_MAX_HOPS {
+                            warn_default_hop_bound(&self.graph_ctx, walk.beyond_max);
+                        }
+                        held.walk = None;
+                        // The walk has given back its own marks.
+                        let used_eids = used_edge_arrays.for_row(row).collect();
+                        mark(taken, graph, &used_eids, false);
+                    }
+                }
+                if let Some(e) = budget.take_error() {
+                    return Err(e);
+                }
+                if held.walk.is_some() && (expansions.len() >= self.pass_size || steps_left == 0) {
+                    return Ok((expansions, false));
+                }
+            }
+
+            if self.is_optional && !held.row_matched {
                 // Preserve source row with NULL optional bindings.
-                expansions.push((row_idx, Vid::from(u64::MAX), 0, vec![], vec![]));
+                expansions.push((row, Vid::from(u64::MAX), 0, vec![], vec![]));
+            }
+            held.row += 1;
+            held.row_matched = false;
+            if expansions.len() >= self.pass_size {
+                break;
             }
         }
 
-        Ok((batch, expansions))
+        Ok((expansions, held.row >= batch.num_rows()))
     }
 
     /// Whether this batch materializes entity structs whose `properties` blobs
@@ -7437,21 +7628,21 @@ impl GraphVariableLengthTraverseMainStream {
     ///
     /// Same role as the schema'd twin's `resume_state`; carries the adjacency
     /// because this stream keeps it in the state.
-    fn resume_state(&self, adjacency: EdgeAdjacencyMap) -> VarLengthMainStreamState {
-        if self.pending_rows.is_some() {
-            VarLengthMainStreamState::RowChunking(adjacency)
+    fn resume_state(&self, graph: HopGraph) -> VarLengthMainStreamState {
+        if self.held_rows.is_some() {
+            VarLengthMainStreamState::Walking(graph)
         } else {
-            VarLengthMainStreamState::Processing(adjacency)
+            VarLengthMainStreamState::Processing(graph)
         }
     }
 
     fn dispatch_base_batch(
         &mut self,
-        adjacency: EdgeAdjacencyMap,
+        graph: HopGraph,
         base_batch: RecordBatch,
     ) -> Option<RecordBatch> {
         if self.target_properties.is_empty() {
-            self.state = self.resume_state(adjacency);
+            self.state = self.resume_state(graph);
             return Some(base_batch);
         }
 
@@ -7464,7 +7655,7 @@ impl GraphVariableLengthTraverseMainStream {
             self.graph_ctx.clone(),
         );
         self.state = VarLengthMainStreamState::Materializing {
-            adjacency,
+            graph,
             fut: Box::pin(fut),
         };
         None
@@ -7476,14 +7667,6 @@ impl GraphVariableLengthTraverseMainStream {
         expansions: &[ExpansionRecord],
         prop_cache: Option<&EntityPropertyCache>,
     ) -> DFResult<RecordBatch> {
-        if expansions.is_empty() {
-            if self.is_optional {
-                let all_indices: Vec<usize> = (0..batch.num_rows()).collect();
-                return build_optional_null_batch_for_rows(batch, &all_indices, &self.schema);
-            }
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
-        }
-
         let num_rows = expansions.len();
 
         // Build output columns
@@ -7658,15 +7841,15 @@ impl Stream for GraphVariableLengthTraverseMainStream {
 
             match state {
                 VarLengthMainStreamState::Loading(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(adjacency)) => {
-                        if let Err(e) = self
-                            .reservation
-                            .try_resize(estimate_adjacency_bytes(&adjacency))
-                        {
+                    Poll::Ready(Ok(graph)) => {
+                        self.graph_bytes = graph.bytes();
+                        self.taken = vec![false; graph.relationships.len()];
+                        let bytes = self.graph_bytes;
+                        if let Err(e) = self.reservation.try_resize(bytes) {
                             self.state = VarLengthMainStreamState::Done;
                             return Poll::Ready(Some(Err(e)));
                         }
-                        self.state = VarLengthMainStreamState::Processing(adjacency);
+                        self.state = VarLengthMainStreamState::Processing(graph);
                         // Continue loop to start processing
                     }
                     Poll::Ready(Err(e)) => {
@@ -7678,12 +7861,16 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                         return Poll::Pending;
                     }
                 },
-                VarLengthMainStreamState::Processing(adjacency) => {
+                VarLengthMainStreamState::Processing(graph) => {
                     match self.input.poll_next_unpin(cx) {
                         Poll::Ready(Some(Ok(batch))) => {
-                            // Expansion happens a row-chunk at a time (#241).
-                            self.pending_rows = Some((batch, 0));
-                            self.state = VarLengthMainStreamState::RowChunking(adjacency);
+                            self.held_rows = Some(HeldRows {
+                                batch,
+                                row: 0,
+                                walk: None,
+                                row_matched: false,
+                            });
+                            self.state = VarLengthMainStreamState::Walking(graph);
                             continue;
                         }
                         Poll::Ready(Some(Err(e))) => {
@@ -7695,98 +7882,81 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                             return Poll::Ready(None);
                         }
                         Poll::Pending => {
-                            self.state = VarLengthMainStreamState::Processing(adjacency);
+                            self.state = VarLengthMainStreamState::Processing(graph);
                             return Poll::Pending;
                         }
                     }
                 }
-                VarLengthMainStreamState::RowChunking(adjacency) => {
-                    let Some((held, offset)) = self.pending_rows.take() else {
-                        self.state = VarLengthMainStreamState::Processing(adjacency);
+                VarLengthMainStreamState::Walking(graph) => {
+                    if let Err(e) = self.graph_ctx.check_timeout() {
+                        return Poll::Ready(Some(Err(exec_err(e))));
+                    }
+                    let Some(mut held) = self.held_rows.take() else {
+                        self.state = VarLengthMainStreamState::Processing(graph);
                         continue;
                     };
-                    if offset >= held.num_rows() {
-                        self.state = VarLengthMainStreamState::Processing(adjacency);
+                    let mut taken = std::mem::take(&mut self.taken);
+                    let pass = self.walk_rows(&mut held, &graph, &mut taken);
+                    self.taken = taken;
+                    let (expansions, complete) = match pass {
+                        Ok(pass) => pass,
+                        Err(e) => return Poll::Ready(Some(Err(e))),
+                    };
+                    let input = held.batch.clone();
+                    if !complete {
+                        self.held_rows = Some(held);
+                    }
+                    if expansions.is_empty() {
+                        self.state = self.resume_state(graph);
+                        if complete {
+                            continue;
+                        }
+                        // A long stretch without a match: let other tasks run.
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+
+                    let expansion_bytes: usize = expansions
+                        .iter()
+                        .map(|(_, _, _, nodes, edges)| {
+                            std::mem::size_of::<ExpansionRecord>()
+                                + nodes.capacity() * std::mem::size_of::<Vid>()
+                                + edges.capacity() * std::mem::size_of::<Eid>()
+                        })
+                        .sum();
+                    let bytes = expansion_bytes + self.graph_bytes + input.get_array_memory_size();
+                    if let Err(e) = self.reservation.try_resize(bytes) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
+
+                    if self.materializes_entity_structs() {
+                        let (vids, eids) = path_entities(&expansions);
+                        let graph_ctx = self.graph_ctx.clone();
+                        let fut = Box::pin(async move {
+                            let query_ctx = graph_ctx.query_context();
+                            EntityPropertyCache::prefetch(&graph_ctx, &query_ctx, &vids, &eids)
+                                .await
+                        });
+                        self.state = VarLengthMainStreamState::PrefetchingProperties {
+                            graph,
+                            fut,
+                            input,
+                            expansions,
+                        };
                         continue;
                     }
-                    let take_rows = self.rows_per_chunk.min(held.num_rows() - offset);
-                    let chunk = held.slice(offset, take_rows);
-                    self.pending_rows = Some((held, offset + take_rows));
 
-                    {
-                        {
-                            let (input, expansions) = match self.expand_batch(chunk, &adjacency) {
-                                Ok(pair) => pair,
-                                Err(e) => {
-                                    self.state = VarLengthMainStreamState::Processing(adjacency);
-                                    return Poll::Ready(Some(Err(e)));
-                                }
-                            };
-
-                            self.rows_per_chunk =
-                                retune_rows_per_chunk(take_rows, expansions.len(), self.slice_size);
-
-                            // The expansion set was invisible to the pool here:
-                            // this stream reserved only its adjacency map, so
-                            // its dominant allocation — a node path and an edge
-                            // path per enumerated path — was never accounted at
-                            // all. Measured before this: 106 MB of expansions
-                            // passed an 8 MB ceiling without the pool noticing.
-                            const EXPANSION: usize = std::mem::size_of::<ExpansionRecord>();
-                            let expansion_bytes: usize = expansions
-                                .iter()
-                                .map(|(_, _, _, nodes, edges)| {
-                                    EXPANSION
-                                        + nodes.capacity() * std::mem::size_of::<Vid>()
-                                        + edges.capacity() * std::mem::size_of::<Eid>()
-                                })
-                                .sum();
-                            if let Err(e) = self.reservation.try_resize(
-                                expansion_bytes
-                                    + estimate_adjacency_bytes(&adjacency)
-                                    + input.get_array_memory_size(),
-                            ) {
-                                self.state = VarLengthMainStreamState::Done;
-                                return Poll::Ready(Some(Err(e)));
-                            }
-
-                            if self.materializes_entity_structs() && !expansions.is_empty() {
-                                let (vids, eids) = path_entities(&expansions);
-                                let graph_ctx = self.graph_ctx.clone();
-                                let fut = Box::pin(async move {
-                                    let query_ctx = graph_ctx.query_context();
-                                    EntityPropertyCache::prefetch(
-                                        &graph_ctx, &query_ctx, &vids, &eids,
-                                    )
-                                    .await
-                                });
-                                self.state = VarLengthMainStreamState::PrefetchingProperties {
-                                    adjacency,
-                                    fut,
-                                    input,
-                                    expansions,
-                                };
-                                continue;
-                            }
-
-                            let base_batch =
-                                match self.build_output_batch(&input, &expansions, None) {
-                                    Ok(b) => b,
-                                    Err(e) => {
-                                        self.state =
-                                            VarLengthMainStreamState::Processing(adjacency);
-                                        return Poll::Ready(Some(Err(e)));
-                                    }
-                                };
-                            if let Some(batch) = self.dispatch_base_batch(adjacency, base_batch) {
-                                return Poll::Ready(Some(Ok(batch)));
-                            }
-                            // Continue loop to poll the hydration future
-                        }
+                    let base_batch = match self.build_output_batch(&input, &expansions, None) {
+                        Ok(b) => b,
+                        Err(e) => return Poll::Ready(Some(Err(e))),
+                    };
+                    if let Some(batch) = self.dispatch_base_batch(graph, base_batch) {
+                        return Poll::Ready(Some(Ok(batch)));
                     }
+                    // Continue loop to poll the hydration future
                 }
                 VarLengthMainStreamState::PrefetchingProperties {
-                    adjacency,
+                    graph,
                     mut fut,
                     input,
                     expansions,
@@ -7796,11 +7966,11 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                             match self.build_output_batch(&input, &expansions, Some(&cache)) {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    self.state = VarLengthMainStreamState::Processing(adjacency);
+                                    self.state = VarLengthMainStreamState::Processing(graph);
                                     return Poll::Ready(Some(Err(e)));
                                 }
                             };
-                        if let Some(batch) = self.dispatch_base_batch(adjacency, base_batch) {
+                        if let Some(batch) = self.dispatch_base_batch(graph, base_batch) {
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         // Continue loop to poll the hydration future
@@ -7811,7 +7981,7 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                     }
                     Poll::Pending => {
                         self.state = VarLengthMainStreamState::PrefetchingProperties {
-                            adjacency,
+                            graph,
                             fut,
                             input,
                             expansions,
@@ -7819,10 +7989,10 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                         return Poll::Pending;
                     }
                 },
-                VarLengthMainStreamState::Materializing { adjacency, mut fut } => {
+                VarLengthMainStreamState::Materializing { graph, mut fut } => {
                     match fut.as_mut().poll(cx) {
                         Poll::Ready(Ok(batch)) => {
-                            self.state = self.resume_state(adjacency);
+                            self.state = self.resume_state(graph);
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         Poll::Ready(Err(e)) => {
@@ -7830,7 +8000,7 @@ impl Stream for GraphVariableLengthTraverseMainStream {
                             return Poll::Ready(Some(Err(e)));
                         }
                         Poll::Pending => {
-                            self.state = VarLengthMainStreamState::Materializing { adjacency, fut };
+                            self.state = VarLengthMainStreamState::Materializing { graph, fut };
                             return Poll::Pending;
                         }
                     }
@@ -7852,6 +8022,111 @@ impl RecordBatchStream for GraphVariableLengthTraverseMainStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every trail of `min..=max` hops from `source`, by plain recursion.
+    fn trails_by_recursion(
+        edges: &[(u64, u64)],
+        source: u64,
+        (min, max): (usize, usize),
+        barred: Option<u64>,
+    ) -> Vec<Vec<u64>> {
+        fn go(
+            edges: &[(u64, u64)],
+            at: u64,
+            (min, max): (usize, usize),
+            trail: &mut Vec<u64>,
+            barred: Option<u64>,
+            out: &mut Vec<Vec<u64>>,
+        ) {
+            if trail.len() >= min {
+                out.push(trail.clone());
+            }
+            if trail.len() == max {
+                return;
+            }
+            for (eid, &(from, to)) in (0u64..).zip(edges) {
+                if from == at && !trail.contains(&eid) && barred != Some(eid) {
+                    trail.push(eid);
+                    go(edges, to, (min, max), trail, barred, out);
+                    trail.pop();
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(edges, source, (min, max), &mut Vec::new(), barred, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A walk lists exactly the trails, wherever it is paused, and leaves the
+    /// marks as it found them.
+    #[test]
+    fn a_trail_walk_paused_anywhere_lists_every_trail_once() {
+        // A cycle, a parallel pair, a self-loop, a two-way pair and a dead end.
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 3),
+            (3, 2),
+            (3, 4),
+        ];
+        let mut adjacency = EdgeAdjacencyMap::new();
+        for (eid, (from, to)) in (0u64..).zip(edges) {
+            adjacency.entry(Vid::from(from)).or_default().push((
+                Vid::from(to),
+                Eid::new(eid),
+                Arc::from("E"),
+                Arc::default(),
+                true,
+            ));
+        }
+        let graph = HopGraph::new(adjacency, &[]);
+        assert!(graph.bytes() > 0);
+        for source in 0..=5 {
+            for range in [(0, 0), (0, 3), (1, 1), (2, 5), (1, 100), (3, 1)] {
+                for barred in [None, Some(1)] {
+                    for pause_every in [usize::MAX, 1, 3] {
+                        let barred_eids: FxHashSet<u64> = barred.into_iter().collect();
+                        let mut taken = vec![false; graph.relationships.len()];
+                        mark(&mut taken, &graph, &barred_eids, true);
+                        let before = taken.clone();
+                        let mut walk = TrailWalk::new(Vid::from(source), &graph);
+                        let mut listed = Vec::new();
+                        loop {
+                            // A pass that may take no step at all makes no
+                            // progress, so each takes at least one.
+                            let mut steps = 0;
+                            let step = walk.advance(&graph, &mut taken, range.0, range.1, || {
+                                steps += 1;
+                                if steps > pause_every {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                }
+                            });
+                            match step {
+                                WalkStep::Trail => {
+                                    assert_eq!(walk.nodes.len(), walk.edges.len() + 1);
+                                    listed.push(
+                                        walk.edges.iter().map(Eid::as_u64).collect::<Vec<_>>(),
+                                    );
+                                }
+                                WalkStep::Paused => {}
+                                WalkStep::Finished => break,
+                            }
+                        }
+                        listed.sort();
+                        let want = trails_by_recursion(&edges, source, range, barred);
+                        assert_eq!(listed, want, "from {source}, {range:?}, barred {barred:?}");
+                        assert_eq!(taken, before, "marks left behind");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_traverse_schema_without_edge() {

@@ -11,6 +11,11 @@
 //! would fail today, the buggy value is asserted and annotated with a
 //! `BUG:` comment naming the offending `file:line`.
 
+#[path = "common/deep_graphs.rs"]
+mod deep_graphs;
+#[path = "common/shortest_path_contracts.rs"]
+mod shortest_path_contracts;
+
 use std::collections::HashMap;
 
 use uni_algo::algo::GraphProjection;
@@ -86,7 +91,7 @@ fn repro_bidirectional_dijkstra_parallel_edges_overestimate() {
         source: Vid::from(0),
         target: Vid::from(2),
     };
-    let result = BidirectionalDijkstra::run(&graph, cfg);
+    let result = BidirectionalDijkstra::run(&graph, cfg).expect("no negative weight");
 
     // True shortest path s->m->t = 1 + 1 = 2.0.
     // FIXED: the backward search now resolves m->t via the MINIMUM parallel
@@ -172,7 +177,7 @@ fn repro_astar_negative_heuristic_suboptimal() {
         target: Vid::from(3),
         heuristic,
     };
-    let result = AStar::run(&graph, cfg);
+    let result = AStar::run(&graph, cfg).expect("no negative weight");
 
     // True shortest distance is 2.0 (0->1->3).
     // FIXED: the heap is now ordered by `f64::total_cmp` instead of raw
@@ -272,7 +277,8 @@ fn repro_apsp_zero_weight_target_dropped() {
     let edges = [(0u64, 1u64, 0.0)];
     let graph = build_projection(&nodes, &edges, true, false);
 
-    let result = AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig);
+    let result =
+        AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig).expect("no negative cycle");
     let has_pair = result
         .distances
         .iter()
@@ -336,4 +342,51 @@ fn repro_betweenness_sampling_missing_rescale() {
         (sampled_total - exact_total).abs() < 1e-9,
         "rescaled sampled_total must equal exact_total (got sampled={sampled_total}, exact={exact_total})"
     );
+}
+
+/// Betweenness over more than 2^64 shortest paths, and over more than an
+/// `f64` can count (2^1024).
+///
+/// `stages` diamonds in a row (`3i -> 3i+1, 3i+2 -> 3i+3`): every path between
+/// a node before a joint `3i` and one after it passes the joint, so its
+/// directed score is `before * after`.
+#[test]
+fn betweenness_counts_more_than_u64_paths() {
+    for stages in [10u64, 70, 1_100] {
+        let nodes = 3 * stages + 1;
+        let edges: Vec<(u64, u64, f64)> = (0..stages)
+            .flat_map(|i| {
+                let j = 3 * i;
+                [(j, j + 1), (j, j + 2), (j + 1, j + 3), (j + 2, j + 3)].map(|(s, t)| (s, t, 1.0))
+            })
+            .collect();
+        let ids: Vec<u64> = (0..nodes).collect();
+        let graph = build_projection(&ids, &edges, false, false);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Betweenness::run(
+                &graph,
+                BetweennessConfig {
+                    normalize: false,
+                    sampling_size: None,
+                },
+            )
+        }));
+        let Ok(result) = ran else {
+            panic!("{stages} stages: betweenness panicked (integer overflow)")
+        };
+        let scores: HashMap<u64, f64> = result
+            .scores
+            .iter()
+            .map(|(v, s)| (v.as_u64(), *s))
+            .collect();
+        for i in 0..=stages {
+            let joint = 3 * i;
+            let want = (joint * (nodes - 1 - joint)) as f64;
+            let got = scores[&joint];
+            assert!(
+                (got - want).abs() <= 1e-6 * want.max(1.0),
+                "{stages} stages, joint {joint}: got {got}, want {want}"
+            );
+        }
+    }
 }

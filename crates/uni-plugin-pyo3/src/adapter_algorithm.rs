@@ -121,7 +121,7 @@ impl AlgorithmProvider for PyAlgorithm {
             // work on each, so sizing from the primary alone under-budgets it.
             let budget = WorkBudget::resolve(work_cap, bound.total_vertices(), bound.total_edges());
             let session = Arc::new(parking_lot::Mutex::new(
-                AlgoSession::new(
+                AlgoSession::with_epoch(
                     next_session_epoch().map_err(|e| {
                         DataFusionError::Execution(format!("python algorithm: {e}"))
                     })?,

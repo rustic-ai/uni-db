@@ -83,6 +83,15 @@ pub const OPERATORS: &[Operator] = &[
             in_file: "crates/uni/tests/common/perf/query_limits_test.rs",
         },
     },
+    // ── Added 2026-12-23 (#374) ───────────────────────────────────────────
+    Operator {
+        ty: "DeepStackExec",
+        runtime_name: "DeepStackExec",
+        status: Status::Proven {
+            by: "only_a_deep_union_runs_its_branches_on_a_larger_stack",
+            in_file: "crates/uni/tests/common/cypher_read/deep_statements.rs",
+        },
+    },
     // ── Measured 2026-08-14 ────────────────────────────────────────────────
     // ── Added 2026-10-18 (P9 / A7) ────────────────────────────────────────
     Operator {

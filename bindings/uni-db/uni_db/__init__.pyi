@@ -1901,7 +1901,10 @@ class BulkWriter:
 # =============================================================================
 
 class StreamingAppender:
-    """Streaming data appender for a single label."""
+    """Streaming data appender for a single label.
+
+    Threads may share one appender: their calls run one after the other.
+    """
 
     def append(self, properties: dict[str, Any]) -> None:
         """Buffer one row, staging the buffer once it is full.
@@ -2272,7 +2275,12 @@ class TxBulkWriterBuilder:
     def max_buffer_size_bytes(self, size: int) -> TxBulkWriterBuilder: ...
     def on_progress(
         self, callback: Callable[[BulkProgress], None]
-    ) -> TxBulkWriterBuilder: ...
+    ) -> TxBulkWriterBuilder:
+        """Call ``callback`` as the load progresses, from inside the insert or
+        commit. Calling the same writer from it raises ``RuntimeError``; an
+        exception it raises goes to ``sys.unraisablehook`` and the load goes
+        on."""
+        ...
     def skip_before_triggers(self, skip: bool) -> TxBulkWriterBuilder: ...
     def build(self) -> BulkWriter: ...
 
@@ -2878,7 +2886,10 @@ class AsyncSession:
     async def watch_with(self) -> WatchBuilder: ...
 
     # --- Cancellation ---
-    async def cancel(self) -> None: ...
+    async def cancel(self) -> None:
+        """Cancel the statements in flight, without waiting for them; they
+        raise ``UniCancelledError`` where they are awaited."""
+        ...
     async def cancellation_token(self) -> CancellationToken: ...
 
     # --- Observability ---
@@ -3028,7 +3039,12 @@ class AsyncTxBulkWriterBuilder:
     def max_buffer_size_bytes(self, size: int) -> AsyncTxBulkWriterBuilder: ...
     def on_progress(
         self, callback: Callable[[BulkProgress], None]
-    ) -> AsyncTxBulkWriterBuilder: ...
+    ) -> AsyncTxBulkWriterBuilder:
+        """Call ``callback`` as the load progresses, from inside the insert or
+        commit. Calling the same writer from it raises ``RuntimeError``; an
+        exception it raises goes to ``sys.unraisablehook`` and the load goes
+        on."""
+        ...
     def skip_before_triggers(self, skip: bool) -> AsyncTxBulkWriterBuilder: ...
     async def build(self) -> AsyncBulkWriter: ...
 
@@ -3137,7 +3153,12 @@ class AsyncApplyBuilder:
 # =============================================================================
 
 class AsyncBulkWriter:
-    """Async bulk writer for high-throughput data ingestion."""
+    """Async bulk writer for high-throughput data ingestion.
+
+    Tasks and threads may share one writer: their calls run one after the
+    other. The getters are not awaitable; called while an insert is running
+    they block the calling thread until it has ended.
+    """
 
     @property
     def load_id(self) -> str:
@@ -3184,7 +3205,12 @@ class AsyncBulkWriter:
 # =============================================================================
 
 class AsyncStreamingAppender:
-    """Async streaming data appender for a single label."""
+    """Async streaming data appender for a single label.
+
+    Tasks and threads may share one appender: their calls run one after the
+    other. ``buffered_count`` is not awaitable; called while an append is
+    running it blocks the calling thread until that has ended.
+    """
 
     async def append(self, properties: dict[str, Any]) -> None:
         """Buffer one row, staging the buffer once it is full.

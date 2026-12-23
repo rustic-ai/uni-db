@@ -231,6 +231,8 @@ impl TxGate {
                 // Registered before the check, so a statement ending between
                 // the two is not missed.
                 let idle = self.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
                 if self.state.lock().running == 0 {
                     return;
                 }

@@ -7,7 +7,7 @@
 //! Returns `true` and the nodes involved in the first detected cycle.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct CycleDetection;
@@ -83,7 +83,7 @@ fn find_cycle(
             return Some(cycle);
         } else if state[v as usize] == 0 {
             parent[v as usize] = Some(u);
-            if let Some(cycle) = find_cycle(v, graph, state, parent) {
+            if let Some(cycle) = on_growing_stack(|| find_cycle(v, graph, state, parent)) {
                 return Some(cycle);
             }
         }

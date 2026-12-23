@@ -2927,13 +2927,14 @@ impl HybridPhysicalPlanner {
         spec: &crate::query::decorrelate::SubqueryJoinSpec,
     ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::decorrelate::SubqueryForm;
+        use crate::query::df_graph::deep_stack_exec::DeepStackExec;
         use crate::query::df_graph::subquery_join::{JoinOutput, SubqueryJoinExec, exact_key_type};
         use crate::query::diagnostics::{Decline, Rewrite};
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
         let single = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
             if plan.properties().output_partitioning().partition_count() > 1 {
-                Arc::new(CoalescePartitionsExec::new(plan))
+                Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(plan)))
             } else {
                 plan
             }
@@ -5026,6 +5027,8 @@ impl HybridPhysicalPlanner {
             ))
         } else {
             // Variable-length traversal
+            let max_hops =
+                Self::supported_hops(min_hops, max_hops, qpp_steps.map_or(1, <[_]>::len))?;
             if edge_type_ids.is_empty() {
                 // No edge types - for min_hops=0, we can still emit zero-length paths
                 // Use BindZeroLengthPath to create path with just the source node
@@ -5480,6 +5483,35 @@ impl HybridPhysicalPlanner {
         )?;
 
         Ok(result_plan)
+    }
+
+    /// The upper hop bound the path automaton can hold, given the pattern's.
+    ///
+    /// A bound past the limit is lowered to it, by whole repetitions of
+    /// `hops_per_iteration`; the search reports it if that cut anything off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `min_hops` is past the limit: every path asked for
+    /// is then longer than any the search can list, so an empty answer would
+    /// claim something it did not check.
+    fn supported_hops(
+        min_hops: usize,
+        max_hops: usize,
+        hops_per_iteration: usize,
+    ) -> Result<usize> {
+        use crate::query::df_graph::nfa::MAX_NFA_HOPS;
+        if max_hops <= MAX_NFA_HOPS || min_hops > max_hops {
+            return Ok(max_hops.min(MAX_NFA_HOPS));
+        }
+        let limit = MAX_NFA_HOPS - MAX_NFA_HOPS % hops_per_iteration.max(1);
+        if min_hops > limit {
+            anyhow::bail!(
+                "Variable-length pattern asks for at least {min_hops} hops; \
+                 the most a path can have is {limit}"
+            );
+        }
+        Ok(limit)
     }
 
     /// Plan a schemaless edge traversal with variable-length paths (TraverseMainByType VLP).
@@ -7019,18 +7051,15 @@ impl HybridPhysicalPlanner {
                     };
                     let df_schema =
                         datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
-                    let session = self.session_ctx.read();
-                    let state_ref = session.state();
-                    let resolved_expr = Self::resolve_udfs(&struct_expr, &state_ref)?;
+                    // `state`, from the guard taken above: locking the session
+                    // again here would deadlock behind a queued writer.
+                    let resolved_expr = Self::resolve_udfs(&struct_expr, &state)?;
 
                     use datafusion::physical_planner::PhysicalPlanner;
                     let phys_planner =
                         datafusion::physical_planner::DefaultPhysicalPlanner::default();
-                    let physical_struct_expr = phys_planner.create_physical_expr(
-                        &resolved_expr,
-                        &df_schema,
-                        &state_ref,
-                    )?;
+                    let physical_struct_expr =
+                        phys_planner.create_physical_expr(&resolved_expr, &df_schema, &state)?;
 
                     let name = alias.clone().unwrap_or_else(|| var_name.clone());
                     exprs.push((physical_struct_expr, name.clone()));
@@ -8326,10 +8355,13 @@ impl HybridPhysicalPlanner {
 
         // UNION (without ALL) requires deduplication
         if !all {
+            use crate::query::df_graph::deep_stack_exec::DeepStackExec;
             use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
             // First, coalesce all partitions into one to ensure global deduplication
-            let coalesced = Arc::new(CoalescePartitionsExec::new(union_plan));
+            let coalesced = Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(
+                union_plan,
+            )));
 
             // Group by all columns to deduplicate
             plan_equivalence_distinct(coalesced)

@@ -3207,7 +3207,7 @@ YIELD node, score
 
 `CREATE FULLTEXT INDEX` `OPTIONS` are checked against the keys the planner reads (`FULLTEXT_INDEX_OPTIONS` in `planner.rs`: the tokenizer/analyzer keys plus `with_positions`, default `true`); an unknown key is an error rather than silently ignored, and the error points `normalize` / `max_terms_per_doc` at `CREATE INVERTED INDEX`.
 
-**Query syntax.** `backend::fts_query::parse_fts_query` parses a query into `FtsQueryNode` (`Term`, `Phrase`, `And`, `Or`, `Not`): adjacency and `OR` are OR, `AND` binds tighter, `NOT` / a leading `-` negate, `"..."` is a phrase, parentheses group; operators only in upper case. A blank query is `None` (no rows); a group whose every member is negated, an unbalanced quote or parenthesis, or an operator without an operand is an error, raised by `StorageManager::fts_search` before any read. A plain word list (`FtsQueryNode::is_plain`) keeps the original path: one OR `MatchQuery` of the original text. Anything else becomes Lance's `BooleanQuery` / `PhraseQuery` / `MatchQuery` tree (`lance_fts::lance_query`; a negated member is the group's `MUST_NOT`) for the index-covered fragments, and is evaluated by `lance_fts::score_structured` for the rows Lance's flat pass would score (fragments the index does not cover, unflushed rows, schemaless corpora): statistics come from the positive tokens (`positive_text`) through the same flat pass, a leaf scores `idf * doc_weight(freq, len)` summed over its tokens, a phrase matches on token positions, a group sums its matching positive members. Lance's error for a phrase on an index without positions is rewritten to name the index.
+**Query syntax.** `backend::fts_query::parse_fts_query` parses a query into `FtsQueryNode` (`Term`, `Phrase`, `And`, `Or`, `Not`): adjacency and `OR` are OR, `AND` binds tighter, `NOT` / a leading `-` negate, `"..."` is a phrase, parentheses group; operators only in upper case. Parentheses and negations nest at most `MAX_NESTING` (64) levels. A blank query is `None` (no rows); a group whose every member is negated, an unbalanced quote or parenthesis, or an operator without an operand is an error, raised by `StorageManager::fts_search` before any read. A plain word list (`FtsQueryNode::is_plain`) keeps the original path: one OR `MatchQuery` of the original text. Anything else becomes Lance's `BooleanQuery` / `PhraseQuery` / `MatchQuery` tree (`lance_fts::lance_query`; a negated member is the group's `MUST_NOT`) for the index-covered fragments, and is evaluated by `lance_fts::score_structured` for the rows Lance's flat pass would score (fragments the index does not cover, unflushed rows, schemaless corpora): statistics come from the positive tokens (`positive_text`) through the same flat pass, a leaf scores `idf * doc_weight(freq, len)` summed over its tokens, a phrase matches on token positions, a group sums its matching positive members. Lance's error for a phrase on an index without positions is rewritten to name the index.
 
 ### JSON FTS Indexes
 
@@ -3653,6 +3653,55 @@ map projections from repeatedly parsing the same interiors. Node predicates
 parse properties once, followed by an optional `WHERE` expression. The existing
 nesting limit remains in force; it is not a substitute for these backtracking
 guards.
+
+**No text is parsed as an expression twice.** pest does not remember what it
+parsed, so two alternatives that start alike and differ after a nested expression
+double the work per nesting level, on valid text too. `(a)-[{k: ..}]-(b)`, with
+one alternative per direction, took ten minutes at depth 20. The rules for a new
+or changed alternative:
+
+- Factor the shared prefix, as `relationship_pattern` and `index_or_slice` do.
+- Where that is impossible, decide with a lexical lookahead that is *exact* up to
+  the nested expressions, and rule the other reading out with its negation:
+  `pattern_ahead` / `hop_ahead` (pattern or arithmetic), `committed_call` (`count`,
+  `exists`, `reduce` and the quantifiers or a plain function call),
+  `pattern_comprehension_ahead`, `valid_at_args_ahead`. A lookahead that is only
+  necessary leaves the second reading reachable. `(a {k})--(b)` shows why exactness
+  matters: `{k}` is a map projection, so that text is a subtraction, and
+  `properties_ahead` checks each entry for a key and a colon.
+
+`grammar/nesting_cost.rs` guards the class: it nests a form for every bracketed
+rule in itself and in every other, valid, malformed and truncated, and limits the
+parser's own call count in proportion to the text. It reads the two `.pest` files
+and fails when a bracket that can hold an expression has no form.
+
+**Depth limits** (`grammar/limits.rs`). One O(n) pass before the parser measures
+everything that later code recurses over: bracket nesting (200, `NestingTooDeep`),
+the depth of expression trees (4,096, `ExpressionTooDeep`) and of the plan (2,500,
+`StatementTooDeep`: a step per clause, pattern hop and MATCH path, two per UNION
+branch). Operators are counted by the tree they build, so list items, arguments and
+CREATE patterns, however many, are not deep.
+
+**Deep plans get stack space** (`uni_query::deep_stack`, #374). Every phase after the
+parser recurses once per plan node or operator, in this code, in DataFusion's
+operators and in drop glue: about 10 KB per step in a release build. So whatever
+plans, runs or drops a statement must do it under `on_statement_stack`
+(`api/statement_stack.rs`), which reads the depth off the text and switches to a
+larger stack (`stacker`) when the thread has less left; an ordinary statement needs
+none. A deep plan is not put in the plan cache, whose eviction would drop it on some
+other statement's stack, and `DeepStackExec` goes under every
+`CoalescePartitionsExec`, which runs its inputs on other threads. The threads that
+`EXISTS` and pattern comprehensions start for their bodies ask `deep_stack::needed`. A new entry point
+or a new operator that spawns must do the same.
+`cypher_read::deep_statements` runs the deepest accepted statement of each kind on
+a 2 MiB thread, and every entry point.
+
+The nesting guard keeps a stack of what is open:
+brackets, `CASE`, `LIST<` / `MAP<` in a property type, and an `ASSUME` whose `THEN`
+body is another `ASSUME`. It may count too much and must never count too little,
+since the parser recurses on the native stack. A closer closes only its own
+opener, and `end` closes a `CASE` only straight after an operand; anywhere else it
+is a name.
 
 
 ```mermaid
@@ -5102,6 +5151,21 @@ output mode and listed every trail; in `Reachability` mode it now answers from
 the same distances (`reachable_endpoints`), falling back to the listing on the
 same condition.
 
+That listing is `TrailWalk`, a depth-first walk that holds only the trail it is on
+and hands trails over one at a time. A pass (`walk_rows`) ends at a batch's worth of
+trails (at least 1,024: a schemaless hop above reads its edges once per batch), in the middle of a source's if need be, and the next one resumes there, so
+a consumer that stops asking stops the walk. It charges the same `PathBudget` as the
+typed operator, reads the deadline per *step* rather than per trail (a walk toward
+a bound endpoint may find nothing for as long as it runs), and yields to the
+runtime every `WALK_STEPS_PER_POLL` steps. It used to list every trail of a source
+before emitting a row: a 14-vertex complete graph passed 16 GB and aborted the
+process. Trails come out depth first, not shortest first. The relationship's
+property map is decided once per edge, when the adjacency map is loaded and its
+vertices and edges are numbered (`HopGraph`).
+`cypher_path::schemaless_variable_length` compares the two operators on a store
+with one undeclared type, where `-[:E*]->` and `-[*]->` must return the same bag, and
+both against trails counted from the edge list.
+
 Enumeration is a backward depth-first walk from each accepting endpoint. The
 count is **not** bounded by the DAG's size: a DAG with 15,000 accepting entries
 over a cyclic graph holds combinatorially many distinct paths.
@@ -5197,10 +5261,15 @@ overwhelming majority of them, and an explicitly written bound is never reported
 because that is the user getting what they asked for.
 
 The typed traversal (`GraphVariableLengthTraverseExec`) and the schemaless one
-(`GraphVariableLengthTraverseMainStream`, both its trail enumeration `bfs` and
-its `reachable_endpoints` reachability path) report through the same
-`warn_default_hop_bound`; the schemaless `bfs` counts the trails that reached
-the ceiling with an admissible relationship left.
+(`GraphVariableLengthTraverseMainStream`, both its `TrailWalk` and its
+`reachable_endpoints` reachability path) report through the same
+`warn_default_hop_bound`; the schemaless walk counts the trails that reached
+the ceiling with an admissible relationship left, once a source is exhausted.
+
+The typed operator's automaton gives each hop a 16-bit state, so it holds
+`MAX_NFA_HOPS` = 65,534 hops. A larger upper bound is lowered to that
+(`HybridPhysicalPlanner::supported_hops`) and reported if it cut anything off; a
+larger *lower* bound is refused, since every path asked for is then out of reach.
 
 A bound written as `[*1..100]` is indistinguishable from `[*]` here — the "was
 it written" bit does not survive the `LogicalPlan` boundary — so such a query is
@@ -6994,6 +7063,13 @@ graph TB
 - Used for: PageRank, WCC, Louvain, betweenness, eigenvector, etc.
 - **Configuration**: `ProjectionBuilder` with `node_labels()`, `edge_types()`, `include_reverse()`, `build()`
 - **Size**: no projection-specific memory or vertex cap; the projection is built in full for the requested labels and edge types
+
+### Depth, weights and termination
+
+- A function that recurses once per vertex wraps each level in `on_growing_stack` (`algorithms/mod.rs`): a 200,000-node chain is an ordinary input.
+- `Distances` serves the all-pairs, metrics and harmonic searches: Dijkstra, on weights shifted by Bellman-Ford potentials when one is negative, or a `NegativeCycleError`. An algorithm that is undefined or wrong for a negative weight calls `require_non_negative_weights` first; its `Algorithm::Result` is then a `Result`.
+- Betweenness counts paths in `f64`, and in a type with a wider exponent once that overflows.
+- Procedures start an algorithm only through `procedure_template::run_blocking`, the one place a deadline or cancellation will be attached.
 
 ## Running Algorithms
 
@@ -9049,6 +9125,8 @@ Both packages provide **synchronous** and **asynchronous** APIs. The sync API us
 
 ## uni-db (PyO3 Core Bindings)
 
+**Locks and the interpreter.** State that Python threads share lives in `Shared<T>` (`src/shared.rs`): it releases the interpreter lock, takes its own, runs the operation and releases it before taking the interpreter lock back, and it hands out no guard. A guard held across that hand-over deadlocks the interpreter. Cancellation goes through a `SessionCancelHandle` captured when the session is wrapped, never through the locked session, which the query to cancel holds. Seconds are converted only by `convert::duration_from_seconds`, and a statement's deadline is computed only by `uni_common::deadline::deadline_after`, which takes `Duration::MAX` as no limit. `check_source_patterns.py` enforces these (`binding-lock`, `cancel-lock`, `raw-seconds`), and that a `Notified` is enabled before the condition it guards is read (`notify-order`).
+
 ### Database Connection
 
 ```python
@@ -11084,6 +11162,7 @@ The read-only **`GraphView`** (topology accessors `vertex_count` / `edge_count` 
 ### Determinism, budgets & safety
 
 - **Deterministic** — deterministic CSR ordering and fixed-order reductions give bitwise-reproducible results across thread counts.
+- **Leased epochs** — the 16-bit epoch in a handle is an `EpochLease` owned by the session and returned when it ends. Leases go round, so an epoch is reused only after all others; `next_session_epoch` fails closed (0x86B) only with 65,535 sessions open at once.
 - **Fail-closed budgets** — a native-work budget (`Capability::GraphComputeWork`, tracked by `AlgoSession::work_spent_units` / `work_budget_units`, and readable by a guest through the zero-charge `work_budget` / `work_spent` / `work_remaining` kernels) and a per-session handle-memory budget (`Capability::GraphComputeArenaBytes`, `bytes_live` / `live_handles` — note this is the *value-arena byte cap*, distinct from the `HandleKind::Arena` graph arena, which is charged against it) are enforced and fail-closed. The work budget resolves through one helper, `WorkBudget::resolve`: an explicit `GraphComputeWork` grant is **authoritative and replaces** the size-derived default `min(10_000·(|V|+|E|+1), 1e9)` (which applies only when ungranted) — in either direction. A grant that authorizes more native work is a real authorization to review — not a clamp that can only lower the default.
 - **Non-convergence is a hard error** — `GraphComputeIncomplete` with distinct Exhausted / IterationLimit / Timeout reasons (never a silent partial).
 - **Bounded guest loops** — Rhai `catch_unwind`, a Python `KeyboardInterrupt` watchdog, and WASM/Extism epoch interruption stop a runaway guest.
@@ -11195,7 +11274,7 @@ The scheduler (M11) drives durable, recurring maintenance:
 A captured `Arc<dyn ScalarPluginFn>` keeps serving its version while a post-reload registry lookup returns the new one — long-running queries finish on the version they began with (the arc-swap invariant, tested in `crates/uni/tests/common/reload/hot_reload_consistency.rs`).
 
 - **`LifecycleState`** (`crates/uni-plugin/src/lifecycle.rs`): `Loaded → Linked → Initialized → Active → Draining → Removed`. A refused reload leaves the old plugin `Active`.
-- **`EpochFencedReload`**: `begin_drain` / `wait_for_drain` / `finalize` — drains in-flight invocations before swapping.
+- **`EpochFencedReload`**: `begin_drain` / `finalize`. Nothing waits for running statements: each holds its own `Arc` of the old provider and finishes on it, and `Plugin::shutdown(&self)` may run meanwhile.
 - **Component exports follow the declared worlds** (`crates/uni-plugin-wasm/src/loader.rs`): the loader reads `manifest` and `register` through the dynamic component API (`ControlInstance`), not a world's bindings, so a component need export only the worlds its `register` declares entries of. Each world's pool is built at its first entry; `require_exports` refuses a declared world whose exports the component lacks (`WasmError::MissingExport`, naming the entry and the exports). The scalar world's bindings used to read both, so every component needed an `invoke-scalar`. `LoadOutcome::pool` is `None` without scalars.
 - **`MultiVersionLinker`** (`crates/uni-plugin-wasm/src/multi_version.rs`): per-major wasmtime linker map keyed by `(host_major, caps_signature)`, so two ABI majors can coexist; `AbiRange` selects the linker.
 

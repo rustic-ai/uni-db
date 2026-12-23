@@ -414,7 +414,7 @@ impl Transaction {
         // alike. It used to be read by `tx_with()` only.
         let deadline = timeout
             .or(session.transaction_timeout)
-            .map(|d| Instant::now() + d);
+            .map(|d| uni_common::deadline::deadline_after(Instant::now(), d));
         // Child token from session — cancelled when session.cancel() fires
         let cancellation_token = session.cancellation_token().child_token();
         let gate = TxGate::new(

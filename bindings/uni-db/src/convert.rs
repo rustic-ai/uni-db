@@ -560,8 +560,11 @@ pub fn make_progress_callback(
                 current_label: progress.current_label.clone(),
                 elapsed_secs: progress.elapsed.as_secs_f64(),
             };
-            if let Ok(bound) = Py::new(py, py_progress) {
-                let _ = wrapper.py_obj.call1(py, (bound,));
+            // The load goes on when the callback raises, but not silently: the
+            // error goes to `sys.unraisablehook`, like one in a `__del__`.
+            let called = Py::new(py, py_progress).and_then(|p| wrapper.py_obj.call1(py, (p,)));
+            if let Err(e) = called {
+                e.write_unraisable(py, Some(wrapper.py_obj.bind(py)));
             }
         });
     }
@@ -1996,7 +1999,16 @@ pub const INDEX_REBUILD_CONFIG_KEYS: &[&str] = &[
     "auto_rebuild_enabled",
 ];
 
-/// A duration given as seconds (a number) or a `datetime.timedelta`.
+/// Converts a number of seconds given by the caller to a `Duration`.
+///
+/// Every timeout, interval and TTL the binding accepts goes through here:
+/// `Duration::from_secs_f64` panics on a negative, non-finite or too large
+/// value, which Python sees as a `PanicException` that `except Exception`
+/// does not catch.
+///
+/// # Errors
+///
+/// Returns `ValueError` for a negative, NaN, infinite or unrepresentable value.
 pub(crate) fn duration_from_seconds(secs: f64) -> PyResult<std::time::Duration> {
     std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!(
@@ -2005,6 +2017,7 @@ pub(crate) fn duration_from_seconds(secs: f64) -> PyResult<std::time::Duration> 
     })
 }
 
+/// A duration given as seconds (a number) or a `datetime.timedelta`.
 pub(crate) fn py_duration(v: &Bound<'_, PyAny>) -> PyResult<std::time::Duration> {
     let secs: f64 = if v.hasattr("total_seconds")? {
         v.call_method0("total_seconds")?.extract()?
@@ -2763,7 +2776,7 @@ pub fn py_timedelta_to_duration(obj: &Bound<'_, PyAny>) -> PyResult<std::time::D
             "timedelta must be non-negative",
         ));
     }
-    Ok(std::time::Duration::from_secs_f64(total_secs))
+    duration_from_seconds(total_secs)
 }
 
 /// Build the `(input, options)` values for an NLP extraction call from the
