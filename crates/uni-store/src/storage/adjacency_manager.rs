@@ -43,7 +43,7 @@ use crate::storage::direction::Direction;
 use crate::storage::manager::StorageManager;
 use crate::storage::shadow_csr::{ShadowCsr, ShadowEdge};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uni_common::core::id::{Eid, Vid};
@@ -406,6 +406,15 @@ pub struct AdjacencyManager {
     compact_lock: parking_lot::Mutex<()>,
 }
 
+/// Both overlay layers, held still for one read. See
+/// [`AdjacencyManager::overlay`].
+struct Overlay<'a> {
+    /// Edges written since the last freeze.
+    active: RwLockReadGuard<'a, L0CsrSegment>,
+    /// Frozen segments, oldest first.
+    frozen: RwLockReadGuard<'a, Vec<Arc<FrozenCsrSegment>>>,
+}
+
 /// How a neighbor read covers the Main CSR it reads.
 #[derive(Clone, Copy)]
 enum Cover<'a> {
@@ -490,6 +499,25 @@ impl AdjacencyManager {
         }
     }
 
+    /// Takes both overlay layers for one read. **Take it before reading a Main
+    /// CSR, and hold it until the last layer is read.**
+    ///
+    /// Edges move from the active overlay into a frozen segment
+    /// ([`Self::freeze_active`]) and from there into a Main CSR
+    /// ([`Self::compact`], which installs the CSR before it drains the
+    /// segments). A read that took the layers one after another could look at
+    /// each just before or after an edge moved, and miss it in both. With this
+    /// view held nothing moves; an edge drained before it was taken is in the
+    /// CSR read after it.
+    ///
+    /// The active overlay is locked first, as [`Self::freeze_active`] and
+    /// [`Self::compact`] do; the other order could deadlock with them.
+    fn overlay(&self) -> Overlay<'_> {
+        let active = self.active_overlay.read();
+        let frozen = self.frozen_segments.read();
+        Overlay { active, frozen }
+    }
+
     /// The Main CSR a read of `key` merges, if one is installed.
     ///
     /// In a manager with strict leases, debug builds assert that the
@@ -570,6 +598,7 @@ impl AdjacencyManager {
         // minus the hashing; `into_canonical_order` then removes the repeats a
         // map would have merged.
         let mut result: Vec<(Vid, Eid)> = Vec::new();
+        let Overlay { active, frozen } = self.overlay();
 
         for &dir in direction.expand() {
             // 1. Main CSR
@@ -586,7 +615,7 @@ impl AdjacencyManager {
             // AND no tombstones at all — both is_empty checks are O(1) on plain HashMaps,
             // so this is a strict speedup that scales away with frozen-segment count
             // when most segments don't touch the queried edge type. See issue #55.
-            for segment in self.frozen_segments.read().iter() {
+            for segment in frozen.iter() {
                 // One lookup decides the skip and serves the read.
                 let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
@@ -605,9 +634,7 @@ impl AdjacencyManager {
             }
 
             // 3. Active overlay — add inserts, then remove tombstones.
-            // Same short-circuits as the frozen branch, plus we hold the read lock
-            // for the whole branch so DashMap atomic-op cost is paid once, not twice.
-            let active = self.active_overlay.read();
+            // Same short-circuits as the frozen branch.
             let active_has_tombstones = !active.tombstones.is_empty();
             if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
@@ -681,6 +708,7 @@ impl AdjacencyManager {
     ) -> Vec<(Vid, Eid)> {
         // Same accumulation and ordering contract as `get_neighbors`.
         let mut result: Vec<(Vid, Eid)> = Vec::new();
+        let Overlay { active, frozen } = self.overlay();
 
         for &dir in direction.expand() {
             // 1. Main CSR — filter by created_version
@@ -695,7 +723,7 @@ impl AdjacencyManager {
 
             // 2. Frozen segments — filter inserts by version, apply tombstones.
             // Same skip-irrelevant-segment short-circuit as get_neighbors. See issue #55.
-            for segment in self.frozen_segments.read().iter() {
+            for segment in frozen.iter() {
                 // One lookup decides the skip and serves the read.
                 let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
@@ -721,7 +749,6 @@ impl AdjacencyManager {
             }
 
             // 3. Active overlay — add version-filtered inserts, then apply tombstones
-            let active = self.active_overlay.read();
             let active_has_tombstones = !active.tombstones.is_empty();
             if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
@@ -777,20 +804,18 @@ impl AdjacencyManager {
         out: &mut HashSet<Vid>,
         reader: &dyn CsrLeaseHolder,
     ) {
+        let Overlay { active, frozen } = self.overlay();
         for &dir in direction.expand() {
             if let Some(csr) = self.csr_for_read((edge_type, dir), Cover::Leased(reader)) {
                 out.extend(csr.vids_with_entries());
             }
-            for segment in self.frozen_segments.read().iter() {
+            for segment in frozen.iter() {
                 if let Some(adj) = segment.inserts.get(&(edge_type, dir)) {
                     out.extend(adj.keys().copied());
                 }
             }
-            {
-                let active = self.active_overlay.read();
-                if let Some(adj) = active.inserts.get(&(edge_type, dir)) {
-                    out.extend(adj.keys().copied());
-                }
+            if let Some(adj) = active.inserts.get(&(edge_type, dir)) {
+                out.extend(adj.keys().copied());
             }
             if include_shadow {
                 self.shadow.collect_vids(edge_type, dir, out);
@@ -1002,11 +1027,12 @@ impl AdjacencyManager {
     /// ```
     #[must_use]
     pub fn known_edge_type_ids(&self) -> Vec<u32> {
+        let Overlay { active, frozen } = self.overlay();
         let mut ids: Vec<u32> = self.slots.map.iter().map(|entry| entry.key().0).collect();
-        for entry in self.active_overlay.read().inserts.iter() {
+        for entry in active.inserts.iter() {
             ids.push(entry.key().0);
         }
-        for segment in self.frozen_segments.read().iter() {
+        for segment in frozen.iter() {
             ids.extend(segment.inserts.keys().map(|&(etype, _dir)| etype));
         }
         ids.sort_unstable();
@@ -1023,21 +1049,18 @@ impl AdjacencyManager {
     #[must_use]
     pub fn approx_edge_count(&self, edge_type: u32) -> usize {
         let key = (edge_type, Direction::Outgoing);
+        let Overlay { active, frozen } = self.overlay();
         let main = self
             .slots
             .map
             .get(&key)
             .map_or(0, |slot| slot.csr.num_edges());
-        let frozen: usize = self
-            .frozen_segments
-            .read()
+        let frozen: usize = frozen
             .iter()
             .filter_map(|seg| seg.inserts.get(&key))
             .map(|adj| adj.values().map(Vec::len).sum::<usize>())
             .sum();
-        let active = self
-            .active_overlay
-            .read()
+        let active = active
             .inserts
             .get(&key)
             .map_or(0, |adj| adj.values().map(Vec::len).sum());
@@ -1899,6 +1922,92 @@ mod tests {
             );
         }
         assert_eq!(got.len(), n as usize, "no spurious or duplicate neighbors");
+    }
+
+    /// An edge is in every read that starts after its insert returned, while
+    /// flushes freeze the overlay and compactions fold it into the Main CSR.
+    #[test]
+    fn a_read_during_freeze_and_compaction_misses_no_edge() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        const EDGES: u64 = 4_000;
+        const HUB: u64 = 0;
+        let am = AdjacencyManager::new(usize::MAX);
+        let _ = am.set_main_csr(
+            1,
+            Direction::Outgoing,
+            MainCsr::from_edge_entries(0, Vec::new()),
+        );
+        let _ = am.set_main_csr(
+            1,
+            Direction::Incoming,
+            MainCsr::from_edge_entries(0, Vec::new()),
+        );
+        // Edges `1..=inserted` run from `HUB` to a vertex of their own.
+        let inserted = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let missed: [AtomicU64; 3] = std::array::from_fn(|_| AtomicU64::new(0));
+
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for n in 1..=EDGES {
+                    am.insert_edge(Vid::new(HUB), Vid::new(n), Eid::new(n), 1, n);
+                    inserted.store(n, Ordering::Release);
+                    if n % 8 == 0 {
+                        am.freeze_active();
+                    }
+                    if n % 64 == 0 {
+                        am.compact(&PublishedThrough::everything());
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    let everything =
+                        crate::storage::bulk_gate::RowVisibility::at_most(Some(u64::MAX));
+                    while !done.load(Ordering::Acquire) {
+                        let least = inserted.load(Ordering::Acquire) as usize;
+                        let hub = Vid::new(HUB);
+                        let current = am
+                            .get_neighbors(hub, 1, Direction::Outgoing, &NoCsrLease)
+                            .len();
+                        let least_visible = inserted.load(Ordering::Acquire) as usize;
+                        let visible = am
+                            .get_neighbors_visible(
+                                hub,
+                                1,
+                                Direction::Outgoing,
+                                &everything,
+                                &NoCsrLease,
+                            )
+                            .len();
+                        let least_sources = inserted.load(Ordering::Acquire) as usize;
+                        let mut sources = HashSet::new();
+                        am.collect_source_vids(
+                            1,
+                            Direction::Incoming,
+                            false,
+                            &mut sources,
+                            &NoCsrLease,
+                        );
+                        for (count, seen, least) in [
+                            (&missed[0], current, least),
+                            (&missed[1], visible, least_visible),
+                            (&missed[2], sources.len(), least_sources),
+                        ] {
+                            count.fetch_add(u64::from(seen < least), Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        let missed = missed.map(AtomicU64::into_inner);
+        assert_eq!(
+            missed, [0; 3],
+            "reads that missed an edge (get_neighbors, get_neighbors_visible, collect_source_vids)"
+        );
     }
 
     #[test]
