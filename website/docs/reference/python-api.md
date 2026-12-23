@@ -870,6 +870,7 @@ failed without affecting the load). What `commit()` raising means:
 | nothing | yes | inspect `stats.warnings` if you like |
 | `UniBulkCommitIncompleteError` | yes (committed) | **do not retry**; the next open completes it |
 | `UniBulkCommitOutcomeUnknownError` | unknown | reopen, then retry only if `db.bulk_load_applied(e.load_id)` is `False` |
+| `UniBulkLoadFailedError` | no | an earlier call failed after taking rows (`e.reason`); start a new load |
 | any other `UniError` | no | nothing is visible; retrying is safe |
 
 `Uni.bulk_load_applied(load_id) -> bool` (and `await AsyncUni.bulk_load_applied(load_id)`)
@@ -1399,6 +1400,8 @@ result = prepared.bind().param("start", "Bob").execute()
 ```
 
 Prepared statements are also available on Transactions via `tx.prepare()` and `tx.prepare_locy()`. A Locy program prepared on a transaction runs as `tx.locy()` does: it reads the transaction's uncommitted writes and snapshot, and its writes land in the transaction.
+
+A statement prepared on a transaction is a statement of it. Once the transaction committed or rolled back, `execute()` raises `UniTransactionAlreadyCompletedError`, and a failed `execute()` makes the transaction rollback-only (a Locy program only if it had written something).
 
 A statement prepared on a session resolves procedures and functions as `session.query()` and `session.locy()` do: plugins loaded on that session first (`session.load_python_plugin(...)`, the session's `@session.scalar_fn` / `@session.procedure` decorators), then the database's. A session's plugins are not visible to statements prepared on another session.
 
@@ -1995,6 +1998,7 @@ with no more specific class.
 |-----------|-------------|
 | `UniBulkCommitIncompleteError` | The load is committed but its publish was not finished; it completes in the background or on the next open. Do not retry. `load_id`, `reason` |
 | `UniBulkCommitOutcomeUnknownError` | Whether the load committed is unknown; reopen and check `bulk_load_applied(load_id)` before retrying. `load_id`, `reason` |
+| `UniBulkLoadFailedError` | An insert or append failed after it had taken rows, so the load cannot be committed; nothing of it was stored. Raised by every later call except `abort()`. `load_id`, `reason` |
 | `UniBulkLoadBlockedByTriggerError` | A synchronous before-trigger watches what the load writes; nothing was written. Load with `skip_before_triggers(True)` to load without running it. Only a Rust trigger plugin can be such a trigger. `trigger`, `target` |
 | `UniBulkLoadUnsupportedError` | The storage backend cannot stage a bulk load (no backend a Python database opens). `reason` |
 

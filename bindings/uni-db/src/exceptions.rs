@@ -458,6 +458,15 @@ create_exception!(
 
 create_exception!(
     _uni_db,
+    UniBulkLoadFailedError,
+    UniError,
+    "An insert, append or flush of a bulk load failed after it had taken rows, so the load \
+     cannot be committed. Nothing of it was stored; start a new load. Carries \
+     `load_id: str` and `reason: str` (the first failure) attributes."
+);
+
+create_exception!(
+    _uni_db,
     UniBulkLoadBlockedByTriggerError,
     UniError,
     "A bulk load was refused because a synchronous before-trigger watches what it writes: \
@@ -759,6 +768,13 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        BulkLoadFailed { load_id, reason } => {
+            fork_err_with(UniBulkLoadFailedError::new_err(msg), |_py, val| {
+                val.setattr("load_id", load_id)?;
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
         BulkLoadBlockedByTrigger { trigger, target } => fork_err_with(
             UniBulkLoadBlockedByTriggerError::new_err(msg),
             |_py, val| {
@@ -1026,6 +1042,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Bulk load commit outcomes
         UniBulkCommitIncompleteError,
         UniBulkCommitOutcomeUnknownError,
+        UniBulkLoadFailedError,
         UniBulkLoadBlockedByTriggerError,
         UniBulkLoadUnsupportedError,
         UniForkWritesNotYetSupportedError,

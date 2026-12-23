@@ -1249,3 +1249,35 @@ class TestAtomicCommit:
         with pytest.raises(RuntimeError):
             session.commit()
         assert seen == []
+
+
+class TestRefusedAssignment:
+    """A refused assignment changes nothing, dirty tracking included."""
+
+    @pytest.mark.parametrize("bad", [("age", "not a number"), ("nope", 1)])
+    def test_a_refused_assignment_leaves_the_entity_committable(self, session, bad):
+        class RefusedAuthor(UniNode):
+            __label__ = "RefusedAuthor"
+            name: str
+            age: int = 0
+
+        session.register(RefusedAuthor)
+        session.sync_schema()
+        author = RefusedAuthor(name="ann", age=30)
+        session.add(author)
+        session.commit()
+
+        name, value = bad
+        with pytest.raises(ValueError):
+            setattr(author, name, value)
+        assert not author.is_dirty, "the refused assignment changed nothing"
+
+        author.name = "bea"
+        assert author._dirty == {"name"}
+        session.commit()
+        rows = session.db.session().query(
+            "MATCH (a:RefusedAuthor) RETURN a.name AS name, a.age AS age, keys(a) AS k"
+        )
+        (row,) = [r.to_dict() for r in rows]
+        assert (row["name"], row["age"]) == ("bea", 30)
+        assert "nope" not in row["k"]

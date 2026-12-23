@@ -71,6 +71,7 @@ pub mod session;
 pub mod sync;
 pub mod template;
 pub mod transaction;
+pub(crate) mod tx_gate;
 pub(crate) mod wal_recovery;
 pub use wal_recovery::RecoveryTriggerSkip;
 pub(crate) mod writer_lock;

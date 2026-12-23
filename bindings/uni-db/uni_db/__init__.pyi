@@ -3759,6 +3759,17 @@ class UniBulkCommitOutcomeUnknownError(UniError):
     load_id: str
     reason: str
 
+class UniBulkLoadFailedError(UniError):
+    """An insert, append or flush of a bulk load failed after it had taken rows.
+
+    The failing call raised the cause; every later call on the load except
+    ``abort()`` raises this. Nothing of the load was stored; start a new load.
+    ``reason`` is the first failure.
+    """
+
+    load_id: str
+    reason: str
+
 class UniBulkLoadBlockedByTriggerError(UniError):
     """A bulk load was refused because a synchronous before-trigger watches it.
 

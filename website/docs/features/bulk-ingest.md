@@ -99,6 +99,7 @@ The default is to rebuild every index before `commit()` returns. A stale index i
 - **Nothing is visible before `commit()`.** Rows are staged; `commit()` makes the whole load visible at once, and readers never see part of it. `abort()` discards everything staged.
 - **The load commits on its own.** Committing or rolling back the transaction the writer was built from neither adds to nor undoes the load.
 - **`commit()` says whether to retry.** `Ok(stats)` means the load is applied. `BulkCommitIncomplete` means it is committed and will be finished in the background or at the next open: do not retry. `BulkCommitOutcomeUnknown` means the commit point may or may not have been written: reopen and check `db.bulk_load_applied(load_id)` (the id is also `stats.load_id`) before retrying. Any other error leaves nothing behind, so retrying is safe.
+- **A load that failed part way cannot be committed.** Once a call fails after taking rows, every later call returns `BulkLoadFailed` with that failure and nothing is stored. A bulk writer call refused before that has no effect; for the appender, any failed `append` ends the load.
 - **Before-triggers block a load.** A synchronous before-trigger that watches what the load writes refuses it with `BulkLoadBlockedByTrigger`; `skip_before_triggers(true)` on the builder loads anyway without running them. After-phase triggers and CDC still receive the load's events.
 
 See [Data Ingestion](../guides/data-ingestion.md#what-commit-returning-means) for the full contract.

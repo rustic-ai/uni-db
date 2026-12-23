@@ -479,8 +479,10 @@ impl<'a> TxLocyBuilder<'a> {
             handle: None,
         };
         let config = self.setters.applied(&self.config, self.tx.query_timeout);
+        let run = engine.evaluate_with_config(&self.program, &config);
         self.tx
-            .with_plugin_scope(engine.evaluate_with_config(&self.program, &config))
+            .gate
+            .run_program(self.tx.with_plugin_scope(run))
             .await
     }
 
@@ -501,18 +503,20 @@ impl<'a> TxLocyBuilder<'a> {
             // A transaction's state cannot be held past the call.
             handle: None,
         };
-        let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
-            &engine.compile_only(&self.program)?,
-        );
         let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
         let config = self.setters.applied(&self.config, self.tx.query_timeout);
-        let result = self
+        let (explain, result) = self
             .tx
-            .with_plugin_scope(engine.evaluate_with_config_capturing(
-                &self.program,
-                &config,
-                Some(&capture),
-            ))
+            .gate
+            .run_program(self.tx.with_plugin_scope(async {
+                let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
+                    &engine.compile_only(&self.program)?,
+                );
+                let result = engine
+                    .evaluate_with_config_capturing(&self.program, &config, Some(&capture))
+                    .await?;
+                Ok((explain, result))
+            }))
             .await?;
         let profile = capture
             .lock()

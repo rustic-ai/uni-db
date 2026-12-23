@@ -172,14 +172,16 @@ pub(crate) async fn prefetch_remove_targets(
     collect_and_fetch_vertex_prefetch(&touched_vars, rows, pm, ctx).await
 }
 
-/// Read the stored `created_at` of the prefetched vertices in one batch, so
-/// the per-row updates that follow keep their stamps without a storage read
-/// each ([`Writer::carry_stored_created_at`]).
-async fn carry_created_at(
+/// Hand the writer what the per-row updates that follow would otherwise read
+/// from storage one by one: the `created_at` of the prefetched vertices, read
+/// here in one batch ([`Writer::carry_stored_created_at`]), and the CRDT state
+/// of the prefetched edges ([`Writer::carry_stored_edge_crdts`]).
+async fn carry_stored_state(
     prefetch: &Prefetch,
     writer: &Writer,
     tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
 ) -> DFResult<()> {
+    writer.carry_stored_edge_crdts(&prefetch.edge, tx_l0);
     if prefetch.vertex.is_empty() {
         return Ok(());
     }
@@ -1364,7 +1366,7 @@ async fn apply_mutations(
             let prefetch = prefetch_set_targets(items, rows, pm, ctx)
                 .await
                 .map_err(|e| df_err("SET prefetch failed", e))?;
-            carry_created_at(&prefetch, writer, tx_l0).await?;
+            carry_stored_state(&prefetch, writer, tx_l0).await?;
             // Rows run in order, and a row sees the writes of the rows before
             // it: `MATCH (n) UNWIND [1, 1, 2] AS x SET n.v = coalesce(n.v, 0)
             // + x` leaves 4, as running the SET once per row does. Each row
@@ -1397,7 +1399,7 @@ async fn apply_mutations(
             let prefetch = prefetch_remove_targets(items, rows, pm, ctx)
                 .await
                 .map_err(|e| df_err("REMOVE prefetch failed", e))?;
-            carry_created_at(&prefetch, writer, tx_l0).await?;
+            carry_stored_state(&prefetch, writer, tx_l0).await?;
             for row in rows.iter_mut() {
                 exec.execute_remove_items_locked(items, row, writer, pm, ctx, tx_l0, &prefetch)
                     .await

@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -22,6 +21,7 @@ use crate::api::impl_locy::{self, LocyRuleRegistry};
 use crate::api::impl_query::QueryOverrides;
 use crate::api::session::Session;
 use crate::api::triggers::{MutationEvents, TriggerRouter, tx_id_to_u64};
+use crate::api::tx_gate::TxGate;
 use crate::shutdown::ShutdownHandle;
 use uni_common::{Result, UniError};
 use uni_locy::{DerivedFactSet, LocyConfig};
@@ -126,28 +126,21 @@ pub struct Transaction {
     rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
     /// Session's metrics counters (for commit/rollback tracking)
     session_metrics: Arc<crate::api::session::SessionMetricsInner>,
-    completed: bool,
+    /// The state this transaction shares with the handles prepared in it:
+    /// whether it still takes statements, and its `FOR UPDATE` row locks.
+    ///
+    /// Every statement runs through [`TxGate::run`], so a failed one makes
+    /// the transaction rollback-only: further statements and `commit()` are
+    /// refused with [`UniError::TransactionRollbackOnly`], and only
+    /// `rollback()`/drop succeed, discarding the half-applied private L0.
+    pub(crate) gate: Arc<TxGate>,
     /// Whether the phased `on_abort` hooks already ran for this transaction.
     abort_fired: bool,
-    /// Rollback-only poison flag (bug #15 / statement atomicity).
-    ///
-    /// Set to `true` the first time any statement execution returns an `Err`.
-    /// Because statements run through `&self` entry points (`execute`, `query`,
-    /// `apply`, the builders) while `completed` is only flipped by the
-    /// `mut self` lifecycle methods, this needs interior mutability. An
-    /// `AtomicBool` (not a `Cell`) is required: a `&Transaction` is held across
-    /// `.await` points inside `Send` async fns, so the struct must stay `Sync` —
-    /// `Cell` is not `Sync`. Once set, every further statement and `commit()` is
-    /// rejected with [`UniError::TransactionRollbackOnly`]; only `rollback()`/drop
-    /// succeed, discarding the half-applied private L0.
-    rollback_only: AtomicBool,
     id: String,
     /// Session ID (for commit notifications and hooks).
     session_id: String,
     start_time: Instant,
     started_at_version: u64,
-    /// Optional deadline for the transaction.
-    deadline: Option<Instant>,
     /// The session's default query timeout (a session template's), applied
     /// to every statement here that sets none of its own.
     pub(crate) query_timeout: Option<Duration>,
@@ -163,16 +156,6 @@ pub struct Transaction {
     /// `Self::execute` and the authorization of the Locy programs this
     /// transaction runs.
     pub(crate) plugins: uni_query::PluginContext,
-    /// `FOR UPDATE` pessimistic lock guards, held from MATCH until the
-    /// transaction ends (dropped on commit/rollback → locks released).
-    ///
-    /// Always present; only populated when `UniConfig::ssi_enabled` is `true`.
-    for_update_guards: parking_lot::Mutex<Vec<tokio::sync::OwnedMutexGuard<()>>>,
-    /// Row keys this transaction already holds a `FOR UPDATE` lock on, so a
-    /// repeated match on the same key does not self-deadlock.
-    ///
-    /// Always present; only populated when `UniConfig::ssi_enabled` is `true`.
-    for_update_held: parking_lot::Mutex<std::collections::HashSet<Vec<u8>>>,
     /// Pinned L0 snapshot for snapshot-isolated reads (Component C1). Captured at
     /// begin (after `occ_read_seq`), threaded into reads via the executor.
     /// Released (`take`n) at the start of commit/rollback — **before** the
@@ -182,7 +165,7 @@ pub struct Transaction {
     ///
     /// Behind a `Mutex` for interior mutability: a `FOR UPDATE` acquisition on a
     /// still-fresh transaction RE-PINS this to lock-acquisition time so the
-    /// locked read sees the latest committed value (see `acquire_for_update_locks`).
+    /// locked read sees the latest committed value (see [`TxGate::lock_for_update`]).
     ///
     /// Always present; only set to `Some` when `UniConfig::ssi_enabled` is `true`.
     /// Shared so a `tx.prepare(...)` [`PreparedQuery`] can read the *live*
@@ -434,6 +417,15 @@ impl Transaction {
             .map(|d| Instant::now() + d);
         // Child token from session — cancelled when session.cancel() fires
         let cancellation_token = session.cancellation_token().child_token();
+        let gate = TxGate::new(
+            db.clone(),
+            id.clone(),
+            deadline,
+            cancellation_token.clone(),
+            tx_l0.clone(),
+            id_reservoir.clone(),
+            snapshot.clone(),
+        );
 
         let tx = Self {
             db,
@@ -443,20 +435,16 @@ impl Transaction {
             session_rule_registry: session.rule_registry().clone(),
             rule_registry: Arc::new(std::sync::RwLock::new(session_registry)),
             session_metrics: session.metrics_inner.clone(),
-            completed: false,
+            gate,
             abort_fired: false,
-            rollback_only: AtomicBool::new(false),
             id,
             session_id: session.id().to_string(),
             start_time: Instant::now(),
             started_at_version,
-            deadline,
             query_timeout: session.query_timeout,
             cancellation_token,
             hooks: session.hooks.values().cloned().collect(),
             plugins: session.plugin_context(),
-            for_update_guards: parking_lot::Mutex::new(Vec::new()),
-            for_update_held: parking_lot::Mutex::new(std::collections::HashSet::new()),
             snapshot,
             ephemeral,
         };
@@ -492,11 +480,11 @@ impl Transaction {
     /// Reads see the private L0 buffer (uncommitted writes).
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn query(&self, cypher: &str) -> Result<QueryResult> {
-        self.mark_on_err(self.query_inner(cypher).await)
+        self.gate.run(self.query_inner(cypher)).await
     }
 
-    /// Inner body of [`Self::query`]; [`Self::query`] wraps its result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::query`]; [`Self::query`] runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn query_inner(&self, cypher: &str) -> Result<QueryResult> {
         self.check_completed()?;
         // Authorization: `query_inner` is the execution choke point for BOTH
@@ -512,20 +500,7 @@ impl Transaction {
         if !self.db.plugin_registry.authz_policies().is_empty() {
             self.authorize(cypher, self.authz_verb(cypher))?;
         }
-        if self.db.config.ssi_enabled {
-            self.acquire_for_update_locks(cypher, &HashMap::new())
-                .await?;
-        } else if cypher.to_ascii_lowercase().contains("for update") {
-            // FOR UPDATE is a no-op when SSI is disabled — surface it loudly so a
-            // runtime misconfiguration does not silently drop pessimistic locking
-            // (a far easier mistake than a compile-time opt-out). Structured field
-            // for filtering; message template per M-LOG-STRUCTURED.
-            tracing::warn!(
-                ssi_enabled = false,
-                "FOR UPDATE ignored: ssi_enabled is false, so no row locks are acquired and \
-                 concurrent writers are not serialized — enable SSI or guard the RMW externally"
-            );
-        }
+        self.gate.lock_for_update(cypher, &HashMap::new()).await?;
         let fut = self.db.execute_internal_with_tx_l0(
             cypher,
             HashMap::new(),
@@ -553,98 +528,6 @@ impl Transaction {
         self.plugins.scope(fut).await
     }
 
-    /// Acquires `FOR UPDATE` pessimistic row locks for the matched keyed nodes,
-    /// holding them until the transaction ends. Only single keyed-node matches
-    /// are locked (the RMW use case); other `FOR UPDATE` patterns log a warning.
-    ///
-    /// # Errors
-    /// Returns [`UniError::LockTimeout`] (retriable) if a lock cannot be acquired
-    /// within the bound — a likely deadlock or long-held lock. `transact_with_retry`
-    /// will re-run the closure, which re-acquires from scratch and can win the lock
-    /// once the holder releases.
-    ///
-    /// Only ever called when `UniConfig::ssi_enabled` is `true` (see `query`).
-    async fn acquire_for_update_locks(
-        &self,
-        cypher: &str,
-        params: &HashMap<String, uni_common::Value>,
-    ) -> Result<()> {
-        // Cheap gate: only parse-for-locks when the hint is present. The full
-        // query parse/plan still happens downstream in execute_internal.
-        if !cypher.to_ascii_lowercase().contains("for update") {
-            return Ok(());
-        }
-        let Ok(ast) = uni_cypher::parse(cypher) else {
-            // Let execute_internal surface the parse error uniformly.
-            return Ok(());
-        };
-        let collected = crate::api::for_update::collect_for_update_keys(&ast, params);
-        if collected.unsupported {
-            tracing::warn!(
-                "FOR UPDATE applied to an unsupported pattern (only single keyed nodes are \
-                 locked); that lock hint is ignored"
-            );
-        }
-        let writer = self.db.writer.as_ref().ok_or(UniError::ReadOnly {
-            operation: "for_update".to_string(),
-        })?;
-        let mut keys = collected.keys;
-        keys.sort();
-        keys.dedup();
-        let mut acquired_any = false;
-        for key in keys {
-            if self.for_update_held.lock().contains(&key) {
-                continue;
-            }
-            let handle = writer.row_lock_handle(&key);
-            // Bounded wait so a deadlock surfaces as a retriable LockTimeout
-            // rather than hanging the transaction. (A plain Timeout would not be
-            // retriable; a contended row lock genuinely clears when the holder
-            // commits/rolls back, so the retry helper should re-attempt it.)
-            let guard =
-                tokio::time::timeout(std::time::Duration::from_secs(10), handle.lock_owned())
-                    .await
-                    .map_err(|_| UniError::LockTimeout { timeout_ms: 10_000 })?;
-            self.for_update_held.lock().insert(key);
-            self.for_update_guards.lock().push(guard);
-            acquired_any = true;
-        }
-
-        // Read-latest under the lock. If this acquisition actually took a lock and
-        // the transaction is still FRESH (no reads, no writes yet), re-pin the
-        // snapshot and re-stamp the OCC read sequence to NOW. The locked read then
-        // sees the latest committed value, so a `FOR UPDATE` read-modify-write
-        // commits WITHOUT a retry: the lock keeps the row stable, while a
-        // non-FOR-UPDATE writer that commits the row after this new baseline is
-        // still caught by OCC (correct). Fresh-only because a single per-tx
-        // `occ_read_seq` cannot keep earlier reads at their begin basis — a tx that
-        // read before `FOR UPDATE` keeps today's mutex+retry behaviour.
-        if acquired_any && !self.is_dirty() {
-            let read_set_empty = self
-                .tx_l0
-                .read()
-                .occ_read_set
-                .as_ref()
-                .is_none_or(|rs| rs.lock().is_empty());
-            if read_set_empty {
-                // Order mirrors transaction begin: advance `occ_read_seq` first,
-                // then pin, so the snapshot always reflects state >= read_seq (a
-                // racing commit causes at most a spurious retry, never a missed
-                // conflict / lost update). The C2 L1 pin is rebuilt at the new
-                // baseline alongside the L0 pin.
-                self.tx_l0.write().occ_read_seq = writer.current_commit_sequence();
-                let mut snap = writer.l0_manager.pin_snapshot();
-                snap.pinned_storage =
-                    Some(Arc::new(self.db.storage.pinned_at_version_excluding(
-                        snap.started_at_version,
-                        &snap.unpublished_bulk,
-                    )));
-                *self.snapshot.lock() = Some(snap);
-            }
-        }
-        Ok(())
-    }
-
     /// Execute a Cypher query with parameters.
     pub fn query_with(&self, cypher: &str) -> TxQueryBuilder<'_> {
         TxQueryBuilder {
@@ -663,11 +546,11 @@ impl Transaction {
     /// Mutation count is read from the private L0 (not the global writer).
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn execute(&self, cypher: &str) -> Result<ExecuteResult> {
-        self.mark_on_err(self.execute_inner(cypher).await)
+        self.gate.run(self.execute_inner(cypher)).await
     }
 
-    /// Inner body of [`Self::execute`]; [`Self::execute`] wraps its result in
-    /// `mark_on_err` so any failure (authorization or statement execution)
+    /// Inner body of [`Self::execute`]; [`Self::execute`] runs it
+    /// through the gate so any failure (authorization or statement execution)
     /// poisons the transaction (bug #15).
     ///
     /// Authorization happens once, in [`Self::query_inner`]. This body used to
@@ -732,6 +615,16 @@ impl Transaction {
         statement_verb(cypher, &|name| self.registered_procedure_mode(name))
     }
 
+    /// Whether `cypher` neither writes nor calls a procedure that may.
+    fn only_reads(&self, cypher: &str) -> bool {
+        uni_cypher::parse(cypher).is_ok_and(|ast| {
+            uni_query::validate_read_only_with(&ast, &|name| {
+                crate::api::plugins::procedure_is_write(&self.plugins, name)
+            })
+            .is_ok()
+        })
+    }
+
     /// Per-statement guards shared by the typed `execute`/`query` entry points
     /// and their parameterized builders: authorization and `FOR UPDATE` lock
     /// acquisition **with the statement's actual parameters**.
@@ -747,16 +640,7 @@ impl Transaction {
     /// `FOR UPDATE` lock cannot be acquired.
     async fn run_exec_guards(&self, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
         self.authorize(cypher, self.authz_verb(cypher))?;
-        if self.db.config.ssi_enabled {
-            self.acquire_for_update_locks(cypher, params).await?;
-        } else if cypher.to_ascii_lowercase().contains("for update") {
-            tracing::warn!(
-                ssi_enabled = false,
-                "FOR UPDATE ignored: ssi_enabled is false, so no row locks are acquired and \
-                 concurrent writers are not serialized — enable SSI or guard the RMW externally"
-            );
-        }
-        Ok(())
+        self.gate.lock_for_update(cypher, params).await
     }
 
     /// Execute a mutation with parameters using a builder.
@@ -824,7 +708,7 @@ impl Transaction {
         // nothing to `tx_l0`. It must NOT poison the transaction (it is not a
         // half-applied statement): the tx stays usable so a caller can re-apply
         // with a wider gap. Only the replay loop below — which can leave
-        // half-applied rows — is wrapped in `mark_on_err` (bug #15).
+        // half-applied rows — runs through the gate (bug #15).
         if !allow_stale {
             let max = max_gap.unwrap_or(0);
             if version_gap > max {
@@ -850,23 +734,22 @@ impl Transaction {
 
         // From here on a failure can leave a partially-replayed `DerivedFactSet`
         // in `tx_l0`, so poison the transaction on any error (bug #15).
-        self.mark_on_err(
-            Self::replay_facts(
+        self.gate
+            .run(Self::replay_facts(
                 &self.db,
                 &self.tx_l0,
                 derived,
                 version_gap,
                 self.statement_overrides(None, None).apply(&self.db.config),
                 self.cancel_scope(None),
-            )
-            .await,
-        )
+            ))
+            .await
     }
 
     /// Replays a `DerivedFactSet`'s mutation queries into `tx_l0`.
     ///
     /// Factored out of [`Self::apply_internal`] so the caller can wrap exactly
-    /// this — the only part that can leave half-applied rows — in `mark_on_err`,
+    /// this — the only part that can leave half-applied rows — in the gate,
     /// while the pre-flight staleness guard remains a clean (non-poisoning)
     /// early return.
     async fn replay_facts(
@@ -990,8 +873,10 @@ impl Transaction {
         // write throttle's hard band otherwise stalls a batch indefinitely.
         // One batch is one statement for the write throttle: it pays once.
         let _scope = uni_store::runtime::l0::StatementScope::begin_batch(self.tx_l0.clone());
-        let result = self
-            .bounded_write(async {
+        // A partially-applied batch leaves rows in `tx_l0`; the gate then refuses
+        // the commit (bug #15).
+        self.gate
+            .run(self.bounded_write(async {
                 writer
                     .insert_vertices_batch(
                         vids.clone(),
@@ -1001,11 +886,8 @@ impl Transaction {
                     )
                     .await
                     .map_err(writer_error)
-            })
-            .await;
-        // A partially-applied batch leaves rows in `tx_l0`; poison the tx so it
-        // cannot commit (bug #15).
-        self.mark_on_err(result)?;
+            }))
+            .await?;
         Ok(vids)
     }
 
@@ -1025,16 +907,15 @@ impl Transaction {
             operation: "update_vertex_properties".to_string(),
         })?;
         let writer: &uni_store::Writer = writer_lock.as_ref();
-        let result = self
-            .bounded_write(async {
+        self.gate
+            .run(self.bounded_write(async {
                 writer
                     .update_vertex_with_labels(vid, props, &[label.to_string()], Some(&self.tx_l0))
                     .await
                     .map(|_| ())
                     .map_err(writer_error)
-            })
-            .await;
-        self.mark_on_err(result)
+            }))
+            .await
     }
 
     /// Soft-delete an existing vertex by VID within this transaction.
@@ -1052,15 +933,14 @@ impl Transaction {
             operation: "delete_vertex_by_vid".to_string(),
         })?;
         let writer: &uni_store::Writer = writer_lock.as_ref();
-        let result = self
-            .bounded_write(async {
+        self.gate
+            .run(self.bounded_write(async {
                 writer
                     .delete_vertex(vid, Some(vec![label.to_string()]), Some(&self.tx_l0))
                     .await
                     .map_err(writer_error)
-            })
-            .await;
-        self.mark_on_err(result)
+            }))
+            .await
     }
 
     /// Bulk insert edges for a given edge type within this transaction.
@@ -1124,8 +1004,10 @@ impl Transaction {
         // the statement timeout (see `bulk_insert_vertices_labeled`). One
         // batch is one statement for the write throttle: it pays once.
         let _scope = uni_store::runtime::l0::StatementScope::begin_batch(self.tx_l0.clone());
-        let result: Result<()> = self
-            .bounded_write(async {
+        // A partially-applied batch leaves rows in `tx_l0`; the gate then refuses
+        // the commit (bug #15).
+        self.gate
+            .run(self.bounded_write(async {
                 for ((src_vid, dst_vid, props), eid) in edges.into_iter().zip(eids) {
                     writer
                         .insert_edge(
@@ -1141,11 +1023,8 @@ impl Transaction {
                         .map_err(writer_error)?;
                 }
                 Ok(())
-            })
-            .await;
-        // A partially-applied batch leaves rows in `tx_l0`; poison the tx so it
-        // cannot commit (bug #15).
-        self.mark_on_err(result)
+            }))
+            .await
     }
 
     // ── Bulk Writer / Appender ────────────────────────────────────────
@@ -1191,7 +1070,9 @@ impl Transaction {
 
     /// Evaluate a Locy program within the transaction.
     ///
-    /// DERIVE commands auto-apply to the transaction's write buffer.
+    /// DERIVE commands auto-apply to the transaction's write buffer. A program
+    /// that fails after it wrote makes the transaction rollback-only; one that
+    /// fails before leaves it as it was.
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn locy(&self, program: &str) -> Result<LocyResult> {
         self.check_completed()?;
@@ -1217,7 +1098,8 @@ impl Transaction {
             timeout: self.query_timeout,
             ..LocyConfig::default()
         };
-        self.with_plugin_scope(engine.evaluate_with_config(program, &config))
+        self.gate
+            .run_program(self.with_plugin_scope(engine.evaluate_with_config(program, &config)))
             .await
     }
 
@@ -1232,18 +1114,15 @@ impl Transaction {
     ///
     /// The query is parsed and planned once; subsequent executions skip those
     /// phases. If the schema changes, the prepared query auto-replans.
+    ///
+    /// Each execution is a statement of this transaction, as
+    /// [`Self::query_with`] runs one: it takes the row locks a `FOR UPDATE`
+    /// asks for, and a failed one makes the transaction rollback-only. The
+    /// handle may outlive the transaction, but then every execution fails with
+    /// [`UniError::TransactionAlreadyCompleted`].
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
         self.check_completed()?;
-        // Bind the prepared query to this transaction's private L0, id
-        // reservoir, and (live) read snapshot, so its reads see the tx's
-        // uncommitted writes and its writes land in `tx_l0` — undone by
-        // `rollback()` rather than leaking into main L0.
-        let binding = crate::api::prepared::PreparedTxBinding {
-            tx_l0: self.tx_l0.clone(),
-            id_reservoir: self.id_reservoir.clone(),
-            snapshot: self.snapshot.clone(),
-        };
         let guards = crate::api::prepared::PreparedGuards::for_transaction(
             self.plugins.clone(),
             self.hooks.clone(),
@@ -1253,7 +1132,10 @@ impl Transaction {
         crate::api::prepared::PreparedQuery::new_tx_bound(
             self.db.clone(),
             cypher,
-            binding,
+            // Every execution passes this transaction's gate: it reads and
+            // writes through the private L0 while the transaction is open, and
+            // is refused once it ended.
+            self.gate.clone(),
             guards,
             self.cancel_scope(None),
             self.query_timeout,
@@ -1266,20 +1148,17 @@ impl Transaction {
     /// Each execution runs as [`Self::locy`] does: it reads the
     /// transaction's uncommitted writes and pinned snapshot, its DERIVE and
     /// Cypher writes land in the transaction (kept on commit, discarded on
-    /// rollback), and it runs under the transaction's cancellation scope.
+    /// rollback), and it runs under the transaction's cancellation scope. A
+    /// failed execution that had written makes the transaction rollback-only, and one after the
+    /// transaction ended fails with [`UniError::TransactionAlreadyCompleted`].
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn prepare_locy(&self, program: &str) -> Result<crate::api::prepared::PreparedLocy> {
         self.check_completed()?;
-        let binding = crate::api::prepared::PreparedTxBinding {
-            tx_l0: self.tx_l0.clone(),
-            id_reservoir: self.id_reservoir.clone(),
-            snapshot: self.snapshot.clone(),
-        };
         crate::api::prepared::PreparedLocy::new_tx_bound(
             self.db.clone(),
             self.rule_registry.clone(),
             program,
-            binding,
+            self.gate.clone(),
             self.cancel_scope(None),
             self.plugins.clone(),
             self.query_timeout,
@@ -1301,9 +1180,15 @@ impl Transaction {
     ///
     /// Persists all changes made during the transaction. Returns a
     /// [`CommitResult`] with commit metadata.
+    ///
+    /// A statement prepared in this transaction that is still running on
+    /// another task is waited for, up to `UniConfig::commit_timeout`; one
+    /// started after this call is refused.
     #[instrument(skip(self), fields(transaction_id = %self.id, duration_ms), level = "info")]
     pub async fn commit(mut self) -> Result<CommitResult> {
-        self.check_completed()?;
+        self.gate
+            .begin_commit(self.db.config.commit_timeout)
+            .await?;
         let result = self.commit_inner().await;
         if let Err(e) = &result {
             self.fire_abort(&format!("commit failed: {e}"));
@@ -1555,7 +1440,7 @@ impl Transaction {
         }
         self.db.cached_wal_lsn.store(wal_lsn, Ordering::Relaxed);
 
-        self.completed = true;
+        self.gate.end();
 
         // Test seam: the commit is visible and the transaction completed, and
         // the commit future ends here without announcing -- as a caller that
@@ -1878,10 +1763,9 @@ impl Transaction {
     /// is infallible and synchronous. If the transaction is already completed,
     /// this is a silent no-op (idempotent).
     pub fn rollback(mut self) {
-        if self.completed {
+        if !self.gate.end() {
             return;
         }
-        self.completed = true;
         self.fire_abort("rollback");
 
         // Component C1: release the snapshot pin promptly (symmetric with commit).
@@ -1962,7 +1846,7 @@ impl Transaction {
     ///
     /// Shared by the `ExecuteBuilder::run` and `TxQueryBuilder::execute`
     /// terminals, which differ only in which builder holds the inputs. The
-    /// caller is responsible for the `mark_on_err` poisoning wrap.
+    /// caller runs it through the gate.
     pub(crate) async fn run_tx_mutation(
         &self,
         cypher: &str,
@@ -2017,54 +1901,16 @@ impl Transaction {
         ExecuteResult::with_details(affected_rows, &diff, result.metrics().clone())
     }
 
-    /// Marks the transaction rollback-only.
-    ///
-    /// Idempotent: once poisoned by a failed statement, the transaction stays
-    /// rollback-only for the rest of its life.
-    fn set_rollback_only(&self) {
-        self.rollback_only.store(true, Ordering::SeqCst);
-    }
-
-    /// Poisons the transaction (rollback-only) whenever a statement returns
-    /// `Err`, then passes the result through unchanged.
-    ///
-    /// Applied at every `&self` statement-execution return seam (`execute`,
-    /// `query`, `apply`, and the parameterized builders) so that ANY statement
-    /// error — constraint violation, parse error, mid-`UNWIND` failure with rows
-    /// already in `tx_l0` — leaves the transaction non-committable (bug #15).
-    fn mark_on_err<T>(&self, r: Result<T>) -> Result<T> {
-        if r.is_err() {
-            self.set_rollback_only();
-        }
-        r
-    }
-
+    /// Refuse a statement this transaction can no longer take; see
+    /// [`TxGate::check`].
     fn check_completed(&self) -> Result<()> {
-        if self.completed {
-            return Err(UniError::TransactionAlreadyCompleted);
-        }
-        // A statement that previously failed poisoned the transaction: reject
-        // all further statements AND commit() so half-applied rows in `tx_l0`
-        // can never be persisted. `rollback()` does not route through here, so
-        // it still succeeds and discards the private L0 (rollback-only semantics).
-        if self.rollback_only.load(Ordering::SeqCst) {
-            return Err(UniError::TransactionRollbackOnly);
-        }
-        if let Some(deadline) = self.deadline
-            && Instant::now() > deadline
-        {
-            return Err(UniError::TransactionExpired {
-                tx_id: self.id.clone(),
-                hint: "Transaction exceeded its timeout. All operations are rejected. The transaction will auto-rollback on drop.",
-            });
-        }
-        Ok(())
+        self.gate.check()
     }
 }
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if !self.completed {
+        if self.gate.end() {
             self.fire_abort("dropped without commit");
             if self.is_dirty() {
                 warn!(
@@ -2076,21 +1922,9 @@ impl Drop for Transaction {
             // Release write guard
             self.session_write_guard.store(false, Ordering::SeqCst);
         }
-        // Release any FOR UPDATE pessimistic locks and prune the now-unreferenced
-        // lock-map entries (otherwise the map grows once per distinct locked key
-        // for the life of the database). Order matters: drop the guards FIRST so
-        // the `Arc` strong count reflects only the map before we prune.
-        // (When SSI is disabled the guard vec and held set are always empty, so
-        // this is a cheap no-op.)
-        {
-            self.for_update_guards.lock().clear();
-            let keys: Vec<Vec<u8>> = self.for_update_held.lock().drain().collect();
-            if !keys.is_empty()
-                && let Some(writer) = self.db.writer.as_ref()
-            {
-                writer.release_for_update_locks(&keys);
-            }
-        }
+        // Ended above (or by commit/rollback), so no statement adds a lock after
+        // this releases them.
+        self.gate.release_row_locks();
         // Phase 2 Day 11: pair with the increment in `new_with_options`.
         // Always runs, regardless of commit/rollback/silent-drop.
         self.db.inflight_tx_count.fetch_sub(1, Ordering::SeqCst);
@@ -2160,11 +1994,11 @@ impl<'a> ExecuteBuilder<'a> {
     /// Execute the mutation and return affected row count with detailed stats.
     pub async fn run(self) -> Result<ExecuteResult> {
         let tx = self.tx;
-        tx.mark_on_err(self.run_inner().await)
+        tx.gate.run(self.run_inner()).await
     }
 
-    /// Inner body of [`Self::run`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::run`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn run_inner(self) -> Result<ExecuteResult> {
         let overrides = self.overrides();
         self.tx
@@ -2189,11 +2023,11 @@ impl<'a> ExecuteBuilder<'a> {
     /// applicable.
     pub async fn profile(self) -> Result<(ExecuteResult, ProfileOutput)> {
         let tx = self.tx;
-        tx.mark_on_err(self.profile_inner().await)
+        tx.gate.run(self.profile_inner()).await
     }
 
-    /// Inner body of [`Self::profile`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::profile`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn profile_inner(self) -> Result<(ExecuteResult, ProfileOutput)> {
         self.tx.check_completed()?;
         self.tx.run_exec_guards(&self.cypher, &self.params).await?;
@@ -2261,11 +2095,11 @@ impl<'a> TxQueryBuilder<'a> {
     /// Execute the mutation and return affected row count with detailed stats.
     pub async fn execute(self) -> Result<ExecuteResult> {
         let tx = self.tx;
-        tx.mark_on_err(self.execute_inner().await)
+        tx.gate.run(self.execute_inner()).await
     }
 
-    /// Inner body of [`Self::execute`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::execute`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn execute_inner(self) -> Result<ExecuteResult> {
         let overrides = self.overrides();
         self.tx
@@ -2285,7 +2119,7 @@ impl<'a> TxQueryBuilder<'a> {
     /// Execute as a query and return rows.
     pub async fn fetch_all(self) -> Result<QueryResult> {
         let tx = self.tx;
-        tx.mark_on_err(self.fetch_all_inner().await)
+        tx.gate.run(self.fetch_all_inner()).await
     }
 
     /// Run the query with profiling, returning the rows together with
@@ -2300,11 +2134,11 @@ impl<'a> TxQueryBuilder<'a> {
     /// builder, and the transaction's own cancellation scope.
     pub async fn profile(self) -> Result<(QueryResult, ProfileOutput)> {
         let tx = self.tx;
-        tx.mark_on_err(self.profile_inner().await)
+        tx.gate.run(self.profile_inner()).await
     }
 
-    /// Inner body of [`Self::profile`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::profile`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn profile_inner(self) -> Result<(QueryResult, ProfileOutput)> {
         self.tx.check_completed()?;
         self.tx.run_exec_guards(&self.cypher, &self.params).await?;
@@ -2321,8 +2155,8 @@ impl<'a> TxQueryBuilder<'a> {
         self.tx.with_plugin_scope(fut).await
     }
 
-    /// Inner body of [`Self::fetch_all`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::fetch_all`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn fetch_all_inner(self) -> Result<QueryResult> {
         self.tx.check_completed()?;
         self.tx.run_exec_guards(&self.cypher, &self.params).await?;
@@ -2349,11 +2183,11 @@ impl<'a> TxQueryBuilder<'a> {
     /// Execute the query and return a cursor for streaming results.
     pub async fn cursor(self) -> Result<QueryCursor> {
         let tx = self.tx;
-        tx.mark_on_err(self.cursor_inner().await)
+        tx.gate.run(self.cursor_inner()).await
     }
 
-    /// Inner body of [`Self::cursor`]; the public method wraps the result in
-    /// `mark_on_err` so any failure poisons the transaction (bug #15).
+    /// Inner body of [`Self::cursor`]; the public method runs it
+    /// through the gate so any failure poisons the transaction (bug #15).
     async fn cursor_inner(self) -> Result<QueryCursor> {
         self.tx.check_completed()?;
         self.tx.run_exec_guards(&self.cypher, &self.params).await?;
@@ -2379,7 +2213,15 @@ impl<'a> TxQueryBuilder<'a> {
             config,
             self.tx.cancel_scope(self.cancellation_token),
         );
-        self.tx.with_plugin_scope(fut).await
+        let cursor = self.tx.with_plugin_scope(fut).await?;
+        // A cursor runs as it is drained, past this call and possibly past the
+        // transaction. A read then still answers from its snapshot; a write
+        // must not land in a buffer nothing commits any more.
+        Ok(if self.tx.only_reads(&self.cypher) {
+            cursor
+        } else {
+            self.tx.gate.gate_cursor(cursor)
+        })
     }
 }
 

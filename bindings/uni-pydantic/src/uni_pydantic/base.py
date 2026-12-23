@@ -685,10 +685,11 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
         return self._scores
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # Track dirty fields (but not private attributes)
-        if not name.startswith("_") and hasattr(self, "_dirty"):
-            self._dirty.add(name)
+        # Validate first: a refused assignment changed nothing, and an unknown
+        # name marked dirty made every later commit fail reading it back.
         super().__setattr__(name, value)
+        if name in type(self).model_fields and hasattr(self, "_dirty"):
+            self._dirty.add(name)
 
     def _mark_clean(self) -> None:
         """Mark all fields as clean (called after commit)."""

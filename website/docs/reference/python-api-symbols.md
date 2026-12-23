@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**219 classes, 6 module functions.**
+**220 classes, 6 module functions.**
 
 ---
 
@@ -2540,6 +2540,19 @@ A bulk load was refused because a synchronous before-trigger watches it.
 |---|---|
 | `trigger` | `str` |
 | `target` | `str` |
+
+---
+
+## `UniBulkLoadFailedError` — extends `UniError`
+
+An insert, append or flush of a bulk load failed after it had taken rows.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `load_id` | `str` |
+| `reason` | `str` |
 
 ---
 

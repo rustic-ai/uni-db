@@ -436,7 +436,7 @@ impl BulkWriter {
 }
 ```
 
-**Gotcha:** `insert_vertices` applies defaults, the declared form (float list -> `Vector`, CRDT validated) and **auto-embedding** as a Cypher `CREATE` does; with an `embedding` index config and no Xervo runtime it errors (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(false)`. A failed call stages nothing.
+**Gotcha:** `insert_vertices` applies defaults, the declared form (float list -> `Vector`, CRDT validated) and **auto-embedding** as a Cypher `CREATE` does; with an `embedding` index config and no Xervo runtime it errors (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(false)`. A call refused before it takes its rows has no effect; one that fails while storing them ends the load (`UniError::BulkLoadFailed` from every later call, `commit()` included), as any failed `append` does.
 
 **Gotcha:** BulkWriter rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. `load_id()` names the load; after a crash or an ambiguous commit, `db.bulk_load_applied(id)` says whether it was applied.
 

@@ -14,6 +14,7 @@ use crate::api::UniInner;
 use crate::api::hooks::{QueryType, SessionHook};
 use crate::api::impl_locy::{LocyRuleRegistry, map_compile_error, merge_registered_rules};
 use crate::api::locy_result::LocyResult;
+use crate::api::tx_gate::{Statement, TxGate};
 use uni_common::{Result, UniError, Value};
 use uni_locy::LocyConfig;
 use uni_query::QueryResult;
@@ -104,18 +105,6 @@ struct PreparedQueryInner {
     schema_version: u32,
 }
 
-/// Transaction context binding a [`PreparedQuery`] to a live transaction.
-///
-/// Carries the transaction's private L0 buffer, id reservoir, and the
-/// (lazily-pinned, hence shared) read snapshot, so a `tx.prepare(...)` query's
-/// reads see the transaction's uncommitted writes and its writes land in
-/// `tx_l0` — undone by `rollback()` instead of leaking into main L0.
-pub(crate) struct PreparedTxBinding {
-    pub(crate) tx_l0: Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-    pub(crate) id_reservoir: Arc<uni_store::runtime::TxIdReservoir>,
-    pub(crate) snapshot: Arc<parking_lot::Mutex<Option<uni_store::runtime::SnapshotView>>>,
-}
-
 /// A prepared Cypher query with a cached logical plan.
 ///
 /// Created via [`Session::prepare()`](crate::api::session::Session::prepare)
@@ -123,14 +112,18 @@ pub(crate) struct PreparedTxBinding {
 /// (bound to the transaction). The plan is cached and reused across executions;
 /// if the database schema changes, the plan is automatically regenerated.
 ///
+/// A transaction-bound query is a statement of its transaction: once the
+/// transaction ended, expired or became rollback-only, `execute` is refused as
+/// a live statement is, and a failed `execute` makes it rollback-only.
+///
 /// All methods take `&self`, so a `PreparedQuery` can be shared across
 /// threads via `Arc<PreparedQuery>`.
 pub struct PreparedQuery {
     db: Arc<UniInner>,
     query_text: String,
     /// `Some` for a transaction-bound query (writes allowed, routed to the
-    /// tx's L0); `None` for a session-prepared query (validated read-only).
-    tx: Option<PreparedTxBinding>,
+    /// tx's L0 through the gate every statement passes); `None` for a session-prepared query (validated read-only).
+    tx: Option<Arc<TxGate>>,
     /// The scope this statement executes under, captured from the session or
     /// transaction that prepared it. Without it a prepared query would be the
     /// one execution path `cancel()` could not reach.
@@ -199,7 +192,7 @@ impl PreparedQuery {
     pub(crate) async fn new_tx_bound(
         db: Arc<UniInner>,
         cypher: &str,
-        binding: PreparedTxBinding,
+        gate: Arc<TxGate>,
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
         query_timeout: Option<std::time::Duration>,
@@ -211,7 +204,7 @@ impl PreparedQuery {
             db,
             cypher,
             parsed,
-            Some(binding),
+            Some(gate),
             guards,
             (cancel, query_timeout),
             false,
@@ -223,7 +216,7 @@ impl PreparedQuery {
         db: Arc<UniInner>,
         cypher: &str,
         (ast, parameters): (uni_query::CypherQuery, Vec<String>),
-        tx: Option<PreparedTxBinding>,
+        tx: Option<Arc<TxGate>>,
         guards: PreparedGuards,
         (cancel, query_timeout): (
             crate::api::impl_query::CancelScope,
@@ -276,34 +269,59 @@ impl PreparedQuery {
     /// see uncommitted writes and its writes land in the tx's L0; a session
     /// query runs the cached read-only plan against the committed store.
     async fn execute_with_params(&self, params: HashMap<String, Value>) -> Result<QueryResult> {
+        match &self.tx {
+            Some(gate) => {
+                let statement = gate.enter()?;
+                let result = self.execute_as(Some(&statement), params).await;
+                statement.finish(result)
+            }
+            None => self.execute_as(None, params).await,
+        }
+    }
+
+    /// Execute as `statement` of the transaction this query is bound to, or on
+    /// its own.
+    async fn execute_as(
+        &self,
+        statement: Option<&Statement>,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         // Re-run authorization + before-query hooks on every execution, matching
         // the live `Session::query` / `Transaction::execute` paths — a cached
         // prepared handle must not bypass an `AuthzPolicy` or hook (review #5b).
         self.guards.run(&self.db, &self.query_text, &params)?;
         crate::api::impl_query::check_parameters(&self.parameters, &params)?;
+        if let Some(statement) = statement {
+            statement
+                .gate()
+                .lock_for_update(&self.query_text, &params)
+                .await?;
+        }
         // Execute under the preparing caller's plugin context, as the live
         // paths do.
         self.guards
             .plugins
-            .scope(self.execute_unguarded(params))
+            .scope(self.execute_unguarded(statement, params))
             .await
     }
 
     /// Execute after the guards have passed: through the transaction's L0 when
     /// bound to one, else the cached read-only plan.
-    async fn execute_unguarded(&self, params: HashMap<String, Value>) -> Result<QueryResult> {
-        if let Some(tx) = &self.tx {
-            // Read the live snapshot, dropping the (non-Send) guard before the
-            // await so the returned future stays `Send`.
-            let snapshot = tx.snapshot.lock().clone();
+    async fn execute_unguarded(
+        &self,
+        statement: Option<&Statement>,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
+        if let Some(statement) = statement {
+            let tx = statement.view();
             return self
                 .db
                 .execute_internal_with_tx_l0(
                     &self.query_text,
                     params,
-                    tx.tx_l0.clone(),
-                    Some(tx.id_reservoir.clone()),
-                    snapshot,
+                    tx.l0,
+                    Some(tx.id_reservoir),
+                    tx.snapshot,
                     self.cancel.for_execution(),
                     crate::api::impl_query::QueryOverrides::new(self.query_timeout, None),
                 )
@@ -433,6 +451,9 @@ struct PreparedLocyInner {
 /// transaction-prepared program runs as `tx.locy` does: it reads the
 /// transaction's uncommitted writes and pinned snapshot, its writes land in
 /// the transaction, and it runs under the transaction's cancellation scope.
+/// It obeys the transaction's state as a transaction-bound [`PreparedQuery`]
+/// does, except that a failed execution makes the transaction rollback-only
+/// only if it had written.
 ///
 /// All methods take `&self`, so a `PreparedLocy` can be shared across
 /// threads via `Arc<PreparedLocy>`.
@@ -440,9 +461,9 @@ pub struct PreparedLocy {
     db: Arc<UniInner>,
     rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
     program_text: String,
-    /// `Some` for a transaction-prepared program: the transaction's private
-    /// L0 and live snapshot slot.
-    tx: Option<PreparedTxBinding>,
+    /// `Some` for a transaction-prepared program: the gate every execution
+    /// passes, and reads and writes the transaction through.
+    tx: Option<Arc<TxGate>>,
     /// The scope every execution runs under: the transaction's for a
     /// transaction-prepared program.
     cancel: crate::api::impl_query::CancelScope,
@@ -478,12 +499,12 @@ impl PreparedLocy {
     }
 
     /// Create a Locy program prepared in a transaction: every execution
-    /// reads and writes through `binding` and runs under `cancel`.
+    /// reads and writes through `gate` and runs under `cancel`.
     pub(crate) fn new_tx_bound(
         db: Arc<UniInner>,
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
-        binding: PreparedTxBinding,
+        gate: Arc<TxGate>,
         cancel: crate::api::impl_query::CancelScope,
         plugins: uni_query::PluginContext,
         query_timeout: Option<std::time::Duration>,
@@ -492,7 +513,7 @@ impl PreparedLocy {
             db,
             rule_registry,
             program,
-            Some(binding),
+            Some(gate),
             cancel,
             (plugins, query_timeout),
         )
@@ -502,7 +523,7 @@ impl PreparedLocy {
         db: Arc<UniInner>,
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
-        tx: Option<PreparedTxBinding>,
+        tx: Option<Arc<TxGate>>,
         cancel: crate::api::impl_query::CancelScope,
         (plugins, query_timeout): (uni_query::PluginContext, Option<std::time::Duration>),
     ) -> Result<Self> {
@@ -552,6 +573,23 @@ impl PreparedLocy {
 
     /// Internal execution with a parameter map.
     async fn execute_internal(&self, params: HashMap<String, Value>) -> Result<LocyResult> {
+        match &self.tx {
+            Some(gate) => {
+                let statement = gate.enter()?;
+                let result = self.execute_as(Some(&statement), params).await;
+                statement.finish_program(result)
+            }
+            None => self.execute_as(None, params).await,
+        }
+    }
+
+    /// Execute as `statement` of the transaction this program is bound to, or
+    /// on its own.
+    async fn execute_as(
+        &self,
+        statement: Option<&Statement>,
+        params: HashMap<String, Value>,
+    ) -> Result<LocyResult> {
         self.ensure_compiled_fresh()?;
 
         // Clone the compiled program and merge rules
@@ -578,8 +616,8 @@ impl PreparedLocy {
         // through the transaction's L0, under its current snapshot (read
         // live, as `PreparedQuery` does: it is pinned at the transaction's
         // first read and released at commit or rollback).
-        let (tx_l0, read_snapshot) = match &self.tx {
-            Some(tx) => (Some(tx.tx_l0.clone()), tx.snapshot.lock().clone()),
+        let (tx_l0, read_snapshot) = match statement.map(Statement::view) {
+            Some(tx) => (Some(tx.l0), tx.snapshot),
             None => (None, None),
         };
         let engine = crate::api::impl_locy::LocyEngine {
@@ -588,7 +626,7 @@ impl PreparedLocy {
             db: &self.db,
             tx_l0_override: tx_l0.clone(),
             locy_l0: tx_l0,
-            collect_derive: self.tx.is_none(),
+            collect_derive: statement.is_none(),
             read_snapshot,
             cancel: self.cancel.for_execution(),
             // No per-call override on this path; the database
@@ -597,7 +635,7 @@ impl PreparedLocy {
             plugins: self.plugins.clone(),
             // A session-prepared program can derive left-out rules later; a
             // transaction's state cannot be held past the call.
-            handle: self.tx.is_none().then(|| Arc::downgrade(&self.db)),
+            handle: statement.is_none().then(|| Arc::downgrade(&self.db)),
         };
         // The plugin context `LocyBuilder::run` / `Transaction::locy` run
         // under: the preparing session's registry resolved first, the

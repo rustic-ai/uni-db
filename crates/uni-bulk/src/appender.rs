@@ -117,6 +117,8 @@ impl AppenderBuilder {
         let writer = bulk_builder.build()?;
 
         Ok(StreamingAppender {
+            load_id: writer.load_id().to_string(),
+            failed: None,
             writer: Some(writer),
             label,
             batch_size,
@@ -139,6 +141,11 @@ pub struct StreamingAppender {
     label: String,
     batch_size: usize,
     buffer: Vec<HashMap<String, Value>>,
+    /// The load's id, for errors after `writer` was given up.
+    load_id: String,
+    /// Why the load can no longer be finished: a flush failed, or was dropped,
+    /// after it had taken the buffered rows.
+    failed: Option<String>,
 }
 
 impl StreamingAppender {
@@ -151,9 +158,12 @@ impl StreamingAppender {
     ///
     /// # Errors
     ///
-    /// As [`BulkWriter::insert_vertices`], for the buffer this append
-    /// flushed: none of its rows is staged.
+    /// As [`BulkWriter::insert_vertices`], for the buffer this append flushed.
+    /// The error may be about any of its rows, and they are gone with it, so it
+    /// ends the load: every later call, [`finish`](Self::finish) included,
+    /// returns `UniError::BulkLoadFailed`, and nothing is stored.
     pub async fn append(&mut self, properties: impl Into<HashMap<String, Value>>) -> Result<()> {
+        self.check_not_failed()?;
         self.buffer.push(properties.into());
         if self.buffer.len() >= self.batch_size {
             self.flush_buffer().await?;
@@ -166,7 +176,13 @@ impl StreamingAppender {
     /// Each row in the batch is converted to a property map and buffered.
     /// Columns in the batch become property keys; values are converted from
     /// Arrow types to Uni [`Value`]s via `arrow_to_value`.
+    ///
+    /// # Errors
+    ///
+    /// As [`append`](Self::append). A batch that cannot be converted is refused
+    /// whole, before any of its rows is buffered, and leaves the load as it was.
     pub async fn write_batch(&mut self, batch: &arrow_array::RecordBatch) -> Result<()> {
+        self.check_not_failed()?;
         for props in crate::bulk::record_batch_to_property_maps(batch)? {
             self.buffer.push(props);
             if self.buffer.len() >= self.batch_size {
@@ -185,8 +201,9 @@ impl StreamingAppender {
     /// As [`BulkWriter::commit`]: `UniError::BulkCommitIncomplete` and
     /// `UniError::BulkCommitOutcomeUnknown` keep their type -- they mean the
     /// load must not simply be retried -- and any other error means it was not
-    /// applied.
+    /// applied. `UniError::BulkLoadFailed` names the failure of an earlier call.
     pub async fn finish(mut self) -> Result<BulkStats> {
+        self.check_not_failed()?;
         self.flush_buffer().await?;
         let writer = self
             .writer
@@ -226,16 +243,45 @@ impl StreamingAppender {
             return Ok(());
         }
         let rows = std::mem::replace(&mut self.buffer, Vec::with_capacity(self.batch_size));
+        // The rows leave the buffer here, and a failure does not say which of
+        // them were good, so it ends the load. Marked for the duration: a
+        // dropped future loses them too.
+        self.failed = Some("a flush was dropped before it finished".to_string());
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| UniError::Internal(anyhow::anyhow!("Appender already finished")))?;
         // Keep a typed rejection (e.g. a reserved property name) typed.
-        writer
-            .insert_vertices(&self.label, rows)
-            .await
-            .map_err(typed_or_internal)?;
-        Ok(())
+        match writer.insert_vertices(&self.label, rows).await {
+            Ok(_) => {
+                self.failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = Some(format!("{e:#}"));
+                if let Some(writer) = self.writer.take()
+                    && let Err(discard) = writer.abort().await
+                {
+                    tracing::warn!(
+                        load_id = %self.load_id,
+                        error = %discard,
+                        "could not discard a failed load; version cleanup reclaims its files"
+                    );
+                }
+                Err(typed_or_internal(e))
+            }
+        }
+    }
+
+    /// Refuse a call on a load that an earlier one ended.
+    fn check_not_failed(&self) -> Result<()> {
+        match &self.failed {
+            None => Ok(()),
+            Some(reason) => Err(UniError::BulkLoadFailed {
+                load_id: self.load_id.clone(),
+                reason: reason.clone(),
+            }),
+        }
     }
 }
 

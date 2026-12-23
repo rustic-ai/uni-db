@@ -360,6 +360,7 @@ impl BulkWriterBuilder {
             seen_unique_keys: HashMap::new(),
             buffer_size_bytes: 0,
             committed: false,
+            failed: None,
             write_version: None,
             version_reservation: None,
             load_id,
@@ -577,6 +578,9 @@ pub struct BulkWriter {
     // Current buffer size in bytes (approximate)
     buffer_size_bytes: usize,
     committed: bool,
+    /// Why this load can no longer be committed, once a call failed after it
+    /// had taken rows; see [`Self::flush_full_buffers`].
+    failed: Option<String>,
     /// MVCC version stamped on every row this writer produces, reserved from
     /// the live counter on first use. See [`BulkWriter::write_version`].
     write_version: Option<u64>,
@@ -616,6 +620,20 @@ pub(crate) struct PublishPlan {
     labels: Vec<String>,
 }
 
+/// The buffer a call just added rows to.
+#[derive(Clone, Copy)]
+enum BufferOf<'a> {
+    Label(&'a str),
+    EdgeType(&'a str),
+}
+
+/// Why a load is refused when a call on it was dropped before it returned.
+const CALL_DROPPED: &str = "a call that was adding rows was dropped before it finished";
+
+/// UNIQUE / NODE KEY keys of one validated batch, by constraint identity
+/// ([`unique_set_key`]), not yet recorded as loaded.
+type BatchKeys = Vec<(String, Vec<String>)>;
+
 /// Which side of its commit point a commit ended on.
 pub(crate) enum CommitPoint {
     /// The marker is durable (or the load needs none): the load is decided.
@@ -646,6 +664,14 @@ fn injected_marker_fault() -> Option<String> {
         arg.unwrap_or_default()
     ));
     None
+}
+
+/// Test seam before each table a buffer is staged into.
+fn injected_stage_failure() -> Result<()> {
+    fail::fail_point!("bulk::stage-table", |_| Err(anyhow!(
+        "bulk::stage-table injected failure"
+    )));
+    Ok(())
 }
 
 /// The store error [`injected_marker_fault`] stands for.
@@ -756,8 +782,13 @@ impl BulkWriter {
     /// checkpoint is triggered. Nothing is visible before
     /// [`commit`](Self::commit).
     ///
-    /// A failed call has no effect: no row of it is buffered and no id is
-    /// allocated. Rows of earlier successful calls stay staged.
+    /// A call refused before it took its rows (every error below but the last)
+    /// has no effect: no row of it is buffered, and rows of earlier successful
+    /// calls stay in the load, which can go on. A storage write that fails ends
+    /// the load instead: some of its rows may be staged in one table and not in
+    /// another, so everything it staged is discarded and every later call,
+    /// [`commit`](Self::commit) included, returns `UniError::BulkLoadFailed`
+    /// naming the failure. A call dropped before it finished ends the load too.
     ///
     /// # Errors
     ///
@@ -771,12 +802,14 @@ impl BulkWriter {
     ///   fails, or its output width differs from the declared column
     /// - A vector property has the wrong number of dimensions
     /// - Constraint validation fails (when enabled)
-    /// - Storage write fails
+    /// - An earlier call ended the load (`UniError::BulkLoadFailed`)
+    /// - A storage write fails, which ends the load
     pub async fn insert_vertices(
         &mut self,
         label: &str,
         vertices: impl IntoArrow,
     ) -> Result<Vec<Vid>> {
+        self.check_not_failed()?;
         let mut vertices = vertices.into_property_maps()?;
         let schema = self.backend.schema.schema();
         // Validate label exists in schema
@@ -846,11 +879,16 @@ impl BulkWriter {
         Self::check_vector_dims(&schema, label, vertices.iter())?;
 
         // Validate constraints before buffering (if enabled)
-        if self.config.validate_constraints {
+        let unique_keys = if self.config.validate_constraints {
             self.validate_vertex_batch_constraints(label, &vertices)
-                .await?;
-        }
+                .await?
+        } else {
+            BatchKeys::new()
+        };
 
+        fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
+            "bulk::insert::allocate-ids injected failure"
+        )));
         // Allocate VIDs (batched for performance)
         let vids = writer
             .allocate_vids(vertices.len())
@@ -867,14 +905,8 @@ impl BulkWriter {
 
         self.touched_labels.insert(label.to_string());
         self.record_load_vid_labels(&vids, label);
-
-        // Check if we need to checkpoint based on buffer size
-        if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
-            self.checkpoint().await?;
-        } else {
-            // Otherwise, check batch size threshold for this label only
-            self.check_flush_vertices(label).await?;
-        }
+        self.record_unique_keys(unique_keys);
+        self.flush_full_buffers(BufferOf::Label(label)).await?;
 
         self.stats.vertices_inserted += vids.len();
         self.report_progress(
@@ -884,6 +916,61 @@ impl BulkWriter {
         );
 
         Ok(vids)
+    }
+
+    /// Refuse a call on a load that an earlier one ended.
+    fn check_not_failed(&self) -> Result<()> {
+        match &self.failed {
+            None => Ok(()),
+            Some(reason) => Err(UniError::BulkLoadFailed {
+                load_id: self.load_id.clone(),
+                reason: reason.clone(),
+            }
+            .into()),
+        }
+    }
+
+    /// Record the UNIQUE keys of rows now buffered, so a later batch (after a
+    /// buffer flush too) sees them. (review H8)
+    fn record_unique_keys(&mut self, keys: BatchKeys) {
+        for (set_key, keys) in keys {
+            self.seen_unique_keys
+                .entry(set_key)
+                .or_default()
+                .extend(keys);
+        }
+    }
+
+    /// Stage what the buffers hold once they are full: all of them past
+    /// `max_buffer_size_bytes`, else the one just added to past `batch_size`.
+    ///
+    /// Staging empties a buffer and then writes its rows to several tables, so
+    /// neither an error nor a dropped future can be undone or repeated: both
+    /// end the load. It is marked failed for the duration, which is what a
+    /// dropped future leaves behind.
+    async fn flush_full_buffers(&mut self, added_to: BufferOf<'_>) -> Result<()> {
+        self.failed = Some(CALL_DROPPED.to_string());
+        let flushed = if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
+            self.checkpoint().await
+        } else {
+            match added_to {
+                BufferOf::Label(label) => self.check_flush_vertices(label).await,
+                BufferOf::EdgeType(edge_type) => self.check_flush_edges(edge_type).await,
+            }
+        };
+        match flushed {
+            Ok(()) => {
+                self.failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = Some(format!("{e:#}"));
+                // Nothing of the load can be used any more, so its staged files
+                // go now rather than when the caller gets to `abort`.
+                self.discard_after_failure().await;
+                Err(e)
+            }
+        }
     }
 
     /// Estimate the size of a properties map in bytes.
@@ -948,16 +1035,18 @@ impl BulkWriter {
     ///
     /// Checks NOT NULL, UNIQUE, and CHECK constraints. For UNIQUE constraints,
     /// validates both within the batch and against already-buffered data.
+    ///
+    /// Returns the batch's UNIQUE keys, for [`Self::record_unique_keys`] once
+    /// the rows are buffered: recorded here, a call that failed afterwards
+    /// left them behind and its retry was refused as a duplicate of itself.
     async fn validate_vertex_batch_constraints(
-        &mut self,
+        &self,
         label: &str,
         vertices: &[Properties],
-    ) -> Result<()> {
+    ) -> Result<BatchKeys> {
         let schema = self.backend.schema.schema();
 
-        // UNIQUE keys to commit to the writer-lifetime set once EVERY constraint
-        // on this batch has passed. (review H8)
-        let mut pending_unique_records: Vec<(String, Vec<String>)> = Vec::new();
+        let mut unique_keys = BatchKeys::new();
 
         // Check NOT NULL and CHECK constraints for each vertex
         if let Some(props_meta) = schema.properties.get(label) {
@@ -1072,7 +1161,7 @@ impl BulkWriter {
                             batch_keys.push(k);
                         }
                     }
-                    pending_unique_records.push((set_key, batch_keys));
+                    unique_keys.push((set_key, batch_keys));
                 }
                 uni_common::core::schema::ConstraintType::Exists { property } => {
                     for (idx, props) in vertices.iter().enumerate() {
@@ -1102,16 +1191,7 @@ impl BulkWriter {
             }
         }
 
-        // All constraints passed — commit the UNIQUE keys to the writer-lifetime
-        // set so a later batch (after a buffer flush) still sees them. (review H8)
-        for (set_key, keys) in pending_unique_records {
-            self.seen_unique_keys
-                .entry(set_key)
-                .or_default()
-                .extend(keys);
-        }
-
-        Ok(())
+        Ok(unique_keys)
     }
 
     /// Validate the edge type's declared constraints over a batch of edges
@@ -1123,16 +1203,17 @@ impl BulkWriter {
     /// (as for a label's), EXISTS and NODE KEY need their properties present and non-null, CHECK
     /// is evaluated with the write path's evaluator, and a UNIQUE / NODE KEY
     /// key must not repeat within the batch, within this load, or against
-    /// the database's committed edges (flushed or not).
+    /// the database's committed edges (flushed or not). Returns the batch's
+    /// UNIQUE keys, as the vertex counterpart does.
     ///
     /// # Errors
     ///
     /// `UniError::Constraint` naming the constraint, the row and the reason.
     async fn validate_edge_batch_constraints(
-        &mut self,
+        &self,
         edge_type: &str,
         edges: &[EdgeData],
-    ) -> Result<()> {
+    ) -> Result<BatchKeys> {
         use uni_common::core::schema::{ConstraintTarget, ConstraintType};
         let violation =
             |message: String| -> anyhow::Error { UniError::Constraint { message }.into() };
@@ -1146,7 +1227,7 @@ impl BulkWriter {
                 )));
             }
         }
-        let mut pending_unique_records: Vec<(String, Vec<String>)> = Vec::new();
+        let mut unique_keys = BatchKeys::new();
         for constraint in &schema.constraints {
             if !constraint.enabled {
                 continue;
@@ -1250,7 +1331,7 @@ impl BulkWriter {
                         }
                         batch_keys.push(key);
                     }
-                    pending_unique_records.push((set_key, batch_keys));
+                    unique_keys.push((set_key, batch_keys));
                 }
                 _ => {
                     return Err(violation(format!(
@@ -1261,13 +1342,7 @@ impl BulkWriter {
                 }
             }
         }
-        for (set_key, keys) in pending_unique_records {
-            self.seen_unique_keys
-                .entry(set_key)
-                .or_default()
-                .extend(keys);
-        }
-        Ok(())
+        Ok(unique_keys)
     }
 
     /// Compute a unique key string from properties for UNIQUE constraint checking.
@@ -1523,6 +1598,7 @@ impl BulkWriter {
 
     /// Stage `batch` for `table`, invisible until `commit` publishes it.
     async fn write_rows(&mut self, table: &str, batch: arrow_array::RecordBatch) -> Result<()> {
+        injected_stage_failure()?;
         self.hold_staged(table);
         let backend = self.backend.storage.head_backend();
         let staged = uni_store::storage::manager::stage_batch(backend, table, batch)
@@ -1546,13 +1622,16 @@ impl BulkWriter {
     /// Returns `UniError::BulkLoadBlockedByTrigger` if a synchronous
     /// before-trigger subscribes to the type's creates (see
     /// [`BulkWriterBuilder::skip_before_triggers`]), and an error if the edge
-    /// type is not found in the schema or if
-    /// storage write fails.
+    /// type is not found in the schema or a row is refused: such a call has no
+    /// effect. A failed storage write ends the load, as in
+    /// [`insert_vertices`](Self::insert_vertices), and every later call returns
+    /// `UniError::BulkLoadFailed`.
     pub async fn insert_edges(
         &mut self,
         edge_type: &str,
         mut edges: Vec<EdgeData>,
     ) -> Result<Vec<Eid>> {
+        self.check_not_failed()?;
         let schema = self.backend.schema.schema();
         if schema.has_property_defaults([edge_type]) {
             for edge in edges.iter_mut() {
@@ -1577,14 +1656,6 @@ impl BulkWriter {
         let external = self
             .check_edge_endpoints(edge_type, &meta.src_labels, &meta.dst_labels, &edges)
             .await?;
-        if !(external.sources.is_empty() && external.targets.is_empty()) {
-            let seen = self
-                .external_endpoints
-                .entry(edge_type.to_string())
-                .or_default();
-            seen.sources.extend(external.sources);
-            seen.targets.extend(external.targets);
-        }
 
         // Empty insert is a no-op -- see the note in `insert_vertices`. The edge
         // count loop in `commit` happens to tolerate a missing table (`if let
@@ -1606,11 +1677,16 @@ impl BulkWriter {
         // Dimensions are checked on every load; the constraint check that
         // follows sees the rows in their declared form.
         Self::check_vector_dims(&schema, edge_type, edges.iter().map(|e| &e.properties))?;
-        if self.config.validate_constraints {
+        let unique_keys = if self.config.validate_constraints {
             self.validate_edge_batch_constraints(edge_type, &edges)
-                .await?;
-        }
+                .await?
+        } else {
+            BatchKeys::new()
+        };
 
+        fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
+            "bulk::insert::allocate-ids injected failure"
+        )));
         // Allocate EIDs in one IdAllocator mutex acquisition.
         let eids = {
             let writer = self.backend.writer.as_ref().unwrap();
@@ -1651,13 +1727,17 @@ impl BulkWriter {
             .extend(entries);
 
         self.touched_edge_types.insert(edge_type.to_string());
-
-        // Check if we need to checkpoint based on buffer size
-        if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
-            self.checkpoint().await?;
-        } else {
-            self.check_flush_edges(edge_type).await?;
+        if !(external.sources.is_empty() && external.targets.is_empty()) {
+            let seen = self
+                .external_endpoints
+                .entry(edge_type.to_string())
+                .or_default();
+            seen.sources.extend(external.sources);
+            seen.targets.extend(external.targets);
         }
+        self.record_unique_keys(unique_keys);
+        self.flush_full_buffers(BufferOf::EdgeType(edge_type))
+            .await?;
 
         self.stats.edges_inserted += eids.len();
         self.report_progress(
@@ -1859,6 +1939,7 @@ impl BulkWriter {
                     self.staged_holds
                         .insert(table_name.clone(), backend.hold_staged_files(table_name));
                 }
+                injected_stage_failure()?;
                 let run = ds
                     .stage_run(backend, batch)
                     .await
@@ -2861,21 +2942,28 @@ impl BulkWriter {
     ///
     /// # Errors
     ///
-    /// As listed above, and `UniError::BulkLoadBlockedByTrigger`.
+    /// As listed above, `UniError::BulkLoadBlockedByTrigger`, and
+    /// `UniError::BulkLoadFailed` when an earlier call ended the load: nothing
+    /// of it is stored.
     pub async fn commit(mut self) -> Result<BulkStats> {
+        // Rows of the failed call are missing, or staged in one table of two.
+        if let Err(e) = self.check_not_failed() {
+            self.discard_after_failure().await;
+            return Err(e);
+        }
         // A handle that lost its writer lease, or was closed, loads nothing.
         if let Err(e) = self.backend.storage.write_fence().check() {
-            self.discard_after_failed_commit().await;
+            self.discard_after_failure().await;
             return Err(e);
         }
         if let Err(e) = self.check_before_triggers_for_load() {
-            self.discard_after_failed_commit().await;
+            self.discard_after_failure().await;
             return Err(e);
         }
         let plan = match self.prepare_commit().await {
             Ok(plan) => plan,
             Err(e) => {
-                self.discard_after_failed_commit().await;
+                self.discard_after_failure().await;
                 return Err(e);
             }
         };
@@ -2883,7 +2971,7 @@ impl BulkWriter {
         match self.reach_commit_point(&plan).await {
             CommitPoint::Reached => {}
             CommitPoint::NotReached(e) => {
-                self.discard_after_failed_commit().await;
+                self.discard_after_failure().await;
                 return Err(e);
             }
             CommitPoint::Unknown(message) => {
@@ -2974,14 +3062,14 @@ impl BulkWriter {
         Ok(self.stats.clone())
     }
 
-    /// Discard the load after a failure before its commit point, as
+    /// Discard the load after a failure, before its commit point, as
     /// [`Self::abort`] does; the caller returns the original error.
-    async fn discard_after_failed_commit(&mut self) {
+    async fn discard_after_failure(&mut self) {
         if let Err(e) = self.discard_load().await {
             tracing::warn!(
                 load_id = %self.load_id,
                 error = %e,
-                "bulk commit failed before its commit point and discarding the load failed too; \
+                "bulk load failed before its commit point and discarding it failed too; \
                  its unreferenced files are reclaimed by version cleanup"
             );
         }

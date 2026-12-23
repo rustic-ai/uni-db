@@ -195,7 +195,10 @@ pub(crate) async fn replay_wal(
             unannounced_commits = recovered.len(),
             "WAL recovery: replayed mutations above the snapshot's mark",
         );
-        writer.finish_wal_replay();
+        writer
+            .finish_wal_replay()
+            .await
+            .map_err(UniError::Internal)?;
     }
     Ok((count, recovered))
 }

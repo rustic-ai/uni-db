@@ -29,9 +29,11 @@ bulk::commit::schema-save error
 bulk::events::before-announce bare
 bulk::events::before-chunk bare
 bulk::events::mid-scan bare
+bulk::insert::allocate-ids error
 bulk::receipt::write error
 bulk::recover::after-table error
 bulk::redrive::attempt error
+bulk::stage-table error
 commit::abandon-after-commit-point error
 commit::after-flush-lock bare
 commit::after-merge bare
@@ -72,6 +74,7 @@ locy::lazy-derive error
 main_edge::exists-by-eid error
 nested_fork_before_branch bare
 nontx::after-capture bare
+nontx::edge-before-write bare
 property_manager::scan error
 restore::after-table bare
 restore::table-fail error
@@ -81,3 +84,4 @@ schema_builder::label-declared-before-backfill bare
 snapshot::swap-ack-lost error
 storage::widen-declared-properties bare
 wal::put-landed-then-fail error
+writer::edge-crdt-read error

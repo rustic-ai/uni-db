@@ -2446,7 +2446,7 @@ of these caches.
 1. **Validate**: `check_write_pressure()` — enforce write throttle limits
 2. **Declared form + embed**: `Writer::put_in_declared_form()` (CRDTs validated, float lists in `VECTOR` columns made `Vector`s, integers in float columns made floats), then `Writer::fill_auto_embeddings()` — fill every auto-embedded column the row lacks, for every label of the vertex that declares one, in model calls of at most `AUTO_EMBED_CHUNK` (256) texts (or defer it to the flush under `defer_embeddings`)
 3. **Constrain**: Validate constraints (NOT NULL, UNIQUE, EXISTS, CHECK, global ext_id uniqueness)
-4. **Merge**: `prepare_vertex_upsert()` — CRDT merge for CRDT properties, LWW for others
+4. **Merge**: `prepare_vertex_upsert()` / `prepare_edge_upsert()` — CRDT merge for CRDT properties, LWW for others. The row written is the entity's whole state, so the merge reads whichever layer holds it, storage included; an edge flushes as a full row and readers take its newest one. A batched `SET` hands the writer the CRDT state its own prefetch read (`Writer::carry_stored_edge_crdts`), so an edge update costs no read per row
 5. **Log**: `WAL::append(mutation)` — buffer mutation for durability
 6. **Buffer**: Write to L0Buffer (SimpleGraph topology + property maps + version tracking)
 
@@ -2554,6 +2554,12 @@ Invariants:
   discarded other sessions' commits made inside the window or afterwards
   (measured: a vertex and an edge committed and flushed during the publish, or
   after a failed one, were gone after reopen).
+- **A call that fails after buffering rows ends the load.** So does one whose
+  future is dropped then: staging empties a buffer and writes several tables,
+  which can be neither undone nor repeated (`BulkWriter::flush_full_buffers`).
+  The load is discarded at once, and later calls, `commit` included, return
+  `UniError::BulkLoadFailed`. A refusal before that has no effect, so the
+  batch's UNIQUE keys are recorded only once its rows are buffered.
 - **The marker write is the commit point, and `commit()` reports which side
   of it the load ended on.** `BulkWriter::commit` is `prepare_commit` (flush
   buffers, save the schema, `plan_publish`) → `reach_commit_point` (the
@@ -7563,7 +7569,7 @@ What writes: a DERIVE with `affected > 0` (footprint = union of `query_footprint
 
 Write targets: `tx.locy` writes into the transaction's L0 (commit is the caller's). Every collecting (session-level) evaluation runs against an ephemeral overlay L0 (`writer.create_transaction_l0()`), created in `evaluate_compiled_capturing_inner` when the engine has none — `PreparedLocy` and the internal `InnerLocyBuilder` had none, so their DERIVE was invisible to later commands, their ASSUME failed to fork, and their Cypher write went straight to the shared L0. A session program's Cypher write is collected into the `DerivedFactSet` next to the DERIVE output, in program order, so `tx.apply` replays the whole program in one transaction. A collected DERIVE whose bound endpoints include a node the program created (id at or above the allocator's `current_vid` at program start and present in the overlay; `CollectedDeriveOutput::bound_vids`) is refused: the replay re-creates that node under a new id, and the DERIVE's id-matched statement would silently match nothing.
 
-**Prepared in a transaction (Wave P1).** `Transaction::prepare_locy` binds the `PreparedLocy` to the transaction (`PreparedTxBinding`: its L0, its live snapshot slot) and its cancel scope; every execution builds the engine `tx.locy` builds (`tx_l0_override` = `locy_l0` = the transaction's L0, `collect_derive = false`, the current read snapshot). It used to build a session-style engine: no transaction L0 (its reads missed the transaction's own writes), no snapshot (a concurrent commit leaked in), the default cancel scope, and collected writes. A session-prepared program is unchanged.
+**Prepared in a transaction (Wave P1).** `Transaction::prepare_locy` binds the `PreparedLocy` to the transaction (its `TxGate`: L0, live snapshot slot and transaction state) and its cancel scope; every execution builds the engine `tx.locy` builds (`tx_l0_override` = `locy_l0` = the transaction's L0, `collect_derive = false`, the current read snapshot). It used to build a session-style engine: no transaction L0 (its reads missed the transaction's own writes), no snapshot (a concurrent commit leaked in), the default cancel scope, and collected writes. A session-prepared program is unchanged.
 
 **Parameters reach every command and the replay (Wave P1).** `NativeExecutionAdapter::execute_cypher_read` runs a dispatched Cypher command with the program's `params` (it passed none, so after the program's first write a `$param` read failed as unresolved and a `$param` write stored NULL) and under the program's cancel scope on every branch. `DerivedFactSet::mutation_params` (hidden) holds the program's params, and `Transaction::replay_facts` replays `mutation_queries` with them.
 
@@ -7962,6 +7968,20 @@ SET c.n = c.n + 1
 
 `FOR UPDATE` requires SSI; with `ssi_enabled = false` it is a no-op (a
 `tracing::warn!` is emitted when a query requests it).
+
+### Transaction Gate
+
+`TxGate` (`crates/uni/src/api/tx_gate.rs`) is the state a transaction shares
+with every handle prepared in it: whether it takes statements, how many are
+running, its private L0 and its `FOR UPDATE` locks. Every statement runs
+through `TxGate::run`, or holds the `Statement` permit `enter` returns, which is
+the only way a prepared handle reaches the L0. A failed Cypher statement makes
+the transaction rollback-only; a failed Locy program does, and any statement
+whose future was dropped, only if the L0 changed since it started. `commit` stops new
+statements and waits for the running ones before it reads the L0;
+`rollback` and drop cancel them, and they return `TransactionAlreadyCompleted`.
+A cursor over a write is gated per batch, since it runs after the call that
+opened it returned; a read cursor is not, and still answers from its snapshot.
 
 ### CRDT Carve-Out
 

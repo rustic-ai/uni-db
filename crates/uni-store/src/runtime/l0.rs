@@ -323,6 +323,12 @@ pub struct L0Buffer {
     /// per row. Never merged or flushed: the update moves the stamp into
     /// `vertex_created_at`.
     pub stored_created_at_hints: HashMap<Vid, i64>,
+    /// Stored CRDT state of the edges a statement is about to update, read in
+    /// one batch ahead of the writes
+    /// ([`crate::runtime::writer::Writer::carry_stored_edge_crdts`]); an edge
+    /// present without a property has none stored. Transaction buffers only,
+    /// never merged or flushed.
+    pub stored_edge_crdt_hints: HashMap<Eid, Properties>,
     /// Edge creation timestamps (nanoseconds since epoch)
     pub edge_created_at: HashMap<Eid, i64>,
     /// Edge update timestamps (nanoseconds since epoch)
@@ -469,6 +475,7 @@ impl Clone for L0Buffer {
             vertex_created_at: self.vertex_created_at.clone(),
             vertex_updated_at: self.vertex_updated_at.clone(),
             stored_created_at_hints: self.stored_created_at_hints.clone(),
+            stored_edge_crdt_hints: self.stored_edge_crdt_hints.clone(),
             edge_created_at: self.edge_created_at.clone(),
             edge_updated_at: self.edge_updated_at.clone(),
             // The memo is not copied (below), so neither is its charge.
@@ -819,6 +826,7 @@ impl L0Buffer {
             vertex_created_at: HashMap::new(),
             vertex_updated_at: HashMap::new(),
             stored_created_at_hints: HashMap::new(),
+            stored_edge_crdt_hints: HashMap::new(),
             edge_created_at: HashMap::new(),
             edge_updated_at: HashMap::new(),
             estimated_size: 0,

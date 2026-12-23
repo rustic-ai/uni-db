@@ -320,12 +320,23 @@ commit point the load ended on, so it always tells you whether to retry:
 | `Ok(stats)` | Yes, every row visible | Nothing. `stats.warnings` lists later steps that failed without affecting the load (index builds, snapshot manifest, schema save, marker delete); each is completed by the next open or the index rebuild worker. |
 | `Err(UniError::BulkCommitIncomplete { load_id, .. })` | Yes (committed) | **Do not retry.** Publishing could not be finished by `commit()` after bounded retries. A background task keeps retrying it, with backoff, until it completes or the database shuts down; otherwise the next open completes it. Each row lands exactly once, and until then none of the load is visible to readers of this database handle. |
 | `Err(UniError::BulkCommitOutcomeUnknown { load_id, .. })` | Unknown | Writing the commit marker failed in a way that may still have written it. Reopen, then call `db.bulk_load_applied(load_id)` and retry only if it is `false`. |
+| `Err(UniError::BulkLoadFailed { load_id, reason })` | No | An earlier call on this load failed after it had taken rows; `reason` is that failure. Nothing of the load is stored. Start a new load. |
 | any other `Err` | No | Nothing of the load is visible, now or after a reopen, and its staged files are deleted. Retrying is safe. |
 
 The typed errors arrive inside `commit()`'s `anyhow::Error`: match with
 `err.downcast_ref::<UniError>()`. In Python they are
-`UniBulkCommitIncompleteError` and `UniBulkCommitOutcomeUnknownError`, each with
+`UniBulkCommitIncompleteError`, `UniBulkCommitOutcomeUnknownError` and
+`UniBulkLoadFailedError`, each with
 `load_id` and `reason` attributes.
+
+**A failed insert.** A call on the bulk writer that is refused before it takes
+its rows (a constraint violation, an unknown label, a failed embedding) has no
+effect: correct the rows and call again, or go on without them. A failure while
+rows are being stored ends the load, since some may be in one table and not in
+another: its staged rows are discarded, and every later call returns
+`BulkLoadFailed`. Dropping an insert's future part way ends the load too. The
+streaming appender cannot tell which buffered rows a refusal was about, so for
+it any failed `append` ends the load.
 
 A failure in the publish step itself (after the commit point) is retried
 in-process through the same exactly-once path recovery uses, so a transient

@@ -232,6 +232,9 @@ mod xervo_provider_registration;
 
 #[path = "common/review_regressions.rs"]
 mod review_regressions;
+// Writes reported done and then lost, or committed in part.
+#[path = "common/lost_writes/mod.rs"]
+mod lost_writes;
 // A typed error crosses the executor, plugin-host and Locy boundaries as
 // the same `UniError` variant.
 #[path = "common/typed_error_boundaries.rs"]

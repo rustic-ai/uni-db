@@ -383,7 +383,7 @@ class BulkWriter:
     # Context manager: __enter__ / __exit__
 ```
 
-`insert_vertices` applies defaults, the declared form and **auto-embedding** like a Cypher `CREATE`: with an `embedding` index config and no Xervo runtime it raises (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(False)`. A failed call stages nothing. `TxAppenderBuilder` has the same `defer_vector_indexes` / `defer_scalar_indexes`.
+`insert_vertices` applies defaults, the declared form and **auto-embedding** like a Cypher `CREATE`: with an `embedding` index config and no Xervo runtime it raises (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(False)`. A call refused before it takes its rows has no effect; one that fails while storing them ends the load (`UniBulkLoadFailedError` from every later call, `commit()` included), as any failed `append` does. `TxAppenderBuilder` has the same `defer_vector_indexes` / `defer_scalar_indexes`.
 
 ### StreamingAppender (`tx.appender_builder(label).build()`)
 
@@ -707,6 +707,7 @@ UniError (base)
   +-- UniLocyIncompleteError              (timeout or iteration/depth limit; .reason, ...)
   +-- UniBulkCommitIncompleteError        (committed, publish finishing in background; do not retry)
   +-- UniBulkCommitOutcomeUnknownError    (reopen, then check bulk_load_applied(load_id))
+  +-- UniBulkLoadFailedError              (an insert/append failed after taking rows; nothing stored, start a new load; .load_id, .reason)
   +-- UniBulkLoadBlockedByTriggerError    (a sync before-trigger watches the load; .trigger, .target)
   +-- UniBulkLoadUnsupportedError         (backend cannot stage; .reason)
   +-- UniForkNotFoundError / UniForkAlreadyExistsError / UniForkInUseError

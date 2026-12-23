@@ -383,6 +383,23 @@ pub enum UniError {
         reason: String,
     },
 
+    /// An insert, append or flush of a bulk load failed (or was dropped) after
+    /// it had taken rows, so the load can no longer be committed whole.
+    ///
+    /// The call that failed returned the cause; every later call on the load
+    /// except `abort` returns this, `commit` and `finish` included. Nothing of
+    /// the load is stored: its staged rows were discarded. Start a new load.
+    #[error(
+        "Bulk load '{load_id}' failed and cannot be committed ({reason}); nothing of it was \
+         stored -- start a new load"
+    )]
+    BulkLoadFailed {
+        /// The refused load's id.
+        load_id: String,
+        /// The failure that ended the load.
+        reason: String,
+    },
+
     /// A bulk load would write rows that a synchronous `BeforeMutation` /
     /// `BeforeCommit` trigger subscribes to.
     ///
@@ -1415,6 +1432,10 @@ impl UniError {
                 message: message.clone(),
             },
             Self::BulkLoadUnsupported { reason } => Self::BulkLoadUnsupported {
+                reason: reason.clone(),
+            },
+            Self::BulkLoadFailed { load_id, reason } => Self::BulkLoadFailed {
+                load_id: load_id.clone(),
                 reason: reason.clone(),
             },
             Self::BulkLoadBlockedByTrigger { trigger, target } => Self::BulkLoadBlockedByTrigger {

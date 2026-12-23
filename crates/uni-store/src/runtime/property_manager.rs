@@ -313,6 +313,18 @@ impl PropertyManager {
             .await
     }
 
+    /// The stored properties of an edge of type `edge_type`, uncached and
+    /// without the buffers; `None` when storage has no live row of it.
+    pub(crate) async fn stored_edge_props(
+        &self,
+        eid: Eid,
+        edge_type: &str,
+        ctx: Option<&QueryContext>,
+    ) -> Result<Option<Properties>> {
+        self.fetch_all_edge_props_from_storage_with_hint(eid, Some(edge_type), ctx)
+            .await
+    }
+
     async fn fetch_all_edge_props_from_storage_with_hint(
         &self,
         eid: Eid,

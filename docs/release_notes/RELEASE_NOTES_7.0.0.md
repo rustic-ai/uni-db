@@ -116,13 +116,24 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 
 ### Bulk loading
 
+- **A load that failed part way is refused.** After an insert or append fails while its rows are being stored, or its future is dropped, every later call on the writer or appender returns `UniError::BulkLoadFailed` (`UniBulkLoadFailedError`) with the first failure, `commit()` and `finish()` included, and nothing of the load is stored. `commit()` used to succeed with rows missing, or in one vertex table and not the other. Start a new load. A `BulkWriter` call refused before it takes its rows (a constraint violation, an unknown label) still has no effect, and the load can go on.
+- **An appender ends its load on any refused row.** The batch that held the row, up to `batch_size` rows, used to be dropped and `finish()` committed the rest. Use the bulk writer to correct a batch and send it again.
 - **The bulk writer, the appender and `bulk_add` auto-embed** as Cypher `CREATE` does; the column used to be NULL. Without an embedding runtime the insert fails. Configure one, supply vectors, or remove the `embedding` config.
 - **Vector lengths are always checked**, on vertices and edges and with `validate_constraints(false)`. A wrong length used to be stored as NULL.
 - **Declared CRDT properties are validated.** An invalid payload is `UniError::Constraint` at insert.
 - **`defer_vector_indexes` and `defer_scalar_indexes` each control their own kind**, with or without `async_indexes`. `true` rebuilds in the background after commit; `false` rebuilds before `commit()` returns; unset follows `async_indexes`. Pass `false`, or drop the call, to keep a synchronous rebuild.
 
+### Transactions
+
+- **A statement prepared in a transaction obeys it.** After the transaction commits, rolls back or is dropped, `execute` fails with `UniError::TransactionAlreadyCompleted`; it used to return `Ok` and lose the write. A failed `execute` makes the transaction rollback-only, and one in an expired or rollback-only transaction is refused. Cursors over writes and prepared Locy programs are held to the same.
+- **A Locy program that fails after it wrote makes its transaction rollback-only.** `tx.locy`, `tx.locy_with` and prepared programs left the transaction committable with half the program applied. A program that fails before it writes, or is refused by a policy, still leaves the transaction usable. `tx.locy_with` also ran in a transaction that was already rollback-only or expired; it is refused now.
+- **A statement dropped after it began to write makes its transaction rollback-only.** Wrapping `tx.execute` in a caller's own timeout and then committing could commit part of the statement. Use the statement's `.timeout(..)`, or retry the transaction.
+- **`commit()` waits for prepared statements still running on other tasks**, up to `commit_timeout`, then fails with `CommitTimeout` and commits nothing.
+- **A prepared `FOR UPDATE` takes its row locks**; it took none.
+
 ### Storage, sessions and configuration
 
+- **`strict_schema` is checked before a row is buffered**, for batch inserts and edges too. It was checked after, by the per-row vertex path only.
 - **Unknown storage options fail the open.** Use a key the store's provider or the table format reads, or `lance.<key>` to pass one through unchecked. Storage options on a local path are refused.
 - **`Uni::create` and `Uni::open_existing` ask the store whether it holds a database.** `open_existing` on an empty directory or bucket prefix fails with `NotFound`; `create` over an existing remote store fails.
 - **`cache_size` is enforced.** It is a byte budget for cached adjacency, shared with forks and pinned views, and a byte bound for the property cache. A larger working set is rebuilt from storage, with the same results. If `adjacency_cache_warms` keeps rising, raise `cache_size`.
@@ -207,6 +218,9 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 
 ### Data loss and durability
 
+- `SET` of a CRDT property on a flushed edge merges with the stored state. The value set replaced it at the next flush, so a counter `{a: 10}` followed by `{b: 20}` kept only `{b: 20}`. State already replaced is not recovered; an unmerged value still in the write-ahead log is merged when it is replayed.
+- An edge written or deleted outside a transaction is no longer lost when a flush runs at the same moment.
+- A bulk insert that fails before its rows are stored no longer holds their `UNIQUE` keys, so its retry is not refused as a duplicate.
 - A CRDT property merges whichever of a vertex's labels declares it. Only the first label was consulted, so other writes replaced the stored value. Values already overwritten are not recovered.
 - Compacting the in-memory edge overlay no longer hides stored edges of a relationship type the session had not traversed. This needed `frozen_segments_compact_threshold = 0`. Overlay compaction, which never ran at its default setting, now runs.
 - A failed commit or DDL statement has no effect. A commit whose log write failed could become durable with the next one, and half of a failed DDL could be saved later (#366).
@@ -235,6 +249,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 
 ### Other fixes
 
+- OGM: an assignment that validation refuses no longer marks the entity as changed. An unknown field name made every later `commit()` raise.
 - A `NOT NULL` auto-embedded column can be bulk-loaded and works with `defer_embeddings`. A row without source text is still refused.
 - Indexes left `ONLINE` or `BUILDING` with nothing built are rebuilt at the next writable open, and a failed build is listed as `FAILED` or `STALE` instead of `ONLINE`.
 - Compaction starts as soon as a flush reaches `max_l1_runs`; frequent flushes used to stall writes for seconds. Compacting a label with a JSON full-text or multi-vector index no longer hangs.
