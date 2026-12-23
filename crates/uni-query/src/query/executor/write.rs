@@ -3172,16 +3172,24 @@ impl Executor {
                         .collect::<HashSet<Vid>>()
                         .into_iter()
                         .collect();
-                    if !vids.is_empty()
-                        && let Ok(batch_props) = prop_manager
+                    if !vids.is_empty() {
+                        // One `_vid IN (…)` scan for every matched row's base.
+                        // On an error the map stays empty and every row reads
+                        // its own base, which reports the failure if it lasts
+                        // (as prefetch_set_targets does).
+                        match prop_manager
                             .get_batch_vertex_props_for_label(&vids, label, ctx)
                             .await
-                    {
-                        // One `_vid IN (…)` scan for every matched row's base.
-                        // On Err the map stays empty — every read falls back to
-                        // the per-row path (fail-open, same posture as
-                        // prefetch_set_targets).
-                        pf.vertex.extend(batch_props);
+                        {
+                            Ok(batch_props) => pf.vertex.extend(batch_props),
+                            Err(e) => tracing::warn!(
+                                label = %label,
+                                vids = vids.len(),
+                                error = %e,
+                                "MERGE: batched property prefetch failed; falling back to \
+                                 per-row reads"
+                            ),
+                        }
                     }
                 }
                 merge_prefetch = Some(pf);

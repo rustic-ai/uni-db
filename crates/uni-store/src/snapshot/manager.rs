@@ -411,15 +411,33 @@ impl SnapshotManager {
             .await
         {
             Ok(m) => Ok(m),
-            Err(e) if self.fork_id.is_some() => {
+            Err(e) if self.fork_id.is_some() && is_not_found(&e) => {
                 // A fork INHERITS the primary's snapshots: a pin / time-travel
                 // can reference a primary-created manifest (e.g. `create_snapshot`
                 // writes to the global namespace). Fall back to it. Fork *writes*
                 // stay fork-scoped, so this read fallback does not weaken C1.
                 let primary_path =
                     ObjectStorePath::from(format!("catalog/manifests/{snapshot_id}.json"));
-                self.load_snapshot_at(&primary_path).await.map_err(|_| e)
+                self.load_snapshot_at(&primary_path).await
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::load_snapshot`], with `None` for a snapshot that does not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// When the manifest exists and cannot be read or parsed, or whether it
+    /// exists cannot be determined.
+    pub async fn load_snapshot_if_present(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotManifest>> {
+        match self.load_snapshot(snapshot_id).await {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -433,6 +451,11 @@ impl SnapshotManager {
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<String>> {
+        // Test seam: the listing fails. No-op unless built with
+        // `--features failpoints`.
+        fail::fail_point!("snapshot::list-manifests", |_| Err(anyhow::anyhow!(
+            "injected manifest listing failure"
+        )));
         let prefix = ObjectStorePath::from(format!("{}/manifests", self.catalog_prefix()));
         let metas = list_with_timeout(&self.store, Some(&prefix), DEFAULT_TIMEOUT).await?;
         let mut ids = Vec::new();

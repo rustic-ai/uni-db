@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result as AnyResult, anyhow};
-use arrow_array::{BooleanArray, RecordBatch, StringArray, UInt64Array};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray, UInt64Array};
+use arrow_schema::Schema as ArrowSchema;
 
 use uni_common::config::UniConfig;
 use uni_common::core::id::Vid;
@@ -98,6 +99,7 @@ struct RecordingSink {
     inserted: Mutex<usize>,
     deleted: Mutex<Vec<(String, Vid)>>,
     updated: Mutex<usize>,
+    edges: Mutex<usize>,
 }
 
 #[async_trait::async_trait]
@@ -123,8 +125,9 @@ impl ForkPromoteSink for RecordingSink {
     async fn bulk_insert_edges(
         &self,
         _edge_type: &str,
-        _edges: Vec<(Vid, Vid, Properties)>,
+        edges: Vec<(Vid, Vid, Properties)>,
     ) -> Result<()> {
+        *self.edges.lock().unwrap() += edges.len();
         Ok(())
     }
 }
@@ -231,6 +234,91 @@ impl StorageBackend for FaultBackend {
     fn base_uri(&self) -> &str {
         self.inner.base_uri()
     }
+
+    fn check_write_fence(&self) -> AnyResult<()> {
+        self.inner.check_write_fence()
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
+    }
+
+    fn attach_read_cut(&self, cut: Arc<uni_store::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    /// Never stages: appends are written visibly.
+    fn stages_invisibly(&self) -> bool {
+        false
+    }
+
+    async fn discard_staged(
+        &self,
+        _table_name: &str,
+        _staged: Vec<uni_store::backend::traits::StagedAppend>,
+    ) -> AnyResult<()> {
+        Ok(())
+    }
+
+    fn hold_staged_files(&self, _table_name: &str) -> uni_store::backend::traits::StagedFilesHold {
+        uni_store::backend::traits::StagedFilesHold::none()
+    }
+
+    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> AnyResult<()> {
+        self.inner.delete_table_tag(table_name, tag).await
+    }
+
+    fn invalidate_cache(&self, table_name: &str) {
+        self.inner.invalidate_cache(table_name);
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn at_table_versions(
+        &self,
+        versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        // No view of older versions: it would read past this wrapper.
+        let _ = versions;
+        None
+    }
+
+    async fn list_indexes(
+        &self,
+        table: &str,
+    ) -> AnyResult<Vec<uni_store::backend::types::IndexInfo>> {
+        self.inner.list_indexes(table).await
+    }
+}
+
+/// `(vid, ext_id)` rows of the main `vertices` table, labelled `Person`.
+///
+/// `labels` and `_version` as the real table carries them: an open indexes the
+/// labels (and fails when it cannot), and readers judge a vertex by its newest
+/// row.
+fn main_vertex_rows(rows: &[(u64, &str)]) -> RecordBatch {
+    let vids: Vec<u64> = rows.iter().map(|(v, _)| *v).collect();
+    let exts: Vec<&str> = rows.iter().map(|(_, e)| *e).collect();
+    let mut labels = ListBuilder::new(StringBuilder::new());
+    for _ in rows {
+        labels.append_value([Some("Person")]);
+    }
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("_vid", Arc::new(UInt64Array::from(vids))),
+        ("labels", Arc::new(labels.finish())),
+        ("ext_id", Arc::new(StringArray::from(exts))),
+        (
+            "_deleted",
+            Arc::new(BooleanArray::from(vec![false; rows.len()])),
+        ),
+        (
+            "_version",
+            Arc::new(UInt64Array::from(vec![1u64; rows.len()])),
+        ),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
 }
 
 /// A `StorageManager` over a [`FaultBackend`] whose `vertices` table carries the
@@ -243,28 +331,7 @@ async fn faulted_populated_store(
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
 
-    let vids: Vec<u64> = rows.iter().map(|(v, _)| *v).collect();
-    let exts: Vec<&str> = rows.iter().map(|(_, e)| *e).collect();
-    let deleted = vec![false; rows.len()];
-    // `_version` as the real main vertex table carries it: readers judge a
-    // vertex by its newest row.
-    let versions = vec![1u64; rows.len()];
-    let arrow_schema = Arc::new(ArrowSchema::new(vec![
-        Field::new("_vid", DataType::UInt64, false),
-        Field::new("ext_id", DataType::Utf8, true),
-        Field::new("_deleted", DataType::Boolean, false),
-        Field::new("_version", DataType::UInt64, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        arrow_schema,
-        vec![
-            Arc::new(UInt64Array::from(vids)),
-            Arc::new(StringArray::from(exts)),
-            Arc::new(BooleanArray::from(deleted)),
-            Arc::new(UInt64Array::from(versions)),
-        ],
-    )
-    .unwrap();
+    let batch = main_vertex_rows(rows);
 
     let lance = LanceDbBackend::connect(&uri, None).await.unwrap();
     lance
@@ -349,28 +416,7 @@ async fn populated_store(
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
 
-    let vids: Vec<u64> = rows.iter().map(|(v, _)| *v).collect();
-    let exts: Vec<&str> = rows.iter().map(|(_, e)| *e).collect();
-    let deleted = vec![false; rows.len()];
-    // `_version` as the real main vertex table carries it: readers judge a
-    // vertex by its newest row.
-    let versions = vec![1u64; rows.len()];
-    let arrow_schema = Arc::new(ArrowSchema::new(vec![
-        Field::new("_vid", DataType::UInt64, false),
-        Field::new("ext_id", DataType::Utf8, true),
-        Field::new("_deleted", DataType::Boolean, false),
-        Field::new("_version", DataType::UInt64, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        arrow_schema,
-        vec![
-            Arc::new(UInt64Array::from(vids)),
-            Arc::new(StringArray::from(exts)),
-            Arc::new(BooleanArray::from(deleted)),
-            Arc::new(UInt64Array::from(versions)),
-        ],
-    )
-    .unwrap();
+    let batch = main_vertex_rows(rows);
 
     let backend = LanceDbBackend::connect(&uri, None).await.unwrap();
     backend
@@ -553,6 +599,7 @@ async fn finding1_run_promote_propagates_fork_ext_failure() {
     fault_fork.set_fail_table_exists(true);
     let patterns = vec![PromotePattern::label("Person").where_clause("false")];
     let res = run_promote(
+        "f",
         &fork_host,
         &primary_host,
         &sink,
@@ -625,6 +672,7 @@ async fn finding3_delete_vs_edit_conflict_ignored_under_skip() {
 
     let patterns = vec![PromotePattern::label("Person")];
     let report = run_promote(
+        "f",
         &fork_host,
         &primary_host,
         &sink,
@@ -653,12 +701,35 @@ async fn finding3_delete_vs_edit_conflict_ignored_under_skip() {
 }
 
 // ==========================================================================
-// C1 — diff.rs edge path: the primary parallel-edge PRE-FETCH used `if let Ok`,
-// so a failed round-trip left `primary_edge_uids` EMPTY, every fork edge looked
-// new, and promote inserted DUPLICATE edges on primary while reporting a clean
-// `edges_inserted` with `edges_skipped_duplicate = 0`. The fix records the
-// failure and surfaces the inserts as `edges_inserted_unverified`.
+// A lookup against primary that fails stops the promote with a typed error and
+// writes nothing more. Every one of them used to degrade to "primary does not
+// hold it": the rows were inserted (duplicates) or the delete was skipped, and
+// the promote committed.
 // ==========================================================================
+
+/// Requires `result` to be the typed lookup error, naming the fork, carrying
+/// the injected failure as its cause.
+fn assert_lookup_error(result: Result<uni_fork::PromoteReport>) {
+    let error = result.expect_err("a failed lookup must stop the promote");
+    let uni_common::UniError::ForkLifecycle {
+        name,
+        stage,
+        source,
+    } = &error
+    else {
+        panic!("not a typed promote error: {error:?}");
+    };
+    assert_eq!((name.as_str(), *stage), ("f", "promote_lookup"), "{error}");
+    assert!(
+        source.to_string().contains("nothing was promoted"),
+        "{error}"
+    );
+    assert!(
+        std::iter::successors(source.source(), |e| e.source())
+            .any(|e| e.downcast_ref::<uni_common::UniError>().is_some()),
+        "the cause is kept: {source:?}"
+    );
+}
 
 /// `run_promote` is generic over ONE host type (`fork: &Q, primary: &Q`), so a
 /// test that fails only the primary must wrap BOTH sides. This wrapper never
@@ -735,7 +806,7 @@ fn c1_patterns() -> Vec<PromotePattern> {
 }
 
 #[tokio::test]
-async fn c1_edge_dedup_prefetch_failure_marks_inserts_unverified() {
+async fn c1_edge_dedup_prefetch_failure_stops_the_promote() {
     let schema = schema_with_person().await;
     let (_dir_fork, fork_host) = c1_fork_host(schema.clone()).await;
     let (_dir_prim, primary_inner) = c1_primary_inner(schema.clone()).await;
@@ -749,7 +820,8 @@ async fn c1_edge_dedup_prefetch_failure_marks_inserts_unverified() {
     let sink = RecordingSink::default();
     let fork_host = never_fails(fork_host);
 
-    let report = run_promote(
+    let result = run_promote(
+        "f",
         &fork_host,
         &primary_host,
         &sink,
@@ -757,34 +829,27 @@ async fn c1_edge_dedup_prefetch_failure_marks_inserts_unverified() {
         &PromoteOptions::insert_only(),
         None,
     )
-    .await
-    .unwrap();
+    .await;
 
+    assert_lookup_error(result);
     assert_eq!(
-        report.edges_inserted, 1,
-        "the fork edge is still promoted (a degraded dedup must not abort)"
-    );
-    assert!(
-        report.edges_inserted_unverified > 0,
-        "a failed dedup pre-fetch must mark the inserted edges unverified"
-    );
-    assert_eq!(
-        report.edges_inserted_unverified, report.edges_inserted,
-        "the whole insert batch is unverified when the dedup set could not be built"
+        *sink.edges.lock().unwrap(),
+        0,
+        "an edge primary may already hold must not be inserted"
     );
 }
 
 #[tokio::test]
-async fn c1_control_healthy_dedup_prefetch_leaves_inserts_verified() {
-    // Happy-path control for `c1_edge_dedup_prefetch_failure_marks_inserts_unverified`:
-    // the SAME scenario with no injected failure must report zero unverified
-    // edges, so the assertion above cannot pass for an unrelated reason.
+async fn c1_control_healthy_dedup_prefetch_inserts_the_edge() {
+    // The SAME scenario with no injected failure, so the test above cannot pass
+    // for an unrelated reason.
     let schema = schema_with_person().await;
     let (_dir_fork, fork_host) = c1_fork_host(schema.clone()).await;
     let (_dir_prim, primary_host) = c1_primary_inner(schema.clone()).await;
     let sink = RecordingSink::default();
 
     let report = run_promote(
+        "f",
         &fork_host,
         &primary_host,
         &sink,
@@ -796,52 +861,16 @@ async fn c1_control_healthy_dedup_prefetch_leaves_inserts_verified() {
     .unwrap();
 
     assert_eq!(report.edges_inserted, 1, "same edge promoted");
-    assert_eq!(
-        report.edges_inserted_unverified, 0,
-        "a healthy dedup pre-fetch must leave the inserts verified"
-    );
+    assert_eq!(*sink.edges.lock().unwrap(), 1);
 }
 
 // ==========================================================================
-// C2 (a) — the UPSERT call site of `batch_resolve_primary_by_ext_id`. A failed
-// primary round-trip degrades to an empty map, so an EDITED fork vertex fails
-// to match its primary twin and is INSERTED as a duplicate instead of updated
-// in place. The counts are identical before and after the fix (the fix does not
-// change the insert-vs-update outcome, only reports it), so the ONLY observable
-// of the newly-threaded flag is the `warn!`. This test therefore captures the
-// tracing output; the sink counts below document the (unchanged) damage.
+// C2 (a) — the UPSERT call site of `batch_resolve_primary_by_ext_id`.
 // ==========================================================================
-
-/// A `MakeWriter` that appends every formatted event into a shared buffer.
-#[derive(Clone, Default)]
-struct LogCapture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = LogCapture;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl LogCapture {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
-    }
-}
 
 /// Runs the C2(a) upsert scenario, optionally failing the ext_id resolve.
-/// Returns `(report, inserted, updated, captured_logs)`.
-async fn run_c2_upsert(fail: bool) -> (uni_fork::PromoteReport, usize, usize, String) {
+/// Returns `(result, inserted, updated)`.
+async fn run_c2_upsert(fail: bool) -> (Result<uni_fork::PromoteReport>, usize, usize) {
     let schema = schema_with_person().await;
 
     // FORK: p1 EDITED to name="edited".
@@ -876,21 +905,14 @@ async fn run_c2_upsert(fail: bool) -> (uni_fork::PromoteReport, usize, usize, St
     let patterns = vec![PromotePattern::label("Person")];
     let opts = PromoteOptions::with_upsert();
 
-    let capture = LogCapture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(capture.clone())
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let report = if fail {
+    let result = if fail {
         // `AS vid, n AS node` is emitted only by `batch_resolve_primary_by_ext_id`.
         let primary_host = FailingQueryHost {
             inner: primary_inner,
             fail_containing: "AS vid, n AS node",
         };
         run_promote(
+            "f",
             &never_fails(fork_host),
             &primary_host,
             &sink,
@@ -900,57 +922,47 @@ async fn run_c2_upsert(fail: bool) -> (uni_fork::PromoteReport, usize, usize, St
         )
         .await
     } else {
-        run_promote(&fork_host, &primary_inner, &sink, &patterns, &opts, None).await
-    }
-    .unwrap();
+        run_promote(
+            "f",
+            &fork_host,
+            &primary_inner,
+            &sink,
+            &patterns,
+            &opts,
+            None,
+        )
+        .await
+    };
 
-    drop(_guard);
     let inserted = *sink.inserted.lock().unwrap();
     let updated = *sink.updated.lock().unwrap();
-    (report, inserted, updated, capture.text())
+    (result, inserted, updated)
 }
 
 #[tokio::test]
-async fn c2a_upsert_ext_id_resolve_failure_is_reported() {
-    let (report, inserted, updated, logs) = run_c2_upsert(true).await;
-
-    // The damage (unchanged by the fix, recorded here so the test documents it):
-    // the edited fork vertex is inserted as a DUPLICATE twin, not updated.
-    assert_eq!(inserted, 1, "the edited fork row is inserted as a twin");
-    assert_eq!(updated, 0, "no in-place update happens");
-    assert_eq!(report.vertices_updated, 0);
-
-    // The flag's ONLY observable is the warning — the counts above are identical
-    // with and without the fix, so this is what pins C2(a).
-    assert!(
-        logs.contains("could not resolve primary twins by ext_id"),
-        "a degraded ext_id resolve must be surfaced; captured logs were:\n{logs}"
-    );
+async fn c2a_upsert_ext_id_resolve_failure_stops_the_promote() {
+    let (result, inserted, updated) = run_c2_upsert(true).await;
+    assert_lookup_error(result);
+    assert_eq!(inserted, 0, "the edited row must not be inserted as a twin");
+    assert_eq!(updated, 0);
 }
 
 #[tokio::test]
 async fn c2a_control_healthy_ext_id_resolve_updates_in_place() {
-    let (report, inserted, updated, logs) = run_c2_upsert(false).await;
-
+    let (result, inserted, updated) = run_c2_upsert(false).await;
     assert_eq!(updated, 1, "the edited fork row updates its primary twin");
-    assert_eq!(report.vertices_updated, 1);
+    assert_eq!(result.unwrap().vertices_updated, 1);
     assert_eq!(inserted, 0, "no duplicate twin is inserted");
-    assert!(
-        !logs.contains("could not resolve primary twins by ext_id"),
-        "a healthy resolve must not warn; captured logs were:\n{logs}"
-    );
 }
 
 // ==========================================================================
 // C2 (b) — the DELETE-PROMOTION call site of
-// `batch_resolve_primary_by_ext_id`. A failed round-trip degraded to an empty
-// map, so the delete was silently SKIPPED: the row stayed on primary and the
-// report said nothing. The fix increments `vertices_deletes_unverified`.
+// `batch_resolve_primary_by_ext_id`.
 // ==========================================================================
 
 /// Runs the delete-promotion scenario, optionally failing the ext_id resolve.
-/// Returns `(report, deleted_by_sink)`.
-async fn run_c2_delete(fail: bool) -> (uni_fork::PromoteReport, Vec<(String, Vid)>) {
+/// Returns `(result, deleted_by_sink)`.
+async fn run_c2_delete(fail: bool) -> (Result<uni_fork::PromoteReport>, Vec<(String, Vid)>) {
     let schema = schema_with_person().await;
 
     // FORK: p1 was DELETED — every fork scan comes back empty.
@@ -990,12 +1002,13 @@ async fn run_c2_delete(fail: bool) -> (uni_fork::PromoteReport, Vec<(String, Vid
     let patterns = vec![PromotePattern::label("Person")];
     let opts = PromoteOptions::with_merge();
 
-    let report = if fail {
+    let result = if fail {
         let primary_host = FailingQueryHost {
             inner: primary_inner,
             fail_containing: "AS vid, n AS node",
         };
         run_promote(
+            "f",
             &never_fails(fork_host),
             &primary_host,
             &sink,
@@ -1006,6 +1019,7 @@ async fn run_c2_delete(fail: bool) -> (uni_fork::PromoteReport, Vec<(String, Vid
         .await
     } else {
         run_promote(
+            "f",
             &fork_host,
             &primary_inner,
             &sink,
@@ -1014,37 +1028,88 @@ async fn run_c2_delete(fail: bool) -> (uni_fork::PromoteReport, Vec<(String, Vid
             Some(&baseline),
         )
         .await
-    }
-    .unwrap();
+    };
 
     let deleted = sink.deleted.lock().unwrap().clone();
-    (report, deleted)
+    (result, deleted)
 }
 
 #[tokio::test]
-async fn c2b_delete_promotion_resolve_failure_is_counted_not_silent() {
-    let (report, deleted) = run_c2_delete(true).await;
-
-    assert!(
-        report.vertices_deletes_unverified > 0,
-        "a delete whose primary twin could not be resolved must be counted, not vanish"
-    );
-    assert_eq!(report.vertices_deleted, 0, "no delete actually happened");
-    assert!(
-        deleted.is_empty(),
-        "no delete may be issued to the sink when the resolve failed"
-    );
+async fn c2b_delete_promotion_resolve_failure_stops_the_promote() {
+    let (result, deleted) = run_c2_delete(true).await;
+    assert_lookup_error(result);
+    assert!(deleted.is_empty(), "no delete was issued");
 }
 
 #[tokio::test]
 async fn c2b_control_healthy_resolve_issues_the_delete() {
-    let (report, deleted) = run_c2_delete(false).await;
-
-    assert_eq!(report.vertices_deleted, 1, "the delete is promoted");
+    let (result, deleted) = run_c2_delete(false).await;
+    assert_eq!(
+        result.unwrap().vertices_deleted,
+        1,
+        "the delete is promoted"
+    );
     assert_eq!(deleted.len(), 1, "the sink received the delete");
     assert_eq!(deleted[0].0, "Person");
-    assert_eq!(
-        report.vertices_deletes_unverified, 0,
-        "a healthy resolve leaves nothing unverified"
+}
+
+/// A promote without an edge pattern reports how many edges the fork has. When
+/// they cannot be counted it must say so, not report none.
+#[tokio::test]
+async fn a_failed_count_of_the_forks_edges_is_reported() {
+    let schema = schema_with_person().await;
+    schema
+        .add_edge_type("KNOWS", vec!["Person".into()], vec!["Person".into()])
+        .unwrap();
+    let (_dir_fork, fork_inner) = c1_fork_host(schema.clone()).await;
+    let (_dir_prim, primary_inner) = c1_primary_inner(schema.clone()).await;
+    let fork_host = FailingQueryHost {
+        inner: fork_inner,
+        fail_containing: "RETURN count(r)",
+    };
+    let result = run_promote(
+        "f",
+        &fork_host,
+        &never_fails(primary_inner),
+        &RecordingSink::default(),
+        &[PromotePattern::label("Person")],
+        &PromoteOptions::insert_only(),
+        None,
+    )
+    .await;
+    let edges = result.map(|r| r.edges_skipped);
+    assert!(
+        edges.is_err(),
+        "the fork's edges were reported as {edges:?}"
     );
+}
+
+/// The content lookup of an insert, and of an edge's endpoints.
+#[tokio::test]
+async fn a_failed_content_lookup_stops_the_promote() {
+    let schema = schema_with_person().await;
+    // The vertex pattern alone, then the edge pattern alone, whose endpoints
+    // are then looked up on primary.
+    for pattern in c1_patterns() {
+        let (_dir_fork, fork_host) = c1_fork_host(schema.clone()).await;
+        let (_dir_prim, primary_inner) = c1_primary_inner(schema.clone()).await;
+        let primary_host = FailingQueryHost {
+            inner: primary_inner,
+            fail_containing: "RETURN n",
+        };
+        let sink = RecordingSink::default();
+        let result = run_promote(
+            "f",
+            &never_fails(fork_host),
+            &primary_host,
+            &sink,
+            &[pattern],
+            &PromoteOptions::insert_only(),
+            None,
+        )
+        .await;
+        assert_lookup_error(result);
+        assert_eq!(*sink.inserted.lock().unwrap(), 0);
+        assert_eq!(*sink.edges.lock().unwrap(), 0);
+    }
 }

@@ -588,11 +588,13 @@ pub async fn delete_branch(uri: &str, branch: &str) -> Result<()> {
         // Probe the shallow-clone path to catch zombies that have no
         // BranchContents but still occupy `tree/{branch}`.
         let zombie_uri = format!("{uri}/tree/{branch}");
-        if super::lance_directory::open_dataset_uri(&zombie_uri)
+        match super::lance_directory::open_dataset_uri(&zombie_uri)
             .await
-            .is_err()
+            .map_err(anyhow::Error::from)
         {
-            return Ok(());
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(()),
+            // Something is there, readable or not: delete it.
+            Ok(_) | Err(_) => {}
         }
     }
 
@@ -760,7 +762,7 @@ pub async fn publish_recorded_on_branch(
         .with_context(|| format!("open branch {branch} on {uri} to complete a publish"))?;
     // The branch's own history, from its first version: the bound a primary
     // table records is a primary version and means nothing on a branch.
-    if crate::backend::lance::staged_append_committed(&on_branch, &paths, None).await {
+    if crate::backend::lance::staged_append_committed(&on_branch, &paths, None).await? {
         return Ok(RecordedPublish::AlreadyPublished);
     }
     let data_dir = on_branch.data_dir();

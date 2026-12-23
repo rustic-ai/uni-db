@@ -29,7 +29,7 @@ use crate::storage::inverted_index::InvertedIndex;
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::vertex::VertexDataset;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use arrow_array::{Array, Float32Array, TimestampNanosecondArray, UInt64Array};
 use object_store::ObjectStore;
 #[cfg(feature = "lance-backend")]
@@ -38,7 +38,6 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::warn;
 use uni_common::config::UniConfig;
 #[cfg(feature = "lance-backend")]
 use uni_common::core::id::UniId;
@@ -1098,15 +1097,12 @@ impl StorageManager {
             .pinned_versions()
             .raise_horizon(horizon);
 
-        // Rebuild VidLabelsIndex from persisted vertices. A failure leaves the
-        // empty index in place; flush-time updates then repopulate it
-        // incrementally, so reads degrade rather than break.
-        if let Err(e) = sm.rebuild_vid_labels_index().await {
-            warn!(
-                "Failed to rebuild VidLabelsIndex on startup: {}. Falling back to storage queries.",
-                e
-            );
-        }
+        // The index of every stored vertex's labels. Nothing stands in for it:
+        // a traversal keeps a target whose labels it does not know, so opening
+        // with an empty one made `(a)-->(b:B)` match targets of any label.
+        sm.rebuild_vid_labels_index()
+            .await
+            .context("could not read the stored vertices' labels")?;
 
         Ok(sm)
     }
@@ -2423,9 +2419,8 @@ impl StorageManager {
         // UID mappings for the live rows, stamped with each row's own
         // version, as the flush that would have written them stamps its own.
         #[cfg(feature = "lance-backend")]
-        if !live_rows.is_empty()
-            && let Ok(uid_index) = self.uid_index(label)
-        {
+        if !live_rows.is_empty() {
+            let uid_index = self.uid_index(label)?;
             let props_by_vid: HashMap<Vid, &uni_common::Properties> = vertices
                 .iter()
                 .zip(&deleted)
@@ -3708,7 +3703,9 @@ impl StorageManager {
                 if !backend.table_exists(&tbl_name).await? {
                     continue;
                 }
-                let row_count = backend.count_rows(&tbl_name, None).await.unwrap_or(0);
+                // A table that cannot be read fails the refresh, which keeps
+                // the last status; counting it as empty hid its backlog.
+                let row_count = backend.count_rows(&tbl_name, None).await?;
                 if row_count == 0 {
                     continue;
                 }
@@ -3717,9 +3714,7 @@ impl StorageManager {
                 // Query oldest _created_at for age tracking
                 let request =
                     ScanRequest::all(&tbl_name).with_columns(vec!["_created_at".to_string()]);
-                let Ok(batches) = backend.scan(request).await else {
-                    continue;
-                };
+                let batches = backend.scan(request).await?;
                 for batch in batches {
                     let Some(col) = batch
                         .column_by_name("_created_at")
@@ -5113,6 +5108,11 @@ impl StorageManager {
     /// `_deleted` is false instead returned deleted vertices too, and inverting
     /// the map for a reused `ext_id` could then pick the dead VID.
     pub async fn get_vertex_ext_ids(&self) -> Result<std::collections::HashMap<Vid, String>> {
+        // Test seam: the read fails. No-op unless built with
+        // `--features failpoints`.
+        fail::fail_point!("storage::vertex-ext-ids", |_| Err(anyhow!(
+            "injected ext_id read failure"
+        )));
         use arrow_array::{BooleanArray, StringArray};
         let backend = self.backend.as_ref();
         let vtable = table_names::main_vertex_table_name();
@@ -5848,7 +5848,7 @@ impl StorageManager {
             // (limit = full row count) and rank by the exact L1 re-score below.
             // O(N) — the inherent cost of exact L1, which cannot use an ANN index.
             let fetch_k = if matches!(metric, DistanceMetric::L1) {
-                backend.count_rows(&name, None).await.unwrap_or(k).max(k)
+                backend.count_rows(&name, None).await?.max(k)
             } else {
                 // Each buffered VID can shadow at most one latest disk row.
                 // Fetch enough unaffected neighbors even when every shadowed
@@ -7067,11 +7067,7 @@ impl StorageManager {
                     if unresolved.is_empty() {
                         break;
                     }
-                    let adj_ds =
-                        match self.adjacency_dataset(etype_name, current_src_label, dir_str) {
-                            Ok(ds) => ds,
-                            Err(_) => continue,
-                        };
+                    let adj_ds = self.adjacency_dataset(etype_name, current_src_label, dir_str)?;
                     let mut found: HashMap<Vid, (Vec<Vid>, Vec<Eid>)> = HashMap::new();
                     for chunk in unresolved.chunks(MAX_SUBGRAPH_VIDS_PER_SCAN) {
                         found.extend(adj_ds.read_adjacency_backend_batch(backend, chunk).await?);

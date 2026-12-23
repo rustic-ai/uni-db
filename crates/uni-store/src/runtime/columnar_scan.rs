@@ -280,8 +280,13 @@ pub fn build_all_props_column_for_schema_scan(
         //    moved a string `ext_id` into
         if let Some(arr) = overflow_arr
             && !arr.is_null(i)
-            && let Ok(uni_common::Value::Map(map)) =
-                uni_common::cypher_value_codec::decode(arr.value(i))
+            && let uni_common::Value::Map(map) =
+                uni_common::cypher_value_codec::decode(arr.value(i)).map_err(|e| {
+                    anyhow::anyhow!(
+                        "the undeclared properties of vertex {} failed to decode: {e}",
+                        vid.as_u64()
+                    )
+                })?
         {
             crate::storage::property_builder::merge_overflow_into(&mut merged_props, map);
         }
@@ -3197,6 +3202,28 @@ mod tests {
             Some(&Value::String("only-in-blob".into())),
             "schemaless keys must still come through from the blob"
         );
+    }
+
+    /// Undeclared properties that do not decode are an error; the row used to
+    /// come back without them.
+    #[test]
+    fn all_props_refuse_a_blob_that_does_not_decode() {
+        let blob = arrow_array::LargeBinaryArray::from(vec![Some(b"\xffnot a value".as_slice())]);
+        let vids = UInt64Array::from(vec![7u64]);
+        let batch = RecordBatch::try_from_iter([
+            ("_vid", Arc::new(vids.clone()) as ArrayRef),
+            ("overflow_json", Arc::new(blob.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let error = build_all_props_column_for_schema_scan(
+            &batch,
+            &vids,
+            Some(&blob),
+            &[],
+            &L0Context::empty(),
+        )
+        .expect_err("the blob does not decode");
+        assert!(error.to_string().contains("vertex 7"), "{error}");
     }
 
     /// Helper to build a RecordBatch with _vid, _deleted, _version columns for testing.

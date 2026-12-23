@@ -2884,7 +2884,7 @@ async fn record_provenance(
         for row_idx in 0..delta_batch.num_rows() {
             let row_hash =
                 provenance_fact_hash(&rule.name, delta_batch, &derivation_indices, row_idx);
-            let fact_row = batch_row_to_value_map(delta_batch, row_idx);
+            let fact_row = batch_row_to_value_map(delta_batch, row_idx)?;
             let clause_index =
                 find_clause_for_row(rule, &attribution, delta_batch, &hash_indices, row_idx)?;
 
@@ -3645,7 +3645,7 @@ pub(crate) async fn record_provenance_nonrecursive(
                     provenance_fact_hash(&rule.name, batch, &derivation_indices, row_idx);
                 // The body row: the model call is looked up by its features,
                 // which the fact the annotation describes does not carry.
-                let invocation_row = batch_row_to_value_map(batch, row_idx);
+                let invocation_row = batch_row_to_value_map(batch, row_idx)?;
                 let fact_row: HashMap<String, Value> = invocation_row
                     .iter()
                     .filter(|(name, _)| !super::locy_lineage::is_transient_column(name))
@@ -3764,10 +3764,17 @@ fn find_clause_for_row(
 }
 
 /// Convert a single row from a `RecordBatch` at `row_idx` into a `HashMap<String, Value>`.
+///
+/// Leaves out the lineage columns (`__lin_*`), which hold hashes and proof
+/// supports, not values.
+///
+/// # Errors
+///
+/// A cell that does not decode, naming its column.
 fn batch_row_to_value_map(
     batch: &RecordBatch,
     row_idx: usize,
-) -> std::collections::HashMap<String, Value> {
+) -> DFResult<std::collections::HashMap<String, Value>> {
     use uni_store::storage::arrow_convert::arrow_to_value;
 
     let schema = batch.schema();
@@ -3775,23 +3782,21 @@ fn batch_row_to_value_map(
         .fields()
         .iter()
         .enumerate()
+        .filter(|(_, field)| {
+            !field
+                .name()
+                .starts_with(crate::query::planner_locy_types::LIN_COL_PREFIX)
+        })
         .map(|(col_idx, field)| {
             let col = batch.column(col_idx);
-            // Documented exception (#233 class): this builds a plain
-            // `HashMap` and has no error channel. Logged, then degraded.
             let hint = uni_store::storage::arrow_convert::type_hint_for_field(field);
-            let val = match arrow_to_value(col.as_ref(), row_idx, hint) {
-                Ok(v) => v.canonical_entity(),
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        column = %field.name(),
-                        "fixpoint row: column failed to decode"
-                    );
-                    uni_common::Value::Null
-                }
-            };
-            (field.name().clone(), val)
+            let val = arrow_to_value(col.as_ref(), row_idx, hint).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "fact column `{}` failed to decode: {e:#}",
+                    field.name()
+                ))
+            })?;
+            Ok((field.name().clone(), val.canonical_entity()))
         })
         .collect()
 }
@@ -4195,10 +4200,10 @@ enum FeatureValueSrc {
 }
 
 impl FeatureValueSrc {
-    fn resolve(&self, batch: &RecordBatch, row_idx: usize) -> uni_common::Value {
+    fn resolve(&self, batch: &RecordBatch, row_idx: usize) -> DFResult<uni_common::Value> {
         match self {
             FeatureValueSrc::Col(idx) => extract_common_value(batch.column(*idx).as_ref(), row_idx),
-            FeatureValueSrc::Const(v) => v.clone(),
+            FeatureValueSrc::Const(v) => Ok(v.clone()),
         }
     }
 }
@@ -4207,11 +4212,11 @@ impl FeatureResolver {
     fn eval_row(&self, batch: &RecordBatch, row_idx: usize) -> DFResult<uni_locy::FeatureValue> {
         match &self.kind {
             FeatureResolverKind::Direct(idx) => {
-                Ok(extract_feature_value(batch.column(*idx).as_ref(), row_idx))
+                extract_feature_value(batch.column(*idx).as_ref(), row_idx)
             }
             FeatureResolverKind::SimilarTo { left, right } => {
-                let lv = left.resolve(batch, row_idx);
-                let rv = right.resolve(batch, row_idx);
+                let lv = left.resolve(batch, row_idx)?;
+                let rv = right.resolve(batch, row_idx)?;
                 match crate::query::similar_to::eval_similar_to_pure(&lv, &rv) {
                     Ok(uni_common::Value::Float(f)) => Ok(uni_locy::FeatureValue::Float(f)),
                     Ok(_) => Ok(uni_locy::FeatureValue::Null),
@@ -4265,7 +4270,7 @@ impl FeatureResolver {
                     // and pull the VID. This is the common case for
                     // bare-variable subjects where no `_vid` hidden
                     // column was materialized.
-                    match extract_common_value(col.as_ref(), row_idx) {
+                    match extract_common_value(col.as_ref(), row_idx)? {
                         uni_common::Value::Node(n) => Some(n.vid.as_u64()),
                         uni_common::Value::Int(i) => Some(i as u64),
                         _ => None,
@@ -4281,7 +4286,8 @@ impl FeatureResolver {
                 op,
                 vid_to_values,
             } => {
-                let vid_opt = extract_vid_from_column(batch.column(*subject_col).as_ref(), row_idx);
+                let vid_opt =
+                    extract_vid_from_column(batch.column(*subject_col).as_ref(), row_idx)?;
                 Ok(vid_opt
                     .and_then(|v| vid_to_values.get(&v))
                     .and_then(|values| op.apply(values))
@@ -4296,21 +4302,21 @@ impl FeatureResolver {
 /// common shapes: `_vid` UInt64 columns, Int64 columns, and Node-encoded
 /// LargeBinary columns (the standard `uni_common::Value::Node` codec
 /// representation for a bare variable column).
-fn extract_vid_from_column(col: &dyn arrow_array::Array, row_idx: usize) -> Option<u64> {
+fn extract_vid_from_column(col: &dyn arrow_array::Array, row_idx: usize) -> DFResult<Option<u64>> {
     if col.is_null(row_idx) {
-        return None;
+        return Ok(None);
     }
     if let Some(arr) = col.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return Some(arr.value(row_idx));
+        return Ok(Some(arr.value(row_idx)));
     }
     if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int64Array>() {
-        return Some(arr.value(row_idx) as u64);
+        return Ok(Some(arr.value(row_idx) as u64));
     }
-    match extract_common_value(col, row_idx) {
+    Ok(match extract_common_value(col, row_idx)? {
         uni_common::Value::Node(n) => Some(n.vid.as_u64()),
         uni_common::Value::Int(i) => Some(i as u64),
         _ => None,
-    }
+    })
 }
 
 fn build_feature_resolvers(
@@ -5037,7 +5043,7 @@ async fn precompute_neighbor_feature_maps(
                 };
                 let col = batch.column(col_idx);
                 for row in 0..batch.num_rows() {
-                    if let Some(v) = extract_vid_from_column(col.as_ref(), row) {
+                    if let Some(v) = extract_vid_from_column(col.as_ref(), row)? {
                         subject_vids.insert(v);
                     }
                 }
@@ -5166,7 +5172,7 @@ fn build_path_context_lookup(
             } else {
                 continue;
             };
-            let v = extract_feature_value(value_col.as_ref(), row);
+            let v = extract_feature_value(value_col.as_ref(), row)?;
             // Last write wins on duplicates; derived rules typically have
             // unique KEY values, so this is a defensive guard.
             out.insert(vid, v);
@@ -5175,83 +5181,75 @@ fn build_path_context_lookup(
     Ok(out)
 }
 
-/// Extract a `uni_common::Value` from one row of an Arrow column.
-/// Used by the Phase D `similar_to` feature resolver, which needs
-/// the raw `Value` (especially `Value::Vector(Vec<f32>)`) to feed
-/// `eval_similar_to_pure`.
-fn extract_common_value(col: &dyn arrow_array::Array, row_idx: usize) -> uni_common::Value {
-    use arrow_array::{BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray};
+/// One cell of an Arrow column as a value, for a model feature.
+///
+/// # Errors
+///
+/// A cell that does not decode. It used to read as NULL, as did every column
+/// type the former hand-written conversion did not know (a date, a list).
+fn extract_common_value(
+    col: &dyn arrow_array::Array,
+    row_idx: usize,
+) -> DFResult<uni_common::Value> {
+    let undecodable = |e: &dyn std::fmt::Display| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "a model feature's value failed to decode: {e}"
+        ))
+    };
     if col.is_null(row_idx) {
-        return uni_common::Value::Null;
+        return Ok(uni_common::Value::Null);
     }
-    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-        return uni_common::Value::Float(a.value(row_idx));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-        return uni_common::Value::Int(a.value(row_idx));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
-        return uni_common::Value::Bool(a.value(row_idx));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-        return uni_common::Value::String(a.value(row_idx).to_string());
-    }
-    if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
-        return uni_common::Value::String(a.value(row_idx).to_string());
-    }
-    // `Utf8View`. Falls through to `Null` without this arm, silently.
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::StringViewArray>() {
-        return uni_common::Value::String(a.value(row_idx).to_string());
-    }
+    // `arrow_to_value` reads bytes it cannot decode as opaque `Bytes`; no
+    // feature is opaque bytes, so here they are an error.
     if let Some(b) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
         let bytes = b.value(row_idx);
         if bytes.is_empty() {
-            return uni_common::Value::Null;
+            return Ok(uni_common::Value::Null);
         }
-        // Documented exception (#233 class): `extract_common_value` is
-        // infallible with several callers inside the fixpoint loop, so a
-        // corrupt cell has no error channel here. Logged, then degraded.
-        return match uni_common::cypher_value_codec::decode(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = %e, "Locy value: CypherValue failed to decode");
-                uni_common::Value::Null
-            }
-        };
+        return uni_common::cypher_value_codec::decode(bytes).map_err(|e| undecodable(&e));
     }
-    uni_common::Value::Null
+    uni_store::storage::arrow_convert::arrow_to_value(col, row_idx, None)
+        .map_err(|e| undecodable(&e))
 }
 
-fn extract_feature_value(col: &dyn arrow_array::Array, row_idx: usize) -> uni_locy::FeatureValue {
+/// One cell of an Arrow column as a feature value.
+///
+/// # Errors
+///
+/// A cell that does not decode.
+fn extract_feature_value(
+    col: &dyn arrow_array::Array,
+    row_idx: usize,
+) -> DFResult<uni_locy::FeatureValue> {
     use arrow_array::{
         Array, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
     };
     if col.is_null(row_idx) {
-        return uni_locy::FeatureValue::Null;
+        return Ok(uni_locy::FeatureValue::Null);
     }
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-        return uni_locy::FeatureValue::Float(a.value(row_idx));
+        return Ok(uni_locy::FeatureValue::Float(a.value(row_idx)));
     }
     if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-        return uni_locy::FeatureValue::Int(a.value(row_idx));
+        return Ok(uni_locy::FeatureValue::Int(a.value(row_idx)));
     }
     // A node variable's column holds its vid. A node is passed as its vid, as
     // CALIBRATE and the EXPLAIN reconstruction pass it.
     if let Some(a) = col.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return uni_locy::FeatureValue::Int(a.value(row_idx) as i64);
+        return Ok(uni_locy::FeatureValue::Int(a.value(row_idx) as i64));
     }
     if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
-        return uni_locy::FeatureValue::Bool(a.value(row_idx));
+        return Ok(uni_locy::FeatureValue::Bool(a.value(row_idx)));
     }
     if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-        return uni_locy::FeatureValue::String(a.value(row_idx).to_string());
+        return Ok(uni_locy::FeatureValue::String(a.value(row_idx).to_string()));
     }
     if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
-        return uni_locy::FeatureValue::String(a.value(row_idx).to_string());
+        return Ok(uni_locy::FeatureValue::String(a.value(row_idx).to_string()));
     }
     // `Utf8View`. Falls through to `FeatureValue::Null` without this arm.
     if let Some(a) = col.as_any().downcast_ref::<arrow_array::StringViewArray>() {
-        return uni_locy::FeatureValue::String(a.value(row_idx).to_string());
+        return Ok(uni_locy::FeatureValue::String(a.value(row_idx).to_string()));
     }
     // A declared `VECTOR(N)` column, or a list of numbers.
     let float_values = |values: arrow_array::ArrayRef| -> Option<Vec<f32>> {
@@ -5270,37 +5268,24 @@ fn extract_feature_value(col: &dyn arrow_array::Array, row_idx: usize) -> uni_lo
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
-        return float_values(a.value(row_idx))
-            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector);
+        return Ok(float_values(a.value(row_idx))
+            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector));
     }
     if let Some(a) = col.as_any().downcast_ref::<arrow_array::ListArray>() {
-        return float_values(a.value(row_idx))
-            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector);
+        return Ok(float_values(a.value(row_idx))
+            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector));
     }
     if let Some(a) = col.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-        return float_values(a.value(row_idx))
-            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector);
+        return Ok(float_values(a.value(row_idx))
+            .map_or(uni_locy::FeatureValue::Null, uni_locy::FeatureValue::Vector));
     }
     // Schema-less property storage: values arrive as LargeBinary
     // MessagePack-encoded `CypherValue`. Decode via the standard codec
     // and project the result to the matching `FeatureValue` variant.
-    if let Some(b) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let bytes = b.value(row_idx);
-        if bytes.is_empty() {
-            return uni_locy::FeatureValue::Null;
-        }
-        // Documented exception (#233 class), as `extract_common_value` above:
-        // `extract_feature_value` is infallible by signature.
-        let v = match uni_common::cypher_value_codec::decode(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = %e, "Locy feature: CypherValue failed to decode");
-                uni_common::Value::Null
-            }
-        };
-        return super::locy_calibrate::value_to_feature(&v);
-    }
-    uni_locy::FeatureValue::Null
+    // Every other column type takes the same road.
+    Ok(super::locy_calibrate::value_to_feature(
+        &extract_common_value(col, row_idx)?,
+    ))
 }
 
 /// Writes every scan's resting view before a rule's clauses are evaluated.
@@ -6681,6 +6666,30 @@ mod tests {
     use super::*;
     use arrow_array::{Float64Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
+
+    /// Fact rows and model features used to read an undecodable cell as NULL.
+    #[test]
+    fn an_undecodable_cell_is_an_error() {
+        let blob = arrow_array::LargeBinaryArray::from(vec![b"\xff\xfe nothing".as_slice()]);
+        let decimal: arrow_array::ArrayRef =
+            Arc::new(arrow_array::Decimal128Array::from(vec![5_i128]));
+        let batch = RecordBatch::try_from_iter([("amount", decimal)]).unwrap();
+        let read: Vec<_> = [
+            (
+                "feature value",
+                format!("{:?}", extract_common_value(&blob, 0)),
+            ),
+            ("feature", format!("{:?}", extract_feature_value(&blob, 0))),
+            (
+                "fact row",
+                format!("{:?}", batch_row_to_value_map(&batch, 0)),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.starts_with("Err("))
+        .collect();
+        assert!(read.is_empty(), "read as {read:?}");
+    }
 
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![

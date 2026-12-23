@@ -216,19 +216,19 @@ pub async fn backup_store(storage: &StorageManager, dest: &StoreLocation) -> Res
             }
             // A store from before the catalog directory keeps its schema at
             // the root; read-only opens never migrate it.
-            if src_meta
-                .head(&Path::from("catalog/schema.json"))
-                .await
-                .is_err()
-            {
-                copy_if_present(
-                    &src_meta,
-                    "schema.json",
-                    "catalog/schema.json",
-                    &dest_meta,
-                    &mut report,
-                )
-                .await?;
+            match src_meta.head(&Path::from("catalog/schema.json")).await {
+                Ok(_) => {}
+                Err(object_store::Error::NotFound { .. }) => {
+                    copy_if_present(
+                        &src_meta,
+                        "schema.json",
+                        "catalog/schema.json",
+                        &dest_meta,
+                        &mut report,
+                    )
+                    .await?;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         None => {

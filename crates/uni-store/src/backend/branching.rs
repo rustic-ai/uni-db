@@ -206,10 +206,7 @@ pub trait ForkBranching: Send + Sync + 'static {
         table: &str,
         branch: &str,
         staged: Vec<Box<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<()> {
-        let _ = (table, branch, staged);
-        Ok(())
-    }
+    ) -> Result<()>;
 
     /// A durable description of payloads from [`Self::stage_on_branch`], from
     /// which [`Self::publish_staged_record_on_branch`] can publish them in a

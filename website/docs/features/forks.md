@@ -220,19 +220,12 @@ All inserts run inside a single primary transaction that commits at the end — 
     inherited and skipped edges to it. Vertices written from this release on
     match correctly; ones flushed earlier keep the old entry until rewritten.
 
-Three counters report work that completed but could **not be verified against
-primary**, because a lookup against primary failed rather than returning an
-answer. They are not errors — the promote still committed — but a nonzero value
-means the neighbouring counters understate the truth:
-
-| Counter | What could not be confirmed |
-|---|---|
-| `vertices_inserted_unverified` | Whether these vertices already existed on primary. They may be duplicates, and `vertices_skipped_uid_conflict` undercounts. |
-| `edges_inserted_unverified` | Whether these edges already existed on primary. They may be duplicates, and `edges_skipped_duplicate` undercounts. |
-| `vertices_deletes_unverified` | Whether rows marked for delete-promotion are still on primary. The delete was **not** issued and the rows remain. |
-
-Re-running the promote after the transient failure clears is safe: the dedup
-pass runs again and skips whatever did land.
+A promote inserts, updates, skips or deletes each row according to what primary
+already holds. When a lookup of that fails, the promote stops: it returns
+`UniError::ForkLifecycle` with stage `promote_lookup` (Python
+`UniForkLifecycleError`, `err.stage == "promote_lookup"`), whose source is the
+failure, and primary is left exactly as it was. Run the same promote again once
+the cause is gone.
 
 ### Promote options
 
@@ -269,7 +262,6 @@ let report = db
 | `vertices_deleted` | Primary vertices removed by delete-promotion. |
 | `vertices_skipped_no_ext_id_for_delete` | Removed fork-point rows without an `ext_id`; reported, not deleted. |
 | `vertices_conflicting` | Vertices edited on both sides since the fork point, resolved per `on_conflict`. |
-| `vertices_inserted_unverified`, `edges_inserted_unverified`, `vertices_deletes_unverified` | See the table above. |
 | `edges_inserted` | Edges inserted on primary. |
 | `edges_skipped_duplicate` | Fork edges skipped because primary already has an identical edge: same type, same endpoints and same properties. |
 | `edges_skipped_no_endpoint` | Fork edges skipped because an endpoint is not on primary. |

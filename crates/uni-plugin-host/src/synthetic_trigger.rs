@@ -88,7 +88,7 @@ impl SyntheticTriggerPlugin {
     ///
     /// Returns an error string when the signature JSON is malformed or has
     /// no `event_filter`, or the filter does not parse
-    /// ([`parse_event_filter`]).
+    /// (`parse_event_filter`).
     pub fn from_declaration(decl: &DeclaredPlugin) -> Result<Self, String> {
         let sig_meta: serde_json::Value = serde_json::from_str(&decl.signature_json)
             .map_err(|e| format!("signature_json parse: {e}"))?;

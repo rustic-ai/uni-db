@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tracing::warn;
 use uni_common::Properties;
 use uni_common::Result;
+use uni_common::UniError;
 use uni_common::Value;
 use uni_common::core::id::{UniId, Vid};
 
@@ -639,15 +640,20 @@ fn vid_in_list(vids: impl IntoIterator<Item = u64>) -> String {
 /// content scan of the label on primary ([`resolve_primary_vids_by_scan`]),
 /// which reads L0 as well; without it a second promote before primary's
 /// flush inserted every such vertex again.
+///
+/// # Errors
+///
+/// When any of the lookups fails. An absent UID in the answer means primary
+/// does not hold the row, and the caller inserts it on the strength of that.
 async fn batch_resolve_primary_vids<Q: ForkQueryHost + ?Sized>(
     primary: &Q,
     primary_storage: &Arc<uni_store::storage::manager::StorageManager>,
     label: &str,
     uids: &[UniId],
     primary_ext_ids: &HashMap<Vid, String>,
-) -> (HashMap<UniId, Vid>, bool) {
+) -> Result<HashMap<UniId, Vid>> {
     if uids.is_empty() {
-        return (HashMap::new(), false);
+        return Ok(HashMap::new());
     }
     // A label undeclared on primary (schemaless, #306) has no per-label
     // table and so no UidIndex: the flush registers UIDs only for declared
@@ -656,76 +662,75 @@ async fn batch_resolve_primary_vids<Q: ForkQueryHost + ?Sized>(
     if !primary.schema().schema().labels.contains_key(label) {
         return resolve_primary_vids_by_scan(primary, label, uids, primary_ext_ids).await;
     }
-    let (mut out, index_degraded) =
-        resolve_primary_vids_by_index(primary, primary_storage, label, uids, primary_ext_ids).await;
+    let Some(mut out) =
+        resolve_primary_vids_by_index(primary, primary_storage, label, uids, primary_ext_ids)
+            .await?
+    else {
+        // No index for the label (nothing flushed yet): read its rows.
+        return resolve_primary_vids_by_scan(primary, label, uids, primary_ext_ids).await;
+    };
     let misses: Vec<UniId> = uids
         .iter()
         .filter(|u| !out.contains_key(*u))
         .cloned()
         .collect();
     if misses.is_empty() {
-        return (out, index_degraded);
+        return Ok(out);
     }
     // The index holds flushed rows only, so a miss may still be a row primary
     // has not flushed. Only those rows are scanned: a promote of new vertices
     // into a large label must not read the whole label. A host that cannot
-    // list its unflushed rows gets the full scan, whose verdict then stands
-    // even when the index lookup itself failed.
+    // list its unflushed rows gets the full scan.
     match primary.unflushed_vids(label) {
-        Some(unflushed) if unflushed.is_empty() => (out, index_degraded),
+        Some(unflushed) if unflushed.is_empty() => {}
         Some(unflushed) => {
-            let (found, scan_degraded) = resolve_primary_vids_by_scan_among(
-                primary,
-                label,
-                &misses,
-                primary_ext_ids,
-                Some(&unflushed),
-            )
-            .await;
-            out.extend(found);
-            (out, index_degraded || scan_degraded)
+            out.extend(
+                resolve_primary_vids_by_scan_among(
+                    primary,
+                    label,
+                    &misses,
+                    primary_ext_ids,
+                    Some(&unflushed),
+                )
+                .await?,
+            );
         }
         None => {
-            let (found, scan_degraded) =
-                resolve_primary_vids_by_scan(primary, label, &misses, primary_ext_ids).await;
-            out.extend(found);
-            (out, scan_degraded)
+            out.extend(
+                resolve_primary_vids_by_scan(primary, label, &misses, primary_ext_ids).await?,
+            );
         }
     }
+    Ok(out)
 }
 
 /// The UidIndex half of [`batch_resolve_primary_vids`]: flushed rows only.
+/// `None` when the label has no index.
 async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
     primary: &Q,
     primary_storage: &Arc<uni_store::storage::manager::StorageManager>,
     label: &str,
     uids: &[UniId],
     primary_ext_ids: &HashMap<Vid, String>,
-) -> (HashMap<UniId, Vid>, bool) {
-    // NOTE: every error path below degrades to whatever has been
-    // resolved so far (an empty or partial map) rather than
-    // propagating. This is deliberate: `run_promote` treats an
-    // unresolved UID as "not present on primary" and inserts it, so a
-    // transient resolve failure must not abort the promote. The returned
-    // `degraded` flag (M5) tells the caller that "absent" was inferred
-    // from a failed resolve, so the resulting inserts are unverified and
-    // may be duplicates — surfaced as `vertices_inserted_unverified`.
+) -> Result<Option<HashMap<UniId, Vid>>> {
     let mut out: HashMap<UniId, Vid> = HashMap::new();
     // Collect *all* candidate VIDs per UID by scanning the shared
     // UidIndex with an IN filter. The shared index is not
     // branch-isolated, so a single UID may have a fork-only VID and
     // a primary VID both registered — we keep both and let the
     // primary Cypher MATCH below decide which is real.
-    // A missing index or a failed scan both degrade to "not present" (the
-    // `degraded` flag tells the caller the resulting inserts are unverified).
-    let Ok(uix) = primary_storage.uid_index(label) else {
-        return (out, true);
-    };
-    let Ok(candidates_per_uid) = uix.resolve_all_vids(uids).await else {
-        return (out, true);
+    let uix = primary_storage
+        .uid_index(label)
+        .map_err(UniError::Internal)?;
+    let Some(candidates_per_uid) = uix
+        .resolve_all_vids(uids)
+        .await
+        .map_err(UniError::Internal)?
+    else {
+        return Ok(None);
     };
     if candidates_per_uid.is_empty() {
-        return (out, false);
+        return Ok(Some(out));
     }
     // Single Cypher with IN clause over every candidate VID across
     // every UID. Primary's branched backend filters out fork-only
@@ -743,9 +748,7 @@ async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
         escape_backticks(label),
         vid_in_list(vid_set)
     );
-    let Ok(rs) = primary.query(&cypher).await else {
-        return (out, true);
-    };
+    let rs = primary.query(&cypher).await?;
     // vid → live content-UID for every present candidate vertex, recomputed from
     // its current props with `ext_id` re-injected to mirror the registered UID.
     let mut live_uid_by_vid: HashMap<u64, UniId> = HashMap::new();
@@ -770,7 +773,7 @@ async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
             out.insert(uid, vid);
         }
     }
-    (out, false)
+    Ok(Some(out))
 }
 
 /// Resolve content UIDs to primary VIDs by scanning `label` on primary.
@@ -780,14 +783,13 @@ async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
 /// (rows primary has not flushed yet). Hashes every live primary vertex of
 /// the label exactly as the index path re-verifies a candidate, so the
 /// two paths agree on what "present" means. One primary query, linear in
-/// the label's size. A failed query degrades exactly as the index path
-/// does: an empty map plus `degraded = true`.
+/// the label's size.
 async fn resolve_primary_vids_by_scan<Q: ForkQueryHost + ?Sized>(
     primary: &Q,
     label: &str,
     uids: &[UniId],
     primary_ext_ids: &HashMap<Vid, String>,
-) -> (HashMap<UniId, Vid>, bool) {
+) -> Result<HashMap<UniId, Vid>> {
     resolve_primary_vids_by_scan_among(primary, label, uids, primary_ext_ids, None).await
 }
 
@@ -799,7 +801,7 @@ async fn resolve_primary_vids_by_scan_among<Q: ForkQueryHost + ?Sized>(
     uids: &[UniId],
     primary_ext_ids: &HashMap<Vid, String>,
     among: Option<&[Vid]>,
-) -> (HashMap<UniId, Vid>, bool) {
+) -> Result<HashMap<UniId, Vid>> {
     let mut out: HashMap<UniId, Vid> = HashMap::new();
     let wanted: HashSet<&UniId> = uids.iter().collect();
     let cypher = match among {
@@ -810,9 +812,7 @@ async fn resolve_primary_vids_by_scan_among<Q: ForkQueryHost + ?Sized>(
             vid_in_list(vids.iter().map(|v| v.as_u64()))
         ),
     };
-    let Ok(rs) = primary.query(&cypher).await else {
-        return (out, true);
-    };
+    let rs = primary.query(&cypher).await?;
     for row in rs.rows() {
         let Some(Value::Node(node)) = row.value("n") else {
             continue;
@@ -826,7 +826,7 @@ async fn resolve_primary_vids_by_scan_among<Q: ForkQueryHost + ?Sized>(
             out.entry(uid).or_insert(node.vid);
         }
     }
-    (out, false)
+    Ok(out)
 }
 
 /// The declared CRDT properties of a fork row that were removed on the fork and
@@ -885,21 +885,20 @@ async fn replace_vertex<S: ForkPromoteSink + ?Sized>(
 /// `ext_id` is absent are not returned here and fall back to the
 /// content-UID path.
 ///
-/// A failed primary round-trip degrades to an empty map (treated as "not
-/// present" → insert), matching the deliberate non-aborting contract — but the
-/// second element of the returned pair says so, exactly as
-/// [`batch_resolve_primary_vids`] does. Without it an edited fork vertex whose
-/// lookup failed was inserted as a DUPLICATE instead of updated in place, and
-/// a delete-promotion was silently skipped, both reported as a clean promote.
+/// # Errors
+///
+/// When the primary round-trip fails. An `ext_id` missing from the answer means
+/// primary does not hold the row: an edited fork vertex is then inserted rather
+/// than updated in place, and a delete-promotion has nothing to delete.
 async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
     primary: &Q,
     primary_ext_ids: &HashMap<Vid, String>,
     label: &str,
     ext_ids: &HashSet<String>,
-) -> (HashMap<String, (Vid, Properties)>, bool) {
+) -> Result<HashMap<String, (Vid, Properties)>> {
     let mut out: HashMap<String, (Vid, Properties)> = HashMap::new();
     if ext_ids.is_empty() {
-        return (out, false);
+        return Ok(out);
     }
     // Invert primary's vid→ext_id map for just the candidate ext_ids.
     // `get_vertex_ext_ids` is not label-scoped, so the Cypher below
@@ -911,21 +910,18 @@ async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
         }
     }
     if ext_to_vid.is_empty() {
-        return (out, false);
+        return Ok(out);
     }
     let cypher = format!(
         "MATCH (n:`{}`) WHERE id(n) IN [{}] RETURN id(n) AS vid, n AS node",
         escape_backticks(label),
         vid_in_list(ext_to_vid.values().map(|v| v.as_u64()))
     );
-    let Ok(rs) = primary.query(&cypher).await else {
-        return (out, true);
-    };
+    let rs = primary.query(&cypher).await?;
     let mut vid_to_props: HashMap<u64, Properties> = HashMap::new();
     for row in rs.rows() {
-        if let Ok(vid) = row.get::<i64>("vid")
-            && let Some(Value::Node(node)) = row.value("node")
-        {
+        let vid = row.get::<i64>("vid")?;
+        if let Some(Value::Node(node)) = row.value("node") {
             vid_to_props.insert(vid as u64, node.properties.clone());
         }
     }
@@ -934,8 +930,25 @@ async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
             out.insert(eid, (vid, props.clone()));
         }
     }
-    (out, false)
+    Ok(out)
 }
+
+/// The error for a promote that could not find out what primary already holds.
+///
+/// `what` names the rows in question. The promote stops there: inserting on a
+/// lookup that failed duplicated rows primary had.
+fn lookup_failed(fork_name: &str, what: &str, cause: UniError) -> UniError {
+    let message = format!("could not check primary for {what}, so nothing was promoted: {cause}");
+    UniError::ForkLifecycle {
+        name: fork_name.to_owned(),
+        stage: PROMOTE_LOOKUP_STAGE,
+        source: anyhow::Error::new(cause).context(message).into(),
+    }
+}
+
+/// The [`UniError::ForkLifecycle`] stage of a promote that stopped because a
+/// lookup against primary failed.
+pub const PROMOTE_LOOKUP_STAGE: &str = "promote_lookup";
 
 // ============================================================================
 // Promote engine
@@ -951,7 +964,19 @@ async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
 ///
 /// If the call contains no edge patterns, incidental edges on the fork
 /// are counted in `edges_skipped` and a tracing warning is emitted.
+///
+/// `fork_name` names the fork in errors.
+///
+/// # Errors
+///
+/// [`UniError::ForkLifecycle`] at stage [`PROMOTE_LOOKUP_STAGE`], with the
+/// failure as its source, when a lookup of what primary already holds fails:
+/// whether to insert, update, skip or delete a row is then unknown. Otherwise
+/// any error of the fork reads or of the sink. The caller must drop
+/// `primary_tx` uncommitted on any error; it may hold writes of earlier
+/// patterns.
 pub async fn run_promote<Q, S>(
+    fork_name: &str,
     fork: &Q,
     primary: &Q,
     primary_tx: &S,
@@ -978,7 +1003,9 @@ where
     // would make the delete-promotion pass read every baseline ext_id row as
     // "deleted on the fork" and mass-delete live primary vertices.
     let fork_ext_ids = vertex_ext_ids(fork).await?;
-    let primary_ext_ids = vertex_ext_ids(primary).await?;
+    let primary_ext_ids = vertex_ext_ids(primary)
+        .await
+        .map_err(|e| lookup_failed(fork_name, "its vertices' ext_ids", e))?;
     let mut any_edge_pattern = false;
     // Cache of vertices just promoted inside this call. Edge patterns
     // check this before falling back to primary's UidIndex + Cypher
@@ -1035,31 +1062,19 @@ where
                 // primary by their stable `(label, ext_id)` identity so a
                 // fork EDIT updates the existing vertex instead of inserting
                 // a twin. Only consulted when `options.upsert`.
-                let mut ext_resolve_degraded = false;
                 let ext_resolved: HashMap<String, (Vid, Properties)> = if options.upsert {
                     let ext_ids: HashSet<String> = candidates
                         .iter()
                         .filter_map(|(_, _, e)| e.clone())
                         .collect();
-                    let (m, degraded) =
-                        batch_resolve_primary_by_ext_id(primary, &primary_ext_ids, label, &ext_ids)
-                            .await;
-                    // A degraded ext_id resolve makes an EDITED fork vertex look
-                    // absent, so it is inserted as a duplicate instead of
-                    // updated in place. Same meaning as the content-UID path's
-                    // flag, so it feeds the same counter.
-                    ext_resolve_degraded = degraded;
-                    m
+                    batch_resolve_primary_by_ext_id(primary, &primary_ext_ids, label, &ext_ids)
+                        .await
+                        .map_err(|e| {
+                            lookup_failed(fork_name, &format!("the `{label}` rows by ext_id"), e)
+                        })?
                 } else {
                     HashMap::new()
                 };
-                if ext_resolve_degraded {
-                    warn!(
-                        label = %label,
-                        "promote could not resolve primary twins by ext_id; edited rows may be \
-                         inserted as duplicates instead of updated in place"
-                    );
-                }
 
                 // Per-label fork-point baseline (merge mode only).
                 let fork_point = baseline.and_then(|b| b.ext.get(label));
@@ -1127,17 +1142,17 @@ where
 
                 // Batch-resolve the remaining candidates by content-UID.
                 // Two queries total per pattern (UidIndex.resolve_uids +
-                // Cypher IN-clause verify) instead of 2N. `degraded` (M5)
-                // signals the resolve could not confirm presence.
+                // Cypher IN-clause verify) instead of 2N.
                 let uids_to_check: Vec<UniId> = uid_candidates.iter().map(|(u, _)| *u).collect();
-                let (on_primary, degraded) = batch_resolve_primary_vids(
+                let on_primary = batch_resolve_primary_vids(
                     primary,
                     &primary_storage,
                     label,
                     &uids_to_check,
                     &primary_ext_ids,
                 )
-                .await;
+                .await
+                .map_err(|e| lookup_failed(fork_name, &format!("the `{label}` rows"), e))?;
 
                 // `ext_id` is unique across the graph, so an insert-only twin of
                 // a vertex whose `ext_id` primary already holds cannot carry it:
@@ -1174,18 +1189,6 @@ where
                     }
                     report.vertices_inserted += n;
                     report.per_pattern_inserted[idx] = n;
-                    // M5: presence could not be confirmed for this batch, so
-                    // some of these inserts may be duplicates of existing
-                    // primary rows. Surface it instead of silently dup'ing.
-                    if degraded {
-                        report.vertices_inserted_unverified += n;
-                        warn!(
-                            label = %label,
-                            count = n,
-                            "promote inserted vertices whose primary presence could not be \
-                             confirmed (resolve degraded); they may be duplicates"
-                        );
-                    }
                 }
             }
             PromotePattern::Edge {
@@ -1279,21 +1282,20 @@ where
                     }
                 }
                 let mut endpoint_resolved: HashMap<(String, UniId), Vid> = HashMap::new();
-                let mut endpoints_degraded = false;
                 for (lbl, uid_set) in to_resolve {
                     let uid_vec: Vec<UniId> = uid_set.into_iter().collect();
-                    let (resolved, degraded) = batch_resolve_primary_vids(
+                    let resolved = batch_resolve_primary_vids(
                         primary,
                         &primary_storage,
                         &lbl,
                         &uid_vec,
                         &primary_ext_ids,
                     )
-                    .await;
-                    // The identical call on the vertex path consumes this; here
-                    // it was bound to `_degraded` and dropped, so an endpoint
-                    // that merely failed to resolve was reported as absent.
-                    endpoints_degraded |= degraded;
+                    .await
+                    .map_err(|e| {
+                        let what = format!("the `{lbl}` endpoints of `{edge_type}` edges");
+                        lookup_failed(fork_name, &what, e)
+                    })?;
                     for (uid, vid) in resolved {
                         endpoint_resolved.insert((lbl.clone(), uid), vid);
                     }
@@ -1315,7 +1317,6 @@ where
                     }
                 }
                 let mut primary_edge_uids: HashSet<UniId> = HashSet::new();
-                let mut dedup_degraded = false;
                 if !resolved_pairs.is_empty() {
                     let src_vids: HashSet<u64> =
                         resolved_pairs.iter().map(|(s, _)| s.as_u64()).collect();
@@ -1329,52 +1330,38 @@ where
                         vid_in_list(src_vids),
                         vid_in_list(dst_vids),
                     );
-                    // An `if let Ok` here left `primary_edge_uids` empty on a
-                    // query failure, so EVERY fork edge looked new and promote
-                    // inserted duplicates on primary — reported as a clean
-                    // `edges_inserted` with `edges_skipped_duplicate = 0`, and
-                    // durable. Record the failure instead of assuming absence.
-                    match primary.query(&dedup_cypher).await {
-                        Err(e) => {
-                            dedup_degraded = true;
-                            warn!(
-                                edge_type = %edge_type,
-                                error = %e,
-                                "promote could not pre-fetch primary's existing edges for \
-                                 dedup; inserted edges may be duplicates"
-                            );
-                        }
-                        Ok(rs) => {
-                            for row in rs.rows() {
-                                let (
-                                    Some(Value::Edge(existing)),
-                                    Some(Value::Node(ea)),
-                                    Some(Value::Node(eb)),
-                                ) = (row.value("r"), row.value("a"), row.value("b"))
-                                else {
-                                    continue;
-                                };
-                                let ea_label = ea.labels.first().cloned().unwrap_or_default();
-                                let eb_label = eb.labels.first().cloned().unwrap_or_default();
-                                let esrc = VertexDataset::compute_vertex_uid(
-                                    &ea_label,
-                                    ext_id_for(&primary_ext_ids, ea.vid),
-                                    &ea.properties,
-                                );
-                                let edst = VertexDataset::compute_vertex_uid(
-                                    &eb_label,
-                                    ext_id_for(&primary_ext_ids, eb.vid),
-                                    &eb.properties,
-                                );
-                                let euid = MainEdgeDataset::compute_edge_uid(
-                                    &esrc,
-                                    &edst,
-                                    edge_type,
-                                    &existing.properties,
-                                );
-                                primary_edge_uids.insert(euid);
-                            }
-                        }
+                    // Without the answer every fork edge would look new.
+                    let rs = primary.query(&dedup_cypher).await.map_err(|e| {
+                        lookup_failed(fork_name, &format!("existing `{edge_type}` edges"), e)
+                    })?;
+                    for row in rs.rows() {
+                        let (
+                            Some(Value::Edge(existing)),
+                            Some(Value::Node(ea)),
+                            Some(Value::Node(eb)),
+                        ) = (row.value("r"), row.value("a"), row.value("b"))
+                        else {
+                            continue;
+                        };
+                        let ea_label = ea.labels.first().cloned().unwrap_or_default();
+                        let eb_label = eb.labels.first().cloned().unwrap_or_default();
+                        let esrc = VertexDataset::compute_vertex_uid(
+                            &ea_label,
+                            ext_id_for(&primary_ext_ids, ea.vid),
+                            &ea.properties,
+                        );
+                        let edst = VertexDataset::compute_vertex_uid(
+                            &eb_label,
+                            ext_id_for(&primary_ext_ids, eb.vid),
+                            &eb.properties,
+                        );
+                        let euid = MainEdgeDataset::compute_edge_uid(
+                            &esrc,
+                            &edst,
+                            edge_type,
+                            &existing.properties,
+                        );
+                        primary_edge_uids.insert(euid);
                     }
                 }
 
@@ -1411,19 +1398,6 @@ where
                         .bulk_insert_edges(edge_type, edges_to_insert)
                         .await?;
                     report.edges_inserted += n;
-                    // Mirrors `vertices_inserted_unverified` on the vertex
-                    // path: either the dedup pre-fetch or the endpoint resolve
-                    // degraded, so these inserts may duplicate rows that are
-                    // already on primary.
-                    if dedup_degraded || endpoints_degraded {
-                        report.edges_inserted_unverified += n;
-                        warn!(
-                            edge_type = %edge_type,
-                            count = n,
-                            "promote inserted edges whose primary presence could not be \
-                             confirmed (resolve degraded); they may be duplicates"
-                        );
-                    }
                 }
                 report.per_pattern_inserted[idx] = pattern_inserted;
             }
@@ -1481,25 +1455,17 @@ where
                 if !deleted_ext.is_empty() {
                     // Resolve against primary NOW; delete only those still
                     // present (idempotent if primary already removed them).
-                    let (resolved, degraded) = batch_resolve_primary_by_ext_id(
+                    let resolved = batch_resolve_primary_by_ext_id(
                         primary,
                         &primary_ext_ids,
                         label,
                         &deleted_ext,
                     )
-                    .await;
-                    // A degraded resolve here means the delete is silently
-                    // SKIPPED — the row stays on primary and the report says
-                    // nothing. Count it rather than letting it disappear.
-                    if degraded {
-                        report.vertices_deletes_unverified += deleted_ext.len();
-                        warn!(
-                            label = %label,
-                            count = deleted_ext.len(),
-                            "promote could not resolve rows marked for delete-promotion; \
-                             they were left in place on primary"
-                        );
-                    }
+                    .await
+                    .map_err(|e| {
+                        let what = format!("the `{label}` rows the fork deleted");
+                        lookup_failed(fork_name, &what, e)
+                    })?;
                     for (eid, (pvid, pprops)) in resolved {
                         // A fork-delete racing a primary-edit: if primary's
                         // current props diverged from the fork-point baseline,
@@ -1542,11 +1508,8 @@ where
                 "MATCH ()-[r:`{}`]->() RETURN count(r) AS c",
                 escape_backticks(et)
             );
-            if let Ok(rs) = fork.query(&cypher).await
-                && let Some(row) = rs.rows().first()
-                && let Ok(c) = row.get::<i64>("c")
-            {
-                edge_seen += c as usize;
+            if let Some(row) = fork.query(&cypher).await?.rows().first() {
+                edge_seen += row.get::<i64>("c")? as usize;
             }
         }
         if edge_seen > 0 {

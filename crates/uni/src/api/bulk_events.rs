@@ -37,7 +37,9 @@ impl DbBulkEventSink {
     }
 }
 
-pub(crate) fn router(inner: &UniInner) -> Result<TriggerRouter, uni_common::UniError> {
+/// The strict router, which fails when any trigger's predicate does not
+/// compile: what refuses a load before it writes anything.
+fn router(inner: &UniInner) -> Result<TriggerRouter, uni_common::UniError> {
     let custom = inner.custom_functions.read().map_err(|_| {
         uni_common::UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
     })?;
@@ -80,7 +82,7 @@ impl BulkEventSink for DbBulkEventSink {
             };
             // The delivery holds no strong reference to the database: it
             // stops at the database's shutdown instead.
-            let announced = announce(&inner, load).await;
+            let announced = announce(&inner, load, LoadOrigin::Live).await;
             drop(inner);
             match announced {
                 Some(announced) => announced.deliver().await,
@@ -116,7 +118,12 @@ pub(crate) async fn deliver_recovered_loads(
     let mut streaming = Vec::new();
     for load in loads {
         let load_id = load.load_id.clone();
-        let Some(announced) = announce(inner, load.into_visible(Arc::clone(&inner.storage))).await
+        let Some(announced) = announce(
+            inner,
+            load.into_visible(Arc::clone(&inner.storage)),
+            LoadOrigin::Recovered,
+        )
+        .await
         else {
             return;
         };
@@ -180,6 +187,14 @@ impl AnnouncedLoad {
     }
 }
 
+/// Whether a load is announced by the commit that made it visible, or by the
+/// open that completed it after a crash.
+#[derive(Debug, Clone, Copy)]
+enum LoadOrigin {
+    Live,
+    Recovered,
+}
+
 /// Announce `load` in commit order: take its place in the order, then open
 /// its CDC stream and publish its notification. `None` on a database without
 /// a writer.
@@ -189,14 +204,39 @@ impl AnnouncedLoad {
 /// behind by a cancellation would be registered with CDC under no
 /// announcement. From the place on nothing awaits until the notification is
 /// published.
-async fn announce(inner: &Arc<UniInner>, load: VisibleLoad) -> Option<AnnouncedLoad> {
+///
+/// The load is durable, so a trigger whose predicate does not compile cannot
+/// refuse it: that trigger is left out and reported, and the others fire.
+async fn announce(
+    inner: &Arc<UniInner>,
+    load: VisibleLoad,
+    origin: LoadOrigin,
+) -> Option<AnnouncedLoad> {
     let writer = inner.writer.as_ref()?;
     // Subscribed before the shutdown check `deliver` starts with, so a
     // shutdown is seen whichever side of this it lands on.
     let shutdown = Arc::clone(&inner.shutdown_handle);
     let shutdown_rx = shutdown.subscribe();
-    let router = match router(inner) {
-        Ok(r) => Some(r),
+    let router = match crate::api::wal_recovery::recovery_router(inner) {
+        Ok((router, skipped)) => {
+            match origin {
+                LoadOrigin::Recovered => {
+                    crate::api::wal_recovery::record_skipped_triggers(inner, skipped, 1);
+                }
+                LoadOrigin::Live => {
+                    for skip in skipped {
+                        tracing::error!(
+                            load_id = %load.load_id,
+                            trigger = %skip.trigger,
+                            reason = %skip.reason,
+                            "bulk load events: this trigger does not fire for this load, \
+                             because its predicate does not compile",
+                        );
+                    }
+                }
+            }
+            Some(router)
+        }
         Err(e) => {
             tracing::error!(
                 load_id = %load.load_id,

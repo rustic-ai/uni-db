@@ -501,30 +501,39 @@ impl LanceDbBackend {
 /// references a data file in `paths`: the current manifest, or the Append
 /// transaction that first committed them (which survives a later rewrite of
 /// those fragments for as long as its version is retained).
+///
+/// # Errors
+///
+/// A retained version whose transaction cannot be read: "not committed" would
+/// then be a guess, and publishing on it could append the rows twice.
 pub(crate) async fn staged_append_committed(
     dataset: &lance::Dataset,
     paths: &HashSet<&str>,
     published_after: Option<u64>,
-) -> bool {
+) -> Result<bool> {
     let shown = dataset.fragments().iter().any(|f| {
         f.files
             .iter()
             .any(|file| paths.contains(file.path.as_str()))
     });
-    shown
+    Ok(shown
         || staged_append_version(dataset, paths, published_after)
-            .await
-            .is_some()
+            .await?
+            .is_some())
 }
 
 /// The version that committed the staged files `paths`, when some retained
 /// version did (see [`staged_append_committed`]): the Append transaction's
 /// version, or the current one when only the current manifest shows them.
+///
+/// # Errors
+///
+/// As for [`staged_append_committed`].
 pub(crate) async fn staged_append_version(
     dataset: &lance::Dataset,
     paths: &HashSet<&str>,
     published_after: Option<u64>,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     use lance::dataset::transaction::Operation;
 
     let references = |fragments: &[lance::table::format::Fragment]| {
@@ -538,15 +547,28 @@ pub(crate) async fn staged_append_version(
     let first = published_after.map_or(1, |v| v.saturating_add(1));
     for version in first..=current {
         // A pruned version (or one without a transaction file) cannot answer;
-        // the caller's file check covers what pruning can hide.
-        if let Ok(Some(transaction)) = dataset.read_transaction_by_version(version).await
+        // the caller's file check covers what pruning can hide. Any other
+        // failure leaves the question open.
+        let transaction = match dataset.read_transaction_by_version(version).await {
+            Ok(transaction) => transaction,
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                if crate::store_utils::is_dataset_not_found(&e) {
+                    continue;
+                }
+                return Err(e.context(format!(
+                    "could not read the transaction of version {version}"
+                )));
+            }
+        };
+        if let Some(transaction) = transaction
             && let Operation::Append { fragments } = &transaction.operation
             && references(fragments)
         {
-            return Some(version);
+            return Ok(Some(version));
         }
     }
-    references(dataset.fragments()).then_some(current)
+    Ok(references(dataset.fragments()).then_some(current))
 }
 
 #[async_trait]
@@ -745,6 +767,14 @@ impl StorageBackend for LanceDbBackend {
         if let Some(entry) = self.schema_cache.get(name) {
             return Ok(Some(entry.clone()));
         }
+        if self
+            .read_versions
+            .as_ref()
+            .is_some_and(|versions| !versions.contains_key(name))
+        {
+            // The table did not exist at this view's snapshot.
+            return Ok(None);
+        }
         match self.open_read(name).await {
             Ok(dataset) => {
                 // `Dataset::schema()` is Lance's own schema type; the trait
@@ -754,9 +784,19 @@ impl StorageBackend for LanceDbBackend {
                 self.schema_cache.insert(name.to_string(), schema.clone());
                 Ok(Some(schema))
             }
-            // Pre-existing behavior, preserved deliberately: any open failure
-            // reads as "table absent", which also hides real I/O errors.
-            Err(_) => Ok(None),
+            // A view names the versions it reads; one that is gone is lost,
+            // not absent.
+            Err(e) if self.read_versions.is_some() => Err(e),
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => Ok(None),
+            // A create cut off before its first commit leaves a directory
+            // with no version (see `LanceDirectory::is_committed`): no table.
+            Err(e) => {
+                if self.directory.is_committed(name).await? {
+                    Err(e)
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -1208,7 +1248,7 @@ impl StorageBackend for LanceDbBackend {
         let ticket = self.begin_commit(table_name)?;
         let dataset = Arc::new(self.directory.open(table_name).await?);
 
-        if let Some(landed) = staged_append_version(&dataset, &paths, published_after).await {
+        if let Some(landed) = staged_append_version(&dataset, &paths, published_after).await? {
             // Published before a crash. The store holds the table at the
             // version that published it -- not at its newest, which may
             // carry commits no manifest names (a compaction pass that ran

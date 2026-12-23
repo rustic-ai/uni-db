@@ -94,22 +94,25 @@ pub trait DerivedFactSource: Send + Sync {
     /// evaluation, so that `WHERE n.prop = X` style filters resolve
     /// against materialised Node properties instead of returning Null.
     ///
-    /// Default impl returns an empty map. Callers must handle missing
-    /// vids gracefully — typically by leaving the original
-    /// `Value::Int(vid)` in place. Native adapters override this.
-    async fn lookup_nodes_by_vids(&self, _vids: &[u64]) -> Result<HashMap<u64, Value>, LocyError> {
-        Ok(HashMap::new())
-    }
+    /// Callers must handle missing vids gracefully — typically by leaving
+    /// the original `Value::Int(vid)` in place. An adapter that cannot read
+    /// entities returns an error: an empty map says they do not exist.
+    ///
+    /// # Errors
+    ///
+    /// When the nodes cannot be read.
+    async fn lookup_nodes_by_vids(&self, vids: &[u64]) -> Result<HashMap<u64, Value>, LocyError>;
 
     /// Resolve relationship EIDs to their `Value::Edge`, as
     /// [`Self::lookup_nodes_by_vids`] resolves VIDs.
     ///
     /// A rule's facts carry a single-hop relationship as its EID, and EIDs
     /// overlap VIDs numerically, so an EID must never be resolved as a VID.
-    /// Default impl returns an empty map; native adapters override this.
-    async fn lookup_edges_by_eids(&self, _eids: &[u64]) -> Result<HashMap<u64, Value>, LocyError> {
-        Ok(HashMap::new())
-    }
+    ///
+    /// # Errors
+    ///
+    /// When the relationships cannot be read.
+    async fn lookup_edges_by_eids(&self, eids: &[u64]) -> Result<HashMap<u64, Value>, LocyError>;
 }
 
 /// DB operations needed by ASSUME, DERIVE, and ABDUCE.
@@ -216,10 +219,8 @@ pub trait LocyExecutionContext: DerivedFactSource {
     ///
     /// Equal tokens mean the outside state did not change in between.
     /// `None` when it cannot change (a pinned snapshot) or nothing can
-    /// write; the default.
-    fn base_state_token(&self) -> Option<u64> {
-        None
-    }
+    /// write.
+    fn base_state_token(&self) -> Option<u64>;
 
     /// The facts of the current state, when the adapter holds them.
     ///
@@ -247,24 +248,19 @@ pub trait LocyExecutionContext: DerivedFactSource {
     /// Commands stop there, as they do when the program's own run is cut
     /// short: the facts later commands would read are partial, and so is the
     /// result of the command that hit the cut, which is not reported. The
-    /// cut itself is, in the program's `incomplete`. The default never cuts.
-    fn is_cut_short(&self) -> bool {
-        false
-    }
+    /// cut itself is, in the program's `incomplete`.
+    fn is_cut_short(&self) -> bool;
 
     /// Fails when the program must stop now: its budget is spent
     /// ([`LocyError::Timeout`]) or it was cancelled.
     ///
     /// Work that runs inside no operator, an in-memory QUERY over the
     /// derived facts above all, calls it between rows, since no operator's
-    /// deadline or cancellation check can interrupt it. The default never
-    /// stops.
+    /// deadline or cancellation check can interrupt it.
     ///
     /// # Errors
     ///
     /// `LocyError::Timeout` once the budget is spent; an executor error
     /// reporting the cancellation once cancelled.
-    fn check_interrupt(&self) -> Result<(), LocyError> {
-        Ok(())
-    }
+    fn check_interrupt(&self) -> Result<(), LocyError>;
 }

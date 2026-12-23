@@ -2629,6 +2629,7 @@ class Uni:
         Each entry has ``trigger``, ``reason`` (the predicate's compile error)
         and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
         function registered only after the open cannot be routed for them.
+        A bulk load the open completed counts as one commit.
         """
         ...
     def background_task_count(self) -> int: ...
@@ -2813,6 +2814,7 @@ class AsyncUni:
         Each entry has ``trigger``, ``reason`` (the predicate's compile error)
         and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
         function registered only after the open cannot be routed for them.
+        A bulk load the open completed counts as one commit.
         """
         ...
     def background_task_count(self) -> int: ...
@@ -3680,7 +3682,6 @@ class PromoteReport:
     vertices_inserted: int
     vertices_updated: int
     vertices_skipped_no_op: int
-    vertices_inserted_unverified: int
     vertices_deleted: int
     vertices_skipped_no_ext_id_for_delete: int
     vertices_conflicting: int
@@ -3689,8 +3690,6 @@ class PromoteReport:
     edges_skipped: int
     edges_skipped_duplicate: int
     edges_skipped_no_endpoint: int
-    edges_inserted_unverified: int
-    vertices_deletes_unverified: int
     per_pattern_inserted: list[int]
 
 # Phase 4b — fork-related typed exceptions

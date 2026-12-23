@@ -69,15 +69,18 @@ pub(super) fn require_host<'a>(
 /// Convert a `ColumnarValue` (`ScalarValue::*` literal or `LargeBinary`
 /// JSON envelope produced by `procedure_call::value_to_columnar`) back
 /// into a `uni_common::Value`.
-pub(super) fn columnar_to_value(cv: &ColumnarValue) -> Value {
-    match cv {
+pub(super) fn columnar_to_value(cv: &ColumnarValue) -> Result<Value, FnError> {
+    let unreadable = |what: String| FnError::new(FnError::CODE_TYPE_COERCION, what);
+    Ok(match cv {
         ColumnarValue::Scalar(ScalarValue::Null) => Value::Null,
         ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => Value::Bool(*b),
         ColumnarValue::Scalar(ScalarValue::Boolean(None)) => Value::Null,
         ColumnarValue::Scalar(ScalarValue::Int64(Some(i))) => Value::Int(*i),
         ColumnarValue::Scalar(ScalarValue::Int32(Some(i))) => Value::Int(i64::from(*i)),
         ColumnarValue::Scalar(ScalarValue::UInt64(Some(u))) => {
-            i64::try_from(*u).map(Value::Int).unwrap_or(Value::Null)
+            Value::Int(i64::try_from(*u).map_err(|_| {
+                unreadable(format!("procedure argument {u} does not fit an integer"))
+            })?)
         }
         ColumnarValue::Scalar(ScalarValue::Float64(Some(f))) => Value::Float(*f),
         ColumnarValue::Scalar(ScalarValue::Float32(Some(f))) => Value::Float(f64::from(*f)),
@@ -89,16 +92,53 @@ pub(super) fn columnar_to_value(cv: &ColumnarValue) -> Value {
             // Vector / Node / Edge) as LargeBinary serde_json bytes via
             // `procedure_call::value_to_columnar`. Decode back via the
             // existing `From<serde_json::Value> for Value` impl.
-            match serde_json::from_slice::<serde_json::Value>(b) {
-                Ok(json) => json.into(),
-                Err(_) => Value::Null,
-            }
+            serde_json::from_slice::<serde_json::Value>(b)
+                .map_err(|e| unreadable(format!("procedure argument failed to decode: {e}")))?
+                .into()
         }
-        _ => Value::Null,
-    }
+        ColumnarValue::Scalar(s) if s.is_null() => Value::Null,
+        other => {
+            return Err(unreadable(format!(
+                "procedure argument of type {} is not supported",
+                other.data_type()
+            )));
+        }
+    })
 }
 
 /// Convert every arg in one shot.
-pub(super) fn columnar_args_to_values(args: &[ColumnarValue]) -> Vec<Value> {
+///
+/// # Errors
+///
+/// An argument that does not decode or has no Cypher value. It used to reach
+/// the procedure as NULL, as though the caller had left it out.
+pub(super) fn columnar_args_to_values(args: &[ColumnarValue]) -> Result<Vec<Value>, FnError> {
     args.iter().map(columnar_to_value).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_argument_that_cannot_be_read_is_an_error_not_null() {
+        for bad in [
+            ScalarValue::LargeBinary(Some(b"{not json".to_vec())),
+            ScalarValue::UInt64(Some(u64::MAX)),
+            ScalarValue::Date32(Some(1)),
+        ] {
+            let args = [ColumnarValue::Scalar(bad.clone())];
+            assert!(columnar_args_to_values(&args).is_err(), "{bad:?}");
+        }
+        let nulls = [
+            ScalarValue::Null,
+            ScalarValue::Int64(None),
+            ScalarValue::Date32(None),
+        ];
+        let nulls: Vec<_> = nulls.into_iter().map(ColumnarValue::Scalar).collect();
+        assert_eq!(
+            columnar_args_to_values(&nulls).unwrap(),
+            vec![Value::Null; 3]
+        );
+    }
 }

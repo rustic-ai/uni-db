@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+use uni_common::UniError;
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::l0_manager::L0Manager;
 use uni_store::runtime::property_manager::PropertyManager;
@@ -49,6 +50,11 @@ pub(crate) fn affected(l0: &L0Buffer) -> (Vec<String>, Vec<String>) {
 /// `cdc_active`, otherwise those of the vertices and edges a trigger in
 /// `router` is subscribed to. Without `l0_manager` (no writer) nothing is
 /// probed and every write classifies as a create.
+///
+/// # Errors
+///
+/// When a pre-image cannot be read: whether a write is a create or an update
+/// is then unknown, and the commit must not be announced as either.
 pub(crate) async fn extract(
     storage: &Arc<StorageManager>,
     properties: &PropertyManager,
@@ -56,7 +62,7 @@ pub(crate) async fn extract(
     tx_l0: &RwLock<L0Buffer>,
     router: &TriggerRouter,
     cdc_active: bool,
-) -> MutationEvents {
+) -> Result<MutationEvents, UniError> {
     let mut probe_opt = l0_manager.map(|l0m| PreExistingProbe::from_l0_chain(l0m, &tx_l0.read()));
 
     // Extend the probe with an L1 storage existence scan for VIDs
@@ -102,7 +108,7 @@ pub(crate) async fn extract(
         if !candidates.is_empty() {
             let started = std::time::Instant::now();
             let vertices = candidates.len();
-            probe.extend_with_l1(candidates, storage).await;
+            probe.extend_with_l1(candidates, storage).await?;
             tracing::debug!(
                 target: "uni::trigger_probe",
                 vertices,
@@ -118,7 +124,7 @@ pub(crate) async fn extract(
             let edges = edge_candidates.len();
             probe
                 .extend_edges_with_committed_state(edge_candidates, l0m, properties, &schema)
-                .await;
+                .await?;
             tracing::debug!(
                 target: "uni::trigger_probe",
                 edges,
@@ -141,12 +147,12 @@ pub(crate) async fn extract(
     let schema_for_types = storage.schema_manager();
     let resolve_edge_type =
         move |type_id: u32| schema_for_types.edge_type_name_by_id_unified(type_id);
-    MutationEvents::from_l0_with_probe(
+    Ok(MutationEvents::from_l0_with_probe(
         &l0,
         probe_opt.as_ref(),
         &props_referenced,
         &resolve_edge_type,
-    )
+    ))
 }
 
 // Rust guideline compliant

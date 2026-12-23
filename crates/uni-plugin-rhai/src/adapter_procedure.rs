@@ -121,24 +121,27 @@ fn dynamic_to_record_batch(
         let m: Map = row
             .try_cast()
             .ok_or_else(|| FnError::new(0x12, format!("procedure row {i} must be a map")))?;
+        // A key a row leaves out is NULL in that row: a sparse row is a way to
+        // say so. A row that also carries a key no yield declares has a
+        // misspelled yield, which used to come back as a column of NULLs.
+        let absent: Vec<&str> = schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .filter(|name| !m.contains_key(*name))
+            .collect();
+        if !absent.is_empty() {
+            let undeclared = m.keys().find(|k| schema.field_with_name(k).is_err());
+            uni_plugin::traits::procedure::check_yield_row(
+                procedure,
+                i,
+                &absent,
+                undeclared.map(|k| k.as_str()),
+            )?;
+        }
         for (field_idx, field) in schema.fields().iter().enumerate() {
             let key = field.name();
-            // #233: a key absent from the row map becomes UNIT, so a
-            // misspelled yield key silently produces an entire all-NULL
-            // column. Making it an error was considered and rejected: a
-            // sparse row omitting an optional yield is a plausible way to
-            // express NULL, and the sibling `col{i}` shorthand showed this
-            // surface has conventions that are easy to break from the
-            // outside. Warned rather than rejected, so a typo is
-            // diagnosable without changing what a procedure may return.
-            let value = m.get(key.as_str()).cloned().unwrap_or_else(|| {
-                tracing::warn!(
-                    row = i,
-                    key = %key,
-                    "procedure row does not carry this declared yield key; the column reads NULL",
-                );
-                Dynamic::UNIT
-            });
+            let value = m.get(key.as_str()).cloned().unwrap_or(Dynamic::UNIT);
             // Coerce numeric types — Rhai often returns INT for fields
             // declared as Float (and vice versa for cross-int sizes).
             let value = coerce_for(procedure, key, field.data_type(), value)?;
@@ -239,6 +242,42 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 3);
         assert_eq!(batch.num_columns(), 2);
+    }
+
+    /// A row that leaves a yield out and carries a key no yield declares has a
+    /// misspelled yield; it used to come back as a column of NULLs. Leaving a
+    /// yield out alone means NULL, and an extra key alone is ignored.
+    #[tokio::test]
+    async fn procedure_refuses_a_misspelled_yield_key() {
+        let run = |rows: &str| {
+            let runtime = build_runtime(&format!("fn rows() {{ {rows} }}"));
+            let sig = ProcedureSignature {
+                args: vec![],
+                yields: vec![
+                    Field::new("id", DataType::Int64, true),
+                    Field::new("total", DataType::Int64, true),
+                ],
+                mode: ProcedureMode::Read,
+                side_effects: SideEffects::ReadOnly,
+                retry_contract: None,
+                batch_input: None,
+                docs: String::new(),
+            };
+            RhaiProcedure::new(runtime, "rows", sig).invoke(ProcedureContext::new(), &[])
+        };
+        let error = run("[#{id: 1, totl: 2}]")
+            .err()
+            .expect("the misspelled yield is refused");
+        for part in ["rows", "`total`", "`totl`"] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+        for rows in [
+            "[#{id: 1}, #{id: 2, total: 3}]",
+            "[#{id: 1, total: 2, note: 3}]",
+        ] {
+            let mut stream = run(rows).expect(rows);
+            assert!(stream.next().await.unwrap().is_ok(), "{rows}");
+        }
     }
 
     #[test]

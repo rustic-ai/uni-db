@@ -166,8 +166,10 @@ fn scalar_value_to_py<'py>(py: Python<'py>, s: &ScalarValue) -> Result<Bound<'py
 /// Iterate the Python value as a sequence of dicts and build a
 /// `RecordBatch` matching `schema`.
 ///
-/// Column names are taken from `schema.field(i).name()`. Each dict
-/// row's missing key falls through to a typed null in the column.
+/// Column names are taken from `schema.field(i).name()`. A key a row leaves
+/// out is NULL in that row. A row that leaves a declared yield out *and*
+/// carries a key no yield declares is an error: that is a misspelled yield,
+/// and it used to return a column of NULLs.
 fn build_record_batch_from_dicts(
     obj: &Bound<'_, PyAny>,
     schema: SchemaRef,
@@ -191,6 +193,7 @@ fn build_record_batch_from_dicts(
                 "python procedure: yielded row is not a dict".to_owned(),
             )
         })?;
+        let mut absent: Vec<&str> = Vec::new();
         for (i, field) in schema.fields().iter().enumerate() {
             let name = field.name();
             let value = dict
@@ -200,8 +203,25 @@ fn build_record_batch_from_dicts(
                 Some(v) if !v.is_none() => {
                     builders[i].push_py(&v, 0x830, "procedure ", qname)?;
                 }
-                _ => builders[i].push_null(),
+                Some(_) => builders[i].push_null(),
+                None => {
+                    absent.push(name);
+                    builders[i].push_null();
+                }
             }
+        }
+        if !absent.is_empty() {
+            let undeclared = dict
+                .keys()
+                .iter()
+                .map(|k| k.to_string())
+                .find(|k| schema.field_with_name(k).is_err());
+            uni_plugin::traits::procedure::check_yield_row(
+                qname,
+                row_count,
+                &absent,
+                undeclared.as_deref(),
+            )?;
         }
         row_count += 1;
     }
@@ -338,6 +358,39 @@ mod tests {
         assert!(x.is_null(1));
         assert_eq!(x.value(2), "world");
         assert_eq!(y.null_count(), 3);
+    }
+
+    /// A row that leaves a yield out and carries a key no yield declares has a
+    /// misspelled yield; it used to come back as a column of NULLs.
+    #[tokio::test]
+    async fn procedure_refuses_a_misspelled_yield_key() {
+        if !ensure_python() {
+            return;
+        }
+        let sig = || {
+            proc_sig(
+                vec![("n", DataType::Int64)],
+                vec![("x", DataType::Utf8), ("total", DataType::Float64)],
+            )
+        };
+        let args = vec![ColumnarValue::Scalar(ScalarValue::Int64(Some(1)))];
+        let rt = runtime_with_proc("typo", "(n):\n    return [{'x': 'a', 'totl': 2.5}]");
+        let error = PyProcedure::new(rt, "typo", sig())
+            .invoke(ProcedureContext::new(), &args)
+            .err()
+            .expect("the misspelled yield is refused");
+        for part in ["typo", "`total`", "`totl`"] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+
+        // Every yield present: a further key is ignored, as before.
+        let rt = runtime_with_proc(
+            "extra",
+            "(n):\n    return [{'x': 'a', 'total': 2.5, 'note': 'n'}]",
+        );
+        let proc = PyProcedure::new(rt, "extra", sig());
+        let mut stream = proc.invoke(ProcedureContext::new(), &args).expect("invoke");
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
     }
 
     #[tokio::test]

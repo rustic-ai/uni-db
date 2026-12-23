@@ -119,6 +119,60 @@ impl StorageBackend for NonStagingBackend {
     fn base_uri(&self) -> &str {
         self.inner.base_uri()
     }
+
+    fn check_write_fence(&self) -> Result<()> {
+        self.inner.check_write_fence()
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
+    }
+
+    fn attach_read_cut(&self, cut: Arc<uni_store::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    /// Never stages: appends are written visibly.
+    fn stages_invisibly(&self) -> bool {
+        false
+    }
+
+    async fn discard_staged(
+        &self,
+        _table_name: &str,
+        _staged: Vec<uni_store::backend::traits::StagedAppend>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn hold_staged_files(&self, _table_name: &str) -> uni_store::backend::traits::StagedFilesHold {
+        uni_store::backend::traits::StagedFilesHold::none()
+    }
+
+    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> Result<()> {
+        self.inner.delete_table_tag(table_name, tag).await
+    }
+
+    fn invalidate_cache(&self, table_name: &str) {
+        self.inner.invalidate_cache(table_name);
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn at_table_versions(
+        &self,
+        versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        // No view of older versions: it would read past this wrapper.
+        let _ = versions;
+        None
+    }
+
+    async fn list_indexes(&self, table: &str) -> Result<Vec<uni_store::backend::types::IndexInfo>> {
+        self.inner.list_indexes(table).await
+    }
 }
 
 /// A database directory and the handles a bulk load runs on.

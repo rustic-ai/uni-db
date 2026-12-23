@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use uni_common::config::IndexRebuildConfig;
 use uni_common::core::schema::{IndexDefinition, IndexStatus, SchemaManager};
 use uni_common::core::snapshot::SnapshotManifest;
@@ -221,8 +221,13 @@ impl IndexRebuildManager {
             Err(object_store::Error::NotFound { .. }) => {
                 // No persisted state, start fresh
             }
+            // Going on without the queue would drop its rebuilds: the next
+            // `save_state` replaces the file.
             Err(e) => {
-                warn!("Failed to load index rebuild state: {}", e);
+                return Err(anyhow::Error::new(e).context(format!(
+                    "could not read the index rebuild queue `{}`",
+                    self.state_path
+                )));
             }
         }
         Ok(())
@@ -661,15 +666,22 @@ impl IndexRebuildManager {
         }
     }
 
-    /// Get the current row count for a label from the latest snapshot.
+    /// The label's row count in the latest snapshot; `None` when the snapshot
+    /// has none for it or could not be read (logged). The index is then
+    /// recorded without a count, which leaves its earlier count in place.
     async fn get_label_row_count(&self, label: &str) -> Option<u64> {
-        let manifest = self
-            .storage
-            .snapshot_manager()
-            .load_latest_snapshot()
-            .await
-            .ok()
-            .flatten()?;
+        let manifest = match self.storage.snapshot_manager().load_latest_snapshot().await {
+            Ok(manifest) => manifest?,
+            Err(e) => {
+                tracing::warn!(
+                    label,
+                    error = %e,
+                    "the rebuilt indexes' row count was not updated: the latest snapshot could \
+                     not be read"
+                );
+                return None;
+            }
+        };
         manifest.vertices.get(label).map(|ls| ls.count)
     }
 

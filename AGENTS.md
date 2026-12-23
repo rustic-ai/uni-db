@@ -117,6 +117,13 @@
   `dead` with the issue that removes or wires it. Register a new option
   parser or single-consumer site there when you add one.
 
+## Failed lookups — invariant
+- **A failed lookup is an error, never absence.** Propagate it with its type; only
+  a not-found error (`store_utils::is_not_found`, `is_dataset_not_found`) means
+  "nothing there". Background work that must go on records the failure and keeps
+  its previous state. `check_source_patterns.py` (rules `swallowed-lookup`,
+  `silent-default`) enforces it; an exception needs an allowlist entry with a reason.
+
 ## PROFILE metrics — invariant
 - **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
   builds a `uni_plugin::metered::OperatorMeter`, passes every child stream through

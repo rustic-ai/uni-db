@@ -606,8 +606,11 @@ impl Uni {
     /// Returns [`UniError::ReadOnly`] on a read-only handle,
     /// [`UniError::LabelNotFound`] / [`UniError::EdgeTypeNotFound`]
     /// when a pattern targets a label or edge type the fork declared but
-    /// primary does not, or
+    /// primary does not,
+    /// [`UniError::ForkLifecycle`] at stage `promote_lookup` when what primary
+    /// already holds cannot be looked up, or
     /// any error from the underlying fork flush, transaction, or commit.
+    /// Nothing is promoted on any error, so the call can be retried.
     ///
     /// [`options`]: fork_diff::PromoteOptions
     pub async fn promote_from_fork_with_options(
@@ -688,7 +691,9 @@ impl Uni {
         };
 
         let primary_tx = primary.tx().await?;
+        // An error drops `primary_tx`, which rolls back what it holds.
         let report = fork_diff::run_promote(
+            fork_name,
             &fork,
             &primary,
             &primary_tx,
@@ -729,11 +734,13 @@ impl Uni {
         base_session
             .pin_to_version(&info.parent_snapshot_id)
             .await?;
+        // Without these every baseline row reads as having no `ext_id`, which
+        // turns conflict detection and delete-promotion off.
         let ext_ids = base_session
             .storage()
             .get_vertex_ext_ids()
             .await
-            .unwrap_or_default();
+            .map_err(UniError::Internal)?;
 
         let mut labels: Vec<&str> = patterns
             .iter()

@@ -1796,7 +1796,6 @@ Outcome counts from `Uni.promote_from_fork`.
 | `vertices_inserted` | `int` |
 | `vertices_updated` | `int` |
 | `vertices_skipped_no_op` | `int` |
-| `vertices_inserted_unverified` | `int` |
 | `vertices_deleted` | `int` |
 | `vertices_skipped_no_ext_id_for_delete` | `int` |
 | `vertices_conflicting` | `int` |
@@ -1805,8 +1804,6 @@ Outcome counts from `Uni.promote_from_fork`.
 | `edges_skipped` | `int` |
 | `edges_skipped_duplicate` | `int` |
 | `edges_skipped_no_endpoint` | `int` |
-| `edges_inserted_unverified` | `int` |
-| `vertices_deletes_unverified` | `int` |
 | `per_pattern_inserted` | `list[int]` |
 
 ---

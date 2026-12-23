@@ -707,7 +707,12 @@ pub fn value_compare(a: &Value, b: &Value, null_last: bool) -> std::cmp::Orderin
 /// Node/edge struct columns (`_vid`/`_labels`/`_all_props`) are normalized to
 /// `Value::Node` / `Value::Edge` and dotted helper columns (e.g. `a._vid`) are
 /// stripped, matching the behaviour of `Executor::record_batches_to_rows`.
-pub fn record_batches_to_locy_rows(batches: &[RecordBatch]) -> Vec<FactRow> {
+///
+/// # Errors
+///
+/// A cell that does not decode, naming its column. It used to become NULL, a
+/// value a rule can test and a fact can hold.
+pub fn record_batches_to_locy_rows(batches: &[RecordBatch]) -> Result<Vec<FactRow>, LocyError> {
     let mut rows = Vec::new();
     for batch in batches {
         let schema = batch.schema();
@@ -751,33 +756,25 @@ pub fn record_batches_to_locy_rows(batches: &[RecordBatch]) -> Vec<FactRow> {
                 } else {
                     None
                 };
-                // Documented exception (#233 class): `record_batches_to_locy_rows`
-                // is infallible by signature with 9+ callers across the Locy
-                // evaluation stack, so a failure cannot be reported from here.
-                // Logged, then degraded — the honest cost of not rippling the
-                // signature through that stack in this change.
-                let value = match uni_store::storage::arrow_convert::arrow_to_value(
+                let value = uni_store::storage::arrow_convert::arrow_to_value(
                     column.as_ref(),
                     row_idx,
                     data_type,
-                ) {
-                    Ok(v) => v.canonical_entity(),
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            column = %field.name(),
-                            "Locy fact row: column failed to decode"
-                        );
-                        uni_common::Value::Null
-                    }
-                };
+                )
+                .map_err(|e| {
+                    LocyError::evaluation(
+                        format!("fact column `{}` failed to decode: {e}", field.name()),
+                        e,
+                    )
+                })?
+                .canonical_entity();
                 row.insert(field.name().clone(), value);
             }
             normalize_graph_row(&mut row);
             rows.push(row);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Post-process a raw Arrow-converted row so that graph entities are represented

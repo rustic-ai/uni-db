@@ -404,7 +404,7 @@ pub fn column_as_vid_array(
     // (e.g., from list comprehension loop variables over node collections)
     // Also handles JSON round-tripped nodes (Value::Map with _id field)
     if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let vids = vids_from_large_binary(arr);
+        let vids = vids_from_large_binary(arr)?;
         return Ok(std::borrow::Cow::Owned(vids));
     }
 
@@ -608,26 +608,27 @@ fn extract_vid_from_value(val: &Value) -> Option<u64> {
 /// Extract VIDs from a `LargeBinaryArray` of CypherValue-encoded values.
 ///
 /// Decodes each element and delegates to [`extract_vid_from_value`].
-/// Null elements and decode failures produce null VID entries.
-fn vids_from_large_binary(arr: &arrow_array::LargeBinaryArray) -> arrow_array::UInt64Array {
+/// Null elements and values that are no vertex produce null VID entries.
+///
+/// # Errors
+///
+/// An element that does not decode: a null VID means "no entity here".
+fn vids_from_large_binary(
+    arr: &arrow_array::LargeBinaryArray,
+) -> DFResult<arrow_array::UInt64Array> {
     use uni_common::cypher_value_codec;
 
     (0..arr.len())
         .map(|i| {
             if arr.is_null(i) {
-                return None;
+                return Ok(None);
             }
-            // Documented exception (#233 class): this builds a `UInt64Array`
-            // and has no error channel. A blob that will not decode yields no
-            // vid, which the caller reads as "no entity here" — logged so the
-            // corruption is at least visible.
-            match cypher_value_codec::decode(arr.value(i)) {
-                Ok(v) => extract_vid_from_value(&v),
-                Err(e) => {
-                    tracing::error!(error = %e, "vid column: CypherValue failed to decode");
-                    None
-                }
-            }
+            let value = cypher_value_codec::decode(arr.value(i)).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "an entity column's value failed to decode: {e}"
+                ))
+            })?;
+            Ok(extract_vid_from_value(&value))
         })
         .collect()
 }
@@ -646,7 +647,7 @@ pub fn extract_vids_from_cypher_value_column(col: &dyn Array) -> DFResult<arrow_
                 "extract_vids_from_cypher_value_column: expected LargeBinary column".to_string(),
             )
         })?;
-    Ok(Arc::new(vids_from_large_binary(binary_col)) as arrow_array::ArrayRef)
+    Ok(Arc::new(vids_from_large_binary(binary_col)?) as arrow_array::ArrayRef)
 }
 
 /// Extract a typed value from a column at a given row index.
@@ -1386,46 +1387,47 @@ pub fn large_list_of_cv_to_cv_array(
 ///
 /// Handles the common scalar types (UInt64, Int64, Float64, Utf8, Boolean, LargeBinary).
 /// Returns `serde_json::Value::Null` for null values or unsupported types.
+///
+/// # Errors
+///
+/// A `LargeBinary` element that does not decode.
 fn arrow_element_to_json(
     col: &dyn datafusion::arrow::array::Array,
     idx: usize,
-) -> serde_json::Value {
+) -> DFResult<serde_json::Value> {
     use datafusion::arrow::array::{
         BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
     };
 
     if col.is_null(idx) {
-        return serde_json::Value::Null;
+        return Ok(serde_json::Value::Null);
     }
 
-    if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
-        serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-    } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-        serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-    } else if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-        serde_json::Number::from_f64(arr.value(idx))
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
-    } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        serde_json::Value::String(arr.value(idx).to_string())
-    } else if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
-        serde_json::Value::Bool(arr.value(idx))
-    } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        // Documented exception (#233 class): `arrow_element_to_json` is
-        // infallible and is handed to a boxed `Fn(usize) -> Value` closure at
-        // its call site, so a failure has no channel. Logged, then degraded —
-        // note the surrounding arms also yield Null, so the two are
-        // indistinguishable to the caller and only the log separates them.
-        match uni_common::cypher_value_codec::decode(arr.value(idx)) {
-            Ok(v) => v.into(),
-            Err(e) => {
-                tracing::error!(error = %e, "JSON element: CypherValue failed to decode");
-                serde_json::Value::Null
-            }
-        }
-    } else {
-        serde_json::Value::Null
-    }
+    Ok(
+        if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
+            serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
+        } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+            serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
+        } else if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
+            serde_json::Number::from_f64(arr.value(idx))
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null)
+        } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+            serde_json::Value::String(arr.value(idx).to_string())
+        } else if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
+            serde_json::Value::Bool(arr.value(idx))
+        } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
+            uni_common::cypher_value_codec::decode(arr.value(idx))
+                .map_err(|e| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "a list element failed to decode: {e}"
+                    ))
+                })?
+                .into()
+        } else {
+            serde_json::Value::Null
+        },
+    )
 }
 
 /// Convert a typed `LargeListArray` to a `LargeBinaryArray` of CypherValue arrays.
@@ -1465,7 +1467,7 @@ pub fn typed_large_list_to_cv_array(
         | DataType::Utf8
         | DataType::Boolean => {
             let values = values.clone();
-            Box::new(move |idx| Ok(arrow_element_to_json(values.as_ref(), idx).into()))
+            Box::new(move |idx| Ok(arrow_element_to_json(values.as_ref(), idx)?.into()))
         }
         DataType::Struct(_) => {
             let typed = values
@@ -1487,7 +1489,7 @@ pub fn typed_large_list_to_cv_array(
                 }
                 let mut map = serde_json::Map::new();
                 for (field_idx, field) in fields.iter().enumerate() {
-                    let value = arrow_element_to_json(columns[field_idx].as_ref(), idx);
+                    let value = arrow_element_to_json(columns[field_idx].as_ref(), idx)?;
                     map.insert(field.name().clone(), value);
                 }
                 Ok(serde_json::Value::Object(map).into())
@@ -1607,9 +1609,10 @@ pub fn cv_array_to_large_list(
                 all_elements.push(Vec::new());
                 nulls.push(true);
             }
-            Err(_) => {
-                all_elements.push(Vec::new());
-                nulls.push(false);
+            Err(e) => {
+                return Err(datafusion::error::DataFusionError::Execution(format!(
+                    "a list value failed to decode: {e}"
+                )));
             }
         }
     }

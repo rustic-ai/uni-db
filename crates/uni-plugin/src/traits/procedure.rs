@@ -231,3 +231,37 @@ impl std::fmt::Debug for ProcedureContext<'_> {
             .finish()
     }
 }
+
+/// Checks one row a script procedure returned as a key-to-value map.
+///
+/// `absent` names the declared yields row `row` has no key for, `undeclared` a
+/// key of it that no yield declares. Leaving a yield out means NULL; a row
+/// that does so while carrying an undeclared key has misspelled a yield, and
+/// reading it as NULL would drop the value the procedure returned.
+///
+/// # Errors
+///
+/// [`FnError::CODE_TYPE_COERCION`] naming the procedure, the row, the absent
+/// yields and the undeclared key.
+pub fn check_yield_row(
+    procedure: &str,
+    row: usize,
+    absent: &[&str],
+    undeclared: Option<&str>,
+) -> Result<(), FnError> {
+    match undeclared {
+        Some(key) if !absent.is_empty() => Err(FnError::new(
+            FnError::CODE_TYPE_COERCION,
+            format!(
+                "procedure `{procedure}`: row {row} has no value for the declared yield(s) {} \
+                 but a key `{key}` that no yield declares",
+                absent
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+        _ => Ok(()),
+    }
+}

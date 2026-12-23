@@ -10677,7 +10677,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uni-common",
  "uni-query",
  "uni-store",

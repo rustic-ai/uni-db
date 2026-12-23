@@ -1312,7 +1312,7 @@ fn build_all_props_column_with_l0_overlay(
     vid_arr: &UInt64Array,
     props_arr: Option<&arrow_array::LargeBinaryArray>,
     l0_ctx: &crate::query::df_graph::L0Context,
-) -> ArrayRef {
+) -> DFResult<ArrayRef> {
     let mut builder = arrow_array::builder::LargeBinaryBuilder::new();
     for i in 0..num_rows {
         let vid = Vid::from(vid_arr.value(i));
@@ -1322,8 +1322,13 @@ fn build_all_props_column_with_l0_overlay(
         let mut merged_props: HashMap<String, Value> = HashMap::new();
         if let Some(arr) = props_arr
             && !arr.is_null(i)
-            && let Ok(uni_common::Value::Map(map)) =
-                uni_common::cypher_value_codec::decode(arr.value(i))
+            && let uni_common::Value::Map(map) =
+                uni_common::cypher_value_codec::decode(arr.value(i)).map_err(|e| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "the stored properties of vertex {} failed to decode: {e}",
+                        vid.as_u64()
+                    ))
+                })?
         {
             merged_props.extend(map);
         }
@@ -1347,7 +1352,7 @@ fn build_all_props_column_with_l0_overlay(
             )));
         }
     }
-    Arc::new(builder.finish())
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Extract a target VID from a DataFusion physical filter expression.
@@ -2924,7 +2929,7 @@ fn map_to_schemaless_output_schema(
                     vid_arr,
                     props_arr,
                     l0_ctx,
-                );
+                )?;
                 columns.push(col);
             }
         } else {

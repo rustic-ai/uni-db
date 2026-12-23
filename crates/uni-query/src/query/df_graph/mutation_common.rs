@@ -265,13 +265,22 @@ async fn collect_and_fetch_vertex_prefetch(
         if eids.is_empty() {
             continue;
         }
-        if let Ok(type_results) = pm
+        match pm
             .get_batch_edge_props_for_type(&eids, &type_name, ctx)
             .await
         {
-            for (eid, props) in type_results {
-                prefetch.edge.entry(eid).or_insert(props);
+            Ok(type_results) => {
+                for (eid, props) in type_results {
+                    prefetch.edge.entry(eid).or_insert(props);
+                }
             }
+            // As above: each row then reads its own properties.
+            Err(e) => tracing::warn!(
+                edge_type = %type_name,
+                eids = eids.len(),
+                error = %e,
+                "batched property prefetch failed; falling back to per-row reads"
+            ),
         }
     }
     Ok(prefetch)

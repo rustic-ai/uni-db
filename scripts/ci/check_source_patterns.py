@@ -90,6 +90,37 @@ allowlist entry carrying its reason. The rules:
                       (`AuthorizationDenied` among them) reached the caller
                       as `Query` (w13).
 
+  swallowed-lookup    a fallible lookup is never turned into "nothing there".
+                      In non-test code, the result of an `.await` is not
+                      discarded: no `.await.unwrap_or(..)`,
+                      `.unwrap_or_default()`, `.unwrap_or_else(|_| ..)` (unless
+                      it yields an `Err` or panics), `.ok()`, `.is_ok()`,
+                      `.is_err()`, `.map_or(..)`; no `if let Ok(..) = ...await`
+                      or `let Ok(..) = ...await else`; no `let _ = ...await;`.
+                      Nor does an `Err(_) =>` arm (or one that only logs) yield
+                      false, true, None, 0, NULL, an empty collection or
+                      `continue`, nor `if let Ok(..)` skip a failed
+                      `cypher_value_codec::decode`, nor an `if let Err(e)` do
+                      nothing but log the failure of an awaited `load_*`,
+                      `read_*`, `warm_*` or `rebuild_*`. A transient
+                      `table_exists(..)` failure read as `false` made adjacency
+                      compaction replace a type's stored edges with the pending
+                      deltas alone. Propagate the error (match a genuine
+                      absence by variant: `store_utils::is_not_found`,
+                      `is_dataset_not_found`); a site where the failure is
+                      harmless, or is not a lookup at all, goes in
+                      SWALLOW_ALLOWLIST by file and function with its reason.
+                      Not seen: any other error that is only logged by
+                      `if let Err(e) = ..` (a failed cleanup, mostly), and a
+                      `Result` first stored in a variable.
+  silent-default      a trait of SILENT_DEFAULT_TRAITS (the storage backend, its
+                      branching half, Locy's fact source) has no default body
+                      that succeeds quietly: a default refuses (`bail!`,
+                      `Err(`) or is listed in SILENT_DEFAULT_ALLOWLIST. A
+                      backend wrapper that forgot such a method compiled, and
+                      ran without the write fence, the table lock or the read
+                      cut.
+
   consumed-inputs     every input is consumed by name or refused. Driven by
                       scripts/ci/consumed_inputs.txt, one entry per line:
                       `destructure FILE FN STRUCT`: FN destructures STRUCT
@@ -1131,6 +1162,465 @@ def check_consumed_inputs(root: Path, listing: Path) -> list[str]:
     )
 
 
+# The result of an awaited fallible call, discarded or replaced. Each pattern
+# is matched against code with comments and literals blanked.
+_ABSENT = (
+    r"(?:Ok\s*\(\s*)?(?:false|true|None|0(?:\.0)?|\(\)|(?:\w+::)*Null|vec!\s*\[\s*\]"
+    r"|(?:\w+::)+(?:new|default)\s*\(\s*\)|continue|break)\s*\)?"
+)
+SWALLOWS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        ".await.{}(..)",
+        re.compile(
+            r"\.await\s*\.(unwrap_or_default|unwrap_or_else(?=\s*\(\s*\|\s*_)|unwrap_or(?=\s*\()"
+            r"|ok|is_ok_and|is_ok|is_err_and|is_err|map_or_else|map_or)\s*\("
+            r"(?!\s*\|\s*_\w*\s*\|\s*(?:Err|panic!)\s*[({])"
+        ),
+    ),
+    (
+        "{} = ...await",
+        re.compile(r"((?:\bif|\bwhile|&&)\s+let\s+Ok|\blet\s+Ok)\s*\([^=;]{0,80}=[^;{]{0,400}?\.await\b(?!\s*\?)"),
+    ),
+    ("{} = ...await;", re.compile(r"\b(let\s+_)\s*=(?![^;]*\?\s*;)[^;{]{0,400}?\.await\s*;")),
+    (
+        "{} => absent",
+        re.compile(
+            r"\b(Err\(_\w*\))\s*=>\s*(?:\{\s*)?(?:return\s+)?" + _ABSENT + r"\s*[,;}\n]"
+        ),
+    ),
+    (
+        "{} => log and absent",
+        re.compile(
+            r"\b(Err\(\w+\))\s*=>\s*\{\s*(?:(?:tracing|log)::)?(?:error|warn|info|debug|trace)!"
+            r"\s*\([^;]*\);\s*(?:return\s+)?" + _ABSENT + r"\s*;?\s*\}"
+        ),
+    ),
+    (
+        "{} = ..load..await => log",
+        re.compile(
+            r"\b(if\s+let\s+Err\(\w+\))\s*=\s*[^;{]*\b(?:re)?(?:load|build|read|warm)_\w+\s*\("
+            r"[^;{]*\.await\s*\{\s*(?:(?:tracing|log)::)?(?:error|warn|info|debug|trace)!"
+            r"\s*\([^;]*?\)\s*;?\s*\}"
+        ),
+    ),
+    (
+        "{} = ..decode(..)",
+        re.compile(r"\b(let\s+Ok)\s*\([^=;]{0,120}=\s*(?:\w+::)*cypher_value_codec::decode\("),
+    ),
+)
+# Conformance-suite harnesses: a failure there ends the scenario.
+SWALLOW_SKIP = ("crates/uni-tck/", "crates/uni-locy-tck/")
+
+# (path, function) -> (allowed occurrences, reason).
+SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni/src/api/bulk_events.rs", "announce"): (
+        1,
+        "a load already durable, whose trigger registry cannot be read: logged, and "
+        "CDC still gets it",
+    ),
+    ("crates/uni/src/api/fork_admin.rs", "drop_fork"): (
+        1,
+        "any drain failure refuses the drop with PendingFlushTimeout",
+    ),
+    ("crates/uni/src/api/mod.rs", "track_task_with_scratch_claim"): (
+        1,
+        "waits for a task's end; the task reports its own errors",
+    ),
+    ("crates/uni/src/api/session.rs", "authorize_query"): (
+        1,
+        "a query that does not parse is authorized by verb alone, then fails to "
+        "execute",
+    ),
+    ("crates/uni/src/api/tx_gate.rs", "begin_commit"): (
+        1,
+        "a bounded wait; running out is refused with CommitTimeout",
+    ),
+    ("crates/uni/src/api/wal_recovery.rs", "deliver_recovered_commits"): (
+        1,
+        "commits already durable, as for `announce`",
+    ),
+    ("crates/uni/src/api/writer_lock.rs", "release_blocking"): (
+        1,
+        "a release that times out: logged, and the lease lapses on its own",
+    ),
+    ("crates/uni-store/src/lease.rs", "release"): (
+        2,
+        "a release that fails: the lease lapses on its own",
+    ),
+    ("crates/uni-store/src/location.rs", "probe_layout"): (
+        1,
+        "only decides whether to print a hint; credentials scoped to the prefix may "
+        "not list the bucket root",
+    ),
+    ("crates/uni-store/src/fork/recovery.rs", "delete_all_branches"): (
+        1,
+        "names the blocking tags in a warning about a delete that already counts as "
+        "failed",
+    ),
+    ("crates/uni-store/src/fork/registry.rs", "wait_holders_drained"): (
+        1,
+        "a bounded wait; the count is read again after it",
+    ),
+    ("crates/uni-store/src/fork/registry.rs", "put_registry_once"): (
+        2,
+        "re-reads the object after a lost swap; unreadable, the swap stays lost",
+    ),
+    ("crates/uni-store/src/runtime/flush_coordinator.rs", "drain"): (
+        1,
+        "a bounded wait; the count is read again after it",
+    ),
+    ("crates/uni-store/src/runtime/flush_coordinator.rs", "shutdown"): (
+        2,
+        "waits for tasks to end; their failures are recorded by the coordinator",
+    ),
+    ("crates/uni-store/src/runtime/property_manager.rs", "get_batch_vertex_props"): (
+        1,
+        "the only error is a label the schema does not declare, which has no table",
+    ),
+    ("crates/uni-store/src/runtime/publish_sequencer.rs", "wait_released"): (
+        1,
+        "answers whether the wait finished within its bound",
+    ),
+    ("crates/uni-store/src/runtime/wal.rs", "wait_for_pending_seals"): (
+        1,
+        "waits for a seal in this process; its sender dropping ends the wait too",
+    ),
+    ("crates/uni-store/src/runtime/wal.rs", "truncate_before"): (
+        1,
+        "a corrupt segment is kept (`false` means do not delete)",
+    ),
+    ("crates/uni-store/src/runtime/writer.rs", "merge_replayed_edge_crdts"): (
+        1,
+        "the stored state was read; it does not decode, so it holds nothing to merge, and "
+        "refusing would leave the database unopenable; logged as an error",
+    ),
+    ("crates/uni-store/src/runtime/writer.rs", "restore_snapshot"): (
+        1,
+        "waits for a CSR compaction to end; the reset that follows discards its result",
+    ),
+    ("crates/uni-store/src/snapshot/backup.rs", "copy_object"): (
+        1,
+        "aborts an upload whose error is returned",
+    ),
+    ("crates/uni-store/src/snapshot/manager.rs", "put_expecting_once"): (
+        2,
+        "as `put_registry_once`: unreadable, the fence trips",
+    ),
+    ("crates/uni-store/src/storage/adjacency_manager.rs", "source_version"): (
+        2,
+        "`None` means unknown, and every caller treats it as stale",
+    ),
+    ("crates/uni-store/src/storage/arrow_convert.rs", "build_date32_column"): (
+        1,
+        "text that is no date has no value of the column's type",
+    ),
+    ("crates/uni-store/src/storage/arrow_convert.rs", "crdt_value_to_msgpack"): (
+        2,
+        "text that is not JSON, from a buffer older than write validation; logged",
+    ),
+    ("crates/uni-store/src/storage/bulk_gate.rs", "wait_open"): (
+        1,
+        "`None` answers that the gate stayed closed for the whole bound",
+    ),
+    (
+        "crates/uni-store/src/storage/index_manager.rs",
+        "reconcile_index_artifacts",
+    ): (
+        1,
+        "the indexes are saved as STALE first, which keeps the planner off them; logged",
+    ),
+    ("crates/uni-store/src/storage/index_manager.rs", "built_row_count"): (
+        1,
+        "the build stands without its count, which only the growth trigger reads; "
+        "logged",
+    ),
+    ("crates/uni-store/src/storage/index_rebuild.rs", "start_background_worker"): (
+        1,
+        "saves the queue at shutdown; the next open finds the pending builds in the "
+        "catalog",
+    ),
+    ("crates/uni-store/src/storage/index_rebuild.rs", "get_label_row_count"): (
+        1,
+        "as `built_row_count`: the earlier count is kept; logged",
+    ),
+    ("crates/uni-store/src/storage/read_cut.rs", "wait"): (
+        1,
+        "a bounded wait for an earlier stream; logged",
+    ),
+    ("crates/uni-store/src/storage/manager.rs", "recover_label_backfills"): (
+        1,
+        "the marker is kept, so the next open retries the backfill; logged",
+    ),
+    ("crates/uni-store/src/storage/manager.rs", "start_background_compaction"): (
+        1,
+        "waits for a running pass at shutdown",
+    ),
+    ("crates/uni-store/src/storage/manager.rs", "try_optimize_table"): (
+        1,
+        "`None` says the optimize did not run, apart from `Some` of an empty report; "
+        "logged",
+    ),
+    ("crates/uni-query/src/query/df_graph/edge_source_scan.rs", "execute"): (
+        1,
+        "a row count that only picks the scan strategy; unknown keeps the lookup",
+    ),
+    ("crates/uni-query/src/query/df_graph/endpoint_hydrate.rs", "column_is_list"): (
+        1,
+        "picks a code path; the read that follows reports the same failure",
+    ),
+    ("crates/uni-query/src/query/df_graph/locy_explain.rs", "all_entries"): (
+        1,
+        "a poisoned lock: the evaluation that held it panicked",
+    ),
+    ("crates/uni-query/src/query/df_graph/locy_explain.rs", "entries_for_rule"): (
+        1,
+        "as `all_entries`",
+    ),
+    ("crates/uni-query/src/query/df_graph/locy_fixpoint.rs", "try_new"): (
+        1,
+        "a schema the row converter does not support takes the other dedup path",
+    ),
+    ("crates/uni-query/src/query/df_graph/scan.rs", "cached_table_rows"): (
+        1,
+        "a row count that only picks the scan strategy; 0 means unknown",
+    ),
+    ("crates/uni-query/src/query/df_graph/scan.rs", "prefetch_vids_columnar"): (
+        1,
+        "as `cached_table_rows`",
+    ),
+    ("crates/uni-query/src/query/df_graph/search_procedures.rs", "sparse_rerank"): (
+        1,
+        "a stored vector with a non-finite weight has no score to add",
+    ),
+    (
+        "crates/uni-query/src/query/df_graph/search_procedures.rs",
+        "hybrid_head_for_query",
+    ): (
+        2,
+        "`None` makes the caller return the per-task resolver's error",
+    ),
+    ("crates/uni-query/src/query/df_graph/unwind.rs", "arrow_to_json_value"): (
+        1,
+        "not a CypherValue: tried as JSON, then returned as the bytes it is",
+    ),
+    ("crates/uni-query-functions/src/df_expr.rs", "is_decodable_cypher_value"): (
+        1,
+        "the question is whether it decodes",
+    ),
+    ("crates/uni-query-functions/src/df_udfs.rs", "get_value_from_array"): (
+        1,
+        "not a CypherValue: tried as JSON, whose failure is an error",
+    ),
+    ("crates/uni-query-functions/src/df_udfs.rs", "scalar_to_value"): (
+        1,
+        "as `get_value_from_array`",
+    ),
+    ("crates/uni-query-functions/src/df_udfs.rs", "try_fast_compare"): (
+        1,
+        "`None` leaves the comparison to the slow path, which reports the failure",
+    ),
+    ("crates/uni-plugin/src/convert.rs", "cast_exact"): (
+        1,
+        "finds the first row that does not convert, for the error message",
+    ),
+    ("crates/uni-plugin/src/traits/background.rs", "next_after"): (
+        1,
+        "a persisted schedule that no longer parses is never due; logged",
+    ),
+    ("crates/uni-plugin-host/src/cdc_runtime.rs", "flush"): (
+        1,
+        "waits for the runtime task; its sender dropping ends the wait too",
+    ),
+    ("crates/uni-plugin-host/src/cdc_runtime.rs", "send"): (
+        1,
+        "answers whether the runtime still listens",
+    ),
+    ("crates/uni-plugin-host/src/cdc_runtime.rs", "finish"): (
+        1,
+        "a runtime that has stopped needs no end marker",
+    ),
+    ("crates/uni-plugin-host/src/cdc_runtime.rs", "start_stream"): (
+        1,
+        "a provider whose checkpoint cannot be read is not started; logged",
+    ),
+    ("crates/uni-plugin-host/src/scheduler.rs", "run_job"): (
+        2,
+        "a job that panicked counts as failed; the second waits for a cancelled body "
+        "to end",
+    ),
+    ("crates/uni-plugin-host/src/triggers.rs", "dispatch_after"): (
+        1,
+        "the commit is durable; the trigger that missed it is logged",
+    ),
+    ("crates/uni-plugin-host/src/triggers.rs", "serialize_properties"): (
+        1,
+        "`None` means no pre-image is available; logged",
+    ),
+    ("crates/uni-plugin-host/src/triggers.rs", "load_from_sidecar"): (
+        1,
+        "a persisted deferral that does not decode cannot be replayed; logged",
+    ),
+    ("crates/uni-plugin-host/src/triggers.rs", "encode_rows"): (
+        1,
+        "a deferral that does not encode stays in memory; logged",
+    ),
+    (
+        "crates/uni-plugin-apoc-core/src/procedures/convert.rs",
+        "decode_cypher_envelope",
+    ): (
+        1,
+        "not a CypherValue: tried as JSON, whose failure is an error",
+    ),
+    ("crates/uni-cypher/src/ast.rs", "to_value"): (
+        1,
+        "a bytes literal the parser itself encoded; logged",
+    ),
+    ("crates/uni-common/src/core/schema.rs", "save_once"): (
+        2,
+        "as `put_registry_once`: unreadable, the save fails",
+    ),
+    ("crates/uni-bulk/src/bulk.rs", "publish_events"): (
+        1,
+        "a delivery task that ended without answering is `Interrupted`, and delivered "
+        "again",
+    ),
+    ("crates/uni-bulk/src/events.rs", "open"): (
+        4,
+        "a reader that is gone needs neither rows nor an end marker",
+    ),
+    ("crates/uni-bulk/src/flush_intent.rs", "roll_back_visible"): (
+        1,
+        "`true` (the table may exist) counts the failed rollback as a failure",
+    ),
+}
+
+# Traits an implementor or wrapper must not be able to forget part of.
+SILENT_DEFAULT_TRAITS: dict[str, tuple[str, ...]] = {
+    "crates/uni-store/src/backend/traits.rs": ("StorageBackend",),
+    "crates/uni-store/src/backend/branching.rs": ("ForkBranching",),
+    "crates/uni-query/src/query/df_graph/locy_traits.rs": (
+        "DerivedFactSource",
+        "LocyExecutionContext",
+    ),
+}
+# (trait, method) -> why its default does not refuse.
+SILENT_DEFAULT_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("StorageBackend", "filter_batch"): (
+        "evaluates the filter, and fails on one it cannot"
+    ),
+    ("StorageBackend", "stage_append"): (
+        "writes visibly and says so (`StagedAppend::is_pending`)"
+    ),
+    ("StorageBackend", "cache_usage"): "`None` reports that no cache is measured",
+    ("StorageBackend", "branching"): (
+        "`None` makes forks unavailable, not unisolated"
+    ),
+    ("StorageBackend", "supports_vector_search"): "`false` refuses the search",
+    ("StorageBackend", "supports_full_text_search"): "`false` refuses the search",
+    ("StorageBackend", "supports_scalar_index"): "`false` refuses the index",
+    ("StorageBackend", "full_text_search_with_unstored"): (
+        "runs the search, whose own default refuses, and scores the rest itself"
+    ),
+    ("ForkBranching", "stages_on_branch"): "`false` makes a fork write visibly and say so",
+    ("LocyExecutionContext", "lookup_derived_enriched"): (
+        "reads the store, or `lookup_derived`, which is required"
+    ),
+    ("LocyExecutionContext", "re_evaluate_strata_reusing"): "evaluates everything instead of reusing",
+    ("LocyExecutionContext", "re_evaluate_sequenced"): "evaluates everything instead of reusing",
+    ("LocyExecutionContext", "reuse_baseline"): "`None` only costs reuse",
+    ("LocyExecutionContext", "push_reuse_baseline"): "only costs reuse",
+    ("LocyExecutionContext", "pop_reuse_baseline"): "only costs reuse",
+}
+
+
+def swallows_in(code: str) -> list[tuple[str, str, int]]:
+    """(function, spelling, line) of every swallowed lookup in blanked code."""
+    out = []
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r"\bfn\s+(\w+)", code)]
+    for shape, pattern in SWALLOWS:
+        for m in pattern.finditer(code):
+            at = m.start(1)
+            owner = next((name for pos, name in reversed(starts) if pos < at), "?")
+            spelling = shape.format(" ".join(m.group(1).split()))
+            out.append((owner, spelling, code.count("\n", 0, at) + 1))
+    return sorted(out, key=lambda hit: hit[2])
+
+
+def check_swallowed_lookups(root: Path) -> list[str]:
+    problems = []
+    seen: set[tuple[str, str]] = set()
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(SWALLOW_SKIP):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        cut = TEST_MOD.search(text)
+        code = blank_literals(text[: cut.start()] if cut else text)
+        by_fn: dict[str, list[tuple[str, int]]] = {}
+        for owner, spelling, line in swallows_in(code):
+            by_fn.setdefault(owner, []).append((spelling, line))
+        for owner, hits in by_fn.items():
+            seen.add((rel, owner))
+            allowed, _reason = SWALLOW_ALLOWLIST.get((rel, owner), (0, ""))
+            if len(hits) == allowed:
+                continue
+            where = ", ".join(f"`{spelling}` at {rel}:{line}" for spelling, line in hits)
+            if len(hits) < allowed:
+                problems.append(
+                    f"swallowed-lookup: the allowlist permits {allowed} in `{owner}` but it "
+                    f"holds {len(hits)} ({where}); lower the entry"
+                )
+            else:
+                problems.append(
+                    f"swallowed-lookup: {where} in `{owner}` reads a failure as an answer"
+                    + (f" (the allowlist permits {allowed})" if allowed else "")
+                )
+    if root == ROOT:
+        problems += [
+            f"swallowed-lookup: the allowlist entry for `{owner}` in {rel} matches nothing; "
+            "remove it"
+            for rel, owner in sorted(set(SWALLOW_ALLOWLIST) - seen)
+        ]
+    return problems
+
+
+def check_silent_defaults(root: Path) -> list[str]:
+    problems = []
+    for rel, traits in SILENT_DEFAULT_TRAITS.items():
+        path = root / rel
+        if not path.is_file():
+            if root == ROOT:
+                problems.append(f"silent-default: {rel} does not exist")
+            continue
+        code = blank_literals(path.read_text(encoding="utf-8", errors="replace"))
+        for name in traits:
+            decl = re.search(rf"\btrait\s+{name}\b", code)
+            if decl is None:
+                problems.append(f"silent-default: trait `{name}` is no longer defined in {rel}")
+                continue
+            open_at = code.find("{", decl.end())
+            end = block_end(code, open_at)
+            at = open_at + 1
+            while (m := re.compile(r"\bfn\s+(\w+)").search(code, at, end)) is not None:
+                # The signature ends at the first `;` or `{` outside brackets.
+                i, depth = m.end(), 0
+                while i < end and (depth or code[i] not in ";{"):
+                    depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(code[i], 0)
+                    i += 1
+                if code[i] == ";":
+                    at = i
+                    continue
+                at = block_end(code, i)
+                refuses = re.search(r"\bbail!|\bErr\s*\(", code[i:at])
+                if not refuses and (name, m.group(1)) not in SILENT_DEFAULT_ALLOWLIST:
+                    line = code.count("\n", 0, m.start()) + 1
+                    problems.append(
+                        f"silent-default: `{name}::{m.group(1)}` ({rel}:{line}) has a default "
+                        "body that neither refuses nor is allowlisted"
+                    )
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -1155,6 +1645,8 @@ def main() -> int:
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
     raw_seconds_problems = check_raw_seconds(root)
+    swallow_problems = check_swallowed_lookups(root)
+    default_problems = check_silent_defaults(root)
     problems = (
         failpoint_problems
         + construction_problems
@@ -1169,6 +1661,8 @@ def main() -> int:
         + cancel_lock_problems
         + notify_problems
         + raw_seconds_problems
+        + swallow_problems
+        + default_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -1221,6 +1715,19 @@ def main() -> int:
                 "or deprecate a config field (or list it in scripts/ci/consumed_inputs.txt "
                 "with the issue that owns it)"
             )
+        if swallow_problems:
+            print(
+                "\nfix: return the error (`?`, with its context); tell a genuine absence from "
+                "a failure by the error's variant (`store_utils::is_not_found`, "
+                "`is_dataset_not_found`); a site where the failure is harmless goes in "
+                "SWALLOW_ALLOWLIST with its reason"
+            )
+        if default_problems:
+            print(
+                "\nfix: make the method required, or refuse in its default body; a default "
+                "whose answer is safe for a wrapper that forgets it goes in "
+                "SILENT_DEFAULT_ALLOWLIST with its reason"
+            )
         if plugin_scope_problems:
             print(
                 "\nfix: run the statement under its `uni_query::PluginContext` "
@@ -1260,6 +1767,9 @@ def main() -> int:
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"binding locks go through Shared ({len(BINDING_LOCK_ALLOWLIST)} allowlisted), cancel "
         f"waits for no lock, waiters register first, seconds are validated; "
+        f"no failed lookup read as absence outside {len(SWALLOW_ALLOWLIST)} allowlisted "
+        f"functions; "
+        f"no silent trait default ({len(SILENT_DEFAULT_ALLOWLIST)} allowlisted); "
         f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted); "
         f"inputs consumed: {kinds.count('destructure')} exhaustive destructures "
         f"({kinds.count('pending')} pending), {kinds.count('options')} option-map parsers, "

@@ -16,6 +16,7 @@ use crate::query::similar_to::{
 use arrow_array::builder::Float64Builder;
 use arrow_array::{Array, UInt64Array};
 use arrow_schema::{DataType, Schema};
+use datafusion::common::Result as DFResult;
 use datafusion::physical_plan::{ColumnarValue, DisplayAs, DisplayFormatType, PhysicalExpr};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,18 +111,21 @@ impl DisplayAs for SimilarToExecExpr {
     }
 }
 
+fn undecodable(cause: &dyn std::fmt::Display) -> datafusion::error::DataFusionError {
+    datafusion::error::DataFusionError::Execution(format!(
+        "similar_to: an argument failed to decode: {cause}"
+    ))
+}
+
 /// Convert a `ColumnarValue` to a `Value` for a given row.
 fn columnar_value_to_value(
     cv: &ColumnarValue,
     _batch: &arrow_array::RecordBatch,
     row: usize,
-) -> Value {
+) -> DFResult<Value> {
     match cv {
         ColumnarValue::Array(arr) => arrow_to_value_at(arr.as_ref(), row),
-        ColumnarValue::Scalar(sv) => sv
-            .to_array_of_size(1)
-            .map(|arr| arrow_to_value_at(arr.as_ref(), 0))
-            .unwrap_or(Value::Null),
+        ColumnarValue::Scalar(sv) => arrow_to_value_at(sv.to_array_of_size(1)?.as_ref(), 0),
     }
 }
 
@@ -129,14 +133,18 @@ fn columnar_value_to_value(
 ///
 /// Handles the main types we expect from similar_to arguments:
 /// LargeBinary (CypherValue), Float64, Utf8, UInt64, Int64, and lists.
-fn arrow_to_value_at(col: &dyn Array, row: usize) -> Value {
+///
+/// # Errors
+///
+/// A value that does not decode: read as NULL it scored as "no value".
+fn arrow_to_value_at(col: &dyn Array, row: usize) -> DFResult<Value> {
     use arrow_array::*;
 
     if col.is_null(row) {
-        return Value::Null;
+        return Ok(Value::Null);
     }
 
-    match col.data_type() {
+    Ok(match col.data_type() {
         DataType::LargeBinary => {
             let bytes = col
                 .as_any()
@@ -146,15 +154,7 @@ fn arrow_to_value_at(col: &dyn Array, row: usize) -> Value {
             if bytes.is_empty() {
                 Value::Null
             } else {
-                // Documented exception (#233 class): `arrow_to_value_at` is
-                // infallible and recursive inside a `PhysicalExpr`.
-                match uni_common::cypher_value_codec::decode(bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::error!(error = %e, "similar_to: CypherValue failed to decode");
-                        Value::Null
-                    }
-                }
+                uni_common::cypher_value_codec::decode(bytes).map_err(|e| undecodable(&e))?
             }
         }
         DataType::Float64 => Value::Float(
@@ -229,7 +229,7 @@ fn arrow_to_value_at(col: &dyn Array, row: usize) -> Value {
             Value::List(
                 (0..values.len())
                     .map(|i| arrow_to_value_at(values.as_ref(), i))
-                    .collect(),
+                    .collect::<DFResult<_>>()?,
             )
         }
         DataType::List(_) => {
@@ -237,24 +237,15 @@ fn arrow_to_value_at(col: &dyn Array, row: usize) -> Value {
             Value::List(
                 (0..values.len())
                     .map(|i| arrow_to_value_at(values.as_ref(), i))
-                    .collect(),
+                    .collect::<DFResult<_>>()?,
             )
         }
         // Same boundary as the other query-side decoders: an entity struct
         // decodes to its native form rather than a second encoding of it.
-        // Documented exception (#233 class). `arrow_to_value_at` is infallible
-        // and recursive, and it sits inside a `PhysicalExpr` whose surrounding
-        // evaluation is `Value`-typed, so a failure has nowhere to go from
-        // here. Logged rather than swallowed; the value still degrades to
-        // Null, which is why this is an exception and not a fix.
-        _ => match uni_store::storage::arrow_convert::arrow_to_value(col, row, None) {
-            Ok(v) => v.canonical_entity(),
-            Err(e) => {
-                tracing::error!(error = %e, "similar_to: column value failed to decode");
-                Value::Null
-            }
-        },
-    }
+        _ => uni_store::storage::arrow_convert::arrow_to_value(col, row, None)
+            .map_err(|e| undecodable(&e))?
+            .canonical_entity(),
+    })
 }
 
 /// Pre-computed async resources for batch-level FTS/auto-embed operations.
@@ -305,7 +296,10 @@ pub(crate) fn check_constant_options(
     let Ok(cv) = options_child.evaluate(&batch) else {
         return Ok(());
     };
-    let opts = parse_options(&columnar_value_to_value(&cv, &batch, 0))?;
+    let Ok(opts) = columnar_value_to_value(&cv, &batch, 0) else {
+        return Ok(());
+    };
+    let opts = parse_options(&opts)?;
     validate_options(&opts, num_sources)
 }
 
@@ -355,8 +349,12 @@ impl PhysicalExpr for SimilarToExecExpr {
             let opts_cv = opts_child.evaluate(batch)?;
             // One options map governs the whole call: a map that varies by
             // row would have every row but the first ignored, so refuse it.
-            let opts_val = columnar_value_to_value(&opts_cv, batch, 0);
-            if (1..num_rows).any(|r| columnar_value_to_value(&opts_cv, batch, r) != opts_val) {
+            let opts_val = columnar_value_to_value(&opts_cv, batch, 0)?;
+            let mut varies = false;
+            for r in 1..num_rows {
+                varies |= columnar_value_to_value(&opts_cv, batch, r)? != opts_val;
+            }
+            if varies {
                 return Err(datafusion::error::DataFusionError::Execution(format!(
                     "similar_to options: {}",
                     uni_common::options::OptionError::new(
@@ -391,26 +389,29 @@ impl PhysicalExpr for SimilarToExecExpr {
         // batch nor forces a real-valued column to NULL.
         let representative_rows: Vec<Option<usize>> = (0..num_sources)
             .map(|i| {
-                (0..num_rows).find(|&r| {
-                    let s = columnar_value_to_value(&source_cvs[i], batch, r);
-                    let q = columnar_value_to_value(&query_cvs[i], batch, r);
-                    !matches!(s, Value::Null) && !matches!(q, Value::Null)
-                })
+                for r in 0..num_rows {
+                    let s = columnar_value_to_value(&source_cvs[i], batch, r)?;
+                    let q = columnar_value_to_value(&query_cvs[i], batch, r)?;
+                    if !matches!(s, Value::Null) && !matches!(q, Value::Null) {
+                        return Ok(Some(r));
+                    }
+                }
+                Ok(None)
             })
-            .collect();
+            .collect::<DFResult<_>>()?;
 
         let repr_source_vals: Vec<Value> = (0..num_sources)
             .map(|i| match representative_rows[i] {
                 Some(r) => columnar_value_to_value(&source_cvs[i], batch, r),
-                None => Value::Null,
+                None => Ok(Value::Null),
             })
-            .collect();
+            .collect::<DFResult<_>>()?;
         let repr_query_vals: Vec<Value> = (0..num_sources)
             .map(|i| match representative_rows[i] {
                 Some(r) => columnar_value_to_value(&query_cvs[i], batch, r),
-                None => Value::Null,
+                None => Ok(Value::Null),
             })
-            .collect();
+            .collect::<DFResult<_>>()?;
 
         let scoring_modes: Vec<ScoringMode> = repr_source_vals
             .iter()
@@ -438,20 +439,16 @@ impl PhysicalExpr for SimilarToExecExpr {
         });
 
         // 5. Resolve label for FTS scoring
-        let label = self.source_variable.as_ref().and_then(|var| {
-            let labels_col_name = format!("{}._labels", var);
-            if let Ok(idx) = batch.schema().index_of(&labels_col_name) {
-                let col = batch.column(idx);
-                let val = arrow_to_value_at(col.as_ref(), 0);
-                match val {
-                    Value::String(s) => Some(s),
-                    Value::List(list) => list.first().and_then(|v| v.as_str()).map(String::from),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        });
+        let mut label = None;
+        if let Some(var) = &self.source_variable
+            && let Some((idx, _)) = batch.schema().fields().find(&format!("{var}._labels"))
+        {
+            label = match arrow_to_value_at(batch.column(idx).as_ref(), 0)? {
+                Value::String(s) => Some(s),
+                Value::List(list) => list.first().and_then(|v| v.as_str()).map(String::from),
+                _ => None,
+            };
+        }
 
         // 6. Pre-compute async resources (FTS results, auto-embed vectors)
         //    using a dedicated thread with its own tokio runtime,
@@ -546,8 +543,8 @@ impl PhysicalExpr for SimilarToExecExpr {
                 // NULL propagates per-row: the column-level mode is decided from a
                 // representative non-NULL row, but any individual row whose source
                 // or query is NULL scores as NULL regardless of that mode.
-                let row_source = columnar_value_to_value(&source_cvs[src_idx], batch, row_idx);
-                let row_query = columnar_value_to_value(&query_cvs[src_idx], batch, row_idx);
+                let row_source = columnar_value_to_value(&source_cvs[src_idx], batch, row_idx)?;
+                let row_query = columnar_value_to_value(&query_cvs[src_idx], batch, row_idx)?;
                 if matches!(mode, ScoringMode::Null)
                     || matches!(row_source, Value::Null)
                     || matches!(row_query, Value::Null)
@@ -959,6 +956,15 @@ fn find_fts_property_from_ctx(graph_ctx: &GraphExecutionContext, label: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read as NULL, an undecodable argument scored as "no value".
+    #[test]
+    fn an_undecodable_argument_is_an_error() {
+        let bad = arrow_array::LargeBinaryArray::from(vec![b"\xff\xfe nothing".as_slice()]);
+        let value = format!("{:?}", arrow_to_value_at(&bad, 0));
+        assert!(value.starts_with("Err("), "read as {value}");
+    }
+
     use arrow_array::types::Float32Type;
     use arrow_array::{ArrayRef, FixedSizeListArray, Float64Array};
     use datafusion::scalar::ScalarValue;
@@ -1017,8 +1023,8 @@ mod tests {
         row: usize,
     ) -> Option<f64> {
         let batch = arrow_array::RecordBatch::new_empty(Arc::new(Schema::empty()));
-        let s = columnar_value_to_value(source, &batch, row);
-        let q = columnar_value_to_value(query, &batch, row);
+        let s = columnar_value_to_value(source, &batch, row).unwrap();
+        let q = columnar_value_to_value(query, &batch, row).unwrap();
         if matches!(s, Value::Null) || matches!(q, Value::Null) {
             return None;
         }

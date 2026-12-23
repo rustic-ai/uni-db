@@ -733,7 +733,9 @@ impl Executor {
                 let ids = sm.list_snapshots().await?;
                 let mut results = Vec::new();
                 for id in ids {
-                    if let Ok(m) = sm.load_snapshot(&id).await {
+                    // A snapshot deleted since the listing is gone; one that
+                    // cannot be read is an error, not a missing row.
+                    if let Some(m) = sm.load_snapshot_if_present(&id).await? {
                         results.push(HashMap::from([
                             ("snapshot_id".to_string(), Value::String(m.snapshot_id)),
                             (

@@ -1397,15 +1397,16 @@ impl PreExistingProbe {
     ///
     /// # Errors
     ///
-    /// Per-chunk scan errors are logged and ignored — the L0 probe
-    /// already captured the high-fidelity subset, so a failed L1
-    /// probe degrades to "L1 vertices are misclassified as CREATE"
-    /// rather than failing the commit.
+    /// When a candidate's stored row cannot be looked up, read or decoded.
+    /// Going on without it reported an update as `NODE_CREATE`, so an
+    /// update trigger did not fire, a create trigger did, and CDC recorded
+    /// a create. The probe runs before the commit point, so the caller can
+    /// still refuse the commit.
     pub async fn extend_with_l1(
         &mut self,
         candidates: Vec<(uni_common::Vid, String)>,
         storage: &uni_store::storage::manager::StorageManager,
-    ) {
+    ) -> Result<(), UniError> {
         use arrow_array::Array;
         use std::collections::HashMap as StdHashMap;
         use uni_store::storage::arrow_convert::arrow_to_value;
@@ -1421,19 +1422,17 @@ impl PreExistingProbe {
             // Discover the table's full column set once per label so
             // we can request every property (not just `_vid`).
             let table_name = uni_store::backend::table_names::vertex_table_name(&label);
+            let Some(schema) = storage
+                .backend()
+                .get_table_schema(&table_name)
+                .await
+                .map_err(UniError::Internal)?
+            else {
+                // Table absent: nothing to probe.
+                continue;
+            };
             let column_names: Vec<String> =
-                match storage.backend().get_table_schema(&table_name).await {
-                    Ok(Some(schema)) => schema.fields().iter().map(|f| f.name().clone()).collect(),
-                    Ok(None) => {
-                        // Table absent: nothing to probe.
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(label = %label, error = %e, "L1 pre-image probe: \
-                          schema lookup failed; vids fall back to CREATE");
-                        continue;
-                    }
-                };
+                schema.fields().iter().map(|f| f.name().clone()).collect();
             // Always include `_vid`; the column-filter inside
             // `scan_vertex_table` is permissive about missing columns,
             // so passing every name from the schema is safe.
@@ -1446,24 +1445,20 @@ impl PreExistingProbe {
                         .iter()
                         .map(|v| uni_store::backend::types::Scalar::UInt(v.as_u64())),
                 );
-                let batch = match storage
+                let Some(batch) = storage
                     .scan_vertex_table(&label, &col_refs, Some(&filter))
                     .await
-                {
-                    Ok(Some(b)) => b,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(label = %label, error = %e, "L1 pre-image probe failed; \
-                              affected vids fall back to NODE_CREATE classification");
-                        continue;
-                    }
+                    .map_err(UniError::Internal)?
+                else {
+                    continue;
                 };
                 let Some(vid_col) = batch
                     .column_by_name("_vid")
                     .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
                 else {
-                    warn!(label = %label, "L1 probe returned batch without _vid column");
-                    continue;
+                    return Err(UniError::Internal(anyhow::anyhow!(
+                        "the stored vertices of `{label}` came back without a _vid column"
+                    )));
                 };
                 // Cache (column_index, column_name) pairs for the
                 // per-row property assembly. The pre-image is the vertex's
@@ -1509,47 +1504,39 @@ impl PreExistingProbe {
                         let hint = uni_store::storage::arrow_convert::type_hint_for_field(
                             batch.schema().field(*col_idx),
                         );
-                        // Documented exception (#233 class): `extend_with_l1`
-                        // returns `()` and its contract is to degrade rather
-                        // than fail the commit, so a decode failure has no
-                        // channel here. Logged and the property omitted — the
-                        // pre-image is already best-effort by design.
-                        let value = match arrow_to_value(col.as_ref(), row, hint) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::error!(
-                                    error = %e,
-                                    column = %col_name,
-                                    "trigger pre-image: column failed to decode"
-                                );
-                                continue;
-                            }
-                        };
+                        let value = arrow_to_value(col.as_ref(), row, hint).map_err(|e| {
+                            UniError::Internal(
+                                e.context(format!("reading `{col_name}` of vertex {raw}")),
+                            )
+                        })?;
                         if !matches!(value, uni_common::Value::Null) {
                             props.insert(col_name.clone(), value);
                         }
                     }
                     if let Some(blob) = overflow_col.filter(|c| !c.is_null(row)) {
-                        // Same degrade-not-fail contract as a column decode
-                        // failure above. A declared column wins a shared key,
-                        // as on the read path.
-                        match uni_common::cypher_value_codec::decode(blob.value(row)) {
-                            Ok(uni_common::Value::Map(overflow)) => {
+                        // A declared column wins a shared key, as on the read
+                        // path.
+                        let overflow = uni_common::cypher_value_codec::decode(blob.value(row))
+                            .map_err(|e| {
+                                UniError::Internal(anyhow::anyhow!(
+                                    "reading the undeclared properties of vertex {raw}: {e}"
+                                ))
+                            })?;
+                        match overflow {
+                            uni_common::Value::Map(overflow) => {
                                 for (k, v) in overflow {
                                     if !v.is_null() {
                                         props.entry(k).or_insert(v);
                                     }
                                 }
                             }
-                            Ok(uni_common::Value::Null) => {}
-                            Ok(other) => tracing::error!(
-                                value = ?other,
-                                "trigger pre-image: overflow_json decoded to a non-map value"
-                            ),
-                            Err(e) => tracing::error!(
-                                error = %e,
-                                "trigger pre-image: overflow_json failed to decode"
-                            ),
+                            uni_common::Value::Null => {}
+                            other => {
+                                return Err(UniError::Internal(anyhow::anyhow!(
+                                    "the undeclared properties of vertex {raw} are no map: \
+                                     {other:?}"
+                                )));
+                            }
                         }
                     }
                     // First insert wins: L0-chain entries always come
@@ -1558,6 +1545,7 @@ impl PreExistingProbe {
                 }
             }
         }
+        Ok(())
     }
 
     /// Snapshot the edges of `tx_l0` whose committed state has to be read:
@@ -1631,8 +1619,8 @@ impl PreExistingProbe {
     ///
     /// # Errors
     ///
-    /// A failed read is logged and the L0-chain pre-images are kept — the
-    /// same degrade-not-fail contract as [`Self::extend_with_l1`].
+    /// When the edges' committed state cannot be read, for the reason
+    /// [`Self::extend_with_l1`] fails.
     ///
     /// [`PropertyManager::get_batch_edge_props`]: uni_store::runtime::property_manager::PropertyManager::get_batch_edge_props
     pub async fn extend_edges_with_committed_state(
@@ -1641,10 +1629,10 @@ impl PreExistingProbe {
         l0_manager: &L0Manager,
         properties: &uni_store::runtime::property_manager::PropertyManager,
         schema: &uni_common::core::schema::Schema,
-    ) {
+    ) -> Result<(), UniError> {
         const ALL_PROPS: &str = "_all_props";
         if candidates.is_empty() {
-            return;
+            return Ok(());
         }
         // A partial type hint would scan too few delta tables and miss the
         // unhinted edges, so the hint is used only when every EID has one.
@@ -1676,25 +1664,17 @@ impl PreExistingProbe {
             None,
             l0_manager.get_pending_flush(),
         );
-        match properties
+        let found = properties
             .get_batch_edge_props(&eids, &wanted, hint.as_deref(), Some(&ctx))
             .await
-        {
-            Ok(found) => {
-                for (key, mut props) in found {
-                    // The reader keys edges by `Vid::from(eid)`.
-                    let eid = uni_common::Eid::from(key.as_u64());
-                    props.retain(|_, v| !v.is_null());
-                    self.edges.insert(eid, props);
-                }
-            }
-            Err(e) => warn!(
-                error = %e,
-                edges = eids.len(),
-                "edge pre-image read failed; edges not in L0 are reported as \
-                 EDGE_CREATE with no pre-image"
-            ),
+            .map_err(UniError::Internal)?;
+        for (key, mut props) in found {
+            // The reader keys edges by `Vid::from(eid)`.
+            let eid = uni_common::Eid::from(key.as_u64());
+            props.retain(|_, v| !v.is_null());
+            self.edges.insert(eid, props);
         }
+        Ok(())
     }
 
     /// True if `vid` was visible in committed state before this tx.

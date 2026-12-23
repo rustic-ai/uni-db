@@ -479,7 +479,8 @@ the process dies in between, the next open announces it:
   fire for them; every other trigger does. Each such trigger is logged at
   error level and listed, with the predicate's compile error and the number
   of recovered commits it missed, by `db.recovery_trigger_skips()` (Rust and
-  Python). Register the custom functions a predicate calls on the builder,
+  Python). A bulk load completed by the open counts as one recovered commit.
+  Register the custom functions a predicate calls on the builder,
   `Uni::open(path).function("gate", |args| ...)`, so they exist during
   recovery.
 

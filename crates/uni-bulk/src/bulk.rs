@@ -2295,7 +2295,15 @@ impl BulkWriter {
         // Update counts and versions for touched edge types
         for edge_type in &self.touched_edge_types {
             let delta_name = uni_store::backend::table_names::delta_table_name(edge_type, "fwd");
-            if let Ok(count) = backend.count_rows(&delta_name, None).await {
+            if backend
+                .table_exists(&delta_name)
+                .await
+                .map_err(UniError::Internal)?
+            {
+                let count = backend
+                    .count_rows(&delta_name, None)
+                    .await
+                    .map_err(UniError::Internal)?;
                 let current_snap =
                     manifest
                         .edges

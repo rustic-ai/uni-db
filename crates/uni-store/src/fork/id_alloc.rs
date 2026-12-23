@@ -140,24 +140,27 @@ pub async fn new_for_fork_arc(
 ///
 /// # Errors
 ///
-/// - Object-store IO failure on the fork's path.
+/// - Object-store IO failure on the fork's path, including a failure to read
+///   whether the file exists; the file is then left as it is.
 pub async fn bootstrap_fork_from_primary_hwm(
     store: Arc<dyn ObjectStore>,
     fork_id: &ForkId,
     vid_hwm: u64,
     eid_hwm: u64,
 ) -> Result<()> {
-    use crate::store_utils::{DEFAULT_TIMEOUT, get_with_timeout, put_with_timeout};
+    use crate::store_utils::{DEFAULT_TIMEOUT, get_with_timeout, is_not_found, put_with_timeout};
 
     let target = id_allocator_path(fork_id);
 
     // Skip if the fork's allocator already exists — bootstrap is a
     // creation-time operation, not an open-time one.
-    if get_with_timeout(&store, &target, DEFAULT_TIMEOUT)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    // Only a file that is absent is written: one that could not be read may
+    // hold ids the fork has since handed out, and replacing it would hand them
+    // out again.
+    match get_with_timeout(&store, &target, DEFAULT_TIMEOUT).await {
+        Ok(_) => return Ok(()),
+        Err(e) if is_not_found(&e) => {}
+        Err(e) => return Err(e.context(format!("could not read `{target}`"))),
     }
 
     // Build a manifest that sets next_*_batch to primary's HWM. The

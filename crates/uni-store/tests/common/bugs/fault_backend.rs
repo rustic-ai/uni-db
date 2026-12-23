@@ -19,14 +19,22 @@ use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
+use uni_store::backend::branching::ForkBranching;
 use uni_store::backend::traits::{RecordBatchStream, StorageBackend, TableWriteGuard};
-use uni_store::backend::types::{FilterExpr, ScanRequest, WriteMode};
+use uni_store::backend::types::{
+    DistanceMetric, FilterExpr, ScanRequest, VectorQueryOpts, WriteMode,
+};
+use uni_store::runtime::counters::QueryCounters;
 
 pub struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     fail_table_exists: AtomicBool,
     fail_scan: AtomicBool,
     fail_write: AtomicBool,
+    fail_table_schema: AtomicBool,
+    fail_count_rows: AtomicBool,
+    /// The one table whose `table_exists` fails, when set.
+    fail_exists_of: std::sync::Mutex<Option<String>>,
     scan_count: AtomicUsize,
 }
 
@@ -37,6 +45,9 @@ impl FaultBackend {
             fail_table_exists: AtomicBool::new(false),
             fail_scan: AtomicBool::new(false),
             fail_write: AtomicBool::new(false),
+            fail_table_schema: AtomicBool::new(false),
+            fail_count_rows: AtomicBool::new(false),
+            fail_exists_of: std::sync::Mutex::new(None),
             scan_count: AtomicUsize::new(0),
         }
     }
@@ -59,6 +70,24 @@ impl FaultBackend {
 
     pub fn set_fail_table_exists(&self, on: bool) {
         self.fail_table_exists.store(on, Ordering::SeqCst);
+    }
+
+    /// Arms `table_exists` to fail for `table` alone (`None` disarms).
+    ///
+    /// For a caller that reads several tables: failing every probe stops it at
+    /// the first one, which may not be the one under test.
+    pub fn set_fail_table_exists_of(&self, table: Option<&str>) {
+        *self.fail_exists_of.lock().unwrap() = table.map(str::to_owned);
+    }
+
+    /// Arms `get_table_schema` to fail with a transient read error.
+    pub fn set_fail_table_schema(&self, on: bool) {
+        self.fail_table_schema.store(on, Ordering::SeqCst);
+    }
+
+    /// Arms `count_rows` to fail with a transient read error.
+    pub fn set_fail_count_rows(&self, on: bool) {
+        self.fail_count_rows.store(on, Ordering::SeqCst);
     }
 
     /// Arms `scan` (and `scan_stream`) to fail with a transient read error.
@@ -86,7 +115,9 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn table_exists(&self, name: &str) -> Result<bool> {
-        if self.fail_table_exists.load(Ordering::SeqCst) {
+        if self.fail_table_exists.load(Ordering::SeqCst)
+            || self.fail_exists_of.lock().unwrap().as_deref() == Some(name)
+        {
             return Err(anyhow!("injected transient LIST failure for {name}"));
         }
         self.inner.table_exists(name).await
@@ -140,10 +171,16 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn get_table_schema(&self, name: &str) -> Result<Option<Arc<ArrowSchema>>> {
+        if self.fail_table_schema.load(Ordering::SeqCst) {
+            return Err(anyhow!("injected transient schema read failure for {name}"));
+        }
         self.inner.get_table_schema(name).await
     }
 
     async fn count_rows(&self, table_name: &str, filter: Option<&FilterExpr>) -> Result<usize> {
+        if self.fail_count_rows.load(Ordering::SeqCst) {
+            return Err(anyhow!("injected transient count failure for {table_name}"));
+        }
         self.inner.count_rows(table_name, filter).await
     }
 
@@ -200,5 +237,83 @@ impl StorageBackend for FaultBackend {
 
     fn base_uri(&self) -> &str {
         self.inner.base_uri()
+    }
+
+    fn branching(&self) -> Option<Arc<dyn ForkBranching>> {
+        self.inner.branching()
+    }
+
+    fn supports_vector_search(&self) -> bool {
+        self.inner.supports_vector_search()
+    }
+
+    async fn vector_search(
+        &self,
+        table: &str,
+        column: &str,
+        query: &[f32],
+        k: usize,
+        metric: DistanceMetric,
+        filter: FilterExpr,
+        opts: VectorQueryOpts,
+        counters: Option<Arc<QueryCounters>>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.inner
+            .vector_search(table, column, query, k, metric, filter, opts, counters)
+            .await
+    }
+
+    fn check_write_fence(&self) -> Result<()> {
+        self.inner.check_write_fence()
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
+    }
+
+    fn attach_read_cut(&self, cut: Arc<uni_store::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    /// Never stages: appends are written visibly.
+    fn stages_invisibly(&self) -> bool {
+        false
+    }
+
+    async fn discard_staged(
+        &self,
+        _table_name: &str,
+        _staged: Vec<uni_store::backend::traits::StagedAppend>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn hold_staged_files(&self, _table_name: &str) -> uni_store::backend::traits::StagedFilesHold {
+        uni_store::backend::traits::StagedFilesHold::none()
+    }
+
+    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> Result<()> {
+        self.inner.delete_table_tag(table_name, tag).await
+    }
+
+    fn invalidate_cache(&self, table_name: &str) {
+        self.inner.invalidate_cache(table_name);
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn at_table_versions(
+        &self,
+        versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        // No view of older versions: it would read past this wrapper.
+        let _ = versions;
+        None
+    }
+
+    async fn list_indexes(&self, table: &str) -> Result<Vec<uni_store::backend::types::IndexInfo>> {
+        self.inner.list_indexes(table).await
     }
 }

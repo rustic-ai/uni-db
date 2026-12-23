@@ -299,8 +299,9 @@ pub async fn explain_rule(
 ) -> Result<DerivationNode, LocyError> {
     // Mode A: provenance-based (no re-execution required).
     // Falls through to Mode B when tracker is absent or has no matching entries.
+    // A failure of Mode A is not "nothing recorded": it is returned.
     if let Some(t) = tracker
-        && let Ok(node) = explain_rule_mode_a(
+        && let Some(node) = explain_rule_mode_a(
             query,
             program,
             t,
@@ -309,7 +310,7 @@ pub async fn explain_rule(
             approximate_groups,
             config.max_explain_depth,
         )
-        .await
+        .await?
     {
         return Ok(node);
     }
@@ -334,7 +335,13 @@ pub async fn explain_rule(
 /// ([`ProvenanceAnnotation::support`]), expanded into their own derivations
 /// (see [`ModeATree::node`]).
 ///
-/// Returns `Err` when no tracker entries exist for the rule (signals Mode B fallback).
+/// Returns `None`, which hands over to Mode B, when no derivation of the rule
+/// was recorded or none matches the query's `WHERE`.
+///
+/// # Errors
+///
+/// When the rule does not exist, an entity a fact names cannot be read, or the
+/// `WHERE` condition does not evaluate.
 async fn explain_rule_mode_a(
     query: &ExplainRule,
     program: &CompiledProgram,
@@ -343,7 +350,7 @@ async fn explain_rule_mode_a(
     derived_store: &RowStore,
     approximate_groups: Option<&HashMap<String, Vec<String>>>,
     max_depth: usize,
-) -> Result<DerivationNode, LocyError> {
+) -> Result<Option<DerivationNode>, LocyError> {
     let rule_name = query.rule_name.to_string();
     let rule = program
         .rule_catalog
@@ -353,15 +360,13 @@ async fn explain_rule_mode_a(
         })?;
 
     if tracker.entries_for_rule(&rule_name).is_empty() {
-        return Err(LocyError::EvaluationError {
-            message: format!("no tracker entries for rule '{rule_name}' (falling back to Mode B)"),
-        });
+        return Ok(None);
     }
 
     // Every recorded derivation: the root's and those of the facts they
     // reference, hydrated alike.
     let mut entries = tracker.all_entries();
-    hydrate_annotations(&mut entries, program, fact_source, derived_store).await;
+    hydrate_annotations(&mut entries, program, fact_source, derived_store).await?;
     // Stable order: the store is a hash map.
     entries.sort_by_cached_key(|e| {
         (
@@ -394,9 +399,7 @@ async fn explain_rule_mode_a(
     }
 
     if matching.is_empty() {
-        return Err(LocyError::EvaluationError {
-            message: format!("no tracker entries match WHERE clause for rule '{rule_name}'"),
-        });
+        return Ok(None);
     }
 
     let tree = ModeATree {
@@ -423,7 +426,7 @@ async fn explain_rule_mode_a(
         root.children
             .push(tree.node(i, &mut path, &mut expanded, max_depth));
     }
-    Ok(root)
+    Ok(Some(root))
 }
 
 /// A fact row without the engine's hidden columns (`__deriv_*`), which are
@@ -446,12 +449,17 @@ fn visible_row(row: &FactRow) -> FactRow {
 /// edges: tracker rows carry a VID, an EID and a plain integer KEY alike as an
 /// integer, and the two ID spaces overlap, so guessing would bind an
 /// unrelated entity. Non-KEY scalar integers (e.g. counts) are never coerced.
+///
+/// # Errors
+///
+/// When the entities cannot be read. Left as integers, a predicate on their
+/// properties was NULL and dropped every derivation.
 async fn hydrate_annotations(
     entries: &mut [ProvenanceAnnotation],
     program: &CompiledProgram,
     fact_source: &dyn DerivedFactSource,
     derived_store: &RowStore,
-) {
+) -> Result<(), LocyError> {
     // Per rule: KEY column -> whether it holds an edge (else a node).
     let mut entity_cols: HashMap<String, HashMap<String, bool>> = HashMap::new();
     for entry in entries.iter_mut() {
@@ -506,18 +514,12 @@ async fn hydrate_annotations(
     let vid_to_node = if vids.is_empty() {
         HashMap::new()
     } else {
-        fact_source
-            .lookup_nodes_by_vids(&vids)
-            .await
-            .unwrap_or_default()
+        fact_source.lookup_nodes_by_vids(&vids).await?
     };
     let eid_to_edge = if eids.is_empty() {
         HashMap::new()
     } else {
-        fact_source
-            .lookup_edges_by_eids(&eids)
-            .await
-            .unwrap_or_default()
+        fact_source.lookup_edges_by_eids(&eids).await?
     };
     for entry in entries.iter_mut() {
         let kinds = &entity_cols[&entry.rule_name];
@@ -535,6 +537,7 @@ async fn hydrate_annotations(
             }
         }
     }
+    Ok(())
 }
 
 /// The recorded derivations Mode A builds its tree from.
@@ -802,6 +805,10 @@ fn build_derivation_node<'a>(
         let mut clause_order: Vec<usize> = (0..rule.clauses.len()).collect();
         clause_order
             .sort_by_key(|&i| std::cmp::Reverse(rule.clauses[i].priority.unwrap_or(i64::MIN)));
+        // The body row that explains the fact, with its clause. A row whose
+        // yielded values could not all be compared stands in only when no
+        // clause has one whose values are known to match.
+        let mut evidence: Option<(usize, FactRow)> = None;
         for clause_idx in clause_order {
             let clause = &rule.clauses[clause_idx];
             let has_is_refs = clause
@@ -827,115 +834,134 @@ fn build_derivation_node<'a>(
                     .execute_pattern(&clause.match_pattern, &cypher_conditions)
                     .await?;
                 stats.queries_executed += 1;
-                record_batches_to_locy_rows(&raw_batches)
+                record_batches_to_locy_rows(&raw_batches)?
             };
 
             // Use values_equal_for_join for VID/EID-based comparison: sidecar
             // schema mode can add `overflow_json: Null` to nodes in some query
             // paths, making structural equality unreliable.
-            let matching_row = resolved.iter().find(|row| {
-                key_columns.iter().all(|k| match (row.get(k), fact.get(k)) {
+            let mut verified = None;
+            for row in resolved {
+                let same_key = key_columns.iter().all(|k| match (row.get(k), fact.get(k)) {
                     (Some(v1), Some(v2)) => values_equal_for_join(v1, v2),
                     (None, None) => true,
                     _ => false,
-                }) && yields_match(clause, row, fact)
-            });
+                });
+                if !same_key {
+                    continue;
+                }
+                match yields_match(clause, &row, fact) {
+                    Some(true) => {
+                        verified = Some(row);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        evidence.get_or_insert((clause_idx, row));
+                    }
+                }
+            }
+            if let Some(row) = verified {
+                evidence = Some((clause_idx, row));
+                break;
+            }
+        }
 
-            if let Some(evidence_row) = matching_row {
-                let along_values = extract_along_values(fact, rule);
+        if let Some((clause_idx, evidence_row)) = &evidence {
+            let clause_idx = *clause_idx;
+            let clause = &rule.clauses[clause_idx];
+            let along_values = extract_along_values(fact, rule);
 
-                // Build children by recursing into IS references
-                let mut children = Vec::new();
-                for cond in &clause.where_conditions {
-                    if let RuleCondition::IsReference(is_ref) = cond {
-                        if is_ref.negated {
-                            continue;
-                        }
-                        let ref_rule_name = is_ref.rule_name.to_string();
-                        if let Some(ref_rule) = program.rule_catalog.get(&ref_rule_name) {
-                            let ref_key_columns: Vec<String> = ref_rule
-                                .yield_schema
-                                .iter()
-                                .filter(|c| c.is_key)
-                                .map(|c| c.name.clone())
-                                .collect();
-                            // The column each subject, then the target, binds
-                            // (`uni_locy::is_binding`), as in evaluation.
-                            let ref_binding_columns =
-                                uni_locy::is_binding::binding_column_names(&ref_rule.yield_schema);
+            // Build children by recursing into IS references
+            let mut children = Vec::new();
+            for cond in &clause.where_conditions {
+                if let RuleCondition::IsReference(is_ref) = cond {
+                    if is_ref.negated {
+                        continue;
+                    }
+                    let ref_rule_name = is_ref.rule_name.to_string();
+                    if let Some(ref_rule) = program.rule_catalog.get(&ref_rule_name) {
+                        let ref_key_columns: Vec<String> = ref_rule
+                            .yield_schema
+                            .iter()
+                            .filter(|c| c.is_key)
+                            .map(|c| c.name.clone())
+                            .collect();
+                        // The column each subject, then the target, binds
+                        // (`uni_locy::is_binding`), as in evaluation.
+                        let ref_binding_columns =
+                            uni_locy::is_binding::binding_column_names(&ref_rule.yield_schema);
 
-                            let ref_facts: Vec<FactRow> = derived_store
-                                .get(&ref_rule_name)
-                                .map(|r| r.rows.clone())
-                                .unwrap_or_default();
+                        let ref_facts: Vec<FactRow> = derived_store
+                            .get(&ref_rule_name)
+                            .map(|r| r.rows.clone())
+                            .unwrap_or_default();
 
-                            let matching_ref_facts: Vec<FactRow> = ref_facts
-                                .into_iter()
-                                .filter(|ref_fact| {
-                                    let subjects_match =
-                                        is_ref.subjects.iter().enumerate().all(|(i, subject)| {
-                                            binding_matches_key(
-                                                evidence_row,
-                                                fact,
-                                                subject,
-                                                ref_fact,
-                                                ref_binding_columns.get(i),
-                                            )
-                                        });
-                                    let target_matches =
-                                        is_ref.target.as_ref().is_none_or(|target| {
-                                            binding_matches_key(
-                                                evidence_row,
-                                                fact,
-                                                target,
-                                                ref_fact,
-                                                ref_binding_columns.get(is_ref.subjects.len()),
-                                            )
-                                        });
-                                    subjects_match && target_matches
-                                })
-                                .collect();
+                        let matching_ref_facts: Vec<FactRow> = ref_facts
+                            .into_iter()
+                            .filter(|ref_fact| {
+                                let subjects_match =
+                                    is_ref.subjects.iter().enumerate().all(|(i, subject)| {
+                                        binding_matches_key(
+                                            evidence_row,
+                                            fact,
+                                            subject,
+                                            ref_fact,
+                                            ref_binding_columns.get(i),
+                                        )
+                                    });
+                                let target_matches = is_ref.target.as_ref().is_none_or(|target| {
+                                    binding_matches_key(
+                                        evidence_row,
+                                        fact,
+                                        target,
+                                        ref_fact,
+                                        ref_binding_columns.get(is_ref.subjects.len()),
+                                    )
+                                });
+                                subjects_match && target_matches
+                            })
+                            .collect();
 
-                            for ref_fact in matching_ref_facts {
-                                let child = build_derivation_node(
-                                    &ref_rule_name,
-                                    &ref_fact,
-                                    &ref_key_columns,
-                                    program,
-                                    fact_source,
-                                    derived_store,
-                                    stats,
-                                    visited,
-                                    max_depth - 1,
-                                )
-                                .await?;
-                                children.push(child);
-                            }
+                        for ref_fact in matching_ref_facts {
+                            let child = build_derivation_node(
+                                &ref_rule_name,
+                                &ref_fact,
+                                &ref_key_columns,
+                                program,
+                                fact_source,
+                                derived_store,
+                                stats,
+                                visited,
+                                max_depth - 1,
+                            )
+                            .await?;
+                            children.push(child);
                         }
                     }
                 }
-
-                // Backtrack visited set
-                visited.remove(&visit_key);
-
-                let mut merged_bindings = evidence_row.clone();
-                for (k, v) in fact {
-                    merged_bindings.entry(k.clone()).or_insert(v.clone());
-                }
-
-                return Ok(DerivationNode {
-                    rule: rule_name.to_string(),
-                    clause_index: clause_idx,
-                    priority: rule.clauses[clause_idx].priority,
-                    bindings: merged_bindings,
-                    along_values,
-                    children,
-                    graph_fact: Some(format_graph_fact(evidence_row)),
-                    approximate: false,
-                    proof_probability: None,
-                    neural_calls: Vec::new(),
-                });
             }
+
+            // Backtrack visited set
+            visited.remove(&visit_key);
+
+            let mut merged_bindings = evidence_row.clone();
+            for (k, v) in fact {
+                merged_bindings.entry(k.clone()).or_insert(v.clone());
+            }
+
+            return Ok(DerivationNode {
+                rule: rule_name.to_string(),
+                clause_index: clause_idx,
+                priority: rule.clauses[clause_idx].priority,
+                bindings: merged_bindings,
+                along_values,
+                children,
+                graph_fact: Some(format_graph_fact(evidence_row)),
+                approximate: false,
+                proof_probability: None,
+                neural_calls: Vec::new(),
+            });
         }
 
         // No clause matched — leaf node
@@ -956,7 +982,9 @@ fn build_derivation_node<'a>(
 }
 
 /// Whether `row`, a body row of `clause`, yields `fact`'s values beyond its
-/// KEY: every non-KEY column the clause yields straight from its body
+/// KEY; `None` when no compared value differs but some could not be computed.
+///
+/// That is, every non-KEY column the clause yields straight from its body
 /// (`e.w AS w`) must equal the fact's.
 ///
 /// Matched on the KEY alone, the first body row sharing the fact's KEY
@@ -964,37 +992,54 @@ fn build_derivation_node<'a>(
 /// rule's facts differ in a non-KEY column): the tree then showed a
 /// derivation of another fact. A FOLD output and a PROB value are not
 /// compared (a body row carries neither: a fold aggregates rows, and a PROB
-/// value has referenced probabilities multiplied in), nor is a column whose
-/// expression the body row cannot evaluate (one reading an ALONG value or a
-/// referenced fact's column).
-fn yields_match(clause: &uni_locy::types::CompiledClause, row: &FactRow, fact: &FactRow) -> bool {
+/// value has referenced probabilities multiplied in). A column whose
+/// expression the body row cannot evaluate (one calling a function the
+/// in-memory evaluator does not have) makes the answer `None`: it is unknown,
+/// not a match.
+fn yields_match(
+    clause: &uni_locy::types::CompiledClause,
+    row: &FactRow,
+    fact: &FactRow,
+) -> Option<bool> {
     let uni_cypher::locy_ast::RuleOutput::Yield(yield_clause) = &clause.output else {
-        return true;
+        return Some(true);
     };
     let fold_outputs: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
-    yield_clause.items.iter().all(|item| {
+    let mut all_compared = true;
+    for item in &yield_clause.items {
         if item.is_key || item.is_prob {
-            return true;
+            continue;
         }
         let name = match (&item.alias, &item.expr) {
             (Some(alias), _) => alias.as_str(),
             (None, uni_cypher::ast::Expr::Variable(v)) => v.as_str(),
-            _ => return true,
+            _ => continue,
         };
         if fold_outputs.contains(name) {
-            return true;
+            continue;
         }
         let Some(expected) = fact.get(name) else {
-            return true;
+            continue;
         };
         match super::locy_eval::eval_expr(&item.expr, row) {
             Ok(value) => {
-                matches!((&value, expected), (Value::Null, Value::Null))
-                    || values_equal_for_join(&value, expected)
+                let equal = matches!((&value, expected), (Value::Null, Value::Null))
+                    || values_equal_for_join(&value, expected);
+                if !equal {
+                    return Some(false);
+                }
             }
-            Err(_) => true,
+            Err(e) => {
+                tracing::debug!(
+                    column = name,
+                    error = %e,
+                    "EXPLAIN RULE: a yielded value could not be computed from the body row"
+                );
+                all_compared = false;
+            }
         }
-    })
+    }
+    all_compared.then_some(true)
 }
 
 /// Check if a binding variable matches a ref-fact key column via VID-based join.

@@ -567,8 +567,11 @@ impl ForkRegistryHandle {
     }
 
     async fn delete_schema_overlay(&self, id: &ForkId) {
-        let _ =
-            delete_with_timeout(&self.inner.store, &schema_overlay_path(id), DEFAULT_TIMEOUT).await;
+        if let Err(e) =
+            delete_with_timeout(&self.inner.store, &schema_overlay_path(id), DEFAULT_TIMEOUT).await
+        {
+            warn!(fork_id = %id, "delete schema overlay returned {e}");
+        }
     }
 
     /// Phase 2 Day 10: register a branch created after fork-point on

@@ -1325,7 +1325,7 @@ impl Transaction {
                     &trigger_router,
                     cdc_active,
                 )
-                .await,
+                .await?,
             )
         } else {
             None

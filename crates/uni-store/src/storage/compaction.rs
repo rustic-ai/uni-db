@@ -181,8 +181,8 @@ impl Compactor {
         let backend = self.storage.head_backend();
         let table_name = dataset.table_name();
 
-        // Check if table exists
-        if !backend.table_exists(&table_name).await.unwrap_or(false) {
+        // A lookup that fails is an error, not "no data".
+        if !backend.table_exists(&table_name).await? {
             info!("No vertex data to compact for label '{}'", label);
             // `ran: false` — nothing was measured, as distinct from a pass that
             // ran and merged no CRDT properties.
@@ -697,7 +697,14 @@ impl Compactor {
         // Try to read from backend (canonical storage)
         let backend = self.storage.head_backend();
         let adj_table_name = adj_ds.table_name();
-        if backend.table_exists(&adj_table_name).await.unwrap_or(false) {
+        // The merged output replaces the whole table and the merged deltas are
+        // then deleted, so a lookup that fails must stop the pass: read as "no
+        // table", it dropped every edge already folded into L2.
+        if backend.table_exists(&adj_table_name).await.map_err(|e| {
+            e.context(format!(
+                "compaction: checking for `{adj_table_name}` failed"
+            ))
+        })? {
             let adj_row_count = backend.count_rows(&adj_table_name, None).await?;
             crate::storage::delta::check_oom_guard(
                 adj_row_count,

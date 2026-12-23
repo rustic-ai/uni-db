@@ -79,7 +79,7 @@ impl Executor {
     /// refuses at planning (a function nothing registers, in a `RETURN` or a
     /// `CREATE` value, an argument type a plugin never accepts) was explained
     /// anyway. This runs both planning-time checks of execution: the
-    /// row-evaluated function names ([`Self::check_row_evaluated_functions`])
+    /// row-evaluated function names (`check_row_evaluated_functions`)
     /// and the physical plan, which is built and dropped. DDL and admin plans
     /// build no physical plan when they run either.
     ///

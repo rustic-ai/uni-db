@@ -860,7 +860,8 @@ async fn execute_cypher_inline(
         None, // Locy paths are read-only (queries + fact extraction)
     )
     .await?;
-    Ok(super::locy_eval::record_batches_to_locy_rows(&batches))
+    super::locy_eval::record_batches_to_locy_rows(&batches)
+        .map_err(|e| crate::typed_error::df_error_with(e.to_string(), e))
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,6 +1565,8 @@ async fn run_program(
                 let rule_facts: Vec<uni_locy::FactRow> = derived_store
                     .get(&validate.rule_name)
                     .map(|batches| super::locy_eval::record_batches_to_locy_rows(batches))
+                    .transpose()
+                    .map_err(|e| crate::typed_error::df_error_with(e.to_string(), e))?
                     .unwrap_or_default();
                 let result = super::locy_validate::run_validate(
                     validate,

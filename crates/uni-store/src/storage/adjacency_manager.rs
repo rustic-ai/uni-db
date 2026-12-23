@@ -444,6 +444,18 @@ fn into_canonical_order(neighbors: &mut Vec<(Vid, Eid)>) {
     }
 }
 
+/// Whether `table` is stored; a lookup that fails is an error, never `false`.
+async fn table_stored(
+    backend: &dyn crate::backend::traits::StorageBackend,
+    table: &str,
+) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    backend
+        .table_exists(table)
+        .await
+        .with_context(|| format!("adjacency warm: checking for `{table}` failed"))
+}
+
 impl AdjacencyManager {
     /// Creates a standalone adjacency manager with its own budget of
     /// `max_bytes`, whose reads need no lease.
@@ -1357,74 +1369,73 @@ impl AdjacencyManager {
             let dir_str = read_dir.as_str();
             for label_name in &labels_to_load {
                 // 1. Read L2 (Adjacency Dataset)
-                let adj_ds = storage.adjacency_dataset(&edge_type_name, label_name, dir_str);
+                let adj_ds = storage.adjacency_dataset(&edge_type_name, label_name, dir_str)?;
                 let backend = storage.backend();
+                let adj_table_name = adj_ds.table_name();
 
-                if let Ok(adj_ds) = adj_ds {
-                    let adj_table_name = adj_ds.table_name();
-                    let adj_exists = backend.table_exists(&adj_table_name).await.unwrap_or(false);
+                // Fail closed, as for the scans below: a failed lookup
+                // read as "no table" cached a CSR without its edges and
+                // stamped it current.
+                if table_stored(backend, &adj_table_name).await? {
+                    // Unfiltered: L2 rows carry no `_version`, and a
+                    // version filter on them is a schema error. Semantic
+                    // compaction folds no delta above the oldest pinned
+                    // version (`StorageManager::begin_compaction_merge`) and
+                    // never runs while a bulk load is hidden, so every
+                    // edge in L2 is visible to every reader of it.
+                    let request = crate::backend::types::ScanRequest::all(&adj_table_name);
 
-                    if adj_exists {
-                        // Unfiltered: L2 rows carry no `_version`, and a
-                        // version filter on them is a schema error. Semantic
-                        // compaction folds no delta above the oldest pinned
-                        // version (`StorageManager::begin_compaction_merge`) and
-                        // never runs while a bulk load is hidden, so every
-                        // edge in L2 is visible to every reader of it.
-                        let request = crate::backend::types::ScanRequest::all(&adj_table_name);
+                    // Fail closed: a transient scan error must abort the warm,
+                    // not `unwrap_or_default()` into an empty L2 read that then
+                    // gets cached as the adjacency CSR — that silently drops
+                    // every base edge for this type until restart (review #3b).
+                    let batches: Vec<arrow_array::RecordBatch> = backend.scan(request).await?;
 
-                        // Fail closed: a transient scan error must abort the warm,
-                        // not `unwrap_or_default()` into an empty L2 read that then
-                        // gets cached as the adjacency CSR — that silently drops
-                        // every base edge for this type until restart (review #3b).
-                        let batches: Vec<arrow_array::RecordBatch> = backend.scan(request).await?;
+                    for batch in batches {
+                        let src_col = batch
+                            .column_by_name("src_vid")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap();
+                        let neighbors_list = batch
+                            .column_by_name("neighbors")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .unwrap();
+                        let eids_list = batch
+                            .column_by_name("edge_ids")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .unwrap();
 
-                        for batch in batches {
-                            let src_col = batch
-                                .column_by_name("src_vid")
-                                .unwrap()
+                        for i in 0..batch.num_rows() {
+                            let src_offset = src_col.value(i);
+                            let neighbors_array_ref = neighbors_list.value(i);
+                            let neighbors = neighbors_array_ref
                                 .as_any()
                                 .downcast_ref::<UInt64Array>()
                                 .unwrap();
-                            let neighbors_list = batch
-                                .column_by_name("neighbors")
-                                .unwrap()
+                            let eids_array_ref = eids_list.value(i);
+                            let eids = eids_array_ref
                                 .as_any()
-                                .downcast_ref::<ListArray>()
-                                .unwrap();
-                            let eids_list = batch
-                                .column_by_name("edge_ids")
-                                .unwrap()
-                                .as_any()
-                                .downcast_ref::<ListArray>()
+                                .downcast_ref::<UInt64Array>()
                                 .unwrap();
 
-                            for i in 0..batch.num_rows() {
-                                let src_offset = src_col.value(i);
-                                let neighbors_array_ref = neighbors_list.value(i);
-                                let neighbors = neighbors_array_ref
-                                    .as_any()
-                                    .downcast_ref::<UInt64Array>()
-                                    .unwrap();
-                                let eids_array_ref = eids_list.value(i);
-                                let eids = eids_array_ref
-                                    .as_any()
-                                    .downcast_ref::<UInt64Array>()
-                                    .unwrap();
-
-                                for j in 0..neighbors.len() {
-                                    // L2 adjacency rows don't carry per-edge _version.
-                                    // Version 0 means "from base storage": visible at
-                                    // every version, which holds because compaction
-                                    // folds nothing above the oldest pin (see the scan
-                                    // above).
-                                    entries.push((
-                                        src_offset,
-                                        Vid::from(neighbors.value(j)),
-                                        Eid::from(eids.value(j)),
-                                        0,
-                                    ));
-                                }
+                            for j in 0..neighbors.len() {
+                                // L2 adjacency rows don't carry per-edge _version.
+                                // Version 0 means "from base storage": visible at
+                                // every version, which holds because compaction
+                                // folds nothing above the oldest pin (see the scan
+                                // above).
+                                entries.push((
+                                    src_offset,
+                                    Vid::from(neighbors.value(j)),
+                                    Eid::from(eids.value(j)),
+                                    0,
+                                ));
                             }
                         }
                     }
@@ -1436,11 +1447,7 @@ impl AdjacencyManager {
             let backend = storage.backend();
             let delta_table_name = delta_ds.table_name();
 
-            if backend
-                .table_exists(&delta_table_name)
-                .await
-                .unwrap_or(false)
-            {
+            if table_stored(backend, &delta_table_name).await? {
                 let mut request = crate::backend::types::ScanRequest::all(&delta_table_name);
                 if let Some(filter) = visibility.filter() {
                     request = request.with_filter(filter);

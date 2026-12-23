@@ -155,6 +155,11 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`shutdown()` returns a failed final flush** instead of logging it. Python raises it; a `with` block that is already raising issues a `RuntimeWarning`.
 - **Dropping a tagged fork fails with `ForkTagged`** (`UniForkTaggedError`). Untag it first.
 - **`tag_fork`, `promote_from_fork` and the diff functions return `ForkNotFound`** for an unknown name; they created the fork. `tag_fork` fails on a fork with nothing written.
+- **An open whose storage reads fail now fails.** When the snapshot manifests cannot be listed, or the stored vertices' labels cannot be read, `build()` returns the error; the store used to open at version 0, or with label filters that let every vertex through. Retry once the store answers.
+- **`list_snapshots()` and `uni.admin.snapshot.list` fail when a snapshot's manifest cannot be read.** The snapshot was left out of the list. Delete or repair the named manifest.
+- **`promote_from_fork` stops when it cannot check what primary already holds.** It returns `UniError::ForkLifecycle` with stage `promote_lookup` (`UniForkLifecycleError`), keeps the cause as its source, and changes nothing on primary. It used to insert the rows, possibly as duplicates, or skip a delete, commit, and count them as unverified. Run the promote again once the cause is gone. `PromoteReport` loses `vertices_inserted_unverified`, `edges_inserted_unverified` and `vertices_deletes_unverified`, in Rust and Python; delete the checks that read them.
+- **Creating a fork fails when an earlier background flush has failed.** The fork was created without that flush's committed rows. The error names the cause; reopen the database to replay a failed flush.
+- **A commit fails when a trigger or CDC needs the stored state of what it writes and that cannot be read.** The update was announced as a create. Retry the transaction.
 
 ### Python bindings
 
@@ -203,6 +208,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Guest errors keep the guest's code** (`0x100` and above). Other guest failures are `0x06`, and an exhausted budget is `0x04`. Match the code; the message text changed.
 - **A WASM component is refused at load when it lacks an export for something it registers.** It no longer needs an `invoke-scalar` export if it registers no scalar function.
 - **Background jobs report failure when they did not run**, and the scheduler counts it as a failure.
+- **A Python or Rhai procedure row with a misspelled yield is an error.** The row leaves out a declared yield and carries a key no yield declares; the column read NULL. Fix the key. A row that only leaves a yield out still returns NULL for it.
 
 ### Rust API
 
@@ -224,6 +230,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Algorithm results.** `Algorithm::Result` is a `Result` for the algorithms that can refuse a weight, `DijkstraResult::distances` holds only the target when one is given, and `next_session_epoch` returns an `EpochLease`. `CypherDuration::{negate, to_micros}` and `add_months_to_date` return a `Result`.
 - **`EpochFencedReload::wait_for_drain` and `DrainError::Timeout` are removed.** The wait never waited for anything.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
+- **`StorageBackend` requires the methods a wrapper must not forget**: `check_write_fence`, `attach_read_cut`, `lock_table_for_write`, `notify_table_created`, `stages_invisibly`, `discard_staged`, `hold_staged_files`, `delete_table_tag`, `at_table_versions`, `list_indexes`, `invalidate_cache` and `clear_cache`. So do `ForkBranching::discard_on_branch`, `DerivedFactSource`'s entity lookups, and `LocyExecutionContext`'s `is_cut_short`, `check_interrupt` and `base_state_token`. Forward each to the wrapped value, or state that there is nothing to do.
+- **`record_batches_to_locy_rows` returns a `Result`**, as do `PreExistingProbe::extend_with_l1` and `extend_edges_with_committed_state`. `uni_fork::diff::run_promote` takes the fork's name first, and `UidIndex::resolve_all_vids` returns `None` when the label has no index.
 
 ## Security
 
@@ -248,6 +256,10 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - CRDT merges no longer drop concurrent register values, and two writes to a CRDT before a flush merge instead of overwriting.
 - Committed rows that lack a required value no longer block every flush after recovery. They are kept, and later writes are held to the declaration.
 - A `NOT NULL` declared on primary after a fork was created no longer blocks the fork's flushes. The fork's writes are not held to it; promoting a row without the value is refused.
+- Compaction no longer drops a relationship type's stored edges from traversals when a storage lookup fails. A transient error made it replace the stored adjacency with the newest changes only. The edges stayed in the main edge table; stores already affected are not repaired by this release.
+- A fork's id allocator is no longer reset when its file cannot be read, which could hand out ids already in use.
+- Recovery no longer takes an unreadable table version for "not yet published", which could apply an interrupted bulk load twice.
+- Pending index rebuilds are no longer dropped when their queue cannot be read at open; the open fails instead.
 
 ### Wrong answers
 
@@ -289,6 +301,10 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - `uni.search` keeps `weights` when the sparse arm finds nothing, and `reranker` works on multi-vector and sparse queries.
 - A shared Locy classifier cache no longer serves values of a previously registered calibrator, and EXPLAIN reports the raw probability of a cached output.
 - `allPairsShortestPath` returns distances instead of NULL, and `harmonicCentrality` returns `0.0`, not `-0.0`.
+- A storage read that fails is an error, not an empty answer, in these places: the adjacency a traversal reads, exact L1 vector search, a property read by a row-evaluated expression, `validAt` or `ORDER BY`, and the merge-mode baseline of `promote_from_fork` (which turned off conflict detection and deletes).
+- A stored value that does not decode is an error, not NULL, in Locy facts and model features, `id()`, `length()`, `similar_to`, procedure arguments and a vertex's undeclared properties.
+- `EXPLAIN RULE` reports a failed entity lookup instead of explaining without the entities, and no longer attributes a fact to a clause whose yielded value it could not compute when another clause's value matches.
+- One trigger whose predicate does not compile no longer keeps every other trigger from firing for a bulk load. Loads recovered at open list the skipped trigger in `recovery_trigger_skips()`.
 
 ### Other fixes
 

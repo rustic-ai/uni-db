@@ -497,8 +497,10 @@ pub enum UniError {
     ///
     /// `stage` names the step (`registry_pending`, `create_branch`,
     /// `registry_active`, `tombstone`, `delete_branch`, `registry_clear`,
-    /// `backend_unsupported`, `recovery`, `restore_race`) so recovery and
-    /// humans can triage without parsing prose. `restore_race` means a
+    /// `backend_unsupported`, `recovery`, `restore_race`, `promote_lookup`) so
+    /// recovery and humans can triage without parsing prose. `promote_lookup`
+    /// means a promote could not find out what primary already holds and
+    /// applied nothing. `restore_race` means a
     /// snapshot restore ran while the fork was being created; the create was
     /// rolled back and can be retried.
     #[error("Fork '{name}' lifecycle failed at stage '{stage}': {source}")]

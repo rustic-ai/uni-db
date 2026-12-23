@@ -518,7 +518,7 @@ pub async fn resolve_clause_with_is_refs(
             .map(|batch| prefilter.apply(batch))
             .collect::<Result<_, _>>()?;
     }
-    let mut rows = record_batches_to_locy_rows(&raw_batches);
+    let mut rows = record_batches_to_locy_rows(&raw_batches)?;
 
     for step in &plan.steps {
         match *step {

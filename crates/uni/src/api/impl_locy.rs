@@ -1390,7 +1390,7 @@ impl<'a> LocyEngine<'a> {
             strict_deadline,
             read_rules.as_deref(),
         )
-        .map_err(|DeadlinePassed| budget_spent(limits))?;
+        .map_err(|e| e.into_uni(limits))?;
         if let Some(log) = &phase_log {
             let facts = orch_store.values().map(|r| r.rows.len()).sum();
             log.record(
@@ -1717,8 +1717,9 @@ impl<'a> LocyEngine<'a> {
         let convert = |name: &str| {
             native_store
                 .get(name)
-                .map(|batches| (name.to_string(), record_batches_to_locy_rows(batches)))
+                .map(|batches| Ok((name.to_string(), record_batches_to_locy_rows(batches)?)))
         };
+        let undecodable = |e: LocyError| RowsError::Decode(e).into_uni(limits);
         // Rules returned but not in the command store, which holds only what
         // the commands read: converted here, and hydrated below.
         let mut hydrate_result = commands_may_write;
@@ -1727,7 +1728,8 @@ impl<'a> LocyEngine<'a> {
                 .rule_names()
                 .filter(|name| returned.includes(name))
                 .filter_map(convert)
-                .collect()
+                .collect::<std::result::Result<_, LocyError>>()
+                .map_err(undecodable)?
         } else {
             let mut rows: HashMap<String, Vec<FactRow>> = Arc::try_unwrap(orch_store.into_store())
                 .unwrap_or_else(|shared| (*shared).clone())
@@ -1739,7 +1741,8 @@ impl<'a> LocyEngine<'a> {
                 .rule_names()
                 .filter(|name| returned.includes(name) && !rows.contains_key(*name))
                 .filter_map(convert)
-                .collect();
+                .collect::<std::result::Result<_, LocyError>>()
+                .map_err(undecodable)?;
             if !missing.is_empty() {
                 // Nothing wrote, so these are hydrated in the state the
                 // command store's rows were. Hydrating the whole map again
@@ -2552,7 +2555,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
             .get(rule_name)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        Ok(record_batches_to_locy_rows(batches))
+        record_batches_to_locy_rows(batches)
     }
 
     fn lookup_derived_batches(
@@ -3114,7 +3117,10 @@ impl NativeExecutionAdapter<'_> {
             strict_deadline,
             self.read_rules.as_deref(),
         )
-        .map_err(spent)?;
+        .map_err(|e| match e {
+            RowsError::DeadlinePassed => self.timeout_error(),
+            RowsError::Decode(e) => e,
+        })?;
         if let Some(log) = &self.phase_log {
             let facts = store.values().map(|r| r.rows.len()).sum();
             log.record(
@@ -3571,6 +3577,7 @@ fn dispatch_native_command<'a>(
                     .raw()
                     .and_then(|raw| raw.get(&cv.rule_name))
                     .map(|batches| record_batches_to_locy_rows(batches))
+                    .transpose()?
                     .unwrap_or_default();
                 let result = uni_query::query::df_graph::locy_validate::run_validate(
                     cv,
@@ -4228,6 +4235,24 @@ fn build_locy_result(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeadlinePassed;
 
+/// Why a store's facts could not be converted to rows.
+#[derive(Debug)]
+enum RowsError {
+    /// The budget ran out first.
+    DeadlinePassed,
+    /// A fact did not decode.
+    Decode(LocyError),
+}
+
+impl RowsError {
+    fn into_uni(self, limits: LocyLimits) -> UniError {
+        match self {
+            Self::DeadlinePassed => budget_spent(limits),
+            Self::Decode(e) => map_runtime_error(e, limits),
+        }
+    }
+}
+
 /// `native`'s facts as rows, for the commands and the result.
 ///
 /// With a `deadline` (a program that may not return partial facts), the
@@ -4243,7 +4268,7 @@ fn native_store_to_row_store(
     compiled: &CompiledProgram,
     deadline: Option<Instant>,
     only: Option<&HashSet<String>>,
-) -> std::result::Result<RowStore, DeadlinePassed> {
+) -> std::result::Result<RowStore, RowsError> {
     let mut result = RowStore::new();
     for name in native.rule_names() {
         if only.is_some_and(|rules| !rules.contains(name)) {
@@ -4253,9 +4278,12 @@ fn native_store_to_row_store(
             let mut rows = Vec::new();
             for batch in batches {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(DeadlinePassed);
+                    return Err(RowsError::DeadlinePassed);
                 }
-                rows.extend(record_batches_to_locy_rows(std::slice::from_ref(batch)));
+                rows.extend(
+                    record_batches_to_locy_rows(std::slice::from_ref(batch))
+                        .map_err(RowsError::Decode)?,
+                );
             }
             let rule = compiled.rule_catalog.get(name);
             let columns: Vec<String> = rule

@@ -1398,6 +1398,21 @@ fn element_active(state: Option<&uni_common::core::schema::SchemaElementState>) 
     )
 }
 
+/// The `cnt` column of a one-row count query.
+///
+/// # Errors
+///
+/// When the query returned no row or no integer: a count that cannot be read
+/// is not a count of zero.
+fn counted(result: &uni_query::QueryResult) -> Result<usize> {
+    let row = result
+        .rows()
+        .first()
+        .ok_or_else(|| UniError::Internal(anyhow::anyhow!("a count query returned no row")))?;
+    let count = row.get::<i64>("cnt")?;
+    usize::try_from(count).map_err(|e| UniError::Internal(e.into()))
+}
+
 /// Backtick-quote a schema element name for interpolation into Cypher.
 ///
 /// `validate_schema_element_name` admits far more than Cypher's unquoted
@@ -1891,11 +1906,7 @@ impl Uni {
         let query = "MATCH (n) RETURN DISTINCT labels(n) AS labels";
         let result = self.inner.execute_internal(query, HashMap::new()).await?;
         for row in result.rows() {
-            if let Ok(labels_list) = row.get::<Vec<String>>("labels") {
-                for label in labels_list {
-                    all_labels.insert(label);
-                }
-            }
+            all_labels.extend(row.get::<Vec<String>>("labels")?);
         }
 
         Ok(all_labels.into_iter().collect())
@@ -1942,14 +1953,8 @@ impl Uni {
             // subject to neither failure.
             let quoted = quote_cypher_identifier(name);
             let query = format!("MATCH (n:{quoted}) RETURN count(n) AS cnt");
-            let count = self
-                .inner
-                .execute_internal(&query, HashMap::new())
-                .await?
-                .rows()
-                .first()
-                .and_then(|r| r.get::<i64>("cnt").ok())
-                .unwrap_or(0) as usize;
+            let result = self.inner.execute_internal(&query, HashMap::new()).await?;
+            let count = counted(&result)?;
 
             Ok(Some(crate::api::schema::LabelInfo {
                 name: name.to_string(),
@@ -1997,11 +2002,7 @@ impl Uni {
             let quoted = quote_cypher_identifier(name);
             let query = format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS cnt");
             let result = self.inner.execute_internal(&query, HashMap::new()).await?;
-            result
-                .rows()
-                .first()
-                .and_then(|r| r.get::<i64>("cnt").ok())
-                .unwrap_or(0) as usize
+            counted(&result)?
         };
 
         let source_labels = edge_meta.src_labels.clone();
@@ -2078,5 +2079,31 @@ mod index_status_projection_tests {
         let schema = schema_with_index_status(IndexStatus::Failed);
         let infos = index_infos_for(&schema, "Person", label_index_descriptor);
         assert_ne!(infos[0].status, "ONLINE");
+    }
+}
+
+#[cfg(test)]
+mod counted_tests {
+    use super::counted;
+    use std::sync::Arc;
+    use uni_common::Value;
+    use uni_query::{QueryMetrics, QueryResult, Row};
+
+    fn result(values: &[Value]) -> QueryResult {
+        let columns = Arc::new(vec!["cnt".to_string()]);
+        let rows = values
+            .iter()
+            .map(|v| Row::new(columns.clone(), vec![v.clone()]))
+            .collect();
+        QueryResult::new(columns, rows, Vec::new(), QueryMetrics::default())
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_read_is_not_zero() {
+        assert_eq!(counted(&result(&[Value::Int(0)])).unwrap(), 0);
+        assert_eq!(counted(&result(&[Value::Int(3)])).unwrap(), 3);
+        assert!(counted(&result(&[])).is_err());
+        assert!(counted(&result(&[Value::Null])).is_err());
+        assert!(counted(&result(&[Value::Int(-1)])).is_err());
     }
 }

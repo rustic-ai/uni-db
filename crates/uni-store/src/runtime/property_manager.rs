@@ -912,10 +912,7 @@ impl PropertyManager {
                 .collect();
             // Note: don't skip when valid_props is empty; overflow_json may have the properties
 
-            let delta_ds = match self.storage.delta_dataset(type_name, "fwd") {
-                Ok(ds) => ds,
-                Err(_) => continue,
-            };
+            let delta_ds = self.storage.delta_dataset(type_name, "fwd")?;
             let dtable_name = delta_ds.table_name();
 
             if !self.props_table_exists(&dtable_name).await? {
@@ -1596,10 +1593,6 @@ impl PropertyManager {
         // Phase 2: One scan with `eid IN (...)` on the delta table.
         let schema = self.schema_manager.schema();
         let type_props = schema.properties.get(type_name);
-
-        if self.storage.delta_dataset(type_name, "fwd").is_err() {
-            return Ok(result);
-        }
 
         // Without a delta table the main edges table, read below, has all there
         // is: edges written before their type was declared.

@@ -93,6 +93,8 @@ How the script declares its surface:
 Aggregates and procedures are declared the same way through `aggregate_fns` and
 `procedures` arrays. Aggregate entries add a `state` field; procedure entries
 declare `yields` columns and a `mode` (`read` / `write` / `schema` / `dbms`).
+A row that leaves a yield out returns `NULL` for it; a row that leaves one out and
+carries a key no yield declares is an error, since that is a misspelled yield.
 Each entry's function name must resolve to a `fn` defined in the same script.
 An aggregate declared with `args: []` has its `${name}_accumulate(state)` called
 once per row of the group, with the state alone.

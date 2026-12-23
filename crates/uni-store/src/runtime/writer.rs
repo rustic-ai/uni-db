@@ -6457,6 +6457,8 @@ impl Writer {
     /// check.
     ///
     /// # Errors
+    /// Fails when an earlier flush has failed: its committed rows are in no
+    /// table version.
     /// Propagates flush failures from `flush_inline_under_lock` and any
     /// per-dataset version read failure from `lance_branch::current_version`.
     ///
@@ -6470,10 +6472,18 @@ impl Writer {
         parent_branches: &BTreeMap<String, String>,
     ) -> Result<ForkPoint> {
         if let Some(coord) = self.flush_coordinator.as_ref() {
-            let _ = coord.drain(self.config.drop_fork_drain_timeout).await;
+            // Only shortens the hold on `flush_lock` below. Under steady writes
+            // new flushes keep arriving and this can give up; the flush under
+            // the lock still waits for every earlier stream's turn.
+            if let Err(e) = coord.drain(self.config.drop_fork_drain_timeout).await {
+                debug!("fork point: {e}; waiting for the flushes under the lock");
+            }
         }
         let _flush_lock_guard = self.flush_lock.lock().await;
         self.flush_inline_under_lock(None).await?;
+        // Every earlier stream has ended. One that failed left committed rows
+        // in an L0 no fork reads: the fork would be created without them.
+        self.ensure_no_failed_flush()?;
 
         // Still under `flush_lock`: capture the allocator HWM, the MVCC
         // version HWM, and every existing dataset's Lance version so
@@ -7619,9 +7629,8 @@ impl Writer {
                     uid_mappings.push((uid, *vid));
                 }
 
-                if !uid_mappings.is_empty()
-                    && let Ok(uid_index) = self.storage.uid_index(label_name)
-                {
+                if !uid_mappings.is_empty() {
+                    let uid_index = self.storage.uid_index(label_name)?;
                     // Stamp mappings with this flush's MVCC version so a later
                     // re-create of the same UID deterministically outranks the
                     // stale mapping (review C3).

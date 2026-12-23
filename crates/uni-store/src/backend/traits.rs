@@ -188,6 +188,13 @@ impl std::fmt::Debug for StagedAppend {
 ///   Backends that don't support SQL must parse/translate these strings.
 /// - **Capabilities via default methods**: Optional features (vector search, FTS)
 ///   have default implementations that return "not supported" errors.
+/// - **No silent defaults**: A default method may refuse, or say through its
+///   return value that a capability is missing. A method whose no-op or empty
+///   answer would weaken a guarantee (the write fence, the per-table write
+///   lock, the read cut, the holds and pins cleanup respects, the listed
+///   indexes, cache invalidation) has no default, so a backend or a wrapper
+///   that forgets it does not compile. One that has nothing to do there says
+///   so in its own implementation.
 /// - **Table-level operations**: The backend manages individual tables (not the
 ///   higher-level graph schema). Table naming conventions are in [`super::table_names`].
 #[async_trait]
@@ -205,10 +212,13 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// Fails once the handle's write fence has tripped (a lost lease, a
     /// closed or read-only handle). A backend whose commits do not pass
     /// through one that checks it (a fork's branches) checks it here before
-    /// each write.
-    fn check_write_fence(&self) -> Result<()> {
-        Ok(())
-    }
+    /// each write. A wrapper forwards it: answering `Ok` on its own would let
+    /// a fenced handle write.
+    ///
+    /// # Errors
+    ///
+    /// When the fence has tripped.
+    fn check_write_fence(&self) -> Result<()>;
 
     /// Create a new table with initial data batches.
     async fn create_table(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()>;
@@ -224,18 +234,15 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     /// Notify the backend that a table now exists, even though no
     /// `create_table` / `create_empty_table` / `open_or_create_table`
-    /// went through this trait. The default implementation is a
-    /// no-op; backends that cache existence (e.g. `LanceDbBackend`'s
-    /// `existence_cache` from issue #55) override to invalidate the
-    /// stale negative entry. Used by `BranchedBackend` after it
+    /// went through this trait. A backend that caches existence (e.g.
+    /// `LanceDbBackend`'s `existence_cache` from issue #55) replaces the
+    /// stale negative entry; one that does not has nothing to do. Used by `BranchedBackend` after it
     /// creates a fork-side dataset directly through the Lance branch
     /// primitives — that path does not call `create_table` on the
     /// inner backend, so without this hook the inner backend's
     /// existence cache silently keeps reporting `false` for the
     /// just-created table.
-    async fn notify_table_created(&self, name: &str) {
-        let _ = name;
-    }
+    async fn notify_table_created(&self, name: &str);
 
     // ========================
     // Read Operations
@@ -353,20 +360,17 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     /// Whether [`Self::stage_append`] keeps rows invisible until published.
     ///
-    /// `false` (the default) means `stage_append` writes visibly, so a caller
+    /// `false` means `stage_append` writes visibly, so a caller
     /// that must not expose rows early has to fall back to a protocol that can
     /// undo a visible write.
-    fn stages_invisibly(&self) -> bool {
-        false
-    }
+    fn stages_invisibly(&self) -> bool;
 
     /// Attaches the store's read cut: every commit this backend makes from
     /// now on records the version it produced there, and fails (tripping the
-    /// write fence) on meeting a version this handle did not write. A no-op
-    /// for a backend without table versions.
-    fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>) {
-        let _ = cut;
-    }
+    /// write fence) on meeting a version this handle did not write. A
+    /// wrapper forwards it to the backend that commits; a backend without
+    /// table versions has nothing to record.
+    fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>);
 
     /// Write `batches` into `table_name`'s storage without publishing them.
     ///
@@ -416,20 +420,14 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns an error if reclaiming the storage failed.
-    async fn discard_staged(&self, table_name: &str, staged: Vec<StagedAppend>) -> Result<()> {
-        let _ = (table_name, staged);
-        Ok(())
-    }
+    async fn discard_staged(&self, table_name: &str, staged: Vec<StagedAppend>) -> Result<()>;
 
     /// Hold `table_name`'s staged files against version cleanup until the
     /// returned [`StagedFilesHold`] is dropped.
     ///
-    /// The default protects nothing, which is right for a backend whose
-    /// cleanup never deletes files no version references.
-    fn hold_staged_files(&self, table_name: &str) -> StagedFilesHold {
-        let _ = table_name;
-        StagedFilesHold::none()
-    }
+    /// A backend whose cleanup never deletes files no version references
+    /// returns [`StagedFilesHold::none`].
+    fn hold_staged_files(&self, table_name: &str) -> StagedFilesHold;
 
     /// A durable, backend-private description of the rows in `staged`.
     ///
@@ -492,11 +490,10 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// and be silently lost. [`Self::write`] / [`Self::merge_insert`] take the same
     /// lock internally, so holding it here makes them mutually exclusive.
     ///
-    /// Backends without per-table write locking return a no-op guard.
-    async fn lock_table_for_write(&self, name: &str) -> TableWriteGuard {
-        let _ = name;
-        TableWriteGuard::none()
-    }
+    /// A backend without per-table write locking returns
+    /// [`TableWriteGuard::none`]; a wrapper must forward the call, or its
+    /// callers lose the exclusion.
+    async fn lock_table_for_write(&self, name: &str) -> TableWriteGuard;
 
     // ========================
     // Versioning / MVCC
@@ -531,13 +528,8 @@ pub trait StorageBackend: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// When the tag exists and cannot be removed. The default succeeds: a
-    /// backend that keeps the default [`Self::tag_table_version`] never pins
-    /// anything.
-    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> Result<()> {
-        let _ = (table_name, tag);
-        Ok(())
-    }
+    /// When the tag exists and cannot be removed.
+    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> Result<()>;
 
     // ========================
     // Maintenance
@@ -567,10 +559,10 @@ pub trait StorageBackend: Send + Sync + 'static {
     // ========================
 
     /// Invalidate any cached state for a table.
-    fn invalidate_cache(&self, _table_name: &str) {}
+    fn invalidate_cache(&self, table_name: &str);
 
     /// Clear all cached state.
-    fn clear_cache(&self) {}
+    fn clear_cache(&self);
 
     /// Occupancy of the backend's own in-process caches, if it has any.
     ///
@@ -603,16 +595,13 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// What an explicit snapshot's reads go through: its restore point
     /// records each table's version and tags it against cleanup, so reading
     /// those versions returns the snapshot's rows whatever compaction or later
-    /// writes did to the live tables. `None` (the default) when the backend
-    /// cannot read an older version; such a snapshot reads the live tables
-    /// under its version ceiling instead.
+    /// writes did to the live tables. `None` when the backend cannot read an
+    /// older version; such a snapshot reads the live tables under its version
+    /// ceiling instead, and so does every read at the read cut.
     fn at_table_versions(
         &self,
         versions: &std::collections::BTreeMap<String, u64>,
-    ) -> Option<Arc<dyn StorageBackend>> {
-        let _ = versions;
-        None
-    }
+    ) -> Option<Arc<dyn StorageBackend>>;
 
     // ========================
     // Capability Checks
@@ -804,7 +793,12 @@ pub trait StorageBackend: Send + Sync + 'static {
     }
 
     /// List all indexes on a table.
-    async fn list_indexes(&self, _table: &str) -> Result<Vec<IndexInfo>> {
-        Ok(vec![])
-    }
+    ///
+    /// A backend without indexes returns none; a wrapper forwards the call,
+    /// since "no index" makes a caller rebuild or bypass one that exists.
+    ///
+    /// # Errors
+    ///
+    /// When the table's indexes cannot be read.
+    async fn list_indexes(&self, table: &str) -> Result<Vec<IndexInfo>>;
 }

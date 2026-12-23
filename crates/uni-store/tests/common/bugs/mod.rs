@@ -15,6 +15,7 @@ pub mod test_issue_75_batch_frontier;
 pub mod test_issue_77_ghost_vertex_endpoints;
 
 // Correctness-scan Wave 0 fault-injection helpers (R2 error-swallowing).
+pub mod failed_lookup_is_not_absence;
 pub mod fault_backend;
 pub mod fault_store;
 

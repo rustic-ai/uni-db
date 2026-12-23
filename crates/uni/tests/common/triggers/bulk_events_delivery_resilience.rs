@@ -465,6 +465,13 @@ mod crash {
         'CREATE (:AuditLog {msg: "bulk"})'
     )"#;
 
+    /// The same, with a predicate calling the custom function `gate`.
+    const DECLARE_GATED: &str = r#"CALL uni.plugin.declareTrigger(
+        'test.bulk_gated',
+        'CREATE ON :A WHEN gate(n.x) >= 0',
+        'CREATE (:GatedLog {msg: "bulk"})'
+    )"#;
+
     /// Child: see the scenarios below.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "child-process entry point; driven by run_child"]
@@ -475,7 +482,9 @@ mod crash {
         match scenario.as_str() {
             // Load under the declared trigger; die once the load is visible,
             // before it is announced.
-            "load_then_crash" => {
+            // In `gated_load_then_crash`, a second trigger's predicate calls a
+            // function only this handle has registered.
+            "load_then_crash" | "gated_load_then_crash" => {
                 let db = Uni::open(path.to_string_lossy())
                     .build()
                     .await
@@ -488,6 +497,12 @@ mod crash {
                     .expect("schema");
                 let tx = db.session().tx().await.expect("tx");
                 tx.execute(DECLARE).await.expect("declare trigger");
+                if scenario == "gated_load_then_crash" {
+                    db.functions()
+                        .register("gate", |args| Ok(args[0].clone()))
+                        .expect("register gate");
+                    tx.execute(DECLARE_GATED).await.expect("declare trigger");
+                }
                 tx.commit().await.expect("commit declaration");
                 let tx = db.session().tx().await.expect("tx");
                 let mut bulk = tx.bulk_writer().build().expect("bulk writer");
@@ -581,6 +596,32 @@ mod crash {
             .expect("reopen");
         assert_eq!(count(&db, "A").await, ROWS as i64, "the load is applied");
         assert_delivered(&db, &root).await;
+    }
+
+    /// One trigger whose predicate cannot be compiled at the open (it calls a
+    /// function registered only later) used to leave every trigger out for a
+    /// recovered load. Now the others fire, and the skipped one is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_uncompilable_trigger_does_not_silence_the_others_resilience() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("store");
+        crash_harness::run_child_async(ENTRY, "gated_load_then_crash", &root).await;
+
+        let db = Uni::open(root.to_string_lossy())
+            .build()
+            .await
+            .expect("reopen");
+        assert_delivered(&db, &root).await;
+        assert_eq!(count(&db, "GatedLog").await, 0, "it cannot be routed");
+        let skips = db.recovery_trigger_skips();
+        // One for the commit of the declarations, recovered from the WAL, and
+        // one for the load.
+        assert_eq!(skips.len(), 2, "{skips:?}");
+        for skip in &skips {
+            assert_eq!(skip.trigger, "test.bulk_gated");
+            assert!(skip.reason.contains("gate"), "{skips:?}");
+            assert_eq!(skip.recovered_commits, 1, "{skips:?}");
+        }
     }
 
     /// A crash during the open's delivery keeps the marker, and the open

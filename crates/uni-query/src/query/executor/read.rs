@@ -76,7 +76,7 @@ async fn hydrate_entity_if_needed(
     map: &mut HashMap<String, Value>,
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
-) {
+) -> Result<()> {
     // Which kind of entity this is, and its id, asked once. Reading `_eid` and
     // `_vid` as integers meant a map spelling its id `_id`, or carrying the
     // serde form `"Vid(7)"`, was hydrated as neither — so `n.prop` came back
@@ -86,8 +86,8 @@ async fn hydrate_entity_if_needed(
     // An ephemeral entity (`uni.create.vNode` / `vEdge`) has no stored row:
     // whatever it carries is all there is, so there is nothing to hydrate.
     match entity {
-        Some(uni_common::value::EntityRef::Vertex(vid)) if vid.is_ephemeral() => return,
-        Some(uni_common::value::EntityRef::Edge(eid)) if eid.is_ephemeral() => return,
+        Some(uni_common::value::EntityRef::Vertex(vid)) if vid.is_ephemeral() => return Ok(()),
+        Some(uni_common::value::EntityRef::Edge(eid)) if eid.is_ephemeral() => return Ok(()),
         _ => {}
     }
 
@@ -99,9 +99,9 @@ async fn hydrate_entity_if_needed(
                 "Pushdown fallback: hydrating edge {} at execution time",
                 eid_u64
             );
-            if let Ok(Some(props)) = prop_manager
+            if let Some(props) = prop_manager
                 .get_all_edge_props_with_ctx(Eid::from(eid_u64), ctx)
-                .await
+                .await?
             {
                 for (key, value) in props {
                     map.entry(key).or_insert(value);
@@ -114,7 +114,7 @@ async fn hydrate_entity_if_needed(
                 map.len() - EDGE_SYSTEM_FIELD_COUNT
             );
         }
-        return;
+        return Ok(());
     }
 
     // Check for vertex entity
@@ -125,9 +125,9 @@ async fn hydrate_entity_if_needed(
                 "Pushdown fallback: hydrating vertex {} at execution time",
                 vid_u64
             );
-            if let Ok(Some(props)) = prop_manager
+            if let Some(props) = prop_manager
                 .get_all_vertex_props_with_ctx(Vid::from(vid_u64), ctx)
-                .await
+                .await?
             {
                 for (key, value) in props {
                     map.entry(key).or_insert(value);
@@ -141,6 +141,7 @@ async fn hydrate_entity_if_needed(
             );
         }
     }
+    Ok(())
 }
 
 /// Promote a VID-string placeholder variable to a `Map`, draining its
@@ -1746,13 +1747,9 @@ impl Executor {
                             return Ok(val.clone());
                         }
                         // Fallback to storage lookup
-                        if let Ok(val) = prop_manager
+                        return prop_manager
                             .get_vertex_prop_with_ctx(node.vid, prop_name, ctx)
-                            .await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
+                            .await;
                     }
 
                     // Handle Value::Edge - access properties directly or via prop manager
@@ -1775,11 +1772,7 @@ impl Executor {
                             return Ok(val.clone());
                         }
                         // Fallback to storage lookup
-                        if let Ok(val) = prop_manager.get_edge_prop(edge.eid, prop_name, ctx).await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
+                        return prop_manager.get_edge_prop(edge.eid, prop_name, ctx).await;
                     }
 
                     // If base_val is an object (node/edge), check its properties first
@@ -1801,25 +1794,17 @@ impl Executor {
                         // so a map spelling its id `_id` as an integer resolved to
                         // neither vertex nor edge and the whole property access
                         // returned NULL — a wrong answer with no error (#234).
-                        match uni_common::value::entity_ref_from_map(map) {
+                        return match uni_common::value::entity_ref_from_map(map) {
                             Some(uni_common::value::EntityRef::Vertex(vid)) => {
-                                if let Ok(val) = prop_manager
+                                prop_manager
                                     .get_vertex_prop_with_ctx(vid, prop_name, ctx)
                                     .await
-                                {
-                                    return Ok(val);
-                                }
                             }
                             Some(uni_common::value::EntityRef::Edge(eid)) => {
-                                if let Ok(val) =
-                                    prop_manager.get_edge_prop(eid, prop_name, ctx).await
-                                {
-                                    return Ok(val);
-                                }
+                                prop_manager.get_edge_prop(eid, prop_name, ctx).await
                             }
-                            None => {}
-                        }
-                        return Ok(Value::Null);
+                            None => Ok(Value::Null),
+                        };
                     }
 
                     // If base_val is just a VID, fetch from property manager
@@ -1944,13 +1929,9 @@ impl Executor {
                                 return Ok(val.clone());
                             }
                             // Fallback to property manager
-                            if let Ok(val) = prop_manager
+                            return prop_manager
                                 .get_vertex_prop_with_ctx(node.vid, key, ctx)
-                                .await
-                            {
-                                return Ok(val);
-                            }
-                            return Ok(Value::Null);
+                                .await;
                         } else if !idx_val.is_null() {
                             return Err(anyhow::anyhow!(
                                 "TypeError: Node index must be a string, got: {:?}",
@@ -1966,10 +1947,7 @@ impl Executor {
                                 return Ok(val.clone());
                             }
                             // Fallback to property manager
-                            if let Ok(val) = prop_manager.get_edge_prop(edge.eid, key, ctx).await {
-                                return Ok(val);
-                            }
-                            return Ok(Value::Null);
+                            return prop_manager.get_edge_prop(edge.eid, key, ctx).await;
                         } else if !idx_val.is_null() {
                             return Err(anyhow::anyhow!(
                                 "TypeError: Edge index must be a string, got: {:?}",
@@ -1981,11 +1959,7 @@ impl Executor {
                     if let Ok(vid) = Self::vid_from_value(&arr_val)
                         && let Some(key) = idx_val.as_str()
                     {
-                        if let Ok(val) = prop_manager.get_vertex_prop_with_ctx(vid, key, ctx).await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
+                        return prop_manager.get_vertex_prop_with_ctx(vid, key, ctx).await;
                     }
                     if arr_val.is_null() {
                         return Ok(Value::Null);
@@ -2588,10 +2562,11 @@ impl Executor {
                         let valid_from_val: Option<Value> =
                             if let Ok(vid) = Self::vid_from_value(&node_val) {
                                 // Vertex case - VID string format
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, &start_prop, ctx)
-                                    .await
-                                    .ok()
+                                Some(
+                                    prop_manager
+                                        .get_vertex_prop_with_ctx(vid, &start_prop, ctx)
+                                        .await?,
+                                )
                             } else if let Some(eid) = node_val.entity_eid() {
                                 // Edge case. This used to be reachable only through the
                                 // `Value::Map` arm below, so a native `Value::Edge`
@@ -2599,7 +2574,7 @@ impl Executor {
                                 // `validAt` silently filtered out every row whose
                                 // relationship happened to be materialised natively
                                 // rather than as a map (#234).
-                                prop_manager.get_edge_prop(eid, &start_prop, ctx).await.ok()
+                                Some(prop_manager.get_edge_prop(eid, &start_prop, ctx).await?)
                             } else if let Value::Map(map) = &node_val {
                                 // Inline object - property embedded directly. Entity
                                 // maps are handled above, by the vid/eid accessors.
@@ -2625,10 +2600,11 @@ impl Executor {
                         let valid_to_val: Option<Value> =
                             if let Ok(vid) = Self::vid_from_value(&node_val) {
                                 // Vertex case - VID string format
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, &end_prop, ctx)
-                                    .await
-                                    .ok()
+                                Some(
+                                    prop_manager
+                                        .get_vertex_prop_with_ctx(vid, &end_prop, ctx)
+                                        .await?,
+                                )
                             } else if let Some(eid) = node_val.entity_eid() {
                                 // Edge case. This used to be reachable only through the
                                 // `Value::Map` arm below, so a native `Value::Edge`
@@ -2636,7 +2612,7 @@ impl Executor {
                                 // `validAt` silently filtered out every row whose
                                 // relationship happened to be materialised natively
                                 // rather than as a map (#234).
-                                prop_manager.get_edge_prop(eid, &end_prop, ctx).await.ok()
+                                Some(prop_manager.get_edge_prop(eid, &end_prop, ctx).await?)
                             } else if let Value::Map(map) = &node_val {
                                 // Inline object - property embedded directly. Entity
                                 // maps are handled above, by the vid/eid accessors.
@@ -2674,7 +2650,7 @@ impl Executor {
                         // Eagerly hydrate edge/vertex maps if pushdown hydration didn't load properties.
                         // Functions like validAt() need access to properties like valid_from/valid_to.
                         if let Value::Map(ref mut map) = val {
-                            hydrate_entity_if_needed(map, prop_manager, ctx).await;
+                            hydrate_entity_if_needed(map, prop_manager, ctx).await?;
                         }
 
                         evaluated_args.push(val);
@@ -4477,8 +4453,7 @@ impl Executor {
                     .unwrap_or(Value::Null);
                 let val = if val.is_null() {
                     self.evaluate_expr(&item.expr, &row, prop_manager, params, ctx)
-                        .await
-                        .unwrap_or(Value::Null)
+                        .await?
                 } else {
                     val
                 };

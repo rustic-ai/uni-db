@@ -64,6 +64,20 @@ MUST_REPORT = [
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
+    # swallowed-lookup.
+    "swallowed-lookup: `.await.unwrap_or(..)` at crates/demo/src/swallow.rs:4 in `probe`",
+    "swallowed-lookup: `.await.unwrap_or_default(..)` at crates/demo/src/swallow.rs:10 in `wrapped`",
+    "swallowed-lookup: `if let Ok = ...await` at crates/demo/src/swallow.rs:14 in `conditional`",
+    "`&& let Ok = ...await` at crates/demo/src/swallow.rs:20 in `chained`",
+    "swallowed-lookup: `let Ok = ...await` at crates/demo/src/swallow.rs:26 in `or_else`",
+    "swallowed-lookup: `let _ = ...await;` at crates/demo/src/swallow.rs:33 in `dropped`",
+    "swallowed-lookup: `Err(_) => absent` at crates/demo/src/swallow.rs:39 in `arm`",
+    "`Err(e) => log and absent` at crates/demo/src/swallow.rs:46 in `logged_arm`",
+    "`if let Err(e) = ..load..await => log` at crates/demo/src/swallow.rs:54 in `logged_load`",
+    "swallowed-lookup: `let Ok = ..decode(..)` at crates/demo/src/swallow.rs:60 in `undecodable`",
+    # silent-default.
+    "silent-default: `StorageBackend::check_write_fence` (crates/uni-store/src/backend/traits.rs:6)",
+    "silent-default: `StorageBackend::notify` (crates/uni-store/src/backend/traits.rs:11)",
     # text-classifier.
     "text-classifier: `constraint_from_message` at crates/demo/src/classifier.rs:5",
     # binding-lock.
@@ -130,6 +144,14 @@ MUST_NOT_REPORT = [
     # plugin-scope in prose and in a unit-test module is exempt.
     "crates/demo/src/scope.rs:11",
     "crates/demo/src/scope.rs:16",
+    # A propagated failure, a matched absence, a comment and a unit test pass.
+    "in `propagates`",
+    "in `in_unit_test`",
+    # A required method, a default that refuses and an allowlisted one pass.
+    "`StorageBackend::required`",
+    "`StorageBackend::refuses`",
+    "`StorageBackend::branching`",
+    "`StorageBackend::commented`",
     # A classifier in prose or a unit-test module, and a tagged-message
     # parser of another name, pass.
     "crates/demo/src/classifier.rs:9",

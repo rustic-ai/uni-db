@@ -81,7 +81,9 @@ restore::table-fail error
 schema::save::before-put error
 schema_builder::declared-before-save bare
 schema_builder::label-declared-before-backfill bare
+snapshot::list-manifests error
 snapshot::swap-ack-lost error
+storage::vertex-ext-ids error
 storage::widen-declared-properties bare
 wal::put-landed-then-fail error
 writer::edge-crdt-read error

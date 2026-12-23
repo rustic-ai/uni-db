@@ -167,9 +167,12 @@ impl UidIndex {
     /// or already migrated. The BTree `_uid_hex` index is recreated by the
     /// `ensure_uid_hex_index` call that follows the append in the write path.
     async fn migrate_schema_if_legacy(&self) -> Result<()> {
-        let ds = match crate::backend::lance_directory::open_dataset_uri(&self.uri).await {
+        let opened = crate::backend::lance_directory::open_dataset_uri(&self.uri).await;
+        let ds = match opened.map_err(anyhow::Error::from) {
             Ok(ds) => ds,
-            Err(_) => return Ok(()), // doesn't exist yet — created fresh with the new schema
+            // Doesn't exist yet: created fresh with the new schema.
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(()),
+            Err(e) => return Err(e),
         };
         if ds.schema().field("_version").is_some() {
             return Ok(()); // already migrated
@@ -462,19 +465,30 @@ impl UidIndex {
     /// to one, which loses the fork-vs-primary disambiguation that fork diff and
     /// promote need — they must test each candidate against primary's view.
     ///
-    /// Unlike [`Self::resolve_uids`], a missing index dataset is an error here:
-    /// the caller treats it as "cannot answer" and falls back, rather than
-    /// silently concluding that no vids are registered.
-    pub async fn resolve_all_vids(&self, uids: &[UniId]) -> Result<HashMap<UniId, Vec<Vid>>> {
+    /// `None` when there is no index dataset: it says nothing about the label's
+    /// rows, so the caller must look them up another way rather than conclude
+    /// that no vid is registered.
+    ///
+    /// # Errors
+    ///
+    /// When the index exists and cannot be read.
+    pub async fn resolve_all_vids(
+        &self,
+        uids: &[UniId],
+    ) -> Result<Option<HashMap<UniId, Vec<Vid>>>> {
         if uids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Some(HashMap::new()));
         }
-        let ds = self.open().await?;
+        let ds = match self.open().await {
+            Ok(ds) => ds,
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let mut out: HashMap<UniId, Vec<Vid>> = HashMap::new();
         for (uid, vid, _) in Self::scan_uid_rows(&ds, uids).await? {
             out.entry(uid).or_default().push(vid);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

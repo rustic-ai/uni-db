@@ -1662,12 +1662,23 @@ impl Uni {
     }
 
     /// List all available snapshots.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::Internal`] when the snapshots cannot be listed, or when one
+    /// of them cannot be read: it would otherwise be missing from the list
+    /// with nothing to say so.
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
         let sm = self.inner.storage.snapshot_manager();
         let ids = sm.list_snapshots().await.map_err(UniError::Internal)?;
         let mut manifests = Vec::new();
         for id in ids {
-            if let Ok(m) = sm.load_snapshot(&id).await {
+            // A snapshot deleted since the listing is no longer available.
+            if let Some(m) = sm
+                .load_snapshot_if_present(&id)
+                .await
+                .map_err(UniError::Internal)?
+            {
                 manifests.push(m);
             }
         }
@@ -1770,7 +1781,8 @@ impl Uni {
     }
 
     /// The triggers that did not fire for the commits this open recovered
-    /// from the write-ahead log, and why.
+    /// (from the write-ahead log, or a bulk load the crash interrupted, which
+    /// counts as one commit), and why.
     ///
     /// The open announces the commits a crashed process made durable but
     /// never announced, and fires their after-commit triggers. A trigger
@@ -3025,12 +3037,14 @@ impl UniBuilder {
                 snapshot.wal_high_water_mark,
             )
         } else {
-            // No latest snapshot — fresh DB or lost manifest?
+            // No latest snapshot — fresh DB or lost manifest? A listing that
+            // fails answers neither, so it fails the open: taken for "fresh",
+            // it started the store over at version 0 under its stored rows.
             let has_manifests = storage
                 .snapshot_manager()
                 .has_any_manifests()
                 .await
-                .unwrap_or(false);
+                .map_err(UniError::Internal)?;
 
             // The same local root as the primary WAL below, so a `<db>/wal`
             // that is not a directory fails here instead of reading as an

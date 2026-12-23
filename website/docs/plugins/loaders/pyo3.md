@@ -102,7 +102,9 @@ The function above is row-by-row: it takes scalar floats and handles `None`
 PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
 `init` / `accumulate` / `merge` / `finalize` callables (an aggregate declared with
 `args=[]` has `accumulate(state)` called once per row); procedures with
-`@db.procedure(...)` return an iterable of dicts. See
+`@db.procedure(...)` return an iterable of dicts.
+A dict that leaves a yield out returns `NULL` for it; one that leaves a yield out and
+carries a key no yield declares is an error, since that is a misspelled yield. See
 [Authoring](../authoring.md) for the cross-loader contract.
 
 ## Loading

@@ -101,20 +101,31 @@ impl BranchedBackend {
     /// name to write to.
     ///
     /// Errors when `table_name` doesn't exist on primary either —
-    /// the caller (typically a write or a delete) needs a
-    /// schema-bearing path (`create_table` / `create_empty_table`) to
-    /// materialize the dataset.
+    /// the caller (typically a delete) needs a schema-bearing path
+    /// (`create_table` / `create_empty_table`) to materialize the
+    /// dataset.
     async fn ensure_branch_for_existing(&self, table_name: &str) -> Result<String> {
-        if let Some(b) = self.scope.branch_for(table_name) {
-            return Ok(b);
-        }
-        let schema = self
-            .inner
-            .get_table_schema(table_name)
+        self.branch_if_stored(table_name)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("no schema for absent fork table {table_name}"))?;
+            .ok_or_else(|| anyhow::anyhow!("no schema for absent fork table {table_name}"))
+    }
+
+    /// The fork's branch of `table_name`, cut now if the table exists and the
+    /// fork has not branched it; `None` when there is no such table.
+    ///
+    /// Every failure is an error. A write used to take any of them (a schema
+    /// that could not be read, a branch that could not be cut or recorded)
+    /// for `None` and create the table again.
+    async fn branch_if_stored(&self, table_name: &str) -> Result<Option<String>> {
+        if let Some(b) = self.scope.branch_for(table_name) {
+            return Ok(Some(b));
+        }
+        let Some(schema) = self.inner.get_table_schema(table_name).await? else {
+            return Ok(None);
+        };
         self.ensure_branch_for_new(table_name, schema, Vec::new())
             .await
+            .map(Some)
     }
 
     /// Phase 2 Day 10: ensure a branch exists, creating both the
@@ -245,6 +256,16 @@ fn fork_staged(
 impl StorageBackend for BranchedBackend {
     fn check_write_fence(&self) -> Result<()> {
         self.inner.check_write_fence()
+    }
+
+    /// The commits of the wrapped backend record in the cut. A fork's own
+    /// commits go to its branches, whose versions no cut names.
+    fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
     }
 
     // ── Reads — branch-aware ─────────────────────────────────────────
@@ -510,9 +531,9 @@ impl StorageBackend for BranchedBackend {
         // primary doesn't have it either, materialize dataset+branch
         // on the fork using the supplied batches as the seed.
         let arrow_schema = batches[0].schema();
-        let branch = match self.ensure_branch_for_existing(table_name).await {
-            Ok(b) => b,
-            Err(_) => {
+        let branch = match self.branch_if_stored(table_name).await? {
+            Some(b) => b,
+            None => {
                 // Dataset doesn't exist on primary either — create it
                 // on the fork via `ensure_branch_for_new`, seeded with
                 // the batches. The branch returned then receives any
@@ -590,9 +611,9 @@ impl StorageBackend for BranchedBackend {
         // If no branch exists, ensure one — branch from primary when
         // possible, otherwise create dataset+branch with the supplied
         // schema.
-        let branch = match self.ensure_branch_for_existing(name).await {
-            Ok(b) => b,
-            Err(_) => {
+        let branch = match self.branch_if_stored(name).await? {
+            Some(b) => b,
+            None => {
                 self.ensure_branch_for_new(name, schema.clone(), Vec::new())
                     .await?
             }
@@ -764,6 +785,21 @@ impl StorageBackend for BranchedBackend {
 
     async fn rollback_table(&self, _table_name: &str, _target_version: u64) -> Result<()> {
         anyhow::bail!("rollback_table on a forked backend is not supported in Phase 1")
+    }
+
+    /// Nothing to remove: a fork refuses to pin table versions
+    /// (`tag_table_version`), and must not touch primary's pins.
+    async fn delete_table_tag(&self, _table_name: &str, _tag: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// `None`: the versions name primary's tables, not the fork's branches,
+    /// so a pinned fork reads its branches under its version ceiling.
+    fn at_table_versions(
+        &self,
+        _versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        None
     }
 
     // ── Maintenance ──────────────────────────────────────────────────

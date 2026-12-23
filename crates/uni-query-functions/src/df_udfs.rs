@@ -496,21 +496,17 @@ impl ScalarUDFImpl for IdUdf {
                 let ids: Int64Array = (0..blobs.len())
                     .map(|i| {
                         if blobs.is_null(i) {
-                            return None;
+                            return Ok(None);
                         }
-                        // Documented exception (#233 class): this closure feeds
-                        // an infallible `collect()` into an `Int64Array`. A blob
-                        // that will not decode yields no id, which reads as "not
-                        // an entity" — logged so it is not silent.
-                        match uni_common::cypher_value_codec::decode(blobs.value(i)) {
-                            Ok(value) => entity_identity(&value).map(|id| id as i64),
-                            Err(e) => {
-                                tracing::error!(error = %e, "id(): value failed to decode");
-                                None
-                            }
-                        }
+                        let value = uni_common::cypher_value_codec::decode(blobs.value(i))
+                            .map_err(|e| {
+                                datafusion::error::DataFusionError::Execution(format!(
+                                    "id(): the argument failed to decode: {e}"
+                                ))
+                            })?;
+                        Ok(entity_identity(&value).map(|id| id as i64))
                     })
-                    .collect();
+                    .collect::<DFResult<_>>()?;
                 Ok(ColumnarValue::Array(Arc::new(ids)))
             }
             // An entity carried as the query layer's own struct column — what a
@@ -2640,11 +2636,14 @@ pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
             if let Ok(val) = uni_common::cypher_value_codec::decode(b) {
                 return Ok(val);
             }
-            if let Ok(obj) = serde_json::from_slice::<serde_json::Value>(b) {
-                Ok(Value::from(obj))
-            } else {
-                Ok(Value::Null)
-            }
+            // Neither is an error, as for an array of them (`get_value_from_array`).
+            serde_json::from_slice::<serde_json::Value>(b)
+                .map(Value::from)
+                .map_err(|e| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "LargeBinary value decodes as neither a CypherValue nor JSON: {e}"
+                    ))
+                })
         }
         ScalarValue::Int64(Some(i)) => Ok(Value::Int(*i)),
         ScalarValue::Int32(Some(i)) => Ok(Value::Int(*i as i64)),
@@ -5122,8 +5121,12 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         }
         // LargeBinary (CypherValue) — decode and check type
         ScalarValue::LargeBinary(Some(b)) => {
-            if let Ok(uni_val) = uni_common::cypher_value_codec::decode(b) {
-                match &uni_val {
+            let uni_val = uni_common::cypher_value_codec::decode(b).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "length(): the argument failed to decode: {e}"
+                ))
+            })?;
+            match &uni_val {
                     uni_common::Value::Node(_) => {
                         Err(datafusion::error::DataFusionError::Execution(
                             "TypeError: InvalidArgumentValue - length() is not supported for Node values".to_string(),
@@ -5172,9 +5175,6 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
                         }
                     }
                 }
-            } else {
-                Ok(ScalarValue::Int64(None))
-            }
         }
         // Map type — return number of keys
         ScalarValue::Map(arr) => {

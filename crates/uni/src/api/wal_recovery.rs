@@ -238,7 +238,7 @@ async fn recover_commit(
                 router,
                 cdc_active,
             )
-            .await,
+            .await?,
         )
     } else {
         None
@@ -355,9 +355,9 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
     }
 }
 
-/// The after-trigger router for the recovered commits, and the triggers left
-/// out of it ([`TriggerRouter::for_recovered_commits`]).
-fn recovery_router(
+/// The after-trigger router for commits (or bulk loads) already durable, and
+/// the triggers left out of it ([`TriggerRouter::for_recovered_commits`]).
+pub(crate) fn recovery_router(
     inner: &UniInner,
 ) -> Result<
     (
@@ -384,8 +384,8 @@ fn recovery_router(
 }
 
 /// Log and record each trigger that does not fire for the `commits`
-/// recovered commits because its predicate does not compile at open.
-fn record_skipped_triggers(
+/// recovered commits (a recovered bulk load counts as one) because its predicate does not compile at open.
+pub(crate) fn record_skipped_triggers(
     inner: &UniInner,
     skipped: Vec<uni_plugin_host::triggers::SkippedTrigger>,
     commits: usize,
@@ -399,7 +399,7 @@ fn record_skipped_triggers(
             trigger = %skip.trigger,
             reason = %skip.reason,
             recovered_commits = commits,
-            "WAL recovery: this trigger does not fire for the commits recovered at open, \
+            "recovery: this trigger does not fire for the commits recovered at open, \
              because its predicate does not compile before the open completes. Register the \
              functions it calls on the builder (`UniBuilder::function`) so they exist during \
              recovery; `Uni::recovery_trigger_skips` lists every trigger skipped",

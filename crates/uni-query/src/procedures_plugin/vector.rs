@@ -206,7 +206,7 @@ where
     Fut: Future<Output = DFResult<Option<RecordBatch>>> + Send + 'static,
 {
     let host = require_host(ctx, proc_name)?.clone();
-    let uni_args = columnar_args_to_values(args);
+    let uni_args = columnar_args_to_values(args)?;
     let fallback_schema = Arc::new(Schema::new(sig.yields.clone()));
     let (yield_items, output_schema) = resolve_yields_and_schema(&host, sig, &fallback_schema);
 
