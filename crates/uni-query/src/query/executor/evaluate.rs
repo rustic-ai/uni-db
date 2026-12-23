@@ -549,6 +549,12 @@ impl Executor {
                             idx_val
                         ));
                     }
+                    // A null key selects nothing from a map or an entity.
+                    if idx_val.is_null()
+                        && matches!(&*arr_val, Value::Map(_) | Value::Node(_) | Value::Edge(_))
+                    {
+                        return Ok(Cow::Owned(Value::Null));
+                    }
                     if let Value::Map(_) = &*arr_val {
                         if let Some(key) = idx_val.as_str() {
                             return Ok(part(&arr_val, |v| match v {
@@ -556,7 +562,7 @@ impl Executor {
                                 _ => None,
                             })
                             .unwrap_or(Cow::Owned(Value::Null)));
-                        } else if !idx_val.is_null() {
+                        } else {
                             return Err(anyhow::anyhow!(
                                 "TypeError: InvalidArgumentValue - Map index must be a string, got: {:?}",
                                 idx_val
@@ -575,7 +581,7 @@ impl Executor {
                                 .get_vertex_prop_with_ctx(node.vid, key, ctx)
                                 .await
                                 .map(Cow::Owned);
-                        } else if !idx_val.is_null() {
+                        } else {
                             return Err(anyhow::anyhow!(
                                 "TypeError: Node index must be a string, got: {:?}",
                                 idx_val
@@ -594,7 +600,7 @@ impl Executor {
                                 .get_edge_prop(edge.eid, key, ctx)
                                 .await
                                 .map(Cow::Owned);
-                        } else if !idx_val.is_null() {
+                        } else {
                             return Err(anyhow::anyhow!(
                                 "TypeError: Edge index must be a string, got: {:?}",
                                 idx_val

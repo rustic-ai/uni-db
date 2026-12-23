@@ -337,6 +337,7 @@ async fn access_by_reference_answers_as_by_value() -> anyhow::Result<()> {
         ("$m.zz", Value::Null),
         ("$m['a']", Value::Int(1)),
         ("$m['zz']", Value::Null),
+        ("$m[null]", Value::Null),
         ("$none.a", Value::Null),
         ("$m.deep.b[1]", Value::Int(8)),
         ("$m.deep['b'][-1]", Value::Int(8)),
@@ -391,7 +392,6 @@ async fn access_by_reference_answers_as_by_value() -> anyhow::Result<()> {
     for (expr, message) in [
         ("$l['a']", "list index must be an integer"),
         ("$m[1]", "Map index must be a string"),
-        ("$m[null]", "cannot index into"),
         ("$f.x", "Cannot access property"),
         ("$missing[0]", "missing"),
     ] {
