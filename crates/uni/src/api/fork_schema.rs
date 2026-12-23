@@ -106,6 +106,19 @@ impl<'a> ForkSchemaBuilder<'a> {
                     "fork_schema() requires a forked session; use db.schema() for primary schema changes"
                         .into(),
             })?;
+        let mut fields = uni_query::authz::AuthzFields::default();
+        fields.add_operation("schema");
+        for change in &self.pending {
+            match change {
+                ForkSchemaChange::AddLabel { name, .. } => fields.add_label(name),
+                ForkSchemaChange::AddEdgeType { name, .. } => fields.add_rel_type(name),
+            }
+        }
+        self.session.authorize_action(
+            uni_query::authz::AuthzVerb::Schema,
+            "<fork-schema>",
+            &fields,
+        )?;
         let manager = self.session.db().schema.clone();
         for change in self.pending {
             match change {

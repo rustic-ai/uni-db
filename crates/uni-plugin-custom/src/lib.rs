@@ -193,6 +193,25 @@ pub trait ProcedureBodySynthesizer: Send + Sync + std::fmt::Debug {
         &self,
         decl: &DeclaredPlugin,
     ) -> Result<Arc<dyn uni_plugin::traits::procedure::ProcedurePlugin>, String>;
+
+    /// Decide whether the principal of `ctx` may declare `decl`, before it is installed
+    /// or persisted.
+    ///
+    /// The body runs later for whoever calls the procedure, without being judged again, so
+    /// it is judged now: the declaring principal needs every right the body
+    /// uses, from the policies in `registry`, and the body may do no more
+    /// than its declared mode. A restart's replay does not call this.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, whose cause is the typed error (a policy's denial, a body
+    /// that does not parse or exceeds its bound).
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), uni_plugin::FnError>;
 }
 
 /// Host callback that turns a declared-trigger record into an executable
@@ -228,6 +247,27 @@ pub trait TriggerBodySynthesizer: Send + Sync + std::fmt::Debug {
     /// predicate, that it does not compile (a syntax error, a reference
     /// outside the event row, an unknown function).
     fn check(&self, decl: &DeclaredPlugin, registry: &PluginRegistry) -> Result<(), String>;
+
+    /// Decide whether the principal of `ctx` may declare `decl`, before it is installed
+    /// or persisted.
+    ///
+    /// The body runs later for whoever fires the trigger, without being judged again, so
+    /// it is judged now: the declaring principal needs every right the body
+    /// uses, from the policies in `registry`, and the body may do no more
+    /// than write. Its event filter subscribes the declaring principal to the
+    /// rows of a label or edge type, which takes the right to read them. A
+    /// restart's replay does not call this.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, whose cause is the typed error (a policy's denial, a body
+    /// that does not parse or exceeds its bound).
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), uni_plugin::FnError>;
 }
 
 impl std::fmt::Debug for CustomPlugin {
@@ -841,6 +881,15 @@ mod tests {
                 signature: stub_signature(),
             }))
         }
+
+        fn admit(
+            &self,
+            _decl: &DeclaredPlugin,
+            _ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+            _registry: &Arc<PluginRegistry>,
+        ) -> Result<(), uni_plugin::FnError> {
+            Ok(())
+        }
     }
 
     #[derive(Debug)]
@@ -853,6 +902,7 @@ mod tests {
         uni_plugin::traits::procedure::ProcedureSignature {
             args: vec![],
             yields: vec![Field::new("ok", DataType::Boolean, false)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: uni_plugin::traits::procedure::ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
             retry_contract: None,

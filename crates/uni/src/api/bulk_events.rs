@@ -290,6 +290,7 @@ async fn announce(
         cdc_active: cdc_stream.is_some(),
         mutation_stream: cdc_stream.as_ref().map(|s| s.id()),
         dropped_before: 0,
+        redacted: false,
     };
     let commit_tx = inner.commit_tx.clone();
     let notif = Arc::new(notif);

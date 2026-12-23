@@ -1129,6 +1129,7 @@ mod tests {
             cdc_active: true,
             mutation_stream: None,
             dropped_before: 0,
+            redacted: false,
         })
     }
 

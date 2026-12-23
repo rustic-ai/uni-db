@@ -634,7 +634,7 @@ impl Uni {
         // promote engine's reads see them. Without this, edges
         // committed via a now-dropped fork session may not be visible
         // to the fresh fork session we just opened.
-        fork.flush().await?;
+        fork.flush_unjudged().await?;
         // Every pattern's target (label or edge type) must be one primary can
         // take: declared on primary, or undeclared on both sides (schemaless,
         // #306), which the promote sink inserts schemalessly. A target the
@@ -834,7 +834,7 @@ impl Uni {
         // gives a fork that has only buffered writes something to tag.
         {
             let fork = self.session().fork(fork_name).await?;
-            fork.flush().await?;
+            fork.flush_unjudged().await?;
         }
         let info = self.inner.fork_registry.get(fork_name).await?;
         if info.datasets.is_empty() {

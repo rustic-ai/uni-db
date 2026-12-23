@@ -100,11 +100,25 @@ pub struct CommitNotification {
     /// had no way to find out. If you need a contiguous feed, use the CDC
     /// surface, which guarantees it and halts on a gap rather than continuing.
     pub dropped_before: u64,
+    /// Whether the commit also touched labels or edge types an `AuthzPolicy`
+    /// keeps from the session watching.
+    ///
+    /// Their names are left out of [`Self::labels_affected`] and
+    /// [`Self::edge_types_affected`], and [`Self::mutation_count`] is 0, since
+    /// the real one would count them. A commit that touched nothing else is
+    /// not delivered at all.
+    pub redacted: bool,
 }
+
+/// Decides what a watching session may see of a commit: the notification,
+/// possibly with names left out, or `None` for nothing.
+pub type NotificationFilter =
+    Arc<dyn Fn(CommitNotification) -> Option<CommitNotification> + Send + Sync>;
 
 /// An async stream of commit notifications with optional filtering.
 pub struct CommitStream {
     rx: broadcast::Receiver<Arc<CommitNotification>>,
+    visible: Option<NotificationFilter>,
     label_filter: Option<HashSet<String>>,
     edge_type_filter: Option<HashSet<String>>,
     exclude_session: Option<String>,
@@ -152,6 +166,16 @@ impl CommitStream {
                     {
                         continue;
                     }
+
+                    // What the policies hide goes first: a label filter must
+                    // not reveal that a hidden label was touched.
+                    let notif = match &self.visible {
+                        Some(visible) => match visible((*notif).clone()) {
+                            Some(shown) => Arc::new(shown),
+                            None => continue,
+                        },
+                        None => notif,
+                    };
 
                     // Apply label filter
                     if self.label_filter.as_ref().is_some_and(|labels| {
@@ -205,6 +229,7 @@ impl CommitStream {
 /// Builder for creating a filtered [`CommitStream`].
 pub struct WatchBuilder {
     rx: broadcast::Receiver<Arc<CommitNotification>>,
+    visible: Option<NotificationFilter>,
     label_filter: Option<HashSet<String>>,
     edge_type_filter: Option<HashSet<String>>,
     exclude_session: Option<String>,
@@ -215,11 +240,20 @@ impl WatchBuilder {
     pub fn new(rx: broadcast::Receiver<Arc<CommitNotification>>) -> Self {
         Self {
             rx,
+            visible: None,
             label_filter: None,
             edge_type_filter: None,
             exclude_session: None,
             debounce: None,
         }
+    }
+
+    /// Pass every commit through `visible` before any other filter.
+    /// `Session::watch` sets the one that asks the registered policies.
+    #[must_use]
+    pub fn visible_through(mut self, visible: NotificationFilter) -> Self {
+        self.visible = Some(visible);
+        self
     }
 
     /// Only receive notifications that affect the given labels.
@@ -250,6 +284,7 @@ impl WatchBuilder {
     pub fn build(self) -> CommitStream {
         CommitStream {
             rx: self.rx,
+            visible: self.visible,
             label_filter: self.label_filter,
             edge_type_filter: self.edge_type_filter,
             exclude_session: self.exclude_session,
@@ -280,6 +315,7 @@ mod tests {
             cdc_active: false,
             mutation_stream: None,
             dropped_before: 0,
+            redacted: false,
         })
     }
 

@@ -53,6 +53,9 @@ pub struct ProcedureSignature {
     pub yields: Vec<Field>,
     /// Mode declaration — drives capability requirements.
     pub mode: ProcedureMode,
+    /// What stored graph data a call reads, for the policies that keep a
+    /// principal from a label or an edge type (see [`GraphReads`]).
+    pub reads: GraphReads,
     /// Declared side-effects. `Writes` requires a writing mode (refused at
     /// registration with `Read`); `ExternalIo` refuses the procedure in
     /// `ASSUME` bodies and session-level Locy programs (see [`SideEffects`]).
@@ -65,6 +68,58 @@ pub struct ProcedureSignature {
     pub docs: String,
 }
 
+/// What stored graph data a procedure reads by itself.
+///
+/// The host asks an `AuthzPolicy` about the labels and edge types a statement
+/// touches. It sees those of a pattern; those a procedure reads it knows only
+/// from this declaration and from [`NamedArgType::names`]. There is no
+/// default: a procedure that reads the graph and declares [`Self::Nothing`]
+/// lets a principal read labels a policy keeps from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphReads {
+    /// No stored vertex or edge: a function of the arguments.
+    Nothing,
+    /// Stored data this signature does not list: the procedure runs Cypher the
+    /// host judges as statements of their own, or reads in a way the host
+    /// cannot see. A call asks a policy nothing by itself; what is kept of its
+    /// result (a stored projection) counts as read from every label and every
+    /// edge type.
+    Unlisted,
+    /// Only what the arguments declared with [`ArgNames`] name. An omitted,
+    /// `null` or empty one means every label (or edge type).
+    Named,
+    /// Any vertex or edge, whatever the arguments: judged as every label and
+    /// every edge type.
+    Everything,
+}
+
+/// What the value of a procedure argument names, for authorization.
+///
+/// A value known when the statement is parsed joins the statement's own
+/// request; any other is judged when the call runs, before the procedure is
+/// invoked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgNames {
+    /// Nothing: plain data.
+    Nothing,
+    /// A vertex label or a list of them. A map is a projection
+    /// ([`Self::GraphRef`]).
+    Labels,
+    /// An edge type or a list of them.
+    EdgeTypes,
+    /// An index, and through it the label or edge type it covers.
+    Index,
+    /// A constraint, and through it the label or edge type it covers.
+    Constraint,
+    /// A projection map: `nodeLabels`, `edgeTypes` / `relationshipTypes`,
+    /// `name`, `scopes`. Its `nodeQuery` / `edgeQuery` are statements of the
+    /// caller's, judged when they run.
+    GraphRef,
+    /// The name of a stored projection, and through it what it was built
+    /// from.
+    Projection,
+}
+
 /// Named procedure argument.
 #[derive(Clone, Debug)]
 pub struct NamedArgType {
@@ -72,6 +127,8 @@ pub struct NamedArgType {
     pub name: SmolStr,
     /// Argument type.
     pub ty: ArgType,
+    /// What the argument's value names in the catalog (see [`ArgNames`]).
+    pub names: ArgNames,
     /// Default value if omitted at call site.
     pub default: Option<ScalarValue>,
     /// Human-readable description.
@@ -95,6 +152,7 @@ impl NamedArgType {
         Self {
             name: "config".into(),
             ty: ArgType::CypherValue,
+            names: ArgNames::GraphRef,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes, projectAll, ...} projection config.".to_owned(),
         }

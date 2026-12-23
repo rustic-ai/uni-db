@@ -402,6 +402,7 @@ fn register_procedures(
                 let ty = type_name_to_argtype(t.as_str())?;
                 Ok(NamedArgType {
                     name: SmolStr::from(format!("arg{i}")),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty,
                     default: None,
                     doc: String::new(),
@@ -430,6 +431,8 @@ fn register_procedures(
         let sig = ProcedureSignature {
             args,
             yields,
+            // Python code can hold a database of its own.
+            reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode,
             side_effects,
             retry_contract: None,
@@ -525,6 +528,7 @@ fn register_algorithms(
                 })?;
                 Ok(NamedArgType {
                     name: SmolStr::from(format!("arg{i}")),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty,
                     default: None,
                     doc: String::new(),

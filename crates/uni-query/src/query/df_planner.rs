@@ -724,6 +724,15 @@ impl HybridPhysicalPlanner {
         self
     }
 
+    /// Run the sub-plan with the enclosing query's plugin registries and
+    /// principal ([`GraphExecutionContext::plugin_context`]).
+    #[must_use]
+    pub(crate) fn with_inherited_plugins(mut self, parent: &GraphExecutionContext) -> Self {
+        let ctx = self.take_graph_ctx().with_plugins_of(parent);
+        self.graph_ctx = Arc::new(ctx);
+        self
+    }
+
     /// Share an enclosing query's warning collector with this sub-plan.
     #[must_use]
     pub(crate) fn with_inherited_warnings(mut self, parent: &GraphExecutionContext) -> Self {
@@ -1878,8 +1887,14 @@ impl HybridPhysicalPlanner {
             LogicalPlan::ProcedureCall {
                 procedure_name,
                 arguments,
+                judged,
                 yield_items,
-            } => self.plan_procedure_call(procedure_name, arguments, yield_items, all_properties),
+            } => self.plan_procedure_call(
+                procedure_name,
+                (arguments, judged),
+                yield_items,
+                all_properties,
+            ),
 
             LogicalPlan::SubqueryCall {
                 input, subquery, ..
@@ -3275,7 +3290,7 @@ impl HybridPhysicalPlanner {
     fn plan_procedure_call(
         &self,
         procedure_name: &str,
-        arguments: &[Expr],
+        (arguments, judged): (&[Expr], &crate::authz::CallJudged),
         yield_items: &[(String, Option<String>)],
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -3352,7 +3367,8 @@ impl HybridPhysicalPlanner {
             self.outer_values.clone(),
             target_properties.clone(),
         )
-        .with_compiled_arguments(compiled_arguments);
+        .with_compiled_arguments(compiled_arguments)
+        .with_judged(judged.clone());
 
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         for output_name in structural_yields {

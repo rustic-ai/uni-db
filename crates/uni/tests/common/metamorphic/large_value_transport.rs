@@ -647,7 +647,9 @@ fn register_plugins(db: &Uni) -> Result<()> {
         Arc::new(Pass(window)),
     )?;
     let proc = || ProcedureSignature {
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         args: vec![NamedArgType {
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             name: "x".into(),
             ty: ArgType::CypherValue,
             default: None,

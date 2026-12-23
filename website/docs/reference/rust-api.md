@@ -284,7 +284,7 @@ let session2 = session.clone();
 | `fork(name)` | `ForkBuilder` | Open or create a fork; `.ttl(..)`, then `.await`. Returns a forked `Session`. |
 | `fork_schema()` | `ForkSchemaBuilder` | Fork-local schema additions on a forked session. |
 | `is_forked()` | `bool` | Whether this session is scoped to a fork. |
-| `flush()` | `Result<()>` | Flush this session's database (on a fork, the fork's) to storage. |
+| `flush()` | `Result<()>` | Flush this session's database (on a fork, the fork's) to storage. Needs the `write` verb when an `AuthzPolicy` is registered. |
 
 ### Scoped Parameters
 
@@ -1181,6 +1181,10 @@ than silently continuing past one. `watch()` will never provide that
 guarantee; `dropped_before` exists so you find out you need it.
 See [Triggers & CDC](../features/triggers-cdc.md) for the CDC surface,
 its event rows and its costs.
+
+With an `AuthzPolicy` registered the stream shows only labels and edge types the
+session's principal may `read`. A commit that also touched others arrives with
+their names left out, `redacted == true` and `mutation_count == 0`.
 
 The checkpoint is persisted asynchronously, off the commit path, and may lag
 the last delivered commit. On reopen the provider's `start` receives the

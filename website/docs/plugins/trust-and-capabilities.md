@@ -230,6 +230,102 @@ mechanism that keeps this surface from drifting.
     narrowed forms (specific path globs for `Filesystem`, URL globs for
     `Network`) are configured Rust-side.
 
+## Authorizing statements
+
+Trust and capabilities bound what a plugin may do. What a **user** may do is
+decided by the `AuthzPolicy` plugins you register: each is asked before a
+session's or transaction's statement runs, with the session's `Principal`
+(`Uni::session_with_credentials`, `Session::with_principal`), an action verb and
+the labels, relationship types and operations the statement names. Policies are
+registered from Rust. With none registered nothing is checked.
+
+A policy registered on the database (`Uni::plugin_registry`) judges every session. One
+registered on a session (`Session::plugin_registry`) judges that session as well:
+both are asked and any refusal wins, so a session policy can restrict the session
+further but never allow what the database's policies refuse. It applies to the session's
+statements, transactions, prepared statements, Locy programs and commit streams, also
+those already open, and a fork opened from the session starts with it. Other sessions
+are not affected.
+
+| Statement or operation | Verbs |
+| --- | --- |
+| `MATCH … RETURN`, `SHOW …`, a `READ` procedure, a Locy query | `read` |
+| `session.watch()` | `read`, for each label and edge type as a commit is delivered |
+| `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`, a `WRITE` procedure | `write` |
+| `bulk_insert_*`, `bulk_writer`, `appender`, `update_vertex_properties`, `delete_vertex_by_vid` | `write` |
+| `CHECKPOINT`, `Session::flush` (Python `session.flush()`) | `write` |
+| Locy `DERIVE` | `read` and `write` |
+| `uni.plugin.declare*`, `uni.periodic.*` | `write`, and what the body or statement they are given needs |
+| `CREATE` / `ALTER` / `DROP` of a label, edge type, index of any kind or constraint | `schema` |
+| `uni.schema.create*` / `drop*`, a `SCHEMA` procedure | `schema` |
+| `fork_schema()`, `build_fork_local_index` | `schema` |
+| `VACUUM`, `uni.admin.*`, a `DBMS` procedure | `dbms` |
+| `BACKUP`, `COPY … TO` | `read` and `dbms` |
+| `COPY … FROM` | `write` and `dbms` |
+| Creating a fork (opening one needs nothing) | `dbms` |
+| Loading a Python plugin into a session | `dbms` |
+| `EXPLAIN`, `.explain()` | what the statement it plans needs |
+| Methods of `Uni` itself | not judged |
+
+`uni.admin.compactionStatus` and `uni.admin.snapshot.list` are reads.
+
+- **A statement needs every verb it uses**, and the policy is asked once for
+  each. `COPY Person TO 'f.csv'` needs `read` and `dbms`; a `CREATE` followed by
+  `CALL uni.schema.createLabel(...)` needs `write` and `schema`. `write` covers
+  what the same statement reads.
+- **`EXPLAIN` and `.explain()` need what the statement needs**, though they do
+  not run it.
+- **Verbs come from the parsed statement.** Comments, casing, `UNION`,
+  `CALL { }` and parameters do not change them, and text that does not parse is
+  refused.
+- **A procedure counts as its declared mode**, and a declared procedure's body
+  may do no more than that mode. Declaring a procedure or trigger also needs the
+  rights its body uses, because the body later runs without being judged again; a
+  trigger also needs `read` on what its event filter names. A trigger whose action
+  names a label by an expression, or calls a declared or Python procedure, needs
+  every label, because the action runs for no principal.
+- **Labels are found wherever they are named**: in a pattern, as an argument
+  of `uni.vector.query`, `uni.fts.query`, `uni.search`, `uni.sparse.query`,
+  `uni.algo.*`, `uni.graph.project` or `uni.schema.*`, or behind the name of an
+  index, a constraint or a stored projection. One given by a parameter or an
+  expression is judged when the call runs, before the procedure starts, with the
+  path `CALL <procedure>`.
+- **A stored projection keeps the labels it was built from.** Using it needs them,
+  whoever built it. When its `nodeQuery` or `edgeQuery` does not show them all (a
+  computed label, another stored projection, a rerouted, declared or Python
+  procedure), using it needs every label and edge type. Write the labels in the
+  queries to share a projection with a restricted principal.
+- **Names are given as the catalog spells them.** The engine matches labels and
+  edge types ignoring case, so a policy sees `Secret` for `MATCH (s:secret)`.
+- **A rerouted call is judged as the procedure that runs.** When a
+  `ReplacementScanProvider` replaces an unknown procedure name, the policy is asked
+  about the replacement and its arguments, with the path `CALL <replacement>`,
+  before it starts. A label served by a provider is not in the catalog and is sent
+  as written.
+- **Loads of edges name the labels of the vertices they join**:
+  `bulk_insert_edges`, `bulk_writer().insert_edges` and `COPY … FROM` of an edge
+  type. A `COPY … FROM` is asked about those when it has read the file, before it
+  writes a row. A vertex without a label, or one that does not exist, counts as
+  every label.
+- **A pattern with no label touches every label.** `MATCH (n)`, `(:Doc)-->(x)`, a
+  variable-length path and an algorithm without `nodeLabels` send `"*"` and every
+  declared label (edge type). A principal barred from a label must name the labels
+  it reads. A policy that bars a label the schema does not declare must refuse
+  `"*"` itself.
+- **`session.watch()` shows what the principal may read.** Names a policy refuses
+  are left out of a commit (`redacted` is then true, and `mutation_count` 0), and
+  a commit with nothing left is not delivered. CDC outputs and native triggers are
+  installed by the application and see every row.
+- **A procedure of your own** says what it reads: `ProcedureSignature::reads`, and
+  `NamedArgType::names` for each argument that names a label, an edge type or a
+  projection. Declare `GraphReads::Unlisted` when it runs Cypher or reads data the
+  signature does not list, and `Nothing` only when it reads none.
+- **Methods of the `Uni` handle are not judged** (`schema()`, `load_schema`,
+  snapshots, `drop_fork`, `promote_from_fork`): they have no principal. Give users
+  sessions, not the handle.
+
+A policy should deny verbs it does not know.
+
 ## Quotas
 
 Per-call resource limits enforced today:

@@ -2302,6 +2302,10 @@ Flush and compact all L1 runs into L2 for storage hygiene.
 VACUUM
 ```
 
+An `AuthzPolicy` sees the action `dbms` for `BACKUP`, `VACUUM` and `COPY`; `BACKUP` and
+`COPY … TO` also need `read`, and `COPY … FROM` `write`. `CHECKPOINT` needs `write`. See
+[Authorizing statements](../plugins/trust-and-capabilities.md#authorizing-statements).
+
 ### Running administrative procedures
 
 `uni.admin.compact`, `uni.admin.snapshot.create`, `uni.admin.snapshot.restore`,

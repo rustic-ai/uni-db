@@ -2437,6 +2437,10 @@ pub enum LogicalPlan {
     ProcedureCall {
         procedure_name: String,
         arguments: Vec<Expr>,
+        /// What of the call was authorized with the statement. The rest is
+        /// authorized when the call runs ([`crate::authz::Judge::call`]).
+        /// Taken from the AST: an argument may be hoisted or folded later.
+        judged: crate::authz::CallJudged,
         yield_items: Vec<(String, Option<String>)>,
     },
     SubqueryCall {
@@ -3785,9 +3789,24 @@ impl QueryPlanner {
     /// `ProcedureRegistry::resolve_user_procedure` (host-coupled
     /// procedure dispatch). Returns `true` if any namespace claims the
     /// name. Used by the procedure-call replacement-scan gate to decide
-    /// whether to consult before substituting.
+    /// whether to consult before substituting: an algorithm and an executor
+    /// built-in are known names too, and are never replaced.
     fn procedure_resolves(&self, user_name: &str) -> bool {
         self.resolve_plugin_procedure(user_name).is_some()
+            || self.resolve_plugin_algorithm(user_name).is_some()
+            || crate::query::executor::procedure::builtin_procedure_mode(user_name).is_some()
+    }
+
+    /// Authorizes a call rerouted to `name`, for the caller this statement is
+    /// planned for ([`crate::authz::Judge::rerouted`]).
+    fn authorize_rerouted(&self, name: &str, arguments: &[Expr]) -> Result<()> {
+        let instance = Some(Arc::clone(&self.env.plugin_registry));
+        crate::authz::Judge::new(
+            crate::PluginContext::current_or(instance),
+            Some(Arc::clone(&self.env.schema)),
+        )
+        .rerouted(name, arguments)?;
+        Ok(())
     }
 
     /// The plugin registry's entry for a user-typed procedure name, under the
@@ -4811,6 +4830,7 @@ impl QueryPlanner {
                             // plan; the rewritten name must itself resolve or
                             // we error immediately (no second-tier consult — caps
                             // rewrite depth at one).
+                            let mut judged = crate::authz::CallJudged::with_statement(arguments);
                             let procedure_name = if self.env.replacement_scans
                                 && !self.procedure_resolves(procedure)
                             {
@@ -4823,12 +4843,31 @@ impl QueryPlanner {
                                 {
                                     Some(Replacement::Procedure(new_qname)) => {
                                         let rewritten = new_qname.to_string();
-                                        if !self.procedure_resolves(&rewritten) {
+                                        let Some(target) =
+                                            self.resolve_plugin_procedure(&rewritten)
+                                        else {
                                             return Err(anyhow!(
                                                 "ReplacementScanProvider rerouted procedure \
                                                  `{}` to `{}`, which also did not resolve",
                                                 procedure,
                                                 rewritten
+                                            ));
+                                        };
+                                        // The statement was judged, and admitted to the
+                                        // read-only path, by the name as written. A
+                                        // cached plan can outlive this mode, so it is
+                                        // checked again when the call runs.
+                                        let mode = target.signature.mode;
+                                        if mode
+                                            != uni_plugin::traits::procedure::ProcedureMode::Read
+                                        {
+                                            return Err(anyhow!(
+                                                "ReplacementScanProvider rerouted procedure \
+                                                 `{}` to `{}`, whose mode is {:?}; only a \
+                                                 `Read` procedure can replace an unknown name",
+                                                procedure,
+                                                rewritten,
+                                                mode
                                             ));
                                         }
                                         tracing::debug!(
@@ -4837,6 +4876,8 @@ impl QueryPlanner {
                                             to = %rewritten,
                                             "procedure rerouted via ReplacementScanProvider"
                                         );
+                                        self.authorize_rerouted(&rewritten, arguments)?;
+                                        judged = crate::authz::CallJudged::Rerouted;
                                         rewritten
                                     }
                                     Some(other) => {
@@ -4860,6 +4901,7 @@ impl QueryPlanner {
                                 plan = LogicalPlan::ProcedureCall {
                                     procedure_name,
                                     arguments: arguments.clone(),
+                                    judged,
                                     yield_items: yields.clone(),
                                 };
                             } else if yields.is_empty() {
@@ -4899,6 +4941,7 @@ impl QueryPlanner {
                                     subquery: Box::new(LogicalPlan::ProcedureCall {
                                         procedure_name,
                                         arguments,
+                                        judged,
                                         yield_items: Vec::new(),
                                     }),
                                 };
@@ -4918,6 +4961,7 @@ impl QueryPlanner {
                                     subquery: Box::new(LogicalPlan::ProcedureCall {
                                         procedure_name,
                                         arguments,
+                                        judged,
                                         yield_items: yields.clone(),
                                     }),
                                 };
@@ -14825,12 +14869,14 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
         LogicalPlan::ProcedureCall {
             procedure_name,
             arguments,
+            judged,
             yield_items,
         } => {
             let kind = procedure_call_fusion_kind(&procedure_name, &arguments, lookup);
             let inner = LogicalPlan::ProcedureCall {
                 procedure_name,
                 arguments,
+                judged,
                 yield_items,
             };
             match kind {

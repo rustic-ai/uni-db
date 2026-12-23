@@ -179,91 +179,81 @@ pub struct Transaction {
     ephemeral: bool,
 }
 
-/// Classify a Cypher payload as `"write"`, `"schema"`, or `"dbms"` for
-/// the purposes of `AuthzPolicy` consultation.
-///
-/// This is a deliberately shallow classifier: it scans the first
-/// keyword(s) of the trimmed, uppercased payload. Real parser-driven
-/// classification is a follow-up — for M6a.3 the only requirement is
-/// that the verb crossing the policy boundary is *meaningful* (so a
-/// policy that wants to reject `CREATE INDEX` while allowing `CREATE
-/// (n)` can do so).
-///
-/// Recognition:
-/// - `CREATE INDEX` / `DROP INDEX` / `CREATE LABEL` / `CREATE
-///   CONSTRAINT` / `DROP CONSTRAINT` → `"schema"`.
-/// - `CREATE USER` / `DROP USER` / `GRANT` / `REVOKE` / `SHOW
-///   USERS` / `ALTER USER` → `"dbms"`.
-/// - Everything else routed through `Transaction::execute` → `"write"`.
-pub(crate) fn classify_verb(cypher: &str) -> &'static str {
-    let s = cypher.trim_start();
-    // Take up to 32 chars and uppercase for a cheap prefix match.
-    //
-    // Iterate by `char`, not by byte. `s.len()` is a BYTE length, so slicing
-    // `s[..s.len().min(32)]` panicked whenever byte 32 landed inside a
-    // multi-byte codepoint — i.e. on any query with non-ASCII text near the
-    // start, such as `CREATE (:Thing)-[:\`CONNAÎT\`]->(:Thing)`.
-    let prefix: String = s.chars().take(32).flat_map(char::to_uppercase).collect();
-    let p = prefix.as_str();
-
-    if p.starts_with("CREATE INDEX")
-        || p.starts_with("DROP INDEX")
-        || p.starts_with("CREATE LABEL")
-        || p.starts_with("DROP LABEL")
-        || p.starts_with("CREATE CONSTRAINT")
-        || p.starts_with("DROP CONSTRAINT")
-    {
-        return "schema";
+/// Asks the `AuthzPolicy` chain for one `write` naming `labels` and
+/// `rel_types`, for a write made by a typed method rather than a statement.
+/// With `unlabelled`, it also touches a vertex that has no label or whose
+/// labels are not known, which counts as every label, as an unlabelled pattern
+/// does.
+fn authorize_typed_write(
+    judge: &uni_query::authz::Judge,
+    method: &str,
+    labels: &[&str],
+    rel_types: &[&str],
+    unlabelled: bool,
+) -> Result<()> {
+    let mut fields = uni_query::authz::AuthzFields::default();
+    fields.add_operation("write");
+    if unlabelled {
+        fields.add_any_label();
     }
-    if p.starts_with("CREATE USER")
-        || p.starts_with("DROP USER")
-        || p.starts_with("ALTER USER")
-        || p.starts_with("GRANT ")
-        || p.starts_with("REVOKE ")
-        || p.starts_with("SHOW USERS")
-        || p.starts_with("SHOW ROLES")
-    {
-        return "dbms";
+    for label in labels {
+        fields.add_label(label);
     }
-    "write"
+    for rel_type in rel_types {
+        fields.add_rel_type(rel_type);
+    }
+    judge.request(uni_query::authz::AuthzVerb::Write, method, &fields)
 }
 
-/// Authorization verb for a statement that is not a pure read.
-///
-/// A statement calling a `Dbms`-mode procedure (`uni.admin.snapshot.restore`,
-/// `uni.admin.compact`, …) authorizes as `"dbms"`, one calling a `Schema`-mode
-/// procedure (`uni.schema.createLabel`, …) as `"schema"`; anything else falls
-/// back to [`classify_verb`]. `classify_verb` reads only the leading keyword,
-/// so it called every `CALL` a `"write"`, whatever the procedure did.
-/// `registered_mode` resolves procedures the executor does not build in.
-pub(crate) fn statement_verb(
-    cypher: &str,
-    registered_mode: &dyn Fn(&str) -> Option<uni_plugin::traits::procedure::ProcedureMode>,
-) -> &'static str {
-    let strongest = uni_cypher::parse(cypher)
-        .ok()
-        .and_then(|ast| uni_query::strongest_procedure_mode(&ast, registered_mode));
-    procedure_verb(strongest, classify_verb(cypher))
+/// Authorizes the bulk loads of a transaction as its other writes are.
+struct LoadAuthorizer {
+    schema: Arc<uni_common::core::schema::SchemaManager>,
+    plugins: uni_query::PluginContext,
+    tx_l0: Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
 }
 
-/// The authorization verb for a statement that is not a pure read, given the
-/// most privileged procedure mode it calls and its [`classify_verb`] verb.
-///
-/// The core of [`statement_verb`], shared with Locy, whose Cypher commands
-/// are ASTs inside a program rather than statement text.
-pub(crate) fn procedure_verb(
-    strongest: Option<uni_plugin::traits::procedure::ProcedureMode>,
-    classified: &'static str,
-) -> &'static str {
-    use uni_plugin::traits::procedure::ProcedureMode;
-    match strongest {
-        Some(ProcedureMode::Read | ProcedureMode::Write) | None => classified,
-        Some(ProcedureMode::Schema) => match classified {
-            "dbms" => "dbms",
-            _ => "schema",
-        },
-        // `Dbms` and any mode added later.
-        Some(_) => "dbms",
+impl LoadAuthorizer {
+    fn judge(&self) -> uni_query::authz::Judge {
+        uni_query::authz::Judge::new(self.plugins.clone(), Some(self.schema.schema()))
+    }
+}
+
+impl uni_bulk::AuthorizeLoad for LoadAuthorizer {
+    fn is_active(&self) -> bool {
+        self.judge().is_active()
+    }
+
+    fn check(&self, target: uni_bulk::BulkTarget<'_>) -> Result<()> {
+        let judge = self.judge();
+        match target {
+            uni_bulk::BulkTarget::Label(label) => {
+                authorize_typed_write(&judge, "<bulk-load>", &[label], &[], false)
+            }
+            uni_bulk::BulkTarget::Edges {
+                edge_type,
+                endpoint_labels,
+                unlabelled,
+            } => {
+                // A vertex the load does not know may be this transaction's
+                // own, not committed yet.
+                let mut own: Vec<String> = Vec::new();
+                let mut unknown = false;
+                {
+                    let tx_l0 = self.tx_l0.read();
+                    for vid in unlabelled {
+                        let found = tx_l0.get_vertex_labels(*vid).unwrap_or_default();
+                        unknown |= found.is_empty();
+                        own.extend(found.iter().cloned());
+                    }
+                }
+                let labels: Vec<&str> = endpoint_labels
+                    .iter()
+                    .chain(&own)
+                    .map(String::as_str)
+                    .collect();
+                authorize_typed_write(&judge, "<bulk-load>", &labels, &[edge_type], unknown)
+            }
+        }
     }
 }
 
@@ -492,14 +482,10 @@ impl Transaction {
         // to preserve trailing `RETURN` rows, and direct `tx.query` calls also
         // land here. Only `tx.execute`/the parameterized builders authorized
         // before, so a write run through `tx.query` bypassed the `AuthzPolicy`
-        // chain. Authorize here with a read-aware verb (a pure read must not be
-        // mis-classified as a write). Gated on a registered policy so the common
-        // no-policy path skips the extra parse. This is the only check on the
-        // `tx.query` / `tx.execute` path: `execute_inner` delegates here and must
-        // not authorize again, or a policy sees every statement twice.
-        if !self.db.plugin_registry.authz_policies().is_empty() {
-            self.authorize(cypher, self.authz_verb(cypher))?;
-        }
+        // chain. This is the only check on the `tx.query` / `tx.execute` path:
+        // `execute_inner` delegates here and must not authorize again, or a
+        // policy sees every statement twice.
+        self.authorize(cypher)?;
         self.gate.lock_for_update(cypher, &HashMap::new()).await?;
         let fut = self.db.execute_internal_with_tx_l0(
             cypher,
@@ -563,65 +549,94 @@ impl Transaction {
         Ok(Self::compute_execute_result(&before, &after, &result))
     }
 
-    /// Consult the plugin registry's `AuthzPolicy` chain for an action
-    /// inside this transaction. Mirrors `Session::authorize` but reads
-    /// the principal off the transaction (cloned from the session at
-    /// `Transaction::new` time) so a long-lived transaction can't be
-    /// retroactively escalated by a session re-auth.
-    fn authorize(&self, cypher: &str, verb: &str) -> Result<()> {
-        crate::api::session::authorize_query(
-            &self.db,
-            self.plugins.principal.as_deref(),
-            cypher,
-            verb,
+    /// Consult the plugin registry's `AuthzPolicy` chain for a statement
+    /// inside this transaction, under every verb it needs. Mirrors
+    /// `Session::authorize` but reads the principal off the transaction
+    /// (cloned from the session at `Transaction::new` time) so a long-lived
+    /// transaction can't be retroactively escalated by a session re-auth.
+    fn authorize(&self, cypher: &str) -> Result<()> {
+        crate::api::session::authorize_query(&self.db.judge(self.plugins.clone()), cypher)
+    }
+
+    /// Consult the `AuthzPolicy` chain for a write made through a typed
+    /// method rather than a statement: one `write` request naming the labels
+    /// and relationship types written, whose path is `method`.
+    fn authorize_typed_write(
+        &self,
+        method: &str,
+        labels: &[&str],
+        rel_types: &[&str],
+    ) -> Result<()> {
+        authorize_typed_write(
+            &self.db.judge(self.plugins.clone()),
+            method,
+            labels,
+            rel_types,
+            false,
         )
     }
 
-    /// Classify the authorization verb for a statement run in this
-    /// transaction — by [`Self::query_inner`], the parameterized builders and
-    /// prepared statements alike, so one statement gets one verb whichever
-    /// entry point runs it.
-    ///
-    /// A statement with no write/schema/dbms clause authorizes under `"read"`;
-    /// otherwise it uses [`statement_verb`]. Mirrors `Session::run`'s read-only
-    /// oracle (the session's registry, then the instance one, for procedure
-    /// modes) so a write executed through
-    /// `tx.query` is authorized under the correct verb rather than mis-denying a
-    /// read as a write.
-    fn authz_verb(&self, cypher: &str) -> &'static str {
-        use uni_plugin::traits::procedure::ProcedureMode;
-        let proc_is_write = |name: &str| {
-            self.registered_procedure_mode(name)
-                .is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
-        };
-        match uni_cypher::parse(cypher) {
-            Ok(ast) if uni_query::validate_read_only_with(&ast, &proc_is_write).is_ok() => "read",
-            _ => self.write_verb(cypher),
-        }
-    }
-
-    /// Mode of a registered (non-built-in) procedure, as this transaction's
-    /// statements resolve it ([`crate::api::plugins::procedure_mode`]).
-    fn registered_procedure_mode(
+    /// [`Self::authorize_typed_write`] for a write to vertices given by id:
+    /// the request also names the labels those vertices have, which the caller
+    /// need not have said (`update_vertex_properties("Doc", vid, ..)` of a
+    /// vertex that is a `Secret`), and every label for one without any and for
+    /// one that is not found.
+    async fn authorize_write_to(
         &self,
-        name: &str,
-    ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::procedure_mode(&self.plugins, name)
-    }
-
-    /// Authorization verb for a statement run as a write: [`statement_verb`]
-    /// over this transaction's procedure modes.
-    fn write_verb(&self, cypher: &str) -> &'static str {
-        statement_verb(cypher, &|name| self.registered_procedure_mode(name))
+        method: &str,
+        labels: &[&str],
+        rel_types: &[&str],
+        vids: &[uni_common::core::id::Vid],
+    ) -> Result<()> {
+        if !self.db.judge(self.plugins.clone()).is_active() {
+            return Ok(());
+        }
+        self.check_completed()?;
+        let mut ids: Vec<i64> = vids.iter().map(|v| v.as_u64() as i64).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let given = ids.len() as i64;
+        let stored = self.db.execute_internal_with_tx_l0(
+            "MATCH (n) WHERE id(n) IN $vids RETURN labels(n) AS labels, count(*) AS n",
+            uni_common::Params::from([(
+                "vids".to_owned(),
+                Value::List(ids.into_iter().map(Value::Int).collect()),
+            )]),
+            self.tx_l0.clone(),
+            Some(self.id_reservoir.clone()),
+            self.read_snapshot(),
+            self.cancel_scope(None),
+            self.statement_overrides(None, None),
+        );
+        let stored = self.with_plugin_scope(stored).await?;
+        let mut named: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+        let mut labelled = 0;
+        for row in stored.rows() {
+            let found = row.get::<Vec<String>>("labels")?;
+            if !found.is_empty() {
+                labelled += row.get::<i64>("n")?;
+            }
+            named.extend(found);
+        }
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        authorize_typed_write(
+            &self.db.judge(self.plugins.clone()),
+            method,
+            &named,
+            rel_types,
+            labelled < given,
+        )
     }
 
     /// Whether `cypher` neither writes nor calls a procedure that may.
     fn only_reads(&self, cypher: &str) -> bool {
-        uni_cypher::parse(cypher).is_ok_and(|ast| {
-            uni_query::validate_read_only_with(&ast, &|name| {
-                crate::api::plugins::procedure_is_write(&self.plugins, name)
+        uni_query::deep_stack::run(crate::api::statement_stack::stack_for(cypher), || {
+            uni_cypher::parse(cypher).is_ok_and(|ast| {
+                uni_query::validate_read_only_with(&ast, &|name| {
+                    crate::api::plugins::procedure_is_write(&self.plugins, name)
+                })
+                .is_ok()
             })
-            .is_ok()
         })
     }
 
@@ -639,7 +654,7 @@ impl Transaction {
     /// Returns an authorization error, or [`UniError::LockTimeout`] if a
     /// `FOR UPDATE` lock cannot be acquired.
     async fn run_exec_guards(&self, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
-        self.authorize(cypher, self.authz_verb(cypher))?;
+        self.authorize(cypher)?;
         self.gate.lock_for_update(cypher, params).await
     }
 
@@ -721,7 +736,7 @@ impl Transaction {
         // directly, past the Cypher entry points that authorize.
         crate::api::locy_authz::authorize_replay(
             &self.db,
-            self.plugins.principal.as_deref(),
+            &self.plugins,
             &derived.mutation_queries,
         )?;
         if version_gap > 0 {
@@ -826,6 +841,7 @@ impl Transaction {
         labels: &[&str],
         properties_list: Vec<uni_common::Properties>,
     ) -> Result<Vec<uni_common::core::id::Vid>> {
+        self.authorize_typed_write("<bulk-insert-vertices>", labels, &[])?;
         self.insert_vertices_batch_impl(labels, properties_list, false)
             .await
     }
@@ -902,6 +918,18 @@ impl Transaction {
         vid: uni_common::core::id::Vid,
         props: uni_common::Properties,
     ) -> Result<()> {
+        self.authorize_write_to("<update-vertex>", &[label], &[], &[vid])
+            .await?;
+        self.update_vertex_impl(label, vid, props).await
+    }
+
+    /// Body of [`Self::update_vertex_properties`], shared with fork promote.
+    async fn update_vertex_impl(
+        &self,
+        label: &str,
+        vid: uni_common::core::id::Vid,
+        props: uni_common::Properties,
+    ) -> Result<()> {
         self.check_completed()?;
         let writer_lock = self.db.writer.as_ref().ok_or_else(|| UniError::ReadOnly {
             operation: "update_vertex_properties".to_string(),
@@ -928,6 +956,13 @@ impl Transaction {
         label: &str,
         vid: uni_common::core::id::Vid,
     ) -> Result<()> {
+        self.authorize_write_to("<delete-vertex>", &[label], &[], &[vid])
+            .await?;
+        self.delete_vertex_impl(label, vid).await
+    }
+
+    /// Body of [`Self::delete_vertex_by_vid`], shared with fork promote.
+    async fn delete_vertex_impl(&self, label: &str, vid: uni_common::core::id::Vid) -> Result<()> {
         self.check_completed()?;
         let writer_lock = self.db.writer.as_ref().ok_or_else(|| UniError::ReadOnly {
             operation: "delete_vertex_by_vid".to_string(),
@@ -957,6 +992,12 @@ impl Transaction {
             uni_common::Properties,
         )>,
     ) -> Result<()> {
+        let endpoints: Vec<_> = edges
+            .iter()
+            .flat_map(|(src, dst, _)| [*src, *dst])
+            .collect();
+        self.authorize_write_to("<bulk-insert-edges>", &[], &[edge_type], &endpoints)
+            .await?;
         self.insert_edges_batch_impl(edge_type, edges, false).await
     }
 
@@ -1037,6 +1078,19 @@ impl Transaction {
 
     // ── Bulk Writer / Appender ────────────────────────────────────────
 
+    /// The bulk backend of this transaction's loads: each label or
+    /// relationship type a load writes is authorized as this transaction's
+    /// other writes are.
+    fn bulk_backend(&self) -> uni_bulk::BulkBackend {
+        let mut backend = self.db.bulk_backend();
+        backend.authorize = Some(Arc::new(LoadAuthorizer {
+            schema: self.db.schema.clone(),
+            plugins: self.plugins.clone(),
+            tx_l0: self.tx_l0.clone(),
+        }));
+        backend
+    }
+
     /// Create a bulk writer builder for efficient data loading, created from
     /// this transaction.
     ///
@@ -1061,7 +1115,7 @@ impl Transaction {
     /// `skip_before_triggers(true)`: such a trigger cannot veto a load that is
     /// already visible.
     pub fn bulk_writer(&self) -> crate::api::bulk::BulkWriterBuilder {
-        crate::api::bulk::BulkWriterBuilder::new_unguarded(self.db.bulk_backend())
+        crate::api::bulk::BulkWriterBuilder::new_unguarded(self.bulk_backend())
     }
 
     /// Create a streaming appender for row-by-row data loading within this transaction.
@@ -1071,7 +1125,7 @@ impl Transaction {
     /// [`Self::bulk_writer`], `finish()` commits the load on its own, outside
     /// this transaction, and emits the same trigger and CDC events.
     pub fn appender(&self, label: &str) -> crate::api::appender::AppenderBuilder {
-        crate::api::appender::AppenderBuilder::new_from_tx(self.db.bulk_backend(), label)
+        crate::api::appender::AppenderBuilder::new_from_tx(self.bulk_backend(), label)
     }
 
     // ── Locy Evaluation ───────────────────────────────────────────────
@@ -1131,11 +1185,10 @@ impl Transaction {
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
         self.check_completed()?;
-        let guards = crate::api::prepared::PreparedGuards::for_transaction(
+        let guards = crate::api::prepared::PreparedGuards::new(
             self.plugins.clone(),
             self.hooks.clone(),
             self.session_id.clone(),
-            self.authz_verb(cypher).to_string(),
         );
         crate::api::prepared::PreparedQuery::new_tx_bound(
             self.db.clone(),
@@ -1402,6 +1455,7 @@ impl Transaction {
                     cdc_active,
                     mutation_stream: None,
                     dropped_before: 0,
+                    redacted: false,
                 }));
             })
         };
@@ -1659,6 +1713,7 @@ impl Transaction {
             // `CommitStream` may fall behind while another keeps up — so the
             // count is attached by the stream on delivery, not broadcast.
             dropped_before: 0,
+            redacted: false,
         };
         // Released in commit order: held, without blocking, until every
         // earlier commit's notification has gone out (see `PublishSequencer`).
@@ -2328,7 +2383,7 @@ impl uni_fork::ForkPromoteSink for Transaction {
         vid: uni_common::core::id::Vid,
         props: uni_common::Properties,
     ) -> Result<()> {
-        Transaction::update_vertex_properties(self, label, vid, props).await
+        self.update_vertex_impl(label, vid, props).await
     }
 
     async fn prepare_vertex_updates(&self, vids: &[uni_common::core::id::Vid]) -> Result<()> {
@@ -2344,50 +2399,6 @@ impl uni_fork::ForkPromoteSink for Transaction {
     }
 
     async fn delete_vertex(&self, label: &str, vid: uni_common::core::id::Vid) -> Result<()> {
-        Transaction::delete_vertex_by_vid(self, label, vid).await
-    }
-}
-
-#[cfg(test)]
-mod classify_verb_tests {
-    use super::classify_verb;
-
-    /// `classify_verb` sliced `s[..s.len().min(32)]` — a **byte** length, while
-    /// its comment said "up to 32 chars". Any statement whose 32nd byte landed
-    /// inside a multi-byte codepoint panicked, and because every write goes
-    /// through here the panic crossed the pyo3 boundary as an abort rather than
-    /// an exception.
-    ///
-    /// The sweep below necessarily places a multi-byte character across the
-    /// byte-32 boundary at some padding length.
-    #[test]
-    fn classify_verb_does_not_panic_on_multibyte_boundaries() {
-        // Sweep the padding rather than computing the offset by hand: some
-        // length in this range necessarily puts the two-byte `Î` across byte
-        // 32. (An earlier draft of this test guessed one offset, landed the
-        // codepoint at byte 35, and passed against the unfixed code.)
-        for pad in 0..40 {
-            let cypher = format!("CREATE (:T)-[:`{}Î`]->(:T)", "x".repeat(pad));
-            assert_eq!(
-                classify_verb(&cypher),
-                "write",
-                "panicked or misclassified at pad={pad}"
-            );
-        }
-    }
-
-    /// Non-ASCII must not change the classification of a leading keyword.
-    #[test]
-    fn classify_verb_still_recognises_keywords() {
-        assert_eq!(classify_verb("  CREATE INDEX idx ON :T(x)"), "schema");
-        assert_eq!(classify_verb("DROP CONSTRAINT c"), "schema");
-        assert_eq!(classify_verb("CREATE (:Café {n: 'Ünter'})"), "write");
-    }
-
-    /// A statement shorter than the prefix window is unaffected.
-    #[test]
-    fn classify_verb_handles_short_input() {
-        assert_eq!(classify_verb("CREATE (:T)"), "write");
-        assert_eq!(classify_verb(""), "write");
+        self.delete_vertex_impl(label, vid).await
     }
 }

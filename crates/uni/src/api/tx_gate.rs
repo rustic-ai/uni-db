@@ -39,6 +39,15 @@ use crate::api::UniInner;
 /// rather than hanging the transaction.
 const ROW_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Whether `cypher` is worth parsing for a `FOR UPDATE` hint; the parsed
+/// statement decides.
+///
+/// Matching `"for update"` itself missed the hint with other whitespace or a
+/// comment between the two words, and the lock was silently not taken.
+fn may_lock_for_update(cypher: &str) -> bool {
+    cypher.to_ascii_lowercase().contains("update")
+}
+
 /// Whether a transaction takes statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -308,9 +317,16 @@ impl TxGate {
         cypher: &str,
         params: &HashMap<String, Value>,
     ) -> Result<()> {
-        // Only parse for locks when the hint is present; the statement's own
-        // parse still happens downstream.
-        if !cypher.to_ascii_lowercase().contains("for update") {
+        // Only parse for locks when the hint may be present; the statement's
+        // own parse still happens downstream.
+        if !may_lock_for_update(cypher) {
+            return Ok(());
+        }
+        let Ok(ast) = uni_cypher::parse(cypher) else {
+            // Execution surfaces the parse error uniformly.
+            return Ok(());
+        };
+        if !crate::api::for_update::locks_for_update(&ast) {
             return Ok(());
         }
         if !self.db.config.ssi_enabled {
@@ -323,10 +339,6 @@ impl TxGate {
             );
             return Ok(());
         }
-        let Ok(ast) = uni_cypher::parse(cypher) else {
-            // Execution surfaces the parse error uniformly.
-            return Ok(());
-        };
         let collected = crate::api::for_update::collect_for_update_keys(&ast, params);
         if collected.unsupported {
             tracing::warn!(

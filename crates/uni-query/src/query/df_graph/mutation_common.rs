@@ -63,6 +63,10 @@ pub struct MutationContext {
     /// When set, mutations are routed to this private L0 buffer instead of
     /// the global L0. Passed explicitly to Writer methods during mutation execution.
     pub tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+
+    /// The plugin registries and principal of the statement, which its
+    /// mutations run with on whatever task polls them.
+    pub plugins: crate::PluginContext,
 }
 
 impl std::fmt::Debug for MutationContext {
@@ -724,7 +728,11 @@ pub fn execute_mutation_stream(
         );
     }
 
-    let stream = futures::stream::once(execute_mutation_inner(
+    let plugins = mutation_ctx.plugins.clone();
+    // One operator polls the next: on the heap, and scoped per poll, a level
+    // takes a fraction of the stack a future moved through scopes takes, which
+    // the budget of `deep_stack` does not cover.
+    let mut mutation = Box::pin(execute_mutation_inner(
         input,
         output_schema.clone(),
         mutation_ctx,
@@ -732,8 +740,9 @@ pub fn execute_mutation_stream(
         partition,
         task_ctx,
         meter.clone(),
-    ))
-    .try_flatten();
+    ));
+    let scoped = std::future::poll_fn(move |cx| plugins.sync_scope(|| mutation.as_mut().poll(cx)));
+    let stream = futures::stream::once(scoped).try_flatten();
 
     Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,

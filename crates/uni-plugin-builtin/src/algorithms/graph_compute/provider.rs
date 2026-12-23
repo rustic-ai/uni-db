@@ -55,18 +55,21 @@ fn gcpagerank_args() -> Vec<NamedArgType> {
         NamedArgType {
             // Opaque because it accepts a single vid *or* an array of vids.
             name: "sourceVid".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: "The personalization seed vertex (or an array of seed vertices).".to_owned(),
         },
         NamedArgType {
             name: "alpha".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Float64),
             default: Some(ScalarValue::Float64(Some(DEFAULT_ALPHA))),
             doc: "Damping factor in [0, 1); defaults to 0.85.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes} projection filter.".to_owned(),
@@ -201,7 +204,7 @@ impl AlgorithmProvider for GraphComputePageRankProvider {
         let stream = futures::stream::once(async move {
             let graph = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("gcpagerank: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("gcpagerank", e))?;
 
             // Install the native-work budget: an explicit grant is authoritative
             // and may raise the ceiling; otherwise the size-derived default (§9).

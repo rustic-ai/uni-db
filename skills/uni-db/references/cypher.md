@@ -572,6 +572,20 @@ CHECK is enforced by the bulk loader and the transactional path, which share one
 
 `VACUUM` (reclaim space), `CHECKPOINT` (force flush), `BACKUP TO '/path' [WITH {...}]`, `COPY Label TO|FROM '/path' [WITH {format: 'csv'|'parquet', delimiter, header}]`
 
+With an `AuthzPolicy` registered, a statement needs every verb it uses:
+
+| Statement or operation | Verbs |
+| --- | --- |
+| Reads, `SHOW`, `session.watch()` | `read` |
+| Write clauses, bulk writes, `CHECKPOINT`, `session.flush()` | `write` |
+| `CREATE`/`ALTER`/`DROP` of a label, edge type, index or constraint; `uni.schema.create*`/`drop*` | `schema` |
+| `VACUUM`, `uni.admin.*`, creating a fork | `dbms` |
+| `BACKUP`, `COPY ... TO` | `read` + `dbms` |
+| `COPY ... FROM` | `write` + `dbms` |
+| `EXPLAIN`, `.explain()` | those of the statement it plans |
+
+A label rule sees labels named in patterns and in procedure arguments. `MATCH (n)` and `(:Doc)-->(x)` touch every label (`"*"`): a principal restricted to some labels must name them. `uni.schema.labels()` and `SHOW STATISTICS` touch every label too.
+
 ---
 
 ## 7. Built-in Procedures

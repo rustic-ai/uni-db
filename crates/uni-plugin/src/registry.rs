@@ -915,6 +915,26 @@ impl PluginRegistry {
         Self::project_append(&self.authz_policies)
     }
 
+    /// Add the authorization policies of `from`, as they are now, to this
+    /// registry.
+    ///
+    /// For a session opened from another one (a fork): the policies that
+    /// restrict the first restrict the second. They belong to no plugin of
+    /// this registry, so removing a plugin from it does not drop them.
+    pub fn inherit_authz_policies(&self, from: &Self) {
+        let inherited = from.authz_policies.load_full();
+        self.authz_policies.rcu(|current| {
+            current
+                .iter()
+                .cloned()
+                .chain(inherited.iter().map(|e| crate::surfaces::AppendEntry {
+                    plugin: PluginId::new("inherited-authz-policy"),
+                    provider: Arc::clone(&e.provider),
+                }))
+                .collect::<Vec<_>>()
+        });
+    }
+
     /// Snapshot the registered replacement-scan providers.
     #[must_use]
     pub fn replacement_scans(&self) -> Arc<Vec<Arc<dyn ReplacementScanProvider>>> {
@@ -1035,6 +1055,50 @@ impl PluginRegistry {
                 <AggregateSurface as NamedUniqueOps>::remove(self, qname);
                 removed = true;
             }
+        }
+        removed
+    }
+
+    /// Remove every arity of the procedure `plugin` registered under `qname`,
+    /// leaving the plugin's other surfaces intact. Returns whether there was
+    /// one.
+    pub fn remove_procedure(&self, plugin: &PluginId, qname: &QName) -> bool {
+        use crate::surfaces::{Discriminator, ProcedureSurface, VersionedOps};
+        let mut arities = Vec::new();
+        if let Some(mut record) = self.per_plugin.read().get_mut(plugin) {
+            record.procedures.retain(|(q, arity)| {
+                let keep = q != qname;
+                if !keep {
+                    arities.push(*arity);
+                }
+                keep
+            });
+        }
+        for arity in &arities {
+            <ProcedureSurface as VersionedOps>::remove(self, qname, Discriminator::Arity(*arity));
+        }
+        !arities.is_empty()
+    }
+
+    /// Remove the triggers `plugin` registered that `matches` picks, leaving
+    /// the plugin's other surfaces intact. Returns how many were removed.
+    pub fn remove_triggers(
+        &self,
+        plugin: &PluginId,
+        matches: impl Fn(&dyn TriggerPlugin) -> bool,
+    ) -> usize {
+        let mut removed = 0;
+        self.triggers.rcu(|current| {
+            let kept: Vec<_> = current
+                .iter()
+                .filter(|e| &e.plugin != plugin || !matches(e.provider.as_ref()))
+                .cloned()
+                .collect();
+            removed = current.len() - kept.len();
+            kept
+        });
+        if let Some(mut record) = self.per_plugin.read().get_mut(plugin) {
+            record.trigger_count = record.trigger_count.saturating_sub(removed);
         }
         removed
     }

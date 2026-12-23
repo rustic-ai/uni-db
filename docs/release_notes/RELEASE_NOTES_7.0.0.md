@@ -7,7 +7,7 @@ dropped: misspelled option keys, edge constraints, `NOT NULL` on edges or over e
 rows, Locy clauses and plugin manifest fields. They now take effect or fail with an error that names
 them. Errors keep their type from where they are raised to the Rust or Python caller, and a read that
 fails is an error instead of an empty answer. The release also fixes many cases of lost data and wrong
-answers, two of which stored values that this release cannot repair, two authorization and trust gaps,
+answers, two of which stored values that this release cannot repair, several authorization and trust gaps,
 inputs that could abort or hang the process, and a Cypher injection in the Python OGM. Read the next section before upgrading; most code that breaks, breaks there.
 
 ## Upgrading: what to check first
@@ -26,6 +26,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`uni.periodic.iterate` runs its driver query.** The mutating query now runs once per batch of driver rows, with the driver's columns bound as variables; it used to run once. Use `uni.periodic.submit` for a single write.
 - **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
 - **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
+- **Review your `AuthzPolicy`.** Schema statements other than plain index, label and constraint ones, `BACKUP`, `COPY` and `VACUUM` used to be authorized as `write`. They now need `schema` or `dbms`, so a principal that only has `write` is refused. Grant the verb to principals that need it. See [Security](#security).
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
@@ -236,6 +237,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`TriggerBodySynthesizer` requires `check`**, and `TriggerRouter::from_registry_with_queue` takes the custom-function registry.
 - **Plugin aggregates are resolved per statement.** `uni_cypher`'s `plugin_aggregates` module is gone, `Expr::is_aggregate` takes a closure, and `compile_with_oracles_and_config` takes an aggregate oracle.
 - **`AbduceQuery` and `ExplainRule` have no `return_clause`.**
+- **`ProcedureSignature` requires `reads` and `NamedArgType` requires `names`**: what stored data the procedure reads, and which arguments name a label, an edge type, an index or a projection. Use `GraphReads::Nothing` and `ArgNames::Nothing` for a procedure that reads no graph data, and `GraphReads::Unlisted` for one that runs Cypher or reads data its signature does not list.
+- **`ProcedureBodySynthesizer` and `TriggerBodySynthesizer` require `admit`**, which judges a declaration for the declaring principal, and `uni_bulk::BulkBackend` gains `authorize` (an `AuthorizeLoad`).
 - **Bulk and algorithm config types changed.** `BulkConfig::defer_*_indexes` are `Option<bool>`, `IndexRebuildTask` gains `kinds`, `LabelPropagationConfig` loses its write and seed-property fields, and `ProjectionInput`'s `include_reverse` is `Option<bool>`.
 - **`uni-store` adjacency reads take the caller's CSR leases**, and `warm_adjacency*` returns a `CsrLease`. Hold the lease while reading and pass it. `PropertyManager::new` takes a byte budget.
 - **`L0Manager::get_pending_flush`, `QueryContext::pending_flush_l0s`, `L0Context::pending_flush_l0s` and `SnapshotView::extra` are `PendingBuffers`**, not `Vec`. It has no plain iterator: call `newest_first()` or `oldest_first()`. `Writer::unique_key_exists_full_horizon`, `Writer::unique_edge_key_exists_full_horizon` and `PropertyManager::flushed_edge_key_conflict` are removed; use `Writer::horizon_probe`. `L0Buffer::constraint_keys_by_vid` holds `KeySlot`s.
@@ -249,7 +252,44 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 ## Security
 
+- **Schema and administrative statements were authorized as plain writes.** The verb an `AuthzPolicy` sees came from the first characters of the statement text and knew only `CREATE INDEX`, `CREATE`/`DROP LABEL` and a few others, written with one space and no comment. A principal allowed `write` but not `schema` could run `CREATE VECTOR` / `FULLTEXT` / `INVERTED` / `JSON FULLTEXT INDEX`, `CREATE` / `ALTER` / `DROP EDGE TYPE`, `ALTER LABEL`, `BACKUP`, `COPY` and `VACUUM`. The verbs now come from the parsed statement. What changes for a policy:
+    - every `CREATE` / `ALTER` / `DROP` of a label, edge type, index or constraint is `schema`;
+    - `VACUUM` is `dbms`, `BACKUP` and `COPY ... TO` need `read` and `dbms`, `COPY ... FROM` needs `write` and `dbms`, `CHECKPOINT` stays `write`, and `SHOW ...` in a transaction stays `read`;
+    - a statement that does several things needs every verb, one request each: a `CREATE` followed by a call to a `SCHEMA` procedure asked only for `schema`, and now asks for `write` and `schema`;
+    - `.explain()` and a Locy `.explain()` need the verbs of the statement they plan; the first asked for `read` whatever the statement did, the second for nothing;
+    - text that does not parse fails with `UniError::Parse` before a policy is asked;
+    - `labels` and `rel_types` now also name what schema commands, `COPY`, `SET n:Label`, `REMOVE n:Label` and `WHERE n:Label` touch.
+- **Verbs by statement**, to check a policy against. The full table is in [Trust & Capabilities](https://rustic-ai.github.io/uni-db/plugins/trust-and-capabilities/#authorizing-statements).
+
+    | Statement or operation | Verbs |
+    | --- | --- |
+    | Reads, `SHOW`, `session.watch()` | `read` |
+    | Write clauses, bulk writes, `CHECKPOINT`, `Session::flush` | `write` |
+    | `CREATE` / `ALTER` / `DROP` of schema, `fork_schema()` | `schema` |
+    | `VACUUM`, `uni.admin.*`, creating a fork, loading Python into a session | `dbms` |
+    | `BACKUP`, `COPY ... TO` | `read` and `dbms` |
+    | `COPY ... FROM` | `write` and `dbms` |
+    | `EXPLAIN`, `.explain()` | those of the statement |
+- **Label rules missed most ways of naming a label.** A principal barred from `Secret` could read it with `CALL uni.vector.query('Secret', ...)`, `uni.fts.query`, `uni.search`, `uni.algo.*`, `uni.graph.project`, a stored projection, or simply `MATCH (n)`. Now:
+    - an argument that names a label or edge type reaches the policy; one given by a parameter or an expression is judged when the call runs, before the procedure starts;
+    - a pattern with no label or type (`MATCH (n)`, `(:Doc)-->(x)`, `-[:R*]->`, an algorithm without `nodeLabels`) sends `"*"` and every declared name. **A policy that keeps a principal to some labels now refuses these queries.** Name the labels in the pattern, or `WHERE n:Doc`;
+    - names are sent as the catalog spells them: `MATCH (s:secret)` read `Secret` while the policy was asked about `secret`;
+    - `bulk_writer().insert_edges` and `COPY ... FROM` of an edge type send the labels of the vertices the edges join, as `bulk_insert_edges` does; a vertex without a label, or one that does not exist, counts as every label;
+    - a stored projection keeps the labels it was built from. If its queries do not show them all (a computed label, another projection, a declared or rerouted procedure), using it needs every label;
+    - a call inside `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or a `UNION` is judged for the session's principal and by its policies, like any other;
+    - a trigger whose action does not show all it reads needs every label, because it runs for no principal;
+    - `DROP INDEX`, `DROP CONSTRAINT` and their procedures send the label they are on; `BACKUP`, `SHOW STATISTICS` and `uni.schema.labels()` send every label; `DETACH DELETE` sends every edge type.
+- **`session.watch()` ignored policies.** It now shows only labels and edge types the principal may read. A commit with hidden parts has `redacted` set and `mutation_count` 0. Loading a Python plugin into a session needs `dbms`.
+- **A dropped declaration kept running.** `uni.plugin.dropDeclared` left procedures callable and triggers firing until the database was reopened, and declaring a procedure again kept the old body. Both now take effect at once.
+- **`session.locy()` ran schema and administrative statements at once** (`CREATE LABEL`, `VACUUM`, `COPY`), though it refused the procedures that do the same. It refuses both; use `session.run()` or `tx.locy()`.
+- **A policy registered on a session was never asked.** `Session::plugin_registry()` accepted an `AuthzPolicy` that then refused nothing. The session's policies and the database's are now both asked, and any refusal wins, so a session policy can only restrict. A fork opened from the session starts with them.
+- **Typed writes, forks and flushes were not authorized.** `Transaction::bulk_insert_*`, `update_vertex_properties`, `delete_vertex_by_vid`, `bulk_writer` and `appender` now ask for `write`, naming the label or edge type. `Session::fork` asks for `dbms` when it creates a fork, `fork_schema().apply()` and `build_fork_local_index` for `schema`, and `Session::flush` for `write`. Methods of `Uni` itself are not judged.
+- **A forked session dropped its principal.** `Session::fork` returned an anonymous session, so a policy refusing a user by name did not apply on a fork. The fork now runs as the session that opened it.
+- **A procedure's body could do more than its declared mode.** A `READ` or `WRITE` procedure declared with `declareProcedure` could run DDL, `COPY`, `BACKUP` or `VACUUM`, and so could a declared trigger's action and an algorithm's `nodeQuery` / `edgeQuery`, even from `session.query()`. They are now refused; declare a body that changes the schema with mode `SCHEMA`, and an administrative one with `DBMS`.
+- **Declared bodies and projection queries escaped label rules.** `declareProcedure` and `declareTrigger` now need the rights their body uses, and refuse a body that does not parse. A `nodeQuery` / `edgeQuery` is authorized as a statement of the caller's.
+- **A procedure registered again with a stronger mode kept its old verb** in statements prepared before, and `session.query()` ran it from the plan cache. Both now follow the current registration.
 - **Periodic procedures ran without the caller's authorization.** Statements run by `uni.periodic.submit` and `uni.periodic.iterate` were judged as the anonymous principal, so a caller could make a write its policy denies. They now run as the calling session's principal, with its plugins and within its remaining deadline. A denied statement fails with `UniError::AuthorizationDenied`. Grant the write to callers that need it.
+- **A replacement scan could turn a read into a write.** With replacement scans on, a `ReplacementScanProvider` could reroute an unknown procedure to a `WRITE` one, which `session.query()` then ran, authorized as `read`. Only a `READ` procedure can now replace an unknown name, also when a cached or prepared statement runs later. Label rules missed these calls too: `CALL alias('Secret', ...)` rerouted to `uni.vector.query` was authorized by the name `alias`. The replacement and its arguments are now judged, also for `.explain()`. The names of algorithms and of built-in administrative procedures are no longer offered to a provider: they are not unknown.
 - **Session Python plugin loads skipped the artifact hash-pin allowlist.** `Session::add_python_plugin` now enforces `PluginTrustConfig::pinned_artifacts` as instance loads do. A module that is not on a non-empty allowlist is refused; pin its digest. An empty allowlist still allows every module.
 - **Cypher injection in the Python OGM.** Edge types, property names and some numeric search options were written into statement text unchecked, so a crafted edge type could delete data. Names must now be plain identifiers (`CypherInjectionError`), property keys must be fields of a registered edge model, search numbers must be numbers (`QueryError`), and property values are bound as parameters.
 - **A write inside `FOREACH` was authorized as a read** in a transaction, and labels inside `CALL {}` and `EXISTS {}` bodies were not passed to the policy. Both now are.
@@ -390,6 +430,8 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A value that nothing reads after it is no longer copied into every row an `UNWIND`, `MATCH`, `CALL` or list comprehension makes. One unread 256 KiB value cost about 280 MiB at 1,024 rows. A value that is read after an `UNWIND` or a reading `CALL {}` is still copied per row, but in batches of about 16 MiB (#373).
 - A database that is shut down frees its memory. Every open and shutdown kept about 0.8 MiB (#371).
 - `CALL { RETURN rand() AS r }` runs once per row. Rows with equal values shared one result.
+- A write clause or a shortest-path pattern in one statement with a built-in schema or administrative procedure (`CREATE (:A) WITH 1 AS x CALL uni.schema.createLabel(...)`) panicked. It is refused before anything runs; use two statements.
+- `FOR UPDATE` takes its row lock however the two words are written. With a line break, more than one space or a comment between them, the lock was silently not taken.
 - A `NOT NULL` auto-embedded column can be bulk-loaded and works with `defer_embeddings`. A row without source text is still refused.
 - Indexes left `ONLINE` or `BUILDING` with nothing built are rebuilt at the next writable open, and a failed build is listed as `FAILED` or `STALE` instead of `ONLINE`.
 - Compaction starts as soon as a flush reaches `max_l1_runs`; frequent flushes used to stall writes for seconds. Compacting a label with a JSON full-text or multi-vector index no longer hangs.

@@ -10,12 +10,12 @@ use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use uni_plugin::traits::procedure::{
-    ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::arg;
+use crate::procedures_plugin::host_args::{arg, naming_arg};
 use crate::procedures_plugin::vector::{fts_query_yields, run_search_procedure};
 use crate::query::df_graph::search_procedures::run_fts_query;
 
@@ -25,9 +25,10 @@ fn signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
         args: vec![
-            arg(
+            naming_arg(
                 "label",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Labels,
                 "Vertex label to search.",
             ),
             arg(
@@ -62,6 +63,7 @@ fn signature() -> &'static ProcedureSignature {
             ),
         ],
         yields: fts_query_yields(),
+        reads: GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

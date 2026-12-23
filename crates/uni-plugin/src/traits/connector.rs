@@ -69,7 +69,23 @@ pub trait AuthProvider: Send + Sync {
 /// Authorization action under check.
 #[derive(Clone, Debug)]
 pub struct Action {
-    /// Action verb (`"read"`, `"write"`, `"delete"`, …).
+    /// Action verb: `"read"`, `"write"`, `"schema"` or `"dbms"`.
+    ///
+    /// Derived from what the parsed statement does, never from its text:
+    ///
+    /// - `"read"`: `MATCH`, `SHOW …`, a `Read` procedure, and a statement
+    ///   that does nothing else (`RETURN 1`).
+    /// - `"write"`: `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`,
+    ///   `COPY … FROM`, a `Write` procedure, a Locy `DERIVE`, a typed bulk
+    ///   write, `CHECKPOINT` and `Session::flush`. It covers what the same statement reads.
+    /// - `"schema"`: `CREATE` / `ALTER` / `DROP` of a label, edge type, index
+    ///   (of any kind) or constraint, a `Schema` procedure, a fork's schema.
+    /// - `"dbms"`: `VACUUM`, `BACKUP`, `COPY` in either
+    ///   direction, a `Dbms` procedure, creating a fork, loading Python code
+    ///   into a session.
+    ///
+    /// Deleting is a `"write"` whose [`Resource::operations`] hold
+    /// `"delete"`.
     pub verb: String,
 }
 
@@ -84,9 +100,23 @@ pub struct Action {
 pub struct Resource {
     /// Raw query text / resource identifier.
     pub path: String,
-    /// Vertex labels the query references.
+    /// Vertex labels the query touches: those its patterns name, those passed
+    /// to a procedure that declares the argument names one
+    /// ([`ArgNames`](crate::traits::procedure::ArgNames)), and those of an
+    /// index or constraint it drops.
+    ///
+    /// A pattern with no label (`MATCH (n)`, the far end of `(:Doc)-->(x)`, a
+    /// vertex on the way of a variable-length path) touches every label. The
+    /// list then holds `"*"` and every label of the catalog, so a policy that
+    /// lists what a principal may read refuses it, and so does one that lists
+    /// what it may not. A label that is not declared in the schema is not in
+    /// the catalog: a policy that bars one must also refuse `"*"`.
+    ///
+    /// A vertex with several labels is reached through any one of them: a
+    /// policy that bars `Secret` does not see that a `Doc` is a `Secret` too.
     pub labels: Vec<String>,
-    /// Relationship types the query references.
+    /// Relationship types the query touches, `"*"` and every known type for a
+    /// relationship with no type. `DETACH DELETE` touches every type.
     pub rel_types: Vec<String>,
     /// Property keys the query reads or writes.
     pub properties: Vec<String>,
@@ -112,6 +142,53 @@ pub enum Decision {
 pub struct AuthzError(pub String);
 
 /// Authorization policy plugin.
+///
+/// A policy is asked once for every verb a statement needs, and the statement
+/// runs only if every request is allowed by every policy: `COPY L TO 'f'`
+/// asks for `"read"`, then `"dbms"`. Every request carries the whole
+/// statement's [`Resource`]. A policy should deny a verb it does not know.
+///
+/// A procedure argument that names a label and is known only when the
+/// statement runs (a parameter, a computed value) is asked about then, before
+/// the procedure is invoked, with the path `CALL <procedure>`. Commits shown by
+/// `Session::watch` are asked about one label at a time, as `"read"` at the
+/// path `<watch>`.
+///
+/// Labels and relationship types are given as the catalog spells them, since
+/// the engine matches them ignoring case.
+///
+/// A policy of the instance registry judges every session. One registered on a
+/// session's own registry (`Session::plugin_registry`) judges that session, and
+/// the forks opened from it, as well: both are asked and any refusal wins, so
+/// it can restrict the session further but never allow more.
+///
+/// # Examples
+///
+/// ```
+/// use uni_plugin::traits::connector::{
+///     Action, AuthzError, AuthzPolicy, Decision, Principal, Resource,
+/// };
+///
+/// /// Writers may read and write rows, but not change the schema.
+/// struct Writers;
+///
+/// impl AuthzPolicy for Writers {
+///     fn check(
+///         &self,
+///         principal: &Principal,
+///         action: &Action,
+///         _resource: &Resource,
+///     ) -> Result<Decision, AuthzError> {
+///         let writer = principal.groups.iter().any(|g| g == "writers");
+///         Ok(match action.verb.as_str() {
+///             "read" | "write" if writer => Decision::Allow,
+///             verb => Decision::Deny {
+///                 reason: format!("{} may not {verb}", principal.id),
+///             },
+///         })
+///     }
+/// }
+/// ```
 pub trait AuthzPolicy: Send + Sync {
     /// Check whether `principal` may perform `action` on `resource`.
     ///

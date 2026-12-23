@@ -36,6 +36,7 @@ fn nullary_int_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -48,6 +49,7 @@ fn nullary_float_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -61,18 +63,21 @@ fn round_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("value"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Float64),
                 default: None,
                 doc: "Value to round.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("precision"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Int64),
                 default: None,
                 doc: "Number of decimal places.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -85,11 +90,13 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("x"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Float64),
             default: None,
             doc: "Input value.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

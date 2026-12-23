@@ -316,6 +316,13 @@ impl<'a> LocyBuilder<'a> {
         let compiled = self
             .session
             .compile_locy_with_config(&self.program, &config)?;
+        // Under the verbs of what the program does, as a Cypher `EXPLAIN` is.
+        crate::api::locy_authz::authorize_locy_program(
+            self.session.db(),
+            &self.session.plugin_context(),
+            &self.program,
+            &compiled,
+        )?;
         Ok(crate::api::locy_result::LocyExplainOutput::from_compiled(
             &compiled,
         ))

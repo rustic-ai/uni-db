@@ -254,6 +254,11 @@ fn effective_deadline(deadline: Option<Instant>, credit: &AtomicU64) -> Option<I
 /// struct by construction, so a field added later cannot reintroduce the bug.
 #[derive(Clone)]
 pub struct GraphExecutionContext {
+    /// The plugin registries and principal of the statement, captured where it
+    /// was planned. An operator can run on another task or thread, where the
+    /// task-locals they came from are not set ([`Self::plugin_context`]).
+    plugins: crate::PluginContext,
+
     /// Storage manager for schema and dataset access.
     storage: Arc<StorageManager>,
 
@@ -405,6 +410,7 @@ impl GraphExecutionContext {
         Self {
             planner_env,
             parent_executor: None,
+            plugins: crate::PluginContext::current(),
             storage,
             l0_context,
             property_manager,
@@ -424,6 +430,24 @@ impl GraphExecutionContext {
             vector_knn_default_k: uni_common::config::DEFAULT_VECTOR_KNN_K,
             transient_ids: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The plugin registries and principal the statement runs with.
+    ///
+    /// An operator that calls a procedure or runs a sub-plan does so under
+    /// this ([`crate::PluginContext::sync_scope`]): a repartitioned input is
+    /// polled by a task of its own and a subquery expression runs on a thread
+    /// of its own, and there the statement would be judged as the anonymous
+    /// principal's.
+    pub(crate) fn plugin_context(&self) -> &crate::PluginContext {
+        &self.plugins
+    }
+
+    /// Run as part of the statement `parent` belongs to, whatever thread this
+    /// context was built on.
+    pub(crate) fn with_plugins_of(mut self, parent: &Self) -> Self {
+        self.plugins = parent.plugins.clone();
+        self
     }
 
     /// The interning scope owning values registered during this query.

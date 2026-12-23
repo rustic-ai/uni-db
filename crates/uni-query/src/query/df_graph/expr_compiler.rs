@@ -3760,7 +3760,9 @@ impl PhysicalExpr for ExistsExecExpr {
                         }
                     }
 
-                    let (batches, _plan) = rt.block_on(execute_subplan_with_outer_vars(
+                    // This thread has none of the statement's task-locals.
+                    let (batches, _plan) = graph_ctx.plugin_context().sync_scope(|| {
+                        rt.block_on(execute_subplan_with_outer_vars(
                         plan,
                         &sub_params,
                         &HashMap::new(), // No outer values for EXISTS subquery
@@ -3771,7 +3773,8 @@ impl PhysicalExpr for ExistsExecExpr {
                         outer_entity_vars,
                         Some(source.slice(row_idx, 1)),
                         None, // EXISTS compile-time rejects mutations (expr_compiler:693)
-                    ))?;
+                        ))
+                    })?;
                     Ok(batches)
                 };
 
@@ -4224,18 +4227,21 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
                             counters.add_subquery_execution();
                         }
 
-                        let (batches, _plan) = rt.block_on(execute_subplan_with_outer_vars(
-                            &logical_plan,
-                            &sub_params,
-                            &HashMap::new(),
-                            &graph_ctx,
-                            &session_ctx,
-                            &storage,
-                            &uni_schema,
-                            &combined_entity_vars,
-                            Some(batch.slice(row_idx, 1)),
-                            None,
-                        ))?;
+                        // This thread has none of the statement's task-locals.
+                        let (batches, _plan) = graph_ctx.plugin_context().sync_scope(|| {
+                            rt.block_on(execute_subplan_with_outer_vars(
+                                &logical_plan,
+                                &sub_params,
+                                &HashMap::new(),
+                                &graph_ctx,
+                                &session_ctx,
+                                &storage,
+                                &uni_schema,
+                                &combined_entity_vars,
+                                Some(batch.slice(row_idx, 1)),
+                                None,
+                            ))
+                        })?;
 
                         // The synthesized query returns exactly one column — the
                         // comprehension's map expression.

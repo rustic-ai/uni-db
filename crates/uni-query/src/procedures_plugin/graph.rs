@@ -27,12 +27,12 @@ use datafusion::scalar::ScalarValue;
 use uni_algo::{ProjectionInput, parse_graph_ref_in};
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::traits::procedure::{
-    ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::{arg, arg_with_default};
+use crate::procedures_plugin::host_args::{arg, arg_with_default, naming_arg};
 use crate::projection_store::{ProjectionEntry, ProjectionSourceKind, estimate_bytes, for_storage};
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
@@ -142,9 +142,10 @@ impl ProjectProcedure {
                     ArgType::Primitive(DataType::Utf8),
                     "Name to register the materialised projection under.",
                 ),
-                arg(
+                naming_arg(
                     "graphRef",
                     ArgType::CypherValue,
+                    ArgNames::GraphRef,
                     "Native or Cypher projection descriptor (Map).",
                 ),
                 arg_with_default(
@@ -160,6 +161,7 @@ impl ProjectProcedure {
                 Field::new("edge_count", DataType::Int64, false),
                 Field::new("bytes", DataType::Int64, false),
             ],
+            reads: GraphReads::Named,
             mode: ProcedureMode::Read, // store mutation is in-memory, no graph-write
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,
@@ -205,6 +207,52 @@ fn project_options(config: Option<&ColumnarValue>) -> Result<(), OptionError> {
         }
     };
     OptionMap::from_json(CONTEXT, &json)?.finish()
+}
+
+/// The labels and edge types a projection of `input` reads: every one when the
+/// text of its queries does not show them all, since whoever uses the
+/// projection is judged by this record alone.
+fn built_from(host: &QueryProcedureHost, input: &ProjectionInput) -> crate::authz::AuthzFields {
+    let mut fields = crate::authz::AuthzFields::default();
+    match input {
+        ProjectionInput::Native {
+            node_labels,
+            edge_types,
+            ..
+        } => {
+            node_labels.iter().for_each(|l| fields.add_label(l));
+            edge_types.iter().for_each(|t| fields.add_rel_type(t));
+            if node_labels.is_empty() {
+                fields.add_any_label();
+            }
+            if edge_types.is_empty() {
+                fields.add_any_rel_type();
+            }
+        }
+        ProjectionInput::Cypher {
+            node_query,
+            edge_query,
+            ..
+        } => {
+            let judge = host.judge();
+            for query in [node_query, edge_query] {
+                match uni_cypher::parse(query) {
+                    Ok(ast) => fields.merge(&judge.fields_of(&ast).or_everything()),
+                    // It fails when it runs, and stores nothing.
+                    Err(_) => {
+                        fields.add_any_label();
+                        fields.add_any_rel_type();
+                    }
+                }
+            }
+        }
+        // Refused above.
+        ProjectionInput::Named { .. } => {
+            fields.add_any_label();
+            fields.add_any_rel_type();
+        }
+    }
+    fields
 }
 
 impl ProcedurePlugin for ProjectProcedure {
@@ -275,6 +323,8 @@ impl ProcedurePlugin for ProjectProcedure {
         let name_for_async = name.clone();
         let store_for_async = Arc::clone(&store);
 
+        let built_from = built_from(&host, &projection_input);
+
         let schema_in_fut = Arc::clone(&schema);
         let fut = async move {
             let (projection, source_kind) = match projection_input {
@@ -311,11 +361,7 @@ impl ProcedurePlugin for ProjectProcedure {
                 } => {
                     let inner_params = uni_common::Params::new();
                     let node_rows = host
-                        .execute_inner_query(
-                            &node_query,
-                            &inner_params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&node_query, &inner_params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::df_error_with(
@@ -324,11 +370,7 @@ impl ProcedurePlugin for ProjectProcedure {
                             )
                         })?;
                     let edge_rows = host
-                        .execute_inner_query(
-                            &edge_query,
-                            &inner_params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&edge_query, &inner_params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::df_error_with(
@@ -362,6 +404,7 @@ impl ProcedurePlugin for ProjectProcedure {
                 bytes,
                 created_at: SystemTime::now(),
                 source_kind,
+                built_from,
             };
             store_for_async
                 .insert(name_for_async.clone(), entry)
@@ -396,12 +439,14 @@ impl DropProcedure {
     fn signature_static() -> &'static ProcedureSignature {
         static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
         SIG.get_or_init(|| ProcedureSignature {
-            args: vec![arg(
+            args: vec![naming_arg(
                 "name",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Projection,
                 "Projection name to evict from the store.",
             )],
             yields: vec![Field::new("dropped", DataType::Boolean, false)],
+            reads: GraphReads::Named,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,
@@ -428,7 +473,13 @@ impl ProcedurePlugin for DropProcedure {
             .first()
             .and_then(arg_as_string)
             .ok_or_else(|| FnError::new(0x824, "uni.graph.drop: name (String) required"))?;
-        let dropped = for_storage(host.storage()).drop_by_name(&name);
+        // The one judged here, should another take its name meanwhile.
+        let dropped = host
+            .stored_projection("uni.graph.drop", &name)
+            .map_err(|e| {
+                crate::typed_error::fn_error_with(0x824, format!("uni.graph.drop: {e}"), e)
+            })?
+            .is_some_and(|entry| for_storage(host.storage()).drop_entry(&name, &entry));
         let schema: SchemaRef = Arc::new(Schema::new(Self::signature_static().yields.clone()));
         let cols: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(vec![dropped]))];
         one_row_stream(schema, cols)
@@ -459,6 +510,7 @@ impl ListProcedure {
                 Field::new("created_at_ms", DataType::Int64, false),
                 Field::new("source_kind", DataType::Utf8, false),
             ],
+            reads: GraphReads::Everything,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,
@@ -531,12 +583,14 @@ impl ExistsProcedure {
     fn signature_static() -> &'static ProcedureSignature {
         static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
         SIG.get_or_init(|| ProcedureSignature {
-            args: vec![arg(
+            args: vec![naming_arg(
                 "name",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Projection,
                 "Projection name to probe.",
             )],
             yields: vec![Field::new("exists", DataType::Boolean, false)],
+            reads: GraphReads::Named,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,

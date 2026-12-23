@@ -2056,7 +2056,8 @@ async fn execute_subplan_planned_with(
     )
     // A procedure called inside the sub-plan derives its inner executor from
     // the statement's, as one called at the top level does.
-    .with_parent_executor(graph_ctx.parent_executor().cloned());
+    .with_parent_executor(graph_ctx.parent_executor().cloned())
+    .with_inherited_plugins(graph_ctx);
     planner.set_outer_entity_vars(outer_entity_vars.clone());
     if let Some(row) = outer_row {
         planner = planner.with_outer_row(row);

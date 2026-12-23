@@ -45,6 +45,7 @@ fn signature() -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("big", DataType::UInt64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
         retry_contract: None,

@@ -247,6 +247,10 @@ pub struct GraphProcedureCallExec {
     /// Argument expressions from the CALL clause.
     arguments: Vec<Expr>,
 
+    /// What of the call was authorized with the statement; the rest is judged
+    /// when it runs.
+    judged: crate::authz::CallJudged,
+
     /// Yield items: (original_name, optional_alias).
     yield_items: Vec<(String, Option<String>)>,
 
@@ -313,6 +317,9 @@ impl GraphProcedureCallExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             compiled_arguments: Vec::new(),
+            judged: crate::authz::CallJudged::WithStatement {
+                constant: Vec::new(),
+            },
         }
     }
 
@@ -324,6 +331,14 @@ impl GraphProcedureCallExec {
         compiled: Vec<Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>>,
     ) -> Self {
         self.compiled_arguments = compiled;
+        self
+    }
+
+    /// Say what of the call was judged with the statement. Without it no
+    /// argument was, and each is judged when the call runs.
+    #[must_use]
+    pub fn with_judged(mut self, judged: crate::authz::CallJudged) -> Self {
+        self.judged = judged;
         self
     }
 
@@ -618,7 +633,7 @@ impl ExecutionPlan for GraphProcedureCallExec {
         Ok(meter.output(Box::pin(ProcedureCallStream::new(
             self.graph_ctx.clone(),
             self.procedure_name.clone(),
-            evaluated_args,
+            (evaluated_args, self.judged.clone()),
             self.yield_items.clone(),
             self.target_properties.clone(),
             self.schema.clone(),
@@ -667,6 +682,7 @@ struct ProcedureCallStream {
     graph_ctx: Arc<GraphExecutionContext>,
     procedure_name: String,
     evaluated_args: Vec<Value>,
+    judged: crate::authz::CallJudged,
     yield_items: Vec<(String, Option<String>)>,
     target_properties: HashMap<String, Vec<String>>,
     schema: SchemaRef,
@@ -681,7 +697,7 @@ impl ProcedureCallStream {
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
         procedure_name: String,
-        evaluated_args: Vec<Value>,
+        (evaluated_args, judged): (Vec<Value>, crate::authz::CallJudged),
         yield_items: Vec<(String, Option<String>)>,
         target_properties: HashMap<String, Vec<String>>,
         schema: SchemaRef,
@@ -691,6 +707,7 @@ impl ProcedureCallStream {
             graph_ctx,
             procedure_name,
             evaluated_args,
+            judged,
             yield_items,
             target_properties,
             schema,
@@ -704,6 +721,13 @@ impl Stream for ProcedureCallStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let plugins = self.graph_ctx.plugin_context().clone();
+        plugins.sync_scope(|| self.poll_call(cx))
+    }
+}
+
+impl ProcedureCallStream {
+    fn poll_call(&mut self, cx: &mut Context<'_>) -> Poll<Option<DFResult<RecordBatch>>> {
         loop {
             let state = std::mem::replace(&mut self.state, ProcedureCallState::Done);
 
@@ -712,6 +736,7 @@ impl Stream for ProcedureCallStream {
                     let graph_ctx = self.graph_ctx.clone();
                     let procedure_name = self.procedure_name.clone();
                     let evaluated_args = self.evaluated_args.clone();
+                    let judged = self.judged.clone();
                     let yield_items = self.yield_items.clone();
                     let target_properties = self.target_properties.clone();
                     let schema = self.schema.clone();
@@ -721,6 +746,19 @@ impl Stream for ProcedureCallStream {
                         let reservation =
                             MemoryConsumer::new("GraphProcedureCallExec").register(&pool);
                         graph_ctx.check_timeout().map_err(exec_err)?;
+                        crate::query::executor::procedure_host::judge_call(
+                            graph_ctx.procedure_registry(),
+                            graph_ctx.storage(),
+                            &procedure_name,
+                            &judged,
+                            &evaluated_args,
+                        )
+                        .map_err(|e| {
+                            crate::typed_error::df_error_with(
+                                format!("Procedure '{procedure_name}': {e}"),
+                                e,
+                            )
+                        })?;
 
                         // DF-4 streaming lift: an algorithm provider (procedure-
                         // table miss + algorithm-registry hit) is forwarded
@@ -1793,6 +1831,7 @@ mod tests {
         use uni_plugin::traits::scalar::ArgType;
         let arg = |name: &str, ty: ArgType| NamedArgType {
             name: name.into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty,
             default: None,
             doc: String::new(),
@@ -1803,6 +1842,7 @@ mod tests {
                 arg("any", ArgType::CypherValue),
             ],
             yields: vec![],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
             retry_contract: None,

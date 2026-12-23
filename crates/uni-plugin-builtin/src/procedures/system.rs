@@ -40,11 +40,13 @@ impl ProcedurePlugin for EchoProcedure {
         SIG.get_or_init(|| ProcedureSignature {
             args: vec![NamedArgType {
                 name: smol_str::SmolStr::new("message"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Message to echo back unchanged.".to_owned(),
             }],
             yields: vec![Field::new("echo", DataType::Utf8, false)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
             retry_contract: None,

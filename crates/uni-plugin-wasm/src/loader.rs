@@ -1536,6 +1536,7 @@ fn build_algorithm_signature(
         .map(|(i, w)| {
             Ok(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: wire_arg(w)?,
                 default: None,
                 doc: String::new(),
@@ -1677,6 +1678,7 @@ fn wire_proc_sig_to_internal(
             let ty = wire_arg(w)?;
             Ok::<NamedArgType, WasmError>(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty,
                 default: None,
                 doc: String::new(),
@@ -1699,6 +1701,7 @@ fn wire_proc_sig_to_internal(
     Ok(ProcedureSignature {
         args: named_args,
         yields: yield_fields,
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: parse_proc_mode(mode)?,
         side_effects: SideEffects::default(),
         retry_contract: None,

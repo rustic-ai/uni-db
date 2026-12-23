@@ -68,6 +68,7 @@ fn procedure_signature() -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("n", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
         retry_contract: None,

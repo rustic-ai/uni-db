@@ -38,6 +38,7 @@ pub fn list_declared_signature() -> ProcedureSignature {
             Field::new("declared_by", DataType::Utf8, false),
             Field::new("active", DataType::Boolean, false),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -63,6 +64,7 @@ pub fn drop_declared_signature() -> ProcedureSignature {
 fn named_arg(name: &str, ty: DataType, doc: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: uni_plugin::traits::procedure::ArgNames::Nothing,
         ty: ArgType::Primitive(ty),
         default: None,
         doc: doc.to_owned(),
@@ -81,6 +83,7 @@ fn named_arg(name: &str, ty: DataType, doc: &str) -> NamedArgType {
 fn named_arg_default(name: &str, ty: DataType, doc: &str, default: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: uni_plugin::traits::procedure::ArgNames::Nothing,
         ty: ArgType::Primitive(ty),
         default: Some(ScalarValue::Utf8(Some(default.to_owned()))),
         doc: doc.to_owned(),
@@ -106,6 +109,7 @@ fn write_signature(args: Vec<NamedArgType>, yield_col: &str, docs: &str) -> Proc
     ProcedureSignature {
         args,
         yields: vec![Field::new(yield_col, DataType::Boolean, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Write,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -149,12 +153,14 @@ pub fn declare_procedure_signature() -> ProcedureSignature {
             named_arg(
                 "yield_json",
                 DataType::Utf8,
-                "JSON array describing yielded columns.",
+                "JSON array of yielded columns. Recorded only: every declared procedure yields one \
+                 string column, `row_json`.",
             ),
             deps_arg(),
         ],
         "registered",
-        "Declare a new procedure. The body is a full Cypher query; arguments are bound by name.",
+        "Declare a new procedure. The body is a full Cypher query. The procedure takes no arguments, \
+         and yields each row of the body as JSON in one string column, `row_json`.",
     )
 }
 
@@ -346,17 +352,7 @@ impl ProcedurePlugin for DropDeclaredProcedure {
             .drop_declared(&qname)
             .map_err(|e| FnError::new(0xB01, format!("dropDeclared: {e}")))?;
         if existed {
-            // Remove ONLY this declared surface from the registry, not the
-            // whole namespace plugin id — sibling declarations (e.g.
-            // `mycorp.f2` when dropping `mycorp.f1`) share that id and must
-            // survive. `remove_named_unique` is idempotent and scoped to the
-            // qname. A dropped aggregate stops routing through aggregate
-            // translation with it: the planner resolves aggregate-ness in
-            // the registry.
-            let pid = PluginId::new(declared_plugin_id(&qname));
-            if let Ok(qn) = QName::parse(&qname) {
-                self.registry.get()?.remove_named_unique(&pid, &qn);
-            }
+            unregister_declared(self.registry.get()?.as_ref(), &qname);
             self.persistence
                 .delete(&qname)
                 .map_err(|e| FnError::new(0xB01, format!("dropDeclared persist: {e}")))?;
@@ -444,10 +440,7 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
             .map_err(custom_to_fn_err)?;
 
         if is_redeclare {
-            let pid = uni_plugin::PluginId::new(declared_plugin_id(&qname));
-            if let Ok(qn) = QName::parse(&qname) {
-                self.registry.get()?.remove_named_unique(&pid, &qn);
-            }
+            unregister_declared(self.registry.get()?.as_ref(), &qname);
         }
 
         match install_function_into_registry(&self.registry.get()?, &record) {
@@ -474,6 +467,33 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
 
         single_bool("registered", true)
     }
+}
+
+/// Removes what the declaration `qname` installed from `registry`, whatever
+/// its kind: a function, an aggregate, a procedure or a trigger.
+///
+/// Only that declaration, not the whole plugin id: its siblings
+/// (`mycorp.f2` when dropping `mycorp.f1`) share the id and stay. A dropped
+/// aggregate stops routing through aggregate translation with it: the planner
+/// resolves aggregate-ness in the registry. Procedures and triggers were left
+/// registered, so a dropped one kept running until the database was reopened.
+fn unregister_declared(registry: &PluginRegistry, qname: &str) {
+    let plugin = PluginId::new(declared_plugin_id(qname));
+    if let Ok(q) = QName::parse(qname) {
+        registry.remove_named_unique(&plugin, &q);
+    }
+    // Under the name `install_synthesized_procedure` gives it.
+    registry.remove_procedure(
+        &plugin,
+        &QName::new(
+            declared_plugin_id(qname),
+            local_part(qname).to_ascii_lowercase(),
+        ),
+    );
+    // A declared trigger's name is the first line of its docs.
+    registry.remove_triggers(&plugin, |t| {
+        t.subscription().docs.lines().next() == Some(qname)
+    });
 }
 
 /// Compile a declared-function record into a [`DeclaredScalarFn`]
@@ -960,9 +980,23 @@ macro_rules! declare_kind_procedure {
                     declared_by,
                     active: true,
                 };
+                // Judged before anything is recorded.
+                if let Some(synth) = self.trigger_synthesizer.as_ref() {
+                    synth.admit(&record, &ctx, &self.registry.get()?)?;
+                }
+                if let Some(synth) = self.synthesizer.as_ref() {
+                    synth.admit(&record, &ctx, &self.registry.get()?)?;
+                }
+                // Declaring a name of this store again replaces what it
+                // installed; the first declaration of a name a native plugin
+                // holds must not remove that plugin's (`NativeShadow` below).
+                let is_redeclare = self.store.get(&qname).is_some();
                 self.store
                     .declare(record.clone())
                     .map_err(custom_to_fn_err)?;
+                if is_redeclare {
+                    unregister_declared(self.registry.get()?.as_ref(), &qname);
+                }
                 if $kind == "trigger" {
                     // WS-A: route trigger kinds through the trigger
                     // synthesizer so they land in `reg.triggers()`

@@ -35,7 +35,7 @@ use smol_str::SmolStr;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, AlgorithmSignature};
 use uni_plugin_builtin::algorithms::bridge::{
-    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections,
+    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
 };
 use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, WorkBudget, next_session_epoch,
@@ -125,7 +125,7 @@ impl AlgorithmProvider for RhaiAlgorithm {
         let stream = futures::stream::once(async move {
             let bound = await_projections(projections)
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("rhai algorithm: {e}")))?;
+                .map_err(|e| projection_error("rhai algorithm", e))?;
             let graph = Arc::clone(&bound.primary);
 
             // An explicit grant is authoritative and may raise the ceiling;

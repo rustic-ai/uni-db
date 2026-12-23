@@ -31,8 +31,9 @@ mod tests;
 
 pub use appender::{AppenderBuilder, StreamingAppender};
 pub use bulk::{
-    BulkBackend, BulkConfig, BulkPhase, BulkProgress, BulkStats, BulkWriter, BulkWriterBuilder,
-    EdgeData, IntoArrow, RebuildManagerSource, record_batch_to_property_maps,
+    AuthorizeLoad, BulkBackend, BulkConfig, BulkPhase, BulkProgress, BulkStats, BulkTarget,
+    BulkWriter, BulkWriterBuilder, EdgeData, IntoArrow, RebuildManagerSource,
+    record_batch_to_property_maps,
 };
 pub use events::{
     BULK_EVENT_CHUNK_ROWS, BulkEventSink, BulkWriteKind, EventDelivery, LoadEventReader,

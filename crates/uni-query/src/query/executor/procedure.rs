@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
 use uni_cypher::ast::Expr;
-use uni_plugin::traits::procedure::ProcedureMode;
+use uni_plugin::traits::procedure::{ArgNames, ProcedureMode};
+
+use crate::query::executor::procedure_host::{judge_call, judge_for};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
@@ -19,7 +21,8 @@ fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
 }
 
 /// Mode of every procedure the executor dispatches by name rather than
-/// through the plugin registry.
+/// through the plugin registry, and what its arguments name in the catalog
+/// (for the policies that keep a principal from a label).
 ///
 /// This table is the single source of truth for what those procedures may do.
 /// The read-only oracle ([`crate::validate_read_only_with`]) and the
@@ -33,22 +36,58 @@ fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
 /// Modes follow uni's `ProcedureMode` contract: `Schema` issues DDL, `Dbms` acts on the database as a whole
 /// (storage files, snapshots, the catalog's conformance records) rather than
 /// on graph rows. Any mode but `Read` is refused in a read-only context.
-pub const BUILTIN_PROCEDURE_MODES: &[(&str, ProcedureMode)] = &[
-    ("uni.admin.compact", ProcedureMode::Dbms),
-    ("uni.admin.verifyEdgeEndpoints", ProcedureMode::Dbms),
-    ("uni.admin.compactionStatus", ProcedureMode::Read),
-    ("uni.admin.snapshot.create", ProcedureMode::Dbms),
-    ("uni.admin.snapshot.list", ProcedureMode::Read),
-    ("uni.admin.snapshot.restore", ProcedureMode::Dbms),
-    ("uni.admin.snapshot.delete", ProcedureMode::Dbms),
-    ("uni.schema.createLabel", ProcedureMode::Schema),
-    ("uni.schema.createEdgeType", ProcedureMode::Schema),
-    ("uni.schema.createIndex", ProcedureMode::Schema),
-    ("uni.schema.createConstraint", ProcedureMode::Schema),
-    ("uni.schema.dropLabel", ProcedureMode::Schema),
-    ("uni.schema.dropEdgeType", ProcedureMode::Schema),
-    ("uni.schema.dropIndex", ProcedureMode::Schema),
-    ("uni.schema.dropConstraint", ProcedureMode::Schema),
+pub const BUILTIN_PROCEDURES: &[(&str, ProcedureMode, &[ArgNames])] = &[
+    ("uni.admin.compact", ProcedureMode::Dbms, &[]),
+    (
+        "uni.admin.verifyEdgeEndpoints",
+        ProcedureMode::Dbms,
+        &[ArgNames::EdgeTypes],
+    ),
+    ("uni.admin.compactionStatus", ProcedureMode::Read, &[]),
+    ("uni.admin.snapshot.create", ProcedureMode::Dbms, &[]),
+    ("uni.admin.snapshot.list", ProcedureMode::Read, &[]),
+    ("uni.admin.snapshot.restore", ProcedureMode::Dbms, &[]),
+    ("uni.admin.snapshot.delete", ProcedureMode::Dbms, &[]),
+    (
+        "uni.schema.createLabel",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createEdgeType",
+        ProcedureMode::Schema,
+        &[ArgNames::EdgeTypes, ArgNames::Labels, ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createIndex",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createConstraint",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.dropLabel",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.dropEdgeType",
+        ProcedureMode::Schema,
+        &[ArgNames::EdgeTypes],
+    ),
+    (
+        "uni.schema.dropIndex",
+        ProcedureMode::Schema,
+        &[ArgNames::Index],
+    ),
+    (
+        "uni.schema.dropConstraint",
+        ProcedureMode::Schema,
+        &[ArgNames::Constraint],
+    ),
 ];
 
 /// Mode of the executor built-in procedure `name`, or `None` when `name` is
@@ -58,10 +97,20 @@ pub const BUILTIN_PROCEDURE_MODES: &[(&str, ProcedureMode)] = &[
 /// built-in and does not run it.
 #[must_use]
 pub fn builtin_procedure_mode(name: &str) -> Option<ProcedureMode> {
-    BUILTIN_PROCEDURE_MODES
+    BUILTIN_PROCEDURES
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, mode)| *mode)
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, mode, _)| *mode)
+}
+
+/// What each argument of the executor built-in `name` names, or `None` when
+/// `name` is not one.
+#[must_use]
+pub fn builtin_procedure_args(name: &str) -> Option<&'static [ArgNames]> {
+    BUILTIN_PROCEDURES
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, _, args)| *args)
 }
 
 /// Value type for procedure parameters and outputs.
@@ -596,14 +645,66 @@ impl Executor {
     pub(crate) async fn execute_procedure<'a>(
         &'a self,
         name: &str,
-        args: &[Expr],
+        (args, judged): (&[Expr], &crate::authz::CallJudged),
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
         params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
+        // With a policy to ask, the arguments are evaluated once, judged, and
+        // passed on by value: evaluating them again could give the procedure
+        // another label than the one judged (`rand()`).
+        let policies = judge_for(self.procedure_registry.as_ref(), &self.storage).is_active();
+        let mut judged_params;
+        let judged_args: Vec<Expr>;
+        let (args, params) = if policies && !args.is_empty() {
+            let empty_row = HashMap::new();
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(
+                    self.evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
+                        .await?,
+                );
+            }
+            judge_call(
+                self.procedure_registry.as_ref(),
+                &self.storage,
+                name,
+                judged,
+                &values,
+            )?;
+            // A name no statement can write.
+            let key = |i: usize| format!("\0procedure argument {i}");
+            judged_args = (0..values.len()).map(|i| Expr::Parameter(key(i))).collect();
+            judged_params = params.clone();
+            judged_params.extend(values.into_iter().enumerate().map(|(i, v)| (key(i), v)));
+            (judged_args.as_slice(), &judged_params)
+        } else {
+            judge_call(
+                self.procedure_registry.as_ref(),
+                &self.storage,
+                name,
+                judged,
+                &[],
+            )?;
+            (args, params)
+        };
+        self.execute_judged_procedure(name, args, yield_items, prop_manager, params, ctx)
+            .await
+    }
+
+    /// Runs a procedure whose call was authorized.
+    async fn execute_judged_procedure(
+        &self,
+        name: &str,
+        args: &[Expr],
+        yield_items: &[String],
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+        ctx: Option<&QueryContext>,
+    ) -> Result<Vec<HashMap<String, Value>>> {
         // Only a classified built-in reaches the arms below; see
-        // `BUILTIN_PROCEDURE_MODES`.
+        // `BUILTIN_PROCEDURES`.
         if builtin_procedure_mode(name).is_none() {
             return self
                 .execute_non_builtin_procedure(name, args, yield_items, prop_manager, params, ctx)
@@ -953,7 +1054,7 @@ impl Executor {
                 success_result(success)
             }
             _ => Err(anyhow!(
-                "built-in procedure '{name}' is classified in BUILTIN_PROCEDURE_MODES \
+                "built-in procedure '{name}' is classified in BUILTIN_PROCEDURES \
                  but has no dispatch arm"
             )),
         }
@@ -1524,14 +1625,14 @@ mod arrow_scalar_to_value_tests {
 
 #[cfg(test)]
 mod builtin_mode_tests {
-    use super::{BUILTIN_PROCEDURE_MODES, ProcedureMode, builtin_procedure_mode};
+    use super::{BUILTIN_PROCEDURES, ProcedureMode, builtin_procedure_mode};
 
-    /// The dispatch `match` of `execute_procedure`, as source text.
+    /// The dispatch `match` of `execute_judged_procedure`, as source text.
     fn dispatch_source() -> &'static str {
         let src = include_str!("procedure.rs");
         let start = src
-            .find("pub(crate) async fn execute_procedure<")
-            .expect("execute_procedure");
+            .find("async fn execute_judged_procedure(")
+            .expect("execute_judged_procedure");
         let end = src[start..]
             .find("async fn execute_non_builtin_procedure<")
             .expect("execute_non_builtin_procedure")
@@ -1559,10 +1660,10 @@ mod builtin_mode_tests {
         for arm in &arms {
             assert!(
                 builtin_procedure_mode(arm).is_some(),
-                "built-in `{arm}` has no mode in BUILTIN_PROCEDURE_MODES"
+                "built-in `{arm}` has no mode in BUILTIN_PROCEDURES"
             );
         }
-        for (name, _) in BUILTIN_PROCEDURE_MODES {
+        for (name, _, _) in BUILTIN_PROCEDURES {
             assert!(
                 arms.contains(name),
                 "`{name}` is classified but not dispatched"

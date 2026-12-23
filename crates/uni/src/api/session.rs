@@ -345,7 +345,7 @@ impl Session {
     pub(crate) fn new_forked(
         db: Arc<UniInner>,
         scope: Arc<uni_store::fork::ForkScope>,
-        parent_token: CancellationToken,
+        parent: &Session,
     ) -> Self {
         let session_registry = db.locy_rule_registry.read().unwrap().clone();
         db.active_session_count.fetch_add(1, Ordering::Relaxed);
@@ -354,9 +354,9 @@ impl Session {
         // `CancellationToken::child_token()`. The child fires when the
         // parent fires AND can be cancelled independently without
         // affecting the parent — exactly the spec §4.6 contract.
-        let child_token = parent_token.child_token();
+        let child_token = parent.cancellation_token().child_token();
 
-        Self::new_base(
+        let mut forked = Self::new_base(
             db,
             Some(scope),
             HashMap::new(),
@@ -365,7 +365,17 @@ impl Session {
             HashMap::new(),
             None,
             None,
-        )
+        );
+        // What runs on the fork is judged as the parent session's principal.
+        // Without it the fork's session was anonymous, so forking escaped a
+        // policy that refuses the principal but not the anonymous one.
+        forked.principal = parent.principal.clone();
+        // And under the parent session's own policies, or a fork would be a
+        // way out of them.
+        forked
+            .session_plugin_registry
+            .inherit_authz_policies(&parent.session_plugin_registry);
+        forked
     }
 
     /// Open or create a fork by name.
@@ -450,6 +460,14 @@ impl Session {
     /// session (e.g., Python UDFs registered by a notebook user).
     /// Resolution in the query path dual-consults this registry then
     /// falls back to the instance registry.
+    ///
+    /// An `AuthzPolicy` registered here restricts this session: its
+    /// statements, transactions (also ones already open), prepared statements,
+    /// Locy programs and commit streams. The instance's policies are asked as
+    /// well, and any refusal wins, so a session policy cannot allow what they
+    /// refuse. A fork opened from this session starts with the policies
+    /// registered here at that moment; one registered later stays on this
+    /// session.
     #[must_use]
     pub fn plugin_registry(&self) -> &Arc<uni_plugin::PluginRegistry> {
         &self.session_plugin_registry
@@ -474,18 +492,18 @@ impl Session {
     ///
     /// Executor built-ins (`uni.admin.*`, `uni.schema.create*`/`drop*`) are not
     /// in either registry; `uni_query::validate_read_only_with` classifies them
-    /// from `uni_query::BUILTIN_PROCEDURE_MODES` before consulting this.
+    /// from `uni_query::BUILTIN_PROCEDURES` before consulting this.
     pub(crate) fn procedure_is_write(&self, name: &str) -> bool {
         crate::api::plugins::procedure_is_write(&self.plugin_context(), name)
     }
 
     /// Mode of `name` as a statement on this session resolves it
-    /// ([`crate::api::plugins::procedure_mode`]).
+    /// ([`uni_query::PluginContext::procedure_mode`]).
     fn registered_procedure_mode(
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::procedure_mode(&self.plugin_context(), name)
+        self.plugin_context().procedure_mode(name)
     }
 
     /// The plugin registries and principal a statement on this session runs
@@ -506,7 +524,8 @@ impl Session {
     }
 
     /// Run an administrative statement (only reads plus `Dbms`-mode
-    /// procedures) outside any transaction, authorized as `"dbms"`.
+    /// procedures) outside any transaction, authorized as `"dbms"` and, when
+    /// it also reads the graph, `"read"`.
     ///
     /// These procedures act on the database as a whole — a restore rewinds
     /// every table, a compaction rewrites storage — so no rollback could undo
@@ -519,7 +538,7 @@ impl Session {
                 operation: "administrative procedure".to_string(),
             });
         }
-        self.authorize(cypher, "dbms")?;
+        self.authorize(cypher)?;
         let params = self.merge_params(HashMap::new());
         self.run_before_query_hooks(cypher, QueryType::Cypher, &params)?;
         let result = self
@@ -556,6 +575,8 @@ impl Session {
     ///
     /// # Errors
     ///
+    /// - [`UniError::AuthorizationDenied`] when a policy refuses the
+    ///   session's principal `dbms`.
     /// - [`UniError::InvalidArgument`] for plugin-side faults (parse,
     ///   manifest, unknown type name).
     /// - [`UniError::Internal`] for host-side faults.
@@ -572,6 +593,12 @@ impl Session {
         module_name: &str,
         registrar_caps: &uni_plugin::CapabilitySet,
     ) -> Result<uni_plugin_pyo3::LoadOutcome> {
+        // Python runs with the process's own rights.
+        self.authorize_action(
+            uni_query::authz::AuthzVerb::Dbms,
+            "<load-plugin>",
+            &Default::default(),
+        )?;
         // The host artifact hash-pin allowlist binds every byte-carrying
         // loader, session-scoped ones included; an empty allowlist is a no-op.
         self.db
@@ -614,6 +641,12 @@ impl Session {
         builder: &uni_plugin_pyo3::ManifestBuilder,
         registrar_caps: &uni_plugin::CapabilitySet,
     ) -> Result<uni_plugin_pyo3::LoadOutcome> {
+        // Python runs with the process's own rights.
+        self.authorize_action(
+            uni_query::authz::AuthzVerb::Dbms,
+            "<load-plugin>",
+            &Default::default(),
+        )?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             &self.db.custom_functions,
@@ -637,18 +670,32 @@ impl Session {
         .map(|(outcome, _)| outcome)
     }
 
+    /// What judges this session's statements: its principal and plugins, over
+    /// the current catalog.
+    fn judge(&self) -> uni_query::authz::Judge {
+        self.db.judge(self.plugin_context())
+    }
+
     /// Run every registered [`AuthzPolicy`] against the session's
-    /// principal (or anonymous if none) for the given `cypher` query
-    /// and `verb` action. Returns the first `Decision::Deny` as a
-    /// [`UniError::AuthorizationDenied`].
-    ///
-    /// v1 scope: `Resource::path` is the full cypher source (used by
-    /// policies that want regex / hash matching). Per-label /
-    /// per-edge-type resource extraction is a v1.1 follow-up.
+    /// principal (or anonymous if none) for `cypher`, under every verb the
+    /// statement needs ([`authorize_query`]). Returns the first
+    /// `Decision::Deny` as a [`UniError::AuthorizationDenied`].
     ///
     /// [`AuthzPolicy`]: uni_plugin::traits::connector::AuthzPolicy
-    fn authorize(&self, cypher: &str, verb: &str) -> Result<()> {
-        authorize_query(&self.db, self.principal.as_deref(), cypher, verb)
+    fn authorize(&self, cypher: &str) -> Result<()> {
+        authorize_query(&self.judge(), cypher)
+    }
+
+    /// Run the policies for an action of this session that is not a statement
+    /// (creating a fork, flushing), under `verb`, with `action` as the
+    /// resource path.
+    pub(crate) fn authorize_action(
+        &self,
+        verb: uni_query::authz::AuthzVerb,
+        action: &str,
+        fields: &uni_query::authz::AuthzFields,
+    ) -> Result<()> {
+        self.judge().request(verb, action, fields)
     }
 
     /// Run the read-path guards `Session::query` applies, for the builder entry
@@ -662,12 +709,14 @@ impl Session {
     /// # Errors
     /// Returns an authorization, hook, parse, or read-only-violation error.
     fn run_query_guards(&self, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
-        self.authorize(cypher, "read")?;
+        self.authorize(cypher)?;
         self.run_before_query_hooks(cypher, QueryType::Cypher, params)?;
-        let ast = uni_cypher::parse(cypher).map_err(crate::api::impl_query::into_parse_error)?;
-        uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
-            .map_err(|_| read_only_violation(cypher))?;
-        Ok(())
+        uni_query::deep_stack::run(stack_for(cypher), || {
+            let ast =
+                uni_cypher::parse(cypher).map_err(crate::api::impl_query::into_parse_error)?;
+            uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
+                .map_err(|_| read_only_violation(cypher))
+        })
     }
 
     /// Returns whether `ReplacementScanProvider` dispatch is enabled for
@@ -715,7 +764,7 @@ impl Session {
     /// changes.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn query(&self, cypher: &str) -> Result<QueryResult> {
-        self.authorize(cypher, "read")?;
+        self.authorize(cypher)?;
         let params = self.merge_params(HashMap::new());
         self.run_before_query_hooks(cypher, QueryType::Cypher, &params)?;
         let start = Instant::now();
@@ -771,15 +820,24 @@ impl Session {
         let cypher = cypher.into();
         // Reuse the read-only oracle: `Ok` ⇒ pure read, `Err` ⇒ contains a
         // write/schema/dbms clause and must go through a transaction.
-        let ast = uni_cypher::parse(&cypher).map_err(crate::api::impl_query::into_parse_error)?;
-        let is_read =
-            uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name)).is_ok();
+        let (is_read, is_admin) = uni_query::deep_stack::run(stack_for(&cypher), || {
+            let ast =
+                uni_cypher::parse(&cypher).map_err(crate::api::impl_query::into_parse_error)?;
+            let is_read =
+                uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
+                    .is_ok();
+            let is_admin = !is_read
+                && uni_query::is_admin_statement(&ast, &|name| {
+                    self.registered_procedure_mode(name)
+                });
+            Ok::<_, UniError>((is_read, is_admin))
+        })?;
 
         if is_read {
             return self.query(&cypher).await;
         }
         // Administrative: runs outside a transaction (see `run_admin_statement`).
-        if uni_query::is_admin_statement(&ast, &|name| self.registered_procedure_mode(name)) {
+        if is_admin {
             return self.run_admin_statement(&cypher).await;
         }
 
@@ -1097,8 +1155,22 @@ impl Session {
     ///
     /// Returns [`UniError::ReadOnly`] when the session has no writer
     /// (e.g. snapshot-pinned sessions) or belongs to a read-only handle,
-    /// and the storage layer's typed error when the flush itself fails.
+    /// [`UniError::AuthorizationDenied`] when a policy refuses the session's
+    /// principal `write` (as for the `CHECKPOINT` statement: a flush only
+    /// persists rows that were already written), and the storage layer's typed error when the flush itself
+    /// fails.
     pub async fn flush(&self) -> Result<()> {
+        self.authorize_action(
+            uni_query::authz::AuthzVerb::Write,
+            "<flush>",
+            &Default::default(),
+        )?;
+        self.flush_unjudged().await
+    }
+
+    /// Body of [`Self::flush`], for the database's own use: `Uni`'s fork
+    /// methods flush a fork before reading it.
+    pub(crate) async fn flush_unjudged(&self) -> Result<()> {
         if let Some(writer_lock) = &self.db.writer {
             let writer: &uni_store::Writer = writer_lock.as_ref();
             writer
@@ -1139,6 +1211,14 @@ impl Session {
                 message: "build_fork_local_index requires a forked session".into(),
             });
         };
+        let mut fields = uni_query::authz::AuthzFields::default();
+        fields.add_operation("schema");
+        fields.add_label(label);
+        self.authorize_action(
+            uni_query::authz::AuthzVerb::Schema,
+            "<fork-local-index>",
+            &fields,
+        )?;
         // Flush any pending L0 first so the build sees the current
         // tip. For VidUid this is belt-and-braces — the builder is a
         // no-op there — but for BTree/Sorted it ensures the Lance
@@ -1356,7 +1436,7 @@ impl Session {
     /// phases. If the schema changes, the prepared query auto-replans.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
-        let guards = crate::api::prepared::PreparedGuards::for_session(
+        let guards = crate::api::prepared::PreparedGuards::new(
             self.plugin_context(),
             self.hooks.values().cloned().collect(),
             self.id.clone(),
@@ -1367,7 +1447,6 @@ impl Session {
             guards,
             self.cancel_scope(None),
             self.query_timeout,
-            &|name| self.procedure_is_write(name),
             self.replacement_scans_enabled(),
         )
         .await
@@ -1489,15 +1568,22 @@ impl Session {
     // ── Commit Notifications ─────────────────────────────────────────
 
     /// Watch for all commit notifications.
+    ///
+    /// With an `AuthzPolicy` registered the stream shows only commits that
+    /// touched a label or edge type the session's principal may read, asked
+    /// as each commit is delivered. A commit that also touched others is
+    /// delivered without their names
+    /// ([`redacted`](crate::CommitNotification::redacted)). A principal that may
+    /// read nothing gets a stream that stays silent.
     pub fn watch(&self) -> crate::api::notifications::CommitStream {
-        let rx = self.db.commit_tx.subscribe();
-        crate::api::notifications::WatchBuilder::new(rx).build()
+        self.watch_with().build()
     }
 
     /// Watch for commit notifications with filters.
     pub fn watch_with(&self) -> crate::api::notifications::WatchBuilder {
         let rx = self.db.commit_tx.subscribe();
         crate::api::notifications::WatchBuilder::new(rx)
+            .visible_through(visible_commits(&self.db, self.plugin_context()))
     }
 
     // ── Lifecycle & Observability ──────────────────────────────────────
@@ -1596,9 +1682,13 @@ impl Session {
         // `LIMIT $n` query is never served another value's plan.
         let cached = self.plan_cache.lock().ok().and_then(|mut cache| {
             let key = cache.effective_key(text_key, &params);
-            cache
-                .get(key, cypher, schema_version)
-                .map(|entry| (entry.plan.clone(), Arc::clone(&entry.parameters)))
+            cache.get(key, cypher, schema_version).map(|entry| {
+                (
+                    entry.plan.clone(),
+                    Arc::clone(&entry.parameters),
+                    Arc::clone(&entry.procedures),
+                )
+            })
         });
 
         // The statement's planning environment: the session's replacement-scan
@@ -1609,7 +1699,7 @@ impl Session {
             self.replacement_scans_enabled(),
         ));
 
-        if let Some((plan, parameters)) = cached {
+        if let Some((plan, parameters, procedures)) = cached {
             // Cache hit — skip parse and plan, execute the cached plan directly.
             //
             // `parse_time`/`plan_time` stay zero on this path and that is
@@ -1617,6 +1707,11 @@ impl Session {
             // durations to report.
             // The deep clone for the owned plan happens here, off the cache mutex.
             self.plan_cache_metrics.hits.fetch_add(1, Ordering::Relaxed);
+            // The statement was read-only when it was cached; a procedure it
+            // calls may have been declared again since, with another mode.
+            if procedures.iter().any(|name| self.procedure_is_write(name)) {
+                return Err(read_only_violation(cypher));
+            }
             crate::api::impl_query::check_parameters(&parameters, |name| {
                 params.contains_key(name)
             })?;
@@ -1669,6 +1764,7 @@ impl Session {
         }
 
         // Plan
+        let procedures = uni_query::called_procedures(&ast).into();
         let plan_start = std::time::Instant::now();
         let planner = env.planner();
         let plan = Arc::new(
@@ -1694,6 +1790,7 @@ impl Session {
                     plan: Arc::clone(&plan),
                     query: cypher.to_string(),
                     parameters: parameters.into(),
+                    procedures,
                     schema_version,
                     hit_count: 0,
                 },
@@ -1913,12 +2010,13 @@ impl<'a> QueryBuilder<'a> {
     pub async fn explain(self) -> Result<ExplainOutput> {
         // Authorize and fire before-query hooks — a parameterized `.explain()`
         // must not leak plan/cost information past an `AuthzPolicy` (the bypass
-        // the other builder terminals had). Read-only validation is intentionally
+        // the other builder terminals had). The verbs are the statement's own,
+        // as for `EXPLAIN …` text. Read-only validation is intentionally
         // NOT applied: EXPLAIN only plans, it never executes, so explaining a
         // write plan (e.g. to inspect a CREATE) is a legitimate read-like
         // introspection, unlike `.fetch_all()`/`.profile()` which would execute.
         let params = self.session.merge_params(self.params);
-        self.session.authorize(&self.cypher, "read")?;
+        self.session.authorize(&self.cypher)?;
         self.session
             .run_before_query_hooks(&self.cypher, QueryType::Cypher, &params)?;
         // Planned under the session's plugin context, as `fetch_all` plans.
@@ -2097,6 +2195,9 @@ pub(crate) struct PlanCacheEntry {
     /// Every parameter the query references, checked against the supplied
     /// ones on a hit, which skips the parse that would otherwise find them.
     pub(crate) parameters: std::sync::Arc<[String]>,
+    /// Every procedure the query calls, whose declared modes are checked
+    /// again on a hit of a cache that serves only reads.
+    pub(crate) procedures: std::sync::Arc<[String]>,
     pub(crate) schema_version: u32,
     pub(crate) hit_count: u64,
 }
@@ -2238,264 +2339,79 @@ fn query_type_to_plugin(t: QueryType) -> uni_plugin::traits::hook::QueryType {
     }
 }
 
-/// Consult every registered [`AuthzPolicy`] for `cypher` under `verb`.
+/// Consults the registered [`AuthzPolicy`] chain for `cypher`, one request per
+/// verb the statement needs ([`uni_query::authz::statement_access`]).
 ///
-/// Shared by `Session::authorize`, `Transaction::authorize`, and the prepared-
-/// statement guards so all entry points enforce the same policy. An absent
-/// principal is treated as anonymous; policies are responsible for rejecting it.
+/// The one text entry point of authorization: `Session::authorize` and
+/// `Transaction::authorize` call it, and callers that hold an AST (prepared
+/// statements, Locy programs, `tx.apply`) use the same classification. An
+/// absent principal is the anonymous one, which a policy still judges. A no-op
+/// when no policy is registered.
 ///
 /// # Errors
-/// Returns [`UniError::AuthorizationDenied`] if any policy denies or errors.
+///
+/// [`UniError::AuthorizationDenied`] if any policy denies a request or fails
+/// to evaluate it, and [`UniError::Parse`] for text that does not parse: what
+/// it would do is unknown, so it is refused rather than judged under a guess.
 ///
 /// [`AuthzPolicy`]: uni_plugin::traits::connector::AuthzPolicy
-/// Collect the property keys of a pattern-element map literal (`{k: v, …}`).
-fn collect_map_keys(
-    expr: Option<&uni_cypher::ast::Expr>,
-    out: &mut std::collections::BTreeSet<String>,
-) {
-    if let Some(uni_cypher::ast::Expr::Map(entries)) = expr {
-        for (k, _) in entries {
-            out.insert(k.clone());
-        }
-    }
-}
-
-/// Walk one pattern element, collecting labels, relationship types, and the
-/// property keys of any inline map literal. Recurses into parenthesized paths.
-fn collect_pattern_element(
-    el: &uni_cypher::ast::PatternElement,
-    labels: &mut std::collections::BTreeSet<String>,
-    rel_types: &mut std::collections::BTreeSet<String>,
-    properties: &mut std::collections::BTreeSet<String>,
-) {
-    use uni_cypher::ast::PatternElement;
-    match el {
-        PatternElement::Node(n) => {
-            labels.extend(n.labels.names().iter().cloned());
-            collect_map_keys(n.properties.as_ref(), properties);
-        }
-        PatternElement::Relationship(r) => {
-            rel_types.extend(r.types.names().iter().cloned());
-            collect_map_keys(r.properties.as_ref(), properties);
-        }
-        PatternElement::Parenthesized { pattern, .. } => {
-            for inner in &pattern.elements {
-                collect_pattern_element(inner, labels, rel_types, properties);
-            }
-        }
-    }
-}
-
-/// Accumulates the authorization fields of `query` at any depth.
-///
-/// Built on [`uni_cypher::visit`], so it reaches every clause and pattern: a
-/// `FOREACH` body, a `CALL { … }` body, a `UNION` arm, the body of an
-/// `EXISTS` / `COUNT` / `COLLECT` subquery and the pattern of a pattern
-/// comprehension. The walk it replaced matched the top-level clauses of each
-/// statement, so a `CALL { CREATE (:Secret) }` reported only `"call"` and
-/// none of the labels its body names.
-fn walk_authz_query(
-    query: &uni_cypher::ast::Query,
-    labels: &mut std::collections::BTreeSet<String>,
-    rel_types: &mut std::collections::BTreeSet<String>,
-    properties: &mut std::collections::BTreeSet<String>,
-    operations: &mut std::collections::BTreeSet<String>,
-) {
-    use std::collections::BTreeSet;
-    use uni_cypher::ast::{Clause, NodePattern, RelationshipPattern, SchemaCommand};
-    use uni_cypher::visit::{Visitor, walk_clause, walk_node_pattern, walk_relationship_pattern};
-
-    struct Authz<'a> {
-        labels: &'a mut BTreeSet<String>,
-        rel_types: &'a mut BTreeSet<String>,
-        properties: &'a mut BTreeSet<String>,
-        operations: &'a mut BTreeSet<String>,
-    }
-
-    impl Visitor for Authz<'_> {
-        #[deny(clippy::wildcard_enum_match_arm)]
-        fn visit_clause(&mut self, clause: &Clause) {
-            let ops: &[&str] = match clause {
-                Clause::Match(_)
-                | Clause::With(_)
-                | Clause::WithRecursive(_)
-                | Clause::Unwind(_)
-                | Clause::Return(_) => &["read"],
-                Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Remove(_) => {
-                    &["write"]
-                }
-                Clause::Delete(_) => &["delete", "write"],
-                Clause::Call(_) => &["call"],
-                // A FOREACH body is update clauses only, so the clause is
-                // always a write; the walk below adds the operations and
-                // resources of the body itself (`DELETE` adds `"delete"`).
-                Clause::Foreach(_) => &["write"],
-            };
-            self.operations
-                .extend(ops.iter().map(|op| (*op).to_owned()));
-            walk_clause(self, clause);
-        }
-
-        fn visit_node_pattern(&mut self, node: &NodePattern) {
-            self.labels.extend(node.labels.names().iter().cloned());
-            collect_map_keys(node.properties.as_ref(), self.properties);
-            walk_node_pattern(self, node);
-        }
-
-        fn visit_relationship_pattern(&mut self, rel: &RelationshipPattern) {
-            self.rel_types.extend(rel.types.names().iter().cloned());
-            collect_map_keys(rel.properties.as_ref(), self.properties);
-            walk_relationship_pattern(self, rel);
-        }
-
-        fn visit_schema_command(&mut self, _command: &SchemaCommand) {
-            // DDL / schema commands — surfaced as a coarse "schema" operation.
-            // Per-command label extraction is a follow-up.
-            self.operations.insert("schema".to_owned());
-        }
-    }
-
-    Authz {
-        labels,
-        rel_types,
-        properties,
-        operations,
-    }
-    .visit_query(query);
-}
-
-pub(crate) fn authorize_query(
-    db: &UniInner,
-    principal: Option<&uni_plugin::traits::connector::Principal>,
-    cypher: &str,
-    verb: &str,
-) -> Result<()> {
-    if db.plugin_registry.authz_policies().is_empty() {
+pub(crate) fn authorize_query(judge: &uni_query::authz::Judge, cypher: &str) -> Result<()> {
+    if !judge.is_active() {
         return Ok(());
     }
-    // Parse the query (only when policies are active) to populate the structured
-    // Resource. This is the same parse execution runs a moment later; a parse
-    // failure leaves the structured fields empty (path-only) — the query will
-    // fail to execute anyway, and a label/type-gating policy denies on empties.
-    let fields = match uni_cypher::parse(cypher) {
-        Ok(query) => {
+    uni_query::deep_stack::run(stack_for(cypher), || {
+        let query = uni_cypher::parse(cypher).map_err(crate::api::impl_query::into_parse_error)?;
+        judge.statement(cypher, &query)
+    })
+}
+
+/// Shows a watching session only what the policies let it read of a commit.
+///
+/// Each label and edge type is asked about on its own, under `read` at the
+/// path `<watch>`, when the commit is delivered, so a policy that changes
+/// applies to a stream already open. Refused names are left out; a commit
+/// with nothing left is not delivered.
+fn visible_commits(
+    db: &Arc<UniInner>,
+    plugins: uni_query::PluginContext,
+) -> crate::api::notifications::NotificationFilter {
+    use uni_query::authz::{AuthzFields, AuthzVerb, Judge};
+    let schema = db.schema.clone();
+    Arc::new(move |mut commit| {
+        let judge = Judge::new(plugins.clone(), Some(schema.schema()));
+        if !judge.is_active() {
+            return Some(commit);
+        }
+        let may_read = |add: &dyn Fn(&mut AuthzFields)| {
             let mut fields = AuthzFields::default();
-            fields.add_query(&query);
-            fields
+            fields.add_operation("read");
+            add(&mut fields);
+            judge.request(AuthzVerb::Read, "<watch>", &fields).is_ok()
+        };
+        let touched = commit.labels_affected.len() + commit.edge_types_affected.len();
+        if touched == 0 {
+            // Vertices with no label, or no row at all: nothing to name.
+            return may_read(&|f| f.add_any_label()).then_some(commit);
         }
-        Err(_) => AuthzFields::default(),
-    };
-    authorize_resource(db, principal, verb, cypher, fields)
-}
-
-/// The structured [`Resource`] fields of one authorization request: labels,
-/// relationship types, touched property keys and operations.
-///
-/// Best-effort: labels, types and operations are complete; property
-/// extraction covers inline pattern map literals (a refinement, not a
-/// security boundary on its own).
-///
-/// [`Resource`]: uni_plugin::traits::connector::Resource
-#[derive(Debug, Default)]
-pub(crate) struct AuthzFields {
-    labels: std::collections::BTreeSet<String>,
-    rel_types: std::collections::BTreeSet<String>,
-    properties: std::collections::BTreeSet<String>,
-    operations: std::collections::BTreeSet<String>,
-}
-
-impl AuthzFields {
-    /// Adds what a parsed Cypher query names, operations included.
-    pub(crate) fn add_query(&mut self, query: &uni_cypher::ast::Query) {
-        walk_authz_query(
-            query,
-            &mut self.labels,
-            &mut self.rel_types,
-            &mut self.properties,
-            &mut self.operations,
-        );
-    }
-
-    /// Adds the labels, relationship types and inline property keys of a
-    /// pattern, without recording an operation.
-    pub(crate) fn add_pattern(&mut self, pattern: &uni_cypher::ast::Pattern) {
-        for path in &pattern.paths {
-            for el in &path.elements {
-                collect_pattern_element(
-                    el,
-                    &mut self.labels,
-                    &mut self.rel_types,
-                    &mut self.properties,
-                );
-            }
+        commit
+            .labels_affected
+            .retain(|label| may_read(&|f| f.add_label(label)));
+        commit
+            .edge_types_affected
+            .retain(|rel_type| may_read(&|f| f.add_rel_type(rel_type)));
+        let shown = commit.labels_affected.len() + commit.edge_types_affected.len();
+        if shown == 0 {
+            return None;
         }
-    }
-
-    /// Adds one vertex label.
-    pub(crate) fn add_label(&mut self, label: &str) {
-        self.labels.insert(label.to_owned());
-    }
-
-    /// Adds one relationship type.
-    pub(crate) fn add_rel_type(&mut self, rel_type: &str) {
-        self.rel_types.insert(rel_type.to_owned());
-    }
-
-    /// Adds the keys of `expr` when it is an inline map literal.
-    pub(crate) fn add_map_keys(&mut self, expr: Option<&uni_cypher::ast::Expr>) {
-        collect_map_keys(expr, &mut self.properties);
-    }
-
-    /// Adds one operation (`"read"`, `"write"`, …).
-    pub(crate) fn add_operation(&mut self, operation: &str) {
-        self.operations.insert(operation.to_owned());
-    }
-}
-
-/// Consults the registered `AuthzPolicy` chain for `verb` on a resource
-/// whose path is `path` and whose structured fields are `fields`.
-///
-/// The parse-free core of [`authorize_query`], for callers that hold an AST
-/// rather than statement text — a Locy program's commands, or the statements
-/// `tx.apply` replays.
-///
-/// # Errors
-///
-/// [`UniError::AuthorizationDenied`] when a policy denies the request or fails
-/// to evaluate it.
-pub(crate) fn authorize_resource(
-    db: &UniInner,
-    principal: Option<&uni_plugin::traits::connector::Principal>,
-    verb: &str,
-    path: &str,
-    fields: AuthzFields,
-) -> Result<()> {
-    use uni_plugin::traits::connector::{Action, Decision, Principal, Resource};
-
-    let policies = db.plugin_registry.authz_policies();
-    if policies.is_empty() {
-        return Ok(());
-    }
-    let anon = Principal::anonymous();
-    let principal = principal.unwrap_or(&anon);
-    let action = Action {
-        verb: verb.to_owned(),
-    };
-    let resource = Resource {
-        path: path.to_owned(),
-        labels: fields.labels.into_iter().collect(),
-        rel_types: fields.rel_types.into_iter().collect(),
-        properties: fields.properties.into_iter().collect(),
-        operations: fields.operations.into_iter().collect(),
-    };
-    for policy in policies.iter() {
-        match policy.check(principal, &action, &resource) {
-            Ok(Decision::Allow) => {}
-            Ok(Decision::Deny { reason }) => return Err(UniError::AuthorizationDenied { reason }),
-            Err(e) => return Err(UniError::AuthorizationDenied { reason: e.0 }),
+        // Rows are for the CDC runtime; a label rule does not split a batch.
+        commit.mutations = None;
+        commit.mutation_stream = None;
+        if shown < touched {
+            commit.redacted = true;
+            commit.mutation_count = 0;
         }
-    }
-    Ok(())
+        Some(commit)
+    })
 }
 
 /// Fire before-query hooks (legacy session hooks + registry `on_parse`) for a
@@ -2591,6 +2507,7 @@ mod plan_cache_tests {
                 plan: std::sync::Arc::new(scan_plan("plan_for_query_a")),
                 query: query_a.to_string(),
                 parameters: std::sync::Arc::from(Vec::new()),
+                procedures: std::sync::Arc::from(Vec::new()),
                 schema_version,
                 hit_count: 0,
             },

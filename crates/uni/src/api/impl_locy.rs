@@ -925,7 +925,7 @@ impl<'a> LocyEngine<'a> {
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::procedure_mode(&self.plugins, name)
+        self.plugins.procedure_mode(name)
     }
 
     /// Evaluate an already-compiled Locy program with custom config.
@@ -989,12 +989,7 @@ impl<'a> LocyEngine<'a> {
         config: &LocyConfig,
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
-        crate::api::locy_authz::authorize_locy_program(
-            self.db,
-            self.plugins.principal.as_deref(),
-            program,
-            &compiled,
-        )?;
+        crate::api::locy_authz::authorize_locy_program(self.db, &self.plugins, program, &compiled)?;
         self.db.storage.refresh_read_cut().await;
         self.cancel.begin_execution()?;
         tokio::select! {
@@ -3195,7 +3190,8 @@ impl NativeExecutionAdapter<'_> {
     }
 }
 
-/// Refuses a Cypher command calling a `Schema`- or `Dbms`-mode procedure
+/// Refuses a schema or administrative command (`CREATE LABEL`, `VACUUM`,
+/// `COPY`) and a Cypher command calling a `Schema`- or `Dbms`-mode procedure
 /// (`uni.schema.createLabel`, `uni.admin.snapshot.restore`, …) where its
 /// effect could not be contained: anywhere in a session-level program, whose
 /// writes are only collected for `tx.apply` and whose overlay is discarded,
@@ -3234,6 +3230,18 @@ fn refuse_undeferrable_procedures(
                              outside the database is immediate and cannot be deferred or \
                              discarded. Call it in a transaction (tx.locy / tx.execute) or a \
                              plain query instead."
+                        ),
+                        query: None,
+                    });
+                }
+                if let Query::Schema(schema_command) = q
+                    && !schema_command.is_read_only()
+                {
+                    return Err(UniError::Query {
+                        message: format!(
+                            "a schema or administrative statement cannot run in {place}: its \
+                             effect is immediate and cannot be deferred or discarded. Run it \
+                             with session.run() or in a transaction (tx.locy / tx.execute)."
                         ),
                         query: None,
                     });

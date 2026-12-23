@@ -50,12 +50,13 @@ use uni_algo::{ProjectionInput, parse_embedded_graph_ref, parse_graph_ref_in};
 use uni_common::Value;
 use uni_common::options::{FromOption, OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::traits::procedure::{
-    NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin,
+    ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::arg;
+use crate::procedures_plugin::host_args::naming_arg;
 use crate::query::df_graph::common::exec_err;
 use crate::query::df_graph::procedure_call::{
     algo_yield_field, build_typed_column, json_to_value, value_type_to_arrow,
@@ -152,13 +153,12 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                     .get(1)
                     .cloned()
                     .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-                let store = crate::projection_store::for_storage(host.storage());
                 V2Plan::from_projection(
                     self.proc.name(),
                     self.proc.as_ref(),
                     projection,
                     config,
-                    &store,
+                    host,
                 )?
             }
             _ => V2Plan::Direct(raw_args),
@@ -220,11 +220,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                     // inner queries against the outer L0 snapshot.
                     let inner_params = uni_common::Params::new();
                     let node_rows = host
-                        .execute_inner_query(
-                            &node_query,
-                            &inner_params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&node_query, &inner_params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::df_error_with(
@@ -233,11 +229,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                             )
                         })?;
                     let edge_rows = host
-                        .execute_inner_query(
-                            &edge_query,
-                            &inner_params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&edge_query, &inner_params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::df_error_with(
@@ -328,7 +320,7 @@ impl V2Plan {
         proc: &dyn AlgoProcedure,
         projection: ProjectionInput,
         config: serde_json::Value,
-        store: &crate::projection_store::ProjectionStore,
+        host: &QueryProcedureHost,
     ) -> Result<Self, FnError> {
         use serde_json::Value as J;
 
@@ -400,15 +392,20 @@ impl V2Plan {
                 })
             }
             ProjectionInput::Named { name } => {
-                let entry = store.get(&name).ok_or_else(|| {
-                    FnError::new(
-                        0x822,
-                        format!(
-                            "{algo_name}: no projection named `{name}` \
-                             in the ProjectionStore; call `uni.graph.project` first"
-                        ),
-                    )
-                })?;
+                let entry = host
+                    .stored_projection(algo_name, &name)
+                    .map_err(|e| {
+                        crate::typed_error::fn_error_with(0x822, format!("{algo_name}: {e}"), e)
+                    })?
+                    .ok_or_else(|| {
+                        FnError::new(
+                            0x822,
+                            format!(
+                                "{algo_name}: no projection named `{name}` \
+                                 in the ProjectionStore; call `uni.graph.project` first"
+                            ),
+                        )
+                    })?;
                 let source = GraphSource::Named {
                     name: &name,
                     has_weights: entry.projection.has_weights(),
@@ -849,6 +846,18 @@ fn algo_arg_type(vt: &ValueType) -> ArgType {
     }
 }
 
+/// What the algorithm argument `name` names in the catalog.
+///
+/// Every algorithm uses these names; `algorithm_arguments_that_name_labels`
+/// fails for one that spells them otherwise.
+fn algo_arg_names(name: &str) -> ArgNames {
+    match name {
+        "nodeLabels" => ArgNames::Labels,
+        "relationshipTypes" | "edgeTypes" | "edgeType" => ArgNames::EdgeTypes,
+        _ => ArgNames::Nothing,
+    }
+}
+
 /// Build a `uni-plugin` `ProcedureSignature` from an algorithm's
 /// `uni-algo` signature. The args list combines required + optional.
 fn build_plugin_signature(
@@ -859,11 +868,17 @@ fn build_plugin_signature(
     let mut args: Vec<NamedArgType> =
         Vec::with_capacity(algo_sig.args.len() + algo_sig.optional_args.len());
     for (name, vt) in &algo_sig.args {
-        args.push(arg(name, algo_arg_type(vt), ""));
+        args.push(naming_arg(
+            name,
+            algo_arg_type(vt),
+            algo_arg_names(name),
+            "",
+        ));
     }
     for (name, vt, default) in &algo_sig.optional_args {
         args.push(NamedArgType {
             name: smol_str::SmolStr::new(*name),
+            names: algo_arg_names(name),
             ty: algo_arg_type(vt),
             default: serde_json_to_scalar(default, vt),
             doc: String::new(),
@@ -879,6 +894,8 @@ fn build_plugin_signature(
     let plugin_sig = ProcedureSignature {
         args,
         yields,
+        // Whatever its label and edge-type arguments do not narrow.
+        reads: GraphReads::Everything,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -954,11 +971,7 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                 } => {
                     let params = uni_common::Params::new();
                     let node_rows = host
-                        .execute_inner_query(
-                            &node_query,
-                            &params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&node_query, &params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::fn_error_with(
@@ -968,11 +981,7 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                             )
                         })?;
                     let edge_rows = host
-                        .execute_inner_query(
-                            &edge_query,
-                            &params,
-                            uni_plugin::traits::procedure::ProcedureMode::Read,
-                        )
+                        .execute_caller_query(&edge_query, &params)
                         .await
                         .map_err(|e| {
                             crate::typed_error::fn_error_with(
@@ -997,10 +1006,18 @@ impl uni_plugin_builtin::algorithms::bridge::GraphProjectionResolver for GuestGr
                     Ok(Arc::new(projection))
                 }
                 ProjectionInput::Named { name } => {
-                    let store = crate::projection_store::for_storage(host.storage());
-                    let entry = store.get(&name).ok_or_else(|| {
-                        FnError::new(0x803, format!("named projection `{name}` not found"))
-                    })?;
+                    let entry = host
+                        .stored_projection("graphRef", &name)
+                        .map_err(|e| {
+                            crate::typed_error::fn_error_with(
+                                0x803,
+                                format!("named projection `{name}`: {e}"),
+                                e,
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            FnError::new(0x803, format!("named projection `{name}` not found"))
+                        })?;
                     Ok(entry.projection)
                 }
                 ProjectionInput::Native { .. } => Err(FnError::new(
@@ -1145,6 +1162,23 @@ mod tests {
     const NO_WEIGHT: GraphSource<'static> = GraphSource::Native {
         weight_property: None,
     };
+
+    /// Every algorithm argument that names a label or edge type says so, so a
+    /// policy is asked about it.
+    #[test]
+    fn algorithm_arguments_that_name_labels_say_so() {
+        let registry = AlgorithmRegistry::new();
+        for name in registry.list() {
+            let (signature, _) = build_plugin_signature(registry.get(name).unwrap().as_ref());
+            assert_eq!(signature.reads, GraphReads::Everything, "{name}");
+            for arg in &signature.args {
+                let spelled = arg.name.to_lowercase();
+                if spelled.contains("label") || spelled.contains("type") {
+                    assert_ne!(arg.names, ArgNames::Nothing, "{name}: `{}`", arg.name);
+                }
+            }
+        }
+    }
 
     #[test]
     fn build_arg_vec_refuses_unknown_key() {

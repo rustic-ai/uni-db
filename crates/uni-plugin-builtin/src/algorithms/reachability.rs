@@ -188,7 +188,7 @@ impl AlgorithmProvider for ReachabilityProvider {
         let stream = futures::stream::once(async move {
             let view = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("reachability: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("reachability", e))?;
             let (node_ids, distances) = bfs(view.as_ref(), source, reverse)?;
             RecordBatch::try_new(
                 schema_for_batch,

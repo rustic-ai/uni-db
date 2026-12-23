@@ -20,11 +20,11 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
-use uni_plugin::FnError;
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
+use uni_plugin::{FnError, PluginRegistry};
 use uni_plugin_custom::{DeclaredPlugin, ProcedureBodySynthesizer};
 
 /// A procedure whose `invoke()` runs a stored Cypher body through the
@@ -85,12 +85,15 @@ impl SyntheticProcedurePlugin {
                 .iter()
                 .map(|n| uni_plugin::traits::procedure::NamedArgType {
                     name: smol_str::SmolStr::new(n),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty: uni_plugin::traits::scalar::ArgType::Primitive(DataType::Utf8),
                     default: None,
                     doc: format!("Parameter `{n}`."),
                 })
                 .collect(),
             yields,
+            // What the body reads, which its declaration was judged for.
+            reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode,
             side_effects: match mode {
                 ProcedureMode::Read => uni_plugin::SideEffects::ReadOnly,
@@ -261,6 +264,90 @@ impl ProcedureBodySynthesizer for CypherProcedureSynthesizer {
         let plugin = SyntheticProcedurePlugin::from_declaration(decl)?;
         Ok(Arc::new(plugin))
     }
+
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), FnError> {
+        let plugin = SyntheticProcedurePlugin::from_declaration(decl).map_err(|e| {
+            FnError::new(0xD06, format!("declared procedure `{}`: {e}", decl.qname))
+        })?;
+        // A call the text does not show in full is judged for whoever calls
+        // the procedure, when it runs.
+        admit_body(
+            decl,
+            plugin.mode,
+            &judge_of(ctx, registry),
+            uni_query::authz::Judge::statement,
+        )
+    }
+}
+
+/// The judge of the statement that declares something: over the catalog when
+/// the call has a query host, else over the policies of `registry` alone.
+pub(crate) fn judge_of(
+    ctx: &ProcedureContext<'_>,
+    registry: &Arc<PluginRegistry>,
+) -> uni_query::authz::Judge {
+    match ctx.host.and_then(|h| {
+        h.as_any()
+            .downcast_ref::<uni_query::query::executor::procedure_host::QueryProcedureHost>()
+    }) {
+        Some(host) => host.judge(),
+        None => uni_query::authz::Judge::new(
+            uni_query::PluginContext::current_or(Some(Arc::clone(registry))),
+            None,
+        ),
+    }
+}
+
+/// A refused declaration, with `cause` as its typed cause.
+pub(crate) fn refused(decl: &DeclaredPlugin, cause: uni_common::UniError) -> FnError {
+    FnError::new(
+        0xD07,
+        format!("declared {} `{}` refused: {cause}", decl.kind, decl.qname),
+    )
+    .with_cause(cause)
+}
+
+/// Checks the body of `decl` against `mode`, the most it may do, and
+/// authorizes it for the principal of `judge`, who declares it, by
+/// `authorize`: [`Judge::statement`] for a body whose calls are judged for
+/// whoever runs it, [`Judge::unattended_statement`] for one that runs for no
+/// one.
+///
+/// [`Judge::statement`]: uni_query::authz::Judge::statement
+/// [`Judge::unattended_statement`]: uni_query::authz::Judge::unattended_statement
+///
+/// # Errors
+///
+/// A body that does not parse, that does more than `mode` covers, or that a
+/// policy refuses the principal.
+pub(crate) fn admit_body(
+    decl: &DeclaredPlugin,
+    mode: ProcedureMode,
+    judge: &uni_query::authz::Judge,
+    authorize: impl Fn(
+        &uni_query::authz::Judge,
+        &str,
+        &uni_cypher::ast::Query,
+    ) -> Result<(), uni_common::UniError>,
+) -> Result<(), FnError> {
+    let refused = |e| refused(decl, e);
+    let body = uni_cypher::parse(&decl.body).map_err(|e| {
+        refused(uni_common::UniError::Parse {
+            message: format!("body: {e}"),
+            position: None,
+            line: None,
+            column: None,
+            context: Some(decl.body.clone()),
+        })
+    })?;
+    uni_query::authz::check_body_within_mode(&body, mode, &|name| judge.procedure_mode(name))
+        .map_err(refused)?;
+    authorize(judge, &decl.body, &body).map_err(refused)
 }
 
 #[cfg(test)]

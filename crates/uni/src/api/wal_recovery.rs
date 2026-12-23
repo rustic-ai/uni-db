@@ -342,6 +342,7 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
             cdc_active,
             mutation_stream: None,
             dropped_before: 0,
+            redacted: false,
         });
         let commit_tx = inner.commit_tx.clone();
         ticket.publish(move || {

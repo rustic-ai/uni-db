@@ -1027,6 +1027,7 @@ mod tests {
     fn arg(name: &str, ty: ArgType, default: Option<ScalarValue>) -> NamedArgType {
         NamedArgType {
             name: name.into(),
+            names: crate::traits::procedure::ArgNames::Nothing,
             ty,
             default,
             doc: String::new(),

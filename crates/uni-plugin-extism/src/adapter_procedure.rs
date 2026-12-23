@@ -176,6 +176,7 @@ mod tests {
         ProcedureSignature {
             args: vec![NamedArgType {
                 name: "arg0".into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: String::new(),
@@ -184,6 +185,7 @@ mod tests {
                 Field::new("yield0", DataType::Int64, true),
                 Field::new("yield1", DataType::Utf8, true),
             ],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::default(),
             retry_contract: None,

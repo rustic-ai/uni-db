@@ -280,6 +280,7 @@ mod tests {
                 .into_iter()
                 .map(|(name, dt)| NamedArgType {
                     name: SmolStr::new(name),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty: ArgType::Primitive(dt),
                     default: None,
                     doc: String::new(),
@@ -289,6 +290,8 @@ mod tests {
                 .into_iter()
                 .map(|(name, dt)| Field::new(name, dt, true))
                 .collect(),
+            // Python code can hold a database of its own.
+            reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,

@@ -235,7 +235,7 @@ impl AlgorithmProvider for ExpandProvider {
         let stream = futures::stream::once(async move {
             let view = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("expand: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("expand", e))?;
             let (node_ids, levels) = expand(view.as_ref(), &cfg)?;
             RecordBatch::try_new(
                 schema_for_batch,

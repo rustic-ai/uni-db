@@ -154,6 +154,38 @@ pub fn datafusion_session_config(
     }
 }
 
+/// Refuses a schema or administrative statement holding a part only the
+/// DataFusion engine runs, before any of it runs.
+///
+/// Such a statement goes to the row executor as a whole, whose arms for these
+/// nodes are unreachable: `CREATE (…) WITH … CALL uni.schema.createLabel(…)`
+/// panicked. `EXPLAIN` runs nothing, so what it plans is not looked at.
+fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
+    let part = match plan {
+        LogicalPlan::Explain { .. } => return Ok(()),
+        LogicalPlan::Set { .. }
+        | LogicalPlan::Remove { .. }
+        | LogicalPlan::Merge { .. }
+        | LogicalPlan::Create { .. }
+        | LogicalPlan::CreateBatch { .. }
+        | LogicalPlan::Delete { .. }
+        | LogicalPlan::Foreach { .. } => "a write clause",
+        LogicalPlan::ShortestPath { .. } | LogicalPlan::AllShortestPaths { .. } => {
+            "a shortest-path pattern"
+        }
+        other => {
+            return other
+                .children()
+                .into_iter()
+                .try_for_each(check_fallback_support);
+        }
+    };
+    Err(anyhow!(
+        "a statement cannot combine {part} with a schema or administrative procedure; run them \
+         as separate statements"
+    ))
+}
+
 impl Executor {
     /// The VID a value denotes, as an entity or as a raw id.
     ///
@@ -781,6 +813,7 @@ impl Executor {
                 params: params.clone(),
                 query_ctx,
                 tx_l0_override: self.transaction_l0_override.clone(),
+                plugins: crate::PluginContext::current(),
             });
             planner = planner.with_mutation_context(mutation_ctx);
             tracing::debug!(
@@ -1201,6 +1234,7 @@ impl Executor {
             // Route DDL/Admin queries to the fallback executor.
             // All other queries (including similar_to) flow through DataFusion.
             let res = if self.is_ddl_or_admin(&plan) {
+                check_fallback_support(&plan)?;
                 self.execute_subplan(plan, prop_manager, params, ctx.as_ref())
                     .await
             } else {
@@ -1868,6 +1902,7 @@ impl Executor {
                 LogicalPlan::ProcedureCall {
                     procedure_name,
                     arguments,
+                    judged,
                     yield_items,
                 } => {
                     let yield_names: Vec<String> =
@@ -1875,7 +1910,7 @@ impl Executor {
                     let results = self
                         .execute_procedure(
                             &procedure_name,
-                            &arguments,
+                            (&arguments, &judged),
                             &yield_names,
                             prop_manager,
                             params,

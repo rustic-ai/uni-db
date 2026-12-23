@@ -16,7 +16,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use uni_common::Value;
 use uni_plugin::FnError;
-use uni_plugin::traits::procedure::{NamedArgType, ProcedureContext};
+use uni_plugin::traits::procedure::{ArgNames, NamedArgType, ProcedureContext};
 use uni_plugin::traits::scalar::ArgType;
 
 use crate::query::executor::procedure_host::QueryProcedureHost;
@@ -27,9 +27,18 @@ use crate::query::executor::procedure_host::QueryProcedureHost;
 pub(super) fn arg(name: &str, ty: ArgType, doc: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: ArgNames::Nothing,
         ty,
         default: None,
         doc: doc.to_owned(),
+    }
+}
+
+/// Build a required argument whose value names something in the catalog.
+pub(super) fn naming_arg(name: &str, ty: ArgType, names: ArgNames, doc: &str) -> NamedArgType {
+    NamedArgType {
+        names,
+        ..arg(name, ty, doc)
     }
 }
 
@@ -42,6 +51,7 @@ pub(super) fn arg_with_default(
 ) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: ArgNames::Nothing,
         ty,
         default: Some(default),
         doc: doc.to_owned(),

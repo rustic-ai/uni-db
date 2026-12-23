@@ -247,11 +247,13 @@ fn echo_signature() -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: "v".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Float64),
             default: None,
             doc: "The value to yield.".to_owned(),
         }],
         yields: vec![Field::new("v", DataType::Float64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
         retry_contract: None,

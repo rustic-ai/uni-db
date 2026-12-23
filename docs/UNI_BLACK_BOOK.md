@@ -6468,7 +6468,7 @@ stale UID-index entries until rewritten.
 The `uni.admin.*` and `uni.schema.create*` / `drop*` procedures are executor
 built-ins (`Executor::execute_procedure`), not plugin-registry entries, so a
 registry lookup cannot classify them. Their modes live in one table,
-`uni_query::BUILTIN_PROCEDURE_MODES` (`query/executor/procedure.rs`):
+`uni_query::BUILTIN_PROCEDURES` (`query/executor/procedure.rs`):
 `Dbms` for `compact`, `snapshot.create`, `snapshot.restore`,
 `snapshot.delete`, `verifyEdgeEndpoints`; `Schema` for the DDL procedures; `Read` for
 `compactionStatus` and `snapshot.list`. Three consumers read it:
@@ -6479,16 +6479,95 @@ registry lookup cannot classify them. Their modes live in one table,
   non-`Read` built-in. Before, all of them were "reads": `Session::query` ran
   `snapshot.restore()`, and a pinned session wrote the on-disk catalog through
   `uni.schema.dropLabel`.
-- The authorization verb: `transaction::statement_verb` maps the statement's
-  strongest procedure mode (`uni_query::strongest_procedure_mode`, ranking
-  `Read < Write < Schema < Dbms`) to `"dbms"` / `"schema"`, else
-  `classify_verb`. `Transaction::query` / `execute` / `prepare` use it;
-  `Session::run` authorizes an administrative statement as `"dbms"`.
-  Inside a transaction every entry point classifies through
-  `Transaction::authz_verb` (`"read"` for a pure read, else `statement_verb`)
-  and authorizes exactly once: `Transaction::execute` delegates to the
-  `query` body, which holds the only check on that path; the builders check in
-  `run_exec_guards`, prepared statements in `PreparedGuards::run`.
+- The authorization verbs: `uni_query::authz::statement_access` derives them
+  from the AST, in exhaustive matches over `Clause` and `SchemaCommand`
+  (`scripts/ci/exhaustive_fns.txt`): `read`, `write`, `schema`, `dbms`. A
+  statement needs every verb it uses and a policy is asked once for each; a
+  `write` covers what the same statement reads. `COPY` and `BACKUP` need
+  `dbms` beside `read` / `write`, because they read or write files with the
+  process's rights. `EXPLAIN` needs what the statement it plans needs. The
+  read-only check, `is_admin_statement` and `strongest_procedure_mode` read
+  the same walk. Never decide what a statement does from its text: the prefix
+  match this replaced (`classify_verb`) authorized `CREATE VECTOR INDEX`,
+  `ALTER LABEL`, `DROP EDGE TYPE`, `BACKUP` and `COPY` as plain writes.
+  Text that does not parse is refused, not judged.
+  Every entry point authorizes exactly once: `session::authorize_query` for
+  text (`Transaction::execute` delegates to the `query` body, which holds the
+  only check on that path; the builders check in `run_exec_guards`), and
+  `authz::authorize_statement` for callers that hold an AST. A prepared
+  statement is classified at each execution, not at `prepare`, since a
+  procedure it calls may have been registered again with another mode; a plan
+  cache hit in a session rechecks the called procedures for the same reason.
+- What is not a statement: the typed writes of a transaction
+  (`bulk_insert_*`, `update_vertex_properties`, `delete_vertex_by_vid`,
+  `bulk_writer`, `appender`, through `BulkBackend::authorize`) ask for `write`
+  naming the label or edge type; `Session::fork` asks for `dbms` when it
+  creates a fork, `fork_schema().apply()` and `build_fork_local_index` for
+  `schema`, `Session::flush` for `write`, as the
+  `CHECKPOINT` statement does. A forked session keeps its parent's
+  principal. Methods of `Uni` itself (`schema()`, `load_schema`, `drop_fork`,
+  `promote_from_fork`, snapshots, compaction) have no principal and are not
+  judged: a handle to `Uni` is the embedding application's own authority.
+- A procedure's body: a call is authorized under the declared mode, so
+  `QueryProcedureHost::execute_inner_query` refuses a body that does more
+  than its mode (`authz::check_body_within_mode`), a trigger's more than
+  `Write`. `declareProcedure` / `declareTrigger` also authorize the body for
+  the declaring principal (`admit`), since it runs later without being judged
+  again. What a procedure's body does not show in its text is judged for the
+  caller when it runs; a trigger's action runs for no principal, so one whose text
+  does not show everything needs every label (`Judge::unattended_statement`). Cypher a caller passes as an argument (a projection's `nodeQuery` /
+  `edgeQuery`) runs through `execute_caller_query`, authorized as the
+  caller's own statement.
+- Labels and edge types: `authz::Judge` builds every request. `fields_of` walks
+  the statement with variable scope: an unlabelled pattern whose variable is not
+  bound yet touches every label (`ANY`, spelled out as `"*"` and the catalog's
+  names). Arguments of a procedure count by its declaration
+  (`ArgNames` / `GraphReads`, required fields; the executor built-ins have a
+  column in `BUILTIN_PROCEDURES`). An argument that is not a constant in the text
+  is judged when the call runs: `LogicalPlan::ProcedureCall::judged`
+  (`CallJudged`) records which are, from the AST, and `procedure_host::judge_call`
+  runs before either engine dispatches. A call a `ReplacementScanProvider`
+  replaced is `CallJudged::Rerouted`: the statement was judged by the name as
+  written, so nothing of the call counts as judged, an omitted argument included.
+  The planner judges its constants under the new name (`Judge::rerouted`, for
+  `EXPLAIN`), and `Judge::call` judges it whole at every run and refuses a target
+  that no longer only reads, because a cached plan outlives both the caller and
+  the declaration it was made for. The row executor evaluates the arguments once and
+  passes the judged values on. Any new
+  path that dispatches a `CALL` must go through `judge_call`.
+- What the text does not show: `fields_of`, `add_expr` and `add_match` collect
+  into `NamedInText`, which notes a computed argument, a stored projection, a
+  procedure name nothing declares (it can be rerouted) and a procedure that reads
+  what its signature does not list (`GraphReads::Unlisted`: declared bodies,
+  `uni.periodic.submit` / `iterate`, Python procedures). The names come out only
+  through `rest_judged_as_it_runs` (the statement runs for the same caller, so
+  `judge_call` judges the rest) or `or_everything` (nothing judges it again: every
+  label and edge type). A stored projection records `built_from` with the
+  second. Whoever takes a projection from the store does it through
+  `QueryProcedureHost::stored_projection`, which judges the entry taken. A name
+  that resolves to nothing (an index the catalog lacks, a non-string in a list of
+  labels, an endpoint without a known label) counts as every one, never as none.
+- Whose rights: the registries and principal are task-locals, which another task
+  or thread does not see, and a missing principal is the anonymous one.
+  `GraphExecutionContext` and `MutationContext` capture them where the statement is
+  planned; a sub-plan inherits its parent's. `GraphProcedureCallExec`, mutation
+  streams and subquery expressions run under the captured ones, because a
+  repartitioned input (`UNION`) is polled by a task of its own and an `EXISTS` /
+  `COUNT` / `COLLECT` body runs on a thread of its own. A new operator that calls
+  procedures or spawns must do the same.
+- Which policies: `Judge` asks the instance registry's, then the session
+  registry's, and any refusal wins. Never read `authz_policies()` of one registry
+  to decide; ask `Judge::is_active`. A forked session copies its parent's
+  session policies (`PluginRegistry::inherit_authz_policies`).
+- Spelling: requests carry the catalog's spelling of a name
+  (`AuthzFields::resource`), because lookups ignore case.
+- Edges given by vertex id carry the endpoints' stored labels: `bulk_insert_edges`
+  (`authorize_write_to`), `BulkTarget::Edges` for a `bulk_writer`, and
+  `Executor::authorize_imported_edges` for `COPY FROM`, once the file is read. An
+  endpoint without a label, or not found, counts as every label.
+- What a stream delivers: `Session::watch` passes each commit through
+  `session::visible_commits`, which asks per label at delivery. CDC outputs and
+  native triggers belong to the application and are not judged.
 - The principal: procedure capability gates read `CURRENT_PRINCIPAL`, a
   task-local, never the session. Every executing entry point must install it —
   Cypher in a transaction via `Transaction::with_principal_scope`, Locy in a
@@ -6499,7 +6578,7 @@ registry lookup cannot classify them. Their modes live in one table,
   registry at build time and re-installs them around every poll.
 - Plugin procedures: the read-only predicate and the authorization verbs
   look a registered procedure's mode up with
-  `plugins::registered_procedure_mode`, which resolves a name as dispatch does
+  `PluginContext::procedure_mode`, which resolves a name as dispatch does
   (`ProcedureRegistry::resolve_user_procedure`): every namespace split, then
   the name without `uni.` under the built-in plugin namespaces. They used a
   last-dot `QName::parse`, which finds no first-dot registration
@@ -6536,13 +6615,13 @@ prepared program keeps the one that prepared it); the resource path is the
 program text. A program makes one `read` request covering what it evaluates
 (rule bodies, goal queries, `EXPLAIN RULE`, `ABDUCE`, `CALIBRATE`/`VALIDATE`,
 read-only Cypher commands), when it evaluates anything, and one request per
-writing command under the verb Cypher gives that statement
-(`transaction::procedure_verb`, the core of `statement_verb`): `write` for a
+command for each other verb Cypher asks of that statement
+(`authz::statement_access`): `write` for a
 Cypher write and for `DERIVE`, `schema` / `dbms` for a command calling a
 `Schema` / `Dbms` procedure. The mutations of an `ASSUME` block count, as a
 Cypher write counts whether or not its transaction commits. Each request
 carries the labels / relationship types / properties / operations of the
-parts it covers (`session::AuthzFields`). `Transaction::apply` authorizes each
+parts it covers (`authz::AuthzFields`). `Transaction::apply` authorizes each
 statement of the `DerivedFactSet` it replays (`locy_authz::authorize_replay`,
 path `<locy-apply>`) before replaying any: the set is plain data, which another
 principal's session, or a caller by hand, may have built. Administrative and
@@ -6584,10 +6663,13 @@ Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The def
 ```cypher
 // A scalar function whose body is Cypher:
 CALL uni.plugin.declareFunction(
-  'myco.discount', '(price: float, pct: float) -> float',
-  'cypher', 'RETURN price * (1.0 - pct)')
-// A procedure (WRITE mode requires Capability::ProcedureWrites):
-CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')
+  'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
+// (qname, body, return_type, arg_names_json[, deps_json])
+// A procedure (WRITE mode requires Capability::ProcedureWrites). It takes no
+// arguments, and yields one string column, `row_json`, per row of its body:
+CALL uni.plugin.declareProcedure('myco.settle',
+  'MATCH (a:Account) WHERE a.due <= 0 SET a.settled = true', 'WRITE', '[]')
+// (qname, body, mode, yield_json[, deps_json])
 CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')
 // (qname, init, update, finalize, return_type, arg_names_json)
 // 3.0.0: declareTrigger installs a REAL firing TriggerPlugin (was a no-op procedure).
@@ -11305,9 +11387,12 @@ The meta-plugin path — Uni's analogue of `apoc.custom` — lets users define n
 
 ```cypher
 CALL uni.plugin.declareFunction(
-  'myco.discount', '(price: float, pct: float) -> float',
-  'cypher', 'RETURN price * (1.0 - pct)')
-CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')  // WRITE mode needs Capability::ProcedureWrites
+  'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
+// (qname, body, return_type, arg_names_json[, deps_json])
+CALL uni.plugin.declareProcedure('myco.settle',
+  'MATCH (a:Account) WHERE a.due <= 0 SET a.settled = true', 'WRITE', '[]')
+  // (qname, body, mode, yield_json[, deps_json]); no arguments, yields row_json;
+  // WRITE mode needs Capability::ProcedureWrites
 CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')  // (qname, init, update, finalize, return_type, arg_names_json)
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',
   'CREATE (:AuditLog {vid: $vid})')        // (qname, event_filter, body[, deps_json])

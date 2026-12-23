@@ -146,6 +146,7 @@ fn notification(version: u64, mutations_failed: bool) -> Arc<CommitNotification>
         cdc_active: true,
         mutation_stream: None,
         dropped_before: 0,
+        redacted: false,
     })
 }
 

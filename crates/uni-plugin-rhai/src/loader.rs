@@ -299,6 +299,7 @@ fn build_procedure_signature(entry: &ProcedureEntry) -> Result<ProcedureSignatur
             let ty = type_name_to_argtype(t)?;
             Ok(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty,
                 default: None,
                 doc: String::new(),
@@ -341,6 +342,7 @@ fn build_procedure_signature(entry: &ProcedureEntry) -> Result<ProcedureSignatur
     Ok(ProcedureSignature {
         args,
         yields,
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects,
         retry_contract: None,
@@ -370,6 +372,7 @@ fn build_algorithm_signature(entry: &AlgorithmEntry) -> Result<AlgorithmSignatur
             })?;
             Ok(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty,
                 default: None,
                 doc: String::new(),

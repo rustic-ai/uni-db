@@ -655,6 +655,7 @@ fn build_algorithm_signature(
         .map(|(i, w)| {
             Ok(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: crate::wire_translate::wire_arg_to_internal(w)?,
                 default: None,
                 doc: String::new(),

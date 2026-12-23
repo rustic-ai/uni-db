@@ -450,3 +450,36 @@ async fn read_before_for_update_keeps_begin_snapshot() -> anyhow::Result<()> {
     t2.rollback();
     Ok(())
 }
+
+/// The hint is read from the parsed statement, so whitespace, casing or a
+/// comment between its two words does not lose the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn for_update_takes_the_lock_however_it_is_written() -> anyhow::Result<()> {
+    let db = seeded_db().await?;
+    let mut unlocked = Vec::new();
+    for hint in [
+        "FOR UPDATE",
+        "FOR  UPDATE",
+        "for\nupdate",
+        "FOR /* row */ UPDATE",
+    ] {
+        let cypher = format!("MATCH (c:Counter {{id: 'x'}}) {hint} RETURN c.n");
+        let holder = db.session().tx().await?;
+        holder.query(&cypher).await?;
+        let session = db.session();
+        let waiter = session.tx().await?;
+        let locked = tokio::time::timeout(
+            Duration::from_millis(300),
+            waiter.query("MATCH (c:Counter {id: 'x'}) FOR UPDATE RETURN c.n"),
+        )
+        .await
+        .is_err();
+        if !locked {
+            unlocked.push(hint);
+        }
+        holder.rollback();
+        waiter.rollback();
+    }
+    assert!(unlocked.is_empty(), "no row lock taken for {unlocked:?}");
+    Ok(())
+}

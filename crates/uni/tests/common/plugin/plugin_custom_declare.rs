@@ -244,3 +244,33 @@ async fn declare_dependencies_surface() -> Result<()> {
 
     Ok(())
 }
+
+/// The documented signatures: a declared function takes named arguments, a
+/// declared procedure takes none and yields its rows as `row_json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declare_documented_forms() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let s = db.session();
+    s.run(
+        "CALL uni.plugin.declareFunction('myco.discount', '$price * (1.0 - $pct)', 'float', \
+         '[\"price\", \"pct\"]')",
+    )
+    .await?;
+    let r = s.query("RETURN myco.discount(200.0, 0.25) AS d").await?;
+    assert_eq!(r.rows()[0].get::<f64>("d")?, 150.0);
+
+    s.run("CREATE (:Account {due: 0}), (:Account {due: 5})")
+        .await?;
+    // The yields given here are recorded, not applied.
+    s.run(
+        "CALL uni.plugin.declareProcedure('myco.settled', \
+         'MATCH (a:Account) WHERE a.due <= 0 RETURN a.due AS due', 'READ', '[\"due\"]')",
+    )
+    .await?;
+    let r = s
+        .query("CALL myco.settled() YIELD row_json RETURN row_json")
+        .await?;
+    assert_eq!(r.len(), 1);
+    assert!(r.rows()[0].get::<String>("row_json")?.contains("\"due\""));
+    Ok(())
+}

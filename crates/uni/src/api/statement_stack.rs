@@ -11,18 +11,14 @@
 use std::future::Future;
 
 use futures::future::Either;
-use uni_query::deep_stack::{OnStack, bytes_for};
+use uni_query::deep_stack::{OnStack, bytes_for, bytes_for_statement};
 
 /// Text shorter than this cannot chain enough to need extra stack.
 const SHORT: usize = 256;
 
 /// The extra stack `cypher` needs; 0 for all but very deep statements.
 pub(crate) fn stack_for(cypher: &str) -> usize {
-    if cypher.len() < SHORT {
-        0
-    } else {
-        bytes_for(uni_cypher::statement_depth(cypher))
-    }
+    bytes_for_statement(cypher)
 }
 
 /// [`stack_for`] a Locy program.

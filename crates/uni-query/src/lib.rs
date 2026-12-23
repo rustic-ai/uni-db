@@ -8,6 +8,7 @@
 //!
 //! # Modules
 //!
+//! - [`authz`] — what a statement does and the policy requests it needs
 //! - [`query`] — planner, executor, DataFusion integration, pushdown logic
 //! - [`types`] — public value types (`Value`, `Node`, `Edge`, `Path`, etc.)
 //!
@@ -22,6 +23,7 @@
 
 #![recursion_limit = "256"]
 
+pub mod authz;
 pub mod nlp;
 pub mod procedures_plugin;
 pub mod projection_store;
@@ -36,8 +38,8 @@ pub use query::df_graph::locy_profile::{
 pub use query::executor::core::{OperatorStats, ProfileOutput};
 pub use query::executor::plan_shape;
 pub use query::executor::procedure::{
-    BUILTIN_PROCEDURE_MODES, ProcedureOutput, ProcedureParam, ProcedureRegistry,
-    ProcedureValueType, RegisteredProcedure, builtin_procedure_mode,
+    BUILTIN_PROCEDURES, ProcedureOutput, ProcedureParam, ProcedureRegistry, ProcedureValueType,
+    RegisteredProcedure, builtin_procedure_args, builtin_procedure_mode,
 };
 pub use query::executor::write::coerce_declared_value;
 pub use query::executor::{CustomFunctionRegistry, CustomScalarFn, Executor, ResultNormalizer};
@@ -45,6 +47,7 @@ pub use query::executor::{CustomFunctionRegistry, CustomScalarFn, Executor, Resu
 // per-query execution paths with `scoped_with_session_plugin_registry`;
 // the executor consults `current_session_plugin_registry` at the UDF /
 // procedure / Locy-aggregate resolution sites.
+use authz::AuthzVerb;
 pub use query::deep_stack;
 pub use query::df_udfs_plugin::{
     CURRENT_PRINCIPAL, SESSION_PLUGIN_REGISTRY, current_principal, current_session_plugin_registry,
@@ -73,7 +76,7 @@ use uni_plugin::traits::procedure::ProcedureMode;
 /// Rejects any query that contains CREATE, MERGE, DELETE, SET, REMOVE,
 /// or schema commands, **including writes nested inside a `CALL { … }`
 /// subquery**, and calls to executor built-in procedures whose mode is not
-/// `Read` ([`BUILTIN_PROCEDURE_MODES`]: `uni.admin.compact`,
+/// `Read` ([`BUILTIN_PROCEDURES`]: `uni.admin.compact`,
 /// `uni.admin.snapshot.restore`, the `uni.schema.create*`/`drop*` DDL
 /// procedures, …).
 ///
@@ -96,7 +99,7 @@ pub fn validate_read_only(query: &CypherQuery) -> Result<(), String> {
 /// The predicate receives the procedure name (e.g. `"db.create.something"`) and
 /// returns `true` if invoking it could mutate the graph or schema. Callers that
 /// hold a plugin registry can back it with the registered `ProcedureMode`.
-/// An executor built-in procedure is classified by [`BUILTIN_PROCEDURE_MODES`]
+/// An executor built-in procedure is classified by [`BUILTIN_PROCEDURES`]
 /// and never reaches the predicate: the registry does not hold built-ins, so a
 /// registry-backed predicate would call every one of them a read.
 ///
@@ -108,17 +111,21 @@ pub fn validate_read_only_with(
     query: &CypherQuery,
     is_write_procedure: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
-    check_read_only(query, &|name| match builtin_procedure_mode(name) {
-        Some(mode) => !matches!(mode, ProcedureMode::Read),
-        None => is_write_procedure(name),
-    })
+    let mode = |name: &str| is_write_procedure(name).then_some(ProcedureMode::Write);
+    let walk = authz::walk_access(query, &mode);
+    if walk.access().is_read_only() {
+        return Ok(());
+    }
+    Err(walk
+        .first_effect
+        .unwrap_or_else(|| "The statement is not read-only".to_owned()))
 }
 
 /// The most privileged mode among the procedures `query` calls, at any
 /// depth (`CALL { … }` subqueries, `UNION` arms, `EXPLAIN`, time travel), or
 /// `None` when it calls none.
 ///
-/// Built-ins are classified by [`BUILTIN_PROCEDURE_MODES`]; any other name by
+/// Built-ins are classified by [`BUILTIN_PROCEDURES`]; any other name by
 /// `registered_mode`, and an unknown name counts as `Read` (it fails at
 /// execution). Ranking, lowest first: `Read`, `Write`, `Schema`, `Dbms`.
 /// Used to choose the authorization verb (`dbms`, `schema`) and to route a
@@ -128,26 +135,14 @@ pub fn strongest_procedure_mode(
     query: &CypherQuery,
     registered_mode: &dyn Fn(&str) -> Option<ProcedureMode>,
 ) -> Option<ProcedureMode> {
-    fn rank(mode: ProcedureMode) -> u8 {
-        match mode {
-            ProcedureMode::Read => 0,
-            ProcedureMode::Write => 1,
-            ProcedureMode::Schema => 2,
-            // `ProcedureMode` is non-exhaustive: a mode added later ranks
-            // with the most privileged, failing closed.
-            _ => 3,
-        }
-    }
-    let mut strongest: Option<ProcedureMode> = None;
-    for_each_procedure(query, &mut |name| {
-        let mode = builtin_procedure_mode(name)
-            .or_else(|| registered_mode(name))
-            .unwrap_or(ProcedureMode::Read);
-        if strongest.is_none_or(|s| rank(mode) > rank(s)) {
-            strongest = Some(mode);
-        }
-    });
-    strongest
+    let procedures = authz::walk_access(query, registered_mode).procedures;
+    procedures.verbs().last().map(|verb| match verb {
+        AuthzVerb::Read => ProcedureMode::Read,
+        AuthzVerb::Write => ProcedureMode::Write,
+        AuthzVerb::Schema => ProcedureMode::Schema,
+        // A mode added later ranks with the most privileged, failing closed.
+        AuthzVerb::Dbms => ProcedureMode::Dbms,
+    })
 }
 
 /// Whether `query` is an administrative statement: it calls at least one
@@ -162,19 +157,11 @@ pub fn is_admin_statement(
     query: &CypherQuery,
     registered_mode: &dyn Fn(&str) -> Option<ProcedureMode>,
 ) -> bool {
-    let mode = |name: &str| builtin_procedure_mode(name).or_else(|| registered_mode(name));
-    strongest_procedure_mode(query, registered_mode).is_some_and(|m| {
-        !matches!(
-            m,
-            ProcedureMode::Read | ProcedureMode::Write | ProcedureMode::Schema
-        )
-    }) && check_read_only(query, &|name| {
-        matches!(
-            mode(name),
-            Some(ProcedureMode::Write | ProcedureMode::Schema)
-        )
-    })
-    .is_ok()
+    let walk = authz::walk_access(query, registered_mode);
+    walk.only_procedures_act()
+        && walk.procedures.contains(AuthzVerb::Dbms)
+        && !walk.procedures.contains(AuthzVerb::Write)
+        && !walk.procedures.contains(AuthzVerb::Schema)
 }
 
 /// The name of every procedure `query` calls, at any depth, in call order
@@ -210,67 +197,6 @@ fn for_each_procedure(query: &CypherQuery, f: &mut dyn FnMut(&str)) {
         }
     }
     Procedures { f }.visit_query(query);
-}
-
-/// The read-only walk behind [`validate_read_only_with`], classifying each
-/// procedure by `is_write_procedure` alone.
-///
-/// Built on [`uni_cypher::visit`], so it reaches every clause at any depth: a
-/// `FOREACH` body, a `CALL { … }` body, a `UNION` arm and the body of an
-/// expression subquery. It used to match the top-level clauses and end in
-/// `_ => {}`, which let `FOREACH (… | SET …)` through `Session::query` and
-/// authorized it under `"read"`.
-fn check_read_only(
-    query: &CypherQuery,
-    is_write_procedure: &dyn Fn(&str) -> bool,
-) -> Result<(), String> {
-    use uni_cypher::ast::{CallKind, Clause, SchemaCommand};
-    use uni_cypher::visit::{Visitor, walk_clause};
-
-    struct ReadOnly<'a> {
-        is_write_procedure: &'a dyn Fn(&str) -> bool,
-        error: Option<String>,
-    }
-    impl Visitor for ReadOnly<'_> {
-        fn visit_clause(&mut self, clause: &Clause) {
-            if self.error.is_some() {
-                return;
-            }
-            if clause.is_write() {
-                self.error = Some(
-                    "Write clauses (CREATE, MERGE, DELETE, SET, REMOVE, FOREACH) are not \
-                     allowed in a read-only context"
-                        .to_string(),
-                );
-                return;
-            }
-            if let Clause::Call(call) = clause
-                && let CallKind::Procedure { procedure, .. } = &call.kind
-                && (self.is_write_procedure)(procedure)
-            {
-                self.error = Some(format!(
-                    "Write procedure CALL {procedure}(...) is not allowed in a read-only context"
-                ));
-                return;
-            }
-            walk_clause(self, clause);
-        }
-
-        fn visit_schema_command(&mut self, command: &SchemaCommand) {
-            if self.error.is_none() && !command.is_read_only() {
-                self.error = Some(
-                    "Mutating schema commands are not allowed in read-only context".to_string(),
-                );
-            }
-        }
-    }
-
-    let mut check = ReadOnly {
-        is_write_procedure,
-        error: None,
-    };
-    check.visit_query(query);
-    check.error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

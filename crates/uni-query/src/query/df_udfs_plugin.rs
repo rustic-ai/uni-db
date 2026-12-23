@@ -338,6 +338,45 @@ impl PluginContext {
         }
     }
 
+    /// The declared mode of the registered procedure `name`, for a statement
+    /// under this context: the session registry's, unless that is `Read` (or
+    /// absent) and the instance registry holds a more privileged one; `None`
+    /// when neither holds it.
+    ///
+    /// Resolved as dispatch resolves the name ([`user_procedure_in`]). Every
+    /// decision about what a procedure may do (the read-only check, the
+    /// authorization verbs, the Locy refusals, the bound on a declared body)
+    /// reads modes through this.
+    #[must_use]
+    pub fn procedure_mode(
+        &self,
+        name: &str,
+    ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+        use uni_plugin::traits::procedure::ProcedureMode;
+        let mode = |r: &std::sync::Arc<uni_plugin::PluginRegistry>| {
+            user_procedure_in(r, name).map(|e| e.signature.mode)
+        };
+        match (
+            self.session.as_ref().and_then(mode),
+            self.instance.as_ref().and_then(mode),
+        ) {
+            (Some(ProcedureMode::Read), Some(other)) => Some(other),
+            (Some(mode), _) => Some(mode),
+            (None, other) => other,
+        }
+    }
+
+    /// The context in scope ([`Self::current`]), falling back to `instance`
+    /// for the database's registry when none is installed.
+    #[must_use]
+    pub fn current_or(instance: Option<std::sync::Arc<uni_plugin::PluginRegistry>>) -> Self {
+        let mut current = Self::current();
+        if current.instance.is_none() {
+            current.instance = instance;
+        }
+        current
+    }
+
     /// This context without its principal (an internal re-entry of an
     /// evaluation already authorized).
     #[must_use]

@@ -18,3 +18,6 @@ crates/uni-cypher/src/visit.rs walk_remove_item -- reaches REMOVE expressions
 crates/uni-cypher/src/visit.rs is_write -- the write classification of a clause
 crates/uni-cypher/src/visit.rs is_read_only -- the read-only classification of a schema command
 bindings/uni-db/src/exceptions.rs uni_error_to_pyerr -- maps every UniError variant to its typed Python exception; a new variant must not fall into a catch-all
+crates/uni-query/src/authz.rs command_verbs -- the authorization verbs of every schema or administrative command
+crates/uni-query/src/authz.rs visit_clause -- the authorization verbs and operations of every clause
+crates/uni-query/src/authz.rs visit_schema_command -- names the label or edge type every command touches, for label-keyed policies

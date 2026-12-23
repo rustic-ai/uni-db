@@ -340,6 +340,119 @@ fn every_entry_point_runs_a_deep_statement() {
     );
 }
 
+/// Allows everything, or refuses everything, after the walks a request needs.
+struct Always(bool);
+
+impl uni_plugin::traits::connector::AuthzPolicy for Always {
+    fn check(
+        &self,
+        _: &uni_plugin::traits::connector::Principal,
+        _: &uni_plugin::traits::connector::Action,
+        _: &uni_plugin::traits::connector::Resource,
+    ) -> Result<uni_plugin::traits::connector::Decision, uni_plugin::traits::connector::AuthzError>
+    {
+        use uni_plugin::traits::connector::Decision;
+        Ok(if self.0 {
+            Decision::Allow
+        } else {
+            Decision::Deny {
+                reason: "always".to_owned(),
+            }
+        })
+    }
+}
+
+async fn judged_database(allow: bool) -> Uni {
+    let db = database().await;
+    let caps = uni_plugin::CapabilitySet::from_iter_of([uni_plugin::Capability::Authz]);
+    let id = uni_plugin::PluginId::new("always");
+    let mut r = uni_plugin::PluginRegistrar::new(id, &caps, db.plugin_registry());
+    r.authz_policy(std::sync::Arc::new(Always(allow)))
+        .expect("policy");
+    r.commit_to_registry().expect("registered");
+    db
+}
+
+/// The deepest statement of each kind of syntax tree.
+fn deepest_trees() -> Vec<String> {
+    let terms = |n: usize, op: &str, joined: &str| {
+        let terms: Vec<String> = (0..=n).map(|i| format!("n.k {op} {i}")).collect();
+        format!("MATCH (n:N) WHERE {} RETURN n.k", terms.join(joined))
+    };
+    let or = |n: usize| terms(n, "=", " OR ");
+    let and = |n: usize| terms(n, "<>", " AND ");
+    let union = |n: usize| vec!["RETURN 1 AS x"; n].join(" UNION ALL ");
+    let chains: [&(dyn Fn(usize) -> String + Sync); 4] = [&or, &and, &union, &stages];
+    chains.iter().map(|chain| chain(deepest(chain))).collect()
+}
+
+/// With a policy registered, every entry point walks the statement before it
+/// plans it, and a refusal is an answer, not a crash.
+#[test]
+fn a_policy_judges_the_deepest_statements() {
+    in_child_on(
+        SMALL_STACK,
+        "a_policy_judges_the_deepest_statements",
+        || {
+            let statements = deepest_trees();
+            runtime().block_on(async {
+                let db = judged_database(false).await;
+                let session = db.session();
+                for cypher in &statements {
+                    let tx = session.tx().await.expect("tx");
+                    let with = tx.query_with(cypher).fetch_all().await;
+                    tx.rollback();
+                    let tx = session.tx().await.expect("tx");
+                    let in_tx = tx.query(cypher).await;
+                    tx.rollback();
+                    for (how, refused) in [
+                        ("query", session.query(cypher).await.err()),
+                        ("run", session.run(cypher.as_str()).await.err()),
+                        (
+                            "fetch_all",
+                            session.query_with(cypher).fetch_all().await.err(),
+                        ),
+                        ("explain", session.query_with(cypher).explain().await.err()),
+                        ("tx query", in_tx.err()),
+                        ("tx query_with", with.err()),
+                    ] {
+                        assert!(
+                            matches!(refused, Some(UniError::AuthorizationDenied { .. })),
+                            "{how}: {cypher:.40}: {refused:?}"
+                        );
+                    }
+                }
+            });
+        },
+    );
+}
+
+/// A prepared statement is walked for its request at every execution.
+#[test]
+fn a_policy_judges_deep_prepared_statements() {
+    let test = "a_policy_judges_deep_prepared_statements";
+    in_child_on(SMALL_STACK, test, || {
+        // Without the last: its tree is flat, and planning it takes long.
+        let statements = &deepest_trees()[..3];
+        runtime().block_on(async {
+            let db = judged_database(true).await;
+            let session = db.session();
+            for cypher in statements {
+                let prepared = session.prepare(cypher).await.expect("prepare");
+                prepared.execute(&[]).await.expect("execute");
+                let tx = session.tx().await.expect("tx");
+                let prepared = tx.prepare(cypher).await.expect("tx prepare");
+                prepared.execute(&[]).await.expect("tx execute");
+                tx.rollback();
+                eprintln!("{cypher:.40}: ran");
+            }
+            let program = &stages(100);
+            session.locy(program).await.expect("locy");
+            session.locy_with(program).explain().expect("locy explain");
+        });
+    });
+}
+
 /// DataFusion runs the branches of a distinct UNION on threads of its own.
 #[test]
 fn only_a_deep_union_runs_its_branches_on_a_larger_stack() {

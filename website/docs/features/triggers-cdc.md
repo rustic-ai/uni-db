@@ -306,8 +306,11 @@ How a declared trigger behaves:
   succeeded.
 - Declarations are persisted and reinstalled when the database is reopened.
   List them with `CALL uni.plugin.listDeclared()`. `CALL
-  uni.plugin.dropDeclared(qname)` removes the persisted declaration and
-  yields `removed`.
+  uni.plugin.dropDeclared(qname)` stops the trigger at once, removes the
+  persisted declaration and yields `removed`.
+- With an `AuthzPolicy` registered, declaring a trigger needs `write`, `read` on
+  the label or edge type its filter names (every one without `ON`), and what its
+  action uses. The action then runs for every commit without being judged again.
 
 ## CDC outputs
 

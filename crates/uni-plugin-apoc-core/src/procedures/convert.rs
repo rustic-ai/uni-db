@@ -98,11 +98,13 @@ fn build_sig(yields_type: DataType, arg_doc: &str, docs: &str) -> ProcedureSigna
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("value"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: arg_doc.to_owned(),
         }],
         yields: vec![Field::new("result", yields_type, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

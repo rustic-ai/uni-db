@@ -754,6 +754,20 @@ pub fn host_bridge_from_storage(
     AlgorithmHostBridge::new(AlgoContext::new(storage, l0), effective_caps)
 }
 
+/// The error of `algorithm` when its projection failed with `e`.
+///
+/// A typed cause (a policy refused what the projection reads) stays behind it,
+/// so the caller gets that variant instead of its text.
+#[must_use]
+pub fn projection_error(algorithm: &str, mut e: FnError) -> datafusion::error::DataFusionError {
+    use datafusion::error::DataFusionError;
+    if std::error::Error::source(&e).is_none() {
+        return DataFusionError::Execution(format!("{algorithm}: {e}"));
+    }
+    e.message = format!("{algorithm}: {}", e.message);
+    DataFusionError::External(Box::new(e))
+}
+
 /// The primary projection plus every pre-declared named scope for one CALL.
 ///
 /// Parsed once from the trailing config object and consumed identically by all
@@ -978,9 +992,10 @@ pub async fn await_projections(futures: ProjectionFutures) -> Result<BoundProjec
     let primary = futures.primary.await?;
     let mut named = Vec::with_capacity(futures.named.len());
     for (name, fut) in futures.named {
-        let g = fut
-            .await
-            .map_err(|e| FnError::new(e.code, format!("graph scope `{name}`: {}", e.message)))?;
+        let g = fut.await.map_err(|mut e| {
+            e.message = format!("graph scope `{name}`: {}", e.message);
+            e
+        })?;
         named.push((name, g));
     }
     Ok(BoundProjections { primary, named })

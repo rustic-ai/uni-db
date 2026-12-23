@@ -16,12 +16,12 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use uni_common::Value;
 use uni_plugin::traits::procedure::{
-    ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::{arg, columnar_args_to_values, require_host};
+use crate::procedures_plugin::host_args::{arg, columnar_args_to_values, naming_arg, require_host};
 use crate::query::df_graph::search_procedures::run_vector_query;
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
@@ -31,9 +31,10 @@ fn signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
         args: vec![
-            arg(
+            naming_arg(
                 "label",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Labels,
                 "Vertex label to search.",
             ),
             arg(
@@ -69,6 +70,7 @@ fn signature() -> &'static ProcedureSignature {
             ),
         ],
         yields: vector_query_yields(),
+        reads: GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

@@ -222,6 +222,7 @@ pub fn wire_proc_sig_to_internal(
             let ty = wire_arg_to_internal(w)?;
             Ok::<NamedArgType, ExtismError>(NamedArgType {
                 name: format!("arg{i}").into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty,
                 default: None,
                 doc: String::new(),
@@ -240,6 +241,7 @@ pub fn wire_proc_sig_to_internal(
     Ok(ProcedureSignature {
         args: named_args,
         yields: yield_fields,
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects: SideEffects::default(),
         retry_contract: None,

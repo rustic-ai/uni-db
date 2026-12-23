@@ -1510,6 +1510,12 @@ class CommitNotification:
     non-idempotent per-commit work must check it, or use the CDC surface, which
     guarantees a contiguous feed.
     """
+    redacted: bool
+    """Whether an authorization policy hid part of the commit from this session.
+
+    The hidden labels and edge types are left out and ``mutation_count`` is 0. A
+    commit that touched nothing the session may read is not delivered.
+    """
 
 class CancellationToken:
     """A cooperative cancellation token for long-running operations."""

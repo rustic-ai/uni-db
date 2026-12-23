@@ -37,14 +37,11 @@ pub(crate) struct PreparedGuards {
     plugins: uni_query::PluginContext,
     hooks: Vec<Arc<dyn SessionHook>>,
     session_id: String,
-    /// Authorization verb: `"read"` for session-prepared queries, the
-    /// statement's classified verb for transaction-bound ones.
-    verb: String,
 }
 
 impl PreparedGuards {
-    /// Build the guard context for a session-prepared (read-only) query.
-    pub(crate) fn for_session(
+    /// Build the guard context of the preparing session or transaction.
+    pub(crate) fn new(
         plugins: uni_query::PluginContext,
         hooks: Vec<Arc<dyn SessionHook>>,
         session_id: String,
@@ -53,33 +50,22 @@ impl PreparedGuards {
             plugins,
             hooks,
             session_id,
-            verb: "read".to_string(),
-        }
-    }
-
-    /// Build the guard context for a transaction-bound query under `verb`.
-    pub(crate) fn for_transaction(
-        plugins: uni_query::PluginContext,
-        hooks: Vec<Arc<dyn SessionHook>>,
-        session_id: String,
-        verb: String,
-    ) -> Self {
-        Self {
-            plugins,
-            hooks,
-            session_id,
-            verb,
         }
     }
 
     /// Run authorization and before-query hooks against `db`.
-    fn run(&self, db: &UniInner, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
-        crate::api::session::authorize_query(
-            db,
-            self.plugins.principal.as_deref(),
-            cypher,
-            &self.verb,
-        )?;
+    ///
+    /// The statement `ast` is classified now, not when it was prepared: a
+    /// procedure it calls may have been declared again since, with a mode
+    /// that needs another verb.
+    fn run(
+        &self,
+        db: &UniInner,
+        cypher: &str,
+        ast: &uni_query::CypherQuery,
+        params: &HashMap<String, Value>,
+    ) -> Result<()> {
+        db.judge(self.plugins.clone()).statement(cypher, ast)?;
         crate::api::session::run_before_query_hooks_raw(
             db,
             &self.hooks,
@@ -162,22 +148,13 @@ impl PreparedQuery {
         guards: PreparedGuards,
         cancel: crate::api::impl_query::CancelScope,
         query_timeout: Option<std::time::Duration>,
-        is_write_procedure: &(dyn Fn(&str) -> bool + Sync),
         replacement_scans: bool,
     ) -> Result<Self> {
         let (ast, parameters) = parse_cypher_with_parameters(cypher)?;
         // Session-prepared queries must be read-only, mirroring `Session::query`
         // — including its procedure classification, so a registered write
         // procedure is refused here as it is there.
-        uni_query::validate_read_only_with(&ast, is_write_procedure).map_err(|_| {
-            UniError::Query {
-                message: "Prepared session query is read-only. Mutation clauses (CREATE, MERGE, \
-                 DELETE, SET, REMOVE) and mutating procedures require a transaction. Use \
-                 session.tx().prepare()."
-                    .to_string(),
-                query: Some(cypher.to_string()),
-            }
-        })?;
+        check_session_read_only(&ast, cypher, &guards.plugins)?;
         Self::build(
             db,
             cypher,
@@ -295,7 +272,15 @@ impl PreparedQuery {
         // Re-run authorization + before-query hooks on every execution, matching
         // the live `Session::query` / `Transaction::execute` paths — a cached
         // prepared handle must not bypass an `AuthzPolicy` or hook (review #5b).
-        self.guards.run(&self.db, &self.query_text, &params)?;
+        deep_stack::run(stack_for(&self.query_text), || {
+            let inner = self.inner.read().unwrap();
+            self.guards
+                .run(&self.db, &self.query_text, &inner.ast, &params)?;
+            if statement.is_none() {
+                check_session_read_only(&inner.ast, &self.query_text, &self.guards.plugins)?;
+            }
+            Ok::<_, UniError>(())
+        })?;
         crate::api::impl_query::check_parameters(&self.parameters, |name| {
             params.contains_key(name)
         })?;
@@ -427,6 +412,28 @@ impl<'a> PreparedQueryBinder<'a> {
     pub async fn execute(self) -> Result<QueryResult> {
         self.prepared.execute_with_params(self.params).await
     }
+}
+
+/// Refuse a session-prepared statement that does anything but read, its
+/// procedures judged by the modes they are declared with now.
+fn check_session_read_only(
+    ast: &uni_query::CypherQuery,
+    cypher: &str,
+    plugins: &uni_query::PluginContext,
+) -> Result<()> {
+    // The walk recurses as deep as the statement does.
+    deep_stack::run(stack_for(cypher), || {
+        uni_query::validate_read_only_with(ast, &|name| {
+            crate::api::plugins::procedure_is_write(plugins, name)
+        })
+    })
+    .map_err(|_| UniError::Query {
+        message: "Prepared session query is read-only. Mutation clauses (CREATE, MERGE, \
+                  DELETE, SET, REMOVE) and mutating procedures require a transaction. Use \
+                  session.tx().prepare()."
+            .to_string(),
+        query: Some(cypher.to_string()),
+    })
 }
 
 /// Parse Cypher into an AST and the parameters it references, mapping the

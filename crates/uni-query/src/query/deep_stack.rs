@@ -58,6 +58,20 @@ thread_local! {
     static NEEDED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Text shorter than this cannot chain enough to need extra stack.
+const SHORT: usize = 256;
+
+/// The stack `cypher` needs beyond what every thread has: to parse, walk, plan
+/// or run it, and to drop its syntax tree. 0 for all but very deep statements.
+#[must_use]
+pub fn bytes_for_statement(cypher: &str) -> usize {
+    if cypher.len() < SHORT {
+        0
+    } else {
+        bytes_for(uni_cypher::statement_depth(cypher))
+    }
+}
+
 /// The bytes the innermost [`run`] on this thread was given; 0 outside one.
 #[must_use]
 pub fn needed() -> usize {

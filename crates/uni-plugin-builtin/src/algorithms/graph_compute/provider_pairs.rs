@@ -91,24 +91,28 @@ fn overlap_args() -> Vec<NamedArgType> {
     vec![
         NamedArgType {
             name: "metric".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: Some(ScalarValue::Utf8(Some(DEFAULT_METRIC.to_owned()))),
             doc: "count (default) | jaccard | overlap | cosine | adamic_adar.".to_owned(),
         },
         NamedArgType {
             name: "pairMode".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: Some(ScalarValue::Utf8(Some("adjacent".to_owned()))),
             doc: "adjacent (default, every adjacent pair) | topk.".to_owned(),
         },
         NamedArgType {
             name: "k".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Int64),
             default: Some(ScalarValue::Int64(Some(0))),
             doc: "For pairMode = topk: the number of highest-value pairs to keep.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes} projection filter.".to_owned(),
@@ -203,7 +207,7 @@ impl AlgorithmProvider for GraphComputeOverlapProvider {
         let stream = futures::stream::once(async move {
             let graph = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("gcoverlap: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("gcoverlap", e))?;
 
             // Install the native-work budget: an explicit grant is authoritative
             // and may raise the ceiling; otherwise the size-derived default (§9).

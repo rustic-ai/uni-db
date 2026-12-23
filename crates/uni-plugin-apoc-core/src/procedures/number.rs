@@ -44,11 +44,13 @@ fn parse_int_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("text"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: None,
             doc: "String representation of an integer.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Int64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -61,11 +63,13 @@ fn parse_float_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("text"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: None,
             doc: "String representation of a float.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Float64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -80,11 +84,13 @@ fn float_to_string_sig(docs: &str) -> ProcedureSignature {
             name: smol_str::SmolStr::new("value"),
             // An integer or a float, each formatted exactly: declaring
             // `Float64` would widen an integer above 2^53 before it arrives.
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: "Numeric value to format.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

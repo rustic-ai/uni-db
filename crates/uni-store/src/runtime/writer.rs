@@ -4912,8 +4912,13 @@ impl Writer {
     }
 
     /// Labels of an edge endpoint as the writing transaction sees them: its
-    /// own buffer first, then the committed buffers, then storage.
-    async fn endpoint_labels(
+    /// own buffer first, then the committed buffers, then storage. Empty for a
+    /// vertex without labels and for one that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage cannot be read.
+    pub async fn endpoint_labels(
         &self,
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,

@@ -246,7 +246,7 @@ fn run_program_to_stream<P: VertexProgram + 'static>(
     let stream = futures::stream::once(async move {
         let view = projection
             .await
-            .map_err(|e| DataFusionError::Execution(format!("pregel: {e}")))?;
+            .map_err(|e| crate::algorithms::bridge::projection_error("pregel", e))?;
         // Non-convergence surfaces as a typed incomplete outcome (§5.2), not a
         // plain execution error, so a caller can tell "did not converge" apart.
         let values = run_pregel(&program, view.as_ref(), max_supersteps)
@@ -426,7 +426,7 @@ impl AlgorithmProvider for PageRankProvider {
         let stream = futures::stream::once(async move {
             let view = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("pagerank: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("pagerank", e))?;
             let program = PageRankProgram {
                 damping,
                 vertex_count: view.vertex_count().max(1),

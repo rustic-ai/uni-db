@@ -101,6 +101,40 @@ pub struct BulkBackend {
     /// it asks before staging rows a synchronous before-trigger would see
     /// (see [`crate::events`]). `None` emits nothing and refuses nothing.
     pub events: Option<Arc<dyn crate::events::BulkEventSink>>,
+    /// Asked before rows of a label or edge type are staged. `None` allows
+    /// every load.
+    pub authorize: Option<Arc<dyn AuthorizeLoad>>,
+}
+
+/// What an insert of a bulk load writes, for [`BulkBackend::authorize`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkTarget<'a> {
+    /// Vertices of this label.
+    Label(&'a str),
+    /// Edges of `edge_type`, joining vertices with `endpoint_labels`.
+    Edges {
+        /// The edge type.
+        edge_type: &'a str,
+        /// The labels of the endpoints, each once: this load's own vertices'
+        /// and the database's.
+        endpoint_labels: &'a [String],
+        /// The endpoints neither gave a label.
+        unlabelled: &'a [Vid],
+    },
+}
+
+/// Decides what a load may write; see [`BulkBackend::authorize`].
+pub trait AuthorizeLoad: Send + Sync {
+    /// Whether anything is refused at all. When not, the load skips
+    /// [`Self::check`] and the lookup of its edges' endpoint labels.
+    fn is_active(&self) -> bool;
+
+    /// Allows or refuses rows of `target`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal; the insert fails with it and stages nothing.
+    fn check(&self, target: BulkTarget<'_>) -> std::result::Result<(), UniError>;
 }
 
 /// Tracks a spawned task until the database shuts down; see
@@ -108,6 +142,19 @@ pub struct BulkBackend {
 pub type TaskTracker = Arc<dyn Fn(tokio::task::JoinHandle<()>) + Send + Sync>;
 
 impl BulkBackend {
+    /// What decides about this load's writes, when anything does.
+    fn authorizer(&self) -> Option<&dyn AuthorizeLoad> {
+        self.authorize.as_deref().filter(|a| a.is_active())
+    }
+
+    /// Refuse a write of `target` that [`Self::authorize`] refuses.
+    fn check_authorized(&self, target: BulkTarget<'_>) -> Result<()> {
+        match self.authorizer() {
+            Some(authorizer) => Ok(authorizer.check(target)?),
+            None => Ok(()),
+        }
+    }
+
     /// Track `handle` as [`Self::track_task`] says: so the database's shutdown
     /// waits for it.
     fn track(&self, handle: tokio::task::JoinHandle<()>) {
@@ -801,6 +848,7 @@ impl BulkWriter {
         vertices: impl IntoArrow,
     ) -> Result<Vec<Vid>> {
         self.check_not_failed()?;
+        self.backend.check_authorized(BulkTarget::Label(label))?;
         let mut vertices = vertices.into_property_maps()?;
         let schema = self.backend.schema.schema();
         // Validate label exists in schema
@@ -1296,6 +1344,7 @@ impl BulkWriter {
         mut edges: Vec<EdgeData>,
     ) -> Result<Vec<Eid>> {
         self.check_not_failed()?;
+        self.check_edges_authorized(edge_type, &edges).await?;
         let schema = self.backend.schema.schema();
         if schema.has_property_defaults([edge_type]) {
             for edge in edges.iter_mut() {
@@ -1446,6 +1495,49 @@ impl BulkWriter {
             .range(..=raw)
             .next_back()
             .and_then(|(_, (end, label))| (raw < *end).then_some(label))
+    }
+
+    /// Refuse edges [`BulkBackend::authorize`] refuses, by their type and the
+    /// labels of the vertices they join.
+    ///
+    /// A vertex that does not exist is among the unlabelled ones; the endpoint
+    /// check that follows refuses it.
+    async fn check_edges_authorized(&self, edge_type: &str, edges: &[EdgeData]) -> Result<()> {
+        if self.backend.authorizer().is_none() {
+            return Ok(());
+        }
+        let endpoints: std::collections::BTreeSet<Vid> = edges
+            .iter()
+            .flat_map(|edge| [edge.src_vid, edge.dst_vid])
+            .collect();
+        let mut labels = std::collections::BTreeSet::new();
+        let mut outside = HashSet::new();
+        for vid in &endpoints {
+            match self.load_label(*vid) {
+                Some(label) => {
+                    labels.insert(label.clone());
+                }
+                None => {
+                    outside.insert(*vid);
+                }
+            }
+        }
+        let existing = match self.backend.writer.as_ref() {
+            Some(writer) => writer.labels_of_existing(&outside, None).await?,
+            None => HashMap::new(),
+        };
+        let mut unlabelled = Vec::new();
+        for vid in outside {
+            match existing.get(&vid) {
+                Some(found) if !found.is_empty() => labels.extend(found.iter().cloned()),
+                _ => unlabelled.push(vid),
+            }
+        }
+        self.backend.check_authorized(BulkTarget::Edges {
+            edge_type,
+            endpoint_labels: &labels.into_iter().collect::<Vec<_>>(),
+            unlabelled: &unlabelled,
+        })
     }
 
     /// Refuse an edge whose endpoint does not exist, or carries none of its

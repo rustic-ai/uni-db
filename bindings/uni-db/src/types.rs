@@ -1803,6 +1803,9 @@ pub struct PyCommitNotification {
     /// can ignore this; one doing non-idempotent per-commit work must check
     /// it, or use the CDC surface, which guarantees a contiguous feed (#233).
     pub dropped_before: u64,
+    /// Whether a policy hid part of the commit from this session: names are
+    /// left out and `mutation_count` is 0.
+    pub redacted: bool,
 }
 
 #[pymethods]
@@ -1828,6 +1831,7 @@ impl From<::uni_db::CommitNotification> for PyCommitNotification {
             session_id: n.session_id,
             causal_version: n.causal_version,
             dropped_before: n.dropped_before,
+            redacted: n.redacted,
         }
     }
 }

@@ -466,11 +466,16 @@ impl QueryProcedureHost {
     /// `session.query(cypher, params)` would for a top-level Cypher
     /// query.
     ///
+    /// The statement may do no more than `mode` covers
+    /// ([`crate::authz::check_body_within_mode`]): the call that led here was
+    /// authorized under that mode. The writer alone did not bound it, since
+    /// DDL, `COPY … TO` and `VACUUM` need none.
+    ///
     /// # Errors
     ///
     /// Returns any parse / plan / execution error from the inner
-    /// query. Write-attempt errors in `Read` mode propagate as the
-    /// host's "Database is in read-only mode" string. Write-mode
+    /// query, and [`uni_common::UniError::ReadOnly`] or `InvalidArgument` for
+    /// a statement `mode` does not cover. Write-mode
     /// invocations without a writer attached return a clear error
     /// rather than silently downgrading to read-only.
     pub async fn execute_inner_query(
@@ -483,6 +488,10 @@ impl QueryProcedureHost {
         use uni_store::runtime::property_manager::PropertyManager as PM;
 
         use crate::query::executor::Executor;
+
+        let ast = uni_cypher::parse(cypher)?;
+        let judge = self.judge();
+        crate::authz::check_body_within_mode(&ast, mode, &|name| judge.procedure_mode(name))?;
 
         let needs_writer = !matches!(mode, ProcedureMode::Read);
         let writer = if needs_writer {
@@ -582,7 +591,6 @@ impl QueryProcedureHost {
             .planner_env()
             .with_schema(self.storage.schema_manager().schema())
             .with_params(crate::query::planner::ParamBinding::bound(params.clone()));
-        let ast = uni_cypher::parse(cypher)?;
         let plan = env.finish(env.planner().plan(ast)?);
         executor.set_planner_env(Arc::new(env));
 
@@ -593,6 +601,67 @@ impl QueryProcedureHost {
         };
 
         executor.execute(plan, &prop_manager, params).await
+    }
+
+    /// The policies, procedure declarations and principal the running
+    /// statement acts under.
+    ///
+    /// Judges for them, over the catalog of the storage this host reads.
+    #[must_use]
+    pub fn judge(&self) -> crate::authz::Judge {
+        judge_for(self.procedure_registry.as_ref(), &self.storage)
+    }
+
+    /// Run read-only Cypher the caller passed as an argument, such as a
+    /// projection's `nodeQuery`.
+    ///
+    /// Unlike a declared body, whose author was authorized when it was
+    /// declared, this text is the caller's own: it is authorized as a
+    /// statement of the caller's before it runs, so an argument reads nothing
+    /// the caller could not read directly.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it,
+    /// and as [`Self::execute_inner_query`] in `Read` mode.
+    pub async fn execute_caller_query(
+        &self,
+        cypher: &str,
+        params: &uni_common::Params,
+    ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
+        let judge = self.judge();
+        if judge.is_active() {
+            judge.statement(cypher, &uni_cypher::parse(cypher)?)?;
+        }
+        self.execute_inner_query(cypher, params, ProcedureMode::Read)
+            .await
+    }
+
+    /// The stored projection `name`, for the procedure `user` to use, once the
+    /// caller may read what it was built from.
+    ///
+    /// The call was judged by the projection of that name when it began; this
+    /// judges the one taken, which may have replaced it.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it.
+    pub(crate) fn stored_projection(
+        &self,
+        user: &str,
+        name: &str,
+    ) -> Result<Option<crate::projection_store::ProjectionEntry>, uni_common::UniError> {
+        let entry = crate::projection_store::for_storage(&self.storage).get(name);
+        if let Some(entry) = &entry {
+            let mut fields = entry.built_from.clone();
+            fields.add_operation("call");
+            self.judge().request(
+                crate::authz::AuthzVerb::Read,
+                &format!("CALL {user}"),
+                &fields,
+            )?;
+        }
+        Ok(entry)
     }
 
     /// Bound this host's checks, and its inner queries, by the caller's
@@ -628,6 +697,39 @@ impl QueryProcedureHost {
     fn effective_deadline(&self) -> Option<Instant> {
         self.deadline.as_ref().and_then(DeadlineClock::effective)
     }
+}
+
+/// The judge of the running statement: the registries and principal in scope,
+/// with `registry`'s as the instance fallback, over `storage`'s catalog.
+pub(crate) fn judge_for(
+    registry: Option<&Arc<ProcedureRegistry>>,
+    storage: &Arc<StorageManager>,
+) -> crate::authz::Judge {
+    crate::authz::Judge::new(
+        crate::PluginContext::current_or(registry.and_then(|r| r.plugin_registry())),
+        Some(storage.schema_manager().schema()),
+    )
+}
+
+/// Judges a procedure call as it runs ([`crate::authz::Judge::call`]), before
+/// the procedure is invoked. Every engine that dispatches a `CALL` calls this
+/// first.
+///
+/// # Errors
+///
+/// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it.
+pub(crate) fn judge_call(
+    registry: Option<&Arc<ProcedureRegistry>>,
+    storage: &Arc<StorageManager>,
+    name: &str,
+    judged: &crate::authz::CallJudged,
+    values: &[uni_common::Value],
+) -> Result<(), uni_common::UniError> {
+    judge_for(registry, storage).call(name, judged, values, &|projection| {
+        crate::projection_store::for_storage(storage)
+            .get(projection)
+            .map(|entry| entry.built_from)
+    })
 }
 
 impl ProcedureHost for QueryProcedureHost {

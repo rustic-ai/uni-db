@@ -45,6 +45,7 @@ fn signature(mode: ProcedureMode, side_effects: SideEffects) -> ProcedureSignatu
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("ok", DataType::Boolean, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects,
         retry_contract: None,

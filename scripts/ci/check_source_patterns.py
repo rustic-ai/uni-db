@@ -1230,11 +1230,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "waits for a task's end; the task reports its own errors",
     ),
-    ("crates/uni/src/api/session.rs", "authorize_query"): (
-        1,
-        "a query that does not parse is authorized by verb alone, then fails to "
-        "execute",
-    ),
     ("crates/uni/src/api/tx_gate.rs", "begin_commit"): (
         1,
         "a bounded wait; running out is refused with CommitTimeout",

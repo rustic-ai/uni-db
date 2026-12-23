@@ -258,6 +258,7 @@ async fn procedure_float_into_int64_converts_exactly_or_fails() {
     let sig = ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("v", DataType::Int64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

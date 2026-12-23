@@ -75,6 +75,7 @@ async fn setup() -> Result<(Uni, Session, Seen)> {
         ProcedureSignature {
             args: vec![],
             yields: vec![Field::new("who", DataType::Utf8, true)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
             retry_contract: None,
@@ -86,6 +87,7 @@ async fn setup() -> Result<(Uni, Session, Seen)> {
             signature: ProcedureSignature {
                 args: vec![],
                 yields: vec![Field::new("who", DataType::Utf8, true)],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
                 retry_contract: None,

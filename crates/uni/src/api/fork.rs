@@ -131,6 +131,14 @@ impl<'a> ForkBuilder<'a> {
                 });
             }
             Err(UniError::ForkNotFound { .. }) => {
+                // Creating a fork branches every table and writes the
+                // catalog: an act on the database as a whole, as a snapshot
+                // is. Opening one needs nothing beyond what is run on it.
+                parent.authorize_action(
+                    uni_query::authz::AuthzVerb::Dbms,
+                    "<create-fork>",
+                    &Default::default(),
+                )?;
                 // Resolve effective TTL: builder override > config default > None.
                 let effective_ttl = self.ttl.or(parent.db.config.fork_default_ttl);
                 create_fork_2pc(parent, &registry, self.name.clone(), effective_ttl).await?
@@ -181,10 +189,10 @@ impl<'a> ForkBuilder<'a> {
             }
         };
 
-        // Phase 4a: link the new forked session's cancellation to the
-        // parent's so a parent cancel cascades to the child (spec §4.6).
-        let parent_token = parent.cancellation_token();
-        Ok(Session::new_forked(forked_inner_arc, scope, parent_token))
+        // The forked session's cancellation is linked to the parent's, so a
+        // parent cancel cascades to the child, and it acts for the parent's
+        // principal.
+        Ok(Session::new_forked(forked_inner_arc, scope, parent))
     }
 }
 

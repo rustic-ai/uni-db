@@ -15,11 +15,12 @@
 //! - `read` for everything it evaluates — rule bodies, goal queries,
 //!   `EXPLAIN RULE` / `ABDUCE`, `CALIBRATE` / `VALIDATE`, read-only Cypher
 //!   commands — when it has any;
-//! - one request per command that writes, under the verb Cypher would give
-//!   that statement ([`crate::api::transaction::procedure_verb`]): `write`
-//!   for a Cypher write and for a `DERIVE`, `schema` for a DDL procedure,
-//!   `dbms` for an administrative one. The mutations of an `ASSUME` block
-//!   count, as a Cypher write does whether or not its transaction commits.
+//! - for each command that does more, one request per other verb Cypher would
+//!   ask of that statement ([`uni_query::authz::statement_access`]): `write`
+//!   for a Cypher write and for a `DERIVE`, `schema` for DDL, `dbms` for an
+//!   administrative statement or procedure. The mutations of an `ASSUME`
+//!   block count, as a Cypher write does whether or not its transaction
+//!   commits.
 //!
 //! Each request carries the structured fields (labels, relationship types,
 //! properties, operations) of the parts it covers. A `DERIVE` request names
@@ -31,19 +32,18 @@
 use std::collections::HashSet;
 
 use uni_common::{Result, UniError};
-use uni_cypher::ast::{Query, Statement};
-use uni_cypher::locy_ast::{DeriveClause, RuleCondition, RuleOutput};
+use uni_cypher::ast::{Expr, Query, Statement};
+use uni_cypher::locy_ast::{DeriveClause, LocyExpr, RuleCondition, RuleOutput};
 use uni_locy::CompiledProgram;
-use uni_locy::types::{CompiledCommand, Stratum};
-use uni_plugin::traits::connector::Principal;
-use uni_plugin::traits::procedure::ProcedureMode;
+use uni_locy::types::{CompiledClause, CompiledCommand, Stratum};
+use uni_query::PluginContext;
+use uni_query::authz::{AuthzVerb, Judge, NamedInText};
 
 use crate::api::UniInner;
-use crate::api::session::{AuthzFields, authorize_resource};
-use crate::api::transaction::{classify_verb, procedure_verb};
+use crate::api::statement_stack::stack_for_locy;
 
 /// Authorizes running `compiled`, whose source text is `program`, for
-/// `principal` (anonymous when `None`).
+/// the principal of `plugins` (anonymous when it has none).
 ///
 /// A no-op when no policy is registered.
 ///
@@ -53,41 +53,49 @@ use crate::api::transaction::{classify_verb, procedure_verb};
 /// policy refuses.
 pub(crate) fn authorize_locy_program(
     db: &UniInner,
-    principal: Option<&Principal>,
+    plugins: &PluginContext,
     program: &str,
     compiled: &CompiledProgram,
 ) -> Result<()> {
-    if db.plugin_registry.authz_policies().is_empty() {
+    let judge = db.judge(plugins.clone());
+    if !judge.is_active() {
         return Ok(());
     }
-    let registered_mode = |name: &str| registered_mode(db, name);
-    let mut requests = Requests::default();
-    requests.add_strata(&compiled.strata);
-    requests.add_commands(
-        &compiled.commands,
-        &[compiled],
-        classify_verb(program),
-        &registered_mode,
-    )?;
+    // The walks recurse as deep as the program's statements do.
+    uni_query::deep_stack::run(stack_for_locy(program), || {
+        let mut requests = Requests {
+            judge: &judge,
+            reads_anything: false,
+            reads: NamedInText::default(),
+            others: Vec::new(),
+        };
+        requests.add_strata(&compiled.strata);
+        requests.add_commands(&compiled.commands, &[compiled])?;
 
-    if requests.reads_anything {
-        let mut fields = requests.reads;
-        fields.add_operation("read");
-        authorize_resource(db, principal, "read", program, fields)?;
-    }
-    for (verb, fields) in requests.writes {
-        authorize_resource(db, principal, verb, program, fields)?;
-    }
-    Ok(())
+        // The statements of the program run for the same principal, so a call
+        // that names more than the text shows is judged when it runs.
+        if requests.reads_anything {
+            requests.reads.found_mut().add_operation("read");
+            judge.request(
+                AuthzVerb::Read,
+                program,
+                &requests.reads.rest_judged_as_it_runs(),
+            )?;
+        }
+        for (verb, named) in requests.others {
+            judge.request(verb, program, &named.rest_judged_as_it_runs())?;
+        }
+        Ok(())
+    })
 }
 
 /// Authorizes `tx.apply` replaying `queries`, the statements of a
-/// `DerivedFactSet`, for `principal`, before any of them runs.
+/// `DerivedFactSet`, for the principal of `plugins`, before any of them runs.
 ///
 /// The set is plain data: it may come from another principal's session, or
-/// be built by hand. So its statements are authorized where they execute, one
-/// request per statement as Cypher makes, under the path `<locy-apply>` the
-/// replay runs them with. A schema command authorizes as `schema`.
+/// be built by hand. So its statements are authorized where they execute, as
+/// Cypher authorizes them, under the path `<locy-apply>` the replay runs them
+/// with.
 ///
 /// # Errors
 ///
@@ -95,52 +103,38 @@ pub(crate) fn authorize_locy_program(
 /// policy refuses.
 pub(crate) fn authorize_replay(
     db: &UniInner,
-    principal: Option<&Principal>,
+    plugins: &PluginContext,
     queries: &[Query],
 ) -> Result<()> {
-    if db.plugin_registry.authz_policies().is_empty() {
-        return Ok(());
-    }
-    let registered_mode = |name: &str| registered_mode(db, name);
-    for query in queries {
-        let mut fields = AuthzFields::default();
-        fields.add_query(query);
-        let verb = cypher_command_verb(query, "schema", &registered_mode);
-        authorize_resource(db, principal, verb, "<locy-apply>", fields)?;
-    }
-    Ok(())
-}
-
-/// Mode of a registered procedure: the session-local registry in scope, then
-/// the db-level one.
-fn registered_mode(db: &UniInner, name: &str) -> Option<ProcedureMode> {
-    crate::api::plugins::scoped_procedure_mode(&db.plugin_registry, name)
+    let judge = db.judge(plugins.clone());
+    queries
+        .iter()
+        .try_for_each(|query| judge.statement("<locy-apply>", query))
 }
 
 /// The authorization requests a program needs, gathered before any is made.
-#[derive(Default)]
-struct Requests {
+struct Requests<'a> {
+    judge: &'a Judge,
     /// Whether the program evaluates anything (a rule or a reading command).
     reads_anything: bool,
     /// What the `read` request names.
-    reads: AuthzFields,
-    /// One request per writing command, in program order.
-    writes: Vec<(&'static str, AuthzFields)>,
+    reads: NamedInText,
+    /// The requests of the commands that do more than read, in program order.
+    others: Vec<(AuthzVerb, NamedInText)>,
 }
 
-impl Requests {
+impl Requests<'_> {
     fn add_strata(&mut self, strata: &[Stratum]) {
         for rule in strata.iter().flat_map(|s| &s.rules) {
             self.reads_anything = true;
             for clause in &rule.clauses {
-                self.reads.add_pattern(&clause.match_pattern);
+                add_clause(self.judge, &mut self.reads, clause);
             }
         }
     }
 
     /// Adds `commands`, compiled within `scopes` — the program that holds
-    /// them, then each program enclosing it, innermost first. `schema_verb` is
-    /// the verb of a schema command among them (see [`cypher_command_verb`]).
+    /// them, then each program enclosing it, innermost first.
     ///
     /// # Errors
     ///
@@ -150,62 +144,100 @@ impl Requests {
         &mut self,
         commands: &[CompiledCommand],
         scopes: &[&CompiledProgram],
-        schema_verb: &'static str,
-        registered_mode: &dyn Fn(&str) -> Option<ProcedureMode>,
     ) -> Result<()> {
         for command in commands {
             match command {
-                CompiledCommand::Cypher(query) => {
-                    let verb = cypher_command_verb(query, schema_verb, registered_mode);
-                    self.add_statement(query, verb);
-                }
+                CompiledCommand::Cypher(query) => self.add_statement(query),
                 CompiledCommand::DeriveCommand(derive) => {
                     // Evaluates the rule, then writes what it derives.
                     self.reads_anything = true;
-                    let mut fields = AuthzFields::default();
-                    fields.add_operation("read");
-                    fields.add_operation("write");
-                    add_derived(&mut fields, scopes, &derive.rule_name.to_string())?;
-                    self.writes.push(("write", fields));
+                    let mut fields = NamedInText::default();
+                    fields.found_mut().add_operation("read");
+                    fields.found_mut().add_operation("write");
+                    add_derived(
+                        self.judge,
+                        &mut fields,
+                        scopes,
+                        &derive.rule_name.to_string(),
+                    )?;
+                    if let Some(condition) = &derive.where_expr {
+                        self.judge.add_expr(&mut fields, condition, &[]);
+                    }
+                    self.others.push((AuthzVerb::Write, fields));
                 }
                 CompiledCommand::Assume(assume) => {
                     let mutations = Query::Single(Statement {
                         clauses: assume.mutations.clone(),
                     });
-                    let verb = cypher_command_verb(&mutations, schema_verb, registered_mode);
-                    self.add_statement(&mutations, verb);
+                    self.add_statement(&mutations);
                     self.add_strata(&assume.body_program.strata);
                     let mut inner = vec![&assume.body_program];
                     inner.extend_from_slice(scopes);
-                    self.add_commands(&assume.body_commands, &inner, schema_verb, registered_mode)?;
+                    self.add_commands(&assume.body_commands, &inner)?;
                 }
                 CompiledCommand::Calibrate(c) => {
-                    self.reads_anything = true;
-                    self.reads.add_pattern(&c.pattern);
+                    self.add_labelled_rows(&c.pattern, c.where_expr.as_ref(), &c.target_expr);
                 }
                 CompiledCommand::Validate(v) => {
-                    self.reads_anything = true;
-                    self.reads.add_pattern(&v.pattern);
+                    self.add_labelled_rows(&v.pattern, v.where_expr.as_ref(), &v.target_expr);
                 }
-                CompiledCommand::GoalQuery(_)
-                | CompiledCommand::Abduce(_)
-                | CompiledCommand::ExplainRule(_) => self.reads_anything = true,
+                CompiledCommand::GoalQuery(q) => {
+                    self.reads_anything = true;
+                    if let Some(condition) = &q.where_expr {
+                        self.judge.add_expr(&mut self.reads, condition, &[]);
+                    }
+                    if let Some(returned) = &q.return_clause {
+                        // As the `RETURN` of a statement.
+                        self.reads
+                            .merge(&self.judge.fields_of(&Query::Single(Statement {
+                                clauses: vec![uni_cypher::ast::Clause::Return(returned.clone())],
+                            })));
+                    }
+                }
+                CompiledCommand::Abduce(uni_cypher::locy_ast::AbduceQuery {
+                    where_expr, ..
+                })
+                | CompiledCommand::ExplainRule(uni_cypher::locy_ast::ExplainRule {
+                    where_expr,
+                    ..
+                }) => {
+                    self.reads_anything = true;
+                    if let Some(condition) = where_expr {
+                        self.judge.add_expr(&mut self.reads, condition, &[]);
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Adds a Cypher statement the program runs under `verb`: into the
-    /// `read` request when it reads, as a request of its own otherwise.
-    fn add_statement(&mut self, query: &Query, verb: &'static str) {
-        if verb == "read" {
-            self.reads_anything = true;
-            self.reads.add_query(query);
-        } else {
-            let mut fields = AuthzFields::default();
-            fields.add_query(query);
-            self.writes.push((verb, fields));
+    /// Adds a Cypher statement the program runs: into the `read` request for
+    /// what it reads, and a request of its own for each other verb it needs.
+    fn add_statement(&mut self, query: &Query) {
+        let fields = self.judge.fields_of(query);
+        for verb in self.judge.access(query).verbs() {
+            if verb == AuthzVerb::Read {
+                self.reads_anything = true;
+                self.reads.merge(&fields);
+            } else {
+                self.others.push((verb, fields.clone()));
+            }
         }
+    }
+
+    /// Adds the rows a `CALIBRATE` or `VALIDATE` matches.
+    fn add_labelled_rows(
+        &mut self,
+        pattern: &uni_cypher::ast::Pattern,
+        condition: Option<&Expr>,
+        target: &Expr,
+    ) {
+        self.reads_anything = true;
+        let conditions: Vec<&Expr> = condition.into_iter().collect();
+        self.judge
+            .add_match(&mut self.reads, pattern, &conditions, &[]);
+        self.judge
+            .add_expr(&mut self.reads, target, &variables_of(pattern));
     }
 }
 
@@ -220,7 +252,12 @@ impl Requests {
 ///
 /// [`UniError::AuthorizationDenied`] when a rule cannot be resolved: a request
 /// that named nothing would let a label-keyed policy allow the write.
-fn add_derived(fields: &mut AuthzFields, scopes: &[&CompiledProgram], name: &str) -> Result<()> {
+fn add_derived(
+    judge: &Judge,
+    named: &mut NamedInText,
+    scopes: &[&CompiledProgram],
+    name: &str,
+) -> Result<()> {
     let mut seen = HashSet::new();
     let mut pending = vec![name.to_owned()];
     while let Some(name) = pending.pop() {
@@ -234,12 +271,13 @@ fn add_derived(fields: &mut AuthzFields, scopes: &[&CompiledProgram], name: &str
                 reason: format!("cannot authorize DERIVE: rule '{name}' is not resolvable"),
             })?;
         for clause in &rule.clauses {
-            fields.add_pattern(&clause.match_pattern);
+            add_clause(judge, named, clause);
             for cond in &clause.where_conditions {
                 if let RuleCondition::IsReference(r) = cond {
                     pending.push(r.rule_name.to_string());
                 }
             }
+            let fields = named.found_mut();
             match &clause.output {
                 RuleOutput::Derive(DeriveClause::Patterns(patterns)) => {
                     for p in patterns {
@@ -261,30 +299,85 @@ fn add_derived(fields: &mut AuthzFields, scopes: &[&CompiledProgram], name: &str
     Ok(())
 }
 
-/// The verb Cypher's `tx.query` would authorize `query` under: `read` for a
-/// read-only statement, otherwise [`procedure_verb`] over the statement's
-/// [`classify_verb`] verb.
+/// Adds what one rule clause reads: its pattern, and what the subqueries in
+/// its conditions and outputs match.
 ///
-/// `classify_verb` reads every clause statement that writes as `write`. For a
-/// schema command (`CREATE INDEX …`) the caller passes `schema_verb`: a
-/// program passes `classify_verb` of its text, which for a schema command is
-/// that statement — the grammar takes one only as a whole program.
-fn cypher_command_verb(
-    query: &Query,
-    schema_verb: &'static str,
-    registered_mode: &dyn Fn(&str) -> Option<ProcedureMode>,
-) -> &'static str {
-    let is_write_procedure =
-        |name: &str| registered_mode(name).is_some_and(|m| !matches!(m, ProcedureMode::Read));
-    if uni_query::validate_read_only_with(query, &is_write_procedure).is_ok() {
-        return "read";
+/// A variable a positive `IS` reference binds takes the rows of a rule, which
+/// is judged for itself, so an unlabelled pattern for it reads no label of
+/// its own.
+fn add_clause(judge: &Judge, named: &mut NamedInText, clause: &CompiledClause) {
+    let mut bound: Vec<String> = Vec::new();
+    let mut conditions: Vec<&Expr> = Vec::new();
+    for condition in &clause.where_conditions {
+        match condition {
+            RuleCondition::IsReference(r) if !r.negated => {
+                bound.extend(r.subjects.iter().cloned());
+                bound.extend(r.target.clone());
+            }
+            RuleCondition::IsReference(_) => {}
+            RuleCondition::Expression(expr) => conditions.push(expr),
+            RuleCondition::Generator(g) => conditions.extend(&g.args),
+        }
     }
-    let classified = match query {
-        Query::Schema(_) => schema_verb,
-        _ => "write",
-    };
-    procedure_verb(
-        uni_query::strongest_procedure_mode(query, registered_mode),
-        classified,
-    )
+    judge.add_match(named, &clause.match_pattern, &conditions, &bound);
+
+    bound.extend(variables_of(&clause.match_pattern));
+    let mut outputs: Vec<&Expr> = Vec::new();
+    for along in &clause.along {
+        along_exprs(&along.expr, &mut outputs);
+    }
+    outputs.extend(clause.fold.iter().map(|f| &f.aggregate));
+    outputs.extend(clause.require.iter().chain(&clause.having));
+    outputs.extend(
+        clause
+            .best_by
+            .iter()
+            .flat_map(|b| &b.items)
+            .map(|i| &i.expr),
+    );
+    outputs.extend(
+        clause
+            .model_invocations
+            .iter()
+            .flat_map(|m| &m.feature_exprs),
+    );
+    if let RuleOutput::Yield(y) = &clause.output {
+        outputs.extend(y.items.iter().map(|i| &i.expr));
+    }
+    for expr in outputs {
+        judge.add_expr(named, expr, &bound);
+    }
+}
+
+/// Adds the Cypher expressions inside a Locy expression.
+fn along_exprs<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        LocyExpr::PrevRef(_) => {}
+        LocyExpr::Cypher(expr) => out.push(expr),
+        LocyExpr::BinaryOp { left, right, .. } => {
+            along_exprs(left, out);
+            along_exprs(right, out);
+        }
+        LocyExpr::UnaryOp(_, inner) => along_exprs(inner, out),
+    }
+}
+
+/// The variables a pattern binds.
+fn variables_of(pattern: &uni_cypher::ast::Pattern) -> Vec<String> {
+    use uni_cypher::ast::{PathPattern, PatternElement};
+    fn add(path: &PathPattern, out: &mut Vec<String>) {
+        out.extend(path.variable.clone());
+        for element in &path.elements {
+            match element {
+                PatternElement::Node(n) => out.extend(n.variable.clone()),
+                PatternElement::Relationship(r) => out.extend(r.variable.clone()),
+                PatternElement::Parenthesized { pattern, .. } => add(pattern, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for path in &pattern.paths {
+        add(path, &mut out);
+    }
+    out
 }

@@ -59,6 +59,7 @@ struct Take {
 fn take_signature() -> ProcedureSignature {
     let arg = |name: &str, ty: DataType| NamedArgType {
         name: name.into(),
+        names: uni_plugin::traits::procedure::ArgNames::Nothing,
         ty: ArgType::Primitive(ty),
         default: None,
         doc: String::new(),
@@ -70,6 +71,7 @@ fn take_signature() -> ProcedureSignature {
             Field::new("x", DataType::Float64, true),
             Field::new("out", DataType::Int64, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
         retry_contract: None,

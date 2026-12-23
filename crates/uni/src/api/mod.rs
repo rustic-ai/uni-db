@@ -555,6 +555,12 @@ impl UniInner {
             .cloned()
     }
 
+    /// What judges the statements of a caller running with `plugins`: the
+    /// policies of the instance registry, over the current catalog.
+    pub(crate) fn judge(&self, plugins: uni_query::PluginContext) -> uni_query::authz::Judge {
+        uni_query::authz::Judge::new(plugins, Some(self.schema.schema()))
+    }
+
     /// Build a [`uni_bulk::BulkBackend`] handle bundle from this inner's
     /// fields for the bulk-write driver (`bulk_writer`/`appender`).
     pub(crate) fn bulk_backend(self: &Arc<Self>) -> uni_bulk::BulkBackend {
@@ -594,6 +600,8 @@ impl UniInner {
             // Weak, like `rebuild_manager`: the backend must not keep the
             // database alive.
             events: Some(Arc::new(bulk_events::DbBulkEventSink::new(self))),
+            // Set by the transaction whose principal the load acts for.
+            authorize: None,
         }
     }
 

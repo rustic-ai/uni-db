@@ -60,6 +60,7 @@ fn signature(mode: ProcedureMode) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("n", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects: uni_plugin::SideEffects::ReadOnly,
         retry_contract: None,

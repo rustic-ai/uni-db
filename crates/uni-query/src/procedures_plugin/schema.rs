@@ -27,7 +27,7 @@ use uni_plugin::traits::procedure::{
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::arg;
+use crate::procedures_plugin::host_args::naming_arg;
 use crate::query::df_graph::common::exec_err;
 use crate::query::df_graph::procedure_call::build_typed_column;
 use crate::query::executor::procedure_host::QueryProcedureHost;
@@ -143,6 +143,7 @@ fn schema_labels_signature() -> &'static ProcedureSignature {
             Field::new("nodeCount", DataType::Int64, true),
             Field::new("indexCount", DataType::Int64, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Everything,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -218,6 +219,7 @@ fn schema_edge_types_signature() -> &'static ProcedureSignature {
             list_field("targetLabels"),
             Field::new("propertyCount", DataType::Int64, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -280,6 +282,7 @@ fn schema_indexes_signature() -> &'static ProcedureSignature {
             Field::new("label", DataType::Utf8, true),
             list_field("properties"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -351,6 +354,7 @@ fn schema_constraints_signature() -> &'static ProcedureSignature {
             Field::new("relationshipType", DataType::Utf8, true),
             Field::new("target", DataType::Utf8, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,
@@ -431,9 +435,10 @@ struct SchemaLabelInfoProc;
 fn schema_label_info_signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
-        args: vec![arg(
+        args: vec![naming_arg(
             "label",
             ArgType::Primitive(DataType::Utf8),
+            uni_plugin::traits::procedure::ArgNames::Labels,
             "Label name to introspect.",
         )],
         yields: vec![
@@ -443,6 +448,7 @@ fn schema_label_info_signature() -> &'static ProcedureSignature {
             Field::new("indexed", DataType::Boolean, true),
             Field::new("unique", DataType::Boolean, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

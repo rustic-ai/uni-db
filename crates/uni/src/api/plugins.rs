@@ -174,53 +174,13 @@ fn check_committed_triggers(
     Ok(())
 }
 
-/// The mode the procedure `name` is registered with in `registry`, or `None`
-/// when it is not registered there.
-///
-/// Resolved as dispatch resolves it (`ProcedureRegistry::resolve_user_procedure`):
-/// every namespace split ([`uni_plugin::QName::candidate_splits`]), then the
-/// name without its `uni.` prefix under each built-in plugin's namespace.
-/// The built-in plugins register first-dot names (`uni` + `nlp.extract`) or
-/// names reached only through that prefix (`custom` + `plugin.declareTrigger`,
-/// called as `uni.plugin.declareTrigger`), and a last-dot `QName::parse`
-/// finds none of them. The read-only gate and the authorization verbs used
-/// `parse`, so they classified every such procedure as unregistered, and a
-/// read-only query ran the write ones.
-pub(crate) fn registered_procedure_mode(
-    registry: &uni_plugin::PluginRegistry,
-    name: &str,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    uni_query::user_procedure_in(registry, name).map(|e| e.signature.mode)
-}
-
-/// The mode of `name` for a statement run with `plugins`: its session
-/// registry's, unless that is `Read` (or absent) and the instance registry
-/// holds a more privileged one ([`effective_procedure_mode`]); `None` when
-/// neither holds it.
-///
-/// Every gate that classifies a procedure (the read-only gate, the
-/// authorization verbs, the Locy refusals) reads modes through this.
-pub(crate) fn procedure_mode(
-    plugins: &uni_query::PluginContext,
-    name: &str,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    effective_procedure_mode(
-        plugins
-            .session
-            .as_deref()
-            .and_then(|r| registered_procedure_mode(r, name)),
-        plugins
-            .instance
-            .as_deref()
-            .and_then(|r| registered_procedure_mode(r, name)),
-    )
-}
-
 /// Whether `name` resolves, for a statement run with `plugins`, to a
-/// procedure whose mode is not `Read` ([`procedure_mode`]).
+/// procedure whose mode is not `Read` ([`uni_query::PluginContext::procedure_mode`]).
 pub(crate) fn procedure_is_write(plugins: &uni_query::PluginContext, name: &str) -> bool {
     use uni_plugin::traits::procedure::ProcedureMode;
-    procedure_mode(plugins, name).is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
+    plugins
+        .procedure_mode(name)
+        .is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
 }
 
 /// The side effects declared by the procedure `name` resolves to for a
@@ -235,40 +195,6 @@ pub(crate) fn procedure_side_effects(
         uni_query::user_procedure_in(r, name)
     })
     .map(|e| e.signature.side_effects)
-}
-
-/// The mode of a procedure registered in a session's registry (`session`)
-/// and/or the instance registry (`instance`), as one statement on that
-/// session sees it: the session's, unless that is `Read` and the instance
-/// registry holds a more privileged one; `None` when neither holds it.
-pub(crate) fn effective_procedure_mode(
-    session: Option<uni_plugin::traits::procedure::ProcedureMode>,
-    instance: Option<uni_plugin::traits::procedure::ProcedureMode>,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    use uni_plugin::traits::procedure::ProcedureMode;
-    match (session, instance) {
-        (Some(ProcedureMode::Read), Some(other)) => Some(other),
-        (Some(mode), _) => Some(mode),
-        (None, other) => other,
-    }
-}
-
-/// The mode of `name` for the statement running now: [`procedure_mode`] over
-/// the registries in scope (the task-locals its entry point installed), with
-/// `instance` as the fallback when none is installed.
-///
-/// The Locy gates (the session-level refusal of schema and administrative
-/// procedures, the authorization verbs) use it, so a procedure registered on
-/// the session is classified as `session.query` would classify it.
-pub(crate) fn scoped_procedure_mode(
-    instance: &Arc<uni_plugin::PluginRegistry>,
-    name: &str,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    let mut plugins = uni_query::PluginContext::current();
-    if plugins.instance.is_none() {
-        plugins.instance = Some(Arc::clone(instance));
-    }
-    procedure_mode(&plugins, name)
 }
 
 /// Register the framework-wide built-in plugins into a fresh

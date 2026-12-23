@@ -37,6 +37,7 @@ fn uuid_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         // Generating a UUID acts on nothing outside the database: it is
         // nondeterministic, not external I/O. `ExternalIo` would refuse it in
@@ -52,11 +53,13 @@ fn uuids_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("count"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Int64),
             default: None,
             doc: "Number of UUIDs to generate.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
         retry_contract: None,

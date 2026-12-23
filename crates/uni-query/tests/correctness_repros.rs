@@ -1000,6 +1000,7 @@ async fn repro_find08_projection_store_ptr_key_collision() {
             bytes: 0,
             created_at: std::time::SystemTime::now(),
             source_kind: ProjectionSourceKind::Native,
+            built_from: Default::default(),
         }
     }
 

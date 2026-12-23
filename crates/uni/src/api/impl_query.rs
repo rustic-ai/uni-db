@@ -887,6 +887,16 @@ impl crate::api::UniInner {
         Ok(ast)
     }
 
+    /// Refuses a time-travel statement that does anything but read, a
+    /// registered procedure judged by its declared mode included.
+    fn validate_time_travel(&self, ast: &uni_cypher::ast::Query, cypher: &str) -> Result<()> {
+        let plugins = uni_query::PluginContext::current_or(Some(self.plugin_registry.clone()));
+        uni_query::validate_read_only_with(ast, &|name| {
+            crate::api::plugins::procedure_is_write(&plugins, name)
+        })
+        .map_err(|msg| into_query_error(msg, cypher))
+    }
+
     /// Resolve a time-travel spec to an instance pinned at that snapshot.
     ///
     /// Every terminal that accepts `VERSION AS OF` / `TIMESTAMP AS OF` has to
@@ -1037,7 +1047,7 @@ impl crate::api::UniInner {
             // `profile` executes, so pinning is mandatory rather than cosmetic:
             // profiling the live version would report timings for rows the
             // caller did not ask about.
-            uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
+            self.validate_time_travel(&ast, cypher)?;
             return Box::pin(self.pinned_at(&spec).await?.profile_ast_internal(
                 ast,
                 cypher,
@@ -1138,7 +1148,7 @@ impl crate::api::UniInner {
         if let Some(spec) = tt_spec {
             // Streaming executes too, so the cursor must be built on the pinned
             // instance -- its storage is what the stream reads from.
-            uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
+            self.validate_time_travel(&ast, cypher)?;
             return Box::pin(self.pinned_at(&spec).await?.cursor_from_ast(
                 ast,
                 cypher,
@@ -1497,6 +1507,7 @@ impl crate::api::UniInner {
                     });
                 }
 
+                let procedures = uni_query::called_procedures(&ast).into();
                 let plan_start = Instant::now();
                 let (lp, folded) = {
                     let planner = env.planner();
@@ -1524,6 +1535,7 @@ impl crate::api::UniInner {
                             plan: Arc::clone(&lp),
                             query: cypher.to_string(),
                             parameters: parameters.into(),
+                            procedures,
                             schema_version,
                             hit_count: 0,
                         },
@@ -1845,7 +1857,7 @@ impl crate::api::UniInner {
         let (ast, tt_spec) = split_time_travel(ast);
 
         if let Some(spec) = tt_spec {
-            uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
+            self.validate_time_travel(&ast, cypher)?;
             // Resolve to snapshot and execute on pinned instance
             let snapshot_id = self.resolve_time_travel(&spec).await?;
             let pinned = self.at_snapshot(&snapshot_id).await?;
@@ -1901,7 +1913,7 @@ impl crate::api::UniInner {
         let (ast, tt_spec) = split_time_travel(ast);
 
         if let Some(spec) = tt_spec {
-            uni_query::validate_read_only(&ast).map_err(|msg| into_query_error(msg, cypher))?;
+            self.validate_time_travel(&ast, cypher)?;
             let snapshot_id = self.resolve_time_travel(&spec).await?;
             let pinned = self.at_snapshot(&snapshot_id).await?;
             return pinned

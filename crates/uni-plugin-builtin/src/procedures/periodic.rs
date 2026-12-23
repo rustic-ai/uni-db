@@ -118,24 +118,28 @@ impl PeriodicProc {
                 args: vec![
                     NamedArgType {
                         name: smol_str::SmolStr::new("qname"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "Fully-qualified job id (e.g. `uni.system.ttl_sweep`).".to_owned(),
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("kind"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "`\"periodic\"`, `\"cron\"`, or `\"manual\"`.".to_owned(),
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("schedule_arg"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "Interval seconds for `periodic`, cron expression for `cron`, ignored for `manual`.".to_owned(),
                     },
                 ],
                 yields: vec![Field::new("registered", DataType::Boolean, false)],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 retry_contract: None,
@@ -145,11 +149,13 @@ impl PeriodicProc {
             Self::Cancel => ProcedureSignature {
                 args: vec![NamedArgType {
                     name: smol_str::SmolStr::new("qname"),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty: ArgType::Primitive(DataType::Utf8),
                     default: None,
                     doc: "Fully-qualified job id to cancel.".to_owned(),
                 }],
                 yields: vec![Field::new("cancelled", DataType::Boolean, false)],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 retry_contract: None,
@@ -163,6 +169,7 @@ impl PeriodicProc {
                     Field::new("status", DataType::Utf8, false),
                     Field::new("consecutive_failures", DataType::Int64, false),
                 ],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
                 retry_contract: None,
@@ -172,11 +179,13 @@ impl PeriodicProc {
             Self::Submit => ProcedureSignature {
                 args: vec![NamedArgType {
                     name: smol_str::SmolStr::new("cypher"),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty: ArgType::Primitive(DataType::Utf8),
                     default: None,
                     doc: "Write-mode Cypher body to run once, as soon as possible.".to_owned(),
                 }],
                 yields: vec![Field::new("submitted", DataType::Boolean, false)],
+                reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 retry_contract: None,
@@ -187,12 +196,14 @@ impl PeriodicProc {
                 args: vec![
                     NamedArgType {
                         name: smol_str::SmolStr::new("query"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "Read-only driver Cypher query; its rows feed the batches.".to_owned(),
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("mutating_query"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "Write Cypher run once per batch, in its own transaction, with each \
@@ -202,6 +213,7 @@ impl PeriodicProc {
                     },
                     NamedArgType {
                         name: smol_str::SmolStr::new("options_json"),
+                        names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
                         doc: "JSON object: `batchSize` (positive integer, default 1000), `params` \
@@ -214,6 +226,7 @@ impl PeriodicProc {
                     Field::new("batches", DataType::Int64, false),
                     Field::new("total", DataType::Int64, false),
                 ],
+                reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 retry_contract: None,
@@ -225,6 +238,7 @@ impl PeriodicProc {
             Self::Commit => ProcedureSignature {
                 args: vec![],
                 yields: vec![Field::new("committed", DataType::Boolean, false)],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
                 retry_contract: None,

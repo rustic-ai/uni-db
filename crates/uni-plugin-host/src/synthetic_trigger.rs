@@ -536,6 +536,52 @@ impl TriggerBodySynthesizer for CypherTriggerSynthesizer {
             None => Ok(()),
         }
     }
+
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &std::sync::Arc<uni_plugin::PluginRegistry>,
+    ) -> Result<(), FnError> {
+        use crate::synthetic_procedure::{admit_body, judge_of, refused};
+        use uni_query::authz::{AuthzFields, AuthzVerb};
+
+        let judge = judge_of(ctx, registry);
+        let subscription = SyntheticTriggerPlugin::from_declaration(decl)
+            .map_err(|e| FnError::new(0xD13, e))?
+            .subscription;
+        // The action runs once per matching row with its id, so the filter
+        // is a read of what it subscribes to.
+        let mut fields = AuthzFields::default();
+        fields.add_operation("read");
+        match (&subscription.labels, &subscription.edge_types) {
+            (None, None) => {
+                fields.add_any_label();
+                fields.add_any_rel_type();
+            }
+            (labels, edge_types) => {
+                labels.iter().flatten().for_each(|l| fields.add_label(l));
+                edge_types
+                    .iter()
+                    .flatten()
+                    .for_each(|t| fields.add_rel_type(t));
+            }
+        }
+        judge
+            .request(
+                AuthzVerb::Read,
+                &format!("<trigger {}>", decl.qname),
+                &fields,
+            )
+            .map_err(|e| refused(decl, e))?;
+        // The action runs in `Write` mode (see `fire`).
+        admit_body(
+            decl,
+            uni_plugin::traits::procedure::ProcedureMode::Write,
+            &judge,
+            uni_query::authz::Judge::unattended_statement,
+        )
+    }
 }
 
 #[cfg(test)]

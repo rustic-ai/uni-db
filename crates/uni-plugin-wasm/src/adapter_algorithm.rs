@@ -23,7 +23,7 @@ use uni_plugin::QName;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, AlgorithmSignature};
 use uni_plugin_builtin::algorithms::bridge::{
-    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections,
+    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
 };
 use uni_plugin_builtin::algorithms::graph_compute::handle::Handle;
 use uni_plugin_builtin::algorithms::graph_compute::{
@@ -112,7 +112,7 @@ impl AlgorithmProvider for ComponentAlgorithm {
         let stream = futures::stream::once(async move {
             let bound = await_projections(projections)
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("wasm algorithm: {e}")))?;
+                .map_err(|e| projection_error("wasm algorithm", e))?;
             let graph = Arc::clone(&bound.primary);
 
             // An explicit grant is authoritative and may raise the ceiling;

@@ -608,6 +608,10 @@ impl Executor {
         };
 
         let writer: &uni_store::Writer = writer.as_ref();
+        if let CopyTarget::EdgeType(type_name) = &target {
+            self.authorize_imported_edges(writer, type_name, &rows)
+                .await?;
+        }
         // Inside a transaction the rows go to its private L0 like any other
         // write: visible to the transaction only, gone on rollback, bounded by
         // its memory limit, and made durable by its commit. Without one (a
@@ -661,6 +665,50 @@ impl Executor {
             writer.flush_to_l1(None).await?;
         }
         Ok(count)
+    }
+
+    /// Judges an import of edges by the labels of the vertices it joins, which
+    /// only the file names. The statement was judged for the edge type.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it,
+    /// or when the labels cannot be read.
+    async fn authorize_imported_edges(
+        &self,
+        writer: &uni_store::Writer,
+        type_name: &str,
+        rows: &[ImportRow],
+    ) -> Result<()> {
+        let judge = crate::query::executor::procedure_host::judge_for(
+            self.procedure_registry.as_ref(),
+            &self.storage,
+        );
+        if !judge.is_active() {
+            return Ok(());
+        }
+        let endpoints: std::collections::BTreeSet<Vid> = rows
+            .iter()
+            .filter_map(|row| row.endpoints)
+            .flat_map(|(src, dst)| [src, dst])
+            .collect();
+        let mut fields = crate::authz::AuthzFields::default();
+        fields.add_operation("write");
+        fields.add_rel_type(type_name);
+        for vid in endpoints {
+            let labels = writer
+                .endpoint_labels(vid, self.transaction_l0_override.as_ref())
+                .await?;
+            // Without a label, or not found: as an unlabelled pattern.
+            if labels.is_empty() {
+                fields.add_any_label();
+            }
+            for label in labels {
+                fields.add_label(&label);
+            }
+        }
+        judge.request(crate::authz::AuthzVerb::Write, "COPY FROM", &fields)?;
+        Ok(())
     }
 
     /// Decode a CSV file into import rows.

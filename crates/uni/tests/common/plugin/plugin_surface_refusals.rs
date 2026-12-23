@@ -223,6 +223,7 @@ fn write_proc() -> RegisterFn {
         let sig = ProcedureSignature {
             args: vec![],
             yields: vec![Field::new("ok", DataType::Boolean, false)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Write,
             side_effects: SideEffects::ReadOnly,
             retry_contract: None,

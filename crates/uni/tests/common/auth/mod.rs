@@ -1,6 +1,12 @@
 pub mod auth_session;
+pub mod authz_labels;
+pub mod authz_not_known;
 pub mod authz_once_per_statement;
+pub mod authz_plan_rewrites;
 pub mod authz_policy;
+pub mod authz_reroute;
+pub mod authz_session_policy;
+pub mod authz_verbs;
 pub mod locy_authz;
 pub mod periodic_principal;
 pub mod procedure_principal_scope;
