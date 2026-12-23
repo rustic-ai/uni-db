@@ -5,9 +5,10 @@ Changes since 6.0.0.
 7.0.0 changes what happens to inputs that were accepted and then ignored. Many used to be parsed and
 dropped: misspelled option keys, edge constraints, `NOT NULL` on edges or over existing
 rows, Locy clauses and plugin manifest fields. They now take effect or fail with an error that names
-them. Errors keep their type from where they are raised to the Rust or Python caller. The release also
-fixes several cases of lost data and wrong answers, two authorization and trust gaps, and a Cypher
-injection in the Python OGM. Read the next section before upgrading; most code that breaks, breaks there.
+them. Errors keep their type from where they are raised to the Rust or Python caller, and a read that
+fails is an error instead of an empty answer. The release also fixes many cases of lost data and wrong
+answers, two of which stored values that this release cannot repair, two authorization and trust gaps,
+inputs that could abort or hang the process, and a Cypher injection in the Python OGM. Read the next section before upgrading; most code that breaks, breaks there.
 
 ## Upgrading: what to check first
 
@@ -28,6 +29,9 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
+- **A transaction is held to every statement in it.** A prepared statement, Locy program or write cursor that fails after writing, or is dropped part way, makes the transaction rollback-only, and one run after the transaction ended is an error. Code that ignored such a failure and committed now gets `UniError::TransactionRollbackOnly`. The same holds for a bulk load whose insert failed part way (`UniError::BulkLoadFailed`).
+- **Storage failures surface.** Opens, snapshot listings, fork creation, promotes, commits and queries that used to go on with an empty answer when a read failed now return the error. Retry once the store answers.
+- **Very deep statements are refused.** The limits are 2,500 clauses and 4,096 chained operators; see [Cypher](#cypher).
 - **Rust 1.97 is the minimum** (it was 1.96).
 
 ## Breaking changes
@@ -80,7 +84,6 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Durations and dates out of range are errors.** A duration whose months or days exceed 32 bits, or a date shifted out of range, panicked or gave the wrong date.
 - **Statements deeper than 2,500 clauses or 4,096 chained operators are refused** with a syntax error (`UniError::Parse`). Pattern hops and MATCH paths count as clauses, a UNION branch as two; list items and `CREATE` do not count. Statements near these sizes used to overflow the stack (#374). Replace a long `OR` chain with `IN $list`, and split a long statement.
 - **`PROFILE` reports unmeasured values as `None`.** `actual_rows` and `time_ms` are optional, and `time_ms` is the operator's own time without its children's. Handle `None`; it used to read as 0.
-
 - **A string that looks like JSON is a string everywhere.** `UNWIND ['1', 2] AS x RETURN x` returned the integer 1 and `reverse('[1,2]')` the list `[2, 1]`; they return `'1'` and `']2,1['`. Text that starts with `{`, `[` or `"` is no longer read as a map, list or unquoted string by functions, comparisons, `ORDER BY` or `DISTINCT`. Pass a list or a map where you mean one. See [Strings stored as other types](#strings-stored-as-other-types).
 - **The schema procedures return lists.** `properties` of `uni.schema.indexes` and `uni.schema.constraints`, and `sourceLabels` / `targetLabels` of `uni.schema.edgeTypes`, are lists of strings; they were the lists' JSON text. Drop any JSON parsing of them. `row_json` of a declared procedure is still text.
 
@@ -178,7 +181,6 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`PromoteReport.vertices_skipped_no_uid` is removed**; it was always 0.
 - **Type stubs match the runtime.** A type checker may report `LocyConfig.classifier_aliases` (a method), `fetch_one()` (`Row | None`), `LocyResult.incomplete` (`dict | None`) and `apply_with` (not awaitable).
 - **`python -m uni_db recommend` names only published wheels**: `uni-db-cuda` on Linux x86_64 only.
-
 - **A number the engine cannot hold exactly is refused.** An `int` beyond 64 bits raises `OverflowError`; a `Decimal`, `Fraction` or other number with no exact 64-bit float raises `ValueError`. Both were rounded to a float. Pass `float(x)` or `str(x)`.
 - **A `datetime` outside 1677-09-21 to 2262-04-11 raises `OverflowError`**; it wrapped around, so the year 2300 was stored as 1715. A UTC offset with a fraction of a second raises `ValueError`; it was truncated, which moved the instant.
 
@@ -254,7 +256,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 ### Data loss and durability
 
 - `REMOVE` of a CRDT property removes it, as does setting it to `null`. On a vertex it did nothing, and on an edge it took effect only at a later flush. The property reads as `null`, a later write starts from empty, and no merge, replay, flush or compaction of older state brings the value back. A transaction that built a new value on the removed state fails with `SerializationConflict`.
-- A fork whose ID allocator file is lost no longer hands out ids it had used, which overwrote committed rows. As on the primary, allocation resumes above the ids in the fork's tables and its write-ahead log.
+- A fork whose ID allocator file is lost or cannot be read no longer hands out ids it had used, which overwrote committed rows. A lost file resumes above the ids in the fork's tables and its write-ahead log, as on the primary; an unreadable one is an error.
 - `SET` of a CRDT property on a flushed edge merges with the stored state. The value set replaced it at the next flush, so a counter `{a: 10}` followed by `{b: 20}` kept only `{b: 20}`. State already replaced is not recovered; an unmerged value still in the write-ahead log is merged when it is replayed.
 - An edge written or deleted outside a transaction is no longer lost when a flush runs at the same moment.
 - A bulk insert that fails before its rows are stored no longer holds their `UNIQUE` keys, so its retry is not refused as a duplicate.
@@ -266,10 +268,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - Committed rows that lack a required value no longer block every flush after recovery. They are kept, and later writes are held to the declaration.
 - A `NOT NULL` declared on primary after a fork was created no longer blocks the fork's flushes. The fork's writes are not held to it; promoting a row without the value is refused.
 - Compaction no longer drops a relationship type's stored edges from traversals when a storage lookup fails. A transient error made it replace the stored adjacency with the newest changes only. The edges stayed in the main edge table; stores already affected are not repaired by this release.
-- A fork's id allocator is no longer reset when its file cannot be read, which could hand out ids already in use.
 - Recovery no longer takes an unreadable table version for "not yet published", which could apply an interrupted bulk load twice.
 - Pending index rebuilds are no longer dropped when their queue cannot be read at open; the open fails instead.
-
 - A `localtime` in a declared `TIME` property no longer reads as `null`. The stored value was intact and is read again after upgrading, unless a statement copied the `null` over it.
 
 ### Strings stored as other types
@@ -311,15 +311,24 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 
 ### Wrong answers
 
+#### Constraints and writes
+
 - A batch insert compares its keys with rows of its own label only, and by value. An unflushed `:Company {email: 'x'}` refused a `:Person {email: 'x'}`, and two different vectors of one length were duplicates.
 - A key that `SET` or `REMOVE` took from an edge is free at once. The edge kept it until the next flush.
 - `REMOVE` of a property a `CHECK` names is accepted, as leaving it out is.
 - With two flushes pending, a relabeled vertex is seen with its new labels by endpoint checks, deletes and bulk loads.
-- Fork promote recognises a primary vertex by its `ext_id` before primary has flushed it.
-- Fork promote removes from a primary vertex every property the fork no longer has, also while primary's row is unflushed, and replaces a CRDT that was removed and written again on the fork instead of merging it with primary's.
-- Graph algorithms project a vertex under the labels it has now. A relabeled vertex could be projected under its old label, and one deleted before a flush was projected still.
 - Edges of a flush that failed or was cancelled (a statement timeout, a dropped future) stay readable. Later flushes hid them until the database was reopened.
 - `SET n:Label` is refused when the label declares a property with a type that cannot hold the vertex's value. It was accepted, and the next flush failed for every write in it.
+- `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
+- A transaction keeps seeing an edge that a later transaction updated.
+- Removing a label an edge type requires is refused for stored edges too.
+- Each row of a writing clause sees the writes of earlier rows, in `SET`, `MERGE`, `FOREACH` and writing `CALL` subqueries.
+- Every label of a multi-label vertex is auto-embedded, not only the first.
+- Values written outside Cypher are stored in their declared form, so their identity does not depend on the write path.
+- A flush replaces an updated vertex's inverted-index terms, and a `SET` keeps the vertex's `created_at`.
+- One trigger whose predicate does not compile no longer keeps the other triggers from firing, for a bulk load or during recovery. `recovery_trigger_skips()` lists it.
+
+#### Values and types
 
 - `DISTINCT`, grouping, `UNION` and `count(DISTINCT x)` treat two equal lists of 1 KB or more from `collect()` as one value. Each was a value of its own.
 - `DISTINCT` and grouping treat equal maps as one value when a number is an integer in one and a float in the other (`{a: 1}` and `{a: 1.0}`), as they do for lists. `PARTITION BY` does so for numbers, lists and maps; it made a partition of each.
@@ -329,17 +338,19 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A list of small integers is read as the list. `[2, 5]` came back as `5` and `[0, 1]` as `null` from the end node of a variable-length or untyped relationship, from a pattern comprehension, and from an undeclared property of a declared label at the end of a relationship. The stored value was right.
 - `MERGE` on a date, time, duration, byte or vector value taken from a variable or a parameter finds the node that holds it. It compared with `null`, so each run created another node.
 - `MERGE` on a property declared as any value works once the label has been flushed; it failed with "could not convert to literal".
-- `YIELD x AS y` in a procedure call inside a query returns the value under `y`; it returned `null`. A standalone `CALL` was right.
-- A `null` from `endNode()`, `startNode()` or an unwound list is no node in `EXISTS { }`, in a pattern predicate and in a pattern comprehension. The name was taken as unbound there, so the pattern matched any node.
 - `NaN` and the infinities survive a list comprehension; they became `null`.
 - A `time` or `datetime` with a zone that crosses `CALL { }` or `COLLECT { }` stays one; it became a map.
 - `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`.
 - A binary vector passed as a parameter stays one; it became a list.
 - `DERIVE` stores bytes, durations and binary vectors as such, not as their text.
-- `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
+- `CASE`, `coalesce` and `nullIf` keep each value's type; mixed branches were turned into text.
+- A stored value that does not decode is an error, not NULL, in Locy facts and model features, `id()`, `length()`, `similar_to`, procedure arguments and a vertex's undeclared properties.
+
+#### Matching and filtering
+
+- `YIELD x AS y` in a procedure call inside a query returns the value under `y`; it returned `null`. A standalone `CALL` was right.
+- A `null` from `endNode()`, `startNode()` or an unwound list is no node in `EXISTS { }`, in a pattern predicate and in a pattern comprehension. The name was taken as unbound there, so the pattern matched any node.
 - Quantified path patterns find stored edges on hops in the other direction.
-- A transaction keeps seeing an edge that a later transaction updated.
-- Removing a label an edge type requires is refused for stored edges too.
 - `COUNT {}` and `EXISTS {}` over a declared label no longer return 0 or false (#365).
 - `DISTINCT ... ORDER BY` keeps its order when the query spills to disk.
 - A `WHERE` on a later `MATCH` drops the rows it rejects when its variable comes from an earlier `OPTIONAL MATCH`. The row came back with the variable NULL. The same holds for `n:A OR n:B` and `type(r) = 'A' OR type(r) = 'B'`.
@@ -354,20 +365,18 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - `MATCH (n)-[:T*0..]->(m)` matches nodes of any label at length zero when `T` declares its endpoints, and `MATCH (n) OPTIONAL MATCH (n)-[:T]->()` keeps nodes that are not a declared source.
 - `WITH DISTINCT r` on an undirected `()-[r]-()` returns each relationship once.
 - `CALL { ... UNION ... }` returns its columns; the query failed or kept one row per input row. A variable the body binds but does not return no longer reaches the enclosing query.
-- `CALL proc() YIELD a AS b` after another clause returned NULL for `b`.
-- Each row of a writing clause sees the writes of earlier rows, in `SET`, `MERGE`, `FOREACH` and writing `CALL` subqueries.
-- `CASE`, `coalesce` and `nullIf` keep each value's type; mixed branches were turned into text.
+- A storage read that fails is an error, not an empty answer, in these places: the adjacency a traversal reads, exact L1 vector search, a property read by a row-evaluated expression, `validAt` or `ORDER BY`, and the merge-mode baseline of `promote_from_fork` (which turned off conflict detection and deletes).
+
+#### Forks, search, Locy and algorithms
+
+- Fork promote recognises a primary vertex by its `ext_id` before primary has flushed it.
+- Fork promote removes from a primary vertex every property the fork no longer has, also while primary's row is unflushed, and replaces a CRDT that was removed and written again on the fork instead of merging it with primary's.
 - Fork promote no longer duplicates vertices that were bulk-loaded, unflushed on primary or carry a map property. The first writable open after upgrading scans each label table once to register vertices bulk-loaded by earlier releases.
-- Every label of a multi-label vertex is auto-embedded, not only the first.
-- Values written outside Cypher are stored in their declared form, so their identity does not depend on the write path.
-- A flush replaces an updated vertex's inverted-index terms, and a `SET` keeps the vertex's `created_at`.
+- Graph algorithms project a vertex under the labels it has now. A relabeled vertex could be projected under its old label, and one deleted before a flush was projected still.
 - `uni.search` keeps `weights` when the sparse arm finds nothing, and `reranker` works on multi-vector and sparse queries.
 - A shared Locy classifier cache no longer serves values of a previously registered calibrator, and EXPLAIN reports the raw probability of a cached output.
 - `allPairsShortestPath` returns distances instead of NULL, and `harmonicCentrality` returns `0.0`, not `-0.0`.
-- A storage read that fails is an error, not an empty answer, in these places: the adjacency a traversal reads, exact L1 vector search, a property read by a row-evaluated expression, `validAt` or `ORDER BY`, and the merge-mode baseline of `promote_from_fork` (which turned off conflict detection and deletes).
-- A stored value that does not decode is an error, not NULL, in Locy facts and model features, `id()`, `length()`, `similar_to`, procedure arguments and a vertex's undeclared properties.
 - `EXPLAIN RULE` reports a failed entity lookup instead of explaining without the entities, and no longer attributes a fact to a clause whose yielded value it could not compute when another clause's value matches.
-- One trigger whose predicate does not compile no longer keeps every other trigger from firing for a bulk load. Loads recovered at open list the skipped trigger in `recovery_trigger_skips()`.
 
 ### Other fixes
 
@@ -384,7 +393,6 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A predicate of any shape over the rows entering a `CALL proc()` filters them before the call.
 - Zero-argument plugin procedures, functions and aggregates can be called.
 - `uni.periodic.list` and `elementId()` over a computed expression work, and `uni.system.statistics_refresh` refreshes statistics.
-- A trigger whose predicate cannot be compiled during recovery no longer stops the other triggers.
 - Rules inside an `ASSUME` body can invoke the program's models. `USE module` resolves registered modules.
 - Window functions work in `WITH`; `pow` accepts integers; the bitwise shift functions can be called.
 - DDL `DEFAULT` values apply to new rows on every write path.
