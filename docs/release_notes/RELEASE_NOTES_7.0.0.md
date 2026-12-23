@@ -84,6 +84,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Rerankers.** Reranker keys without `reranker`, an unknown `maxsim_metric`, and `reranker_k` outside `k..=max(k, 1000)` are refused. `reranker: 'maxsim'` requires `maxsim_query` and `reranker_property`, the name of a `LIST<VECTOR>` property.
 - **`uni.vector.query`, `uni.sparse.query` and `uni.fts.query` refuse unknown keys** and keys that belong to another path. `fts_k` must be greater than 0.
 - **`similar_to` options are checked everywhere it runs, Locy included.** Refused: unknown keys, `k`, `weights` without `method: 'weighted'` and the reverse, `fts_k` without a full-text source, and an options map that differs between rows.
+- **`~=` on a variable an earlier `OPTIONAL MATCH` bound is refused.** It returned a NULL row where the clause should drop it. Put the `~=` in the `OPTIONAL MATCH`'s own `WHERE`, or compare `vector_similarity(...)` with a threshold.
 - **`similar_to` fusion is named `'mean'`.** The multi-source default computes the same numbers as before. `method: 'rrf'` over several sources is refused; use `'mean'`, `'weighted'` or `CALL uni.search`.
 - **Vector index options are strict.** An unknown or miscased type such as `'HNSW'` built IVF_PQ and is now refused, as are unknown keys, a parameter of another index type, and numbers of the wrong type or out of range. Use the lowercase type names. The `embedding` option is checked the same way.
 - **Full-text options are typed.** A value of the wrong type, `ngram_min` / `ngram_max` without the `ngram` tokenizer, both spellings of one option, and unknown keys are refused.
@@ -202,6 +203,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`UniError::recover` and `recover_anyhow` read a typed error from an error's source chain.** They replace the message classifiers (`constraint_from_message`, `parameter_missing_from_message` and the others), which are removed.
 - **New variants break exhaustive matches**: `SchemaChange::AddUniqueConstraint`, `LocyError::Engine`, `NlpExtractError::InvalidOption`. `SimilarToError` option errors are now `SimilarToError::Option`.
 - **`OperatorStats::actual_rows` and `time_ms` are `Option`.**
+- **`LogicalPlan::Apply` has no `input_filter`**, and `GraphApplyExec::new` does not take one. Put a `Filter` on the input.
 - **`FnError` has a private field.** Build it with `FnError::new` or `FnError::retryable`, and attach the error it reports with `with_cause`.
 - **`SchedulerControl` and `HostCypherExecutor` methods take a `&CallerContext` first**, and `HostCypherExecutor` returns `UniError`. `JobHost::compact_storage` returns an error by default.
 - **`TriggerBodySynthesizer` requires `check`**, and `TriggerRouter::from_registry_with_queue` takes the custom-function registry.
@@ -256,6 +258,19 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - Removing a label an edge type requires is refused for stored edges too.
 - `COUNT {}` and `EXISTS {}` over a declared label no longer return 0 or false (#365).
 - `DISTINCT ... ORDER BY` keeps its order when the query spills to disk.
+- A `WHERE` on a later `MATCH` drops the rows it rejects when its variable comes from an earlier `OPTIONAL MATCH`. The row came back with the variable NULL. The same holds for `n:A OR n:B` and `type(r) = 'A' OR type(r) = 'B'`.
+- `type(r) = 'A' OR type(r) = 'B'` narrows the types the pattern names instead of replacing them, and is no longer lost after `WITH ... LIMIT`, an aggregation or a `CALL`.
+- A name reused after a `WITH` that dropped or renamed it means the new variable: in a `WHERE`, in `type(r)`, in a join with an `UNWIND` list, in the properties that are read, and in a predicate inside `CALL { }`. The old one was filtered, or the values were NULL.
+- `ORDER BY a.x` after `WITH b AS a, a.x AS y` sorts by the new `a`, not by `y`.
+- `OPTIONAL MATCH` keeps every entering row, duplicates included, when its pattern starts from a node it finds itself. It also keeps a row whose already bound relationship is NULL, one a label on a repeated node rejects (`OPTIONAL MATCH (n:A)-->(), (n:B)`), and the node it walks back to.
+- `OPTIONAL MATCH (n:A|B)` no longer adds a NULL row for each of the labels that has no node.
+- `MATCH (n)` on an `n` that is NULL drops the row.
+- A relationship matched again by two later clauses matches only itself; the second one matched every relationship. A clause may walk a relationship that an earlier clause walked anonymously.
+- An anonymous relationship to an already bound node is not matched twice: `(n)-->(n)--(m)` reused a self-loop.
+- `MATCH (n)-[:T*0..]->(m)` matches nodes of any label at length zero when `T` declares its endpoints, and `MATCH (n) OPTIONAL MATCH (n)-[:T]->()` keeps nodes that are not a declared source.
+- `WITH DISTINCT r` on an undirected `()-[r]-()` returns each relationship once.
+- `CALL { ... UNION ... }` returns its columns; the query failed or kept one row per input row. A variable the body binds but does not return no longer reaches the enclosing query.
+- `CALL proc() YIELD a AS b` after another clause returned NULL for `b`.
 - Each row of a writing clause sees the writes of earlier rows, in `SET`, `MERGE`, `FOREACH` and writing `CALL` subqueries.
 - `CASE`, `coalesce` and `nullIf` keep each value's type; mixed branches were turned into text.
 - Fork promote no longer duplicates vertices that were bulk-loaded, unflushed on primary or carry a map property. The first writable open after upgrading scans each label table once to register vertices bulk-loaded by earlier releases.
@@ -275,6 +290,10 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - `flush_stream_timeout` bounds the time without progress, so a slow flush that keeps committing is not abandoned (#355).
 - Session plugins are found by transactions, prepared statements, Locy and rule registration.
 - Plugin functions, `CASE`, list comprehensions and other expressions work in `CALL` arguments and in property values.
+- The `uni.temporal` functions work in `MERGE`, `FOREACH`, `WITH RECURSIVE` and a `YIELD`'s `WHERE`.
+- A comprehension, quantifier or `reduce` can be indexed, sliced and used as a `CASE` operand, and may read a variable the `WITH` before it does not project.
+- A Locy model call works inside `CASE`, `IN`, an index and other expressions, not only under operators, calls, lists and maps.
+- A predicate of any shape over the rows entering a `CALL proc()` filters them before the call.
 - Zero-argument plugin procedures, functions and aggregates can be called.
 - `uni.periodic.list` and `elementId()` over a computed expression work, and `uni.system.statistics_refresh` refreshes statistics.
 - A trigger whose predicate cannot be compiled during recovery no longer stops the other triggers.

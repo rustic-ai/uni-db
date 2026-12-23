@@ -440,7 +440,7 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test that outer predicates are pushed into Apply node's input_filter
+/// Test that outer predicates filter the rows entering a subquery
 /// to reduce subquery executions (using CALL {} syntax which creates Apply nodes).
 #[tokio::test]
 async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
@@ -527,7 +527,7 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Verify plan structure: The predicate should be pushed down
     // It can be pushed either to:
-    // 1. Apply.input_filter (for residual predicates), OR
+    // 1. A Filter on the subquery's input (for residual predicates), OR
     // 2. Scan.filter (more optimal - all the way to storage)
     fn find_scan_filter(plan: &LogicalPlan) -> Option<&Expr> {
         match plan {
@@ -639,7 +639,7 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    // Query with outer predicate that should be pushed to input_filter
+    // Query with outer predicate that filters the subquery's input
     // p.age > 30 should filter to Bob and Charlie before CALL subquery runs
     let sql = "MATCH (p:Person) WHERE p.age > 30 CALL { WITH p RETURN p.age * 2 AS doubled } RETURN p.name, doubled ORDER BY p.name";
     let query = uni_cypher::parse(sql)?;

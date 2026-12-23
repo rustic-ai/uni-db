@@ -134,6 +134,21 @@
   session's `batch_size` (`df_graph::fetch_pushdown`), or the full spilling
   sort stays.
 
+## Predicate placement — invariant
+- **Find the node that binds a variable only through `binding_site`** (or
+  `bound_by`, which moves nothing) in `planner/pushdown.rs`, and move a predicate
+  only through `QueryPlanner::place`. A conjunct leaves the `WHERE` only when
+  `place` returned `true`. Never look a scan up by name: a name can be bound
+  twice in a plan, and a `Project` ends every name it does not pass on. What a
+  plan exposes by name (`collect_plan_variables`, `collect_variable_kinds`, the
+  label and `UNWIND` value lookups) follows the same rule.
+- **A `WHERE` never reaches an optional node of another clause.** An optional scan
+  or step answers a filter nothing passes with a NULL row; only its own clause's
+  `WHERE` means that (`Reader`).
+- **An `OPTIONAL MATCH` decides per entering row.** Plan a step's input with
+  `plan_optional_input`, which tags the rows below the nodes the clause scans for
+  itself. `metamorphic::placement` is the oracle for all three.
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`

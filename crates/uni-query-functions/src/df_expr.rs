@@ -317,6 +317,15 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
                 return Ok(DfExpr::Column(Column::from_name(name)));
             }
 
+            // A property column of such a variable (`d.k`, as the expression
+            // compiler spells `d['k']` when the column exists), as in
+            // `translate_property_access`.
+            if let Some((entity, _)) = name.split_once('.')
+                && context.is_some_and(|ctx| ctx.is_graph_entity(entity))
+            {
+                return Ok(DfExpr::Column(Column::from_name(name)));
+            }
+
             // Priority 2: Correlated outer values (from Apply input rows)
             // These take precedence over parameters to prevent YIELD columns from
             // shadowing user query parameters. For example, if a procedure yields a
@@ -678,6 +687,18 @@ impl Default for TranslationContext {
 }
 
 impl TranslationContext {
+    /// Whether `var` is a node or relationship bound where the expression runs.
+    ///
+    /// Its properties are then its own columns, whatever a parameter of the
+    /// same dotted name holds: a subquery body receives the enclosing row's
+    /// columns (`d.k`) as parameters.
+    fn is_graph_entity(&self, var: &str) -> bool {
+        matches!(
+            self.variable_kinds.get(var),
+            Some(VariableKind::Node | VariableKind::Edge)
+        )
+    }
+
     /// Create a new empty translation context.
     pub fn new() -> Self {
         Self::default()
@@ -771,9 +792,7 @@ fn translate_property_access(
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
     if let Ok(var_name) = extract_variable_name(base) {
-        let is_graph_entity = context
-            .and_then(|ctx| ctx.variable_kinds.get(&var_name))
-            .is_some_and(|k| matches!(k, VariableKind::Node | VariableKind::Edge));
+        let is_graph_entity = context.is_some_and(|ctx| ctx.is_graph_entity(&var_name));
 
         if !is_graph_entity
             && let Some(expr) =
@@ -786,7 +805,11 @@ fn translate_property_access(
 
         // Check if this property is available as a correlated parameter
         // (e.g., in CALL subqueries where outer columns are injected as params).
+        // An entity bound here reads its own columns: `CALL { WITH c MATCH (d:R)
+        // WHERE d.v = 1 … }` next to an outer `d` filtered by the outer one's
+        // `v`.
         if let Some(ctx) = context
+            && !is_graph_entity
             && let Some(value) = ctx.parameters.get(&col_name)
         {
             // Handle batched correlation parameters: Value::List converts to IN list

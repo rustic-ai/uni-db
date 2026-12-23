@@ -2256,6 +2256,29 @@ pub fn infer_logical_plan_schema(
             ..
         } => infer_procedure_call_schema(procedure_name, yield_items, schema_info, procedures),
 
+        // Both arms return the same names. Without this a `CALL { … UNION … }`
+        // exported no column, and read as a unit subquery it kept one row.
+        LogicalPlan::Union { left, right, .. } => {
+            let left = infer_logical_plan_schema(left, schema_info, procedures);
+            let right = infer_logical_plan_schema(right, schema_info, procedures);
+            let fields: Vec<Field> = left
+                .fields()
+                .iter()
+                .map(|l| {
+                    let dt = match right.field_with_name(l.name()).map(Field::data_type) {
+                        Ok(r) if r == l.data_type() || *r == DataType::Null => {
+                            l.data_type().clone()
+                        }
+                        Ok(r) if *l.data_type() == DataType::Null => r.clone(),
+                        // Neither arm's type holds the other's values.
+                        _ => DataType::LargeBinary,
+                    };
+                    Field::new(l.name(), dt, true)
+                })
+                .collect();
+            Arc::new(Schema::new(fields))
+        }
+
         _ => {
             // Fallback: empty schema
             Arc::new(Schema::empty())

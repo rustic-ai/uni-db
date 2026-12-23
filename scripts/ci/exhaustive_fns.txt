@@ -5,6 +5,7 @@
 # Format: <path> <fn name> -- <why it must be exhaustive>
 crates/uni-query/src/query/planner.rs children -- the child map every LogicalPlan walker recurses through
 crates/uni-query/src/query/planner.rs children_mut -- the mutable child map behind map_children
+crates/uni-query/src/query/planner/pushdown.rs role -- which nodes bind a variable and which a filter may cross
 crates/uni-query-functions/src/rewrite/calls.rs in_clause -- reaches the function calls of every clause
 crates/uni-query/src/query/df_graph/apply.rs is_procedure_call -- decides the CALL {} read cache and parameter routing
 crates/uni-cypher/src/visit.rs walk_clause -- the AST walk behind read-only, authorization and write checks

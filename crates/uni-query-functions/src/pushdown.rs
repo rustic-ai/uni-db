@@ -966,6 +966,19 @@ impl PredicateAnalyzer {
         }
     }
 
+    /// The form of `conjunct` a scan of `variable` can filter by, if any.
+    ///
+    /// An `OR` of equalities on one property becomes an `IN`. `None` leaves the
+    /// conjunct to a filter above the scan.
+    pub fn pushable(&self, conjunct: &Expr, variable: &str) -> Option<Expr> {
+        try_or_to_in(conjunct, variable)
+            .filter(|in_expr| self.is_pushable(in_expr, variable))
+            .or_else(|| {
+                self.is_pushable(conjunct, variable)
+                    .then(|| conjunct.clone())
+            })
+    }
+
     /// Split AND-connected predicates
     fn split_conjuncts(
         &self,
@@ -974,11 +987,8 @@ impl PredicateAnalyzer {
         pushable: &mut Vec<Expr>,
         residual: &mut Vec<Expr>,
     ) {
-        // Try OR-to-IN conversion first
-        if let Some(in_expr) = try_or_to_in(expr, variable)
-            && self.is_pushable(&in_expr, variable)
-        {
-            pushable.push(in_expr);
+        if let Some(predicate) = self.pushable(expr, variable) {
+            pushable.push(predicate);
             return;
         }
 
@@ -991,13 +1001,7 @@ impl PredicateAnalyzer {
                 self.split_conjuncts(left, variable, pushable, residual);
                 self.split_conjuncts(right, variable, pushable, residual);
             }
-            _ => {
-                if self.is_pushable(expr, variable) {
-                    pushable.push(expr.clone());
-                } else {
-                    residual.push(expr.clone());
-                }
-            }
+            _ => residual.push(expr.clone()),
         }
     }
 

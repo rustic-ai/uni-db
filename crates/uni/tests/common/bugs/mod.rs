@@ -256,7 +256,9 @@ pub mod issue_310_fts_score_constant_before_index;
 pub mod locy_similarity_cross_join_scale;
 // #330: a pattern predicate on one side of a join ran once per joined pair.
 pub mod exists_join;
+pub mod expression_walks_reach_everything;
 pub mod pattern_predicate_join_side;
+pub mod predicate_placement;
 // K1 catalog half: a DDL that fails leaves no trace in the catalog.
 pub mod issue_366_catalog_draft;
 // #366: a commit rejected before its WAL segment was written resurrects on recovery.

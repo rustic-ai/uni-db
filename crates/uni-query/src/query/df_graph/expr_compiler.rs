@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
 use uni_common::core::schema::{DistanceMetric, IndexDefinition, Schema as UniSchema};
-use uni_cypher::ast::{BinaryOp, Clause, CypherLiteral, Expr, MapProjectionItem, Query, UnaryOp};
+use uni_cypher::ast::{BinaryOp, Clause, CypherLiteral, Expr, Query, UnaryOp};
 use uni_store::storage::manager::StorageManager;
 
 /// Check if a data type represents CypherValue (LargeBinary) or BTIC (FixedSizeBinary(24)).
@@ -702,6 +702,20 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 self.compile_array_index(array, index, input_schema)
             }
 
+            // As the standard translation, through this compiler's own arguments.
+            Expr::ArraySlice { array, start, end } if Self::contains_custom_expr(expr) => {
+                let bound = |b: &Option<Box<Expr>>, open: i64| match b {
+                    Some(b) => (**b).clone(),
+                    None => Expr::Literal(CypherLiteral::Integer(open)),
+                };
+                self.compile_function_with_custom_args(
+                    "_cypher_list_slice",
+                    &[(**array).clone(), bound(start, 0), bound(end, i64::MAX)],
+                    false,
+                    input_schema,
+                )
+            }
+
             // Pattern comprehension: [(a)-[:REL]->(b) WHERE pred | expr]
             Expr::PatternComprehension {
                 path_variable,
@@ -1057,6 +1071,10 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 ));
             }
         }
+        if Self::contains_custom_expr(base) {
+            let key = Expr::Literal(CypherLiteral::String(prop.to_string()));
+            return self.compile_array_index(base, &key, input_schema);
+        }
         self.compile_standard(
             &Expr::Property(Box::new(base.clone()), prop.to_string()),
             input_schema,
@@ -1193,8 +1211,12 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         }
         // Indexing into a raw-`Bytes` list literal (e.g. `[b.data][0]`): route through
         // the recursive custom-args path (UDF `index`) so the inner `make_array` child
-        // is marked and the extracted element decodes as raw `Bytes`.
-        if raw_bytes_marker::is_markable_list(array, input_schema) {
+        // is marked and the extracted element decodes as raw `Bytes`. An operand only
+        // this compiler handles (`[x IN xs | x + 1][0]`) goes the same way.
+        if raw_bytes_marker::is_markable_list(array, input_schema)
+            || Self::contains_custom_expr(array)
+            || Self::contains_custom_expr(index)
+        {
             return self.compile_function_with_custom_args(
                 "index",
                 &[array.clone(), index.clone()],
@@ -1496,43 +1518,24 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
     /// Check if an expression tree contains nodes that require custom compilation.
     pub fn contains_custom_expr(expr: &Expr) -> bool {
-        match expr {
-            Expr::ListComprehension { .. } => true,
-            Expr::Quantifier { .. } => true,
-            Expr::Reduce { .. } => true,
-            Expr::PatternComprehension { .. } => true,
-            Expr::BinaryOp { left, right, .. } => {
-                Self::contains_custom_expr(left) || Self::contains_custom_expr(right)
-            }
-            Expr::UnaryOp { expr, .. } => Self::contains_custom_expr(expr),
-            Expr::FunctionCall { name, args, .. } => {
-                name.eq_ignore_ascii_case("similar_to")
-                    || args.iter().any(Self::contains_custom_expr)
-            }
-            Expr::Case {
-                when_then,
-                else_expr,
-                ..
-            } => {
-                when_then
-                    .iter()
-                    .any(|(w, t)| Self::contains_custom_expr(w) || Self::contains_custom_expr(t))
-                    || else_expr.as_deref().is_some_and(Self::contains_custom_expr)
-            }
-            Expr::List(items) => items.iter().any(Self::contains_custom_expr),
-            Expr::Map(entries) => entries.iter().any(|(_, v)| Self::contains_custom_expr(v)),
-            Expr::IsNull(e) | Expr::IsNotNull(e) => Self::contains_custom_expr(e),
-            Expr::In { expr: l, list: r } => {
-                Self::contains_custom_expr(l) || Self::contains_custom_expr(r)
-            }
-            Expr::Exists { .. } => true,
-            // Same reason as EXISTS: a per-row subquery has no DataFusion
-            // translation and must be compiled as a custom physical expression.
-            Expr::CountSubquery(_) | Expr::CollectSubquery(_) => true,
-            Expr::LabelCheck { expr, .. } => Self::contains_custom_expr(expr),
-            Expr::ValidAt { .. } => true,
+        let custom = match expr {
+            Expr::ListComprehension { .. }
+            | Expr::Quantifier { .. }
+            | Expr::Reduce { .. }
+            | Expr::PatternComprehension { .. }
+            | Expr::ValidAt { .. } => true,
+            // A per-row subquery has no DataFusion translation and must be
+            // compiled as a custom physical expression.
+            Expr::Exists { .. } | Expr::CountSubquery(_) | Expr::CollectSubquery(_) => true,
+            Expr::FunctionCall { name, .. } => name.eq_ignore_ascii_case("similar_to"),
             _ => false,
+        };
+        if custom {
+            return true;
         }
+        let mut found = false;
+        expr.for_each_child(&mut |child| found = found || Self::contains_custom_expr(child));
+        found
     }
 
     /// Check if an expression statically produces a list value.
@@ -2447,15 +2450,21 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         else_expr: &Option<Box<Expr>>,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let operand_phy = operand
-            .as_deref()
-            .map(|e| self.compile(e, input_schema))
-            .transpose()?;
+        // `CASE x WHEN v` selects by `x = v`, Cypher's equality. Handed to Arrow
+        // as an operand, a Cypher value could not be compared with a native one.
+        let condition = |w: &Expr| match operand {
+            Some(operand) => Expr::BinaryOp {
+                left: operand.clone(),
+                op: BinaryOp::Eq,
+                right: Box::new(w.clone()),
+            },
+            None => w.clone(),
+        };
 
         let mut when_then_phy: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = when_then
             .iter()
             .map(|(w, t)| {
-                let w_phy = self.compile(w, input_schema)?;
+                let w_phy = self.compile(&condition(w), input_schema)?;
                 let t_phy = self.compile(t, input_schema)?;
                 Ok((w_phy, t_phy))
             })
@@ -2556,7 +2565,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         }
 
         let case_expr = datafusion::physical_expr::expressions::CaseExpr::try_new(
-            operand_phy,
+            None,
             when_then_phy,
             else_phy,
         )
@@ -3993,171 +4002,14 @@ impl Hash for PatternComprehensionSubqueryExpr {
 
 /// Variables an expression reads, or `None` if that cannot be determined.
 ///
-/// `None` is not "no variables" — it means the expression contains a form this
-/// walker does not model, and the caller must assume the worst. Every variant
-/// that introduces a binding of its own (`Reduce`, `ListComprehension`, a
-/// nested `PatternComprehension`, a quantifier) or hides a whole subquery
-/// (`Exists`, `CountSubquery`, `CollectSubquery`) is deliberately in that
-/// bucket: modelling their scoping correctly is not needed for the one
-/// question asked here, and getting it subtly wrong would under-report a
-/// reference to the outer row.
-///
-/// That asymmetry is the point. Over-reporting costs a per-row evaluation that
-/// was already being paid; under-reporting would let a correlated comprehension
-/// be answered once and broadcast, which is a wrong answer with no error.
+/// `None` is not "no variables": the expression holds a subquery, a pattern
+/// comprehension or a window, whose reads [`Expr::free_variables`] does not
+/// list, and the caller must assume the worst. Over-reporting costs a per-row
+/// evaluation; under-reporting would let a correlated comprehension be answered
+/// once and broadcast, a wrong answer with no error.
 pub(crate) fn free_variables(expr: &Expr) -> Option<HashSet<String>> {
-    fn union(into: &mut HashSet<String>, expr: &Expr) -> Option<()> {
-        into.extend(free_variables(expr)?);
-        Some(())
-    }
-
-    let mut out = HashSet::new();
-    match expr {
-        Expr::Literal(_) | Expr::Parameter(_) | Expr::Wildcard => {}
-        Expr::Variable(v) => {
-            out.insert(v.clone());
-        }
-        // The base is what names a variable; the key is a literal field name.
-        Expr::Property(base, _) => union(&mut out, base)?,
-        Expr::List(items) => {
-            for item in items {
-                union(&mut out, item)?;
-            }
-        }
-        Expr::Map(pairs) => {
-            for (_, v) in pairs {
-                union(&mut out, v)?;
-            }
-        }
-        Expr::FunctionCall {
-            args, window_spec, ..
-        } => {
-            // A window spec carries partition/order expressions of its own;
-            // not modelled, so decline rather than miss them.
-            if window_spec.is_some() {
-                return None;
-            }
-            for arg in args {
-                union(&mut out, arg)?;
-            }
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            union(&mut out, left)?;
-            union(&mut out, right)?;
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::IsUnique(expr)
-        | Expr::LabelCheck { expr, .. } => {
-            union(&mut out, expr)?;
-        }
-        Expr::ValidAt {
-            entity, timestamp, ..
-        } => {
-            union(&mut out, entity)?;
-            union(&mut out, timestamp)?;
-        }
-        Expr::MapProjection { base, items } => {
-            union(&mut out, base)?;
-            for item in items {
-                match item {
-                    MapProjectionItem::LiteralEntry(_, e) => union(&mut out, e)?,
-                    MapProjectionItem::Variable(v) => {
-                        out.insert(v.clone());
-                    }
-                    // A key name, not a reference.
-                    MapProjectionItem::Property(_) | MapProjectionItem::AllProperties => {}
-                }
-            }
-        }
-        // The binding forms. Each names a variable of its own, so what its body
-        // reads is free only after that name is removed — counting the bound
-        // name as a reference to the outer row is what made these decline
-        // before, which is a false negative rather than an unsafe answer.
-        Expr::Quantifier {
-            variable,
-            list,
-            predicate,
-            ..
-        } => {
-            union(&mut out, list)?;
-            let mut inner = free_variables(predicate)?;
-            inner.remove(variable);
-            out.extend(inner);
-        }
-        Expr::Reduce {
-            accumulator,
-            init,
-            variable,
-            list,
-            expr,
-        } => {
-            union(&mut out, init)?;
-            union(&mut out, list)?;
-            let mut inner = free_variables(expr)?;
-            inner.remove(accumulator);
-            inner.remove(variable);
-            out.extend(inner);
-        }
-        Expr::ListComprehension {
-            variable,
-            list,
-            where_clause,
-            map_expr,
-        } => {
-            union(&mut out, list)?;
-            let mut inner = free_variables(map_expr)?;
-            if let Some(w) = where_clause {
-                inner.extend(free_variables(w)?);
-            }
-            inner.remove(variable);
-            out.extend(inner);
-        }
-        Expr::Case {
-            expr,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(e) = expr {
-                union(&mut out, e)?;
-            }
-            for (when, then) in when_then {
-                union(&mut out, when)?;
-                union(&mut out, then)?;
-            }
-            if let Some(e) = else_expr {
-                union(&mut out, e)?;
-            }
-        }
-        Expr::In { expr, list } => {
-            union(&mut out, expr)?;
-            union(&mut out, list)?;
-        }
-        Expr::ArrayIndex { array, index } => {
-            union(&mut out, array)?;
-            union(&mut out, index)?;
-        }
-        Expr::ArraySlice { array, start, end } => {
-            union(&mut out, array)?;
-            if let Some(e) = start {
-                union(&mut out, e)?;
-            }
-            if let Some(e) = end {
-                union(&mut out, e)?;
-            }
-        }
-        // Still declined, and deliberately.
-        //
-        // `Exists`, `CountSubquery` and `CollectSubquery` hide a whole `Query`,
-        // which needs a clause walker rather than an expression one. A nested
-        // `PatternComprehension` binds pattern variables that may equally be
-        // fresh names or references to the outer row, and nothing here can tell
-        // those apart — so it would have to treat them all as free, which is
-        // the same answer as declining but harder to read.
-        _ => return None,
-    }
-    Some(out)
+    let free = expr.free_variables();
+    free.complete.then(|| free.names.into_iter().collect())
 }
 
 /// The values of the single column a `COLLECT { … }` body returns.

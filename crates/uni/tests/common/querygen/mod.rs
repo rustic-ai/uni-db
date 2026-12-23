@@ -21,6 +21,7 @@
 //! property test [`render_roundtrips_generated_queries`] to hold.
 
 pub mod context;
+pub mod pipeline;
 pub mod render;
 pub mod transform;
 

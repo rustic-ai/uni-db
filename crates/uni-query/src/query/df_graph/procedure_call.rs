@@ -1224,7 +1224,12 @@ async fn finalize_procedure_stream(
     widen_unsigned_yields(projected, schema).map(Some)
 }
 
-/// Projects one procedure-output batch onto the requested `YIELD` columns.
+/// Projects one procedure-output batch onto the requested `YIELD` columns,
+/// each under the name the `YIELD` gives it.
+///
+/// A caller that reads columns by name finds an aliased one only under its
+/// alias: `CALL uni.schema.labels() YIELD label AS l` after another clause read
+/// NULL for every `l` while the column was still called `label`.
 ///
 /// Deterministic per-batch (the provider's output schema is constant), so it is
 /// reused by both the buffered [`finalize_procedure_stream`] and the streaming
@@ -1240,24 +1245,29 @@ fn project_procedure_batch(
     // Identity passthrough: the yields already name the batch's columns in order.
     if yield_items.is_empty()
         || (yield_items.len() == batch.num_columns()
-            && yield_items
-                .iter()
-                .zip(batch.schema().fields().iter())
-                .all(|((name, _alias), field)| name == field.name()))
+            && yield_items.iter().zip(batch.schema().fields().iter()).all(
+                |((name, alias), field)| {
+                    name == field.name() && alias.as_ref().is_none_or(|a| a == name)
+                },
+            ))
     {
         return Ok(batch);
     }
 
     let mut projected_cols: Vec<ArrayRef> = Vec::with_capacity(yield_items.len());
     let mut projected_fields: Vec<Field> = Vec::with_capacity(yield_items.len());
-    for (name, _alias) in yield_items {
+    for (name, alias) in yield_items {
         let idx = batch.schema().index_of(name).map_err(|_| {
             datafusion::error::DataFusionError::Execution(format!(
                 "Procedure '{procedure_name}': YIELD column `{name}` not in plugin output schema"
             ))
         })?;
         projected_cols.push(batch.column(idx).clone());
-        projected_fields.push(batch.schema().field(idx).clone());
+        let field = batch.schema().field(idx).clone();
+        projected_fields.push(match alias {
+            Some(alias) => field.with_name(alias),
+            None => field,
+        });
     }
     let projected_schema = Arc::new(Schema::new(projected_fields));
     RecordBatch::try_new(projected_schema, projected_cols).map_err(arrow_err)

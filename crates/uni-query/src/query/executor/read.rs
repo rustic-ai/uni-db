@@ -3332,23 +3332,12 @@ impl Executor {
                     self.execute_unwind(input_rows, &expr, &variable, prop_manager, params, ctx)
                         .await
                 }
-                LogicalPlan::Apply {
-                    input,
-                    subquery,
-                    input_filter,
-                } => {
+                LogicalPlan::Apply { input, subquery } => {
                     let input_rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
-                    self.execute_apply(
-                        input_rows,
-                        &subquery,
-                        input_filter.as_ref(),
-                        prop_manager,
-                        params,
-                        ctx,
-                    )
-                    .await
+                    self.execute_apply(input_rows, &subquery, prop_manager, params, ctx)
+                        .await
                 }
                 LogicalPlan::SubqueryCall {
                     input, subquery, ..
@@ -3357,8 +3346,7 @@ impl Executor {
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
                     // Execute subquery for each input row (correlated)
-                    // No input_filter for CALL { }
-                    self.execute_apply(input_rows, &subquery, None, prop_manager, params, ctx)
+                    self.execute_apply(input_rows, &subquery, prop_manager, params, ctx)
                         .await
                 }
                 // Created only inside physical planning (the decorrelation
@@ -4708,34 +4696,18 @@ impl Executor {
         &self,
         input_rows: Vec<HashMap<String, Value>>,
         subquery: &LogicalPlan,
-        input_filter: Option<&Expr>,
         prop_manager: &PropertyManager,
         params: &HashMap<String, Value>,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
-        let mut filtered_rows = input_rows;
-
-        if let Some(filter) = input_filter {
-            let mut filtered = Vec::new();
-            for row in filtered_rows {
-                let res = self
-                    .evaluate_expr(filter, &row, prop_manager, params, ctx)
-                    .await?;
-                if res.as_bool().unwrap_or(false) {
-                    filtered.push(row);
-                }
-            }
-            filtered_rows = filtered;
-        }
-
         // No input rows, no output rows: the subquery runs once per input row.
         // A standalone CALL is planned as the procedure itself, not an Apply.
-        if filtered_rows.is_empty() {
+        if input_rows.is_empty() {
             return Ok(Vec::new());
         }
 
         let mut results = Vec::new();
-        for row in filtered_rows {
+        for row in input_rows {
             let mut sub_params = params.clone();
             sub_params.extend(row.clone());
 

@@ -376,6 +376,23 @@ fn aggregate_ignores_multiplicity(expr: &Expr) -> bool {
     }
 }
 
+/// The identity column of a relationship, never a property of a node.
+///
+/// Property requirements are kept per name, so a node that shares its name with
+/// a relationship elsewhere in the statement finds that one's `_eid` among its
+/// own. Read as a property it became a NULL `n._eid` column, which relationship
+/// uniqueness and `OPTIONAL MATCH` take for an edge id.
+///
+/// A step's target list leaves out [`NODE_IDENTITY`] too: the step emits that
+/// column itself, and a second, NULL one of the same name nulled the node when
+/// an `OPTIONAL MATCH` walked back to it.
+const EDGE_IDENTITY: &str = "_eid";
+
+/// The identity column of a node, never a property of a relationship; see
+/// [`EDGE_IDENTITY`]. A NULL `r._vid` told an `OPTIONAL MATCH` that it had not
+/// matched.
+const NODE_IDENTITY: &str = "_vid";
+
 /// Whether a traversal must publish [`COL_FWD`] so the edge struct can carry
 /// stored orientation.
 ///
@@ -921,25 +938,17 @@ impl HybridPhysicalPlanner {
             // `collect_variable_kinds`: after `WITH r AS a`, `a`'s label is
             // `r`'s, not that of the node a scan bound to `a` below. Left in
             // place, `type(a)` resolved to the old node's label and compared
-            // false for every row.
+            // false for every row. A name it drops has no label above: after
+            // `MATCH ()-[r:A]->() WITH 1 AS one MATCH ()-[r]->()`, `type(r)`
+            // was `A` for every relationship.
             LogicalPlan::Project { input, projections } => {
-                self.collect_variable_labels(input, labels);
-                let below = labels.clone();
+                let mut below = HashMap::new();
+                self.collect_variable_labels(input, &mut below);
                 for (expr, alias) in projections {
-                    let Some(alias) = alias else { continue };
-                    match expr {
-                        Expr::Variable(src) if src == alias => {}
-                        Expr::Variable(src) => match below.get(src) {
-                            Some(label) => {
-                                labels.insert(alias.clone(), label.clone());
-                            }
-                            None => {
-                                labels.remove(alias);
-                            }
-                        },
-                        _ => {
-                            labels.remove(alias);
-                        }
+                    if let Expr::Variable(src) = expr
+                        && let Some(label) = below.get(src)
+                    {
+                        labels.insert(alias.as_ref().unwrap_or(src).clone(), label.clone());
                     }
                 }
             }
@@ -1455,6 +1464,7 @@ impl HybridPhysicalPlanner {
                         *max_hops,
                         path_variable.as_deref(),
                         *optional,
+                        optional_pattern_vars,
                         all_properties,
                         edge_filter_expr.as_ref(),
                         path_mode,
@@ -1784,8 +1794,7 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Apply {
                 input,
                 subquery,
-                input_filter,
-            } => self.plan_apply(input, subquery, input_filter.as_ref(), all_properties),
+            } => self.plan_apply(input, subquery, all_properties),
 
             LogicalPlan::Unwind {
                 input,
@@ -1866,7 +1875,7 @@ impl HybridPhysicalPlanner {
 
             LogicalPlan::SubqueryCall {
                 input, subquery, ..
-            } => self.plan_apply(input, subquery, None, all_properties),
+            } => self.plan_apply(input, subquery, all_properties),
 
             LogicalPlan::SubqueryJoin { input, spec } => {
                 self.plan_subquery_join(input, spec, all_properties)
@@ -2877,7 +2886,7 @@ impl HybridPhysicalPlanner {
             return Ok(plan);
         }
         match &spec.fallback {
-            SubqueryFallback::Call(body) => self.plan_apply(input, body, None, all_properties),
+            SubqueryFallback::Call(body) => self.plan_apply(input, body, all_properties),
             SubqueryFallback::Expressions(exprs) => {
                 let schema = outer_plan.schema();
                 let ctx = self.translation_context_for_plan(input);
@@ -3036,7 +3045,6 @@ impl HybridPhysicalPlanner {
         &self,
         input: &LogicalPlan,
         subquery: &LogicalPlan,
-        input_filter: Option<&Expr>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         use crate::query::df_graph::common::infer_logical_plan_schema;
@@ -3148,7 +3156,6 @@ impl HybridPhysicalPlanner {
         let apply = GraphApplyExec::new(
             input_exec,
             subquery_effective.clone(),
-            input_filter.cloned(),
             self.graph_ctx.clone(),
             self.session_ctx.clone(),
             self.storage.clone(),
@@ -3749,7 +3756,7 @@ impl HybridPhysicalPlanner {
             .get(variable)
             .map(|s| {
                 s.iter()
-                    .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL)
+                    .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL && *p != EDGE_IDENTITY)
                     .cloned()
                     .collect()
             })
@@ -4696,9 +4703,10 @@ impl HybridPhysicalPlanner {
             .and_then(|rewrite| self.accept(rewrite))
         {
             Some(plan) => plan,
-            None => self.plan_internal(input, all_properties)?,
+            None => {
+                self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?
+            }
         };
-        let input_plan = tag_optional_source(input_plan, optional, optional_pattern_vars);
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
 
         // M5b.3 — virtual edge-type dispatch. When the relationship type
@@ -4779,7 +4787,13 @@ impl HybridPhysicalPlanner {
                 } else {
                     all_properties
                         .get(edge_var)
-                        .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+                        .map(|props| {
+                            props
+                                .iter()
+                                .filter(|p| *p != "*" && *p != NODE_IDENTITY)
+                                .cloned()
+                                .collect()
+                        })
                         .unwrap_or_default()
                 }
             } else {
@@ -5328,8 +5342,8 @@ impl HybridPhysicalPlanner {
         all_properties: &HashMap<String, HashSet<String>>,
         scope_match_variables: &HashSet<String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
-        let input_plan = tag_optional_source(input_plan, optional, optional_pattern_vars);
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction.clone());
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
@@ -5348,7 +5362,7 @@ impl HybridPhysicalPlanner {
                 .map(|props| {
                     props
                         .iter()
-                        .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL)
+                        .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL && *p != NODE_IDENTITY)
                         .cloned()
                         .collect()
                 })
@@ -5395,7 +5409,13 @@ impl HybridPhysicalPlanner {
         // Extract target vertex properties
         let mut target_properties: Vec<String> = all_properties
             .get(target_variable)
-            .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+            .map(|props| {
+                props
+                    .iter()
+                    .filter(|p| *p != "*" && *p != EDGE_IDENTITY && *p != NODE_IDENTITY)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         // Always include _all_props so post-traverse filters can rewrite
@@ -5479,12 +5499,14 @@ impl HybridPhysicalPlanner {
         max_hops: usize,
         path_variable: Option<&str>,
         optional: bool,
+        optional_pattern_vars: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
         edge_filter_expr: Option<&Expr>,
         path_mode: &crate::query::df_graph::nfa::PathMode,
         scope_match_variables: &HashSet<String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction);
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
@@ -5495,7 +5517,13 @@ impl HybridPhysicalPlanner {
         // Extract target vertex properties
         let mut target_properties: Vec<String> = all_properties
             .get(target_variable)
-            .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+            .map(|props| {
+                props
+                    .iter()
+                    .filter(|p| *p != "*" && *p != EDGE_IDENTITY && *p != NODE_IDENTITY)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         // Always include _all_props so post-traverse filters can rewrite
@@ -5577,11 +5605,8 @@ impl HybridPhysicalPlanner {
         optional_pattern_vars: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = if optional {
-            self.plan_tagging_optional_entry(input, optional_pattern_vars, all_properties)?
-        } else {
-            self.plan_internal(input, all_properties)?
-        };
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction);
         let source_col = format!("{}._vid", source_variable);
@@ -5630,16 +5655,32 @@ impl HybridPhysicalPlanner {
         )))
     }
 
-    /// Plan the input of an OPTIONAL `shortestPath`, tagging the rows that
-    /// enter the clause.
+    /// Plans the input of a step, tagging the rows entering its clause when the
+    /// clause is an `OPTIONAL MATCH`.
+    fn plan_optional_input(
+        &self,
+        input: &LogicalPlan,
+        optional: bool,
+        clause_vars: &HashSet<String>,
+        all_properties: &HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if optional {
+            self.plan_tagging_optional_entry(input, clause_vars, all_properties)
+        } else {
+            self.plan_internal(input, all_properties)
+        }
+    }
+
+    /// Plan the input of a step of an `OPTIONAL MATCH`, or of the filter that
+    /// closes it, tagging the rows that enter the clause.
     ///
-    /// An endpoint the clause scans for itself is cross-joined onto the
-    /// entering rows, so one entering row reaches the operator as one row per
-    /// candidate. The closing `OptionalFilterExec` must decide per *entering*
-    /// row, which only a tag applied before those cross joins identifies:
-    /// grouping by the bound node ids instead merges entering rows that bind
-    /// the same node (`UNWIND [1, 1] AS x MATCH (a) OPTIONAL MATCH …` would keep
-    /// one NULL row of two). Walks the left spine of cross joins past each
+    /// A node the clause scans for itself is cross-joined onto the entering
+    /// rows, so one entering row reaches the operator as one row per candidate.
+    /// The closing `OptionalFilterExec` must decide per *entering* row, which
+    /// only a tag applied before those cross joins identifies: grouping by the
+    /// bound node ids instead merges entering rows that bind the same nodes, or
+    /// none (`UNWIND [1, 1] AS x OPTIONAL MATCH (b:B) WHERE b.v > x` kept one
+    /// NULL row of two). Walks the left spine of cross joins past each
     /// right side that binds one of `clause_vars`, tags what is left, and
     /// rebuilds the joins as `plan_internal` would. `tag_optional_source`
     /// declines to tag a subtree that still binds a clause variable, so an
@@ -5734,7 +5775,12 @@ impl HybridPhysicalPlanner {
                 hint,
                 Some(predicate),
             )?,
-            None => self.plan_internal(input, all_properties)?,
+            None => self.plan_optional_input(
+                input,
+                !optional_variables.is_empty(),
+                optional_variables,
+                all_properties,
+            )?,
         };
         let input_width = input_plan.schema().fields().len();
         // An unresolved `startNode(r)` in the predicate reads `r`'s endpoint
@@ -7374,8 +7420,12 @@ impl HybridPhysicalPlanner {
                 )
             {
                 let prefix = format!("{}.", var_name);
+                let walked = format!("{prefix}{COL_FWD}");
                 for (idx, field) in schema.fields().iter().enumerate() {
-                    if field.name().starts_with(&prefix) {
+                    // Which way the row walked an undirected relationship is
+                    // not the relationship's: `MATCH ()-[r]-() WITH r,
+                    // count(*)` made two groups of each.
+                    if field.name().starts_with(&prefix) && *field.name() != walked {
                         let prop_col: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
                             datafusion::physical_expr::expressions::Column::new(field.name(), idx),
                         );
@@ -9789,14 +9839,40 @@ fn apply_passthrough_reconciliation(
     plan: &LogicalPlan,
     properties: &mut HashMap<String, HashSet<String>>,
 ) {
-    let mut kinds = HashMap::new();
-    collect_variable_kinds(plan, &mut kinds);
-    let narrowable: HashSet<String> = kinds
+    let narrowable: HashSet<String> = variable_kinds_anywhere(plan)
         .into_iter()
         .filter(|(_, k)| matches!(k, VariableKind::Node | VariableKind::Edge))
         .map(|(v, _)| v)
         .collect();
     reconcile_passthrough_properties(plan, properties, &narrowable);
+}
+
+/// The kind of every variable bound anywhere in `plan`, names a projection
+/// drops included; the outermost binding of a name wins.
+///
+/// For the passes that keep one entry per name for the whole statement (property
+/// requirements). [`collect_variable_kinds`] answers for one point of the plan:
+/// the names visible above it.
+pub(crate) fn variable_kinds_anywhere(plan: &LogicalPlan) -> HashMap<String, VariableKind> {
+    let mut kinds = HashMap::new();
+    collect_variable_kinds(plan, &mut kinds);
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        match plan {
+            LogicalPlan::Project { input, .. } => {
+                let mut below = HashMap::new();
+                collect_variable_kinds(input, &mut below);
+                for (name, kind) in below {
+                    kinds.entry(name).or_insert(kind);
+                }
+                pending.push(input);
+            }
+            // The body is planned on its own, with a map of its own.
+            LogicalPlan::SubqueryCall { input, .. } => pending.push(input),
+            other => pending.extend(other.children()),
+        }
+    }
+    kinds
 }
 
 /// Recursively collect variable kinds (node, edge, path) from a LogicalPlan.
@@ -10082,26 +10158,37 @@ pub(crate) fn collect_variable_kinds(
         // A projection rebinds its aliases, as UNWIND does (below): after
         // `WITH b AS a`, `a` is whatever `b` was, and after `WITH r.w AS a` it is
         // a plain value — not the node a scan bound to `a` further down. Read
-        // from a snapshot, so a swap (`WITH b AS a, a AS b`) reads each source
-        // before either is overwritten.
+        // from the input's own bindings, so a swap (`WITH b AS a, a AS b`) reads
+        // each source before either is overwritten, and a name it drops is not
+        // taken for the entity it was when a later clause binds it again.
         LogicalPlan::Project { input, projections } => {
-            collect_variable_kinds(input, kinds);
-            let below = kinds.clone();
+            let mut below = HashMap::new();
+            collect_variable_kinds(input, &mut below);
             for (expr, alias) in projections {
-                let Some(alias) = alias else { continue };
-                match expr {
-                    Expr::Variable(src) if src == alias => {}
-                    Expr::Variable(src) => match below.get(src) {
-                        Some(kind) => {
-                            kinds.insert(alias.clone(), *kind);
+                match (expr, alias) {
+                    (Expr::Variable(src), alias) => {
+                        if let Some(kind) = below.get(src) {
+                            kinds.insert(alias.as_ref().unwrap_or(src).clone(), *kind);
                         }
-                        None => {
-                            kinds.remove(alias);
-                        }
-                    },
-                    _ => {
+                    }
+                    (_, Some(alias)) => {
                         kinds.insert(alias.clone(), VariableKind::Opaque);
                     }
+                    (_, None) => {}
+                }
+            }
+            // A projection of single columns (`n.g AS "n.g"`, below a window)
+            // passes on that property of `n` though not `n` itself.
+            for (expr, alias) in projections {
+                if let Expr::Property(base, property) = expr
+                    && let Expr::Variable(entity) = base.as_ref()
+                    && alias
+                        .as_ref()
+                        .is_none_or(|a| *a == format!("{entity}.{property}"))
+                    && let Some(kind) = below.get(entity)
+                    && !projections.iter().any(|(_, a)| a.as_ref() == Some(entity))
+                {
+                    kinds.entry(entity.clone()).or_insert(*kind);
                 }
             }
         }
@@ -10584,6 +10671,10 @@ fn insert_node_var(variable: &str, out: &mut HashSet<String>) {
 
 /// Collect the output variable/column names a plan exposes.
 ///
+/// Only names visible above the plan: a `Project` hides what it does not pass
+/// on. `MATCH (c:C), (a:A) WITH a MATCH (c:X) WHERE c.x = c.y` read `c` as a
+/// variable of both sides of its join while the dropped one was listed.
+///
 /// This MUST stay in lockstep with [`collect_variable_kinds`]: every variant
 /// that binds a name there must bind it here, or an equi-join over that
 /// operator silently degrades to a quadratic `CrossJoinExec` because
@@ -10711,7 +10802,6 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         }
         // Wrapper nodes — pass their input's variables through.
         LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Aggregate { input, .. }
@@ -10723,9 +10813,26 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         | LogicalPlan::Set { input, .. }
         | LogicalPlan::Remove { input, .. }
         | LogicalPlan::Delete { input, .. }
-        | LogicalPlan::Foreach { input, .. }
-        | LogicalPlan::SubqueryCall { input, .. } => {
+        | LogicalPlan::Foreach { input, .. } => {
             collect_plan_variables_into(input, out);
+        }
+        LogicalPlan::Project { input, projections } => {
+            let below = collect_plan_variables(input);
+            for (expr, alias) in projections {
+                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                if matches!(expr, Expr::Variable(v) if below.contains(&format!("{v}._vid"))) {
+                    insert_node_var(&name, out);
+                } else {
+                    out.insert(name);
+                }
+            }
+        }
+        // The body's own variables stay inside it; what it returns does not.
+        LogicalPlan::SubqueryCall {
+            input, subquery, ..
+        } => {
+            collect_plan_variables_into(input, out);
+            out.extend(crate::query::planner::projection_columns(subquery).unwrap_or_default());
         }
         LogicalPlan::SubqueryJoin { input, spec } => {
             collect_plan_variables_into(input, out);
@@ -10824,85 +10931,14 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
     }
 }
 
-/// Recursively collect variable names referenced in an expression.
-fn collect_expr_variables_set(expr: &Expr) -> HashSet<String> {
-    let mut out = HashSet::new();
-    collect_expr_variables_into(expr, &mut out);
-    out
-}
-
-fn collect_expr_variables_into(expr: &Expr, out: &mut HashSet<String>) {
-    use uni_cypher::ast::Expr as E;
-    match expr {
-        E::Variable(v) => {
-            out.insert(v.clone());
-        }
-        E::Property(base, _) => collect_expr_variables_into(base, out),
-        E::BinaryOp { left, right, .. } => {
-            collect_expr_variables_into(left, out);
-            collect_expr_variables_into(right, out);
-        }
-        E::UnaryOp { expr, .. } | E::IsNull(expr) | E::IsNotNull(expr) | E::IsUnique(expr) => {
-            collect_expr_variables_into(expr, out)
-        }
-        E::FunctionCall { args, .. } => {
-            for a in args {
-                collect_expr_variables_into(a, out);
-            }
-        }
-        E::List(items) => {
-            for it in items {
-                collect_expr_variables_into(it, out);
-            }
-        }
-        E::In { expr, list } => {
-            collect_expr_variables_into(expr, out);
-            collect_expr_variables_into(list, out);
-        }
-        E::Case {
-            expr,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(e) = expr {
-                collect_expr_variables_into(e, out);
-            }
-            for (w, t) in when_then {
-                collect_expr_variables_into(w, out);
-                collect_expr_variables_into(t, out);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_variables_into(e, out);
-            }
-        }
-        E::Map(entries) => {
-            for (_, v) in entries {
-                collect_expr_variables_into(v, out);
-            }
-        }
-        E::LabelCheck { expr, .. } => collect_expr_variables_into(expr, out),
-        E::ArrayIndex { array, index } => {
-            collect_expr_variables_into(array, out);
-            collect_expr_variables_into(index, out);
-        }
-        E::ArraySlice { array, start, end } => {
-            collect_expr_variables_into(array, out);
-            if let Some(s) = start {
-                collect_expr_variables_into(s, out);
-            }
-            if let Some(e) = end {
-                collect_expr_variables_into(e, out);
-            }
-        }
-        // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-        // they introduce local bindings not in outer scope.
-        _ => {}
-    }
+/// The variables `expr` reads, as a set.
+fn variable_set(expr: &Expr) -> HashSet<String> {
+    expr.free_variables().names.into_iter().collect()
 }
 
 /// The variables a join conjunct reads, pattern predicates included.
 ///
-/// [`collect_expr_variables_set`] does not look inside a pattern predicate, so
+/// [`Expr::free_variables`] does not look inside a pattern predicate, so
 /// `NOT (m)-[:R]->()` used to read no variable at all, was classified as a
 /// constant and stayed in the filter above the join, evaluated once per joined
 /// pair although it depends on `m` alone (#330). Here a pattern predicate
@@ -10923,7 +10959,7 @@ fn conjunct_variables(conjunct: &Expr) -> Option<HashSet<String>> {
                 walk(left, out)?;
                 walk(right, out)?;
             }
-            other => collect_expr_variables_into(other, out),
+            other => out.extend(other.free_variables().names),
         }
         Some(())
     }
@@ -11156,8 +11192,8 @@ fn classify_join_predicate(
             right,
         } = &conjunct
         {
-            let lv = collect_expr_variables_set(left);
-            let rv = collect_expr_variables_set(right);
+            let lv = variable_set(left);
+            let rv = variable_set(right);
             let l_in_left = !lv.is_empty() && lv.is_subset(left_vars);
             let r_in_right = !rv.is_empty() && rv.is_subset(right_vars);
             let l_in_right = !lv.is_empty() && lv.is_subset(right_vars);
@@ -11178,13 +11214,15 @@ fn classify_join_predicate(
             residual_parts.push(conjunct);
             continue;
         };
-        let touches_left = vars.iter().any(|v| left_vars.contains(v));
-        let touches_right = vars.iter().any(|v| right_vars.contains(v));
-        match (touches_left, touches_right) {
-            (true, false) => left_only.push(conjunct),
-            (false, true) => right_only.push(conjunct),
-            // Both sides (mixed-non-equi) or neither (constant) → residual.
-            _ => residual_parts.push(conjunct),
+        // All of them, on that side alone: a side cannot evaluate a conjunct
+        // that also reads a name neither side is known to bind.
+        if !vars.is_empty() && vars.is_subset(left_vars) && vars.is_disjoint(right_vars) {
+            left_only.push(conjunct);
+        } else if !vars.is_empty() && vars.is_subset(right_vars) && vars.is_disjoint(left_vars) {
+            right_only.push(conjunct);
+        } else {
+            // Both sides (mixed-non-equi), neither (constant) or unknown.
+            residual_parts.push(conjunct);
         }
     }
 
@@ -11272,13 +11310,18 @@ where
             input,
             expr,
             variable,
-        } if variable == target_var => {
-            extract(expr).or_else(|| walk_static_unwind_chain(input, target_var, extract))
-        }
+        } if variable == target_var => extract(expr),
         // Single-input plan nodes: recurse into the input.
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Unwind { input, .. } => walk_static_unwind_chain(input, target_var, extract),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Unwind { input, .. } => {
+            walk_static_unwind_chain(input, target_var, extract)
+        }
+        // Only for a name the projection passes on: after `WITH x + 1 AS x` the
+        // list below holds the values of another variable.
+        LogicalPlan::Project { input, projections }
+            if crate::query::planner::passes_on(projections, target_var) =>
+        {
+            walk_static_unwind_chain(input, target_var, extract)
+        }
         // CrossJoin: search both subtrees. The UNWIND of `target_var` lives in
         // exactly one side; the other returns None.
         LogicalPlan::CrossJoin { left, right } => {
@@ -11565,26 +11608,16 @@ fn expr_is_vid_property(expr: &Expr) -> bool {
 /// Applies a join side's own conjuncts beneath the join.
 ///
 /// Those a scan can take are merged into it by [`wrap_with_filter`]. A
-/// conjunct holding a subquery (a pattern predicate, `EXISTS`, `COUNT {}`)
-/// cannot be: a scan's filter goes through the DataFusion expression
-/// translator, which has no subqueries. It becomes a `Filter` over the side,
+/// conjunct holding a subquery (a pattern predicate, `EXISTS`, `COUNT {}`), a
+/// comprehension or a quantifier cannot be: a scan's filter goes through the
+/// DataFusion expression translator, which has none of them. It becomes a `Filter` over the side,
 /// which `plan_filter` compiles with the physical expression compiler.
 fn filter_join_side(plan: LogicalPlan, filters: &[Expr]) -> LogicalPlan {
-    fn has_subquery(expr: &Expr) -> bool {
-        if matches!(
-            expr,
-            Expr::Exists { .. } | Expr::CountSubquery(_) | Expr::CollectSubquery(_)
-        ) {
-            return true;
-        }
-        let mut found = false;
-        expr.for_each_child(&mut |child| found = found || has_subquery(child));
-        found
-    }
-    let (subqueries, plain): (Vec<Expr>, Vec<Expr>) =
-        filters.iter().cloned().partition(has_subquery);
+    let (custom, plain): (Vec<Expr>, Vec<Expr>) = filters.iter().cloned().partition(
+        crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler::contains_custom_expr,
+    );
     let plan = wrap_with_filter(plan, &plain);
-    match and_combine(subqueries) {
+    match and_combine(custom) {
         Some(predicate) => LogicalPlan::Filter {
             input: Box::new(plan),
             predicate,
@@ -11913,14 +11946,9 @@ fn merge_unwind_in_filters(
             all: *all,
         },
         // Apply has input + correlated subquery; recurse on both.
-        LogicalPlan::Apply {
-            input,
-            subquery,
-            input_filter,
-        } => LogicalPlan::Apply {
+        LogicalPlan::Apply { input, subquery } => LogicalPlan::Apply {
             input: Box::new(merge_unwind_in_filters(input, params)),
             subquery: Box::new(merge_unwind_in_filters(subquery, params)),
-            input_filter: input_filter.clone(),
         },
         // Leaf / unsupported / nodes whose internals don't currently
         // benefit from this rewrite: pass through unchanged. Adding
@@ -12110,7 +12138,35 @@ fn equivalence_group_key(
 /// # Errors
 ///
 /// Returns an error if a key or the aggregate cannot be planned.
+///
+/// Which way a row walked an undirected relationship ([`COL_FWD`]) is not part
+/// of its value: the relationship's struct already reads the stored direction.
+/// The column is dropped, or `MATCH ()-[r]-() WITH DISTINCT r` kept both walks.
 fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let walked = format!(".{COL_FWD}");
+    let input: Arc<dyn ExecutionPlan> = if input
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| f.name().ends_with(&walked))
+    {
+        let schema = input.schema();
+        let kept = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.name().ends_with(&walked))
+            .map(|(i, f)| {
+                let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
+                    datafusion::physical_expr::expressions::Column::new(f.name(), i),
+                );
+                (column, f.name().clone())
+            })
+            .collect::<Vec<_>>();
+        Arc::new(ProjectionExec::try_new(kept, input)?)
+    } else {
+        input
+    };
     let schema = input.schema();
     let mut groups: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> = Vec::new();
     let mut aggs: Vec<Arc<AggregateFunctionExpr>> = Vec::new();

@@ -118,17 +118,24 @@ impl fmt::Debug for OptionalFilterExec {
 
 impl OptionalFilterExec {
     /// Check whether a column belongs to an optional variable.
+    ///
+    /// A `__rebound_*` column does: it is the node or relationship a step of the
+    /// clause walked to before comparing it with the bound one, not a binding of
+    /// the entering row. Grouped by it, every candidate the clause rejected kept
+    /// a NULL row of its own (`OPTIONAL MATCH (d)-[*0..1]->(d:P)`).
     fn is_optional_column_name(optional_variables: &HashSet<String>, col_name: &str) -> bool {
-        optional_variables.iter().any(|var| {
-            let var = var.as_str();
-            // Match the bare variable column itself (struct column)
-            col_name == var
+        let walked = col_name.strip_prefix("__eid_to_").unwrap_or(col_name);
+        walked.starts_with("__rebound_")
+            || optional_variables.iter().any(|var| {
+                let var = var.as_str();
+                // Match the bare variable column itself (struct column)
+                col_name == var
             // Match "m._vid", "m.name", etc.
             || col_name.strip_prefix(var).is_some_and(|rest| rest.starts_with('.'))
             // Match the internal EID tracking column "__eid_to_m" exactly: a
             // suffix test also claimed "__eid_to_xm" for optional var `m`.
             || col_name.strip_prefix("__eid_to_") == Some(var)
-        })
+            })
     }
 
     /// Create a new optional filter execution plan.
@@ -144,16 +151,20 @@ impl OptionalFilterExec {
     ) -> Self {
         let input_schema = input.schema();
         let created_columns = clause_created_columns(&input, &optional_variables);
-        // Only the first column of a name counts: it is the one every reader
-        // resolves by name. A later namesake can be something else — a
-        // traversal re-bound onto a relationship variable also emits
-        // `__rebound_r._eid` as a property placeholder that stays NULL.
+        // Not every column of such a name is evidence: a traversal re-bound onto
+        // a relationship variable also emits `__rebound_r._eid` as a property
+        // placeholder that stays NULL. A placeholder is a Cypher value and an id
+        // or a hop count is `UInt64`, however often its name occurs: a second
+        // variable-length step repeats `_hop_count`, a second step to a bound
+        // node its `__rebound_n._vid`.
         let evidence_columns: Vec<usize> = created_columns
             .iter()
             .copied()
             .filter(|&idx| {
-                let name = input_schema.field(idx).name();
-                is_evidence_column(name) && input_schema.index_of(name).ok() == Some(idx)
+                let field = input_schema.field(idx);
+                is_evidence_column(field.name())
+                    && (*field.data_type() == DataType::UInt64
+                        || input_schema.index_of(field.name()).ok() == Some(idx))
             })
             .collect();
         // OptionalFilter can synthesize NULLs for optional columns even when upstream
@@ -680,7 +691,10 @@ fn clause_created_columns(
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                OptionalFilterExec::is_optional_column_name(optional_variables, f.name())
+                // The one evidence column not named after a variable: a
+                // variable-length step's, NULL where the step found no path.
+                f.name() == "_hop_count"
+                    || OptionalFilterExec::is_optional_column_name(optional_variables, f.name())
             })
             .map(|(idx, _)| idx)
             .collect(),

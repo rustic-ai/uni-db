@@ -408,7 +408,7 @@ async fn q7_node_label_disjunction_heterogeneous_with_common_property() {
 }
 
 /// Q8: heterogeneous-schema predicate form. `WHERE n:DestA OR n:DestB`
-/// goes through the *separate* `replace_scan_all_with_label_union`
+/// goes through the *separate* `place`
 /// rewrite, so the heterogeneous fallback has to fire there too.
 #[tokio::test]
 async fn q8_where_label_disjunction_heterogeneous_no_panic() {

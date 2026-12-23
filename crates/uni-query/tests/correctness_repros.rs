@@ -154,178 +154,85 @@ async fn repro_02_call_write_dedup() {
 }
 
 // ===========================================================================
-// FINDING [22] apply.rs:350 — evaluate_comparison returns false for every
-// operator it doesn't handle (STARTS WITH/CONTAINS/Regex/…), so an unsupported
-// operator sitting in an Apply.input_filter drops rows that should pass.
+// FINDING [22] apply.rs:350 — a predicate over the rows entering an in-query
+// `CALL proc() YIELD` was evaluated by the operator's own evaluator, which knew
+// only equality and ordering and dropped the row under anything else.
 //
-// Reachability note: through Cypher, `CALL { ... }` lowers to SubqueryCall (not
-// Apply); an in-query `CALL proc() YIELD` builds the Apply but the natural
-// post-YIELD WHERE is dropped at plan time (input_filter stays None), and the
-// re-MATCH form that DOES populate input_filter hits an unrelated nullable-vid
-// error. So to hit apply.rs:350 precisely we build the real plan (an in-query
-// `CALL proc() YIELD` → LogicalPlan::Apply) and inject the predicate into
-// `input_filter` exactly as `push_predicates_to_apply` would, then execute it.
-//
-// Rigorous control: `a.name = 'Alice'` (a SUPPORTED comparison that is TRUE)
-// keeps the row -> 2 output rows, proving the injected input_filter path works.
-// `a.name STARTS WITH 'Al'` is ALSO logically TRUE for 'Alice', so it must
-// likewise yield 2 rows — but `evaluate_comparison`'s `_ => false` arm drops the
-// row, so the correct 2-row result is NOT produced (0 rows, surfacing as the
-// downstream non-nullable a._vid error once all input rows are dropped).
+// `Apply` has no filter of its own any more. The planner puts such a conjunct
+// below it, in the scan or in a `Filter`, where the engine evaluates it. Every
+// shape the old evaluator could not run is asserted here to keep the row it
+// holds for and to drop the one it does not.
 // ===========================================================================
 #[tokio::test]
-async fn repro_03_apply_startswith_input_filter() {
-    // [22] apply.rs input_filter evaluator soundness. The evaluator handles only
-    // Eq/ordering; every other operator formerly hit `_ => false`, silently
-    // DROPPING matching rows. A pre-filter must instead treat an operator it
-    // can't evaluate as "unknown" → KEEP the row (in production the planner's
-    // `apply_input_filter_supported` gate keeps such shapes as a residual Filter,
-    // so this branch is a defensive backstop). We inject STARTS WITH directly
-    // into Apply.input_filter (the enforcement point) and assert it behaves like
-    // a TRUE Eq control: the row survives.
-    use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr as AstExpr};
+async fn repro_03_predicate_on_rows_entering_a_call() {
     use uni_query::query::planner::LogicalPlan;
+
+    /// Whether some `Apply` of `plan` has a filter anywhere in its input.
+    fn filters_below_apply(plan: &LogicalPlan) -> bool {
+        fn filters(plan: &LogicalPlan) -> bool {
+            matches!(
+                plan,
+                LogicalPlan::Filter { .. }
+                    | LogicalPlan::Scan {
+                        filter: Some(_),
+                        ..
+                    }
+            ) || plan.children().into_iter().any(filters)
+        }
+        match plan {
+            LogicalPlan::Apply { input, .. } => filters(input),
+            other => other.children().into_iter().any(filters_below_apply),
+        }
+    }
 
     let h = Harness::new(|sm| {
         sm.add_label("Person").unwrap();
         sm.add_property("Person", "name", DataType::String, true)
+            .unwrap();
+        sm.add_property("Person", "x", DataType::Int64, true)
             .unwrap();
         sm.add_label("Prefix").unwrap();
         sm.add_property("Prefix", "prefix", DataType::String, true)
             .unwrap();
     })
     .await;
-    h.run_ok("CREATE (:Person {name:'Alice'})").await;
+    h.run_ok("CREATE (:Person {name:'Alice', x: 10})").await;
     h.run_ok("CREATE (:Prefix {prefix:'Al'})").await;
 
-    fn set_apply_filter(plan: LogicalPlan, f: &AstExpr) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(set_apply_filter(*input, f)),
-                projections,
-            },
-            LogicalPlan::Apply {
-                input, subquery, ..
-            } => LogicalPlan::Apply {
-                input,
-                subquery,
-                input_filter: Some(f.clone()),
-            },
-            other => other,
+    for (holds, fails) in [
+        ("a.name = 'Alice'", "a.name = 'Bob'"),
+        ("a.name STARTS WITH 'Al'", "a.name STARTS WITH 'Bo'"),
+        ("a.name CONTAINS 'lic'", "a.name CONTAINS 'xyz'"),
+        ("a.name ENDS WITH 'ice'", "a.name ENDS WITH 'bob'"),
+        ("a.name IN ['Zed', 'Alice']", "a.name IN ['Zed']"),
+        ("a.name =~ 'A.*e'", "a.name =~ 'B.*'"),
+        ("a.x + 1 > 10", "a.x + 1 > 100"),
+        ("a.x = 10.0", "a.x = 10.5"),
+        ("toUpper(a.name) = 'ALICE'", "toUpper(a.name) = 'alice'"),
+        (
+            "CASE WHEN a.x > 5 THEN true ELSE false END",
+            "CASE WHEN a.x > 50 THEN true ELSE false END",
+        ),
+        ("NOT (a.name CONTAINS 'xyz')", "NOT (a.name CONTAINS 'lic')"),
+        (
+            "a.name = 'Bob' OR a.name CONTAINS 'lic'",
+            "a.name = 'Bob' OR a.name CONTAINS 'xyz'",
+        ),
+        ("a.missing IS NULL", "a.missing"),
+    ] {
+        for (predicate, rows) in [(holds, 2), (fails, 0)] {
+            let query = format!(
+                "MATCH (a:Person), (b:Prefix) CALL uni.schema.labels() YIELD label \
+                 WHERE {predicate} RETURN a.name AS name, label AS label"
+            );
+            let plan = uni_query::PlannerEnv::detached(h.schema_manager.schema())
+                .planner()
+                .plan(uni_cypher::parse(&query).unwrap())
+                .unwrap();
+            assert!(filters_below_apply(&plan), "{predicate}: {plan:#?}");
+            assert_eq!(h.run_ok(&query).await.len(), rows, "{predicate}");
         }
     }
-    let build_plan = |f: &AstExpr| {
-        let query = uni_cypher::parse(
-            "MATCH (a:Person), (b:Prefix) CALL uni.schema.labels() YIELD label RETURN a.name AS name, label AS label",
-        )
-        .unwrap();
-        let planner = uni_query::PlannerEnv::detached(h.schema_manager.schema()).planner();
-        set_apply_filter(planner.plan(query).unwrap(), f)
-    };
-    let name_pred = |op, rhs: &str| AstExpr::BinaryOp {
-        left: Box::new(AstExpr::Property(
-            Box::new(AstExpr::Variable("a".into())),
-            "name".into(),
-        )),
-        op,
-        right: Box::new(AstExpr::Literal(CypherLiteral::String(rhs.into()))),
-    };
-
-    // CONTROL: a supported comparison (Eq, TRUE) keeps the row.
-    let ctrl_rows = h
-        .executor
-        .execute(
-            build_plan(&name_pred(BinaryOp::Eq, "Alice")),
-            &h.prop_manager,
-            &HashMap::new(),
-        )
-        .await
-        .expect("[22] Eq control must execute");
-    println!("[22] control Eq('Alice')=true -> {} rows", ctrl_rows.len());
-    assert_eq!(ctrl_rows.len(), 2, "[22] control: TRUE Eq keeps the row");
-
-    // FIXED: STARTS WITH (an unsupported op) must no longer drop the row — the
-    // evaluator keeps it, matching the Eq control.
-    let sw_rows = h
-        .executor
-        .execute(
-            build_plan(&name_pred(BinaryOp::StartsWith, "Al")),
-            &h.prop_manager,
-            &HashMap::new(),
-        )
-        .await
-        .expect("[22] StartsWith must execute (row kept, not dropped)");
-    println!("[22] StartsWith('Al') kept -> {} rows", sw_rows.len());
-    assert_eq!(
-        sw_rows.len(),
-        2,
-        "apply.rs input_filter must KEEP a row under an unsupported operator, not drop it"
-    );
-
-    // Broaden the operator backstop beyond StartsWith: CONTAINS / ENDS WITH are
-    // also unimplemented BinaryOps and must KEEP the row.
-    for (op, rhs, label) in [
-        (BinaryOp::Contains, "lic", "CONTAINS"),
-        (BinaryOp::EndsWith, "ice", "ENDS WITH"),
-    ] {
-        let rows = h
-            .executor
-            .execute(
-                build_plan(&name_pred(op, rhs)),
-                &h.prop_manager,
-                &HashMap::new(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("[22] {label} must execute: {e}"));
-        assert_eq!(
-            rows.len(),
-            2,
-            "[22] unimplemented operator {label} must KEEP the row, not drop it"
-        );
-    }
-
-    // Non-BinaryOp shapes bypass the operator backstop entirely and hit the
-    // top-level evaluate_filter arm. `Expr::In` and `Expr::Case` are unevaluable
-    // by the fast-path and must KEEP the row (the symmetric keep-on-unknown fix),
-    // not resolve to NULL → false → drop.
-    let in_pred = AstExpr::In {
-        expr: Box::new(AstExpr::Property(
-            Box::new(AstExpr::Variable("a".into())),
-            "name".into(),
-        )),
-        list: Box::new(AstExpr::List(vec![AstExpr::Literal(
-            CypherLiteral::String("Alice".into()),
-        )])),
-    };
-    let in_rows = h
-        .executor
-        .execute(build_plan(&in_pred), &h.prop_manager, &HashMap::new())
-        .await
-        .expect("[22] IN must execute (row kept, not dropped)");
-    assert_eq!(
-        in_rows.len(),
-        2,
-        "[22] unevaluable IN shape in input_filter must KEEP the row"
-    );
-
-    let case_pred = AstExpr::Case {
-        expr: None,
-        when_then: vec![(
-            AstExpr::Literal(CypherLiteral::Bool(true)),
-            AstExpr::Literal(CypherLiteral::Bool(true)),
-        )],
-        else_expr: None,
-    };
-    let case_rows = h
-        .executor
-        .execute(build_plan(&case_pred), &h.prop_manager, &HashMap::new())
-        .await
-        .expect("[22] CASE must execute (row kept, not dropped)");
-    assert_eq!(
-        case_rows.len(),
-        2,
-        "[22] unevaluable CASE shape in input_filter must KEEP the row"
-    );
 }
 
 // ===========================================================================
@@ -443,15 +350,14 @@ async fn repro_12_window_conflicting_orderby() {
 // ===========================================================================
 // FINDING [36] planner.rs:6211 — WHERE on a scan-bound var is dropped when a
 // Sort/Limit/Aggregate sits between the WHERE and the Scan/ScanAll:
-// find_scan_label_id DESCENDS Sort/Limit/Aggregate/Apply (7541-7546) so the
-// pushdown branch is entered and the conjunct removed from current_predicate,
-// but push_predicate_to_scan has NO arm for those nodes (`other => other`, 7739)
-// so the predicate lands nowhere and no compensating Filter is added.
+// the check that decided the conjunct was handled descended those nodes, and the
+// rewriter that applied it did not, so the predicate landed nowhere and no
+// compensating Filter was added. One call (`QueryPlanner::place`) does both now.
 //
 // Recalibration: the earlier `WITH n LIMIT 5 WHERE ...` did NOT reproduce — a
 // WITH's own WHERE is emitted as a plain Filter and never routed through the
 // scan-pushdown. And `MATCH (n:Person)` in the schemaless harness lowers to
-// ScanMainByLabels, which find_scan_label_id does not match. The vulnerable
+// ScanMainByLabels, which that check did not match. The vulnerable
 // shape is a label-LESS scan (ScanAll) with a PRECEDING WITH ... ORDER BY (Sort)
 // and a MATCH-level WHERE on the still-scan-bound variable.
 // ===========================================================================
@@ -507,10 +413,10 @@ async fn repro_18_distinct_limit_order() {
 
 // ===========================================================================
 // FINDING [39] planner.rs:6168 — the `WHERE n:A OR n:B` label-disjunction rewrite
-// marks the conjunct consumed via is_scan_all_for (which DESCENDS Sort/Limit/
-// Aggregate/Apply/Union) but replace_scan_all_with_label_union has NO arm for
-// those nodes (`other => other`, 6665), so the ScanAll is never rewritten AND the
-// label predicate is dropped -> every node is returned.
+// marked the conjunct consumed through a check that descended Sort/Limit/
+// Aggregate/Apply/Union, while the rewriter had no arm for those nodes, so the
+// ScanAll was never rewritten AND the label predicate was dropped -> every node
+// was returned.
 //
 // Recalibration: the earlier `WITH n LIMIT 100 WHERE n:A OR n:B` did NOT
 // reproduce — the WHERE there is the WITH's own Filter, never routed through the
@@ -1505,9 +1411,9 @@ async fn repro_find16_vid_lookup_null_eq_null() {
 
 // ===========================================================================
 // FINDING [35] planner.rs:6130 — vector_similarity predicate is dropped when the
-// scanned var's Scan sits under a Traverse: find_scan_label_id descends the
-// Traverse (so current_predicate is replaced with TRUE) but replace_scan_with_knn
-// has no Traverse arm, so no KNN is injected and the filter silently vanishes.
+// scanned var's Scan sits under a Traverse: the check descended the Traverse (so
+// the predicate was replaced with TRUE) but the KNN rewrite did not, so no KNN
+// was injected and the filter silently vanished.
 // ===========================================================================
 #[tokio::test]
 // note: repro for [35]: vector_similarity predicate under a Traverse is silently dropped (no KNN, filter lost)

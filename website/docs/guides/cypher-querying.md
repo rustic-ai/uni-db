@@ -1541,6 +1541,20 @@ WHERE r IS NULL
 RETURN n.name
 ```
 
+A `WHERE` written directly after an `OPTIONAL MATCH` is part of it: a match it rejects becomes
+`null`. A `WHERE` on any later clause filters rows, whichever clause bound its variables:
+
+```cypher
+MATCH (p:Person)
+OPTIONAL MATCH (p)-[:KNOWS]->(friend:Person)
+MATCH (c:Company)
+WHERE friend.age > 30   // drops people without such a friend
+RETURN p.name, friend.name, c.name
+```
+
+The second form reads every friend before filtering. When the condition belongs to the
+optional pattern, write it there: the lookup can then use an index.
+
 ### With Variable-Length Paths
 
 ```cypher

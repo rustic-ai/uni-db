@@ -444,7 +444,8 @@ jobs:
           cache-on-failure: true
           save-if: false
 
-      # The seven non-binding suites retain 50k cases each. Binding has its
+      # The non-binding suites retain 50k cases each, except `placement`, which
+      # takes a fifth of them (see its soak test). Binding has its
       # own sharded job below; DQP also has a dedicated job and case budget.
       - name: Metamorphic soak
         env:

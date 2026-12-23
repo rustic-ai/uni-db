@@ -3524,34 +3524,64 @@ spec. Regression suite: `crates/uni/tests/common/index/range_prefix_null_pushdow
 L0, mutated in L0, mutated and re-flushed, in a transaction, on a fork; counter
 guards at 2,000 and 8,000 rows).
 
-**An `OPTIONAL MATCH`'s `WHERE` reaches only the clause's own optional
-scans.** `plan_where_clause` takes a `WhereScope`. Under
-`WhereScope::Mandatory` (MATCH, `CALL … YIELD`, Locy rule bodies) all four
-rewrites run: the vector KNN rewrite (`n.prop ~= q` only — see "A
-`vector_similarity` threshold is never index-served" below; under `Optional`
-it runs too, for a created variable's `optional` scan — see "`~=` is sized by
-the `LIMIT` it feeds"), the label/type
-disjunction rewrite,
-scan/traverse-target pushdown, and the correlated-subquery
-`Apply.input_filter`. Under `WhereScope::Optional { created }` one pushdown is
-left. A conjunct over a single variable the clause creates may go into that
-variable's scan, but only a scan marked `optional`
-(`optional_scan_reachable`). Such a scan is the clause's own and emits one
-NULL row when nothing passes. This is what the inline
-`OPTIONAL MATCH (b:N {uid: $u})` form always did, and it keeps the index
-lookup: without it, `MATCH (a:A) OPTIONAL MATCH (b:N) WHERE b.uid = 'u42'` read
-all 4003 rows instead of 3. Everything else goes into one `Filter` carrying
-`created`, which lowers to `OptionalFilterExec`, so a row it rejects is
-null-extended instead of dropped. Every other pushdown target is a producer the
-null-extension sits above or beside. That covers an earlier clause's scan
-(`MATCH (a) WHERE a.x < 4 OPTIONAL MATCH (a)-->(b) WHERE a.x < 3` lost the
-`x = 3` row), an earlier OPTIONAL's traversal target (a rejected `b.x < 3`
-nulled `b` itself), a subquery's input filter, and a traversal's
-`target_filter`, which drops rows rather than null-extending them. The KNN
-rewrite stays off because `VectorKnn` has no `optional` flag: a vector
-predicate nothing satisfied lost the NULL row. The label-disjunction rewrite
-stays off because it would build a union of optional scans, each able to emit
-its own NULL row.
+**A conjunct goes to the node that binds its variable, or stays above.**
+`planner/pushdown.rs::binding_site` is the only way to find that node. It
+descends from the clause's plan, stops at the first node that gives the variable
+its value, and crosses only nodes a filter commutes with: `Filter`, `CrossJoin`,
+`Traverse`, `Sort`, the shortest-path operators, and a `Project` that passes the
+variable on under its own name. `QueryPlanner::place` edits the node it returns
+and says whether it did; `plan_where_clause` drops a conjunct from its list only
+on that answer. So nothing can be marked handled without an edit, which is how
+`type(r) = 'A' OR type(r) = 'B'` used to vanish above a `LIMIT`, an aggregate or a
+`UNION`: one walk decided, another rewrote, and they crossed different nodes.
+`role`, the per-node rule, matches every `LogicalPlan` variant.
+
+Two rules decide what a conjunct may reach:
+
+- *Scope.* A name can be bound twice in a plan. `MATCH (c:C) WITH 1 AS one MATCH
+  (c:X) WHERE c.x = 1` filtered the dropped `C` scan. The `Project` rule is the
+  only one that ends a name, and three other lookups follow it: the
+  generated-column rewrite (`bound_by`), the names a join side exposes
+  (`df_planner::collect_plan_variables`), and the values of a static `UNWIND`
+  (`walk_static_unwind_chain`; `UNWIND [1, 2] AS x WITH x + 1 AS x MATCH (d) WHERE
+  d.v = x` read `d` with `v IN [1, 2]`).
+- *`OPTIONAL MATCH`.* `plan_where_clause` takes a `WhereScope`, which becomes a
+  `Reader`. An optional scan or step answers a filter nothing passes with a NULL
+  row. A `Mandatory` reader (MATCH, `CALL … YIELD`, Locy rule bodies) must drop
+  that row, so it never reaches an optional node, and stays above a
+  null-preserving `Filter` keyed by its variable. An `OwnOptional` reader reaches
+  only optional nodes of its own clause, because everything else is a producer
+  the null-extension sits above or beside: an earlier clause's scan
+  (`MATCH (a) WHERE a.x < 4 OPTIONAL MATCH (a)-->(b) WHERE a.x < 3` lost the
+  `x = 3` row), an earlier OPTIONAL's target, a procedure call's input, and a
+  traversal's `target_filter`. Pushing into the clause's own scan is what the
+  inline `OPTIONAL MATCH (b:N {uid: $u})` always did, and it keeps the index
+  lookup: without it, `MATCH (a:A) OPTIONAL MATCH (b:N) WHERE b.uid = 'u42'` read
+  all 4003 rows instead of 3. Everything else goes into one `Filter` carrying
+  `created`, which lowers to `OptionalFilterExec`, so a row it rejects is
+  null-extended instead of dropped.
+
+The edits are a predicate ANDed into the filter of a scan or a mandatory step's
+target; the pattern's types *intersected* with a type disjunction (replacing them
+made `-[r:A]->` match B edges), refused when nothing is left; a `ScanAll` replaced
+by a scan per label, refused for an optional scan and more than one label, whose
+empty branches would each emit a NULL row; and the KNN of `n.prop ~= q` (see "A
+`vector_similarity` threshold is never index-served" and "`~=` is sized by the
+`LIMIT` it feeds"), which crosses no operator that multiplies, drops or reorders
+rows. The same `place` narrows a traversal's source to its declared endpoint
+label, with the clause's own reader: under `OPTIONAL MATCH (a)-[:T]->()` an `a`
+from an earlier clause survives without a `T`.
+
+What the `OPTIONAL MATCH` rule gives up: `OPTIONAL MATCH (n:N) … MATCH … WHERE
+n.x = 1` reads every `N`. A null-rejecting conjunct could instead turn the optional
+scan into a mandatory one. That is exact only when the scan is the whole optional
+clause: with `OPTIONAL MATCH (n:N)-->(m)`, an `n` that passes but has no edge
+becomes a NULL row the predicate would have dropped. Not done until a workload
+needs it.
+
+Oracle: `metamorphic::placement` runs generated multi-clause queries as written,
+with every predicate hidden from placement, and against a brute-force evaluator.
+
 `plan_match_clause` makes the same rule hold for the pattern's own syntax
 before planning. In an OPTIONAL clause, labels and a property map on a node an
 earlier clause bound (`OPTIONAL MATCH (a:L {x: 1})-->(b)`) are moved into the
@@ -4846,7 +4876,7 @@ row. Its imports start the plan as one `LogicalPlan::OuterRow` leaf.
   as the enclosing query does. `ExistsExecExpr`, the comprehension subquery
   and `GraphApplyExec` bind. `GraphApplyExec` has no other path: its batched
   path (one sub-plan run with `$a._vid` as a list, joined back on that key)
-  required an `Apply` with an `input_filter` whose subquery was not a
+  required a pre-filtered `Apply` whose subquery was not a
   procedure call, which no planner path builds, and was removed.
   A node-yielding procedure called after another clause is typed from its
   real plan, not from `infer_logical_plan_schema`: its columns (`{n}._vid`,
@@ -4909,12 +4939,15 @@ vid). Three defects sat around it:
   as a column of a `Project` over the input that passes every in-scope
   variable through, and the call reads `__proc_arg_{clause}_{i}` by name. A
   call whose arguments are constants or bare variables keeps its plan shape.
-- **Post-`YIELD` predicates.** `push_predicates_to_apply` moved an input-only
-  conjunct into `Apply.input_filter`, a hand-written row-map evaluator. It now
-  becomes a `Filter` on the `Apply`'s input, evaluated by the engine
-  (`input_filter` is still honoured if set); the evaluator dropped a stored
-  `2` under `a.x = 2.0`. The walk down to the `Apply` no longer crosses a
-  `Limit` (the predicate ran before the rows a `LIMIT` keeps:
+- **Post-`YIELD` predicates.** `place_below_call` moves a conjunct that reads
+  only the call's input below the `Apply`: into the scan it filters, or as a
+  `Filter` on the input. Any shape moves whose variables can be listed and whose
+  functions are repeatable. Every name must be visible in the input: `MATCH
+  (label:C) WITH count(*) AS n CALL uni.schema.labels() YIELD label WHERE label =
+  'C'` names the call's result, not the dropped node. `Apply` has no filter of its
+  own any more: `Apply.input_filter` and its row-map evaluator, which dropped a
+  stored `2` under `a.x = 2.0`, are removed. The walk down to the `Apply` does not
+  cross a `Limit` (the predicate ran before the rows a `LIMIT` keeps:
   `CALL … YIELD … WITH a, c, echo ORDER BY a.id LIMIT 3 MATCH (a)-[:R]->(z)
   WHERE a.x > c.x` returned rows of a fourth `a` in the indexed schema), an
   `Aggregate`, or a `Project` that rebinds a name (below `WITH a.x AS a` the
@@ -5409,8 +5442,7 @@ rows. The exec sorts its output by score descending (vid ascending on ties)
 because the `LIMIT`-sizing relies on it; the native path already did, a plugin
 `IndexHandle` need not.
 
-`replace_scan_with_knn` and `rewrite_target_reachable(RewriteTarget::Knn)` no
-longer descend `Limit`. They did, so `MATCH (n:N) WITH n LIMIT 5 WHERE n.emb ~= q`
+The KNN rewrite does not descend `Limit`. It did, so `MATCH (n:N) WITH n LIMIT 5 WHERE n.emb ~= q`
 became `Limit(5, VectorKnn)` — the 5 nearest neighbours of the whole label, not a
 selection among the 5 rows the `WITH` kept. A `~=` left in the predicate after
 step 1 is refused by `reject_unplanned_approx_eq` with an error naming
@@ -5418,7 +5450,7 @@ step 1 is refused by `reject_unplanned_approx_eq` with an error naming
 `ApproxEq (~=) not yet supported`.
 
 Under `WhereScope::Optional { created }` the KNN rewrite runs when the `~=`
-variable is in `created` and its scan is `optional` (`optional_scan_reachable`).
+variable is in `created` and its scan is `optional` (`Reader::OwnOptional`).
 The `VectorKnn` inherits `optional`, and `GraphVectorKnnExec` emits one all-NULL
 row (identity columns become nullable) when nothing qualifies; an inline
 property filter kept above it becomes a `Filter` with `optional_variables =
@@ -8424,13 +8456,9 @@ green, because `map_to_schemaless_output_schema` re-resolves every projected
 property and the labels from L0 by vid and tombstones are filtered after the
 merge; it is kept so the scan does not depend on that overlay. A `WHERE`
 conjunct is pushed into the undeclared label's `ScanMainByLabels` as it is
-into `Scan` and `ScanAll` (`rewrite_target_reachable`, `optional_scan_reachable`,
-`push_predicate_to_scan`); `finalize_schemaless_scan` applies the filter in
-full above the scan, so this is the inline `(a:E {uid: $s})` form. The
-cross-product arm of `push_predicate_to_scan` picks its side with
-`find_scan_label_id`, which does not see a `ScanMainByLabels`; it now also asks
-`rewrite_target_reachable`, or the predicate went to the side not binding the
-variable and was lost (measured with that check removed: 2,000 rows for 1).
+into `Scan` and `ScanAll` (`QueryPlanner::place`); `finalize_schemaless_scan`
+applies the filter in full above the scan, so this is the inline
+`(a:E {uid: $s})` form.
 Unflushed lookup: `V → ≤ 1` at 2k and 8k, label-less, undeclared-label inline
 and undeclared-label `WHERE` (was `V` for the last); label-less write loop
 worst statement `2099 → ≤ 2` at 2k.
@@ -11410,6 +11438,17 @@ under `crates/uni/tests/common/` that fails with the fix reverted.
   of 1 (`Graph6[6]`), then mapped with an oracle — `MATCH (a) OPTIONAL MATCH p`
   ≡ `MATCH (a) MATCH p` ⊎ `MATCH (a) WHERE NOT EXISTS { MATCH p }` padded with
   NULL (`bugs::optional_match_clause_close`).
+- `(n:A|B)` in an OPTIONAL clause is one optional scan per label, and each
+  label without nodes emits a NULL row, so such a clause counts as several
+  steps and is closed too.
+- A bound relationship or node walked again gets a temporary name
+  (`__rebound_<name>`), the same one in every clause. When an earlier clause
+  left that column below, the planner puts a `Project` of the variables in
+  scope before the next clause; otherwise a relationship matched a third time
+  was compared with the edge the second match walked, and matched every edge.
+  For the same reason only an unbound target's edge column counts for
+  relationship uniqueness: a bound target's names an earlier clause's edge
+  (`bugs::predicate_placement::a_later_clause_may_walk_the_same_relationship`).
 - Mutually recursive Locy rules keep their own facts: `FixpointExec` exposes
   each rule's output (`per_rule_output`), and a stratum's rules are sorted so
   their order is the same on every run (`locy::locy_mutual_recursion_per_rule_facts`).
@@ -11420,7 +11459,7 @@ under `crates/uni/tests/common/` that fails with the fix reverted.
   and, now, from a variable-length step variable's `List<Edge>` column
   (`UsedEdgeIds`, `collect_used_edge_columns`); an anonymous variable-length
   relationship in a clause with another relationship is given a hidden
-  `_anon_N` step variable so it has one (`name_anonymous_variable_length`),
+  `_anon_N` step variable so it has one (`name_anonymous_relationships`),
   which also keeps it off the reachability path. Before, a fixed hop after
   `-[*1..2]-` could walk back along an edge the variable-length hop had
   used: 221 rows where brute force gives 104 (`bugs::vlp_relationship_uniqueness`).
