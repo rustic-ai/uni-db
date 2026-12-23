@@ -386,6 +386,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - OGM: an assignment that validation refuses no longer marks the entity as changed. An unknown field name made every later `commit()` raise.
 - A write that reads one element of a long list or map parameter per row (`UNWIND $rows AS i CREATE (:N {v: $l[i]})`, and the same in `MERGE`, `SET`, `FOREACH` and `CALL {}`) no longer copies the whole parameter for every row. Time was proportional to rows times length. `WITH $l AS l` in front no longer changes that (#370).
 - A value that nothing reads after it is no longer copied into every row an `UNWIND`, `MATCH`, `CALL` or list comprehension makes. One unread 256 KiB value cost about 280 MiB at 1,024 rows. A value that is read after an `UNWIND` or a reading `CALL {}` is still copied per row, but in batches of about 16 MiB (#373).
+- A database that is shut down frees its memory. Every open and shutdown kept about 0.8 MiB (#371).
 - `CALL { RETURN rand() AS r }` runs once per row. Rows with equal values shared one result.
 - A `NOT NULL` auto-embedded column can be bulk-loaded and works with `defer_embeddings`. A row without source text is still refused.
 - Indexes left `ONLINE` or `BUILDING` with nothing built are rebuilt at the next writable open, and a failed build is listed as `FAILED` or `STALE` instead of `ONLINE`.
