@@ -48,7 +48,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectStorePath;
 use uni_common::core::fork::ForkId;
 
-use crate::runtime::id_allocator::IdAllocator;
+use crate::runtime::id_allocator::{AllocatorOptions, IdAllocator};
 
 /// Default batch size — matches the primary allocator's default
 /// (`UniBuilder::build` reserves 1000 IDs at a time).
@@ -80,8 +80,27 @@ pub async fn new_for_fork(
     fork_id: &ForkId,
     batch_size: u64,
 ) -> Result<IdAllocator> {
+    open_for_fork(store, fork_id, batch_size, (0, 0)).await
+}
+
+/// [`new_for_fork`] for an allocator that never starts below `floor`, a
+/// `(vid, eid)`, whatever its file says.
+///
+/// # Errors
+///
+/// Same as [`new_for_fork`].
+pub async fn open_for_fork(
+    store: Arc<dyn ObjectStore>,
+    fork_id: &ForkId,
+    batch_size: u64,
+    floor: (u64, u64),
+) -> Result<IdAllocator> {
     let path = id_allocator_path(fork_id);
-    IdAllocator::new(store, path, batch_size).await
+    let options = AllocatorOptions {
+        floor,
+        ..AllocatorOptions::default()
+    };
+    IdAllocator::open(store, path, batch_size, options).await
 }
 
 /// Convenience for callers who want an `Arc<IdAllocator>`.

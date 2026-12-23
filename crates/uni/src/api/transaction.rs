@@ -910,7 +910,7 @@ impl Transaction {
         self.gate
             .run(self.bounded_write(async {
                 writer
-                    .update_vertex_with_labels(vid, props, &[label.to_string()], Some(&self.tx_l0))
+                    .replace_vertex_row(vid, props, &[label.to_string()], Some(&self.tx_l0))
                     .await
                     .map(|_| ())
                     .map_err(writer_error)
@@ -1008,6 +1008,14 @@ impl Transaction {
         // the commit (bug #15).
         self.gate
             .run(self.bounded_write(async {
+                writer
+                    .check_endpoints_exist(
+                        edge_type,
+                        edges.iter().map(|(src, dst, _)| (*src, *dst)),
+                        Some(&self.tx_l0),
+                    )
+                    .await
+                    .map_err(writer_error)?;
                 for ((src_vid, dst_vid, props), eid) in edges.into_iter().zip(eids) {
                     writer
                         .insert_edge(

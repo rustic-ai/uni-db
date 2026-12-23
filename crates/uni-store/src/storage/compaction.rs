@@ -237,6 +237,10 @@ impl Compactor {
         let mut vertex_labels: HashMap<Vid, Vec<String>> = HashMap::new();
         let mut created_at: HashMap<Vid, i64> = HashMap::new();
         let mut updated_at: HashMap<Vid, i64> = HashMap::new();
+        // A CRDT's value in each row, null where the row has none, and the
+        // latest deletion.
+        let mut crdt_rows: HashMap<(Vid, String), Vec<(u64, Value)>> = HashMap::new();
+        let mut tombstones: HashMap<Vid, u64> = HashMap::new();
 
         let mut rows_processed = 0;
 
@@ -317,6 +321,8 @@ impl Compactor {
                         current_entry.0.clear(); // Clear properties on delete
                         *current_version = version;
                     }
+                    let deleted_at = tombstones.entry(vid).or_insert(version);
+                    *deleted_at = version.max(*deleted_at);
                     continue;
                 }
 
@@ -378,15 +384,34 @@ impl Compactor {
                         .or_insert(col.value(i));
                 }
 
-                crdt_merges += Self::merge_row_into_state(
+                // Set aside: they merge in version order, below.
+                for name in &crdt_props {
+                    crdt_rows
+                        .entry((vid, name.clone()))
+                        .or_default()
+                        .push((version, row_props.remove(name).unwrap_or(Value::Null)));
+                }
+                Self::merge_row_into_state(
                     row_props,
                     null_props,
                     version,
                     current_entry,
                     current_version,
-                    &crdt_props,
-                    self.storage.plugin_registry().map(|a| a.as_ref()),
-                )?;
+                );
+            }
+        }
+
+        let registry = self.storage.plugin_registry().map(|a| a.as_ref());
+        for ((vid, name), mut rows) in crdt_rows {
+            if let Some(deleted_at) = tombstones.get(&vid) {
+                rows.retain(|(version, _)| version > deleted_at);
+            }
+            let (merged, merges) = Self::fold_crdt_rows(rows, registry)?;
+            crdt_merges += merges;
+            if !merged.is_null()
+                && let Some((props, _)) = vertex_state.get_mut(&vid)
+            {
+                props.insert(name, merged);
             }
         }
 
@@ -548,66 +573,50 @@ impl Compactor {
         Ok(Value::from(serde_json::to_value(crdt_a)?))
     }
 
-    /// Merge row properties into state based on version comparison.
+    /// The value a CRDT has after all its `(version, value)` rows, and how many
+    /// values went into it.
+    ///
+    /// Values join across versions, back to the last row without one: that row
+    /// removed the property, and what is older stays removed.
+    fn fold_crdt_rows(
+        mut rows: Vec<(u64, Value)>,
+        registry: Option<&uni_plugin::PluginRegistry>,
+    ) -> Result<(Value, usize)> {
+        rows.sort_by_key(|(version, value)| (*version, !value.is_null()));
+        let mut merged = Value::Null;
+        let mut merges = 0;
+        for (_, value) in rows {
+            if value.is_null() {
+                merged = Value::Null;
+            } else {
+                merged = Self::merge_crdt_values(&merged, &value, registry)?;
+                merges += 1;
+            }
+        }
+        Ok((merged, merges))
+    }
+
+    /// Lay a row's properties, CRDTs excluded, over the state of its vertex:
+    /// the newest version's values stay.
     fn merge_row_into_state(
         row_props: Properties,
         null_props: Vec<String>,
         version: u64,
         current_entry: &mut (Properties, bool),
         current_version: &mut u64,
-        crdt_props: &HashSet<String>,
-        registry: Option<&uni_plugin::PluginRegistry>,
-    ) -> Result<usize> {
-        // Returned rather than accumulated through an out-param: one more
-        // `&mut` argument would push this past clippy's arity limit, and the
-        // count is genuinely a result of the call.
-        let mut crdt_merges = 0usize;
+    ) {
+        if version < *current_version {
+            return;
+        }
         if version > *current_version {
-            // New version wins for LWW, merge for CRDTs
-            *current_version = version;
-            current_entry.1 = false;
-
-            for (k, v) in row_props {
-                if crdt_props.contains(&k) {
-                    let existing = current_entry.0.entry(k.clone()).or_insert(Value::Null);
-                    *existing = Self::merge_crdt_values(existing, &v, registry)?;
-                    crdt_merges += 1;
-                } else {
-                    current_entry.0.insert(k, v);
-                }
-            }
-
-            // Remove properties explicitly set to NULL in the newer version
-            for null_prop in &null_props {
-                if !crdt_props.contains(null_prop) {
-                    current_entry.0.remove(null_prop);
-                }
-            }
-        } else if version == *current_version {
-            // Same version: merge all
-            current_entry.1 = false;
-            for (k, v) in row_props {
-                if crdt_props.contains(&k) {
-                    let existing = current_entry.0.entry(k.clone()).or_insert(Value::Null);
-                    *existing = Self::merge_crdt_values(existing, &v, registry)?;
-                    crdt_merges += 1;
-                } else {
-                    current_entry.0.insert(k, v);
-                }
-            }
-        } else {
-            // Older version: only merge CRDTs
-            if !current_entry.1 {
-                for (k, v) in row_props {
-                    if crdt_props.contains(&k) {
-                        let existing = current_entry.0.entry(k.clone()).or_insert(Value::Null);
-                        *existing = Self::merge_crdt_values(existing, &v, registry)?;
-                        crdt_merges += 1;
-                    }
-                }
+            // Properties the newer version removed.
+            for name in &null_props {
+                current_entry.0.remove(name);
             }
         }
-        Ok(crdt_merges)
+        *current_version = version;
+        current_entry.1 = false;
+        current_entry.0.extend(row_props);
     }
 
     #[instrument(skip(self), fields(delta_count, duration_ms), level = "info")]

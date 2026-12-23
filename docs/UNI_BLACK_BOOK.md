@@ -912,6 +912,24 @@ Where each path stands:
   flush to quarantine. Content UIDs (`compute_vertex_uid`, `compute_edge_uid`)
   render a map's entries in key order (`storage::vertex::uid_value_rendering`);
   `HashMap` iteration order made two equal maps hash differently.
+- **Removing a CRDT.** A CRDT value merges with every older one it meets, and
+  versions are kept until compaction, so a removal has to end that merge
+  everywhere older state can be. In a buffer it is the explicit null plus an
+  entry in `L0Buffer::vertex_removals` / `edge_removals`, which stays when a new
+  value replaces the null: `accumulate_crdt_from_l0`, the batch overlays, the
+  commit-time seeding and `merge_validated` stop there. In storage it is a row
+  without the value: `fold_vertex_rows`, `fetch_prop_from_storage`,
+  `replay_edge_delta_rows` and `Compactor::fold_crdt_rows` sort a vertex's or
+  edge's rows by version and drop what is older than such a row. A property
+  removed and written again within one buffer has no such row, so the flush
+  writes one (`Writer::removal_row`) at the version below the entity's own; a
+  commit's removal therefore takes a version of its own. The WAL carries it the
+  same way, as a record with the null ahead of the record with the value. No
+  stored format changed. A transaction whose value was built on state removed
+  since it began is refused at commit (`occ::built_on_removed_state`, and
+  `WriteSet::removed` against `WriteSet::merged` for writes the CRDT carve-out
+  keeps out of the write set). With `ssi_enabled = false` the second check does
+  not run, so a removal that was also flushed before the late commit is missed.
 - **Read paths** honour `UniConfig::crdt_decode_mode`: `Strict` (default)
   returns a typed error; `Lenient` quarantines (logs, returns the stored value
   unchanged, `NULL` only if the bytes do not parse). Property-manager reads
@@ -1005,7 +1023,7 @@ EdgeTypeMeta {
 }
 ```
 
-Declared endpoints are enforced on write (wave P1, G2). `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::check_label_removal_keeps_edges_declared`, probing the CSR + L0 overlay with `get_neighbors`). Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
+Declared endpoints are enforced on write (wave P1, G2). `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::check_label_removal_keeps_edges_declared`, probing the CSR + L0 overlay with `get_neighbors`). Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. An edge type that declares no labels for an end accepts any vertex there, but it must exist: the paths that take ids from the caller (`bulk_insert_edges`, `BulkWriter::insert_edges`) refuse a deleted or unknown one with `UniError::Constraint` (`Writer::check_endpoints_exist`). Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
 
 ### PropertyMeta
 
@@ -2207,7 +2225,7 @@ Every edge a writer commits is dual-written into the manager's active overlay (`
 
 `compact(published)` keeps one invariant: **a Main CSR never holds the only copy of an edge.** A CSR is rebuilt from storage whenever it is evicted, invalidated or re-warmed (semantic compaction re-warms every adjacency it rewrote), so an unflushed edge folded into it would vanish at the next rebuild. A first version of this change folded every overlay insert into the CSR and lost edges under load exactly that way (`bugs::issue46_compaction_race`, 9 of 42 parallel runs short by 1 to 3 edges); it is why only published inserts are folded.
 
-- folds the frozen segments' **published** inserts (`PublishedThrough::covers`) into the Main CSR of every `(edge_type, direction)` that **has one**, installing it only over the CSR it started from (`SlotTable::replace_if`; a CSR a concurrent warm replaced keeps all its overlay entries instead); unpublished inserts stay in the residual segment;
+- folds the frozen segments' **published** inserts (`PublishedThrough::covers`) into the Main CSR of every `(edge_type, direction)` that **has one**, installing it only over the CSR it started from (`SlotTable::replace_if`; a CSR a concurrent warm replaced keeps all its overlay entries instead); unpublished inserts stay in the residual segment; A published manifest's version covers every row below it, which is not enough: a flush that failed or whose future was dropped leaves its buffer in `pending_flush` with rows below the version of the next manifest. The writer therefore excludes `L0Manager::pending_edge_versions` as well as the versions of unpublished bulk loads.
 - records every overlay tombstone in the shadow under both directions;
 - for an `(edge_type, direction)` with **no** Main CSR (never warmed, or evicted) builds no CSR. A CSR built from the overlay alone would hide every edge already in storage, because readers warm only keys without one; this was a silent data-loss bug (a type written but not traversed this session lost its stored edges from every later traversal once a compaction ran). Its entries go to a residual frozen segment, minus those the flush's published manifest covers (`PublishedThrough`: version at or below the manifest's `version_high_water_mark`, and not an unpublished bulk version or a version the bulk gate hides), which the next warm reads from storage. Tombstones the manifest does not cover stay in the residual too.
 - A warm that started reading storage before the flush published would install a CSR without that flush's edges, so every warm registers its key in `warms_in_flight` while it reads, and compaction leaves all overlay entries of such a key in place (no fold, no drop). A warm that registers after compaction looked started after the publish, so its read already holds what compaction takes out of the overlay. (Retrying a warm whenever a compaction moved entries would not terminate under continuous writes if each read outlasts the compaction interval.)
@@ -2819,6 +2837,8 @@ L0Buffer {
     mutation_stats: MutationStats,               // Statement side-effect counters (see below)
     estimated_size: usize,                       // O(1) maintained estimate
     constraint_index: HashMap<Vec<u8>, Vid>,     // Unique constraint lookups
+    constraint_keys_by_vid: HashMap<Vid, Vec<KeySlot>>, // Key held or given up, per constraint
+    vertex_removals: Removals<Vid>,              // Properties removed here (edge_removals alike)
     wal: Option<Arc<WriteAheadLog>>,             // Durability
     wal_lsn_at_flush: u64,                       // WAL LSN at rotation
     // Version tracking
@@ -2878,7 +2898,7 @@ The L0Manager coordinates this chain:
 ```rust
 L0Manager {
     current: RwLock<Arc<RwLock<L0Buffer>>>,               // Active L0
-    pending_flush: RwLock<Vec<Arc<RwLock<L0Buffer>>>>,     // L0s being flushed
+    pending_flush: RwLock<PendingBuffers>,       // L0s being flushed; no plain iterator
 }
 ```
 
@@ -6521,9 +6541,10 @@ TYPE` / `ALTER ... ADD PROPERTY`, `uni.schema.createLabel` /
    `Schema::constraints_added_in`) and calls
    `Executor::prepare_constraint_declaration`: take the writer's declaration
    lock, flush the targets' committed L0 (`flush_before_declaration`), and
-   check the existing rows through Cypher (`check_constraint_holds`):
-   `IS NULL` for EXISTS / NODE KEY members, a grouped `collect(id(n))` for
-   UNIQUE keys, the write path's evaluator for CHECK. A violation is
+   check the existing rows (`check_constraint_holds`), read through Cypher and
+   judged by the write path's functions: `check_presence` for EXISTS, CHECK and
+   the members of a NODE KEY, `key_of` for keys, which are compared by hash
+   first and in full where hashes meet. A violation is
    `UniError::Constraint` naming the constraint and a row. The flush matters
    for enforcement afterwards: L0 rows written before the declaration carry no
    key for it in `constraint_index` / `edge_constraint_index`, so the probe
@@ -6540,15 +6561,57 @@ append.
 Constraint DDL on a forked session is refused up front
 (`refuse_constraint_ddl_on_fork`): the fork's merged catalog is never saved.
 
-**Enforcement.** `Writer::write_edge_row` (Cypher CREATE / MERGE / SET /
-REMOVE, COPY FROM, `bulk_insert_edges`, the promote sink, fork writers)
-resolves the edge type name from its id when the caller passed none and runs
-`validate_edge_constraints`, which enforces UNIQUE, NODE KEY, EXISTS and CHECK
-for edges as `validate_vertex_constraints_for_label` does for vertices; an
-unknown kind refuses the write. `BulkWriter::insert_edges` runs
-`validate_edge_batch_constraints` (in-batch, in-load and committed-horizon
-uniqueness, EXISTS, CHECK) when `validate_constraints` is on. Every
-constraint refusal is the typed `UniError::Constraint`, which reaches the
+**Enforcement.** `uni-store/src/runtime/constraints.rs` is the only place that
+says which key a row has and whether it is taken. Its callers are the row write
+(`Writer::write_vertex_row`, `write_edge_row`), the batch write
+(`insert_vertices_batch`), the bulk writer and appender
+(`BulkWriter::validate_batch_constraints`, with `validate_constraints` on), a
+relabel (`Writer::relabel_vertex`), WAL recovery (`rebuild_constraint_index`)
+and the declaration above.
+
+| Function | Answers |
+|---|---|
+| `value_key` | bytes two values share exactly when Cypher's `=` holds; `None` for a value that does not equal itself (`null`, NaN, a list or map with one) |
+| `serialize_constraint_key` | shape length, shape (owner, sorted property names), then the members' `value_key`s |
+| `check_row` | vector widths, NOT NULL, EXISTS, CHECK, NODE KEY presence, and the row's keys; an unknown constraint kind refuses the row |
+| `BatchCheck` | the same for many rows, plus repeats in the batch and in the load, with one probe per constraint |
+| `HorizonProbe::first_held_key`, `first_held_ext_id` | whether another live entity holds a key or `ext_id` |
+
+*Equality.* A member is compared in the form its column gives back
+(`stored_form`): `0.1` in a FLOAT32 column is the nearest `f32`. A key therefore
+does not change when its row is flushed. A row with an absent or null member has
+no key under UNIQUE; NODE KEY refuses it.
+
+*The probe has two steps.* First candidates, from the buffers' key indexes and
+then storage. The buffers come first: one that finishes flushing in between was
+seen there, and one that finished earlier is in storage. Each candidate is then
+read as it is now (`current_keys`: its labels, tombstones and unflushed changes
+included) and counts only if it still has an equal key. So a candidate source may
+name too many entities, never too few. "Cannot be expressed" used to be read as
+"not there", which let duplicates of dates and lists through.
+
+- A label whose key members are all String, Int, Float64 or Bool is asked by a
+  filter on its table, up to 1,024 keys a scan. `0.0` is asked for as a range,
+  because storage tells it from `-0.0`.
+- Any other key, and every edge key, is answered by `KeyCandidates`
+  (owned by `L0Manager`, so a fork has its own): sorted `(hash of the key, id)`
+  pairs, 16 bytes an entity. Edges need it because compaction folds their delta
+  rows away and leaves the properties only in the `props_json` blob of the main
+  edges table, which no filter can look into. A map is built by one scan, for
+  edge types at a writable open (`Writer::prepare_edge_keys`, primary and fork)
+  and otherwise at first use. It is extended by `L0Manager::complete_flush`,
+  before the buffer leaves the pending list, and by a bulk load around its
+  publish (`BulkWriter::offer_held_keys`). A snapshot restore and a re-driven
+  bulk load drop all maps. Keys given up stay as stale candidates; a map with
+  more than twice its built size plus 2^20 entries is rebuilt.
+
+*The buffers' key indexes* (`constraint_index`, `edge_constraint_index`) hold one
+slot per constraint and entity (`KeySlot`): the key held, or `Vacant` for one
+given up by `SET`, `REMOVE` or a relabel. A commit merges the slots, so the main
+buffer learns that a key was given up. `L0Chain::key_holder` ignores an entry
+that a newer buffer gave up.
+
+Every constraint refusal is the typed `UniError::Constraint`, which reaches the
 caller as that variant through every boundary (see "Typed errors across
 boundaries").
 
@@ -8434,7 +8497,7 @@ Triggers react to mutations. A `TriggerPlugin` (see [Part XVII](#part-xvii-plugi
 - `old_value` is the entity's user property map, whether the pre-image came from the L0 chain or from storage (`PreExistingProbe::extend_with_l1`): declared columns and `ext_id`, plus the undeclared properties unpacked from `overflow_json`; no `_`-prefixed storage column and never the blob. The L1 probe used to copy every column, so a flushed vertex's pre-image carried `overflow_json` (its undeclared properties nested under it), `_deleted`, `_uid`, `_created_at` and `_updated_at` (`triggers::trigger_dispatch::update_pre_image_matches_between_l0_and_flushed_vertex`).
 - The vertex pre-image read (`PreExistingProbe::extend_with_l1`) runs only for vertices whose node event rows something can receive (wave Q): CDC, or a route `TriggerRouter::wants_node_events_for` matches for a `NODE_CREATE` / `NODE_UPDATE` / `NODE_DELETE` row under one of the vertex's labels in the transaction (the rows' labels; an empty label when it has none). `pending_l1_candidates` also leaves out `L0Buffer::created_vertices` (created through `L0Buffer::insert_vertex_with_labels`, allocator-fresh). Before, the built-in node trigger on one label made it run for every vertex of every commit. Measured with the probe's `uni::trigger_probe` debug event (`triggers::trigger_vertex_probe_cost`, debug build, loaded 22-core box), no user trigger: 1M-vertex `SET` on flushed vertices 18.0 s, 1M creates beside 1M flushed 53.9 s, now not run (commit 67.5 s -> 13.3 s); with a node trigger on the label, 1M creates beside flushed 34.4 s -> not run, while the `SET` (18.2 s -> 18.1 s) still reads, as it must. At 100k: 0.73-1.07 s per arm -> not run.
 - Edge pre-images come from `PreExistingProbe::extend_edges_with_committed_state`: every EID the transaction writes or deletes (minus those the committed L0 chain shows deleted, and minus `L0Buffer::created_edges` -- edges the transaction created through `L0Buffer::insert_edge` have allocator-fresh ids and no committed state) is read through `PropertyManager::get_batch_edge_props` with a `QueryContext` over the committed L0 chain (pending-flush, then current; never the tx buffer) and the `_all_props` wildcard, so the pre-image is the edge's committed state, L0 over L1, in one batched lookup per commit. `from_l0_chain` alone saw only edges still in L0 and only the newest buffer's row, so a flushed edge was `EDGE_CREATE` with no pre-image on its next update and an `EDGE_DELETE` with none. Edge-delete rows resolve the type name from the tombstone's type id, like writes (`triggers::trigger_edge_pre_image`).
-- Edge delta replay (`PropertyManager::replay_edge_delta_rows`, shared by the single-EID read and `get_batch_edge_props_for_type`, the mutation prefetch) treats the newest live delta row as the edge's whole state (CRDT columns still join across versions) and includes `overflow_json`. Every delta row is a whole row: every edge write, including a `SET` under `partial_lance_writes`, flushes as a full-row Append (`Writer::insert_edge_partial_full` delegates to `update_edge`). The partial edge MergeInsert was removed: keyed on `eid` over an append log it failed on two source rows for one edge, dropped edges never flushed before (`WhenNotMatched::DoNothing`), and rewrote every logged row of the edge to one `_version`, tying the replay (`cypher_write::partial_lance_edge_state`).
+- Edge delta replay (`PropertyManager::replay_edge_delta_rows`, shared by the single-EID read and `get_batch_edge_props_for_type`, the mutation prefetch) treats the newest live delta row as the edge's whole state (CRDT columns still join across versions, back to the last row that has none; see "Removing a CRDT") and includes `overflow_json`. Every delta row is a whole row: every edge write, including a `SET` under `partial_lance_writes`, flushes as a full-row Append (`Writer::insert_edge_partial_full` delegates to `update_edge`). The partial edge MergeInsert was removed: keyed on `eid` over an append log it failed on two source rows for one edge, dropped edges never flushed before (`WhenNotMatched::DoNothing`), and rewrote every logged row of the edge to one `_version`, tying the replay (`cypher_write::partial_lance_edge_state`).
 - Vertex rows are whole rows too (wave P1, VPK): `Writer::insert_vertex_partial_full` and `insert_vertex_partial` store a full row through `update_vertex_with_labels`, and `L0Buffer::vertex_partial_keys`, the flush's per-label partial batch, `VertexDataset::build_partial_record_batch` / `merge_insert_batch`, the partial constraint validator and `l0_visibility::has_partial_vertex_keys` are gone. The partial path was reachable only through the writer's non-transactional entry points (the commit merge never carried `vertex_partial_keys`), and there, with the flag on, it was wrong: a `MergeInsert` keyed on `_vid` updates every stored version of the vertex, so properties removed earlier in the flush window came back after the flush (A), a property removed in an earlier flushed row came back after compaction (B), and a vertex created and updated in one window had no row to match and was gone after the flush (C). Measured on df777cb3e by `cypher_write::partial_lance_vertex_state` (4 of 8 failed; the Cypher arms passed because they never reached the path). `uni_partial_writes_total` counted calls that the commit merge then discarded, and is no longer emitted. `partial_lance_writes` is inert.
 
 Triggers can be declared from Cypher via `CALL uni.plugin.declareTrigger(...)` (see Part VIII) or registered as a compiled `TriggerPlugin`. Either way the predicate is compiled when the trigger is installed, and refused there if it does not compile (see [Surface Traits Reference](#surface-traits-reference)).
@@ -10322,7 +10385,7 @@ Phase 1 shipped read-only forks. Phase 2 made forks writable. Phase 3 enabled ne
 A fork's on-disk presence spans several artifacts:
 
 - **Lance branch tree.** Each fork has one Lance branch per Lance dataset it owns. The branches sit under `<dataset>.lance/_refs/branches/{branch_name}.json` and chain to their parent via Lance's `base_paths`. A primary-rooted fork's branches chain to `main`; a nested fork's branches chain to *the parent fork's branch* (see "Fork Trees and Read Resolution" below).
-- **Per-fork allocator** at `catalog/forks/{fork_id}/id_allocator.json`. Bootstrapped from primary's VID/EID high-water-mark at fork creation so the fork's ID streams don't collide with primary's pre-existing rows that the fork reads through `base_paths`.
+- **Per-fork allocator** at `catalog/forks/{fork_id}/id_allocator.json`. Bootstrapped from primary's VID/EID high-water-mark at fork creation so the fork's ID streams don't collide with primary's pre-existing rows that the fork reads through `base_paths`. At fork open it gets the primary's ID floor (`writer_factory::id_floor`): the fork point's marks and those of the fork's latest manifest, the ids in the tables the fork reads when the file is missing, and after the WAL replay the ids in L0. A fork whose file was lost used to start at 0 and overwrite its own rows.
 - **Per-fork WAL stream** at `wal_forks/{fork_id}/`. Each commit on the fork appends WAL entries here; replay runs at `at_fork` time on session open. The flat `wal_forks/` prefix (not `wal/forks/`) avoids collision with primary's WAL listing under recursive `ObjectStore::list`.
 - **Per-fork schema overlay** at `catalog/fork_schemas/{fork_id}.json`. A `SchemaDelta` storing added labels, added edge types, added properties, and the names of schemaless edge types the fork interned; merged onto primary's schema at session open time to produce the fork's merged `SchemaManager`. Empty by default; populated through `Session::fork_schema()` under strict-schema mode (or implicitly through `BranchedBackend` dynamic-branch materialization under schemaless mode).
 - **Registry entry** in `catalog/fork_registry.json`. A `BTreeMap<String, ForkInfo>` keyed by name, holding `(id, name, parent_fork_id, parent_snapshot_id, schema_version_at_creation, datasets: BTreeMap<dataset → branch>, status, ttl_expires_at)`.

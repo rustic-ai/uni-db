@@ -66,7 +66,7 @@ async fn repro_fts_search_resurrects_tombstoned_l0_vertex() {
     let ctx = QueryContext::new_with_pending(
         Arc::new(RwLock::new(later)),
         None,
-        vec![Arc::new(RwLock::new(earlier))],
+        uni_store::runtime::PendingBuffers::from_oldest_first([Arc::new(RwLock::new(earlier))]),
     );
 
     let results = storage

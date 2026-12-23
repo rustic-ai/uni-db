@@ -742,17 +742,23 @@ let bulk = tx.bulk_writer()
     .build()?;
 ```
 
-CHECK validation covers a single `property <op> literal` comparison (`=`, `!=`/`<>`, `>`, `<`, `>=`, `<=`) and is identical on the bulk and transactional write paths — both go through one evaluator. Spacing around the operator is irrelevant: `CHECK (age>=18)` and `CHECK (age >= 18)` are the same constraint. An expression that does not reduce to those three tokens is accepted and stored, but logs a warning and permits the write; one that does reduce to three tokens but whose operands cannot be ordered — a right-hand side naming a second property, say — fails the write with a comparison error rather than a constraint violation. Numeric comparisons — including `=` and `!=` — compare across `Int` and `Float`, so `CHECK (score = 5)` holds for a stored `5.0` whether the row arrives via `BulkWriter` or `tx.execute`.
+CHECK validation covers a single `property <op> literal` comparison (`=`, `!=`/`<>`, `>`, `<`, `>=`, `<=`) and is identical on the bulk and transactional write paths — both go through one evaluator. Spacing around the operator is irrelevant: `CHECK (age>=18)` and `CHECK (age >= 18)` are the same constraint. Any other expression is refused when the constraint is declared; operands that cannot be ordered, such as text against a number, fail the write with a comparison error rather than a constraint violation. Numeric comparisons — including `=` and `!=` — compare across `Int` and `Float`, so `CHECK (score = 5)` holds for a stored `5.0` whether the row arrives via `BulkWriter` or `tx.execute`.
+
+UNIQUE and NODE KEY compare a row with the rest of its batch, the rest of the load and everything committed, flushed or not, for values of every type; [Constraints](cypher-querying.md#constraints) says when two values are equal. `ext_id` is checked in the same way, across all labels. An edge must name two vertices that exist, in the load or in the database.
+
+The first load or write to an edge type with a UNIQUE or NODE KEY constraint can wait for its stored edges to be scanned once per open database; the scan runs when the database is opened, and the keys then take 16 bytes of memory per edge.
 
 ### Common Errors
 
 | Error (message starts with) | Cause | Solution |
 |-------|-------|----------|
 | `Label '...' not found in schema` | The label is not declared | Declare the label before the bulk load |
-| `vector dimension mismatch at row N` | Wrong embedding size | Ensure every vector has the declared width |
-| `UNIQUE constraint violation at row N` | Duplicate key in the batch, or a key that conflicts with a loaded or committed row | Deduplicate source data or change the constraint |
-| `NOT NULL constraint violation at row N` | A `NOT NULL` property is missing or null | Fix source data |
-| `EXISTS constraint violation at row N` | A property an `EXISTS` constraint requires is missing | Fix source data |
+| `vector dimension mismatch` | Wrong embedding size | Ensure every vector has the declared width |
+| `at row N: Duplicate composite key` | Another row of the batch or the load, or a committed one, has the key; the message names it | Deduplicate source data or change the constraint |
+| `at row N: ext_id '...' already exists` | A vertex with that `ext_id` exists, under any label | Deduplicate source data |
+| `at row N: NOT NULL constraint violation` | A `NOT NULL` property is missing or null | Fix source data |
+| `at row N: EXISTS constraint` / `NODE KEY constraint` | A property the constraint requires is missing or null | Fix source data |
+| `source vertex N of an edge` / `target vertex N` `... does not exist` | The edge names a vertex that was deleted or never created | Load the vertices first |
 
 Properties the schema does not declare are not an error: they are stored as schemaless (overflow) properties.
 

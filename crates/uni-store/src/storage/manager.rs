@@ -7334,7 +7334,7 @@ fn extract_embedding_from_props(
 /// → transaction. Earliest first, so a later buffer's write wins.
 fn l0_buffers_in_precedence(ctx: &QueryContext) -> Vec<Arc<parking_lot::RwLock<L0Buffer>>> {
     let mut buffers: Vec<Arc<parking_lot::RwLock<L0Buffer>>> =
-        ctx.pending_flush_l0s.iter().map(Arc::clone).collect();
+        ctx.pending_flush_l0s.oldest_first().cloned().collect();
     buffers.push(Arc::clone(&ctx.l0));
     if let Some(ref txn) = ctx.transaction_l0 {
         buffers.push(Arc::clone(txn));

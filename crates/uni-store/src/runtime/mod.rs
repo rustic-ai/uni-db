@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 pub mod columnar_scan;
+pub mod constraints;
 pub mod context;
 pub mod counters;
 /// Embedding-capability mapping (task→heads) and per-alias head requirements,
@@ -30,7 +31,7 @@ pub mod working_graph;
 pub mod writer;
 
 pub use l0::L0Buffer;
-pub use l0_manager::L0Manager;
+pub use l0_manager::{L0Chain, L0Manager, LayerAnswer, PendingBuffers};
 // Threads through the executor as `Option<SnapshotView>`; only ever constructed
 // when a transaction pins a snapshot (`UniConfig::ssi_enabled`, default on).
 // See `L0Manager::pin_snapshot`.

@@ -12,16 +12,16 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
  use metrics;
  use std::collections::{HashMap, HashSet};
  use std::sync::Arc;
-@@ -236,8 +234,6 @@
+@@ -235,8 +233,6 @@
          let mut vertex_state: HashMap<Vid, (Properties, bool)> = HashMap::new();
          let mut vertex_versions: HashMap<Vid, u64> = HashMap::new();
          let mut vertex_labels: HashMap<Vid, Vec<String>> = HashMap::new();
 -        let mut created_at: HashMap<Vid, i64> = HashMap::new();
 -        let mut updated_at: HashMap<Vid, i64> = HashMap::new();
- 
-         let mut rows_processed = 0;
- 
-@@ -267,23 +263,6 @@
+         // A CRDT's value in each row, null where the row has none, and the
+         // latest deletion.
+         let mut crdt_rows: HashMap<(Vid, String), Vec<(u64, Value)>> = HashMap::new();
+@@ -270,23 +266,6 @@
                  .column_by_name("_labels")
                  .and_then(|c| c.as_any().downcast_ref::<arrow_array::ListArray>());
  
@@ -45,7 +45,7 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
  
              for i in 0..batch.num_rows() {
                  let vid = Vid::from(vid_col.value(i));
-@@ -342,38 +321,6 @@
+@@ -352,38 +331,6 @@
                      }
                  }
  
@@ -81,10 +81,10 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
 -                        .or_insert(col.value(i));
 -                }
 -
-                 crdt_merges += Self::merge_row_into_state(
-                     row_props,
-                     null_props,
-@@ -404,13 +351,11 @@
+                 // Set aside: they merge in version order, below.
+                 for name in &crdt_props {
+                     crdt_rows
+@@ -433,13 +380,11 @@
  
          let kept_rows: usize = kept.iter().map(RecordBatch::num_rows).sum();
          if !valid_vertices.is_empty() || kept_rows > 0 {

@@ -43,7 +43,10 @@ fn tombstone_in_newer_buffer_is_ignored_by_probe() {
     // first, exactly how the probe iterates get_pending_flush().
     let current = Arc::new(RwLock::new(L0Buffer::new(2, None)));
     let pending = vec![Arc::new(RwLock::new(b1)), Arc::new(RwLock::new(b2))];
-    let mgr = L0Manager::from_snapshot(current, pending);
+    let mgr = L0Manager::from_snapshot(
+        current,
+        uni_store::runtime::PendingBuffers::from_oldest_first(pending),
+    );
 
     // tx_l0: the recreate of V (references V so the probe considers it).
     let mut tx_l0 = L0Buffer::new(3, None);

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-#[cfg(feature = "lance-backend")]
-use crate::backend::table_names;
-use crate::backend::types::{CmpOp, FilterExpr, Scalar};
+use crate::backend::types::{FilterExpr, Scalar};
+use crate::runtime::constraints::{
+    BatchCheck, HorizonProbe, KeySlot, Owner, RowKey, check_row, duplicate_key, key_slots,
+};
 use crate::runtime::context::QueryContext;
 use crate::runtime::embed_caps::is_multivector_property;
 use crate::runtime::flush_coordinator::{
     FinalizeFn, FlushCoordinator, FlushOutcome as AsyncFlushOutcome, RotatedFlush, SharedFlushCtx,
 };
 use crate::runtime::id_allocator::IdAllocator;
-use crate::runtime::l0::{L0Buffer, TombstoneEntry, serialize_constraint_key};
-use crate::runtime::l0_manager::L0Manager;
+use crate::runtime::l0::{L0Buffer, Removals, TombstoneEntry, nulls_of};
+use crate::runtime::l0_manager::{L0Manager, LayerAnswer, PendingBuffers};
 use crate::runtime::l0_visibility;
 use crate::runtime::property_manager::PropertyManager;
 use crate::runtime::wal::WriteAheadLog;
@@ -33,7 +34,7 @@ use uni_common::Value;
 use uni_common::config::UniConfig;
 use uni_common::core::fork::ForkId;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{ConstraintTarget, ConstraintType, IndexDefinition};
+use uni_common::core::schema::{ConstraintTarget, IndexDefinition};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_xervo::error::RuntimeError;
 use uni_xervo::runtime::ModelRuntime;
@@ -550,6 +551,26 @@ pub fn crdt_declared_form(
         )));
     }
     Ok(Value::from(serde_json::to_value(&*crdt)?))
+}
+
+/// Whether the CRDT value `state` contains `part`: merging `part` into it
+/// changes nothing. A null contains only a null, and everything contains one.
+///
+/// # Errors
+///
+/// Returns an error if either is not a valid CRDT.
+pub fn crdt_contains(state: &Value, part: &Value) -> Result<bool> {
+    if part.is_null() || state.is_null() {
+        return Ok(part.is_null());
+    }
+    let decode = |value: &Value| -> Result<uni_crdt::Crdt> {
+        let json: serde_json::Value = value.clone().into();
+        Ok(uni_crdt::decode(&json)?.into_inner())
+    };
+    let state = decode(state)?;
+    let mut merged = state.clone();
+    // Another variant shares nothing with it.
+    Ok(merged.try_merge(&decode(part)?).is_ok() && merged == state)
 }
 
 /// Output of [`Writer::flush_stream_l1`]: the built (but not yet
@@ -1512,7 +1533,9 @@ impl Writer {
                 let crdts: Properties = props
                     .iter()
                     .filter(|(key, value)| {
-                        !value.is_null() && Self::is_declared_crdt(&schema, &owner, key)
+                        !value.is_null()
+                            && !l0.edge_removals.contains(*eid, key)
+                            && Self::is_declared_crdt(&schema, &owner, key)
                     })
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
@@ -1958,105 +1981,42 @@ impl Writer {
         }
     }
 
-    /// Rebuild the UNIQUE constraint index on a recovered L0 buffer.
+    /// Record the UNIQUE and NODE KEY keys of every live row of a buffer whose
+    /// rows did not go through the write paths: a replayed one, or a
+    /// transaction's when a constraint was declared while it was open.
     ///
-    /// Scans every recovered vertex's properties and, for each enabled UNIQUE
-    /// constraint whose target label the vertex carries and whose member
-    /// properties are all present, inserts the same constraint key the live
-    /// insert path builds (`serialize_constraint_key`). Tombstoned vertices are
-    /// skipped. Called after [`L0Buffer::replay_mutations`] under the buffer's
-    /// write lock; the schema is already loaded on the `Writer`.
+    /// Without it, a key that lives only in the WAL would be invisible to the
+    /// probe after recovery (Bug #9 Mechanism B).
     fn rebuild_constraint_index(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
-        // Collect entries first to avoid borrowing `vertex_properties`
-        // immutably while mutating `constraint_index` through the same guard.
-        let mut keys: Vec<(Vec<u8>, Vid)> = Vec::new();
-        for (&vid, props) in &l0_guard.vertex_properties {
-            if l0_guard.vertex_tombstones.contains(&vid) {
-                continue;
-            }
-            let Some(labels) = l0_guard.vertex_labels.get(&vid) else {
-                continue;
-            };
-            for label in labels {
-                for constraint in &schema.constraints {
-                    if !constraint.enabled {
-                        continue;
-                    }
-                    let ConstraintTarget::Label(l) = &constraint.target else {
-                        continue;
-                    };
-                    if l != label {
-                        continue;
-                    }
-                    // Rebuild keys for both Unique and NodeKey (uniqueness half).
-                    let Some(unique_props) = constraint.constraint_type.unique_properties() else {
-                        continue;
-                    };
-                    let mut key_values = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = props.get(prop) {
-                            key_values.push((prop.clone(), val.clone()));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        keys.push((serialize_constraint_key(label, &key_values), vid));
-                    }
-                }
-            }
+        // Collected first: the rows are borrowed from the buffer the slots go
+        // into.
+        let vertices: Vec<(Vid, Vec<KeySlot>)> = l0_guard
+            .vertex_properties
+            .iter()
+            .filter(|(vid, _)| !l0_guard.vertex_tombstones.contains(vid))
+            .filter_map(|(vid, props)| {
+                let labels = l0_guard.vertex_labels.get(vid)?;
+                Some((*vid, vertex_key_slots(&schema, labels, props)))
+            })
+            .collect();
+        let edges: Vec<(Eid, Vec<KeySlot>)> = l0_guard
+            .edge_properties
+            .iter()
+            .filter(|(eid, _)| !l0_guard.tombstones.contains_key(eid))
+            .filter_map(|(eid, props)| {
+                let edge_type = l0_guard.edge_types.get(eid)?;
+                Some((
+                    *eid,
+                    key_slots(&schema, Owner::EdgeType(edge_type), Some(props)),
+                ))
+            })
+            .collect();
+        for (vid, slots) in vertices {
+            l0_guard.record_vertex_keys(vid, slots);
         }
-        for (key, vid) in keys {
-            l0_guard.insert_constraint_key(key, vid);
-        }
-
-        // Same rebuild for edge unique/nodekey keys: `replay_mutations` restores
-        // edge properties/types but never repopulates `edge_constraint_index`, so
-        // a WAL-committed-but-unflushed unique edge key would otherwise be invisible
-        // to the edge full-horizon probe after recovery (edge counterpart of Bug #9
-        // Mechanism B).
-        let mut edge_keys: Vec<(Vec<u8>, Eid)> = Vec::new();
-        for (&eid, props) in &l0_guard.edge_properties {
-            if l0_guard.tombstones.contains_key(&eid) {
-                continue;
-            }
-            let Some(edge_type) = l0_guard.edge_types.get(&eid) else {
-                continue;
-            };
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                let ConstraintTarget::EdgeType(t) = &constraint.target else {
-                    continue;
-                };
-                if t != edge_type {
-                    continue;
-                }
-                let Some(unique_props) = constraint.constraint_type.unique_properties() else {
-                    continue;
-                };
-                let mut key_values = Vec::new();
-                let mut all_present = true;
-                for prop in unique_props {
-                    match props.get(prop) {
-                        Some(val) if !val.is_null() => key_values.push((prop.clone(), val.clone())),
-                        _ => {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                }
-                if all_present && !key_values.is_empty() {
-                    edge_keys.push((serialize_constraint_key(edge_type, &key_values), eid));
-                }
-            }
-        }
-        for (key, eid) in edge_keys {
-            l0_guard.insert_edge_constraint_key(key, eid);
+        for (eid, slots) in edges {
+            l0_guard.record_edge_keys(eid, slots);
         }
     }
 
@@ -2156,34 +2116,18 @@ impl Writer {
     /// Must run under `flush_lock` so the overlay cannot change before the
     /// merge, and BEFORE the durable WAL flush (see the call site).
     fn validate_edge_endpoints_overlay(&self, tx_l0: &L0Buffer) -> Result<()> {
-        let chain = self.l0_manager.get_pending_flush();
-        let current = self.l0_manager.get_current();
+        let chain = self.l0_manager.chain(None);
+        let deleted_in = |l0: &L0Buffer, vid: &Vid| {
+            if l0.vertex_properties.contains_key(vid) {
+                Some(false)
+            } else {
+                l0.vertex_tombstones.contains(vid).then_some(true)
+            }
+        };
         let effectively_deleted = |vid: &Vid| -> bool {
-            if tx_l0.vertex_properties.contains_key(vid) {
-                return false;
-            }
-            if tx_l0.vertex_tombstones.contains(vid) {
-                return true;
-            }
-            {
-                let cur = current.read();
-                if cur.vertex_properties.contains_key(vid) {
-                    return false;
-                }
-                if cur.vertex_tombstones.contains(vid) {
-                    return true;
-                }
-            }
-            for frozen in chain.iter().rev() {
-                let g = frozen.read();
-                if g.vertex_properties.contains_key(vid) {
-                    return false;
-                }
-                if g.vertex_tombstones.contains(vid) {
-                    return true;
-                }
-            }
-            false
+            deleted_in(tx_l0, vid)
+                .or_else(|| chain.find(|l0| deleted_in(l0, vid)))
+                .unwrap_or(false)
         };
         for (eid, (src_vid, dst_vid, _etype)) in &tx_l0.edge_endpoints {
             if tx_l0.tombstones.contains_key(eid) {
@@ -2219,11 +2163,13 @@ impl Writer {
         if chain.is_empty() {
             return;
         }
+        // Not a property the transaction removed first: its value starts from
+        // empty.
         for (vid, props) in &tx_l0.vertex_properties {
-            Self::seed_crdt_props(&chain, *vid, props, main_l0);
+            Self::seed_crdt_props(&chain, *vid, props, &tx_l0.vertex_removals, main_l0);
         }
         for (eid, props) in &tx_l0.edge_properties {
-            Self::seed_edge_crdt_props(&chain, *eid, props, main_l0);
+            Self::seed_edge_crdt_props(&chain, *eid, props, &tx_l0.edge_removals, main_l0);
         }
     }
 
@@ -2232,12 +2178,16 @@ impl Writer {
     /// into the current buffer directly and has the same shadowing hazard
     /// during a flush window.
     fn seed_crdt_props(
-        chain: &[Arc<RwLock<L0Buffer>>],
+        chain: &PendingBuffers,
         vid: Vid,
         props: &Properties,
+        removals: &Removals<Vid>,
         target: &mut L0Buffer,
     ) {
         let seeds = Self::pending_crdt_state(props, target.vertex_properties.get(&vid), |key| {
+            if removals.contains(vid, key) {
+                return None;
+            }
             Self::newest_in_chain(chain, |l0| {
                 l0.vertex_properties.get(&vid).and_then(|p| p.get(key))
             })
@@ -2253,12 +2203,16 @@ impl Writer {
 
     /// Per-edge form of [`Self::seed_crdt_props`].
     fn seed_edge_crdt_props(
-        chain: &[Arc<RwLock<L0Buffer>>],
+        chain: &PendingBuffers,
         eid: Eid,
         props: &Properties,
+        removals: &Removals<Eid>,
         target: &mut L0Buffer,
     ) {
         let seeds = Self::pending_crdt_state(props, target.edge_properties.get(&eid), |key| {
+            if removals.contains(eid, key) {
+                return None;
+            }
             Self::newest_in_chain(chain, |l0| {
                 l0.edge_properties.get(&eid).and_then(|p| p.get(key))
             })
@@ -2290,10 +2244,10 @@ impl Writer {
 
     /// The value `get` finds in the newest buffer of `chain` that has one.
     fn newest_in_chain(
-        chain: &[Arc<RwLock<L0Buffer>>],
+        chain: &PendingBuffers,
         get: impl Fn(&L0Buffer) -> Option<&Value>,
     ) -> Option<Value> {
-        chain.iter().rev().find_map(|l0| get(&l0.read()).cloned())
+        chain.newest_first().find_map(|l0| get(&l0.read()).cloned())
     }
 
     /// Commit an externally-owned transaction L0 buffer.
@@ -2472,47 +2426,34 @@ impl Writer {
             // Lance write completes (the Bug #9A window, here at the
             // commit-time layer) — so every check walks [current, pending…].
             {
-                let pending = self.l0_manager.get_pending_flush();
-                let main_l0 = self.l0_manager.get_current();
-                let overlay: Vec<Arc<RwLock<L0Buffer>>> =
-                    std::iter::once(main_l0).chain(pending).collect();
+                let overlay = self.l0_manager.chain(None);
 
                 // SSI / serializable MERGE: abort if a concurrent transaction has
                 // already committed a row with one of this transaction's unique
                 // keys. Commits serialize here, so this closes the race window
                 // left by the per-insert check. (Empty index → no iterations.)
+                // A holder that this transaction itself moved off the key, or
+                // deleted, does not count.
+                let taken = |what: &str| {
+                    metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
+                    anyhow::Error::new(uni_common::UniError::ConstraintConflict {
+                        message: format!("{what} already committed by a concurrent transaction"),
+                    })
+                };
                 for (key, vid) in &tx_l0.constraint_index {
                     if overlay
-                        .iter()
-                        .any(|b| b.read().has_constraint_key(key, *vid))
+                        .key_holder(key, *vid)
+                        .is_some_and(|holder| !tx_l0.vertex_gave_up_key(key, holder))
                     {
-                        metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
-                        return Err(anyhow::Error::new(
-                            uni_common::UniError::ConstraintConflict {
-                                message: "unique key already committed by a concurrent \
-                                          transaction"
-                                    .to_string(),
-                            },
-                        ));
+                        return Err(taken("unique key"));
                     }
                 }
-
-                // Same serializable guard for edge unique/nodekey keys: abort if a
-                // concurrent transaction committed an edge with one of this
-                // transaction's edge unique keys. (Empty index → no iterations.)
                 for (key, eid) in &tx_l0.edge_constraint_index {
                     if overlay
-                        .iter()
-                        .any(|b| b.read().has_edge_constraint_key(key, *eid))
+                        .edge_key_holder(key, *eid)
+                        .is_some_and(|holder| !tx_l0.edge_gave_up_key(key, holder))
                     {
-                        metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
-                        return Err(anyhow::Error::new(
-                            uni_common::UniError::ConstraintConflict {
-                                message: "unique edge key already committed by a concurrent \
-                                          transaction"
-                                    .to_string(),
-                            },
-                        ));
+                        return Err(taken("unique edge key"));
                     }
                 }
 
@@ -2525,7 +2466,7 @@ impl Writer {
                 // properties never lands here. (Empty index → no iterations.)
                 for (key, vid) in &tx_l0.merge_guard_index {
                     if overlay
-                        .iter()
+                        .newest_first()
                         .any(|b| b.read().has_merge_guard_key(key, *vid))
                     {
                         metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
@@ -2543,9 +2484,15 @@ impl Writer {
                 // check ran against an older main L0; re-probe the committed
                 // index here, where commits serialize.
                 for (ext_id, vid) in &tx_l0.extid_index {
-                    let taken = overlay.iter().any(|b| {
-                        matches!(b.read().extid_index.get(ext_id), Some(&owner) if owner != *vid)
-                    });
+                    let holds = |owner: &Vid| {
+                        *owner != *vid
+                            && !tx_l0.vertex_tombstones.contains(owner)
+                            && !tx_l0.vertex_properties.contains_key(owner)
+                            && overlay.ext_id_verdict(*owner, ext_id) != Some(false)
+                    };
+                    let taken = overlay
+                        .newest_first()
+                        .any(|b| b.read().extid_index.get(ext_id).is_some_and(holds));
                     if taken {
                         metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
                         return Err(anyhow::Error::new(
@@ -2566,7 +2513,7 @@ impl Writer {
                 // (Checked against every overlay buffer: conservative if an old
                 // generation held a different variant that a newer commit already
                 // replaced, but an abort+retry is always sound.)
-                for buf in &overlay {
+                for buf in overlay.newest_first() {
                     if let Some(conflict) =
                         crate::runtime::occ::crdt_carveout_overwrite(&tx_l0, &buf.read())
                     {
@@ -2583,6 +2530,26 @@ impl Writer {
         } else {
             None
         };
+
+        // A CRDT value merges with what it finds, but one built on a state that
+        // a concurrent commit removed would bring that state back. Checked with
+        // conflict detection off too: nothing else separates the two there.
+        {
+            let tx_l0 = tx_l0_arc.read();
+            if let Some(what) = self
+                .l0_manager
+                .chain(None)
+                .find(|l0| crate::runtime::occ::built_on_removed_state(&tx_l0, l0))
+            {
+                metrics::counter!("uni_ssi_crdt_aborts_total").increment(1);
+                return Err(uni_common::UniError::SerializationConflict {
+                    message: format!(
+                        "{what} was removed by a concurrent transaction after this one read it"
+                    ),
+                }
+                .into());
+            }
+        }
 
         // Issue #77: an edge whose endpoint is effectively deleted makes the
         // merge below bail. That bail MUST happen before the durable WAL flush —
@@ -2664,6 +2631,19 @@ impl Writer {
                 for (vid, properties) in &tx_l0.vertex_properties {
                     if !tx_l0.vertex_tombstones.contains(vid) {
                         let labels = tx_l0.vertex_labels.get(vid).cloned().unwrap_or_default();
+                        // Removed, then written again: the removal is a record
+                        // of its own, or replay would merge the new value with
+                        // the state it replaced.
+                        let refilled = tx_l0.vertex_removals.refilled(*vid, properties);
+                        if !refilled.is_empty() {
+                            pending.push(crate::runtime::wal::Mutation::InsertVertex {
+                                vid: *vid,
+                                properties: nulls_of(&refilled),
+                                labels: labels.clone(),
+                                created_at: tx_l0.vertex_created_at.get(vid).copied(),
+                                updated_at: tx_l0.vertex_updated_at.get(vid).copied(),
+                            });
+                        }
                         pending.push(crate::runtime::wal::Mutation::InsertVertex {
                             vid: *vid,
                             properties: properties.clone(),
@@ -2717,6 +2697,20 @@ impl Writer {
                             tx_l0.edge_properties.get(eid).cloned().unwrap_or_default();
                         let version = tx_l0.edge_versions.get(eid).copied().unwrap_or(0);
                         let edge_type_name = tx_l0.edge_types.get(eid).cloned();
+                        let refilled = tx_l0.edge_removals.refilled(*eid, &properties);
+                        if !refilled.is_empty() {
+                            pending.push(crate::runtime::wal::Mutation::InsertEdge {
+                                src_vid: *src_vid,
+                                dst_vid: *dst_vid,
+                                edge_type: *edge_type,
+                                eid: *eid,
+                                version,
+                                properties: nulls_of(&refilled),
+                                edge_type_name: edge_type_name.clone(),
+                                created_at: tx_l0.edge_created_at.get(eid).copied(),
+                                updated_at: tx_l0.edge_updated_at.get(eid).copied(),
+                            });
+                        }
                         pending.push(crate::runtime::wal::Mutation::InsertEdge {
                             src_vid: *src_vid,
                             dst_vid: *dst_vid,
@@ -3007,158 +3001,52 @@ impl Writer {
         l0.write().mutation_stats.properties_removed += count;
     }
 
-    /// Validates vertex constraints for the given properties.
-    /// In the new design, label is passed as a parameter since VID no longer embeds label.
-    async fn validate_vertex_constraints_for_label(
-        &self,
-        vid: Vid,
-        properties: &Properties,
-        label: &str,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        self.validate_vertex_constraints_for_label_impl(vid, properties, label, tx_l0)
-            .await
+    /// Count `n` labels a statement added to `vid`, in the buffer it wrote to.
+    pub fn track_labels_added(&self, vid: Vid, n: usize, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) {
+        self.resolve_l0(tx_l0).write().record_labels_added(vid, n);
     }
 
-    async fn validate_vertex_constraints_for_label_impl(
-        &self,
-        vid: Vid,
-        properties: &Properties,
-        label: &str,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        let schema = self.schema_manager.schema();
+    /// Count `n` labels a statement removed from `vid`, in the buffer it wrote
+    /// to.
+    pub fn track_labels_removed(&self, vid: Vid, n: usize, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) {
+        self.resolve_l0(tx_l0).write().record_labels_removed(vid, n);
+    }
 
-        {
-            // 1. Check NOT NULL constraints (from Property definitions).
-            if let Some(props_meta) = schema.properties.get(label) {
-                for (prop_name, meta) in props_meta {
-                    let present = properties.get(prop_name);
-
-                    // Declared vector/multi-vector columns: enforce dimensions here so
-                    // writes that bypass the Cypher coercion guard (python bulk insert,
-                    // auto-embed output) can't smuggle in a wrong-length vector that the
-                    // Arrow converters would otherwise null at flush (issue #137).
-                    if let Some(value) = present
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch: property '{}.{}': {}",
-                            label,
-                            prop_name,
-                            e
-                        ));
-                    }
-
-                    if meta.required_on_write()
-                        && present.is_none_or(|v| v.is_null())
-                        && !self.filled_by_deferred_embedding(&schema, label, prop_name, properties)
-                    {
-                        log::warn!(
-                            "Constraint violation: Property '{}' cannot be null for label '{}'",
-                            prop_name,
-                            label
-                        );
-                        return Err(constraint_violation(format!(
-                            "Property '{}' cannot be null",
-                            prop_name
-                        )));
-                    }
-                }
-            }
-
-            // 2. Check Explicit Constraints (Unique, Check, etc.)
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                match &constraint.target {
-                    ConstraintTarget::Label(l) if l == label => {}
-                    _ => continue,
-                }
-
-                match &constraint.constraint_type {
-                    ConstraintType::Unique {
-                        properties: unique_props,
-                    } => {
-                        // Support single and multi-property unique constraints
-                        if !unique_props.is_empty() {
-                            let mut key_values = Vec::new();
-                            let mut missing = false;
-                            for prop in unique_props {
-                                if let Some(val) = properties.get(prop) {
-                                    key_values.push((prop.clone(), val.clone()));
-                                } else {
-                                    missing = true; // Can't enforce if property missing (partial update?)
-                                    // For INSERT, missing means null?
-                                    // If property is nullable, unique constraint typically allows multiple nulls or ignores?
-                                    // For now, only check if ALL keys are present
-                                }
-                            }
-
-                            if !missing {
-                                self.check_unique_constraint_multi(label, &key_values, vid, tx_l0)
-                                    .await?;
-                            }
-                        }
-                    }
-                    ConstraintType::Exists { property } => {
-                        if properties.get(property).is_none_or(|v| v.is_null()) {
-                            log::warn!(
-                                "Constraint violation: Property '{}' must exist for label '{}'",
-                                property,
-                                label
-                            );
-                            return Err(constraint_violation(format!(
-                                "Property '{}' must exist",
-                                property
-                            )));
-                        }
-                    }
-                    ConstraintType::Check { expression } => {
-                        if !uni_common::core::check_constraint::evaluate(expression, properties)? {
-                            return Err(constraint_violation(format!(
-                                "CHECK constraint '{}' violated: expression '{}' evaluated to false",
-                                constraint.name, expression
-                            )));
-                        }
-                    }
-                    ConstraintType::NodeKey {
-                        properties: key_props,
-                    } => {
-                        // Node key = composite uniqueness + NOT NULL on every key
-                        // property. Unlike `Unique` (which skips enforcement when a
-                        // key property is absent), a missing/null key property is
-                        // itself a violation.
-                        if !key_props.is_empty() {
-                            let mut key_values = Vec::with_capacity(key_props.len());
-                            for prop in key_props {
-                                match properties.get(prop) {
-                                    Some(val) if !val.is_null() => {
-                                        key_values.push((prop.clone(), val.clone()));
-                                    }
-                                    _ => {
-                                        return Err(constraint_violation(format!(
-                                            "Node key constraint '{}' violated: property '{}' must exist and be non-null for label '{}'",
-                                            constraint.name, prop, label
-                                        )));
-                                    }
-                                }
-                            }
-                            self.check_unique_constraint_multi(label, &key_values, vid, tx_l0)
-                                .await?;
-                        }
-                    }
-                    _ => {
-                        return Err(anyhow!("Unsupported constraint type"));
-                    }
-                }
-            }
+    /// The probe for keys and `ext_id`s other entities hold, over what a write
+    /// in `tx_l0` (or outside a transaction) can see.
+    #[must_use]
+    pub fn horizon_probe(&self, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) -> HorizonProbe {
+        let properties = self.property_manager.clone().unwrap_or_else(|| {
+            Arc::new(PropertyManager::new(
+                self.storage.clone(),
+                self.schema_manager.clone(),
+                0,
+            ))
+        });
+        HorizonProbe {
+            storage: Arc::clone(&self.storage),
+            properties,
+            schema: self.schema_manager.schema(),
+            chain: self.l0_manager.chain(tx_l0),
+            candidates: Arc::clone(self.l0_manager.key_candidates()),
         }
-        Ok(())
     }
 
-    /// Validates vertex constraints for a vertex with the given labels.
+    /// Scan the edge types with a UNIQUE or relationship-key constraint now, so
+    /// that the first write to one does not wait for it.
+    ///
+    /// Each type costs one pass over its stored edges and 16 bytes an edge; see
+    /// [`KeyCandidates`](crate::runtime::constraints::KeyCandidates).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the edges cannot be read.
+    pub async fn prepare_edge_keys(&self) -> Result<()> {
+        self.horizon_probe(None).prepare_edge_keys().await
+    }
+
+    /// Validates the constraints of one vertex row under every label it has.
+    ///
     /// Labels must be passed explicitly since the vertex may not yet be in L0.
     /// Unknown labels (not in schema) are skipped.
     async fn validate_vertex_constraints(
@@ -3168,128 +3056,47 @@ impl Writer {
         labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        check_property_names(properties, &self.schema_manager.schema())?;
         let schema = self.schema_manager.schema();
-
-        // Validate constraints only for known labels
+        check_property_names(properties, &schema)?;
+        let exclude = HashSet::from([vid.as_u64()]);
+        // Built for the first key met, since most rows have none.
+        let mut probe = None;
         for label in labels {
-            // Skip unknown labels (schemaless support)
             if schema.get_label_case_insensitive(label).is_none() {
                 continue;
             }
-            self.validate_vertex_constraints_for_label(vid, properties, label, tx_l0)
-                .await?;
+            let owner = Owner::Label(label);
+            let keys = check_row(&schema, owner, properties, &|prop| {
+                self.filled_by_deferred_embedding(&schema, label, prop, properties)
+            })?;
+            if keys.is_empty() {
+                continue;
+            }
+            let keys: Vec<&RowKey> = keys.iter().collect();
+            let probe = probe.get_or_insert_with(|| self.horizon_probe(tx_l0));
+            if let Some((at, holder)) = probe.first_held_key(owner, &keys, &exclude).await? {
+                return Err(duplicate_key(
+                    &schema,
+                    owner,
+                    keys[at],
+                    &format!("vertex {holder}"),
+                    "",
+                ));
+            }
         }
-
-        // Check global ext_id uniqueness if ext_id is provided
         if let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str()) {
-            self.check_extid_globally_unique(ext_id, vid, tx_l0).await?;
+            let probe = probe.get_or_insert_with(|| self.horizon_probe(tx_l0));
+            if let Some((_, holder)) = probe.first_held_ext_id(&[ext_id], &exclude).await? {
+                return Err(constraint_violation(format!(
+                    "ext_id '{ext_id}' already exists (vertex {holder:?})"
+                )));
+            }
         }
-
         Ok(())
     }
 
-    /// Collect ext_ids and unique constraint keys from an iterator of vertex properties.
-    ///
-    /// Used to build a constraint key index from L0 buffers for batch validation.
-    fn collect_constraint_keys_from_properties<'a>(
-        properties_iter: impl Iterator<Item = &'a Properties>,
-        label: &str,
-        constraints: &[uni_common::core::schema::Constraint],
-        existing_keys: &mut HashMap<String, HashSet<String>>,
-        existing_extids: &mut HashSet<String>,
-    ) {
-        for props in properties_iter {
-            if let Some(ext_id) = props.get("ext_id").and_then(|v| v.as_str()) {
-                existing_extids.insert(ext_id.to_string());
-            }
-
-            for constraint in constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                if let ConstraintTarget::Label(l) = &constraint.target {
-                    if l != label {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-
-                // Collect keys for both Unique and NodeKey (uniqueness half).
-                if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                    let mut key_parts = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = props.get(prop) {
-                            key_parts.push(format!("{}:{}", prop, val));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        let key = key_parts.join("|");
-                        existing_keys
-                            .entry(constraint.name.clone())
-                            .or_default()
-                            .insert(key);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Records one batch row's composite constraint key, erroring if it
-    /// collides with an existing L0 key or with an earlier row in the batch.
-    ///
-    /// Shared by the `Unique` and `NodeKey` arms of
-    /// [`Writer::validate_vertex_batch_constraints`] — the two differ only in
-    /// how the key is built, not in how it is checked.
-    fn record_batch_constraint_key(
-        constraint_name: &str,
-        label: &str,
-        key: String,
-        idx: usize,
-        existing_keys: &HashMap<String, HashSet<String>>,
-        batch_keys: &mut HashMap<String, HashMap<String, usize>>,
-    ) -> Result<()> {
-        // Check against existing L0 keys
-        if let Some(keys) = existing_keys.get(constraint_name)
-            && keys.contains(&key)
-        {
-            return Err(constraint_violation(format!(
-                "at index {}: Duplicate composite key for label '{}' (constraint '{}')",
-                idx, label, constraint_name
-            )));
-        }
-
-        // Check for duplicates within batch
-        let batch_constraint_keys = batch_keys.entry(constraint_name.to_string()).or_default();
-        if let Some(first_idx) = batch_constraint_keys.get(&key) {
-            return Err(constraint_violation(format!(
-                "Duplicate key '{}' in batch at indices {} and {}",
-                key, first_idx, idx
-            )));
-        }
-        batch_constraint_keys.insert(key, idx);
-        Ok(())
-    }
-
-    /// Validates constraints for a batch of vertices efficiently.
-    ///
-    /// This method builds an in-memory index from L0 buffers ONCE instead of scanning
-    /// per vertex, reducing complexity from O(n²) to O(n) for bulk inserts.
-    ///
-    /// # Arguments
-    /// * `vids` - VIDs of vertices being inserted
-    /// * `properties_batch` - Properties for each vertex
-    /// * `labels` - Labels every vertex carries; each one's constraints apply
-    ///
-    /// # Performance
-    /// For N vertices with unique constraints:
-    /// - Old approach: O(N²) - scan L0 buffer N times
-    /// - New approach: O(N) - scan L0 buffer once, build HashSet, check each vertex in O(1)
+    /// Validates the constraints of a batch of vertices that all carry
+    /// `labels`, with one probe per constraint for the whole batch.
     async fn validate_vertex_batch_constraints(
         &self,
         vids: &[Vid],
@@ -3297,455 +3104,37 @@ impl Writer {
         labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        if vids.len() != properties_batch.len() {
-            return Err(anyhow!("VID/properties length mismatch"));
-        }
         let schema = self.schema_manager.schema();
         for properties in properties_batch {
             check_property_names(properties, &schema)?;
         }
-        // Every label's NOT NULL, UNIQUE, NODE KEY, EXISTS and CHECK, as the
-        // per-row path (`validate_vertex_constraints`) checks them; the
-        // global ext_id check runs once.
-        for (i, label) in labels.iter().enumerate() {
-            self.validate_vertex_batch_constraints_for_label(
-                vids,
-                properties_batch,
-                label,
-                i == 0,
-                tx_l0,
+        let exclude: HashSet<u64> = vids.iter().map(|v| v.as_u64()).collect();
+        let mut batch = BatchCheck::new("at index");
+        for label in labels {
+            batch
+                .check_rows(
+                    &schema,
+                    Owner::Label(label),
+                    properties_batch.iter(),
+                    &self.horizon_probe(tx_l0),
+                    &exclude,
+                )
+                .await?;
+        }
+        batch
+            .check_ext_ids(
+                properties_batch.iter(),
+                &self.horizon_probe(tx_l0),
+                &exclude,
             )
-            .await?;
-        }
-        Ok(())
+            .await
     }
 
-    /// One label's part of [`Self::validate_vertex_batch_constraints`];
-    /// `check_ext_id` adds the label-independent global ext_id check.
-    async fn validate_vertex_batch_constraints_for_label(
-        &self,
-        vids: &[Vid],
-        properties_batch: &[Properties],
-        label: &str,
-        check_ext_id: bool,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        let schema = self.schema_manager.schema();
-
-        // 1. Validate NOT NULL constraints for each vertex
-        if let Some(props_meta) = schema.properties.get(label) {
-            for (idx, properties) in properties_batch.iter().enumerate() {
-                for (prop_name, meta) in props_meta {
-                    // Enforce declared vector dimensions on the batch path too — the
-                    // python bulk API reaches here without the Cypher guard (issue #137).
-                    if let Some(value) = properties.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch at index {}: property '{}.{}': {}",
-                            idx,
-                            label,
-                            prop_name,
-                            e
-                        ));
-                    }
-                    if meta.required_on_write()
-                        && properties.get(prop_name).is_none_or(|v| v.is_null())
-                    {
-                        return Err(constraint_violation(format!(
-                            "at index {}: Property '{}' cannot be null",
-                            idx, prop_name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 2. Build constraint key index from L0 buffers (ONCE for entire batch)
-        //
-        // From the transaction's own buffer, `current`, and the pending-flush
-        // buffers (rows rotated off `current` but not yet in Lance; skipping
-        // them left the Bug #9A window open). Only each vid's newest version
-        // counts: a pending buffer still holding a vid's old `ext_id` or key
-        // after a newer buffer changed or deleted it must not refuse a write
-        // that reuses the freed value. Pass one finds the buffer that decides
-        // each vid; pass two collects keys from those versions alone. One
-        // buffer lock is held at a time, as before.
-        let mut existing_keys: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut existing_extids: HashSet<String> = HashSet::new();
-        let l0_buffers = self.l0_buffers_newest_first(tx_l0);
-        // vid -> index of the buffer whose version of it is newest; `None`
-        // for a tombstone.
-        let mut decided_by: HashMap<Vid, Option<usize>> = HashMap::new();
-        for (i, l0) in l0_buffers.iter().enumerate() {
-            let guard = l0.read();
-            for vid in &guard.vertex_tombstones {
-                decided_by.entry(*vid).or_insert(None);
-            }
-            for vid in guard.vertex_properties.keys() {
-                decided_by.entry(*vid).or_insert(Some(i));
-            }
-        }
-        for (i, l0) in l0_buffers.iter().enumerate() {
-            let guard = l0.read();
-            Self::collect_constraint_keys_from_properties(
-                guard
-                    .vertex_properties
-                    .iter()
-                    .filter(|(vid, _)| decided_by.get(*vid) == Some(&Some(i)))
-                    .map(|(_, props)| props),
-                label,
-                &schema.constraints,
-                &mut existing_keys,
-                &mut existing_extids,
-            );
-        }
-
-        // 3. Check batch vertices against index AND check for duplicates within batch
-        let mut batch_keys: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        let mut batch_extids: HashMap<String, usize> = HashMap::new();
-
-        // Probe the main vertex table once for the whole batch rather than once
-        // per vertex (#220). Ordering is unchanged: the per-vertex checks below
-        // still run in index order and still report the first offending index,
-        // and the error semantics are those of the singular probe — an absent
-        // table is `Ok`, a failed scan is an error, because a uniqueness probe
-        // that reads as "no duplicate" on an I/O failure admits the duplicate
-        // it exists to reject (#233).
-        let flushed_extids = {
-            let wanted: Vec<String> = properties_batch
-                .iter()
-                .filter(|_| check_ext_id)
-                .filter_map(|p| p.get("ext_id").and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
-            MainVertexDataset::find_by_ext_ids_counted(self.storage.backend(), &wanted, None, None)
-                .await?
-        };
-        let l0_newest_first = self.l0_buffers_newest_first(tx_l0);
-
-        for (idx, (_vid, properties)) in vids.iter().zip(properties_batch.iter()).enumerate() {
-            // Check ext_id uniqueness
-            if check_ext_id && let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str())
-            {
-                if existing_extids.contains(ext_id) {
-                    return Err(constraint_violation(format!(
-                        "at index {}: ext_id '{}' already exists",
-                        idx, ext_id
-                    )));
-                }
-                if let Some(first_idx) = batch_extids.get(ext_id) {
-                    return Err(constraint_violation(format!(
-                        "ext_id '{}' duplicated in batch at indices {} and {}",
-                        ext_id, first_idx, idx
-                    )));
-                }
-                // Also check the main vertices table — the L0 scans above
-                // miss vertices already flushed to L1, so without this a
-                // batch insert (e.g. a fork promote onto primary) silently
-                // twins a duplicate ext_id instead of erroring. Mirrors the
-                // single-vertex `check_extid_globally_unique`.
-                // #233 Tier 1: this was `if let Ok(Some(..))`, so a failed
-                // probe read as "no duplicate" and the constraint admitted the
-                // very duplicate it exists to reject — silently, on an I/O
-                // error. `find_by_ext_id` already answers `Ok(None)` when the
-                // table is absent (see `main_vertex.rs`), so every `Err` here
-                // is a genuine failure with no benign case to absorb.
-                if let Some(found_vid) = flushed_extids.get(ext_id)
-                    && Self::l0_ext_id_verdict(&l0_newest_first, *found_vid, ext_id) != Some(false)
-                {
-                    return Err(constraint_violation(format!(
-                        "at index {}: ext_id '{}' already exists (vertex {:?})",
-                        idx, ext_id, found_vid
-                    )));
-                }
-                batch_extids.insert(ext_id.to_string(), idx);
-            }
-
-            // Check unique constraints
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                if let ConstraintTarget::Label(l) = &constraint.target {
-                    if l != label {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-
-                match &constraint.constraint_type {
-                    ConstraintType::Unique {
-                        properties: unique_props,
-                    } => {
-                        let mut key_parts = Vec::new();
-                        let mut all_present = true;
-                        for prop in unique_props {
-                            if let Some(val) = properties.get(prop) {
-                                key_parts.push(format!("{}:{}", prop, val));
-                            } else {
-                                all_present = false;
-                                break;
-                            }
-                        }
-
-                        // Unlike NodeKey, a missing key property is not a
-                        // violation for Unique — the row is simply skipped.
-                        if all_present {
-                            Self::record_batch_constraint_key(
-                                &constraint.name,
-                                label,
-                                key_parts.join("|"),
-                                idx,
-                                &existing_keys,
-                                &mut batch_keys,
-                            )?;
-                        }
-                    }
-                    ConstraintType::Exists { property }
-                        if properties.get(property).is_none_or(|v| v.is_null()) =>
-                    {
-                        return Err(constraint_violation(format!(
-                            "at index {}: Property '{}' must exist",
-                            idx, property
-                        )));
-                    }
-                    ConstraintType::Check { expression }
-                        if !uni_common::core::check_constraint::evaluate(
-                            expression, properties,
-                        )? =>
-                    {
-                        return Err(constraint_violation(format!(
-                            "at index {}: CHECK constraint '{}' violated",
-                            idx, constraint.name
-                        )));
-                    }
-                    ConstraintType::NodeKey {
-                        properties: key_props,
-                    } => {
-                        // NOT-NULL half: every key property must be present and
-                        // non-null (a missing key is a violation, unlike Unique).
-                        // Uniqueness half: same in-batch + L0 dedup as Unique.
-                        let mut key_parts = Vec::with_capacity(key_props.len());
-                        for prop in key_props {
-                            match properties.get(prop) {
-                                Some(val) if !val.is_null() => {
-                                    key_parts.push(format!("{}:{}", prop, val));
-                                }
-                                _ => {
-                                    return Err(constraint_violation(format!(
-                                        "at index {}: node key '{}' requires property '{}' to exist and be non-null",
-                                        idx, constraint.name, prop
-                                    )));
-                                }
-                            }
-                        }
-                        Self::record_batch_constraint_key(
-                            &constraint.name,
-                            label,
-                            key_parts.join("|"),
-                            idx,
-                            &existing_keys,
-                            &mut batch_keys,
-                        )?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 4. Check storage for unique constraints (can batch this into a single query)
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            if let ConstraintTarget::Label(l) = &constraint.target {
-                if l != label {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-
-            // Probe flushed storage for both Unique and NodeKey (uniqueness half).
-            if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                // Build compound OR filter for all batch vertices
-                let mut or_filters = Vec::new();
-                let mut batch_key_sets: Vec<Vec<(String, Value)>> = Vec::new();
-                for properties in properties_batch.iter() {
-                    let mut and_parts = Vec::new();
-                    let mut key_set = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = properties.get(prop) {
-                            let Some(scalar) = constraint_scalar(val) else {
-                                all_present = false;
-                                break;
-                            };
-                            and_parts.push(FilterExpr::equals(prop.as_str(), scalar));
-                            key_set.push((prop.clone(), val.clone()));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        or_filters.push(FilterExpr::all(and_parts));
-                        batch_key_sets.push(key_set);
-                    }
-                }
-
-                #[cfg(feature = "lance-backend")]
-                if !or_filters.is_empty() {
-                    let filter = FilterExpr::all([
-                        FilterExpr::any_of(or_filters),
-                        FilterExpr::not_deleted(),
-                        FilterExpr::negate(FilterExpr::one_of(
-                            "_vid",
-                            vids.iter().map(|v| Scalar::UInt(v.as_u64())),
-                        )),
-                    ]);
-
-                    // Flushed rows matching a batch key are candidates, resolved
-                    // to their current values by `vertex_key_held`. A missing
-                    // table means nothing is flushed yet — the L0/pending/tx
-                    // checks above covered in-memory rows — and any backend
-                    // error aborts the write rather than failing open.
-                    let exclude: HashSet<Vid> = vids.iter().copied().collect();
-                    if self
-                        .vertex_key_held(
-                            label,
-                            Vec::new(),
-                            filter,
-                            &batch_key_sets,
-                            &exclude,
-                            tx_l0,
-                        )
-                        .await?
-                    {
-                        return Err(constraint_violation(format!(
-                            "Duplicate composite key for label '{}' in storage (constraint '{}')",
-                            label, constraint.name
-                        )));
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Checks that ext_id is globally unique across all vertices.
-    ///
-    /// Searches L0 buffers (current, transaction, pending) and the main vertices table
-    /// to ensure no other vertex uses this ext_id.
+    /// Get vertex labels as a write in `tx_l0` sees them: the newest buffer
+    /// that knows the vertex answers, and storage when none does.
     ///
     /// # Errors
-    ///
-    /// Returns error if another vertex with the same ext_id exists.
-    async fn check_extid_globally_unique(
-        &self,
-        ext_id: &str,
-        current_vid: Vid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        // Check L0 buffers: transaction, current, and pending flush, newest
-        // first, which is the order `l0_ext_id_verdict` reads them in.
-        let l0_buffers_to_check = self.l0_buffers_newest_first(tx_l0);
-
-        for l0 in &l0_buffers_to_check {
-            // O(1) per buffer via the maintained `extid_index` (the previous
-            // full `vertex_properties` scan made constrained ingest O(n²)).
-            // A buffer's index is current only for that buffer: a newer one
-            // may have moved the vid off this `ext_id` or deleted it.
-            let hit = l0.read().extid_index.get(ext_id).copied();
-            if let Some(vid) = hit
-                && vid != current_vid
-                && Self::l0_ext_id_verdict(&l0_buffers_to_check, vid, ext_id) != Some(false)
-            {
-                return Err(constraint_violation(format!(
-                    "ext_id '{}' already exists (vertex {:?})",
-                    ext_id, vid
-                )));
-            }
-        }
-
-        // Check main vertices table (if it exists)
-        // Pass None for global uniqueness check (not snapshot-isolated)
-        let backend = self.storage.backend();
-        // #233 Tier 1: see the batch path above — a failed probe must not
-        // read as "no duplicate". A flushed holder whose newer L0 version
-        // gave the `ext_id` up, or deleted the vertex, no longer holds it.
-        if let Some(found_vid) = MainVertexDataset::find_by_ext_id(backend, ext_id, None).await?
-            && found_vid != current_vid
-            && Self::l0_ext_id_verdict(&l0_buffers_to_check, found_vid, ext_id) != Some(false)
-        {
-            return Err(constraint_violation(format!(
-                "ext_id '{}' already exists (vertex {:?})",
-                ext_id, found_vid
-            )));
-        }
-
-        Ok(())
-    }
-
-    /// The L0 buffers a write can see, newest first: the transaction's own,
-    /// then `current`, then the pending-flush buffers from newest to oldest.
-    fn l0_buffers_newest_first(
-        &self,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Vec<Arc<RwLock<L0Buffer>>> {
-        let mut buffers: Vec<Arc<RwLock<L0Buffer>>> = tx_l0.cloned().into_iter().collect();
-        buffers.push(self.l0_manager.get_current());
-        // `get_pending_flush` lists the buffers oldest first.
-        buffers.extend(self.l0_manager.get_pending_flush().into_iter().rev());
-        buffers
-    }
-
-    /// Whether `vid` holds `ext_id` according to the newest L0 buffer that
-    /// says anything about it; `None` when no buffer does, so a flushed
-    /// answer stands.
-    ///
-    /// A tombstone answers `false`. A complete property map answers whether
-    /// its `ext_id` is that string.
-    fn l0_ext_id_verdict(
-        buffers_newest_first: &[Arc<RwLock<L0Buffer>>],
-        vid: Vid,
-        ext_id: &str,
-    ) -> Option<bool> {
-        for l0 in buffers_newest_first {
-            let guard = l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Some(false);
-            }
-            let Some(props) = guard.vertex_properties.get(&vid) else {
-                continue;
-            };
-            match props.get("ext_id") {
-                Some(v) => return Some(v.as_str() == Some(ext_id)),
-                None => return Some(false),
-            }
-        }
-        None
-    }
-
-    /// Helper to get vertex labels from L0 buffer.
-    fn get_vertex_labels_from_l0(&self, vid: Vid) -> Option<Vec<String>> {
-        let l0 = self.l0_manager.get_current();
-        let l0_guard = l0.read();
-        // Check if vertex is tombstoned (deleted) - if so, return None
-        if l0_guard.vertex_tombstones.contains(&vid) {
-            return None;
-        }
-        l0_guard.get_vertex_labels(vid).map(|l| l.to_vec())
-    }
-
-    /// Get vertex labels from all sources: current L0, pending L0s, and storage.
-    /// This is the proper way to read vertex labels after a flush, as it checks both
-    /// in-memory buffers and persisted storage.
-    ///
-    /// # Errors
-    /// Returns an error if the storage read in step 4 fails. `Ok(None)` means
+    /// Returns an error if the storage read fails. `Ok(None)` means
     /// the vertex genuinely carries no labels (or is tombstoned); it never
     /// means the labels could not be read. #233 Tier 1: this returned a bare
     /// `Option` and mapped a failed read to `None` via `.ok().flatten()`, so
@@ -3756,56 +3145,112 @@ impl Writer {
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<Option<Vec<String>>> {
-        // 1. Check current L0
-        if let Some(labels) = self.get_vertex_labels_from_l0(vid) {
-            return Ok(Some(labels));
+        match self.l0_manager.chain(tx_l0).vertex_labels(vid) {
+            LayerAnswer::Known(labels) => Ok(Some(labels)),
+            LayerAnswer::Deleted => Ok(None),
+            LayerAnswer::Unknown => self.find_vertex_labels_in_storage(vid).await,
         }
-
-        // 2. Check transaction L0 if present
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Ok(None);
-            }
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(Some(labels.to_vec()));
-            }
-        }
-
-        // 3. Check pending flush L0s
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Ok(None);
-            }
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(Some(labels.to_vec()));
-            }
-        }
-
-        // 4. Check storage
-        self.find_vertex_labels_in_storage(vid).await
     }
 
-    /// Look up the edge type ID (u32) for an EID from the L0 buffer's edge endpoints.
-    /// Falls back to the transaction L0 if available.
+    /// The labels of those of `vids` that exist, as a write in `tx_l0` sees
+    /// them. A vertex that was deleted, or never created, is not in the map; one
+    /// without labels has an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage read fails.
+    pub async fn labels_of_existing(
+        &self,
+        vids: &HashSet<Vid>,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<HashMap<Vid, Vec<String>>> {
+        /// VIDs per storage read.
+        const BATCH: usize = 8_192;
+        let chain = self.l0_manager.chain(tx_l0);
+        let mut found = HashMap::with_capacity(vids.len());
+        let mut unknown = Vec::new();
+        for &vid in vids {
+            match chain.vertex_labels(vid) {
+                LayerAnswer::Known(labels) => {
+                    found.insert(vid, labels);
+                }
+                LayerAnswer::Deleted => {}
+                // Exact here: the index lags only what the buffers hold.
+                LayerAnswer::Unknown => match self.storage.get_labels_from_index(vid) {
+                    Some(labels) => {
+                        found.insert(vid, labels);
+                    }
+                    None => unknown.push(vid),
+                },
+            }
+        }
+        for batch in unknown.chunks(BATCH) {
+            found.extend(
+                MainVertexDataset::find_batch_labels_by_vids(
+                    self.storage.backend(),
+                    batch,
+                    None::<u64>,
+                )
+                .await?,
+            );
+        }
+        Ok(found)
+    }
+
+    /// Refuse new edges of `edge_type` when an endpoint does not exist.
+    ///
+    /// For the batch APIs, which take vertex ids from the caller; a statement's
+    /// endpoints are vertices it matched or created. An endpoint the type
+    /// declares labels for is left to the label check, which a vertex that does
+    /// not exist cannot pass.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first such endpoint; a failed read.
+    pub async fn check_endpoints_exist(
+        &self,
+        edge_type: &str,
+        endpoints: impl IntoIterator<Item = (Vid, Vid)>,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        let (any_src, any_dst) = schema.edge_types.get(edge_type).map_or((true, true), |m| {
+            (m.src_labels.is_empty(), m.dst_labels.is_empty())
+        });
+        let unchecked: Vec<(Vid, &str)> = endpoints
+            .into_iter()
+            .flat_map(|(src, dst)| {
+                [
+                    any_src.then_some((src, "source")),
+                    any_dst.then_some((dst, "target")),
+                ]
+            })
+            .flatten()
+            .collect();
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let vids: HashSet<Vid> = unchecked.iter().map(|(vid, _)| *vid).collect();
+        let existing = self.labels_of_existing(&vids, tx_l0).await?;
+        match unchecked
+            .into_iter()
+            .find(|(vid, _)| !existing.contains_key(vid))
+        {
+            Some((vid, endpoint)) => Err(missing_endpoint(edge_type, endpoint, vid)),
+            None => Ok(()),
+        }
+    }
+
+    /// Look up the edge type ID (u32) for an EID in the unflushed buffers a
+    /// write in `tx_l0` sees; `None` for an edge only storage knows.
     pub fn get_edge_type_id_from_l0(
         &self,
         eid: Eid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Option<u32> {
-        // Check transaction L0 first
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if let Some((_, _, etype)) = guard.get_edge_endpoint_full(eid) {
-                return Some(etype);
-            }
-        }
-        // Fall back to main L0
-        let l0 = self.l0_manager.get_current();
-        let l0_guard = l0.read();
-        l0_guard
-            .get_edge_endpoint_full(eid)
+        self.l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.get_edge_endpoint_full(eid))
             .map(|(_, _, etype)| etype)
     }
 
@@ -3820,218 +3265,8 @@ impl Writer {
         self.resolve_l0(tx_l0).write().set_edge_type(eid, type_name);
     }
 
-    async fn check_unique_constraint_multi(
-        &self,
-        label: &str,
-        key_values: &[(String, Value)],
-        current_vid: Vid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        if self
-            .unique_key_exists_full_horizon(label, key_values, Some(current_vid), tx_l0)
-            .await?
-        {
-            return Err(constraint_violation(format!(
-                "Duplicate composite key for label '{}'",
-                label
-            )));
-        }
-        Ok(())
-    }
-
-    /// Reports whether a UNIQUE composite key already exists across the full write horizon.
-    ///
-    /// Probes every layer a duplicate could hide in — the current L0 buffer, any
-    /// pending-flush buffers, an optional transaction-local L0, and committed
-    /// storage (L1/L2). `exclude_vid` is the vertex being checked so it never
-    /// conflicts with itself; pass `None` when the caller is inserting a
-    /// brand-new vertex that has no VID yet (e.g. the bulk loader), so nothing is
-    /// excluded. This is the single lookup surface shared by the Writer's own
-    /// `check_unique_constraint_multi` and the bulk loader's validation, so both
-    /// write channels observe committed-but-unflushed keys (finding uni-bulk D6).
-    ///
-    /// # Errors
-    /// Returns an error if a storage backend probe fails; the check fails closed
-    /// rather than silently treating the key as absent.
-    pub async fn unique_key_exists_full_horizon(
-        &self,
-        label: &str,
-        key_values: &[(String, Value)],
-        exclude_vid: Option<Vid>,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        // Serialize constraint key once for O(1) lookups
-        let key = serialize_constraint_key(label, key_values);
-
-        // Sentinel for the in-memory `has_constraint_key` comparisons when there
-        // is no self to exclude: u64::MAX is never an allocated VID, so any real
-        // key hit compares unequal and counts. (The storage probe below omits
-        // the `_vid !=` clause entirely rather than emit an out-of-range literal.)
-        let exclude = exclude_vid.unwrap_or_else(|| Vid::new(u64::MAX));
-
-        // Every layer yields *candidates*: vertices that held this key at some
-        // point. Whether one still holds it is decided below against its
-        // current, fully resolved properties — a key index entry or a storage
-        // row can outlive the value (an unflushed delete or SET, or an older
-        // appended row version).
-        let mut l0_candidates: Vec<Vid> = Vec::new();
-
-        // 1. Check L0 (in-memory) using O(1) constraint index
-        {
-            let l0 = self.l0_manager.get_current();
-            let l0_guard = l0.read();
-            if l0_guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(l0_guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // 1b. Check pending-flush buffers (Bug #9A). A flush rotates a key's
-        // buffer onto `pending_flush` and installs a fresh empty current
-        // buffer; until the rotated rows reach Lance the key is invisible to
-        // both the current-buffer check above and the storage check below, so
-        // a duplicate could slip through that flush window. Mirror the read
-        // paths (e.g. `check_extid_globally_unique`, `get_vertex_labels`) that
-        // already consult `pending_flush`.
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // Check Transaction L0
-        if let Some(tx_l0) = tx_l0 {
-            let tx_l0_guard = tx_l0.read();
-            if tx_l0_guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(tx_l0_guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // 2. Check Storage (L1/L2)
-        let mut parts: Vec<FilterExpr> = key_values
-            .iter()
-            .map(|(prop, val)| {
-                FilterExpr::equals(
-                    prop.as_str(),
-                    constraint_scalar(val).unwrap_or(Scalar::Null),
-                )
-            })
-            .collect();
-        parts.push(FilterExpr::not_deleted());
-        // Exclude the vertex's own row only when it has a VID; a brand-new insert
-        // (bulk) has none, and emitting `_vid != u64::MAX` would overflow the
-        // filter's i64 literal parsing.
-        if let Some(vid) = exclude_vid {
-            parts.push(FilterExpr::compare(
-                "_vid",
-                CmpOp::NotEq,
-                Scalar::UInt(vid.as_u64()),
-            ));
-        }
-        let filter = FilterExpr::all(parts);
-
-        // 2. Check Storage (L1/L2) through the `StorageBackend` (branch-aware,
-        // correct `.lance` path). Skip cleanly when the table is not yet
-        // flushed; propagate any real backend error instead of failing open.
-        let exclude_set: HashSet<Vid> = exclude_vid.into_iter().collect();
-        self.vertex_key_held(
-            label,
-            l0_candidates,
-            filter,
-            std::slice::from_ref(&key_values.to_vec()),
-            &exclude_set,
-            tx_l0,
-        )
-        .await
-    }
-
-    /// Whether a live vertex of `label` other than those in `exclude` holds one
-    /// of `keys` right now.
-    ///
-    /// Candidates come from `l0_candidates` and from the flushed rows matching
-    /// `storage_filter`; each is resolved to its current properties (L0
-    /// tombstones and overrides, latest row version) and conflicts only if
-    /// those still equal a key in full. Counting matching rows instead reported
-    /// a key as taken after its owner was deleted but not yet flushed, and after
-    /// a flushed `SET` moved it — vertex tables are append-only, so the older
-    /// row version stays and still matches.
-    ///
-    /// # Errors
-    /// Propagates backend and property-resolution failures; the check fails
-    /// closed rather than treating a key as free.
-    async fn vertex_key_held(
-        &self,
-        label: &str,
-        l0_candidates: Vec<Vid>,
-        storage_filter: FilterExpr,
-        keys: &[Vec<(String, Value)>],
-        exclude: &HashSet<Vid>,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        let mut candidates: HashSet<Vid> = l0_candidates.into_iter().collect();
-        #[cfg(feature = "lance-backend")]
-        {
-            let backend = self.storage.backend();
-            let table = table_names::vertex_table_name(label);
-            if backend.table_exists(&table).await? {
-                let Some(_) = self.property_manager.as_ref() else {
-                    // No resolver wired: keep the conservative row count.
-                    let count = backend.count_rows(&table, Some(&storage_filter)).await?;
-                    return Ok(count > 0 || !candidates.is_empty());
-                };
-                let batches = backend
-                    .scan(
-                        crate::backend::types::ScanRequest::all(&table)
-                            .with_columns(vec!["_vid".to_string()])
-                            .with_filter(storage_filter),
-                    )
-                    .await?;
-                for batch in &batches {
-                    if let Some(col) = batch
-                        .column_by_name("_vid")
-                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
-                    {
-                        candidates.extend(col.iter().flatten().map(Vid::new));
-                    }
-                }
-            }
-        }
-        candidates.retain(|v| !exclude.contains(v));
-        if candidates.is_empty() {
-            return Ok(false);
-        }
-        let Some(pm) = self.property_manager.as_ref() else {
-            return Ok(true);
-        };
-        let key_props: Vec<String> = keys
-            .iter()
-            .flat_map(|k| k.iter().map(|(p, _)| p.clone()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let candidates: Vec<Vid> = candidates.into_iter().collect();
-        let ctx = self.get_query_context(tx_l0).await;
-        let current = pm
-            .get_batch_vertex_props_for_label_projected(
-                &candidates,
-                label,
-                ctx.as_ref(),
-                Some(&key_props),
-            )
-            .await?;
-        Ok(current.values().any(|props| {
-            keys.iter()
-                .any(|key| key.iter().all(|(p, v)| props.get(p) == Some(v)))
-        }))
-    }
-
-    /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints):
-    /// enforces every declared constraint on an edge type before the write.
-    /// A property the type declares `NOT NULL` must be present and non-null
-    /// (as `validate_vertex_constraints` requires of a label's). `NodeKey` requires every key property present and non-null; `Unique`
-    /// skips enforcement when a key property is absent; `Exists` requires the
-    /// property present and non-null; `Check` evaluates its expression with
-    /// the evaluator vertices use. `properties` is the edge's full row.
+    /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints).
+    /// `properties` is the edge's full row.
     ///
     /// # Errors
     /// `UniError::Constraint` when a key collides with another live edge, a
@@ -4044,214 +3279,121 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
-        // A property the edge type declares NOT NULL, as for a label's.
-        if let Some(prop) = schema.missing_required_property(edge_type_name, properties) {
-            return Err(constraint_violation(format!(
-                "Property '{prop}' cannot be null for edge type '{edge_type_name}'"
-            )));
+        let owner = Owner::EdgeType(edge_type_name);
+        let keys = check_row(&schema, owner, properties, &|_| false)?;
+        if keys.is_empty() {
+            return Ok(());
         }
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                ConstraintTarget::EdgeType(t) if t == edge_type_name => {}
-                _ => continue,
-            }
-            match &constraint.constraint_type {
-                ConstraintType::Unique {
-                    properties: unique_props,
-                } => {
-                    if unique_props.is_empty() {
-                        continue;
-                    }
-                    let mut key_values = Vec::with_capacity(unique_props.len());
-                    let mut missing = false;
-                    for prop in unique_props {
-                        match properties.get(prop) {
-                            Some(val) => key_values.push((prop.clone(), val.clone())),
-                            None => {
-                                missing = true; // Unique skips enforcement on a missing key.
-                                break;
-                            }
-                        }
-                    }
-                    if !missing {
-                        self.check_unique_edge_constraint_multi(
-                            edge_type_name,
-                            &key_values,
-                            eid,
-                            tx_l0,
-                        )
-                        .await?;
-                    }
-                }
-                ConstraintType::NodeKey {
-                    properties: key_props,
-                } => {
-                    if key_props.is_empty() {
-                        continue;
-                    }
-                    let mut key_values = Vec::with_capacity(key_props.len());
-                    for prop in key_props {
-                        match properties.get(prop) {
-                            Some(val) if !val.is_null() => {
-                                key_values.push((prop.clone(), val.clone()))
-                            }
-                            _ => {
-                                return Err(constraint_violation(format!(
-                                    "Relationship key constraint '{}' violated: property '{}' must exist and be non-null for edge type '{}'",
-                                    constraint.name, prop, edge_type_name
-                                )));
-                            }
-                        }
-                    }
-                    self.check_unique_edge_constraint_multi(
-                        edge_type_name,
-                        &key_values,
-                        eid,
-                        tx_l0,
-                    )
-                    .await?;
-                }
-                ConstraintType::Exists { property } => {
-                    if properties.get(property).is_none_or(|v| v.is_null()) {
-                        return Err(constraint_violation(format!(
-                            "EXISTS constraint '{}' violated: property '{}' must exist for edge type '{}'",
-                            constraint.name, property, edge_type_name
-                        )));
-                    }
-                }
-                ConstraintType::Check { expression } => {
-                    if !uni_common::core::check_constraint::evaluate(expression, properties)? {
-                        return Err(constraint_violation(format!(
-                            "CHECK constraint '{}' violated: expression '{}' evaluated to false for edge type '{}'",
-                            constraint.name, expression, edge_type_name
-                        )));
-                    }
-                }
-                // A kind this writer does not know cannot be enforced: refuse
-                // the write rather than store an edge it may violate.
-                _ => {
-                    return Err(constraint_violation(format!(
-                        "constraint '{}' on edge type '{}' has a kind this version cannot enforce",
-                        constraint.name, edge_type_name
-                    )));
-                }
-            }
+        let keys: Vec<&RowKey> = keys.iter().collect();
+        match self
+            .horizon_probe(tx_l0)
+            .first_held_key(owner, &keys, &HashSet::from([eid.as_u64()]))
+            .await?
+        {
+            Some((at, holder)) => Err(duplicate_key(
+                &schema,
+                owner,
+                keys[at],
+                &format!("edge {holder}"),
+                "",
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    /// The keys `properties` holds under the UNIQUE / NODE KEY constraints of
-    /// `edge_type_name`, for `L0Buffer::insert_edge_constraint_key`.
-    fn edge_constraint_keys(&self, edge_type_name: &str, properties: &Properties) -> Vec<Vec<u8>> {
+    /// Replace the labels of `vid` (`SET n:Label`, `REMOVE n:Label`), taking back
+    /// the keys it held under every label it loses.
+    ///
+    /// `previous` are the labels before the change and `labels` the whole new
+    /// set. Written to `tx_l0`, or to the main buffer without one.
+    ///
+    /// Returns the labels it gains that declare a constraint or a property. The caller passes
+    /// them to [`Self::hold_to_labels`] once the statement has written the rest
+    /// of the vertex: `SET n:Person, n.name = 'A'` is one change, and the label
+    /// may require the name.
+    pub async fn relabel_vertex(
+        &self,
+        vid: Vid,
+        previous: &[String],
+        labels: &[String],
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Vec<String> {
         let schema = self.schema_manager.schema();
-        schema
-            .constraints
+        let slots = previous
             .iter()
-            .filter(|c| {
-                c.enabled
-                    && matches!(&c.target, ConstraintTarget::EdgeType(t) if t == edge_type_name)
-            })
-            .filter_map(|c| c.constraint_type.unique_properties())
-            .filter_map(|key_props| {
-                let key_values = key_props
-                    .iter()
-                    .map(|prop| match properties.get(prop) {
-                        Some(val) if !val.is_null() => Some((prop.clone(), val.clone())),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                (!key_values.is_empty())
-                    .then(|| serialize_constraint_key(edge_type_name, &key_values))
-            })
+            .filter(|l| !labels.contains(l))
+            .flat_map(|l| key_slots(&schema, Owner::Label(l), None))
+            .collect();
+        {
+            let _flush_lock_guard = match tx_l0 {
+                // As every write outside a transaction: a rotation between
+                // resolving the buffer and writing would lose the change.
+                None => Some(self.flush_lock.lock().await),
+                Some(_) => None,
+            };
+            let l0 = self.resolve_l0(tx_l0);
+            let mut guard = l0.write();
+            guard.relabel_vertex(vid, previous, labels);
+            guard.record_vertex_keys(vid, slots);
+        }
+        let declares_a_rule =
+            |label: &str| {
+                schema.constraints.iter().any(|c| {
+                    c.enabled && matches!(&c.target, ConstraintTarget::Label(t) if t == label)
+                }) || schema.properties.get(label).is_some_and(|p| !p.is_empty())
+            };
+        labels
+            .iter()
+            .filter(|l| !previous.contains(l) && declares_a_rule(l))
+            .cloned()
             .collect()
     }
 
-    /// Edge analogue of [`check_unique_constraint_multi`](Self::check_unique_constraint_multi):
-    /// errors if `key_values` collide with another live edge of `edge_type`.
-    async fn check_unique_edge_constraint_multi(
-        &self,
-        edge_type: &str,
-        key_values: &[(String, Value)],
-        current_eid: Eid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        if self
-            .unique_edge_key_exists_full_horizon(edge_type, key_values, Some(current_eid), tx_l0)
-            .await?
-        {
-            return Err(constraint_violation(format!(
-                "Duplicate composite key for edge type '{}'",
-                edge_type
-            )));
-        }
-        Ok(())
-    }
-
-    /// Reports whether a UNIQUE composite key already exists across the full write
-    /// horizon for an *edge type* — the edge counterpart of
-    /// [`unique_key_exists_full_horizon`](Self::unique_key_exists_full_horizon).
-    ///
-    /// Probes the same layers (current L0, pending-flush buffers, optional
-    /// transaction L0, then committed storage), keyed to an `Eid`. `exclude_eid`
-    /// is the edge being checked so it never conflicts with itself; pass `None`
-    /// for a brand-new edge with no self to exclude. The committed-storage half is
-    /// delegated to [`PropertyManager::flushed_edge_key_conflict`], which resolves
-    /// the LSM delta table's latest-version-per-eid liveness correctly.
+    /// Hold `vid`, as it is now, to the declared types and the constraints of
+    /// the labels it gained, and record the keys it holds under them.
     ///
     /// # Errors
-    /// Returns an error if a storage probe fails — fails closed rather than
-    /// silently treating the key as absent.
-    pub async fn unique_edge_key_exists_full_horizon(
+    ///
+    /// The write path's type error when a label declares a property with a type
+    /// that cannot hold the vertex's value: its label table could not store the
+    /// row, and the flush would refuse every other write with it.
+    /// `UniError::Constraint` when the vertex violates a constraint; a failed
+    /// read.
+    pub async fn hold_to_labels(
         &self,
-        edge_type: &str,
-        key_values: &[(String, Value)],
-        exclude_eid: Option<Eid>,
+        vid: Vid,
+        gained: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        let key = serialize_constraint_key(edge_type, key_values);
-        // Sentinel: u64::MAX is never an allocated EID, so with no self to exclude
-        // any real key hit compares unequal and counts.
-        let exclude = exclude_eid.unwrap_or_else(|| Eid::new(u64::MAX));
-
-        // 1. Current in-memory L0 index.
-        if self
-            .l0_manager
-            .get_current()
-            .read()
-            .has_edge_constraint_key(&key, exclude)
-        {
-            return Ok(true);
+    ) -> Result<()> {
+        if gained.is_empty() {
+            return Ok(());
         }
-
-        // 1b. Pending-flush buffers (closes the flush-window leak, mirroring the
-        // vertex probe's Bug #9A handling).
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            if pending_l0.read().has_edge_constraint_key(&key, exclude) {
-                return Ok(true);
+        let props = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
+        let schema = self.schema_manager.schema();
+        for label in gained {
+            let Some(declared) = schema.properties.get(label) else {
+                continue;
+            };
+            // In name order, so that a row with two always reports the same.
+            let mut values: Vec<_> = props.iter().filter(|(_, v)| !v.is_null()).collect();
+            values.sort_unstable_by_key(|(name, _)| *name);
+            for (name, value) in values {
+                if let Some(meta) = declared.get(name) {
+                    crate::storage::declared_values::coerce(name, &meta.r#type, value.clone())?;
+                }
             }
         }
-
-        // 1c. Transaction-local L0.
-        if let Some(tx_l0) = tx_l0
-            && tx_l0.read().has_edge_constraint_key(&key, exclude)
-        {
-            return Ok(true);
-        }
-
-        // 2. Committed storage (LSM delta), resolved for latest-version liveness.
-        #[cfg(feature = "lance-backend")]
-        if let Some(pm) = &self.property_manager
-            && pm
-                .flushed_edge_key_conflict(edge_type, key_values, exclude_eid)
-                .await?
-        {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.validate_vertex_constraints(vid, &props, gained, tx_l0)
+            .await?;
+        let slots = vertex_key_slots(&schema, gained, &props);
+        let _flush_lock_guard = match tx_l0 {
+            None => Some(self.flush_lock.lock().await),
+            Some(_) => None,
+        };
+        self.resolve_l0(tx_l0)
+            .write()
+            .record_vertex_keys(vid, slots);
+        Ok(())
     }
 
     /// Apply write backpressure from the flush-generation count (`l1_runs`).
@@ -4383,11 +3525,7 @@ impl Writer {
         &self,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Option<QueryContext> {
-        Some(QueryContext::new_with_pending(
-            self.l0_manager.get_current(),
-            tx_l0.cloned(),
-            self.l0_manager.get_pending_flush(),
-        ))
+        Some(self.l0_manager.chain(tx_l0).query_context())
     }
 
     /// Rewrites every declared property of `owners` in `properties` into its
@@ -4478,10 +3616,11 @@ impl Writer {
 
         // A CRDT declared on any label of the vertex merges; checking only
         // the first label overwrote one declared on another.
+        // A null removes the property; merged with what is there, it did not.
         let crdt_keys: Vec<String> = properties
-            .keys()
-            .filter(|key| Self::is_declared_crdt(&schema, labels, key))
-            .cloned()
+            .iter()
+            .filter(|(key, value)| !value.is_null() && Self::is_declared_crdt(&schema, labels, key))
+            .map(|(key, _)| key.clone())
             .collect();
 
         if crdt_keys.is_empty() {
@@ -4503,6 +3642,24 @@ impl Writer {
         }
 
         Ok(())
+    }
+
+    /// `props` without the CRDTs among `refilled`, or `None` when there are
+    /// none: the row a flush writes for their removal.
+    fn removal_row(
+        schema: &uni_common::core::schema::Schema,
+        owner: &[String],
+        refilled: Vec<String>,
+        props: &Properties,
+    ) -> Option<Properties> {
+        let mut row = None;
+        for key in refilled {
+            if Self::is_declared_crdt(schema, owner, &key) {
+                row.get_or_insert_with(|| props.clone())
+                    .insert(key, Value::Null);
+            }
+        }
+        row
     }
 
     /// Whether any of `labels` declares `key` as a CRDT property.
@@ -4829,7 +3986,10 @@ impl Writer {
             if tx_l0.is_none() {
                 let pending = self.l0_manager.get_pending_flush();
                 if !pending.is_empty() {
-                    Self::seed_crdt_props(&pending, vid, &properties, &mut l0_guard);
+                    // The current buffer's own removals: a value it lacks
+                    // because it was removed there is not in the pending ones.
+                    let removals = l0_guard.vertex_removals.clone();
+                    Self::seed_crdt_props(&pending, vid, &properties, &removals, &mut l0_guard);
                 }
             }
             if defer_embedding {
@@ -4846,47 +4006,12 @@ impl Writer {
                 );
             }
 
-            // Populate constraint index for O(1) duplicate detection
-            let schema = self.schema_manager.schema();
-            for label in &labels_copy {
-                if schema.get_label_case_insensitive(label).is_none() {
-                    continue; // Schemaless: skip unknown labels.
-                }
-
-                // For each unique constraint on this label, insert into constraint index
-                for constraint in &schema.constraints {
-                    if !constraint.enabled {
-                        continue;
-                    }
-                    if let ConstraintTarget::Label(l) = &constraint.target {
-                        if l != label {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-
-                    // Index keys for both Unique and NodeKey (uniqueness half), so
-                    // the full-horizon probe sees prior NodeKey rows too.
-                    if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                        let mut key_values = Vec::new();
-                        let mut all_present = true;
-                        for prop in unique_props {
-                            if let Some(val) = properties_copy.get(prop) {
-                                key_values.push((prop.clone(), val.clone()));
-                            } else {
-                                all_present = false;
-                                break;
-                            }
-                        }
-
-                        if all_present {
-                            let key = serialize_constraint_key(label, &key_values);
-                            l0_guard.insert_constraint_key(key, vid);
-                        }
-                    }
-                }
-            }
+            let slots = vertex_key_slots(
+                &self.schema_manager.schema(),
+                &labels_copy,
+                &properties_copy,
+            );
+            l0_guard.record_vertex_keys(vid, slots);
         }
 
         metrics::counter!("uni_l0_buffer_mutations_total").increment(1);
@@ -4901,15 +4026,39 @@ impl Writer {
         Ok(properties_copy)
     }
 
+    /// Replace `vid`'s whole row by `props`: a property the vertex has and
+    /// `props` lacks is removed.
+    ///
+    /// Buffers merge rows key by key, so a row that merely leaves a property out
+    /// keeps the value an unflushed row of the vertex has.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_vertex_with_labels`]; a failed read of the current row.
+    pub async fn replace_vertex_row(
+        &self,
+        vid: Vid,
+        mut props: Properties,
+        labels: &[String],
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<Properties> {
+        let current = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
+        for (key, value) in current {
+            if !value.is_null() {
+                props.entry(key).or_insert(Value::Null);
+            }
+        }
+        self.update_vertex_with_labels(vid, props, labels, tx_l0)
+            .await
+    }
+
     /// Whether a buffer this write sees (its transaction's, the current one,
     /// or one being flushed) already holds `vid`'s creation stamp.
     fn created_at_in_buffers(&self, vid: Vid, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) -> bool {
-        tx_l0
-            .cloned()
-            .into_iter()
-            .chain(std::iter::once(self.l0_manager.get_current()))
-            .chain(self.l0_manager.get_pending_flush())
-            .any(|l0| l0.read().vertex_created_at.contains_key(&vid))
+        self.l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.vertex_created_at.contains_key(&vid).then_some(()))
+            .is_some()
     }
 
     /// The flushed creation stamps of `vids`: the earliest over each live
@@ -5194,7 +4343,7 @@ impl Writer {
                         .await?;
                     for (vid, props) in vids.iter().zip(&mut properties_batch) {
                         for key in crdt_keys {
-                            if props.contains_key(key) {
+                            if props.get(key).is_some_and(|v| !v.is_null()) {
                                 // Absent means the same thing the singular
                                 // reader's null did: nothing to merge against.
                                 let Some(existing) =
@@ -5223,42 +4372,9 @@ impl Writer {
                 for (vid, props) in vids.iter().zip(properties_batch.iter()) {
                     l0_guard.insert_vertex_with_labels(*vid, props.clone(), &labels);
 
-                    // Populate the L0 constraint index so a later single insert
-                    // (or commit-time probe) sees this batch row's unique keys via
-                    // has_constraint_key. The single-vertex path does this; the
-                    // batch path formerly did not, silently twinning unique keys.
-                    for label in &labels {
-                        for constraint in &schema.constraints {
-                            if !constraint.enabled {
-                                continue;
-                            }
-                            let ConstraintTarget::Label(l) = &constraint.target else {
-                                continue;
-                            };
-                            if l != label {
-                                continue;
-                            }
-                            // Index keys for both Unique and NodeKey.
-                            if let Some(unique_props) =
-                                constraint.constraint_type.unique_properties()
-                            {
-                                let mut key_values = Vec::new();
-                                let mut all_present = true;
-                                for prop in unique_props {
-                                    if let Some(val) = props.get(prop) {
-                                        key_values.push((prop.clone(), val.clone()));
-                                    } else {
-                                        all_present = false;
-                                        break;
-                                    }
-                                }
-                                if all_present {
-                                    let key = serialize_constraint_key(label, &key_values);
-                                    l0_guard.insert_constraint_key(key, *vid);
-                                }
-                            }
-                        }
-                    }
+                    // So that a later write, or the commit, sees this row's
+                    // unique keys.
+                    l0_guard.record_vertex_keys(*vid, vertex_key_slots(&schema, &labels, props));
                 }
             }
 
@@ -5330,19 +4446,8 @@ impl Writer {
             // Caller provided labels — skip the lookup entirely
             Some(provided)
         } else {
-            // Discover labels from pending flush L0s, then storage
-            let mut found = None;
-            for pending_l0 in self.l0_manager.get_pending_flush() {
-                let pending_guard = pending_l0.read();
-                if let Some(l) = pending_guard.get_vertex_labels(vid) {
-                    found = Some(l.to_vec());
-                    break;
-                }
-            }
-            if found.is_none() {
-                found = self.find_vertex_labels_in_storage(vid).await?;
-            }
-            found
+            // The transaction's buffer does not know them; ask what is under it.
+            self.get_vertex_labels(vid, tx_l0).await?
         };
         if let Some(found) = backfill_labels.as_deref() {
             self.refuse_plugin_storage_write(found)?;
@@ -5634,22 +4739,10 @@ impl Writer {
             })
         };
 
-        let buffered = tx_l0
-            .and_then(|l0| l0.read().get_edge_endpoint_full(eid))
-            .or_else(|| {
-                self.l0_manager
-                    .get_current()
-                    .read()
-                    .get_edge_endpoint_full(eid)
-            })
-            .or_else(|| {
-                // Newest pending buffer first: a later rewrite wins.
-                self.l0_manager
-                    .get_pending_flush()
-                    .iter()
-                    .rev()
-                    .find_map(|l0| l0.read().get_edge_endpoint_full(eid))
-            });
+        let buffered = self
+            .l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.get_edge_endpoint_full(eid));
         if let Some((src, dst, ty)) = buffered {
             if (src, dst, ty) == (src_vid, dst_vid, edge_type) {
                 return Ok(());
@@ -5779,20 +4872,10 @@ impl Writer {
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<Vec<String>> {
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(labels.to_vec());
-            }
-        }
-        if let Some(labels) = self.get_vertex_labels_from_l0(vid) {
-            return Ok(labels);
-        }
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(labels.to_vec());
-            }
+        match self.l0_manager.chain(tx_l0).vertex_labels(vid) {
+            LayerAnswer::Known(labels) => return Ok(labels),
+            LayerAnswer::Deleted => return Ok(Vec::new()),
+            LayerAnswer::Unknown => {}
         }
         if let Some(labels) = self.storage.get_labels_from_index(vid) {
             return Ok(labels);
@@ -5921,7 +5004,11 @@ impl Writer {
         }
 
         let keys = match constrained_type.as_deref() {
-            Some(type_name) => self.edge_constraint_keys(type_name, &properties),
+            Some(type_name) => key_slots(
+                &self.schema_manager.schema(),
+                Owner::EdgeType(type_name),
+                Some(&properties),
+            ),
             None => Vec::new(),
         };
         // Without a transaction, hold `flush_lock` so a flush cannot rotate the
@@ -5940,7 +5027,8 @@ impl Writer {
             if tx_l0.is_none() {
                 let pending = self.l0_manager.get_pending_flush();
                 if !pending.is_empty() {
-                    Self::seed_edge_crdt_props(&pending, eid, &properties, &mut guard);
+                    let removals = guard.edge_removals.clone();
+                    Self::seed_edge_crdt_props(&pending, eid, &properties, &removals, &mut guard);
                 }
             }
             if create {
@@ -5950,9 +5038,7 @@ impl Writer {
             }
             // Once the edge is in: registered first, an edge the buffer refused
             // (a deleted endpoint) kept its key from a valid one.
-            for key in keys {
-                guard.insert_edge_constraint_key(key, eid);
-            }
+            guard.record_edge_keys(eid, keys);
         }
 
         // Dual-write to AdjacencyManager overlay (survives flush).
@@ -7218,6 +6304,7 @@ impl Writer {
         }
         self.storage.backend().clear_cache();
         self.storage.cardinality().invalidate_all();
+        self.l0_manager.key_candidates().invalidate();
         self.committed_writes.lock().fence(&self.commit_sequence);
 
         // 7.
@@ -8207,8 +7294,33 @@ impl Writer {
             // cannot take a partial MergeInsert.
             let backend = self.storage.head_backend();
 
+            // As for a vertex below: the removal of a CRDT the same buffer
+            // wrote again is a row of its own.
+            let removal_rows: Vec<L1Entry> = {
+                let old_l0 = old_l0_arc.read();
+                let owner = [edge_type_name.clone()];
+                entries
+                    .iter()
+                    .filter(|e| matches!(e.op, Op::Insert))
+                    .filter_map(|e| {
+                        let properties = Self::removal_row(
+                            &schema,
+                            &owner,
+                            old_l0.edge_removals.refilled(e.eid, &e.properties),
+                            &e.properties,
+                        )?;
+                        Some(L1Entry {
+                            properties,
+                            version: e.version.saturating_sub(1),
+                            ..e.clone()
+                        })
+                    })
+                    .collect()
+            };
+            let stored: Vec<L1Entry> = entries.iter().cloned().chain(removal_rows).collect();
+
             // FWD run (sorted by src_vid)
-            let mut fwd_entries = entries.clone();
+            let mut fwd_entries = stored.clone();
             fwd_entries.sort_by_key(|e| e.src_vid);
             let fwd_ds = self.storage.delta_dataset(&edge_type_name, "fwd")?;
             if !fwd_entries.is_empty() {
@@ -8218,7 +7330,7 @@ impl Writer {
             fwd_ds.ensure_eid_index(backend).await?;
 
             // BWD run (sorted by dst_vid)
-            let mut bwd_entries = entries.clone();
+            let mut bwd_entries = stored;
             bwd_entries.sort_by_key(|e| e.dst_vid);
             let bwd_ds = self.storage.delta_dataset(&edge_type_name, "bwd")?;
             if !bwd_entries.is_empty() {
@@ -8370,6 +7482,27 @@ impl Writer {
                 }
             }
 
+            // A row per vertex whose CRDT was removed and written again in this
+            // buffer, saying that it was removed: readers and compaction merge a
+            // CRDT across a vertex's rows, from the last one without it.
+            let removal_rows: Vec<(Vid, Vec<String>, Properties, u64)> = {
+                let old_l0 = old_l0_arc.read();
+                let owner = [label_name.to_string()];
+                vertices
+                    .iter()
+                    .filter(|(_, _, _, deleted, _)| !deleted)
+                    .filter_map(|(vid, labels, props, _, version)| {
+                        let row = Self::removal_row(
+                            &schema,
+                            &owner,
+                            old_l0.vertex_removals.refilled(*vid, props),
+                            props,
+                        )?;
+                        Some((*vid, labels.clone(), row, version.saturating_sub(1)))
+                    })
+                    .collect()
+            };
+
             let mut v_data = Vec::new();
             let mut d_data = Vec::new();
             let mut ver_data = Vec::new();
@@ -8395,6 +7528,11 @@ impl Writer {
                 v_data.push((*vid, vec![label_name.to_string()], Properties::new()));
                 d_data.push(true);
                 ver_data.push(*version);
+            }
+            for (vid, labels, props, version) in removal_rows {
+                v_data.push((vid, labels, props));
+                d_data.push(false);
+                ver_data.push(version);
             }
             if !v_data.is_empty() {
                 let batch = ds.build_record_batch_with_timestamps(
@@ -8837,6 +7975,9 @@ impl Writer {
                 let mut excluded: std::collections::HashSet<u64> =
                     manifest.unpublished_bulk_versions.iter().copied().collect();
                 excluded.extend(shared.storage.bulk_gate().snapshot().1.iter().copied());
+                // Nor does storage hold what an earlier flush that failed or
+                // was dropped left pending, below this manifest's version.
+                excluded.extend(shared.l0_manager.pending_edge_versions());
                 let published = crate::storage::adjacency_manager::PublishedThrough {
                     version: manifest.version_high_water_mark,
                     excluded,
@@ -9046,20 +8187,25 @@ impl FinalizeFn for WriterFinalizer {
     }
 }
 
-/// Map a constraint key's [`Value`] onto a [`Scalar`] literal.
-///
-/// `None` for anything with no scalar equivalent (list, map, vector, null).
-/// The two constraint probes differ in what they do with that: the batch check
-/// abandons the row entirely, while the full-horizon check probes with SQL
-/// NULL — preserving each site's prior behavior exactly.
-fn constraint_scalar(value: &Value) -> Option<Scalar> {
-    match value {
-        Value::String(s) => Some(Scalar::Str(s.clone())),
-        Value::Int(n) => Some(Scalar::Int(*n)),
-        Value::Float(f) => Some(Scalar::Float(*f)),
-        Value::Bool(b) => Some(Scalar::Bool(*b)),
-        _ => None,
-    }
+/// The refusal of an edge to a vertex that does not exist.
+#[must_use]
+pub fn missing_endpoint(edge_type: &str, endpoint: &str, vid: Vid) -> anyhow::Error {
+    constraint_violation(format!(
+        "{endpoint} vertex {} of an edge of type '{edge_type}' does not exist",
+        vid.as_u64()
+    ))
+}
+
+/// What a row holds under the constraints of each of `labels`.
+fn vertex_key_slots(
+    schema: &uni_common::core::schema::Schema,
+    labels: &[String],
+    props: &Properties,
+) -> Vec<KeySlot> {
+    labels
+        .iter()
+        .flat_map(|l| key_slots(schema, Owner::Label(l), Some(props)))
+        .collect()
 }
 
 #[cfg(test)]

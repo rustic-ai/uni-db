@@ -1734,30 +1734,27 @@ impl Executor {
     /// Refuses `constraint` when a row of its target already violates it.
     ///
     /// Reads what this statement can see (flushed rows and the unflushed
-    /// buffers) through Cypher, and judges each row as the write path would:
-    /// EXISTS and NODE KEY need the property present and non-null, UNIQUE and
-    /// NODE KEY need distinct keys among rows with every key property set,
-    /// and CHECK is evaluated with the write path's evaluator.
+    /// buffers) through Cypher, and judges each row with the write path's own
+    /// functions (`uni_store::runtime::constraints`): what may be written beside
+    /// a row and what may be declared over it never differ.
     ///
     /// # Errors
     /// `UniError::Constraint` naming the constraint, a violating row and what
     /// to do.
     async fn check_constraint_holds(&self, constraint: &Constraint) -> Result<()> {
-        let target = constraint.target.name();
-        let quoted = super::copy::quote_identifier(target);
-        let (pattern, noun, nouns) = match &constraint.target {
-            ConstraintTarget::Label(_) => (format!("MATCH (n:{quoted})"), "vertex", "vertices"),
-            ConstraintTarget::EdgeType(_) => {
-                (format!("MATCH ()-[n:{quoted}]->()"), "edge", "edges")
-            }
-            _ => {
-                return Err(anyhow!(
-                    "constraint '{}' has a target kind this version cannot check",
-                    constraint.name
-                ));
-            }
+        use uni_store::runtime::constraints::{Owner, check_presence, key_of};
+        let Some(owner) = Owner::of(&constraint.target) else {
+            return Err(anyhow!(
+                "constraint '{}' has a target kind this version cannot check",
+                constraint.name
+            ));
         };
-        let kind = constraint.target.kind();
+        let (kind, target) = (owner.kind(), owner.name());
+        let quoted = super::copy::quote_identifier(target);
+        let (pattern, noun, nouns) = match owner {
+            Owner::Label(_) => (format!("MATCH (n:{quoted})"), "vertex", "vertices"),
+            Owner::EdgeType(_) => (format!("MATCH ()-[n:{quoted}]->()"), "edge", "edges"),
+        };
         let refuse = |reason: String| -> anyhow::Error {
             UniError::Constraint {
                 message: format!(
@@ -1767,50 +1764,17 @@ impl Executor {
             }
             .into()
         };
-        let prop = |p: &str| format!("n.{}", super::copy::quote_identifier(p));
-        let missing = |property: &str| {
-            format!(
-                "{pattern} WHERE {} IS NULL RETURN id(n) AS id LIMIT 1",
-                prop(property)
-            )
-        };
-        let (required, unique): (Vec<&String>, Option<&[String]>) = match &constraint
-            .constraint_type
-        {
-            ConstraintType::Exists { property } => (vec![property], None),
-            ConstraintType::Unique { properties } => (Vec::new(), Some(properties)),
-            ConstraintType::NodeKey { properties } => {
-                (properties.iter().collect(), Some(properties))
+        let rule = &constraint.constraint_type;
+        let names: Vec<String> = match rule {
+            ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                properties.clone()
             }
+            ConstraintType::Exists { property } => vec![property.clone()],
             ConstraintType::Check { expression } => {
-                let property = uni_common::core::check_constraint::supported_property(expression)
-                    .map_err(&refuse)?;
-                let rows = self
-                    .scan_rows(&format!(
-                        "{pattern} WHERE {p} IS NOT NULL RETURN id(n) AS id, {p} AS v",
-                        p = prop(&property)
-                    ))
-                    .await?;
-                for row in rows {
-                    let id = row.get("id").cloned().unwrap_or(Value::Null);
-                    let value = row.get("v").cloned().unwrap_or(Value::Null);
-                    let props: uni_common::Properties =
-                        std::iter::once((property.clone(), value.clone())).collect();
-                    let holds = uni_common::core::check_constraint::evaluate(expression, &props)
-                        .map_err(|e| {
-                            refuse(format!(
-                                "{noun} {id} has {property} = {value}, which '{expression}' \
-                                 cannot compare ({e}); fix or delete that {noun} first"
-                            ))
-                        })?;
-                    if !holds {
-                        return Err(refuse(format!(
-                            "{noun} {id} has {property} = {value}, which fails '{expression}'; \
-                             fix or delete that {noun} first"
-                        )));
-                    }
-                }
-                return Ok(());
+                vec![
+                    uni_common::core::check_constraint::supported_property(expression)
+                        .map_err(&refuse)?,
+                ]
             }
             _ => {
                 return Err(refuse(
@@ -1818,61 +1782,101 @@ impl Executor {
                 ));
             }
         };
-        for property in required {
-            if let Some(row) = self.scan_rows(&missing(property)).await?.into_iter().next() {
-                let id = row.get("id").cloned().unwrap_or(Value::Null);
-                return Err(refuse(format!(
-                    "{noun} {id} has no value for '{property}'; set it or delete that {noun} \
-                     first"
-                )));
+        let columns = names
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!(", n.{} AS k{i}", super::copy::quote_identifier(p)))
+            .collect::<String>();
+        let batches = self
+            .scan_batches(&format!("{pattern} RETURN id(n) AS id{columns}"))
+            .await?;
+        // Each batch becomes rows only while it is looked at.
+        let rows_of =
+            |batch: &arrow_array::RecordBatch| -> Result<Vec<(u64, uni_common::Properties)>> {
+                Ok(self
+                    .record_batches_to_rows(vec![batch.clone()])?
+                    .into_iter()
+                    .map(|mut row| {
+                        let id = row.get("id").and_then(Value::as_i64).unwrap_or_default() as u64;
+                        let props = names
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| Some((p.clone(), row.remove(&format!("k{i}"))?)))
+                            .collect();
+                        (id, props)
+                    })
+                    .collect())
+            };
+        let shown = |props: &uni_common::Properties| {
+            names
+                .iter()
+                .map(|p| format!("{p} = {}", props.get(p).unwrap_or(&Value::Null)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let schema = self.storage.schema_manager().schema();
+        let hasher = std::hash::RandomState::new();
+        let hash = |key: &[u8]| std::hash::BuildHasher::hash_one(&hasher, key);
+        // `(hash of the key, id)` of every row that has one.
+        let mut keys: Vec<(u64, u64)> = Vec::new();
+        for batch in &batches {
+            for (id, props) in rows_of(batch)? {
+                if let Err(e) = check_presence(&constraint.name, rule, owner, &props) {
+                    return Err(refuse(format!(
+                        "{noun} {id} has {}, which it refuses ({e}); fix or delete that {noun} \
+                         first",
+                        shown(&props)
+                    )));
+                }
+                if rule.unique_properties().is_some()
+                    && let Some(key) = key_of(&schema, owner, &names, &props)
+                {
+                    keys.push((hash(&key), id));
+                }
             }
         }
-        if let Some(properties) = unique {
-            let present = properties
-                .iter()
-                .map(|p| format!("{} IS NOT NULL", prop(p)))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let keys = properties
-                .iter()
-                .enumerate()
-                .map(|(i, p)| format!("{} AS k{i}", prop(p)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let cypher = format!(
-                "{pattern} WHERE {present} WITH {keys}, collect(id(n)) AS ids \
-                 WHERE size(ids) > 1 RETURN *, ids[0] AS a, ids[1] AS b LIMIT 1"
-            );
-            if let Some(row) = self.scan_rows(&cypher).await?.into_iter().next() {
-                let get = |k: &str| row.get(k).cloned().unwrap_or(Value::Null);
-                let key = properties
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| format!("{p} = {}", get(&format!("k{i}"))))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(refuse(format!(
-                    "{nouns} {} and {} both have {key}; remove the duplicates first",
-                    get("a"),
-                    get("b")
-                )));
+        // Equal hashes are only suspicion; the keys themselves decide.
+        keys.sort_unstable();
+        let suspects: HashSet<u64> = keys
+            .windows(2)
+            .filter(|w| w[0].0 == w[1].0)
+            .flat_map(|w| [w[0].1, w[1].1])
+            .collect();
+        if suspects.is_empty() {
+            return Ok(());
+        }
+        let mut holders: HashMap<Vec<u8>, u64> = HashMap::new();
+        for batch in &batches {
+            for (id, props) in rows_of(batch)? {
+                if !suspects.contains(&id) {
+                    continue;
+                }
+                let Some(key) = key_of(&schema, owner, &names, &props) else {
+                    continue;
+                };
+                if let Some(other) = holders.insert(key, id)
+                    && other != id
+                {
+                    return Err(refuse(format!(
+                        "{nouns} {other} and {id} both have {}; remove the duplicates first",
+                        shown(&props)
+                    )));
+                }
             }
         }
         Ok(())
     }
 
     /// Runs a read-only Cypher statement this executor issues on its own
-    /// behalf and returns its rows.
-    async fn scan_rows(&self, cypher: &str) -> Result<Vec<HashMap<String, Value>>> {
+    /// behalf and returns its batches.
+    async fn scan_batches(&self, cypher: &str) -> Result<Vec<arrow_array::RecordBatch>> {
         let schema = self.storage.schema_manager().schema();
         let planner = self.planner_env.with_schema(schema).planner();
         let plan = planner.plan(uni_cypher::parse(cypher)?)?;
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
-        let batches = self
-            .execute_datafusion(plan, &prop_manager, &HashMap::new())
-            .await?;
-        self.record_batches_to_rows(batches)
+        self.execute_datafusion(plan, &prop_manager, &HashMap::new())
+            .await
     }
 
     /// Detects the single-node, single-label MERGE shape the fast path serves.
@@ -4255,6 +4259,9 @@ impl Executor {
         // state and ordering semantics are preserved.
         let mut pending_v: HashMap<String, PendingVertexSet> = HashMap::new();
         let mut pending_e: HashMap<String, PendingEdgeSet> = HashMap::new();
+        // Vertices with the constrained labels they gained; checked last, so
+        // that `SET n:Person, n.name = 'A'` is judged as one change.
+        let mut relabeled: Vec<(Vid, Vec<String>)> = Vec::new();
         // Which writes an item sees (matches the reference openCypher
         // behaviour, measured): a plain
         // `n.p = expr` reads the row as the items before it left the row's
@@ -4500,16 +4507,17 @@ impl Executor {
                             // TRANSACTION buffer (so the change is transactional
                             // and OCC-conflictable), falling back to the context
                             // (main) L0 for non-transactional callers. Replace
-                            // semantics via `set_vertex_labels`.
+                            // semantics; the vertex is held to the constraints
+                            // of the labels it gains once the clause is done.
                             let added = labels_to_add.len();
                             let mut new_labels = current_labels.clone();
                             new_labels.extend(labels_to_add);
-                            if let Some(ctx) = ctx {
-                                let l0 = ctx.transaction_l0.as_ref().unwrap_or(&ctx.l0);
-                                let mut guard = l0.write();
-                                guard.relabel_vertex(vid, &current_labels, &new_labels);
-                                guard.record_labels_added(vid, added);
-                            }
+                            let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+                            let gained = writer
+                                .relabel_vertex(vid, &current_labels, &new_labels, target)
+                                .await;
+                            relabeled.push((vid, gained));
+                            writer.track_labels_added(vid, added, target);
 
                             // Update every binding of the vertex in the row. This
                             // reached into a `Value::Map` only, so a natively
@@ -4591,6 +4599,10 @@ impl Executor {
         }
         for (_var_name, pe) in pending_e {
             Self::write_pending_edge(pe, writer, tx_l0).await?;
+        }
+        let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+        for (vid, gained) in relabeled {
+            writer.hold_to_labels(vid, &gained, target).await?;
         }
 
         Ok(())
@@ -4724,8 +4736,16 @@ impl Executor {
                     }
                 }
                 RemoveItem::Labels { variable, labels } => {
-                    self.execute_remove_labels(variable, labels, row, prop_manager, ctx)
-                        .await?;
+                    self.execute_remove_labels(
+                        variable,
+                        labels,
+                        row,
+                        writer,
+                        prop_manager,
+                        ctx,
+                        tx_l0,
+                    )
+                    .await?;
                 }
             }
         }
@@ -4872,13 +4892,19 @@ impl Executor {
     /// Refused with `EdgeEndpointViolation` when the removal would leave one
     /// of the node's existing edges outside its edge type's declared endpoint
     /// labels.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the write path's threaded state"
+    )]
     pub(crate) async fn execute_remove_labels(
         &self,
         variable: &str,
         labels: &[String],
         row: &mut HashMap<String, Value>,
+        writer: &Writer,
         prop_manager: &PropertyManager,
         ctx: Option<&QueryContext>,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         if let Some(node_val) = row.get(variable)
             && let Ok(vid) = Self::vid_from_value(node_val)
@@ -4917,12 +4943,12 @@ impl Executor {
                 )
                 .await?;
                 let removed = labels_to_remove.len();
-                if let Some(ctx) = ctx {
-                    let l0 = ctx.transaction_l0.as_ref().unwrap_or(&ctx.l0);
-                    let mut guard = l0.write();
-                    guard.relabel_vertex(vid, &current_labels, &remaining_labels);
-                    guard.record_labels_removed(vid, removed);
-                }
+                let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+                // It gains no label, so there is nothing to hold it to.
+                writer
+                    .relabel_vertex(vid, &current_labels, &remaining_labels, target)
+                    .await;
+                writer.track_labels_removed(vid, removed, target);
 
                 // Update every binding of the vertex in the row. Map-only
                 // before, so `REMOVE n:Label` left a natively encoded vertex

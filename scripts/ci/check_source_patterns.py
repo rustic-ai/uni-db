@@ -45,6 +45,14 @@ allowlist entry carrying its reason. The rules:
                       decode sites, 6 of which bypassed the documented entry
                       point, accepted a CRDT a client could craft to defeat
                       later removes).
+  constraint-key      which key a row has under a UNIQUE or NODE KEY
+                      constraint is decided only in
+                      crates/uni-store/src/runtime/constraints.rs:
+                      `serialize_constraint_key(` and `.unique_properties(` in
+                      other non-test code of uni-store, uni-bulk and the
+                      executor need an entry in CONSTRAINT_KEY_ALLOWLIST. Five
+                      validators built keys in three encodings, and dates,
+                      lists and compacted edges could be duplicated.
   metered-operator    every `impl ExecutionPlan for T` in non-test code has a
                       `fn metrics(` inside its impl block, and its file
                       builds an `OperatorMeter::new(` (the shared
@@ -192,6 +200,34 @@ CRDT_DECODE_ALLOWLIST: dict[str, str] = {
     "crates/uni-crdt/src/decode.rs": "uni_crdt::decode, the one validating CRDT decoder",
 }
 
+# Building a constraint key, or taking a constraint apart to build one.
+CONSTRAINT_KEY = re.compile(r"(serialize_constraint_key|\.unique_properties)\s*\(")
+CONSTRAINT_KEY_ROOTS = (
+    "crates/uni-store/",
+    "crates/uni-bulk/",
+    "crates/uni-query/src/query/executor/",
+)
+
+# (path, spelling) -> (allowed occurrences, reason).
+CONSTRAINT_KEY_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni-store/src/runtime/constraints.rs", "serialize_constraint_key"): (
+        2,
+        "the one key builder: its definition and `key_over`",
+    ),
+    ("crates/uni-store/src/runtime/constraints.rs", ".unique_properties"): (
+        99,
+        "the one place that reads a constraint's key members",
+    ),
+    ("crates/uni-query/src/query/executor/write.rs", "serialize_constraint_key"): (
+        1,
+        "the implicit MERGE guard: a key of the MERGE pattern, not of a constraint",
+    ),
+    ("crates/uni-query/src/query/executor/write.rs", ".unique_properties"): (
+        1,
+        "check_constraint_holds: whether the rule has keys, which `key_of` then builds",
+    ),
+}
+
 # Direct installation or reading of the plugin task-locals.
 PLUGIN_SCOPE = re.compile(
     r"\b(scoped_with_session_context|scoped_with_locy_context"
@@ -310,6 +346,27 @@ def check_crdt_decode(root: Path) -> list[str]:
             problems.append(
                 f"crdt-decode: `{spelling}` at {rel}:{line} decodes a CRDT outside "
                 "uni_crdt::decode"
+            )
+    return problems
+
+
+def check_constraint_keys(root: Path) -> list[str]:
+    counts: dict[tuple[str, str], list[int]] = {}
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(CONSTRAINT_KEY_ROOTS):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, line in production_matches(text, CONSTRAINT_KEY):
+            counts.setdefault((rel, name), []).append(line)
+    problems = []
+    for (rel, name), lines in sorted(counts.items()):
+        allowed, _reason = CONSTRAINT_KEY_ALLOWLIST.get((rel, name), (0, ""))
+        if len(lines) > allowed:
+            where = ", ".join(f"{rel}:{n}" for n in lines)
+            problems.append(
+                f"constraint-key: `{name}(` at {where} builds a constraint key outside "
+                f"runtime/constraints.rs ({allowed} allowed)"
             )
     return problems
 
@@ -933,6 +990,7 @@ def main() -> int:
     consumed_problems = check_consumed_inputs(root, consumed)
     plugin_scope_problems = check_plugin_scope(root)
     classifier_problems = check_text_classifiers(root)
+    constraint_problems = check_constraint_keys(root)
     problems = (
         failpoint_problems
         + construction_problems
@@ -942,6 +1000,7 @@ def main() -> int:
         + consumed_problems
         + plugin_scope_problems
         + classifier_problems
+        + constraint_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -981,6 +1040,12 @@ def main() -> int:
                 "(`uni_common::carry`, `uni_query::typed_error`, `FnError::with_cause`) and "
                 "read it with `UniError::recover` instead of parsing the message"
             )
+        if constraint_problems:
+            print(
+                "\nfix: ask `uni_store::runtime::constraints` (`check_row`, `BatchCheck`, "
+                "`key_slots`, `HorizonProbe`) instead of building the key; a site that must "
+                "goes in CONSTRAINT_KEY_ALLOWLIST with its reason"
+            )
         if consumed_problems:
             print(
                 "\nfix: read option maps through `uni_common::options::OptionMap` and end with "
@@ -1003,6 +1068,7 @@ def main() -> int:
         f"allowlisted factory sites; "
         f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint; "
         f"CRDTs decoded only in uni_crdt::decode; "
+        f"constraint keys built only in runtime/constraints.rs; "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted); "

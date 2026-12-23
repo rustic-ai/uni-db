@@ -3404,7 +3404,7 @@ mod tests {
         let l0_ctx = L0Context {
             current_l0: Some(l0_buf),
             transaction_l0: None,
-            pending_flush_l0s: vec![],
+            pending_flush_l0s: Default::default(),
         };
 
         let result = filter_l0_tombstones(&batch, &l0_ctx).unwrap();

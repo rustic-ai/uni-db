@@ -81,8 +81,8 @@ pub async fn compute_diff_with_lineage<Q: ForkQueryHost + ?Sized>(
     // vertices table is absent, so any `Err` here is a genuine scan/IO failure.
     // Swallowing it (empty map) would make one side hash every ext_id-bearing
     // vertex to a different identity, reporting unchanged rows as add+delete.
-    let ext_a = a.storage().get_vertex_ext_ids().await?;
-    let ext_b = b.storage().get_vertex_ext_ids().await?;
+    let ext_a = vertex_ext_ids(a).await?;
+    let ext_b = vertex_ext_ids(b).await?;
 
     // Declared names alone miss schemaless labels and edge types, which exist
     // only in data (#306): enumerate both, on each side.
@@ -109,8 +109,29 @@ pub async fn compute_diff_with_lineage<Q: ForkQueryHost + ?Sized>(
     Ok(diff)
 }
 
-/// A vertex's `ext_id` for content-UID computation, from a `vid → ext_id` map
-/// sourced from storage (`StorageManager::get_vertex_ext_ids`).
+/// The `ext_id` of every vertex `host` sees: what storage holds, with its
+/// unflushed rows on top.
+///
+/// Storage alone misses a vertex that is committed but not flushed, whose
+/// content UID and `ext_id` then match nothing: promote took a row primary
+/// already has for a new one.
+///
+/// # Errors
+///
+/// Returns an error if the stored ids cannot be read.
+async fn vertex_ext_ids<Q: ForkQueryHost + ?Sized>(host: &Q) -> Result<HashMap<Vid, String>> {
+    let mut ids = host.storage().get_vertex_ext_ids().await?;
+    for (vid, ext_id) in host.unflushed_ext_ids() {
+        match ext_id {
+            Some(ext_id) => ids.insert(vid, ext_id),
+            None => ids.remove(&vid),
+        };
+    }
+    Ok(ids)
+}
+
+/// A vertex's `ext_id` for content-UID computation, from the map
+/// [`vertex_ext_ids`] builds.
 ///
 /// `ext_id` is folded into the storage `_uid` but is stripped from query
 /// results, so the diff can't recover it by re-hashing query rows — two
@@ -118,9 +139,7 @@ pub async fn compute_diff_with_lineage<Q: ForkQueryHost + ?Sized>(
 /// H4). We fold it back into the *recomputed* UID (not the storage `_uid`,
 /// which diverges from a recompute and breaks L0/flushed consistency). Vertices
 /// without an `ext_id` are absent from the map → `None`, i.e. unchanged
-/// behavior. Limitation: covers flushed rows; a vertex created fork-local and
-/// not yet flushed is absent from the map (its `ext_id` collapse only matters
-/// for promote, and flushing the fork closes it).
+/// behavior.
 fn ext_id_for(map: &HashMap<Vid, String>, vid: Vid) -> Option<&str> {
     map.get(&vid).map(String::as_str)
 }
@@ -810,6 +829,51 @@ async fn resolve_primary_vids_by_scan_among<Q: ForkQueryHost + ?Sized>(
     (out, false)
 }
 
+/// The declared CRDT properties of a fork row that were removed on the fork and
+/// written again: their value does not contain the state they had at the fork
+/// point.
+///
+/// Written over primary's, such a value would merge with the state the fork
+/// removed. Without a row at the fork point nothing says so, and it merges.
+fn restarted_crdts(
+    declared: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
+    fork: &Properties,
+    fork_point: Option<&Properties>,
+) -> Result<Vec<String>> {
+    let (Some(declared), Some(fork_point)) = (declared, fork_point) else {
+        return Ok(Vec::new());
+    };
+    let mut restarted = Vec::new();
+    for (key, meta) in declared {
+        if matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
+            && let (Some(now), Some(then)) = (fork.get(key), fork_point.get(key))
+            && !uni_store::runtime::writer::crdt_contains(now, then)?
+        {
+            restarted.push(key.clone());
+        }
+    }
+    Ok(restarted)
+}
+
+/// Replace a primary vertex's row by the fork's, removing the CRDT state in
+/// `restarted` before the new values are written.
+async fn replace_vertex<S: ForkPromoteSink + ?Sized>(
+    primary_tx: &S,
+    label: &str,
+    vid: Vid,
+    props: Properties,
+    restarted: &[String],
+) -> Result<()> {
+    if !restarted.is_empty() {
+        let mut without = props.clone();
+        without.retain(|key, _| !restarted.contains(key));
+        primary_tx
+            .update_vertex_properties(label, vid, without)
+            .await?;
+    }
+    primary_tx.update_vertex_properties(label, vid, props).await
+}
+
 /// Resolve fork candidate vertices to existing primary VIDs by their
 /// stable `(label, ext_id)` identity, returning each match's current
 /// primary properties for the upsert equality check.
@@ -913,8 +977,8 @@ where
     // absent (the callee already handles that), so a swallowed transient failure
     // would make the delete-promotion pass read every baseline ext_id row as
     // "deleted on the fork" and mass-delete live primary vertices.
-    let fork_ext_ids = fork.storage().get_vertex_ext_ids().await?;
-    let primary_ext_ids = primary_storage.get_vertex_ext_ids().await?;
+    let fork_ext_ids = vertex_ext_ids(fork).await?;
+    let primary_ext_ids = vertex_ext_ids(primary).await?;
     let mut any_edge_pattern = false;
     // Cache of vertices just promoted inside this call. Edge patterns
     // check this before falling back to primary's UidIndex + Cypher
@@ -998,7 +1062,10 @@ where
                 }
 
                 // Per-label fork-point baseline (merge mode only).
-                let label_baseline = baseline.and_then(|b| b.ext.get(label));
+                let fork_point = baseline.and_then(|b| b.ext.get(label));
+                let label_baseline = fork_point.filter(|_| baseline.is_some_and(|b| !b.crdt_only));
+                let primary_schema = primary.schema().schema();
+                let declared = primary_schema.properties.get(label);
                 if !ext_resolved.is_empty() {
                     let vids: Vec<Vid> = ext_resolved.values().map(|(vid, _)| *vid).collect();
                     primary_tx.prepare_vertex_updates(&vids).await?;
@@ -1017,6 +1084,8 @@ where
                         uid_candidates.push((uid, props));
                         continue;
                     };
+                    let restarted =
+                        restarted_crdts(declared, &props, fork_point.and_then(|m| m.get(&eid)))?;
                     match label_baseline.and_then(|m| m.get(&eid)) {
                         // Baseline-aware merge (with_merge): reconcile the
                         // fork value `props` against primary-now `pprops` and
@@ -1034,16 +1103,13 @@ where
                                 // Both sides moved off baseline → conflict.
                                 report.vertices_conflicting += 1;
                                 if options.on_conflict == ConflictPolicy::Overwrite {
-                                    primary_tx
-                                        .update_vertex_properties(label, *pvid, props)
+                                    replace_vertex(primary_tx, label, *pvid, props, &restarted)
                                         .await?;
                                     report.vertices_updated += 1;
                                 }
                             } else {
                                 // Only the fork changed → clean fast-forward.
-                                primary_tx
-                                    .update_vertex_properties(label, *pvid, props)
-                                    .await?;
+                                replace_vertex(primary_tx, label, *pvid, props, &restarted).await?;
                                 report.vertices_updated += 1;
                             }
                         }
@@ -1052,9 +1118,7 @@ where
                             if props == *pprops {
                                 report.vertices_skipped_no_op += 1;
                             } else {
-                                primary_tx
-                                    .update_vertex_properties(label, *pvid, props)
-                                    .await?;
+                                replace_vertex(primary_tx, label, *pvid, props, &restarted).await?;
                                 report.vertices_updated += 1;
                             }
                         }

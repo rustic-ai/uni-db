@@ -40,6 +40,7 @@ use uni_common::{Properties, UniError};
 use uni_plugin_host::shutdown::ShutdownHandle;
 use uni_store::backend::table_names;
 use uni_store::backend::traits::{StagedAppend, StagedFilesHold};
+use uni_store::runtime::constraints::{BatchCheck, HeldKeys, Owner, SeenKeys};
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::bulk_gate::GateHold;
 use uni_store::storage::delta::{L1Entry, Op};
@@ -357,7 +358,8 @@ impl BulkWriterBuilder {
             written_vids: HashMap::new(),
             uid_mappings: HashMap::new(),
             load_vid_labels: std::collections::BTreeMap::new(),
-            seen_unique_keys: HashMap::new(),
+            seen_keys: SeenKeys::default(),
+            held_keys: HeldKeys::default(),
             buffer_size_bytes: 0,
             committed: false,
             failed: None,
@@ -570,11 +572,12 @@ pub struct BulkWriter {
     // VIDs (`start -> (end exclusive, label)`), so declared edge endpoints can
     // be checked against vertices the load has not published yet.
     load_vid_labels: std::collections::BTreeMap<u64, (u64, String)>,
-    // UNIQUE-constraint keys accepted over the WHOLE load (not just the current
-    // buffer, which `flush_vertices_buffer` drains): without this, a duplicate
-    // spanning two flushes slipped through. Keyed by constraint identity
-    // (label + unique props), value = set of value-keys seen. (review H8)
-    seen_unique_keys: HashMap<String, HashSet<String>>,
+    // Keys and `ext_id`s accepted over the WHOLE load, not just the current
+    // buffer, which a flush drains: a duplicate may span two flushes.
+    seen_keys: SeenKeys,
+    // The same keys by entity id, handed to the writer's candidate maps around
+    // the publish: storage cannot be asked who holds them.
+    held_keys: HeldKeys,
     // Current buffer size in bytes (approximate)
     buffer_size_bytes: usize,
     committed: bool,
@@ -629,10 +632,6 @@ enum BufferOf<'a> {
 
 /// Why a load is refused when a call on it was dropped before it returned.
 const CALL_DROPPED: &str = "a call that was adding rows was dropped before it finished";
-
-/// UNIQUE / NODE KEY keys of one validated batch, by constraint identity
-/// ([`unique_set_key`]), not yet recorded as loaded.
-type BatchKeys = Vec<(String, Vec<String>)>;
 
 /// Which side of its commit point a commit ended on.
 pub(crate) enum CommitPoint {
@@ -689,18 +688,6 @@ fn injected_store_error(fault: &str) -> anyhow::Error {
             source,
         })
     }
-}
-
-/// Stable identity for a UNIQUE constraint's seen-key namespace: its label plus
-/// its property list. `compute_unique_key` encodes only VALUES, so two different
-/// UNIQUE constraints on the same label must not share a key namespace.
-fn unique_set_key(label: &str, unique_props: &[String]) -> String {
-    let mut s = String::from(label);
-    for p in unique_props {
-        s.push('\u{1f}'); // unit separator — won't appear in a label/prop name
-        s.push_str(p);
-    }
-    s
 }
 
 impl BulkWriter {
@@ -880,10 +867,11 @@ impl BulkWriter {
 
         // Validate constraints before buffering (if enabled)
         let unique_keys = if self.config.validate_constraints {
-            self.validate_vertex_batch_constraints(label, &vertices)
+            let rows: Vec<&Properties> = vertices.iter().collect();
+            self.validate_batch_constraints(Owner::Label(label), &rows)
                 .await?
         } else {
-            BatchKeys::new()
+            SeenKeys::default()
         };
 
         fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
@@ -895,6 +883,11 @@ impl BulkWriter {
             .await
             .map_err(UniError::Internal)?;
 
+        self.hold_keys(
+            Owner::Label(label),
+            vids.iter().map(|v| v.as_u64()).zip(&vertices),
+        );
+
         // Track buffer size and add to buffer
         let added_size: usize = vertices.iter().map(Self::estimate_properties_size).sum();
         self.buffer_size_bytes += added_size;
@@ -905,7 +898,7 @@ impl BulkWriter {
 
         self.touched_labels.insert(label.to_string());
         self.record_load_vid_labels(&vids, label);
-        self.record_unique_keys(unique_keys);
+        self.seen_keys.extend(unique_keys);
         self.flush_full_buffers(BufferOf::Label(label)).await?;
 
         self.stats.vertices_inserted += vids.len();
@@ -927,17 +920,6 @@ impl BulkWriter {
                 reason: reason.clone(),
             }
             .into()),
-        }
-    }
-
-    /// Record the UNIQUE keys of rows now buffered, so a later batch (after a
-    /// buffer flush too) sees them. (review H8)
-    fn record_unique_keys(&mut self, keys: BatchKeys) {
-        for (set_key, keys) in keys {
-            self.seen_unique_keys
-                .entry(set_key)
-                .or_default()
-                .extend(keys);
         }
     }
 
@@ -1031,407 +1013,72 @@ impl BulkWriter {
         Ok(())
     }
 
-    /// Validate constraints for a batch of vertices before insertion.
+    /// Validate the constraints of `owner` over a batch of rows before they are
+    /// buffered, with the checks every write path uses
+    /// ([`uni_store::runtime::constraints`]).
     ///
-    /// Checks NOT NULL, UNIQUE, and CHECK constraints. For UNIQUE constraints,
-    /// validates both within the batch and against already-buffered data.
+    /// These rows go straight to storage, so nothing downstream checks them. A
+    /// key or an `ext_id` must not repeat within the batch, within this load, or
+    /// against what the database holds, flushed or not.
     ///
-    /// Returns the batch's UNIQUE keys, for [`Self::record_unique_keys`] once
-    /// the rows are buffered: recorded here, a call that failed afterwards
-    /// left them behind and its retry was refused as a duplicate of itself.
-    async fn validate_vertex_batch_constraints(
+    /// Returns the batch's keys, for [`Self::seen_keys`] once the rows are
+    /// buffered: recorded here, a call that failed afterwards left them behind
+    /// and its retry was refused as a duplicate of itself.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` naming the constraint, the row and the reason; a
+    /// failed read.
+    async fn validate_batch_constraints(
         &self,
-        label: &str,
-        vertices: &[Properties],
-    ) -> Result<BatchKeys> {
+        owner: Owner<'_>,
+        rows: &[&Properties],
+    ) -> Result<SeenKeys> {
         let schema = self.backend.schema.schema();
-
-        let mut unique_keys = BatchKeys::new();
-
-        // Check NOT NULL and CHECK constraints for each vertex
-        if let Some(props_meta) = schema.properties.get(label) {
-            for (idx, props) in vertices.iter().enumerate() {
-                // NOT NULL constraints
-                for (prop_name, meta) in props_meta {
-                    if meta.required_on_write() && props.get(prop_name).is_none_or(|v| v.is_null())
-                    {
-                        return Err(anyhow::Error::from(UniError::Constraint {
-                            message: format!(
-                                "NOT NULL constraint violation at row {}: property '{}' cannot be null for label '{}'",
-                                idx, prop_name, label
-                            ),
-                        }));
-                    }
-                }
-            }
-        }
-
-        // Check explicit constraints (UNIQUE, CHECK)
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                uni_common::core::schema::ConstraintTarget::Label(l) if l == label => {}
-                _ => continue,
-            }
-
-            // Unique and NodeKey share the uniqueness machinery; NodeKey adds a
-            // NOT-NULL pre-check on every key property (a missing/null key is a
-            // violation, whereas Unique simply skips enforcement for that row).
-            match &constraint.constraint_type {
-                ct if ct.unique_properties().is_some() => {
-                    let unique_props = ct.unique_properties().expect("guarded by is_some");
-                    let is_node_key =
-                        matches!(ct, uni_common::core::schema::ConstraintType::NodeKey { .. });
-                    let kind = if is_node_key { "NODE KEY" } else { "UNIQUE" };
-
-                    // NodeKey NOT-NULL half.
-                    if is_node_key {
-                        for (idx, props) in vertices.iter().enumerate() {
-                            for prop in unique_props {
-                                if props.get(prop).is_none_or(|v| v.is_null()) {
-                                    return Err(anyhow::Error::from(UniError::Constraint {
-                                        message: format!(
-                                            "NODE KEY constraint '{}' violated at row {}: property '{}' must exist and be non-null",
-                                            constraint.name, idx, prop
-                                        ),
-                                    }));
-                                }
-                            }
-                        }
-                    }
-
-                    // Check for duplicates within the batch
-                    let mut seen_keys: HashSet<String> = HashSet::new();
-                    for (idx, props) in vertices.iter().enumerate() {
-                        let key = self.compute_unique_key(unique_props, props);
-                        if let Some(k) = key
-                            && !seen_keys.insert(k.clone())
-                        {
-                            return Err(anyhow::Error::from(UniError::Constraint {
-                                message: format!(
-                                    "{} constraint violation at row {}: duplicate key '{}' in batch",
-                                    kind, idx, k
-                                ),
-                            }));
-                        }
-                    }
-
-                    // Check against EVERY vertex accepted so far in this load,
-                    // not just the current buffer (`pending_vertices` is drained
-                    // on each flush, so a duplicate spanning two flushes used to
-                    // slip through). (review H8)
-                    let set_key = unique_set_key(label, unique_props);
-                    let mut batch_keys = Vec::with_capacity(vertices.len());
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if let Some(k) = self.compute_unique_key(unique_props, props) {
-                            if self
-                                .seen_unique_keys
-                                .get(&set_key)
-                                .is_some_and(|seen| seen.contains(&k))
-                            {
-                                return Err(anyhow::Error::from(UniError::Constraint {
-                                    message: format!(
-                                        "{} constraint violation at row {}: key '{}' conflicts with an already-loaded vertex",
-                                        kind, idx, k
-                                    ),
-                                }));
-                            }
-
-                            // Also consult the main Writer's full write horizon
-                            // (current L0 + pending-flush buffers + committed
-                            // storage). The seen_unique_keys set only covers this
-                            // bulk writer's lifetime, so a key committed on the
-                            // main channel — flushed OR still in an unflushed L0
-                            // buffer — was invisible and silently twinned.
-                            // Delegates to the same lookup surface the
-                            // single-vertex path uses. (findings uni-bulk[4] / D6)
-                            if self
-                                .unique_key_exists_full_horizon(label, unique_props, props)
-                                .await?
-                            {
-                                return Err(anyhow::Error::from(UniError::Constraint {
-                                    message: format!(
-                                        "{} constraint violation at row {}: key '{}' conflicts with a committed row",
-                                        kind, idx, k
-                                    ),
-                                }));
-                            }
-                            batch_keys.push(k);
-                        }
-                    }
-                    unique_keys.push((set_key, batch_keys));
-                }
-                uni_common::core::schema::ConstraintType::Exists { property } => {
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if props.get(property).is_none_or(|v| v.is_null()) {
-                            return Err(anyhow::Error::from(UniError::Constraint {
-                                message: format!(
-                                    "EXISTS constraint violation at row {}: property '{}' must exist",
-                                    idx, property
-                                ),
-                            }));
-                        }
-                    }
-                }
-                uni_common::core::schema::ConstraintType::Check { expression } => {
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if !uni_common::core::check_constraint::evaluate(expression, props)? {
-                            return Err(anyhow::Error::from(UniError::Constraint {
-                                message: format!(
-                                    "CHECK constraint '{}' violated at row {}: expression '{}' evaluated to false",
-                                    constraint.name, idx, expression
-                                ),
-                            }));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(unique_keys)
-    }
-
-    /// Validate the edge type's declared constraints over a batch of edges
-    /// before they are buffered: the edge counterpart of
-    /// [`Self::validate_vertex_batch_constraints`].
-    ///
-    /// These rows go straight to storage, so nothing downstream checks them:
-    /// a property the type declares NOT NULL must be present and non-null
-    /// (as for a label's), EXISTS and NODE KEY need their properties present and non-null, CHECK
-    /// is evaluated with the write path's evaluator, and a UNIQUE / NODE KEY
-    /// key must not repeat within the batch, within this load, or against
-    /// the database's committed edges (flushed or not). Returns the batch's
-    /// UNIQUE keys, as the vertex counterpart does.
-    ///
-    /// # Errors
-    ///
-    /// `UniError::Constraint` naming the constraint, the row and the reason.
-    async fn validate_edge_batch_constraints(
-        &self,
-        edge_type: &str,
-        edges: &[EdgeData],
-    ) -> Result<BatchKeys> {
-        use uni_common::core::schema::{ConstraintTarget, ConstraintType};
-        let violation =
-            |message: String| -> anyhow::Error { UniError::Constraint { message }.into() };
-        let schema = self.backend.schema.schema();
-        // A property the edge type declares NOT NULL, as for a label's.
-        for (idx, edge) in edges.iter().enumerate() {
-            if let Some(prop) = schema.missing_required_property(edge_type, &edge.properties) {
-                return Err(violation(format!(
-                    "NOT NULL constraint violation at row {idx}: property '{prop}' cannot be \
-                     null for edge type '{edge_type}'"
-                )));
-            }
-        }
-        let mut unique_keys = BatchKeys::new();
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                ConstraintTarget::EdgeType(t) if t == edge_type => {}
-                _ => continue,
-            }
-            match &constraint.constraint_type {
-                ConstraintType::Exists { property } => {
-                    if let Some(idx) = edges
-                        .iter()
-                        .position(|e| e.properties.get(property).is_none_or(|v| v.is_null()))
-                    {
-                        return Err(violation(format!(
-                            "EXISTS constraint '{}' violated at row {idx}: property '{property}' \
-                             must exist for edge type '{edge_type}'",
-                            constraint.name
-                        )));
-                    }
-                }
-                ConstraintType::Check { expression } => {
-                    for (idx, edge) in edges.iter().enumerate() {
-                        if !uni_common::core::check_constraint::evaluate(
-                            expression,
-                            &edge.properties,
-                        )? {
-                            return Err(violation(format!(
-                                "CHECK constraint '{}' violated at row {idx}: expression \
-                                 '{expression}' evaluated to false for edge type '{edge_type}'",
-                                constraint.name
-                            )));
-                        }
-                    }
-                }
-                ct @ (ConstraintType::Unique { properties }
-                | ConstraintType::NodeKey { properties }) => {
-                    let is_node_key = matches!(ct, ConstraintType::NodeKey { .. });
-                    let kind = if is_node_key { "NODE KEY" } else { "UNIQUE" };
-                    if is_node_key {
-                        for (idx, edge) in edges.iter().enumerate() {
-                            if let Some(prop) = properties
-                                .iter()
-                                .find(|p| edge.properties.get(*p).is_none_or(|v| v.is_null()))
-                            {
-                                return Err(violation(format!(
-                                    "NODE KEY constraint '{}' violated at row {idx}: property \
-                                     '{prop}' must exist and be non-null for edge type \
-                                     '{edge_type}'",
-                                    constraint.name
-                                )));
-                            }
-                        }
-                    }
-                    // A namespace no label shares: edge and label keys are
-                    // separate even when the names are equal.
-                    let set_key = unique_set_key(&format!("edge\u{1f}{edge_type}"), properties);
-                    let mut in_batch: HashSet<String> = HashSet::new();
-                    let mut batch_keys = Vec::with_capacity(edges.len());
-                    for (idx, edge) in edges.iter().enumerate() {
-                        let Some(key) = self.compute_unique_key(properties, &edge.properties)
-                        else {
-                            continue;
-                        };
-                        if !in_batch.insert(key.clone()) {
-                            return Err(violation(format!(
-                                "{kind} constraint '{}' violated at row {idx}: duplicate key in \
-                                 batch for edge type '{edge_type}'",
-                                constraint.name
-                            )));
-                        }
-                        if self
-                            .seen_unique_keys
-                            .get(&set_key)
-                            .is_some_and(|seen| seen.contains(&key))
-                        {
-                            return Err(violation(format!(
-                                "{kind} constraint '{}' violated at row {idx}: key conflicts \
-                                 with an edge already loaded for edge type '{edge_type}'",
-                                constraint.name
-                            )));
-                        }
-                        let key_values: Vec<(String, Value)> = properties
-                            .iter()
-                            .filter_map(|p| edge.properties.get(p).map(|v| (p.clone(), v.clone())))
-                            .collect();
-                        let writer = self
-                            .backend
-                            .writer
-                            .as_ref()
-                            .expect("BulkWriter always holds a Writer (build() enforces it)");
-                        if writer
-                            .unique_edge_key_exists_full_horizon(edge_type, &key_values, None, None)
-                            .await?
-                        {
-                            return Err(violation(format!(
-                                "{kind} constraint '{}' violated at row {idx}: key conflicts \
-                                 with a committed edge of edge type '{edge_type}'",
-                                constraint.name
-                            )));
-                        }
-                        batch_keys.push(key);
-                    }
-                    unique_keys.push((set_key, batch_keys));
-                }
-                _ => {
-                    return Err(violation(format!(
-                        "constraint '{}' on edge type '{edge_type}' has a kind this version \
-                         cannot enforce",
-                        constraint.name
-                    )));
-                }
-            }
-        }
-        Ok(unique_keys)
-    }
-
-    /// Compute a unique key string from properties for UNIQUE constraint checking.
-    fn compute_unique_key(&self, unique_props: &[String], props: &Properties) -> Option<String> {
-        // Build the key from length-prefixed, type-tagged codec bytes rather than
-        // a lossy `Display` join. `to_string()` collided distinct values —
-        // Int(1) vs Float(1.0) both render "1", ("x:y","z") vs ("x","y:z") both
-        // render "x:y:z", and equal-length Bytes rendered alike. The codec tags
-        // the type and the length prefix makes field boundaries unambiguous.
-        // (finding uni-bulk[3])
-        let mut buf: Vec<u8> = Vec::new();
-        for prop in unique_props {
-            let v = match props.get(prop) {
-                Some(v) if !v.is_null() => v,
-                _ => return None, // Missing property means can't enforce uniqueness
-            };
-            let enc = uni_common::cypher_value_codec::encode(v);
-            buf.extend_from_slice(&(enc.len() as u64).to_le_bytes());
-            buf.extend_from_slice(&enc);
-        }
-        // Hex so the (binary) key stays a String for the dedup sets.
-        Some(
-            buf.iter()
-                .fold(String::with_capacity(buf.len() * 2), |mut s, b| {
-                    use std::fmt::Write as _;
-                    let _ = write!(s, "{b:02x}");
-                    s
-                }),
-        )
-    }
-
-    /// Whether a committed row (L1/L2) already holds this UNIQUE key.
-    ///
-    /// Mirrors the storage step of the single-vertex
-    /// `Writer::check_unique_constraint_multi`: build a typed `prop = value`
-    /// filter over the unique properties and count live rows. Returns `false`
-    /// when any unique property is missing/null (can't enforce), or when the
-    /// label's vertex table isn't flushed yet.
-    ///
-    /// # Errors
-    ///
-    /// Propagates backend scan/count errors rather than failing open.
-    /// Reports whether a UNIQUE key already exists on the main write channel.
-    ///
-    /// Delegates to [`Writer::unique_key_exists_full_horizon`] so the bulk path
-    /// sees the same layers the single-vertex path does — the main Writer's
-    /// current L0, its pending-flush buffers, and committed storage — closing the
-    /// cross-channel window where a committed-but-unflushed key was invisible to
-    /// the bulk loader (finding D6).
-    ///
-    /// Non-scalar or null key values are not representable as a constraint key
-    /// here and return `false`, deferring to the in-load/L0 dedup checks rather
-    /// than erroring — matching the prior storage-probe behavior.
-    ///
-    /// # Errors
-    /// Returns an error if the Writer's horizon probe (e.g. a storage backend
-    /// query) fails.
-    async fn unique_key_exists_full_horizon(
-        &self,
-        label: &str,
-        unique_props: &[String],
-        props: &Properties,
-    ) -> Result<bool> {
-        let mut key_values = Vec::with_capacity(unique_props.len());
-        for prop in unique_props {
-            let val = match props.get(prop) {
-                // Non-scalar unique keys aren't representable as a constraint
-                // key; fall back to the in-load/L0 checks rather than error.
-                Some(v @ (Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))) => {
-                    v.clone()
-                }
-                _ => return Ok(false),
-            };
-            key_values.push((prop.clone(), val));
-        }
-
-        // The bulk vertex has no allocated VID at validation time (VIDs are
-        // assigned later, in `insert_vertices`), so `exclude_vid = None` — there
-        // is no self to exclude, and every genuine hit counts as a violation.
-        // `tx_l0 = None`: a preexisting committed row lives in the main Writer's
-        // L0, not the bulk transaction's L0, which the bulk path bypasses.
         let writer = self
             .backend
             .writer
             .as_ref()
-            .expect("BulkWriter always holds a Writer (build() enforces it)");
-        writer
-            .unique_key_exists_full_horizon(label, &key_values, None, None)
-            .await
+            .expect("build() refuses a backend without a writer");
+        let probe = writer.horizon_probe(None);
+        // The rows have no ids yet, so there is nothing to exclude.
+        let exclude = HashSet::new();
+        let mut check = BatchCheck::new("at row").beside(&self.seen_keys);
+        check
+            .check_rows(&schema, owner, rows.iter().copied(), &probe, &exclude)
+            .await?;
+        if matches!(owner, Owner::Label(_)) {
+            check
+                .check_ext_ids(rows.iter().copied(), &probe, &exclude)
+                .await?;
+        }
+        Ok(check.into_seen())
+    }
+
+    /// Remember which of the rows just given ids hold a UNIQUE or NODE KEY key,
+    /// for [`Self::offer_held_keys`]. Unvalidated rows count too: a later write
+    /// is compared with them.
+    fn hold_keys<'r>(
+        &mut self,
+        owner: Owner<'_>,
+        rows: impl Iterator<Item = (u64, &'r Properties)>,
+    ) {
+        let Some(writer) = self.backend.writer.as_ref() else {
+            return;
+        };
+        let schema = self.backend.schema.schema();
+        let candidates = writer.l0_manager.key_candidates();
+        for (id, props) in rows {
+            self.held_keys
+                .add_row(candidates, &schema, owner, id, props);
+        }
+    }
+
+    /// Let the writer find the holders of this load's keys.
+    fn offer_held_keys(&self) {
+        if let Some(writer) = self.backend.writer.as_ref() {
+            writer.l0_manager.key_candidates().add_held(&self.held_keys);
+        }
     }
 
     /// Checkpoint: flush all pending data to storage.
@@ -1678,10 +1325,11 @@ impl BulkWriter {
         // follows sees the rows in their declared form.
         Self::check_vector_dims(&schema, edge_type, edges.iter().map(|e| &e.properties))?;
         let unique_keys = if self.config.validate_constraints {
-            self.validate_edge_batch_constraints(edge_type, &edges)
+            let rows: Vec<&Properties> = edges.iter().map(|e| &e.properties).collect();
+            self.validate_batch_constraints(Owner::EdgeType(edge_type), &rows)
                 .await?
         } else {
-            BatchKeys::new()
+            SeenKeys::default()
         };
 
         fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
@@ -1695,6 +1343,13 @@ impl BulkWriter {
                 .await
                 .map_err(UniError::Internal)?
         };
+
+        self.hold_keys(
+            Owner::EdgeType(edge_type),
+            eids.iter()
+                .map(|e| e.as_u64())
+                .zip(edges.iter().map(|e| &e.properties)),
+        );
 
         // Convert to L1Entry format and track buffer size
         let now = Self::get_current_timestamp_micros();
@@ -1735,7 +1390,7 @@ impl BulkWriter {
             seen.sources.extend(external.sources);
             seen.targets.extend(external.targets);
         }
-        self.record_unique_keys(unique_keys);
+        self.seen_keys.extend(unique_keys);
         self.flush_full_buffers(BufferOf::EdgeType(edge_type))
             .await?;
 
@@ -1767,35 +1422,29 @@ impl BulkWriter {
         }
     }
 
-    /// Labels of an edge endpoint: this load's own vertices first, then the
-    /// database's.
-    async fn endpoint_labels(&self, vid: Vid) -> Result<Vec<String>> {
+    /// The label `vid` has in this load, when the load inserted it.
+    fn load_label(&self, vid: Vid) -> Option<&String> {
         let raw = vid.as_u64();
-        if let Some((_, (end, label))) = self.load_vid_labels.range(..=raw).next_back()
-            && raw < *end
-        {
-            return Ok(vec![label.clone()]);
-        }
-        let Some(writer) = self.backend.writer.as_ref() else {
-            return Ok(Vec::new());
-        };
-        Ok(writer
-            .get_vertex_labels(vid, None)
-            .await?
-            .unwrap_or_default())
+        self.load_vid_labels
+            .range(..=raw)
+            .next_back()
+            .and_then(|(_, (end, label))| (raw < *end).then_some(label))
     }
 
-    /// Refuse an edge whose endpoint carries none of its type's declared labels.
+    /// Refuse an edge whose endpoint does not exist, or carries none of its
+    /// type's declared labels.
     ///
-    /// An empty declaration accepts any endpoint, as on the transactional
-    /// write path.
+    /// An empty declaration accepts any endpoint that exists, as on the
+    /// transactional write path.
     ///
     /// Returns the checked endpoints that are not this load's own vertices:
     /// they existed before the load, so their labels can change before the
     /// load is published, and [`Self::finalize`] checks them again.
     ///
     /// # Errors
-    /// `UniError::EdgeEndpointViolation` for the first endpoint that fails.
+    /// `UniError::EdgeEndpointViolation` for the first endpoint without a
+    /// declared label, `UniError::Constraint` for one that does not exist; a
+    /// failed read.
     async fn check_edge_endpoints(
         &self,
         edge_type: &str,
@@ -1804,32 +1453,47 @@ impl BulkWriter {
         edges: &[EdgeData],
     ) -> Result<crate::endpoint_check::TypeEndpoints> {
         let mut external = crate::endpoint_check::TypeEndpoints::default();
-        if src_allowed.is_empty() && dst_allowed.is_empty() {
-            return Ok(external);
-        }
-        let mut labels_of: HashMap<Vid, Vec<String>> = HashMap::new();
+        let outside: HashSet<Vid> = edges
+            .iter()
+            .flat_map(|e| [e.src_vid, e.dst_vid])
+            .filter(|vid| self.load_label(*vid).is_none())
+            .collect();
+        let existing = match self.backend.writer.as_ref() {
+            Some(writer) => writer.labels_of_existing(&outside, None).await?,
+            None => HashMap::new(),
+        };
         for edge in edges {
             for (vid, allowed, endpoint) in [
                 (edge.src_vid, src_allowed, "source"),
                 (edge.dst_vid, dst_allowed, "target"),
             ] {
+                let own = self.load_label(vid);
+                let labels = match own {
+                    Some(label) => std::slice::from_ref(label),
+                    None => match existing.get(&vid) {
+                        Some(labels) => labels.as_slice(),
+                        // It cannot carry a declared label either.
+                        None if !allowed.is_empty() => &[],
+                        None => {
+                            return Err(uni_store::runtime::writer::missing_endpoint(
+                                edge_type, endpoint, vid,
+                            ));
+                        }
+                    },
+                };
                 if allowed.is_empty() {
                     continue;
                 }
-                if let std::collections::hash_map::Entry::Vacant(slot) = labels_of.entry(vid) {
-                    slot.insert(self.endpoint_labels(vid).await?);
-                }
-                let labels = &labels_of[&vid];
                 if !labels.iter().any(|l| allowed.contains(l)) {
                     return Err(UniError::EdgeEndpointViolation {
                         edge_type: edge_type.to_string(),
                         endpoint: endpoint.to_string(),
-                        labels: labels.clone(),
+                        labels: labels.to_vec(),
                         allowed: allowed.to_vec(),
                     }
                     .into());
                 }
-                if !self.is_load_vertex(vid) {
+                if own.is_none() {
                     if endpoint == "source" {
                         external.sources.insert(vid);
                     } else {
@@ -1839,15 +1503,6 @@ impl BulkWriter {
             }
         }
         Ok(external)
-    }
-
-    /// Whether `vid` is a vertex this load inserted.
-    fn is_load_vertex(&self, vid: Vid) -> bool {
-        let raw = vid.as_u64();
-        self.load_vid_labels
-            .range(..=raw)
-            .next_back()
-            .is_some_and(|(_, (end, _))| raw < *end)
     }
 
     /// Check and flush edge buffer if full.
@@ -2992,6 +2647,7 @@ impl BulkWriter {
         // published: Lance commits each table on its own, and a reader between
         // two of them saw part of the load.
         let hold = self.hide_load().await;
+        self.offer_held_keys();
         // The publish is a read-cut unit (a fork's load writes its branches,
         // which the cut does not cover). It takes no stream lock: a flush may
         // run while a load publishes (a snapshot taken then excludes the
@@ -3034,6 +2690,7 @@ impl BulkWriter {
         }
         let visible = hold.is_some();
         show_load(&self.backend.storage, hold, &self.touched_edge_types);
+        self.offer_held_keys();
         // Visible now: a ceiling captured from here on includes the load.
         self.version_reservation = None;
         // Every staged file is referenced by a table version now.
@@ -3474,6 +3131,10 @@ impl Redrive {
     async fn finish(mut self) {
         let visible = self.hold.is_some();
         show_load(&self.storage, self.hold.take(), &self.edge_types);
+        if let Some(writer) = &self.writer {
+            // A map built while the load was hidden lacks its rows.
+            writer.l0_manager.key_candidates().invalidate();
+        }
         self.version_reservation = None;
         // The load is visible from here: announce it and deliver its events,
         // as `BulkWriter::commit` does for a load it publishes itself.

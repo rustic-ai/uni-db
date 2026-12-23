@@ -663,9 +663,26 @@ impl Uni {
         }
         // Delete-promotion and conflict detection need the fork-point
         // baseline: primary's state as of the fork point, read by pinning a
-        // session at the fork's parent snapshot. Built only for merge mode.
-        let baseline = if options.delete_promotion {
-            Some(self.build_promote_baseline(fork_name, patterns).await?)
+        // session at the fork's parent snapshot.
+        // An upsert needs it for one thing: a CRDT the fork removed and wrote
+        // again looks like an ordinary addition without the state it had.
+        let has_crdt = |label: &str| {
+            primary_schema.properties.get(label).is_some_and(|props| {
+                props
+                    .values()
+                    .any(|m| matches!(m.r#type, uni_common::core::schema::DataType::Crdt(_)))
+            })
+        };
+        let crdt_only = !options.delete_promotion;
+        let baseline = if options.delete_promotion
+            || (options.upsert
+                && patterns
+                    .iter()
+                    .any(|p| !p.is_edge() && has_crdt(p.label_name())))
+        {
+            let mut baseline = self.build_promote_baseline(fork_name, patterns).await?;
+            baseline.crdt_only = crdt_only;
+            Some(baseline)
         } else {
             None
         };

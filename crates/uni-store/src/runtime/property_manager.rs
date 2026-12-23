@@ -5,6 +5,7 @@ use crate::backend::types::{FilterExpr, Scalar};
 use crate::runtime::context::QueryContext;
 use crate::runtime::counters::QueryCounters;
 use crate::runtime::l0::L0Buffer;
+use crate::runtime::l0_manager::LayerAnswer;
 use crate::runtime::l0_visibility;
 use crate::runtime::property_cache::{PropKey, PropertyCache};
 use crate::storage::main_vertex::MainVertexDataset;
@@ -52,6 +53,14 @@ pub struct PropertyManager {
     cache_bytes: usize,
     /// Mirror of the cache's byte total, readable without the async lock.
     cached_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// One stored row of a vertex, from the table of `label`.
+struct StoredRow {
+    version: u64,
+    label: String,
+    /// `None` for a tombstone.
+    props: Option<Properties>,
 }
 
 /// Property-cache budget, in bytes, for a `PropertyManager` private to one
@@ -436,104 +445,6 @@ impl PropertyManager {
         Ok(None)
     }
 
-    /// Reports whether a *live* flushed edge of `edge_type` already carries the
-    /// given unique-key values, excluding `exclude_eid`.
-    ///
-    /// The committed-storage half of the edge-uniqueness full-horizon probe (the
-    /// in-memory L0 layers are checked separately via `has_edge_constraint_key`).
-    /// The per-type delta table is an LSM log — multiple versions per eid, later
-    /// `op = 0` writes overwrite properties, `op = 1` deletes — so a naive
-    /// `prop = val AND op = 0` count would wrongly flag an edge that was later
-    /// deleted or updated away from `val`. Instead this narrows to candidate eids
-    /// on ONE key property (guaranteed present in some `op = 0` row iff the edge
-    /// currently holds that value), then resolves each candidate's *current
-    /// merged* properties via `fetch_all_edge_props_from_storage_with_hint`
-    /// and confirms the full key still matches on a live edge. Correct — never
-    /// leaks a duplicate — without an O(edges) full scan.
-    ///
-    /// # Errors
-    /// Propagates backend scan errors — fails closed rather than treating a
-    /// conflict as absent.
-    pub async fn flushed_edge_key_conflict(
-        &self,
-        edge_type: &str,
-        key_values: &[(String, Value)],
-        exclude_eid: Option<Eid>,
-    ) -> Result<bool> {
-        if key_values.is_empty() {
-            return Ok(false);
-        }
-        use crate::backend::table_names;
-        use crate::backend::types::ScanRequest;
-
-        let table_name = table_names::delta_table_name(edge_type, "fwd");
-        if !self.props_table_exists(&table_name).await? {
-            return Ok(false);
-        }
-
-        // Narrow to candidate eids via the first key property. Any live edge whose
-        // current value of this property equals `probe_val` must have set it in an
-        // `op = 0` row, so this filter catches every genuine conflict; a candidate
-        // that was since deleted or updated is discarded by the per-eid resolution
-        // below.
-        let (probe_prop, probe_val) = &key_values[0];
-        let probe_scalar = match probe_val {
-            Value::String(s) => Scalar::Str(s.clone()),
-            Value::Int(n) => Scalar::Int(*n),
-            Value::Float(f) => Scalar::Float(*f),
-            Value::Bool(b) => Scalar::Bool(*b),
-            // A NULL/unsupported key value can't satisfy a UNIQUE key — nothing to
-            // probe (NodeKey's NOT-NULL half is enforced separately at the call site).
-            _ => return Ok(false),
-        };
-        let base_filter = FilterExpr::all([
-            FilterExpr::equals(probe_prop.as_str(), probe_scalar),
-            FilterExpr::equals("op", Scalar::Int(0)),
-        ]);
-        let filter_expr = self.storage.apply_version_filter(base_filter);
-
-        // No counters: this is the write-side uniqueness probe, not a read on a
-        // query's behalf, so it has no result to attribute the scan to.
-        let batches = self
-            .scan_props(ScanRequest::all(&table_name).with_filter(filter_expr))
-            .await?;
-
-        // Distinct candidate eids from the narrowed scan.
-        let mut candidates: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for batch in &batches {
-            let Some(eid_col) = batch
-                .column_by_name("eid")
-                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-            else {
-                continue;
-            };
-            for row in 0..batch.num_rows() {
-                if !eid_col.is_null(row) {
-                    candidates.insert(eid_col.value(row));
-                }
-            }
-        }
-
-        let exclude = exclude_eid.map(|e| e.as_u64());
-        for raw in candidates {
-            if Some(raw) == exclude {
-                continue;
-            }
-            let Some(props) = self
-                // `None` counters for the same reason as the scan above.
-                .fetch_all_edge_props_from_storage_with_hint(Eid::new(raw), Some(edge_type), None)
-                .await?
-            else {
-                continue; // deleted / not live
-            };
-            // The candidate's *current* value of every key property must match.
-            if key_values.iter().all(|(p, v)| props.get(p) == Some(v)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Batch load properties for multiple vertices
     pub async fn get_batch_vertex_props(
         &self,
@@ -594,16 +505,14 @@ impl PropertyManager {
                     needed.extend(labels);
                     continue;
                 }
-                let from_l0 = ctx.and_then(|ctx| {
-                    ctx.pending_flush_l0s
-                        .iter()
-                        .chain(std::iter::once(&ctx.l0))
-                        .chain(ctx.transaction_l0.iter())
-                        .find_map(|buf| buf.read().get_vertex_labels(vid).map(<[String]>::to_vec))
-                });
+                let from_l0 = ctx
+                    .map(|ctx| ctx.l0_chain().vertex_labels(vid))
+                    .unwrap_or(LayerAnswer::Unknown);
                 match from_l0 {
-                    Some(labels) => needed.extend(labels),
-                    None => all_resolved = false,
+                    LayerAnswer::Known(labels) => needed.extend(labels),
+                    // Deleted: no label table has a row to serve.
+                    LayerAnswer::Deleted => {}
+                    LayerAnswer::Unknown => all_resolved = false,
                 }
             }
             if all_resolved {
@@ -739,7 +648,7 @@ impl PropertyManager {
         if let Some(ctx) = ctx {
             let mut l0_served = 0usize;
             // First, overlay pending flush L0s in order (oldest first, so iterate forward)
-            for pending_l0_arc in &ctx.pending_flush_l0s {
+            for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
                 let pending_l0 = pending_l0_arc.read();
                 l0_served += self.overlay_l0_batch(vids, &pending_l0, properties, &mut result)?;
             }
@@ -835,8 +744,13 @@ impl PropertyManager {
                             })
                             .is_some();
 
-                        if is_crdt {
+                        if is_crdt && v.is_null() {
+                            entry.insert(k.clone(), Value::Null);
+                        } else if is_crdt {
                             let existing = entry.entry(k.clone()).or_insert(Value::Null);
+                            if l0.vertex_removals.contains(vid, k) {
+                                *existing = Value::Null;
+                            }
                             // `unwrap_or(v.clone())` discarded the merged CRDT
                             // state on failure and let the newer value win --
                             // the opposite default to the two sites above, for
@@ -1092,7 +1006,7 @@ impl PropertyManager {
         // 3. Overlay L0 buffers in age order: pending (oldest to newest) -> current -> transaction
         if let Some(ctx) = ctx {
             // First, overlay pending flush L0s in order (oldest first, so iterate forward)
-            for pending_l0_arc in &ctx.pending_flush_l0s {
+            for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
                 let pending_l0 = pending_l0_arc.read();
                 self.overlay_l0_edge_batch(eids, &pending_l0, properties, &mut result)?;
             }
@@ -1221,8 +1135,13 @@ impl PropertyManager {
                             .map(|pm| matches!(pm.r#type, DataType::Crdt(_)))
                             .unwrap_or(false);
 
-                        if is_crdt {
+                        if is_crdt && v.is_null() {
+                            entry.insert(k.clone(), Value::Null);
+                        } else if is_crdt {
                             let existing = entry.entry(k.clone()).or_insert(Value::Null);
+                            if l0.edge_removals.contains(eid, k) {
+                                *existing = Value::Null;
+                            }
                             // `unwrap_or(v.clone())` discarded the merged CRDT
                             // state on failure and let the newer value win --
                             // the opposite default to the two sites above, for
@@ -1276,7 +1195,7 @@ impl PropertyManager {
                 }
             };
 
-            for l0_arc in &ctx.pending_flush_l0s {
+            for l0_arc in ctx.pending_flush_l0s.oldest_first() {
                 collect_labels(&l0_arc.read());
             }
             collect_labels(&ctx.l0.read());
@@ -1512,9 +1431,7 @@ impl PropertyManager {
 
         let prop_name_refs: Vec<&str> = prop_names.iter().map(|s| s.as_str()).collect();
 
-        // Track best version per VID for proper version-based merging.
-        let mut per_vid_best_version: HashMap<Vid, u64> = HashMap::new();
-        let mut per_vid_props: HashMap<Vid, Properties> = HashMap::new();
+        let mut stored: HashMap<Vid, Vec<StoredRow>> = HashMap::new();
 
         for batch in batches {
             let vid_col = match batch
@@ -1541,49 +1458,24 @@ impl PropertyManager {
 
             for row in 0..batch.num_rows() {
                 let vid = Vid::from(vid_col.value(row));
-                let version = version_col.value(row);
-
-                if deleted_col.value(row) {
-                    if per_vid_best_version
-                        .get(&vid)
-                        .is_none_or(|&best| version >= best)
-                    {
-                        per_vid_best_version.insert(vid, version);
-                        per_vid_props.remove(&vid);
-                    }
-                    continue;
-                }
-
-                let mut current_props = Self::extract_row_properties(
-                    &batch,
-                    row,
-                    &prop_name_refs,
-                    label_props,
-                    self.crdt_decode_mode(),
-                )?;
-
-                if let Some(overflow_props) = Self::extract_overflow_properties(&batch, row)? {
-                    for (k, v) in overflow_props {
-                        current_props.entry(k).or_insert(v);
-                    }
-                }
-
-                let best = per_vid_best_version.get(&vid).copied();
-                let mut best_opt = best;
-                let mut merged = per_vid_props.remove(&vid);
-                self.merge_versioned_props(
-                    current_props,
-                    version,
-                    &mut best_opt,
-                    &mut merged,
-                    label_props,
-                )?;
-                if let Some(v) = best_opt {
-                    per_vid_best_version.insert(vid, v);
-                }
-                if let Some(p) = merged {
-                    per_vid_props.insert(vid, p);
-                }
+                let props = if deleted_col.value(row) {
+                    None
+                } else {
+                    Some(self.stored_row_props(&batch, row, &prop_name_refs, label_props)?)
+                };
+                stored.entry(vid).or_default().push(StoredRow {
+                    version: version_col.value(row),
+                    label: label.to_string(),
+                    props,
+                });
+            }
+        }
+        // Every vid this label's table answers for, live or deleted.
+        let answered: std::collections::HashSet<Vid> = stored.keys().copied().collect();
+        let mut per_vid_props: HashMap<Vid, Properties> = HashMap::new();
+        for (vid, rows) in stored {
+            if let Some(props) = self.fold_vertex_rows(rows, &schema)? {
+                per_vid_props.insert(vid, props);
             }
         }
 
@@ -1597,14 +1489,14 @@ impl PropertyManager {
 
         // Phase 2b: schemaless main-table fallback. A `need_storage` vid that
         // produced no per-label verdict — neither a live row (present in `result`)
-        // nor a tombstone (present in `per_vid_best_version`) — may be a schemaless
+        // nor a tombstone (in `answered`) — may be a schemaless
         // vertex whose properties live in the main table's `props_json` rather than
         // this label's Lance table. Hydrate those here, mirroring the single-VID
         // `MainVertexDataset::find_props_by_vid` fallback.
         let missing: Vec<Vid> = need_storage
             .iter()
             .copied()
-            .filter(|vid| !result.contains_key(vid) && !per_vid_best_version.contains_key(vid))
+            .filter(|vid| !result.contains_key(vid) && !answered.contains(vid))
             .collect();
         self.main_table_fallback(&missing, &mut result, ctx).await?;
 
@@ -1709,22 +1601,21 @@ impl PropertyManager {
             return Ok(result);
         }
 
+        // Without a delta table the main edges table, read below, has all there
+        // is: edges written before their type was declared.
         let table_name = table_names::delta_table_name(type_name, "fwd");
-        if !self.props_table_exists(&table_name).await? {
-            return Ok(result);
-        }
-
-        let base_filter =
-            FilterExpr::one_of("eid", need_storage.iter().map(|e| Scalar::UInt(e.as_u64())));
-        let filter_expr = self.l1_visibility(ctx).bound(base_filter);
-
-        let batches = self
-            .scan_props(
+        let batches = if self.props_table_exists(&table_name).await? {
+            let base_filter =
+                FilterExpr::one_of("eid", need_storage.iter().map(|e| Scalar::UInt(e.as_u64())));
+            self.scan_props(
                 ScanRequest::all(&table_name)
-                    .with_filter(filter_expr)
+                    .with_filter(self.l1_visibility(ctx).bound(base_filter))
                     .with_counters(counters_of(ctx).cloned()),
             )
-            .await?;
+            .await?
+        } else {
+            Vec::new()
+        };
 
         // Collect (eid, version, op, props) tuples, then group + replay per EID.
         let mut per_eid_rows: HashMap<Eid, Vec<(u64, u8, Properties)>> = HashMap::new();
@@ -1856,6 +1747,30 @@ impl PropertyManager {
         }
 
         Ok(())
+    }
+
+    /// Every property of one live row of a label table: the declared columns
+    /// `prop_names`, then what `overflow_json` and `ext_id` add.
+    fn stored_row_props(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+        prop_names: &[&str],
+        label_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
+    ) -> Result<Properties> {
+        let mut props = Self::extract_row_properties(
+            batch,
+            row,
+            prop_names,
+            label_props,
+            self.crdt_decode_mode(),
+        )?;
+        if let Some(overflow) = Self::extract_overflow_properties(batch, row)? {
+            for (k, v) in overflow {
+                props.entry(k).or_insert(v);
+            }
+        }
+        Ok(props)
     }
 
     /// Extract properties from a single batch row.
@@ -1990,7 +1905,8 @@ impl PropertyManager {
     /// it is absent from the edge. Merging rows key by key let an older
     /// row's value fill a key the newer row had dropped, so a removed
     /// property came back on the next `SET`. CRDT properties are the one
-    /// exception: their values join across versions.
+    /// exception: their values join across versions, back to the last row
+    /// that has none.
     fn replay_edge_delta_rows(
         &self,
         mut rows: Vec<(u64, u8, Properties)>,
@@ -2011,7 +1927,8 @@ impl PropertyManager {
                 continue;
             }
             is_deleted = false;
-            merged.retain(|k, _| is_crdt(k));
+            // A row without the CRDT removed it: nothing older is merged.
+            merged.retain(|k, _| is_crdt(k) && props.contains_key(k));
             for (p_name, p_val) in props {
                 if is_crdt(&p_name)
                     && let Some(existing) = merged.get(&p_name)
@@ -2063,68 +1980,69 @@ impl PropertyManager {
         Ok(())
     }
 
-    /// Merge CRDT properties from source into target.
-    fn merge_crdt_into(
+    /// The current properties of a vertex from all its stored rows, in any
+    /// order; `None` when the newest is a tombstone.
+    ///
+    /// The newest version's rows (one per label table) hold the state. CRDT
+    /// values join across versions instead, back to the last version that has
+    /// none: such a row removed the property, and what is older stays removed.
+    fn fold_vertex_rows(
         &self,
-        target: &mut Properties,
-        source: Properties,
-        label_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
-        crdt_only: bool,
-    ) -> Result<()> {
-        for (k, v) in source {
-            if let Some(prop_meta) = label_props.and_then(|p| p.get(&k)) {
-                if let DataType::Crdt(_) = prop_meta.r#type {
-                    let existing_v = target.entry(k).or_insert(Value::Null);
-                    *existing_v = self.merge_crdt_values(existing_v, &v)?;
-                } else if !crdt_only {
-                    target.insert(k, v);
+        mut rows: Vec<StoredRow>,
+        schema: &uni_common::core::schema::Schema,
+    ) -> Result<Option<Properties>> {
+        // At one version a tombstone beats a row of its own label, and loses to
+        // one of another: a vertex that changed its label has both.
+        let dead: std::collections::HashSet<(String, u64)> = rows
+            .iter()
+            .filter(|row| row.props.is_none())
+            .map(|row| (row.label.clone(), row.version))
+            .collect();
+        if !dead.is_empty() {
+            rows.retain(|row| {
+                row.props.is_none() || !dead.contains(&(row.label.clone(), row.version))
+            });
+        }
+        rows.sort_by_key(|row| (row.version, row.props.is_some()));
+        let mut plain = Properties::new();
+        let mut crdts = Properties::new();
+        let mut version = None;
+        let mut live = false;
+        for row in rows {
+            let Some(props) = row.props else {
+                plain.clear();
+                crdts.clear();
+                live = false;
+                continue;
+            };
+            live = true;
+            if version != Some(row.version) {
+                version = Some(row.version);
+                plain.clear();
+            }
+            let declared = schema.properties.get(&row.label);
+            let is_crdt = |key: &str| {
+                declared
+                    .and_then(|d| d.get(key))
+                    .is_some_and(|meta| matches!(meta.r#type, DataType::Crdt(_)))
+            };
+            // Only what this label declares: another label's table has no
+            // column to be null.
+            crdts.retain(|key, _| {
+                props.contains_key(key) || !declared.is_some_and(|d| d.contains_key(key))
+            });
+            for (key, value) in props {
+                if !is_crdt(&key) {
+                    plain.insert(key, value);
+                } else if let Some(existing) = crdts.get_mut(&key) {
+                    *existing = self.merge_crdt_values(&value, existing)?;
+                } else {
+                    crdts.insert(key, value);
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Handle version-based property merging for storage fetch.
-    fn merge_versioned_props(
-        &self,
-        current_props: Properties,
-        version: u64,
-        best_version: &mut Option<u64>,
-        best_props: &mut Option<Properties>,
-        label_props: Option<&HashMap<String, uni_common::core::schema::PropertyMeta>>,
-    ) -> Result<()> {
-        if best_version.is_none_or(|best| version > best) {
-            // Newest version: strictly newer
-            if let Some(mut existing_props) = best_props.take() {
-                // Merge CRDTs from existing into current
-                let mut merged = current_props;
-                for (k, v) in merged.iter_mut() {
-                    if let Some(prop_meta) = label_props.and_then(|p| p.get(k))
-                        && let DataType::Crdt(_) = prop_meta.r#type
-                        && let Some(existing_val) = existing_props.remove(k)
-                    {
-                        *v = self.merge_crdt_values(v, &existing_val)?;
-                    }
-                }
-                *best_props = Some(merged);
-            } else {
-                *best_props = Some(current_props);
-            }
-            *best_version = Some(version);
-        } else if Some(version) == *best_version {
-            // Same version: merge all properties
-            if let Some(existing_props) = best_props.as_mut() {
-                self.merge_crdt_into(existing_props, current_props, label_props, false)?;
-            } else {
-                *best_props = Some(current_props);
-            }
-        } else {
-            // Older version: only merge CRDTs
-            if let Some(existing_props) = best_props.as_mut() {
-                self.merge_crdt_into(existing_props, current_props, label_props, true)?;
-            }
-        }
-        Ok(())
+        plain.extend(crdts);
+        Ok(live.then_some(plain))
     }
 
     async fn fetch_all_props_from_storage(
@@ -2135,8 +2053,7 @@ impl PropertyManager {
         // In the new storage model, VID doesn't embed label info.
         // We need to scan all label datasets to find the vertex's properties.
         let schema = self.schema_manager.schema();
-        let mut merged_props: Option<Properties> = None;
-        let mut global_best_version: Option<u64> = None;
+        let mut stored: Vec<StoredRow> = Vec::new();
 
         // Try VidLabelsIndex for O(1) label resolution
         let label_names: Vec<String> = if let Some(labels) = self.storage.get_labels_from_index(vid)
@@ -2205,39 +2122,16 @@ impl PropertyManager {
                 };
 
                 for row in 0..batch.num_rows() {
-                    let version = version_col.value(row);
-
-                    if deleted_col.value(row) {
-                        if global_best_version.is_none_or(|best| version >= best) {
-                            global_best_version = Some(version);
-                            merged_props = None;
-                        }
-                        continue;
-                    }
-
-                    let mut current_props = Self::extract_row_properties(
-                        &batch,
-                        row,
-                        &prop_name_refs,
-                        label_props,
-                        self.crdt_decode_mode(),
-                    )?;
-
-                    // Also extract overflow properties from overflow_json column
-                    if let Some(overflow_props) = Self::extract_overflow_properties(&batch, row)? {
-                        // Merge overflow properties into current_props
-                        for (k, v) in overflow_props {
-                            current_props.entry(k).or_insert(v);
-                        }
-                    }
-
-                    self.merge_versioned_props(
-                        current_props,
-                        version,
-                        &mut global_best_version,
-                        &mut merged_props,
-                        label_props,
-                    )?;
+                    let props = if deleted_col.value(row) {
+                        None
+                    } else {
+                        Some(self.stored_row_props(&batch, row, &prop_name_refs, label_props)?)
+                    };
+                    stored.push(StoredRow {
+                        version: version_col.value(row),
+                        label: label_name.clone(),
+                        props,
+                    });
                 }
             }
         }
@@ -2246,8 +2140,7 @@ impl PropertyManager {
         // Gated on "no per-label verdict" (neither a live row nor a tombstone
         // was seen), so a per-label deletion tombstone is never overridden by
         // an older main-table row.
-        if merged_props.is_none()
-            && global_best_version.is_none()
+        if stored.is_empty()
             && let Some(main_props) = MainVertexDataset::find_props_by_vid_counted(
                 self.storage.backend(),
                 vid,
@@ -2259,7 +2152,7 @@ impl PropertyManager {
             return Ok(Some(main_props));
         }
 
-        Ok(merged_props)
+        self.fold_vertex_rows(stored, &schema)
     }
 
     pub async fn get_vertex_prop(&self, vid: Vid, prop: &str) -> Result<Value> {
@@ -2308,7 +2201,10 @@ impl PropertyManager {
         // 3. Check L0 chain for property
         if is_crdt {
             // For CRDT, accumulate and merge values from all L0 layers
-            let l0_val = self.accumulate_crdt_from_l0(vid, prop, ctx)?;
+            let (l0_val, complete) = self.accumulate_crdt_from_l0(vid, prop, ctx)?;
+            if complete {
+                return Ok(l0_val);
+            }
             return self.finalize_crdt_lookup(vid, prop, l0_val, ctx).await;
         }
 
@@ -2392,10 +2288,11 @@ impl PropertyManager {
                 continue;
             }
             for key in keys {
-                let l0_val = self.accumulate_crdt_from_l0(vid, key, ctx)?;
+                let (l0_val, complete) = self.accumulate_crdt_from_l0(vid, key, ctx)?;
                 let storage_val = storage_props
                     .get(&vid)
                     .and_then(|props| props.get(key.as_str()))
+                    .filter(|_| !complete)
                     .cloned()
                     .unwrap_or(Value::Null);
                 let merged = self.merge_crdt_values(&storage_val, &l0_val)?;
@@ -2408,13 +2305,15 @@ impl PropertyManager {
         Ok(out)
     }
 
-    /// Accumulate CRDT values from all L0 layers by merging them together.
+    /// Merges a CRDT's values across the L0 layers, from the newest to the one
+    /// that removed it. Also returns whether one did: the value is then
+    /// complete, and storage holds only what was removed.
     fn accumulate_crdt_from_l0(
         &self,
         vid: Vid,
         prop: &str,
         ctx: Option<&QueryContext>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let mut merged = Value::Null;
         // The visitor returns `bool` rather than a `Result`, so a failed merge
         // used to be skipped and the accumulator returned as if that layer had
@@ -2423,7 +2322,7 @@ impl PropertyManager {
         // would keep folding layers onto an accumulator already known to be
         // wrong (#233).
         let mut failure: Option<anyhow::Error> = None;
-        l0_visibility::visit_l0_buffers(ctx, |l0| {
+        let stopped = l0_visibility::visit_l0_buffers(ctx, |l0| {
             if let Some(props) = l0.vertex_properties.get(&vid)
                 && let Some(val) = props.get(prop)
             {
@@ -2434,13 +2333,14 @@ impl PropertyManager {
                         return true; // Stop visiting
                     }
                 }
+                return l0.vertex_removals.contains(vid, prop);
             }
             false // Continue visiting all layers
         });
         if let Some(e) = failure {
             return Err(e);
         }
-        Ok(merged)
+        Ok((merged, stopped))
     }
 
     /// Finalize CRDT lookup by merging with cache/storage.
@@ -2488,6 +2388,9 @@ impl PropertyManager {
         let schema = self.schema_manager.schema();
         let mut best_version: Option<u64> = None;
         let mut best_value: Option<Value> = None;
+        // `(version, deleted, value)` of each row of a CRDT; it merges across
+        // versions, back to the last one that has none.
+        let mut crdt_rows: Vec<(u64, bool, Value)> = Vec::new();
 
         // Try VidLabelsIndex for O(1) label resolution
         let label_names: Vec<String> = if let Some(labels) = self.storage.get_labels_from_index(vid)
@@ -2554,11 +2457,14 @@ impl PropertyManager {
                 for row in 0..batch.num_rows() {
                     let version = version_col.value(row);
 
+                    let is_crdt = prop_meta.is_some_and(|m| matches!(m.r#type, DataType::Crdt(_)));
+
                     if deleted_col.value(row) {
                         if best_version.is_none_or(|best| version >= best) {
                             best_version = Some(version);
                             best_value = None;
                         }
+                        crdt_rows.push((version, true, Value::Null));
                         continue;
                     }
 
@@ -2585,21 +2491,12 @@ impl PropertyManager {
 
                     // If we found a value (from schema or overflow), merge it
                     if let Some(v) = val {
-                        if let Some(meta) = prop_meta {
-                            // Use schema type for merging (handles CRDT)
-                            self.merge_prop_value(
-                                v,
-                                version,
-                                &meta.r#type,
-                                &mut best_version,
-                                &mut best_value,
-                            )?;
-                        } else {
-                            // Overflow property: use simple LWW merging
-                            if best_version.is_none_or(|best| version >= best) {
-                                best_version = Some(version);
-                                best_value = Some(v);
-                            }
+                        if is_crdt {
+                            crdt_rows.push((version, false, v.clone()));
+                        }
+                        if best_version.is_none_or(|best| version >= best) {
+                            best_version = Some(version);
+                            best_value = Some(v);
                         }
                     }
                 }
@@ -2624,6 +2521,20 @@ impl PropertyManager {
             return Ok(main_props.get(prop).cloned().unwrap_or(Value::Null));
         }
 
+        if crdt_rows.iter().any(|(_, _, v)| !v.is_null()) {
+            // At one version a value beside a tombstone or a null is the row of
+            // another label: one the vertex kept, or one that declares it.
+            crdt_rows.sort_by_key(|(version, deleted, v)| (*version, !*deleted, !v.is_null()));
+            let mut merged = Value::Null;
+            for (_, _, value) in crdt_rows {
+                merged = if value.is_null() {
+                    Value::Null
+                } else {
+                    self.merge_crdt_values(&value, &merged)?
+                };
+            }
+            return Ok(merged);
+        }
         Ok(best_value.unwrap_or(Value::Null))
     }
 
@@ -2727,56 +2638,6 @@ impl PropertyManager {
             // Convert uni_common::Value to serde_json::Value for CRDT processing
             Ok(serde_json::Value::from(val.clone()))
         }
-    }
-
-    /// Merge a property value based on version, handling CRDT vs LWW semantics.
-    fn merge_prop_value(
-        &self,
-        val: Value,
-        version: u64,
-        data_type: &DataType,
-        best_version: &mut Option<u64>,
-        best_value: &mut Option<Value>,
-    ) -> Result<()> {
-        if let DataType::Crdt(_) = data_type {
-            self.merge_crdt_prop_value(val, version, best_version, best_value)
-        } else {
-            // Standard LWW
-            if best_version.is_none_or(|best| version >= best) {
-                *best_version = Some(version);
-                *best_value = Some(val);
-            }
-            Ok(())
-        }
-    }
-
-    /// Merge CRDT property values across versions (CRDTs merge regardless of version).
-    fn merge_crdt_prop_value(
-        &self,
-        val: Value,
-        version: u64,
-        best_version: &mut Option<u64>,
-        best_value: &mut Option<Value>,
-    ) -> Result<()> {
-        if best_version.is_none_or(|best| version > best) {
-            // Newer version: merge with existing if present
-            if let Some(existing) = best_value.take() {
-                *best_value = Some(self.merge_crdt_values(&val, &existing)?);
-            } else {
-                *best_value = Some(val);
-            }
-            *best_version = Some(version);
-        } else if Some(version) == *best_version {
-            // Same version: merge
-            let existing = best_value.get_or_insert(Value::Null);
-            *existing = self.merge_crdt_values(existing, &val)?;
-        } else {
-            // Older version: still merge for CRDTs
-            if let Some(existing) = best_value.as_mut() {
-                *existing = self.merge_crdt_values(existing, &val)?;
-            }
-        }
-        Ok(())
     }
 }
 

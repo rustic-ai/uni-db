@@ -10,6 +10,7 @@
 //! generic over these traits and uni-db supplies the implementations
 //! (`Session: ForkQueryHost`, `Transaction: ForkPromoteSink`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use uni_common::Properties;
@@ -37,6 +38,13 @@ pub trait ForkQueryHost: Send + Sync {
     fn unflushed_vids(&self, label: &str) -> Option<Vec<Vid>> {
         let _ = label;
         None
+    }
+
+    /// The `ext_id` of every vertex this view holds in unflushed buffers,
+    /// `None` for one that has none or was deleted there. It takes the place of
+    /// what storage says of these vertices. Empty when the host cannot say.
+    fn unflushed_ext_ids(&self) -> HashMap<Vid, Option<String>> {
+        HashMap::new()
     }
 }
 

@@ -595,6 +595,15 @@ a.merge(&b);
 | `Crdt::VectorClock` | `VectorClock` | Causal-ordering clock |
 | `Crdt::VCRegister` | `VCRegister<serde_json::Value>` | Vector-clock register |
 
+### Removing a CRDT Property
+
+`REMOVE n.views`, or `SET n.views = null`, removes the property with its state: it
+reads as `null`, and a later write starts from an empty value instead of merging
+with what was removed. Older state cannot bring it back, whether it is merged by
+a commit, a flush, a compaction or a replay of the write-ahead log. A
+transaction that wrote a value built on the state while another one removed it
+fails with `SerializationConflict`; retry it.
+
 ### Validation
 
 Every decode checks the CRDT's invariants, not only its syntax. A payload that

@@ -15,6 +15,7 @@
 
 use crate::runtime::context::QueryContext;
 use crate::runtime::l0::L0Buffer;
+use crate::runtime::l0_manager::PendingBuffers;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -165,7 +166,7 @@ pub fn accumulate_vertex_props(vid: Vid, ctx: Option<&QueryContext>) -> Option<P
     let mut result: Option<Properties> = None;
 
     // Start from pending flush L0s (oldest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter() {
+    for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.vertex_properties.get(&vid) {
             let entry = result.get_or_insert_with(HashMap::new);
@@ -210,7 +211,7 @@ pub fn accumulate_edge_props(eid: Eid, ctx: Option<&QueryContext>) -> Option<Pro
     let mut result: Option<Properties> = None;
 
     // Start from pending flush L0s (oldest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter() {
+    for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.edge_properties.get(&eid) {
             let entry = result.get_or_insert_with(HashMap::new);
@@ -274,7 +275,7 @@ where
     }
 
     // Pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if visitor(&pending_l0) {
             return true;
@@ -311,7 +312,7 @@ where
             return Some(v);
         }
     }
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(v) = visitor(&pending_l0) {
             return Some(v);
@@ -361,7 +362,7 @@ pub fn get_vertex_labels(vid: Vid, ctx: &QueryContext) -> Vec<String> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(labels) = pending_l0.get_vertex_labels(vid) {
             return labels.to_vec();
@@ -389,7 +390,7 @@ pub fn get_vertex_labels_optional(vid: Vid, ctx: &QueryContext) -> Option<Vec<St
             return Some(labels.to_vec());
         }
     }
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(labels) = pending_l0.get_vertex_labels(vid) {
             return Some(labels.to_vec());
@@ -422,7 +423,7 @@ pub fn get_edge_type(eid: Eid, ctx: &QueryContext) -> Option<String> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(edge_type) = pending_l0.get_edge_type(eid) {
             return Some(edge_type.to_string());
@@ -470,7 +471,7 @@ pub fn get_edge_endpoints(eid: Eid, ctx: &QueryContext) -> Option<(Vid, Vid)> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(endpoints) = pending_l0.get_edge_endpoints(eid) {
             return Some(endpoints);
@@ -530,7 +531,7 @@ pub fn get_vertex_properties(vid: Vid, ctx: &QueryContext) -> Option<uni_common:
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.vertex_properties.get(&vid) {
             return Some(props.clone());
@@ -565,7 +566,7 @@ pub fn get_edge_properties(eid: Eid, ctx: &QueryContext) -> Option<uni_common::P
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.edge_properties.get(&eid) {
             return Some(props.clone());
@@ -858,7 +859,7 @@ mod tests {
         let ctx = QueryContext::new_with_pending(
             Arc::new(RwLock::new(main_l0)),
             Some(Arc::new(RwLock::new(tx_l0))),
-            vec![Arc::new(RwLock::new(pending))],
+            PendingBuffers::from_oldest_first([Arc::new(RwLock::new(pending))]),
         );
 
         let eids: Vec<Eid> = (1..=5).map(Eid::from).collect();
@@ -918,7 +919,7 @@ pub struct L0Context {
 
     /// L0 buffers pending flush to disk.
     /// These remain visible until flush completes.
-    pub pending_flush_l0s: Vec<Arc<RwLock<L0Buffer>>>,
+    pub pending_flush_l0s: PendingBuffers,
 }
 
 impl std::fmt::Debug for L0Context {
@@ -981,7 +982,7 @@ impl L0Context {
     /// Order: pending flush L0s (oldest first), then current L0, then transaction L0.
     pub fn iter_l0_buffers(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
         self.pending_flush_l0s
-            .iter()
+            .oldest_first()
             .chain(self.current_l0.iter())
             .chain(self.transaction_l0.iter())
     }

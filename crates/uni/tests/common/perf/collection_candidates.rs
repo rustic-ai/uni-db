@@ -136,7 +136,9 @@ fn collection_int_index_matches_visibility_prefilter() {
             buffers.push(Arc::new(RwLock::new(l0)));
         }
         let ctx = L0Context {
-            pending_flush_l0s: vec![buffers[0].clone()],
+            pending_flush_l0s: uni_store::runtime::PendingBuffers::from_oldest_first([
+                buffers[0].clone()
+            ]),
             current_l0: Some(buffers[1].clone()),
             transaction_l0: Some(buffers[2].clone()),
         };

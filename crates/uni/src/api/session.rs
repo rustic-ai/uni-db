@@ -1972,10 +1972,35 @@ impl uni_fork::ForkQueryHost for Session {
         let l0 = &writer.l0_manager;
         let mut vids: std::collections::BTreeSet<uni_common::core::id::Vid> =
             std::collections::BTreeSet::new();
-        for buffer in std::iter::once(l0.get_current()).chain(l0.get_pending_flush()) {
+        for buffer in l0.chain(None).newest_first() {
             vids.extend(buffer.read().vids_for_label(label));
         }
         Some(vids.into_iter().collect())
+    }
+
+    fn unflushed_ext_ids(
+        &self,
+    ) -> std::collections::HashMap<uni_common::core::id::Vid, Option<String>> {
+        let mut found = std::collections::HashMap::new();
+        let Some(writer) = self.db.writer.as_ref() else {
+            return found;
+        };
+        // The newest buffer that knows a vertex answers for it.
+        for buffer in writer.l0_manager.chain(None).newest_first() {
+            let l0 = buffer.read();
+            for vid in &l0.vertex_tombstones {
+                found.entry(*vid).or_insert(None);
+            }
+            for (vid, props) in &l0.vertex_properties {
+                found.entry(*vid).or_insert_with(|| {
+                    props
+                        .get("ext_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+            }
+        }
+        found
     }
 }
 

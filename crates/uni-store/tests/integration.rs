@@ -22,6 +22,8 @@ mod cloud_integration_test;
 mod crdt;
 #[path = "common/edge_crdt_replay_recovery.rs"]
 mod edge_crdt_replay_recovery;
+#[path = "common/layer_order.rs"]
+mod layer_order;
 // Failing storage-race regression repros. Gated on `failpoints` (the file
 // itself carries `#![cfg(feature = "failpoints")]`) so the production seams it
 // drives are compiled in.

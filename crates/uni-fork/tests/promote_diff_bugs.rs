@@ -546,6 +546,7 @@ async fn finding1_run_promote_propagates_fork_ext_failure() {
     let baseline = PromoteBaseline {
         ext: HashMap::from([("Person".to_string(), ext)]),
         no_ext: HashMap::new(),
+        crdt_only: false,
     };
 
     // Arm the transient failure only for the promote call.
@@ -619,6 +620,7 @@ async fn finding3_delete_vs_edit_conflict_ignored_under_skip() {
             HashMap::from([("p1".to_string(), base_props)]),
         )]),
         no_ext: HashMap::new(),
+        crdt_only: false,
     };
 
     let patterns = vec![PromotePattern::label("Person")];
@@ -983,6 +985,7 @@ async fn run_c2_delete(fail: bool) -> (uni_fork::PromoteReport, Vec<(String, Vid
             HashMap::from([("p1".to_string(), Properties::new())]),
         )]),
         no_ext: HashMap::new(),
+        crdt_only: false,
     };
     let patterns = vec![PromotePattern::label("Person")];
     let opts = PromoteOptions::with_merge();

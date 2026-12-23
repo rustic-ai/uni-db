@@ -69,7 +69,7 @@ pub struct GraphAlgoHandle {
 pub(crate) struct L0Buffers {
     pub(crate) current: Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
     pub(crate) transaction: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-    pub(crate) pending_flush: Vec<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    pub(crate) pending_flush: uni_store::runtime::PendingBuffers,
 }
 
 impl std::fmt::Debug for GraphAlgoHandle {

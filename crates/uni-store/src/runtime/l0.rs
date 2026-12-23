@@ -68,33 +68,62 @@ pub(crate) fn try_as_crdt(v: &Value) -> Option<Crdt> {
         .map(uni_crdt::Validated::into_inner)
 }
 
-/// Serialize a constraint key for O(1) uniqueness checks.
-/// Format: label + separator + sorted (prop_name, value) pairs.
-pub fn serialize_constraint_key(label: &str, key_values: &[(String, Value)]) -> Vec<u8> {
-    let mut buf = label.as_bytes().to_vec();
-    buf.push(0); // separator
-    let mut sorted = key_values.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    for (k, v) in &sorted {
-        buf.extend(k.as_bytes());
-        buf.push(0);
-        // Use serde_json serialization for deterministic value encoding
-        buf.extend(serde_json::to_vec(v).unwrap_or_default());
-        buf.push(0);
-    }
-    buf
+#[doc(inline)]
+pub use crate::runtime::constraints::serialize_constraint_key;
+use crate::runtime::constraints::{KeySlot, constraint_key_shape};
+
+/// A row that says only that `keys` were removed.
+pub(crate) fn nulls_of(keys: &[String]) -> Properties {
+    keys.iter().map(|k| (k.clone(), Value::Null)).collect()
 }
 
-/// The constraint a [`serialize_constraint_key`] key belongs to: its label and
-/// property names, without the values.
-fn constraint_key_shape(key: &[u8]) -> Vec<u8> {
-    // `label \0 (name \0 json-value \0)*`; JSON escapes control characters,
-    // so a value never contains a raw NUL.
-    key.split(|b| *b == 0)
-        .enumerate()
-        .filter(|(i, _)| *i == 0 || i % 2 == 1)
-        .flat_map(|(_, part)| part.iter().copied().chain(std::iter::once(0)))
-        .collect()
+/// Nulls the CRDT values among `keys`; any other value the coming write simply
+/// replaces.
+fn drop_crdts(row: &mut Properties, keys: &[String]) {
+    for key in keys {
+        if let Some(value) = row.get_mut(key)
+            && try_as_crdt(value).is_some()
+        {
+            *value = Value::Null;
+        }
+    }
+}
+
+/// Whether `slots` give the constraint of `key` another key, or none.
+fn gave_up(slots: Option<&Vec<KeySlot>>, key: &[u8]) -> bool {
+    let shape = constraint_key_shape(key);
+    slots
+        .into_iter()
+        .flatten()
+        .find(|slot| slot.shape() == shape)
+        .is_some_and(|slot| !matches!(slot, KeySlot::Held(held) if held == key))
+}
+
+/// Records `slot` as what an entity holds under the slot's constraint, taking
+/// back the key it held before.
+fn set_key_slot<Id: Copy + Eq>(
+    index: &mut HashMap<Vec<u8>, Id>,
+    held: &mut Vec<KeySlot>,
+    slot: KeySlot,
+    id: Id,
+) {
+    if let Some(at) = held.iter().position(|old| old.shape() == slot.shape()) {
+        let old = std::mem::replace(&mut held[at], slot);
+        if let KeySlot::Held(key) = &old
+            && old != held[at]
+            && index.get(key) == Some(&id)
+        {
+            index.remove(key);
+        }
+        if let KeySlot::Held(key) = &held[at] {
+            index.insert(key.clone(), id);
+        }
+        return;
+    }
+    if let KeySlot::Held(key) = &slot {
+        index.insert(key.clone(), id);
+    }
+    held.push(slot);
 }
 
 /// Per-type mutation counters accumulated by the L0 buffer.
@@ -329,6 +358,19 @@ pub struct L0Buffer {
     /// present without a property has none stored. Transaction buffers only,
     /// never merged or flushed.
     pub stored_edge_crdt_hints: HashMap<Eid, Properties>,
+    /// The properties a write in this buffer removed from each vertex, with
+    /// the version of the removal.
+    ///
+    /// A CRDT value merges with every older one it meets. The removal ends that:
+    /// a value written after it has nothing to do with the state before it, in
+    /// an older buffer, in storage, or in the buffer a commit merges into. The
+    /// null alone cannot say so once a new value has replaced it.
+    pub vertex_removals: Removals<Vid>,
+    /// Edge form of [`Self::vertex_removals`].
+    pub edge_removals: Removals<Eid>,
+    /// Version the buffer started at. For a transaction's buffer, that of the
+    /// state its statements read.
+    pub base_version: u64,
     /// Edge creation timestamps (nanoseconds since epoch)
     pub edge_created_at: HashMap<Eid, i64>,
     /// Edge update timestamps (nanoseconds since epoch)
@@ -345,7 +387,11 @@ pub struct L0Buffer {
     /// retire a vertex's previous key for the same constraint when a `SET`
     /// moves it; without it the old key stayed indexed to the vertex and was
     /// reported as taken — at write time and again at commit.
-    pub constraint_keys_by_vid: HashMap<Vid, Vec<Vec<u8>>>,
+    ///
+    /// A slot without a key says the vertex gave its key up, or left the label:
+    /// a commit carries that to the main buffer, whose own entry would
+    /// otherwise keep the key taken.
+    pub constraint_keys_by_vid: HashMap<Vid, Vec<KeySlot>>,
     /// Implicit MERGE-key guard for phantom-free `MERGE` *without* a declared
     /// `UNIQUE` constraint. Same key format as `constraint_index` (built by
     /// [`serialize_constraint_key`]), but populated only by a `MERGE` that
@@ -364,7 +410,7 @@ pub struct L0Buffer {
     /// `Unique`/`NodeKey` constraints, tombstoned in `apply_edge_deletion`, and
     /// rebuilt from live edge properties on recovery.
     pub edge_constraint_index: HashMap<Vec<u8>, Eid>,
-    edge_keys_by_eid: HashMap<Eid, Vec<Vec<u8>>>,
+    edge_keys_by_eid: HashMap<Eid, Vec<KeySlot>>,
     /// Reverse index `ext_id` → owning vid for O(1) global ext_id uniqueness
     /// checks (`Writer::check_extid_globally_unique` previously scanned every
     /// `vertex_properties` map per insert — O(n²) ingest). Maintained by the
@@ -431,6 +477,65 @@ pub struct L0Buffer {
     pub plugin_registry: Option<Arc<uni_plugin::PluginRegistry>>,
 }
 
+/// Removed properties by entity, each with the version of its removal.
+#[derive(Debug, Clone)]
+pub struct Removals<Id> {
+    by_entity: HashMap<Id, HashMap<String, u64>>,
+}
+
+impl<Id> Default for Removals<Id> {
+    fn default() -> Self {
+        Self {
+            by_entity: HashMap::new(),
+        }
+    }
+}
+
+impl<Id: Copy + Eq + std::hash::Hash> Removals<Id> {
+    /// Records the removals a write of `props` at `version` makes: its nulls.
+    fn note(&mut self, id: Id, props: &Properties, version: u64) {
+        for (key, _) in props.iter().filter(|(_, v)| v.is_null()) {
+            self.by_entity
+                .entry(id)
+                .or_default()
+                .insert(key.clone(), version);
+        }
+    }
+
+    /// Whether `key` of `id` was removed, whatever was written to it since.
+    pub fn contains(&self, id: Id, key: &str) -> bool {
+        self.version(id, key).is_some()
+    }
+
+    /// Version of the latest removal of `key` of `id`.
+    pub fn version(&self, id: Id, key: &str) -> Option<u64> {
+        self.by_entity.get(&id)?.get(key).copied()
+    }
+
+    /// Every `(entity, property)` removed.
+    pub fn iter(&self) -> impl Iterator<Item = (Id, &str)> {
+        self.by_entity
+            .iter()
+            .flat_map(|(id, keys)| keys.keys().map(|k| (*id, k.as_str())))
+    }
+
+    /// The removed properties `props`, the row of `id`, holds a value for
+    /// again.
+    pub fn refilled(&self, id: Id, props: &Properties) -> Vec<String> {
+        self.by_entity
+            .get(&id)
+            .into_iter()
+            .flat_map(HashMap::keys)
+            .filter(|key| props.get(*key).is_some_and(|v| !v.is_null()))
+            .cloned()
+            .collect()
+    }
+
+    fn forget(&mut self, id: Id) {
+        self.by_entity.remove(&id);
+    }
+}
+
 impl std::fmt::Debug for L0Buffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("L0Buffer")
@@ -476,6 +581,9 @@ impl Clone for L0Buffer {
             vertex_updated_at: self.vertex_updated_at.clone(),
             stored_created_at_hints: self.stored_created_at_hints.clone(),
             stored_edge_crdt_hints: self.stored_edge_crdt_hints.clone(),
+            vertex_removals: self.vertex_removals.clone(),
+            edge_removals: self.edge_removals.clone(),
+            base_version: self.base_version,
             edge_created_at: self.edge_created_at.clone(),
             edge_updated_at: self.edge_updated_at.clone(),
             // The memo is not copied (below), so neither is its charge.
@@ -827,6 +935,9 @@ impl L0Buffer {
             vertex_updated_at: HashMap::new(),
             stored_created_at_hints: HashMap::new(),
             stored_edge_crdt_hints: HashMap::new(),
+            vertex_removals: Removals::default(),
+            edge_removals: Removals::default(),
+            base_version: start_version,
             edge_created_at: HashMap::new(),
             edge_updated_at: HashMap::new(),
             estimated_size: 0,
@@ -979,6 +1090,7 @@ impl L0Buffer {
         // CRDT merge below instead of deep-cloned.
         let props_size = Self::estimate_properties_size(&properties);
         let tracks_extid = properties.contains_key("ext_id");
+        self.vertex_removals.note(vid, &properties, version);
 
         let entry = self.vertex_properties.entry(vid).or_default();
         let old_extid = if tracks_extid {
@@ -1225,6 +1337,7 @@ impl L0Buffer {
                 self.edge_versions.insert(eid, version);
                 self.edge_endpoints.remove(&eid);
                 self.edge_properties.remove(&eid);
+                self.edge_removals.forget(eid);
                 self.retire_edge_constraint_keys(eid);
                 self.graph.remove_edge(eid);
                 self.mutation_count += 1;
@@ -1245,6 +1358,7 @@ impl L0Buffer {
             self.extid_index.remove(&ext);
         }
         self.vertex_properties.remove(&vid);
+        self.vertex_removals.forget(vid);
         // Deletion supersedes any pending partial-update state.
         self.vertex_versions.insert(vid, version);
         self.graph.remove_vertex(vid);
@@ -1254,8 +1368,10 @@ impl L0Buffer {
         }
 
         // Remove constraint index entries for this vertex
-        for key in self.constraint_keys_by_vid.remove(&vid).unwrap_or_default() {
-            if self.constraint_index.get(&key) == Some(&vid) {
+        for slot in self.constraint_keys_by_vid.remove(&vid).unwrap_or_default() {
+            if let KeySlot::Held(key) = slot
+                && self.constraint_index.get(&key) == Some(&vid)
+            {
                 self.constraint_index.remove(&key);
             }
         }
@@ -1436,6 +1552,7 @@ impl L0Buffer {
         // Store metadata with CRDT merge logic
         let props_size = Self::estimate_properties_size(&properties);
         if !properties.is_empty() {
+            self.edge_removals.note(eid, &properties, version);
             let entry = self.edge_properties.entry(eid).or_default();
             Self::merge_crdt_properties(entry, properties, self.plugin_registry.as_ref());
         }
@@ -1519,6 +1636,7 @@ impl L0Buffer {
         // Drop any unique-constraint keys this edge owned so a later edge may
         // reuse the value (mirrors `apply_vertex_deletion`).
         self.retire_edge_constraint_keys(eid);
+        self.edge_removals.forget(eid);
         self.graph.remove_edge(eid);
         self.mutation_count += 1;
         if newly_deleted {
@@ -1658,25 +1776,31 @@ impl L0Buffer {
     /// A vertex holds one key per constraint, so a previous key of the same
     /// shape (label and property names) is retired first.
     pub fn insert_constraint_key(&mut self, key: Vec<u8>, vid: Vid) {
-        let shape = constraint_key_shape(&key);
+        self.record_vertex_keys(vid, vec![KeySlot::Held(key)]);
+    }
+
+    /// Records what `vid` holds under each constraint `slots` names, taking
+    /// back the keys it held under them before.
+    pub fn record_vertex_keys(&mut self, vid: Vid, slots: Vec<KeySlot>) {
+        if slots.is_empty() {
+            return;
+        }
         let held = self.constraint_keys_by_vid.entry(vid).or_default();
-        let mut retired = Vec::new();
-        held.retain(|old| {
-            let stale = *old != key && constraint_key_shape(old) == shape;
-            if stale {
-                retired.push(old.clone());
-            }
-            !stale
-        });
-        if !held.contains(&key) {
-            held.push(key.clone());
+        for slot in slots {
+            set_key_slot(&mut self.constraint_index, held, slot, vid);
         }
-        for old in retired {
-            if self.constraint_index.get(&old) == Some(&vid) {
-                self.constraint_index.remove(&old);
-            }
-        }
-        self.constraint_index.insert(key, vid);
+    }
+
+    /// The vertex form of what a newer buffer says about `key`'s holder: `true`
+    /// when this buffer deleted `vid`, or knows it to hold another key, or
+    /// none, under the constraint of `key`.
+    pub fn vertex_gave_up_key(&self, key: &[u8], vid: Vid) -> bool {
+        self.vertex_tombstones.contains(&vid) || gave_up(self.constraint_keys_by_vid.get(&vid), key)
+    }
+
+    /// Edge form of [`Self::vertex_gave_up_key`].
+    pub fn edge_gave_up_key(&self, key: &[u8], eid: Eid) -> bool {
+        self.tombstones.contains_key(&eid) || gave_up(self.edge_keys_by_eid.get(&eid), key)
     }
 
     /// Check if a constraint key exists in the index, excluding a specific VID.
@@ -1688,8 +1812,10 @@ impl L0Buffer {
     }
 
     fn retire_edge_constraint_keys(&mut self, eid: Eid) {
-        for key in self.edge_keys_by_eid.remove(&eid).unwrap_or_default() {
-            if self.edge_constraint_index.get(&key) == Some(&eid) {
+        for slot in self.edge_keys_by_eid.remove(&eid).unwrap_or_default() {
+            if let KeySlot::Held(key) = slot
+                && self.edge_constraint_index.get(&key) == Some(&eid)
+            {
                 self.edge_constraint_index.remove(&key);
             }
         }
@@ -1698,11 +1824,18 @@ impl L0Buffer {
     /// Insert an edge unique-constraint key into the index (edge analogue of
     /// [`insert_constraint_key`](Self::insert_constraint_key)).
     pub fn insert_edge_constraint_key(&mut self, key: Vec<u8>, eid: Eid) {
-        let keys = self.edge_keys_by_eid.entry(eid).or_default();
-        if !keys.contains(&key) {
-            keys.push(key.clone());
+        self.record_edge_keys(eid, vec![KeySlot::Held(key)]);
+    }
+
+    /// Edge form of [`Self::record_vertex_keys`].
+    pub fn record_edge_keys(&mut self, eid: Eid, slots: Vec<KeySlot>) {
+        if slots.is_empty() {
+            return;
         }
-        self.edge_constraint_index.insert(key, eid);
+        let held = self.edge_keys_by_eid.entry(eid).or_default();
+        for slot in slots {
+            set_key_slot(&mut self.edge_constraint_index, held, slot, eid);
+        }
     }
 
     /// Check if an edge unique-constraint key exists, owned by an edge other than
@@ -1837,6 +1970,19 @@ impl L0Buffer {
         }
 
         for (vid, props) in vertex_props {
+            // What `other` removed goes before what it wrote arrives, or the two
+            // would merge. The removal is a write of its own, at a version of its
+            // own: the flush stores it as one, below the row that refilled the
+            // property.
+            let refilled = other.vertex_removals.refilled(vid, &props);
+            if !refilled.is_empty() {
+                self.current_version += 1;
+                let nulls = nulls_of(&refilled);
+                self.vertex_removals.note(vid, &nulls, self.current_version);
+                if let Some(existing) = self.vertex_properties.get_mut(&vid) {
+                    drop_crdts(existing, &refilled);
+                }
+            }
             let labels = other.vertex_labels.get(&vid).cloned().unwrap_or_default();
             self.insert_vertex_with_labels_impl(vid, props, &labels, true, None);
         }
@@ -1886,6 +2032,15 @@ impl L0Buffer {
                 self.delete_edge_impl(*eid, *src, *dst, *etype, true)?;
             } else {
                 let props = edge_props.remove(eid).unwrap_or_default();
+                let refilled = other.edge_removals.refilled(*eid, &props);
+                if !refilled.is_empty() {
+                    self.current_version += 1;
+                    let nulls = nulls_of(&refilled);
+                    self.edge_removals.note(*eid, &nulls, self.current_version);
+                    if let Some(existing) = self.edge_properties.get_mut(eid) {
+                        drop_crdts(existing, &refilled);
+                    }
+                }
                 let etype_name = other.edge_types.get(eid).cloned();
                 self.insert_edge_impl(*src, *dst, *etype, *eid, props, etype_name, true)?;
             }
@@ -1940,8 +2095,8 @@ impl L0Buffer {
             .saturating_sub(other.edge_identity_memo.charged_bytes);
 
         // Merge constraint index
-        for (key, vid) in &other.constraint_index {
-            self.insert_constraint_key(key.clone(), *vid);
+        for (vid, slots) in &other.constraint_keys_by_vid {
+            self.record_vertex_keys(*vid, slots.clone());
         }
 
         // Merge the implicit MERGE-key guard so a committed MERGE-create is
@@ -1951,8 +2106,8 @@ impl L0Buffer {
         }
 
         // Merge the edge unique-constraint index (parallel to `constraint_index`).
-        for (key, eid) in &other.edge_constraint_index {
-            self.insert_edge_constraint_key(key.clone(), *eid);
+        for (eid, slots) in &other.edge_keys_by_eid {
+            self.record_edge_keys(*eid, slots.clone());
         }
 
         // Carry deferred-embedding markers from the tx L0 into the main L0 so the
@@ -2009,6 +2164,7 @@ impl L0Buffer {
 
                     self.vertex_tombstones.remove(&vid);
                     let tracks_extid = properties.contains_key("ext_id");
+                    self.vertex_removals.note(vid, &properties, version);
                     let entry = self.vertex_properties.entry(vid).or_default();
                     let old_extid = if tracks_extid {
                         Self::extid_of(entry)

@@ -92,9 +92,10 @@ pub fn evaluate(expression: &str, properties: &Properties) -> Result<bool> {
     };
 
     let prop_val = match properties.get(prop_name) {
-        Some(v) => v,
-        // A missing property passes; that is `NOT NULL`'s job.
-        None => return Ok(true),
+        Some(v) if !v.is_null() => v,
+        // A missing property passes; that is `NOT NULL`'s job. A removed one is
+        // written as an explicit null and is just as absent.
+        _ => return Ok(true),
     };
 
     let target_val = parse_target(val_str);

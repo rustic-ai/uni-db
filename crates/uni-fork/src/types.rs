@@ -496,6 +496,9 @@ pub struct PromoteBaseline {
     pub ext: HashMap<String, HashMap<String, Properties>>,
     /// label → content-UIDs of fork-point rows that had no `ext_id`.
     pub no_ext: HashMap<String, HashSet<UniId>>,
+    /// The rows only show which CRDT state the fork removed; the promote is a
+    /// plain upsert, not a merge.
+    pub crdt_only: bool,
 }
 
 impl PromoteBaseline {

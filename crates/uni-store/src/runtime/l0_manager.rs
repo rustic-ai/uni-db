@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::runtime::constraints::KeyCandidates;
+use crate::runtime::context::QueryContext;
 use crate::runtime::l0::L0Buffer;
 use crate::runtime::wal::WriteAheadLog;
 use parking_lot::RwLock;
 use std::sync::Arc;
+use uni_common::core::id::{Eid, Vid};
 
 /// Per-generation pin marker for snapshot isolation (Component C1).
 ///
@@ -43,7 +46,7 @@ pub struct SnapshotView {
     /// The pinned main L0 generation at capture time.
     pub main: Arc<RwLock<L0Buffer>>,
     /// Generations being flushed at capture time, read after `main` (oldest visible state).
-    pub extra: Vec<Arc<RwLock<L0Buffer>>>,
+    pub extra: PendingBuffers,
     /// Pin marker keeping the captured generation freeze-on-commit.
     pin: Arc<PinToken>,
     /// Main-L0 version at capture (the C2 hwm fed into `pinned_storage`).
@@ -73,6 +76,16 @@ pub struct SnapshotView {
 }
 
 impl SnapshotView {
+    /// The view's buffers in their order of precedence.
+    #[must_use]
+    pub fn chain(&self) -> L0Chain {
+        L0Chain::new(
+            self.transaction.clone(),
+            Arc::clone(&self.main),
+            self.extra.clone(),
+        )
+    }
+
     /// A [`QueryContext`] reading exactly this view's layers, newest first:
     /// [`Self::transaction`], then `main`, then `extra`.
     ///
@@ -98,6 +111,221 @@ impl std::fmt::Debug for SnapshotView {
     }
 }
 
+/// Frozen buffers awaiting their flush.
+///
+/// Which of them is asked first decides the answer: the newest buffer that
+/// knows an entity is right, and an older one still holds what it replaced. So
+/// there is no plain iterator, index or slice: a caller names the order it
+/// walks in, [`Self::newest_first`] to find what holds now, and
+/// [`Self::oldest_first`] to lay newer state over older.
+///
+/// # Examples
+/// ```
+/// use std::sync::Arc;
+/// use parking_lot::RwLock;
+/// use uni_store::runtime::{L0Buffer, l0_manager::PendingBuffers};
+///
+/// let buffer = |version| Arc::new(RwLock::new(L0Buffer::new(version, None)));
+/// let pending = PendingBuffers::from_oldest_first([buffer(1), buffer(2)]);
+/// let newest = pending.newest_first().next().unwrap();
+/// assert_eq!(newest.read().current_version, 2);
+/// ```
+#[derive(Clone, Default)]
+pub struct PendingBuffers {
+    oldest_first: Vec<Arc<RwLock<L0Buffer>>>,
+}
+
+impl PendingBuffers {
+    /// Buffers in the order they were frozen.
+    pub fn from_oldest_first(buffers: impl IntoIterator<Item = Arc<RwLock<L0Buffer>>>) -> Self {
+        Self {
+            oldest_first: buffers.into_iter().collect(),
+        }
+    }
+
+    /// The buffers from the newest to the oldest: the first one that knows an
+    /// entity answers for it.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
+        self.oldest_first.iter().rev()
+    }
+
+    /// The buffers from the oldest to the newest, for laying each over the
+    /// state before it.
+    pub fn oldest_first(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
+        self.oldest_first.iter()
+    }
+
+    /// Whether `test` holds of any buffer, where the order does not matter.
+    pub fn any(&self, mut test: impl FnMut(&L0Buffer) -> bool) -> bool {
+        self.oldest_first.iter().any(|l0| test(&l0.read()))
+    }
+
+    /// Number of buffers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.oldest_first.len()
+    }
+
+    /// Whether no flush is pending.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.oldest_first.is_empty()
+    }
+
+    fn push_newest(&mut self, buffer: Arc<RwLock<L0Buffer>>) {
+        self.oldest_first.push(buffer);
+    }
+
+    fn remove(&mut self, buffer: &Arc<RwLock<L0Buffer>>) {
+        self.oldest_first.retain(|x| !Arc::ptr_eq(x, buffer));
+    }
+}
+
+impl std::fmt::Debug for PendingBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBuffers")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// What the unflushed buffers say about an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerAnswer<T> {
+    /// The newest buffer that knows it says this.
+    Known(T),
+    /// The newest buffer that knows it deleted it.
+    Deleted,
+    /// No buffer knows it; storage answers.
+    Unknown,
+}
+
+/// The buffers a write can see, in their one order of precedence: its
+/// transaction's, the current, then the pending ones.
+#[derive(Clone)]
+pub struct L0Chain {
+    transaction: Option<Arc<RwLock<L0Buffer>>>,
+    current: Arc<RwLock<L0Buffer>>,
+    pending: PendingBuffers,
+}
+
+impl std::fmt::Debug for L0Chain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L0Chain")
+            .field("transaction", &self.transaction.is_some())
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
+impl L0Chain {
+    /// The chain of a transaction's buffer over `current` over `pending`.
+    #[must_use]
+    pub fn new(
+        transaction: Option<Arc<RwLock<L0Buffer>>>,
+        current: Arc<RwLock<L0Buffer>>,
+        pending: PendingBuffers,
+    ) -> Self {
+        Self {
+            transaction,
+            current,
+            pending,
+        }
+    }
+
+    /// The buffers from the newest to the oldest.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
+        self.transaction
+            .iter()
+            .chain(std::iter::once(&self.current))
+            .chain(self.pending.newest_first())
+    }
+
+    /// What the newest buffer that `find` answers for says.
+    pub fn find<T>(&self, find: impl Fn(&L0Buffer) -> Option<T>) -> Option<T> {
+        self.newest_first().find_map(|l0| find(&l0.read()))
+    }
+
+    /// The labels of `vid`, or its deletion, from the newest buffer that knows
+    /// either.
+    #[must_use]
+    pub fn vertex_labels(&self, vid: Vid) -> LayerAnswer<Vec<String>> {
+        self.find(|l0| {
+            if l0.vertex_tombstones.contains(&vid) {
+                Some(LayerAnswer::Deleted)
+            } else {
+                l0.get_vertex_labels(vid)
+                    .map(|labels| LayerAnswer::Known(labels.to_vec()))
+            }
+        })
+        .unwrap_or(LayerAnswer::Unknown)
+    }
+
+    /// Whether `vid` holds `ext_id` according to the newest buffer that says
+    /// anything about it; `None` when no buffer does, so a flushed answer
+    /// stands. A tombstone and a row without the `ext_id` answer `false`.
+    #[must_use]
+    pub fn ext_id_verdict(&self, vid: Vid, ext_id: &str) -> Option<bool> {
+        self.find(|l0| {
+            if l0.vertex_tombstones.contains(&vid) {
+                return Some(false);
+            }
+            let props = l0.vertex_properties.get(&vid)?;
+            Some(props.get("ext_id").and_then(|v| v.as_str()) == Some(ext_id))
+        })
+    }
+
+    /// The vertex other than `vid` that holds the UNIQUE or NODE KEY `key` in
+    /// the buffers: its entry counts unless a newer buffer says the vertex
+    /// gave the key up.
+    #[must_use]
+    pub fn key_holder(&self, key: &[u8], vid: Vid) -> Option<Vid> {
+        self.holder(
+            |l0| l0.constraint_index.get(key).copied().filter(|v| *v != vid),
+            |l0, v| l0.vertex_gave_up_key(key, *v),
+        )
+    }
+
+    /// Edge form of [`Self::key_holder`].
+    #[must_use]
+    pub fn edge_key_holder(&self, key: &[u8], eid: Eid) -> Option<Eid> {
+        self.holder(
+            |l0| {
+                l0.edge_constraint_index
+                    .get(key)
+                    .copied()
+                    .filter(|e| *e != eid)
+            },
+            |l0, e| l0.edge_gave_up_key(key, *e),
+        )
+    }
+
+    fn holder<Id>(
+        &self,
+        find: impl Fn(&L0Buffer) -> Option<Id>,
+        gave_up: impl Fn(&L0Buffer, &Id) -> bool,
+    ) -> Option<Id> {
+        self.newest_first().enumerate().find_map(|(depth, l0)| {
+            let id = find(&l0.read())?;
+            (!self
+                .newest_first()
+                .take(depth)
+                .any(|newer| gave_up(&newer.read(), &id)))
+            .then_some(id)
+        })
+    }
+
+    /// A read context over exactly these buffers.
+    #[must_use]
+    pub fn query_context(&self) -> QueryContext {
+        QueryContext::new_with_pending(
+            Arc::clone(&self.current),
+            self.transaction.clone(),
+            self.pending.clone(),
+        )
+    }
+}
+
 pub struct L0Manager {
     // The current active L0 buffer.
     // Outer RwLock protects the Arc (swapping L0s).
@@ -106,7 +334,7 @@ pub struct L0Manager {
     // L0 buffers currently being flushed to L1.
     // These remain visible to reads until flush completes successfully.
     // This prevents data loss if L1 writes fail after rotation.
-    pending_flush: RwLock<Vec<Arc<RwLock<L0Buffer>>>>,
+    pending_flush: RwLock<PendingBuffers>,
     // Snapshot-isolation pin token for the current generation (Component C1).
     // Reset on every rotate so a fresh generation starts unpinned. Read/cloned
     // only under the `current` lock so a snapshot captures a buffer and token
@@ -122,6 +350,9 @@ pub struct L0Manager {
     // Versions reserved by bulk loads that are not visible yet; see
     // `reserve_bulk_version`. Locked only inside a buffer's lock, as a leaf.
     bulk_reserved: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    // Flushed holders of keys storage cannot be asked for. Here because a
+    // buffer's keys have to reach it as the buffer leaves `pending_flush`.
+    key_candidates: Arc<KeyCandidates>,
 }
 
 /// A bulk load's version, reserved by [`L0Manager::reserve_bulk_version`]
@@ -158,11 +389,12 @@ impl L0Manager {
         let l0 = L0Buffer::new(start_version, wal);
         Self {
             current: RwLock::new(Arc::new(RwLock::new(l0))),
-            pending_flush: RwLock::new(Vec::new()),
+            pending_flush: RwLock::new(PendingBuffers::default()),
             current_pin: RwLock::new(Arc::new(PinToken(()))),
             plugin_registry: RwLock::new(None),
             transaction: None,
             bulk_reserved: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            key_candidates: Arc::default(),
         }
     }
 
@@ -184,10 +416,7 @@ impl L0Manager {
     ///
     /// Used by the algorithm execution path to provide L0 visibility
     /// without owning the actual L0 lifecycle (rotation, flush, WAL).
-    pub fn from_snapshot(
-        current: Arc<RwLock<L0Buffer>>,
-        pending_flush: Vec<Arc<RwLock<L0Buffer>>>,
-    ) -> Self {
+    pub fn from_snapshot(current: Arc<RwLock<L0Buffer>>, pending_flush: PendingBuffers) -> Self {
         Self {
             current: RwLock::new(current),
             pending_flush: RwLock::new(pending_flush),
@@ -197,6 +426,7 @@ impl L0Manager {
             plugin_registry: RwLock::new(None),
             transaction: None,
             bulk_reserved: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            key_candidates: Arc::default(),
         }
     }
 
@@ -211,7 +441,7 @@ impl L0Manager {
     #[must_use]
     pub fn from_view(
         current: Arc<RwLock<L0Buffer>>,
-        pending_flush: Vec<Arc<RwLock<L0Buffer>>>,
+        pending_flush: PendingBuffers,
         transaction: Option<Arc<RwLock<L0Buffer>>>,
     ) -> Self {
         Self {
@@ -281,18 +511,33 @@ impl L0Manager {
     }
 
     /// Get all L0 buffers that should be visible to reads.
-    /// This includes the current L0 plus any L0s being flushed.
+    /// This includes the current L0 plus any L0s being flushed, from the
+    /// newest to the oldest.
     pub fn get_all_readable(&self) -> Vec<Arc<RwLock<L0Buffer>>> {
         let current = self.get_current();
-        let pending = self.pending_flush.read().clone();
         let mut all = vec![current];
-        all.extend(pending);
+        all.extend(self.pending_flush.read().newest_first().cloned());
         all
     }
 
     /// Get L0 buffers currently being flushed (for QueryContext).
-    pub fn get_pending_flush(&self) -> Vec<Arc<RwLock<L0Buffer>>> {
+    pub fn get_pending_flush(&self) -> PendingBuffers {
         self.pending_flush.read().clone()
+    }
+
+    /// The buffers a write in `transaction` (or outside one) can see.
+    #[must_use]
+    pub fn chain(&self, transaction: Option<&Arc<RwLock<L0Buffer>>>) -> L0Chain {
+        // The current buffer before the pending ones: a rotation in between
+        // then shows the buffer twice instead of not at all.
+        let current = self.get_current();
+        L0Chain::new(transaction.cloned(), current, self.get_pending_flush())
+    }
+
+    /// Which flushed entities may hold a key; see [`KeyCandidates`].
+    #[must_use]
+    pub fn key_candidates(&self) -> &Arc<KeyCandidates> {
+        &self.key_candidates
     }
 
     /// Rotate L0. Returns the OLD L0 buffer.
@@ -335,15 +580,17 @@ impl L0Manager {
         new_wal: Option<Arc<WriteAheadLog>>,
     ) -> Arc<RwLock<L0Buffer>> {
         let old_l0 = self.rotate(next_version, new_wal);
-        self.pending_flush.write().push(old_l0.clone());
+        self.pending_flush.write().push_newest(old_l0.clone());
         old_l0
     }
 
     /// Complete flush: remove the flushed L0 from pending list.
     /// Call this only after L1 writes have succeeded.
     pub fn complete_flush(&self, l0: &Arc<RwLock<L0Buffer>>) {
-        let mut pending = self.pending_flush.write();
-        pending.retain(|x| !Arc::ptr_eq(x, l0));
+        // While the buffer is still visible: afterwards only storage, which
+        // cannot be asked for every key, holds them.
+        self.key_candidates.absorb(&l0.read());
+        self.pending_flush.write().remove(l0);
     }
 
     /// Captures an isolated snapshot of the current L0 (strategy D).
@@ -366,13 +613,13 @@ impl L0Manager {
         &self,
         next_version: u64,
         new_wal: Option<Arc<WriteAheadLog>>,
-    ) -> (Arc<RwLock<L0Buffer>>, Vec<Arc<RwLock<L0Buffer>>>) {
+    ) -> (Arc<RwLock<L0Buffer>>, PendingBuffers) {
         // Capture pending before freezing so the frozen buffer becomes the
         // snapshot's main view rather than one of its pending peers.
         let pending = self.pending_flush.read().clone();
         let frozen = self.rotate(next_version, new_wal);
         // Keep the frozen generation visible to latest (non-snapshot) reads.
-        self.pending_flush.write().push(frozen.clone());
+        self.pending_flush.write().push_newest(frozen.clone());
         (frozen, pending)
     }
 
@@ -451,6 +698,26 @@ impl L0Manager {
         *self.current_pin.write() = Arc::new(PinToken(()));
     }
 
+    /// The versions of the edge writes in the pending-flush buffers.
+    ///
+    /// A buffer stays pending when its flush failed or its future was dropped.
+    /// Later flushes still publish a version above its rows', so that version
+    /// alone does not say storage holds them.
+    #[must_use]
+    pub fn pending_edge_versions(&self) -> std::collections::HashSet<u64> {
+        self.pending_flush
+            .read()
+            .oldest_first()
+            .flat_map(|l0| {
+                l0.read()
+                    .edge_versions
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// Minimum `wal_lsn_at_start` among pending-flush L0s other than `except`.
     ///
     /// This is the floor below which every WAL entry is durable in L1: a pending
@@ -473,7 +740,7 @@ impl L0Manager {
     pub fn min_pending_wal_lsn_start(&self, except: &Arc<RwLock<L0Buffer>>) -> Option<u64> {
         self.pending_flush
             .read()
-            .iter()
+            .oldest_first()
             .filter(|l0_arc| !Arc::ptr_eq(l0_arc, except))
             .map(|l0_arc| l0_arc.read().wal_lsn_at_start)
             .min()

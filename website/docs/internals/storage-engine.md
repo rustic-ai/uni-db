@@ -212,7 +212,7 @@ pub struct L0Manager {
     current: RwLock<Arc<RwLock<L0Buffer>>>,
 
     /// Rotated buffers still being flushed; visible to reads until done
-    pending_flush: RwLock<Vec<Arc<RwLock<L0Buffer>>>>,
+    pending_flush: RwLock<PendingBuffers>,
 
     // ... snapshot pin token, plugin registry, bulk version reservations
 }

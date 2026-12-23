@@ -1307,7 +1307,7 @@ impl PreExistingProbe {
 
         // Probe newest → oldest so the first definitive state per entity wins:
         // `current` is the newest buffer, then the pending-flush buffers from
-        // newest to oldest (`get_pending_flush` returns them oldest-first). This
+        // newest to oldest. This
         // ordering is what makes the `dead_*` short-circuit correct — a newer
         // tombstone is seen before an older buffer's stale CREATE props — and it
         // also records the newest (not oldest) pre-image props for a vertex
@@ -1317,7 +1317,7 @@ impl PreExistingProbe {
             let g = current.read();
             probe_buffer(&g);
         }
-        for pending in l0_manager.get_pending_flush().iter().rev() {
+        for pending in l0_manager.get_pending_flush().newest_first() {
             let g = pending.read();
             probe_buffer(&g);
         }

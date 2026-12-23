@@ -17,6 +17,10 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **Unknown or mistyped options are errors.** Option maps of the search, algorithm and schema procedures, `CREATE INDEX ... OPTIONS`, `COPY ... WITH`, storage options, temporal and point constructor maps and the Python config dicts refuse keys they do not read. The error is usually `UniError::InvalidArgument` (`UniInvalidArgumentError`) and lists the accepted keys. Fix the spelling or remove the key.
 - **Catch the specific error class.** Constraint violations, refused options, policy denials and other typed errors that arrived as `UniError::Query` / `UniQueryError` now arrive as their own variant or class. `UniConstraintError` and `UniInvalidArgumentError` are not subclasses of `UniQueryError`; all of them are subclasses of `UniError`.
 - **`uni.search` with a precomputed vector.** A `query_text` that nothing reads is refused. Pass `null` as the text, or configure a full-text arm.
+- **`UNIQUE` and `NODE KEY` hold for every value type and on every path.** Keys that were dates, times, datetimes, bytes, lists, points or durations were accepted a second time once the first was flushed; edge keys were accepted again once compaction had merged the first edge. Both are refused now, so a load that passed can fail. Two keys collide exactly when Cypher's `=` holds: `1` and `1.0` do, and `0.0` and `-0.0`; `1` and `'1'`, `'a'` and `'A'`, and two Unicode forms of one text do not. Existing duplicates stay; find them before you rely on the constraint.
+- **`null` never collides under `UNIQUE`**, nor does NaN or a list containing either. Two rows with an explicit `null` could be refused. `NODE KEY` still requires a non-null value.
+- **`SET n:Label` holds the vertex to the label's constraints**: `UNIQUE`, `NODE KEY`, `EXISTS`, `CHECK` and `NOT NULL`. It checked nothing. Set the properties the label requires in the same `SET` clause or before it.
+- **Constraint messages name the constraint, the value and the holder**, in one wording on every path. Match on `UniError::Constraint`, not on the text.
 - **Multi-property scalar indexes are refused.** `CREATE INDEX ... ON (n.a, n.b)` fails. Such an index never built and never served a query. Declare one index per property.
 - **`uni.periodic.iterate` runs its driver query.** The mutating query now runs once per batch of driver rows, with the driver's columns bound as variables; it used to run once. Use `uni.periodic.submit` for a single write.
 - **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
@@ -117,6 +121,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 ### Bulk loading
 
 - **A load that failed part way is refused.** After an insert or append fails while its rows are being stored, or its future is dropped, every later call on the writer or appender returns `UniError::BulkLoadFailed` (`UniBulkLoadFailedError`) with the first failure, `commit()` and `finish()` included, and nothing of the load is stored. `commit()` used to succeed with rows missing, or in one vertex table and not the other. Start a new load. A `BulkWriter` call refused before it takes its rows (a constraint violation, an unknown label) still has no effect, and the load can go on.
+- **`ext_id` is unique across a load and the database.** The bulk writer and the appender did not check it and could store two vertices with one `ext_id`.
+- **An edge needs two existing vertices.** `BulkWriter::insert_edges`, `bulk_insert_edges` and their Python forms refuse (`UniError::Constraint`) an endpoint that was deleted or never created when the edge type declares no labels for it; such edges were stored.
 - **An appender ends its load on any refused row.** The batch that held the row, up to `batch_size` rows, used to be dropped and `finish()` committed the rest. Use the bulk writer to correct a batch and send it again.
 - **The bulk writer, the appender and `bulk_add` auto-embed** as Cypher `CREATE` does; the column used to be NULL. Without an embedding runtime the insert fails. Configure one, supply vectors, or remove the `embedding` config.
 - **Vector lengths are always checked**, on vertices and edges and with `validate_constraints(false)`. A wrong length used to be stored as NULL.
@@ -203,6 +209,7 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - **`AbduceQuery` and `ExplainRule` have no `return_clause`.**
 - **Bulk and algorithm config types changed.** `BulkConfig::defer_*_indexes` are `Option<bool>`, `IndexRebuildTask` gains `kinds`, `LabelPropagationConfig` loses its write and seed-property fields, and `ProjectionInput`'s `include_reverse` is `Option<bool>`.
 - **`uni-store` adjacency reads take the caller's CSR leases**, and `warm_adjacency*` returns a `CsrLease`. Hold the lease while reading and pass it. `PropertyManager::new` takes a byte budget.
+- **`L0Manager::get_pending_flush`, `QueryContext::pending_flush_l0s`, `L0Context::pending_flush_l0s` and `SnapshotView::extra` are `PendingBuffers`**, not `Vec`. It has no plain iterator: call `newest_first()` or `oldest_first()`. `Writer::unique_key_exists_full_horizon`, `Writer::unique_edge_key_exists_full_horizon` and `PropertyManager::flushed_edge_key_conflict` are removed; use `Writer::horizon_probe`. `L0Buffer::constraint_keys_by_vid` holds `KeySlot`s.
 - **`EntitySnapshot::lance_version` and `StorageManager::get_edge_version_by_id` are removed.** Use `StorageManager::snapshot_version_hwm()`. Older manifests still load.
 - **`SimilarToOptions::k` is removed** and `fts_k` is `Option<f32>`. `build_vector_index_type` returns a `Result`. `LoadOutcome::pool` in `uni-plugin-wasm` is an `Option`.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
@@ -218,6 +225,8 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 
 ### Data loss and durability
 
+- `REMOVE` of a CRDT property removes it, as does setting it to `null`. On a vertex it did nothing, and on an edge it took effect only at a later flush. The property reads as `null`, a later write starts from empty, and no merge, replay, flush or compaction of older state brings the value back. A transaction that built a new value on the removed state fails with `SerializationConflict`.
+- A fork whose ID allocator file is lost no longer hands out ids it had used, which overwrote committed rows. As on the primary, allocation resumes above the ids in the fork's tables and its write-ahead log.
 - `SET` of a CRDT property on a flushed edge merges with the stored state. The value set replaced it at the next flush, so a counter `{a: 10}` followed by `{b: 20}` kept only `{b: 20}`. State already replaced is not recovered; an unmerged value still in the write-ahead log is merged when it is replayed.
 - An edge written or deleted outside a transaction is no longer lost when a flush runs at the same moment.
 - A bulk insert that fails before its rows are stored no longer holds their `UNIQUE` keys, so its retry is not refused as a duplicate.
@@ -230,6 +239,16 @@ injection in the Python OGM. Read the next section before upgrading; most code t
 - A `NOT NULL` declared on primary after a fork was created no longer blocks the fork's flushes. The fork's writes are not held to it; promoting a row without the value is refused.
 
 ### Wrong answers
+
+- A batch insert compares its keys with rows of its own label only, and by value. An unflushed `:Company {email: 'x'}` refused a `:Person {email: 'x'}`, and two different vectors of one length were duplicates.
+- A key that `SET` or `REMOVE` took from an edge is free at once. The edge kept it until the next flush.
+- `REMOVE` of a property a `CHECK` names is accepted, as leaving it out is.
+- With two flushes pending, a relabeled vertex is seen with its new labels by endpoint checks, deletes and bulk loads.
+- Fork promote recognises a primary vertex by its `ext_id` before primary has flushed it.
+- Fork promote removes from a primary vertex every property the fork no longer has, also while primary's row is unflushed, and replaces a CRDT that was removed and written again on the fork instead of merging it with primary's.
+- Graph algorithms project a vertex under the labels it has now. A relabeled vertex could be projected under its old label, and one deleted before a flush was projected still.
+- Edges of a flush that failed or was cancelled (a statement timeout, a dropped future) stay readable. Later flushes hid them until the database was reopened.
+- `SET n:Label` is refused when the label declares a property with a type that cannot hold the vertex's value. It was accepted, and the next flush failed for every write in it.
 
 - `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
 - Quantified path patterns find stored edges on hops in the other direction.

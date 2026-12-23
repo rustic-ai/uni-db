@@ -23,6 +23,7 @@ pub mod fork_error_audit;
 pub mod fork_flush_known_labels;
 pub mod fork_fragment_warn;
 pub mod fork_hooks;
+pub mod fork_id_floor;
 pub mod fork_index_auto_build;
 pub mod fork_index_bm25;
 pub mod fork_index_btree;

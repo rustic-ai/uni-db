@@ -626,6 +626,32 @@ async fn an_endpoint_that_lost_its_label_before_the_publish_downgrades_the_type(
     );
 }
 
+/// With the label lost in the older
+/// pending buffer and back in the newer one, the endpoint conforms.
+#[tokio::test]
+async fn endpoint_checks_read_the_newest_pending_buffer() {
+    let fx = Fixture::new(true).await;
+    let x = fx.committed_q().await;
+    let mut bulk = fx.bulk();
+    stage_load(&mut bulk, Some(x)).await;
+    let l0 = &fx.writer().l0_manager;
+    for label in ["P", "Q"] {
+        l0.get_current()
+            .write()
+            .set_vertex_labels(x, &[label.to_string()]);
+        let next = l0.get_current().read().current_version + 1;
+        let _pending = l0.begin_flush(next, None);
+    }
+    assert_eq!(l0.get_pending_flush().len(), 2);
+    let stats = bulk.commit().await.unwrap();
+    assert!(
+        fx.storage().schema_manager().schema().edge_types["E"].endpoint_conformance
+            != EndpointConformance::Unverified,
+        "{:?}",
+        stats.warnings
+    );
+}
+
 #[tokio::test]
 async fn recovered_load_endpoints_are_checked_with_the_writers_view() {
     let fx = Fixture::new(true).await;

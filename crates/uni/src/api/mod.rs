@@ -938,9 +938,15 @@ impl UniInner {
             &self.plugin_registry,
             &self.custom_functions,
             fork_wal_hwm,
-            true,
+            // A read-only handle announces nothing, as on the primary.
+            !self.is_read_only(),
         )
         .await?;
+        if replayed > 0 {
+            // As on the primary: the replayed ids may lie above what the
+            // allocator's file and the fork's manifest record.
+            forked_writer_arc.raise_id_floor_from_l0().await;
+        }
         // Replay re-resolves edge types by name and may intern a schemaless
         // one the overlay never recorded (a crash between the commit and its
         // overlay write). Record it now, before a flush can move its edges
@@ -976,6 +982,12 @@ impl UniInner {
         )
         .await
         .map_err(UniError::Internal)?;
+        if !self.is_read_only() {
+            forked_writer_arc
+                .prepare_edge_keys()
+                .await
+                .map_err(UniError::Internal)?;
+        }
         if replayed > 0 {
             tracing::info!(
                 fork_id = %scope.fork_id(),
@@ -3502,6 +3514,15 @@ impl UniBuilder {
         uni_bulk::check_recovered_bulk_endpoints(&storage, &writer, !read_only)
             .await
             .map_err(UniError::Internal)?;
+        // Which edge holds which key, before the first write asks: a compacted
+        // edge cannot be found by a filter. Only edge types with a UNIQUE or
+        // relationship-key constraint cost anything here.
+        if !read_only {
+            writer
+                .prepare_edge_keys()
+                .await
+                .map_err(UniError::Internal)?;
+        }
         // A label declaration whose backfill a crash cut short (#304): the
         // catalog may already declare the label while its flushed rows are
         // still only in the main table. Finished here, before any write can

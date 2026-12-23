@@ -320,7 +320,11 @@ async fn batch_labels_honour_an_l0_label_overwrite() -> Result<()> {
     removed
         .write()
         .set_vertex_labels(vid, &["Person".to_string()]);
-    let ctx = QueryContext::new_with_pending(removed.clone(), None, vec![plain.clone()]);
+    let ctx = QueryContext::new_with_pending(
+        removed.clone(),
+        None,
+        uni_store::runtime::PendingBuffers::from_oldest_first([plain.clone()]),
+    );
     let got = pm.get_batch_labels(&[vid], Some(&ctx)).await?;
     assert_eq!(
         got.get(&vid),

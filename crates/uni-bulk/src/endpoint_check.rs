@@ -162,44 +162,34 @@ pub(crate) async fn load_edge_endpoints(
 /// (current buffer, then buffers being flushed), the rest from storage in
 /// batches. A vertex deleted, or absent everywhere, has no labels.
 ///
-/// Not the in-memory `VidLabelsIndex`: it learns of a label change only when
-/// the change is flushed, so it would still credit an endpoint with a label
-/// whose removal is in L0.
+/// The buffers come first: the in-memory `VidLabelsIndex` learns of a label
+/// change only when the change is flushed, so alone it would still credit an
+/// endpoint with a label whose removal is in L0.
 async fn current_labels(
     storage: &StorageManager,
     writer: Option<&Writer>,
     vids: &HashSet<Vid>,
 ) -> Result<HashMap<Vid, Vec<String>>> {
-    let mut labels: HashMap<Vid, Vec<String>> = HashMap::with_capacity(vids.len());
-    let mut from_storage: Vec<Vid> = Vec::new();
-    let buffers = writer.map(|w| {
-        let mut b = vec![w.l0_manager.get_current()];
-        b.extend(w.l0_manager.get_pending_flush());
-        b
-    });
-    'vids: for &vid in vids {
-        if let Some(buffers) = &buffers {
-            for buffer in buffers {
-                let guard = buffer.read();
-                if guard.vertex_tombstones.contains(&vid) {
-                    labels.insert(vid, Vec::new());
-                    continue 'vids;
-                }
-                if let Some(found) = guard.get_vertex_labels(vid) {
-                    labels.insert(vid, found.to_vec());
-                    continue 'vids;
-                }
+    let mut labels = match writer {
+        Some(writer) => writer.labels_of_existing(vids, None).await?,
+        None => {
+            let vids: Vec<Vid> = vids.iter().copied().collect();
+            let mut found = HashMap::with_capacity(vids.len());
+            for chunk in vids.chunks(LABEL_BATCH) {
+                found.extend(
+                    MainVertexDataset::find_batch_labels_by_vids(
+                        storage.backend(),
+                        chunk,
+                        None::<u64>,
+                    )
+                    .await?,
+                );
             }
+            found
         }
-        from_storage.push(vid);
-    }
-    for chunk in from_storage.chunks(LABEL_BATCH) {
-        let found =
-            MainVertexDataset::find_batch_labels_by_vids(storage.backend(), chunk, None::<u64>)
-                .await?;
-        for &vid in chunk {
-            labels.insert(vid, found.get(&vid).cloned().unwrap_or_default());
-        }
+    };
+    for &vid in vids {
+        labels.entry(vid).or_default();
     }
     Ok(labels)
 }

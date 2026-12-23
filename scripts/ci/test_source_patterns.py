@@ -37,6 +37,8 @@ MUST_REPORT = [
     "crdt-decode: `rmp_serde::from_slice::<Crdt>` at crates/demo/src/crdt.rs:14",
     "crdt-decode: `Crdt::from_msgpack(` at crates/demo/src/crdt.rs:18",
     "crdt-decode: `: Crdt = serde_json::from_` at crates/demo/src/crdt.rs:22",
+    "constraint-key: `serialize_constraint_key(` at crates/uni-bulk/src/keys.rs:5",
+    "constraint-key: `.unique_properties(` at crates/uni-bulk/src/keys.rs:9",
     "metered-operator: `NoMetrics` (crates/demo/src/exec.rs:5) implements ExecutionPlan without",
     "metered-operator: `HandTimed` (crates/demo/src/unmetered.rs:6) is in a file that builds no",
     # consumed-inputs (a): exhaustive destructure.
@@ -83,6 +85,11 @@ MUST_NOT_REPORT = [
     "crates/demo/src/crdt.rs:30",
     "crates/uni-crdt/src/decode.rs",
     "crates/demo/tests/crdt_it.rs",
+    # A constraint key in prose, in a unit-test module, or in a crate that
+    # stores no rows.
+    "crates/uni-bulk/src/keys.rs:12",
+    "crates/uni-bulk/src/keys.rs:17",
+    "crates/demo/src/keys.rs",
     # A metered operator, one in prose and one in a unit-test module pass.
     "`Metered`",
     "`InComment`",

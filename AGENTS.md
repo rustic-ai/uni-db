@@ -213,7 +213,31 @@
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
   buffer knows the vertex.
 
+## Constraint keys — invariants
+- **`uni_store::runtime::constraints` alone decides which key a row has and
+  whether it is taken**, for single writes, batches, bulk loads, relabels, WAL
+  recovery and declarations over existing rows. Do not build a key, compare key
+  values or count matching rows elsewhere (`check_source_patterns.py`, rule
+  `constraint-key`).
+- **A candidate source is a superset; the comparison decides.** A storage filter,
+  a buffer index or `KeyCandidates` may name too many entities, never too few: a
+  key a filter cannot express is looked up in memory, not treated as absent.
+- **Whatever adds rows without L0 must add their keys** to `KeyCandidates`, before
+  and after they become visible (`BulkWriter::offer_held_keys`), or invalidate the
+  maps (restore, re-driven load). Compacted edges can be found no other way.
+- **A write that gives a key up records it** (`KeySlot::Vacant`, through
+  `key_slots` and `record_*_keys`), so a commit frees the key in the main buffer.
+- **Pending buffers have no plain iterator.** Ask `L0Chain` (`find`,
+  `vertex_labels`) for what holds now; `PendingBuffers::oldest_first` is only for
+  laying newer state over older.
+
 ## CRDTs — invariants
+- **A removal ends the merge.** A CRDT merges with older values only down to the
+  newest layer or row without one. In L0 that is `vertex_removals` /
+  `edge_removals`, which outlive the null once a new value replaces it; in
+  storage, a row without the value, which the flush writes for a property removed
+  and written again in one buffer. Any new code that merges a CRDT across
+  buffers, versions or WAL records must stop there.
 - **Decode CRDTs only via `uni_crdt::decode`** (or `decode_with_mode`). It
   validates every type invariant (`Validate`) and applies `CrdtDecodeMode`; a
   bare `serde_json::from_*::<Crdt>` / `rmp_serde::from_*::<Crdt>` /

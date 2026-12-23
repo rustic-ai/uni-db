@@ -378,10 +378,7 @@ impl AlgorithmHostBridge {
                 .into_iter()
                 .collect();
             if let Some(l0) = &self.algo_ctx.l0_manager {
-                let mut bufs = l0.get_pending_flush();
-                bufs.push(l0.get_current());
-                bufs.extend(l0.transaction_l0().cloned());
-                for buf in bufs {
+                for buf in l0.chain(l0.transaction_l0()).newest_first() {
                     present.extend(buf.read().label_to_vids.keys().cloned());
                 }
             }
