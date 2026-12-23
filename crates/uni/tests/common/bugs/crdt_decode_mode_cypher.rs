@@ -65,7 +65,7 @@ fn invalid_orset_msgpack() -> Vec<u8> {
 
 /// A database in `mode` holding one flushed `:Doc` whose `tags` CRDT is
 /// [`INVALID_ORSET`] on disk.
-pub(super) async fn db_with_invalid_flushed_crdt(mode: CrdtDecodeMode) -> Result<Uni> {
+pub(crate) async fn db_with_invalid_flushed_crdt(mode: CrdtDecodeMode) -> Result<Uni> {
     let db = Uni::in_memory()
         .config(UniConfig {
             crdt_decode_mode: mode,
@@ -123,7 +123,8 @@ pub(super) async fn db_with_invalid_flushed_crdt(mode: CrdtDecodeMode) -> Result
 
 /// Read shapes that decode the stored CRDT at different places: the result
 /// conversion, a projection through `WITH`, a list built by an expression,
-/// and an aggregate.
+/// an aggregate, and the same on the threads a subquery expression and a
+/// distinct `UNION` run on.
 const SHAPES: &[(&str, &str)] = &[
     ("return", "MATCH (d:Doc {id: 1}) RETURN d.tags AS v"),
     (
@@ -134,6 +135,29 @@ const SHAPES: &[(&str, &str)] = &[
     (
         "collect",
         "MATCH (d:Doc {id: 1}) RETURN collect(d.tags)[0] AS v",
+    ),
+    (
+        "collect subquery",
+        "MATCH (d:Doc {id: 1}) RETURN COLLECT { MATCH (e:Doc) RETURN [e.tags][0] }[0] AS v",
+    ),
+    (
+        "nested subquery",
+        "MATCH (d:Doc {id: 1}) RETURN COLLECT { MATCH (e:Doc) \
+         RETURN COLLECT { MATCH (f:Doc) RETURN [f.tags][0] }[0] }[0] AS v",
+    ),
+    (
+        "pattern comprehension",
+        "MATCH (d:Doc {id: 1}) RETURN [(d)-[:SELF*0..1]->(e:Doc) | [e.tags][0]][0] AS v",
+    ),
+    (
+        "union",
+        "MATCH (d:Doc {id: 1}) RETURN [d.tags][0] AS v \
+         UNION MATCH (d:Doc {id: 1}) RETURN [d.tags][0] AS v",
+    ),
+    (
+        "aggregate in a union",
+        "MATCH (d:Doc {id: 1}) RETURN collect(d.tags)[0] AS v \
+         UNION MATCH (d:Doc {id: 1}) RETURN collect(d.tags)[0] AS v",
     ),
 ];
 
@@ -158,12 +182,15 @@ async fn crdt_decode_mode_cypher_strict_refuses_an_invalid_flushed_crdt() -> Res
 async fn crdt_decode_mode_cypher_lenient_quarantines_an_invalid_flushed_crdt() -> Result<()> {
     let db = db_with_invalid_flushed_crdt(CrdtDecodeMode::Lenient).await?;
     let want: serde_json::Value = serde_json::from_str(INVALID_ORSET)?;
+    let mut refused = Vec::new();
     for (tag, q) in SHAPES {
-        let rows = db
-            .session()
-            .query(q)
-            .await
-            .map_err(|e| anyhow!("{tag}: Lenient refused the read: {e}"))?;
+        let rows = match db.session().query(q).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                refused.push(format!("{tag}: {e}"));
+                continue;
+            }
+        };
         assert_eq!(rows.rows().len(), 1, "{tag}");
         let got: serde_json::Value = rows.rows()[0]
             .value("v")
@@ -175,5 +202,10 @@ async fn crdt_decode_mode_cypher_lenient_quarantines_an_invalid_flushed_crdt() -
             "{tag}: Lenient returns the stored value unchanged, never a fabricated one"
         );
     }
+    assert!(
+        refused.is_empty(),
+        "Lenient refused:\n{}",
+        refused.join("\n")
+    );
     Ok(())
 }

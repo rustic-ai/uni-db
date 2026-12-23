@@ -13,6 +13,7 @@ use crate::query::similar_to::{
     fuse_scores, maxsim, normalize_bm25, parse_options, score_vectors, validate_options,
     value_to_f32_vec,
 };
+use crate::query::statement_scope::StatementScope;
 use arrow_array::builder::Float64Builder;
 use arrow_array::{Array, UInt64Array};
 use arrow_schema::{DataType, Schema};
@@ -469,8 +470,8 @@ impl PhysicalExpr for SimilarToExecExpr {
         let pre_label = label.clone();
         let opts_fts_k = opts.fts_k();
 
-        let precomputed = std::thread::scope(|s| {
-            s.spawn(|| {
+        let precomputed = StatementScope::of(&graph_ctx)
+            .on_thread(|| {
                 // The process-wide runtime, not one built per call: state this
                 // work first creates (Lance index readers and their I/O loop)
                 // is cached beyond the call and bound to its runtime (#290).
@@ -522,13 +523,11 @@ impl PhysicalExpr for SimilarToExecExpr {
                     fts_results,
                 })
             })
-            .join()
             .unwrap_or_else(|_| {
                 Err(datafusion::error::DataFusionError::Execution(
                     "similar_to precomputation thread panicked".to_string(),
                 ))
-            })
-        })?;
+            })?;
 
         // 7. Score each row
         let mut builder = Float64Builder::with_capacity(num_rows);

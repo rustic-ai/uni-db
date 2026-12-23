@@ -84,6 +84,7 @@ pub mod copy_user_properties;
 // Unconstrained traversal sources read from the edge type's adjacency.
 pub mod edge_source_scan_test;
 // Deep plans: long clause, UNION and operator chains (#374).
+pub mod deep_stack_context;
 pub mod deep_statements;
 pub mod non_ascii_text_test;
 pub mod temporal_range_test;

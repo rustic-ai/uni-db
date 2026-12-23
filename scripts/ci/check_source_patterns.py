@@ -79,6 +79,17 @@ allowlist entry carrying its reason. The rules:
                       instance registry), and a lookup that read the task-local
                       itself picked its own order (aggregates and window
                       functions resolved instance-first).
+  statement-thread    no bare `std::thread::spawn` / `scope` / `Builder`,
+                      `tokio::spawn`, `spawn_blocking`, `.spawn(` or `JoinSet`
+                      in non-test code that runs statements (uni-query,
+                      uni-query-functions, uni/src/api) outside
+                      THREAD_ALLOWLIST. A statement's principal and session
+                      plugins, its CRDT read mode and its room on the stack
+                      are found through the running thread or task; a thread
+                      started without them judged a call as the anonymous
+                      principal's, and refused a CRDT the database is
+                      configured to read. Start it with
+                      `StatementScope::on_thread`.
   text-classifier     no `fn <name>_from_message(` in non-test code: a typed
                       error is never re-parsed from its text. A layer that
                       adds context keeps the error as the source of what it
@@ -494,6 +505,42 @@ def check_plugin_scope(root: Path) -> list[str]:
             problems.append(
                 f"plugin-scope: `{name}(` appears {len(lines)} times in {rel} ({where}); "
                 f"the allowlist permits {allowed}"
+            )
+    return problems
+
+
+THREAD_ROOTS = ("crates/uni-query/src/", "crates/uni-query-functions/src/", "crates/uni/src/api/")
+THREAD_START = re.compile(
+    r"(\bthread::(?:spawn|scope|Builder)\b|\btokio::(?:task::)?spawn(?:_blocking)?\b"
+    r"|\.spawn(?:_blocking|_scoped)?(?=\s*\()|\bJoinSet\b)"
+)
+# The one place that starts a statement's threads.
+THREAD_FILE = "crates/uni-query/src/query/statement_scope.rs"
+# path -> (allowed occurrences, reason). None of them runs a caller's statement.
+THREAD_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni/src/api/mod.rs": (
+        4,
+        "background tasks of the database: scratch claim, flush timer, deferral timer and tick",
+    ),
+    "crates/uni/src/api/bulk_events.rs": (1, "delivery of a recovered load's events"),
+    "crates/uni/src/api/writer_lock.rs": (2, "the lease's release and its heartbeat"),
+}
+
+
+def check_statement_threads(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(THREAD_ROOTS) or rel == THREAD_FILE or path.name == "tests.rs":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        found = production_matches(text, THREAD_START)
+        allowed, _reason = THREAD_ALLOWLIST.get(rel, (0, ""))
+        if len(found) > allowed:
+            where = ", ".join(f"`{name}` at {rel}:{line}" for name, line in found)
+            problems.append(
+                f"statement-thread: {where} starts a thread or task without the statement's "
+                f"scope ({allowed} allowed)"
             )
     return problems
 
@@ -1638,6 +1685,7 @@ def main() -> int:
     metered_problems = check_metered_operators(root)
     consumed_problems = check_consumed_inputs(root, consumed)
     plugin_scope_problems = check_plugin_scope(root)
+    thread_problems = check_statement_threads(root)
     classifier_problems = check_text_classifiers(root)
     constraint_problems = check_constraint_keys(root)
     binding_lock_problems = check_binding_locks(root)
@@ -1654,6 +1702,7 @@ def main() -> int:
         + metered_problems
         + consumed_problems
         + plugin_scope_problems
+        + thread_problems
         + classifier_problems
         + constraint_problems
         + binding_lock_problems
@@ -1694,6 +1743,12 @@ def main() -> int:
                 "child stream through `meter.input(..)`, return `meter.output(..)`, and return "
                 "the operator's metrics set from `fn metrics()`; an operator that cannot goes "
                 "in METERED_ALLOWLIST with its reason"
+            )
+        if thread_problems:
+            print(
+                "\nfix: start the thread with `StatementScope::of(&graph_ctx).on_thread(..)` "
+                "(crates/uni-query/src/query/statement_scope.rs); background work that runs no "
+                "caller's statement goes in THREAD_ALLOWLIST with its reason"
             )
         if classifier_problems:
             print(
@@ -1764,6 +1819,7 @@ def main() -> int:
         f"constraint keys built only in runtime/constraints.rs; "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
+        f"statement threads only through StatementScope ({len(THREAD_ALLOWLIST)} allowlisted); "
         f"binding locks go through Shared ({len(BINDING_LOCK_ALLOWLIST)} allowlisted), cancel "
         f"waits for no lock, waiters register first, seconds are validated; "
         f"no failed lookup read as absence outside {len(SWALLOW_ALLOWLIST)} allowlisted "

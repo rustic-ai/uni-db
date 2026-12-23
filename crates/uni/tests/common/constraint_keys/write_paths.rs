@@ -386,6 +386,9 @@ async fn bulk_edges_to_missing_vertices_are_refused() -> Result<()> {
                 "declared {declared}, {what}: tx {:?}, bulk {loaded:?}",
                 transactional
             );
+            if transactional.is_ok() {
+                wrong.push(format!("declared {declared}, {what}: transaction accepted"));
+            }
             if loaded.is_ok() {
                 let edges = scalar(&db, "MATCH ()-[r:E]->() RETURN count(r)").await;
                 wrong.push(format!(

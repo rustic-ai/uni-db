@@ -169,13 +169,6 @@ pub struct HybridPhysicalPlanner {
     /// [`Self::plan_internal`]). A variable-length traversal with no bound
     /// variable reads it to choose reachability over per-path enumeration.
     multiplicity_insensitive: AtomicBool,
-
-    /// The statement clock: the instant every no-argument temporal
-    /// constructor (`datetime()`, `date()`, ...) in the statement folds to.
-    /// One value for the planner, so that the filters it translates and the
-    /// index-key bounds it folds (see `KeyedPredicate::lance_bound`) read the
-    /// same clock.
-    statement_time: chrono::DateTime<chrono::Utc>,
 }
 
 /// Whether the constant operand of an indexed point lookup can be handed to
@@ -477,7 +470,6 @@ impl HybridPhysicalPlanner {
             outer_row: None,
             plugin_registry: super::df_graph::locy_fold::default_locy_plugin_registry(),
             multiplicity_insensitive: AtomicBool::new(false),
-            statement_time: chrono::Utc::now(),
         }
     }
 
@@ -639,7 +631,6 @@ impl HybridPhysicalPlanner {
             outer_row: None,
             plugin_registry: super::df_graph::locy_fold::default_locy_plugin_registry(),
             multiplicity_insensitive: AtomicBool::new(false),
-            statement_time: chrono::Utc::now(),
         }
     }
 
@@ -724,11 +715,11 @@ impl HybridPhysicalPlanner {
         self
     }
 
-    /// Run the sub-plan with the enclosing query's plugin registries and
-    /// principal ([`GraphExecutionContext::plugin_context`]).
+    /// Run the sub-plan with the enclosing query's plugin registries, principal
+    /// and clock ([`GraphExecutionContext::within_statement_of`]).
     #[must_use]
-    pub(crate) fn with_inherited_plugins(mut self, parent: &GraphExecutionContext) -> Self {
-        let ctx = self.take_graph_ctx().with_plugins_of(parent);
+    pub(crate) fn within_statement_of(mut self, parent: &GraphExecutionContext) -> Self {
+        let ctx = self.take_graph_ctx().within_statement_of(parent);
         self.graph_ctx = Arc::new(ctx);
         self
     }
@@ -872,7 +863,7 @@ impl HybridPhysicalPlanner {
         collect_mutation_edge_hints(plan, &mut mutation_edge_hints);
         self.collect_variable_labels(plan, &mut variable_labels);
         TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             outer_values: self.outer_values.clone(),
             variable_labels,
@@ -2554,7 +2545,7 @@ impl HybridPhysicalPlanner {
         let mut variable_labels = HashMap::new();
         variable_labels.insert(variable.to_string(), label_name.to_string());
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_labels,
             variable_kinds,
@@ -2569,7 +2560,9 @@ impl HybridPhysicalPlanner {
         if !keyed.is_empty() {
             let mut key_parts = Vec::new();
             for predicate in keyed {
-                let Some(bound) = predicate.lance_bound(&self.params, self.statement_time) else {
+                let Some(bound) =
+                    predicate.lance_bound(&self.params, self.graph_ctx.statement_time())
+                else {
                     continue;
                 };
                 if !self.translates_to_physical(&predicate.conjunct, &ctx, scan_schema) {
@@ -2683,7 +2676,7 @@ impl HybridPhysicalPlanner {
             variable_labels.insert(variable.to_string(), label.to_string());
         }
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_labels,
             variable_kinds,
@@ -2732,7 +2725,7 @@ impl HybridPhysicalPlanner {
             variable_kinds.insert(pv.to_string(), VariableKind::Path);
         }
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_kinds,
             ..Default::default()
@@ -2957,7 +2950,10 @@ impl HybridPhysicalPlanner {
 
         let single = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
             if plan.properties().output_partitioning().partition_count() > 1 {
-                Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(plan)))
+                Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(
+                    plan,
+                    &self.graph_ctx,
+                )))
             } else {
                 plan
             }
@@ -3477,7 +3473,7 @@ impl HybridPhysicalPlanner {
             let pushdown_filters: Vec<datafusion::logical_expr::Expr> = filter
                 .map(|f| -> Result<Vec<_>> {
                     let ctx = crate::query::df_expr::TranslationContext {
-                        statement_time: self.statement_time,
+                        statement_time: self.graph_ctx.statement_time(),
                         parameters: self.params.clone(),
                         outer_values: self.outer_values.clone(),
                         ..Default::default()
@@ -4114,7 +4110,7 @@ impl HybridPhysicalPlanner {
         let pushdown_filters: Vec<DfExpr> = filter
             .map(|f| -> Result<Vec<_>> {
                 let ctx = crate::query::df_expr::TranslationContext {
-                    statement_time: self.statement_time,
+                    statement_time: self.graph_ctx.statement_time(),
                     parameters: self.params.clone(),
                     outer_values: self.outer_values.clone(),
                     ..Default::default()
@@ -4521,7 +4517,7 @@ impl HybridPhysicalPlanner {
                 variable_kinds.insert(sv.to_string(), VariableKind::edge_for(false));
             }
             let ctx = TranslationContext {
-                statement_time: self.statement_time,
+                statement_time: self.graph_ctx.statement_time(),
                 parameters: self.params.clone(),
                 variable_kinds,
                 ..Default::default()
@@ -5322,7 +5318,7 @@ impl HybridPhysicalPlanner {
                 );
             }
             let ctx = TranslationContext {
-                statement_time: self.statement_time,
+                statement_time: self.graph_ctx.statement_time(),
                 parameters: self.params.clone(),
                 variable_labels,
                 variable_kinds,
@@ -8382,6 +8378,7 @@ impl HybridPhysicalPlanner {
             // First, coalesce all partitions into one to ensure global deduplication
             let coalesced = Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(
                 union_plan,
+                &self.graph_ctx,
             )));
 
             // Group by all columns to deduplicate

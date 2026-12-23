@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Stack space for a deep plan that DataFusion moves to another task.
+//! What a plan runs under, for the part DataFusion moves to another task.
 //!
-//! A statement with a deep plan runs under
-//! [`deep_stack::run`](crate::query::deep_stack::run), but only on the thread
-//! that polls it. `CoalescePartitionsExec` starts a task per input partition,
-//! and each runs, polls and drops its part of the plan on a runtime thread with
-//! an ordinary stack. This operator goes under it and does the same there.
+//! A statement runs under its [`StatementScope`], but only on the thread that
+//! polls it. `CoalescePartitionsExec` starts a task per input partition, and
+//! each runs, polls and drops its part of the plan on a runtime thread, with an
+//! ordinary stack and the default CRDT read mode. This operator goes under it
+//! and enters the statement's scope there.
 
 // Rust guideline compliant
 
@@ -27,32 +27,43 @@ use datafusion::physical_plan::{
 use futures::Stream;
 use uni_plugin::metered::OperatorMeter;
 
-use crate::query::deep_stack::{self, DropOnStack, OnStack};
+use super::GraphExecutionContext;
+use crate::query::deep_stack::DropOnStack;
+use crate::query::statement_scope::StatementScope;
 
-/// Runs, polls and drops `input` with enough stack; otherwise a pass-through.
+/// Runs, polls and drops `input` in the statement's scope; otherwise a
+/// pass-through.
 #[derive(Debug)]
 pub(crate) struct DeepStackExec {
     input: DropOnStack<Arc<dyn ExecutionPlan>>,
-    bytes: usize,
+    scope: StatementScope,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl DeepStackExec {
-    /// Wraps `input` if the statement being planned needs extra stack.
-    pub(crate) fn if_needed(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        match deep_stack::needed() {
-            0 => input,
-            bytes => Arc::new(Self::new(input, bytes)),
+    /// Wraps `input` if a task of its own would run it differently: the
+    /// statement needs extra stack, or a CRDT read mode that is not the default.
+    ///
+    /// The operators that need the plugin context carry it themselves.
+    pub(crate) fn if_needed(
+        input: Arc<dyn ExecutionPlan>,
+        graph_ctx: &GraphExecutionContext,
+    ) -> Arc<dyn ExecutionPlan> {
+        let scope = StatementScope::of(graph_ctx);
+        if scope.is_default() {
+            input
+        } else {
+            Arc::new(Self::new(input, scope))
         }
     }
 
-    fn new(input: Arc<dyn ExecutionPlan>, bytes: usize) -> Self {
+    fn new(input: Arc<dyn ExecutionPlan>, scope: StatementScope) -> Self {
         // The child's own properties, unchanged: see `DeadlineGuardExec::new`.
         let properties = Arc::clone(input.properties());
         Self {
-            input: DropOnStack::new(input, bytes),
-            bytes,
+            input: DropOnStack::new(input, scope.stack()),
+            scope,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -86,7 +97,7 @@ impl ExecutionPlan for DeepStackExec {
             .into_iter()
             .next()
             .ok_or_else(|| DataFusionError::Internal("DeepStackExec needs one child".into()))?;
-        Ok(Arc::new(Self::new(input, self.bytes)))
+        Ok(Arc::new(Self::new(input, self.scope.clone())))
     }
 
     fn execute(
@@ -95,10 +106,13 @@ impl ExecutionPlan for DeepStackExec {
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let meter = OperatorMeter::new(&self.metrics, partition);
-        let input = deep_stack::run(self.bytes, || self.input.execute(partition, context))?;
+        let input = self
+            .scope
+            .enter(|| self.input.execute(partition, context))?;
         let stream = Box::pin(DeepStackStream {
             schema: input.schema(),
-            input: OnStack::new(meter.input(input), self.bytes),
+            input: DropOnStack::new(meter.input(input), self.scope.stack()),
+            scope: self.scope.clone(),
         });
         Ok(meter.output(stream))
     }
@@ -110,14 +124,16 @@ impl ExecutionPlan for DeepStackExec {
 
 struct DeepStackStream {
     schema: SchemaRef,
-    input: OnStack<SendableRecordBatchStream>,
+    input: DropOnStack<SendableRecordBatchStream>,
+    scope: StatementScope,
 }
 
 impl Stream for DeepStackStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.input).poll_next(cx)
+        let this = &mut *self;
+        this.scope.enter(|| this.input.as_mut().poll_next(cx))
     }
 }
 

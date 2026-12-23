@@ -18,6 +18,7 @@ use crate::query::df_graph::reduce::ReduceExecExpr;
 use crate::query::df_graph::similar_to_expr::SimilarToExecExpr;
 use crate::query::df_graph::unwind::batch_cell_value;
 use crate::query::similar_to::SimilarToError;
+use crate::query::statement_scope::StatementScope;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::BooleanBuilder;
 use arrow_schema::{DataType, Field, Schema};
@@ -3714,28 +3715,25 @@ impl PhysicalExpr for ExistsExecExpr {
         let uni_schema = self.uni_schema.clone();
         let base_params = self.params.clone();
 
-        // The thread's own stack is an ordinary one, whatever this one has.
-        let stack = crate::query::deep_stack::needed();
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                crate::query::deep_stack::run(stack, || {
-                    // The process-wide runtime, not one built per call: state this
-                    // work first creates (Lance index readers and their I/O loop)
-                    // is cached beyond the call and bound to its runtime (#290).
-                    let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                        crate::typed_error::df_error_with(
-                            format!("Failed to get runtime for EXISTS: {e}"),
-                            e,
-                        )
-                    })?;
+        let result = StatementScope::of(&graph_ctx)
+            .on_thread(|| {
+                // The process-wide runtime, not one built per call: state this
+                // work first creates (Lance index readers and their I/O loop)
+                // is cached beyond the call and bound to its runtime (#290).
+                let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
+                    crate::typed_error::df_error_with(
+                        format!("Failed to get runtime for EXISTS: {e}"),
+                        e,
+                    )
+                })?;
 
-                    // Merge stored outer entity vars with batch-extracted vars
-                    // so the inner planner's compiler can detect correlated refs.
-                    let mut combined_entity_vars = self.outer_entity_vars.clone();
-                    combined_entity_vars.extend(entity_vars.iter().cloned());
+                // Merge stored outer entity vars with batch-extracted vars
+                // so the inner planner's compiler can detect correlated refs.
+                let mut combined_entity_vars = self.outer_entity_vars.clone();
+                combined_entity_vars.extend(entity_vars.iter().cloned());
 
-                    // One execution of `plan` bound to row `row_idx` of `source`.
-                    let run = |plan: &crate::query::planner::LogicalPlan,
+                // One execution of `plan` bound to row `row_idx` of `source`.
+                let run = |plan: &crate::query::planner::LogicalPlan,
                            plan_entity_vars: &HashSet<String>,
                            outer_entity_vars: &HashSet<String>,
                            source: &arrow_array::RecordBatch,
@@ -3760,9 +3758,7 @@ impl PhysicalExpr for ExistsExecExpr {
                         }
                     }
 
-                    // This thread has none of the statement's task-locals.
-                    let (batches, _plan) = graph_ctx.plugin_context().sync_scope(|| {
-                        rt.block_on(execute_subplan_with_outer_vars(
+                    let (batches, _plan) = rt.block_on(execute_subplan_with_outer_vars(
                         plan,
                         &sub_params,
                         &HashMap::new(), // No outer values for EXISTS subquery
@@ -3773,110 +3769,103 @@ impl PhysicalExpr for ExistsExecExpr {
                         outer_entity_vars,
                         Some(source.slice(row_idx, 1)),
                         None, // EXISTS compile-time rejects mutations (expr_compiler:693)
-                        ))
-                    })?;
+                    ))?;
                     Ok(batches)
                 };
 
-                    // Set once a free execution's output turns out to lack the free
-                    // variable's identity; every later row then runs bound.
-                    let mut grouping_usable = true;
+                // Set once a free execution's output turns out to lack the free
+                // variable's identity; every later row then runs bound.
+                let mut grouping_usable = true;
 
-                    for row_idx in 0..num_rows {
-                        // One full sub-plan execution happens below, inside a single
-                        // `poll_next` on a scoped thread, so nothing between here and
-                        // the end of the batch can be preempted. Checking per row
-                        // caps the overrun at one evaluation instead of `num_rows`
-                        // of them. See #207.
-                        graph_ctx
-                            .check_timeout()
-                            .map_err(crate::typed_error::df_error)?;
+                for row_idx in 0..num_rows {
+                    // One full sub-plan execution happens below, inside a single
+                    // `poll_next` on a scoped thread, so nothing between here and
+                    // the end of the batch can be preempted. Checking per row
+                    // caps the overrun at one evaluation instead of `num_rows`
+                    // of them. See #207.
+                    graph_ctx
+                        .check_timeout()
+                        .map_err(crate::typed_error::df_error)?;
 
-                        if let Some(g) = grouping.as_ref().filter(|_| grouping_usable)
-                            && let Some((key, target)) = g.row(row_idx)
-                        {
-                            let free_var = g.free_var.as_str();
-                            let (cached, seen) = {
-                                let cache = self.source_cache.lock();
-                                (cache.get(free_var, key), cache.seen(free_var, key))
-                            };
-                            let answer = match cached {
-                                Some(answer) => Some(answer),
-                                // A source seen twice pays for one free execution;
-                                // one seen once is cheaper bound.
-                                None if seen || g.batch_count(key) >= 2 => {
-                                    if free_plan.is_none() {
-                                        free_plan = Some(self.plan_body(&g.projected)?);
-                                    }
-                                    let (plan, plan_entity_vars) =
-                                        free_plan.as_ref().expect("planned above");
-                                    let mut free_outer = self.outer_entity_vars.clone();
-                                    free_outer.extend(plan_entity_vars.iter().cloned());
-                                    free_outer.remove(free_var);
-                                    let batches = run(
-                                        plan,
-                                        plan_entity_vars,
-                                        &free_outer,
-                                        &g.projected,
-                                        row_idx,
-                                    )?;
-                                    match exists_decorrelate::matches_by_identity(
-                                        &batches, free_var,
-                                    )? {
-                                        Some(by_id) => {
-                                            let by_id = Arc::new(by_id);
-                                            self.source_cache.lock().insert(
-                                                free_var,
-                                                key,
-                                                by_id.clone(),
-                                            );
-                                            Some(by_id)
-                                        }
-                                        None => {
-                                            grouping_usable = false;
-                                            None
-                                        }
-                                    }
-                                }
-                                None => {
-                                    self.source_cache.lock().mark_seen(free_var, key);
-                                    None
-                                }
-                            };
-                            if let Some(answer) = answer {
-                                per_row
-                                    .push((answer.get(&target).copied().unwrap_or(0), Vec::new()));
-                                continue;
-                            }
-                        }
-
-                        let batches = run(
-                            &logical_plan,
-                            &entity_vars,
-                            &combined_entity_vars,
-                            batch,
-                            row_idx,
-                        )?;
-
-                        let matched: usize = batches.iter().map(|b| b.num_rows()).sum();
-                        let values = if mode == SubqueryResult::Collect {
-                            collect_single_column(&batches)?
-                        } else {
-                            Vec::new()
+                    if let Some(g) = grouping.as_ref().filter(|_| grouping_usable)
+                        && let Some((key, target)) = g.row(row_idx)
+                    {
+                        let free_var = g.free_var.as_str();
+                        let (cached, seen) = {
+                            let cache = self.source_cache.lock();
+                            (cache.get(free_var, key), cache.seen(free_var, key))
                         };
-                        per_row.push((matched, values));
+                        let answer = match cached {
+                            Some(answer) => Some(answer),
+                            // A source seen twice pays for one free execution;
+                            // one seen once is cheaper bound.
+                            None if seen || g.batch_count(key) >= 2 => {
+                                if free_plan.is_none() {
+                                    free_plan = Some(self.plan_body(&g.projected)?);
+                                }
+                                let (plan, plan_entity_vars) =
+                                    free_plan.as_ref().expect("planned above");
+                                let mut free_outer = self.outer_entity_vars.clone();
+                                free_outer.extend(plan_entity_vars.iter().cloned());
+                                free_outer.remove(free_var);
+                                let batches = run(
+                                    plan,
+                                    plan_entity_vars,
+                                    &free_outer,
+                                    &g.projected,
+                                    row_idx,
+                                )?;
+                                match exists_decorrelate::matches_by_identity(&batches, free_var)? {
+                                    Some(by_id) => {
+                                        let by_id = Arc::new(by_id);
+                                        self.source_cache.lock().insert(
+                                            free_var,
+                                            key,
+                                            by_id.clone(),
+                                        );
+                                        Some(by_id)
+                                    }
+                                    None => {
+                                        grouping_usable = false;
+                                        None
+                                    }
+                                }
+                            }
+                            None => {
+                                self.source_cache.lock().mark_seen(free_var, key);
+                                None
+                            }
+                        };
+                        if let Some(answer) = answer {
+                            per_row.push((answer.get(&target).copied().unwrap_or(0), Vec::new()));
+                            continue;
+                        }
                     }
 
-                    Ok::<_, datafusion::error::DataFusionError>(())
-                })
+                    let batches = run(
+                        &logical_plan,
+                        &entity_vars,
+                        &combined_entity_vars,
+                        batch,
+                        row_idx,
+                    )?;
+
+                    let matched: usize = batches.iter().map(|b| b.num_rows()).sum();
+                    let values = if mode == SubqueryResult::Collect {
+                        collect_single_column(&batches)?
+                    } else {
+                        Vec::new()
+                    };
+                    per_row.push((matched, values));
+                }
+
+                Ok::<_, datafusion::error::DataFusionError>(())
             })
-            .join()
             .unwrap_or_else(|_| {
                 Err(datafusion::error::DataFusionError::Execution(
                     "EXISTS subquery thread panicked".to_string(),
                 ))
-            })
-        });
+            });
 
         if let Err(e) = result {
             return Err(crate::typed_error::df_error_with(
@@ -4168,110 +4157,101 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
         let mut offsets: Vec<i64> = Vec::with_capacity(num_rows + 1);
         offsets.push(0);
 
-        // The thread's own stack is an ordinary one, whatever this one has.
-        let stack = crate::query::deep_stack::needed();
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                crate::query::deep_stack::run(stack, || {
-                    // The process-wide runtime, not one built per call: state this
-                    // work first creates (Lance index readers and their I/O loop)
-                    // is cached beyond the call and bound to its runtime (#290).
-                    let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                        crate::typed_error::df_error_with(
-                            format!("Failed to get runtime for pattern comprehension: {e}"),
-                            e,
-                        )
-                    })?;
+        let result = StatementScope::of(&graph_ctx)
+            .on_thread(|| {
+                // The process-wide runtime, not one built per call: state this
+                // work first creates (Lance index readers and their I/O loop)
+                // is cached beyond the call and bound to its runtime (#290).
+                let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
+                    crate::typed_error::df_error_with(
+                        format!("Failed to get runtime for pattern comprehension: {e}"),
+                        e,
+                    )
+                })?;
 
-                    let mut combined_entity_vars = self.outer_entity_vars.clone();
-                    combined_entity_vars.extend(correlated_vars.iter().cloned());
+                let mut combined_entity_vars = self.outer_entity_vars.clone();
+                combined_entity_vars.extend(correlated_vars.iter().cloned());
 
-                    // The first row's answer, kept only when the body reads nothing
-                    // from the outer row. Holding the encoded values rather than the
-                    // finished Arrow list keeps the offsets built exactly as the
-                    // per-row path builds them, so the two cannot disagree about
-                    // where one row's list ends and the next begins.
-                    let mut hoisted: Option<Vec<Option<Vec<u8>>>> = None;
+                // The first row's answer, kept only when the body reads nothing
+                // from the outer row. Holding the encoded values rather than the
+                // finished Arrow list keeps the offsets built exactly as the
+                // per-row path builds them, so the two cannot disagree about
+                // where one row's list ends and the next begins.
+                let mut hoisted: Option<Vec<Option<Vec<u8>>>> = None;
 
-                    for row_idx in 0..num_rows {
-                        // Same shape as `ExistsExecExpr` above: a whole sub-plan per
-                        // outer row inside one `poll_next`. This is the site #207
-                        // names, and the checkpoint is what bounds IC14's overrun.
-                        graph_ctx
-                            .check_timeout()
-                            .map_err(crate::typed_error::df_error)?;
+                for row_idx in 0..num_rows {
+                    // Same shape as `ExistsExecExpr` above: a whole sub-plan per
+                    // outer row inside one `poll_next`. This is the site #207
+                    // names, and the checkpoint is what bounds IC14's overrun.
+                    graph_ctx
+                        .check_timeout()
+                        .map_err(crate::typed_error::df_error)?;
 
-                        // An uncorrelated comprehension's value does not depend on
-                        // the outer row, so one execution answers all of them (#206).
-                        if let Some(cached) = &hoisted {
-                            values.extend(cached.iter().cloned());
-                            offsets.push(values.len() as i64);
-                            continue;
-                        }
-
-                        let row_params = extract_row_params(batch, row_idx)?;
-                        let mut sub_params = base_params.clone();
-                        sub_params.extend(row_params);
-                        for var in &correlated_vars {
-                            let vid_key = format!("{}._vid", var);
-                            if let Some(vid_val) = sub_params.get(&vid_key).cloned() {
-                                sub_params.insert(var.clone(), vid_val);
-                            }
-                        }
-
-                        // Counted here rather than once per `evaluate`: the cost
-                        // this path carries is one sub-plan execution per outer
-                        // row, so the count has to have the same shape as the cost
-                        // to be worth asserting on (#206).
-                        if let Some(counters) = graph_ctx.counters() {
-                            counters.add_subquery_execution();
-                        }
-
-                        // This thread has none of the statement's task-locals.
-                        let (batches, _plan) = graph_ctx.plugin_context().sync_scope(|| {
-                            rt.block_on(execute_subplan_with_outer_vars(
-                                &logical_plan,
-                                &sub_params,
-                                &HashMap::new(),
-                                &graph_ctx,
-                                &session_ctx,
-                                &storage,
-                                &uni_schema,
-                                &combined_entity_vars,
-                                Some(batch.slice(row_idx, 1)),
-                                None,
-                            ))
-                        })?;
-
-                        // The synthesized query returns exactly one column — the
-                        // comprehension's map expression.
-                        let mut row_values: Vec<Option<Vec<u8>>> = Vec::new();
-                        for b in &batches {
-                            if b.num_columns() == 0 {
-                                continue;
-                            }
-                            for i in 0..b.num_rows() {
-                                let v = batch_cell_value(b, 0, i)?;
-                                row_values.push(Some(uni_common::cypher_value_codec::encode(&v)));
-                            }
-                        }
-                        if uncorrelated {
-                            hoisted = Some(row_values.clone());
-                        }
-                        values.extend(row_values);
+                    // An uncorrelated comprehension's value does not depend on
+                    // the outer row, so one execution answers all of them (#206).
+                    if let Some(cached) = &hoisted {
+                        values.extend(cached.iter().cloned());
                         offsets.push(values.len() as i64);
+                        continue;
                     }
 
-                    Ok::<_, datafusion::error::DataFusionError>(())
-                })
+                    let row_params = extract_row_params(batch, row_idx)?;
+                    let mut sub_params = base_params.clone();
+                    sub_params.extend(row_params);
+                    for var in &correlated_vars {
+                        let vid_key = format!("{}._vid", var);
+                        if let Some(vid_val) = sub_params.get(&vid_key).cloned() {
+                            sub_params.insert(var.clone(), vid_val);
+                        }
+                    }
+
+                    // Counted here rather than once per `evaluate`: the cost
+                    // this path carries is one sub-plan execution per outer
+                    // row, so the count has to have the same shape as the cost
+                    // to be worth asserting on (#206).
+                    if let Some(counters) = graph_ctx.counters() {
+                        counters.add_subquery_execution();
+                    }
+
+                    let (batches, _plan) = rt.block_on(execute_subplan_with_outer_vars(
+                        &logical_plan,
+                        &sub_params,
+                        &HashMap::new(),
+                        &graph_ctx,
+                        &session_ctx,
+                        &storage,
+                        &uni_schema,
+                        &combined_entity_vars,
+                        Some(batch.slice(row_idx, 1)),
+                        None,
+                    ))?;
+
+                    // The synthesized query returns exactly one column — the
+                    // comprehension's map expression.
+                    let mut row_values: Vec<Option<Vec<u8>>> = Vec::new();
+                    for b in &batches {
+                        if b.num_columns() == 0 {
+                            continue;
+                        }
+                        for i in 0..b.num_rows() {
+                            let v = batch_cell_value(b, 0, i)?;
+                            row_values.push(Some(uni_common::cypher_value_codec::encode(&v)));
+                        }
+                    }
+                    if uncorrelated {
+                        hoisted = Some(row_values.clone());
+                    }
+                    values.extend(row_values);
+                    offsets.push(values.len() as i64);
+                }
+
+                Ok::<_, datafusion::error::DataFusionError>(())
             })
-            .join()
             .unwrap_or_else(|_| {
                 Err(datafusion::error::DataFusionError::Execution(
                     "pattern comprehension subquery thread panicked".to_string(),
                 ))
-            })
-        });
+            });
         result?;
 
         let values_array = arrow_array::LargeBinaryArray::from_iter(values);

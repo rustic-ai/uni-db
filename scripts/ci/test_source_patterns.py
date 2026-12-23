@@ -64,6 +64,10 @@ MUST_REPORT = [
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
+    # statement-thread.
+    "statement-thread: `thread::scope` at crates/uni-query/src/threads.rs:4, "
+    "`tokio::task::spawn_blocking` at crates/uni-query/src/threads.rs:5, "
+    "`.spawn` at crates/uni-query/src/threads.rs:6 starts a thread",
     # swallowed-lookup.
     "swallowed-lookup: `.await.unwrap_or(..)` at crates/demo/src/swallow.rs:4 in `probe`",
     "swallowed-lookup: `.await.unwrap_or_default(..)` at crates/demo/src/swallow.rs:10 in `wrapped`",
@@ -98,6 +102,10 @@ MUST_REPORT = [
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/convert.rs:8",
 ]
 MUST_NOT_REPORT = [
+    # A spawn in prose, another type's `spawn` and one in a unit-test module.
+    "crates/uni-query/src/threads.rs:9",
+    "crates/uni-query/src/threads.rs:11",
+    "crates/uni-query/src/threads.rs:17",
     "demo::registered",
     "demo::in-comment",
     "demo::eval-in-comment",

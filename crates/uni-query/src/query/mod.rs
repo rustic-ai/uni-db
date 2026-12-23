@@ -24,6 +24,7 @@ pub mod executor;
 pub mod locy_planner;
 pub mod planner;
 pub mod planner_locy_types;
+pub(crate) mod statement_scope;
 
 // Re-export leaves from uni-query-functions so external code keeps
 // working without path changes.

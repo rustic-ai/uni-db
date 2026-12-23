@@ -389,6 +389,8 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - `NaN` and the infinities survive a list comprehension; they became `null`.
 - A `datetime` with an offset within a day of either end of the range (1677-09-21, 2262-04-11) shows the right local time; it wrapped around to the other end.
 - A `time` or `datetime` with a zone that crosses `CALL { }` or `COLLECT { }` stays one; it became a map.
+- `datetime()`, `date()` and the other constructors without an argument give one instant for the whole statement, inside `EXISTS`, `COUNT`, `COLLECT` and `CALL { }` too; a subquery read a later clock.
+- `crdt_decode_mode: Lenient` holds inside `EXISTS`, `COUNT`, `COLLECT`, pattern comprehensions and `UNION`; a stored CRDT that does not validate was refused there.
 - `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`.
 - A binary vector passed as a parameter stays one; it became a list.
 - `DERIVE` stores bytes, durations and binary vectors as such, not as their text.

@@ -10,10 +10,11 @@
 //! of a query's plan ([`uni_crdt::with_read_mode`]): every operator and UDF a
 //! poll runs on this thread reads it through [`uni_crdt::read_mode`].
 //!
-//! Work DataFusion moves to another task (a repartitioned or coalesced
-//! partition) is outside the poll and decodes `Strict`, the default, so a
-//! stored CRDT that fails validation there is an error rather than a value
-//! the configuration may not have asked for: the scope can only fail closed.
+//! Work moved to another thread or task is outside the poll; it enters the
+//! mode again through [`StatementScope`](crate::query::statement_scope). Outside
+//! every scope a CRDT decodes `Strict`, the default, so one that fails
+//! validation there is an error rather than a value the configuration may not
+//! have asked for.
 
 // Rust guideline compliant
 

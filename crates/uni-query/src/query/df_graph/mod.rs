@@ -259,6 +259,9 @@ pub struct GraphExecutionContext {
     /// task-locals they came from are not set ([`Self::plugin_context`]).
     plugins: crate::PluginContext,
 
+    /// See [`Self::statement_time`].
+    statement_time: chrono::DateTime<chrono::Utc>,
+
     /// Storage manager for schema and dataset access.
     storage: Arc<StorageManager>,
 
@@ -411,6 +414,7 @@ impl GraphExecutionContext {
             planner_env,
             parent_executor: None,
             plugins: crate::PluginContext::current(),
+            statement_time: chrono::Utc::now(),
             storage,
             l0_context,
             property_manager,
@@ -445,9 +449,20 @@ impl GraphExecutionContext {
 
     /// Run as part of the statement `parent` belongs to, whatever thread this
     /// context was built on.
-    pub(crate) fn with_plugins_of(mut self, parent: &Self) -> Self {
+    pub(crate) fn within_statement_of(mut self, parent: &Self) -> Self {
         self.plugins = parent.plugins.clone();
+        self.statement_time = parent.statement_time;
         self
+    }
+
+    /// The statement clock: the instant every no-argument temporal constructor
+    /// (`datetime()`, `date()`, ...) in the statement folds to.
+    ///
+    /// One value for the statement, its subqueries included, so that the
+    /// filters a planner translates and the index-key bounds it folds (see
+    /// `KeyedPredicate::lance_bound`) read the same clock.
+    pub(crate) fn statement_time(&self) -> chrono::DateTime<chrono::Utc> {
+        self.statement_time
     }
 
     /// The interning scope owning values registered during this query.
