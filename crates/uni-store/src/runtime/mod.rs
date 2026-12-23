@@ -17,6 +17,7 @@ pub mod io_runtime;
 pub mod l0;
 pub mod l0_manager;
 pub mod l0_visibility;
+pub mod load_keys;
 pub mod occ;
 pub(crate) mod property_cache;
 pub mod property_manager;

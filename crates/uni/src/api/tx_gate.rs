@@ -379,7 +379,13 @@ impl TxGate {
             // racing commit causes at most a spurious retry, never a missed
             // conflict / lost update). The C2 L1 pin is rebuilt at the new
             // baseline alongside the L0 pin.
-            self.l0.write().occ_read_seq = writer.current_commit_sequence();
+            {
+                let mut l0 = self.l0.write();
+                l0.occ_read_seq = writer.current_commit_sequence();
+                if l0.loads_seen.is_some() {
+                    l0.loads_seen = Some(writer.watch_loads());
+                }
+            }
             let mut snap = writer.l0_manager.pin_snapshot();
             snap.pinned_storage = Some(Arc::new(
                 self.db

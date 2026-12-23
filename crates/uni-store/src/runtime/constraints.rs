@@ -54,6 +54,7 @@ use crate::backend::types::{CmpOp, FilterExpr, Scalar, ScanRequest};
 use crate::runtime::context::QueryContext;
 use crate::runtime::l0::L0Buffer;
 use crate::runtime::l0_manager::L0Chain;
+use crate::runtime::load_keys::LoadKeys;
 use crate::runtime::property_manager::PropertyManager;
 use crate::storage::arrow_convert::PropertyExtractor;
 use crate::storage::main_vertex::MainVertexDataset;
@@ -730,9 +731,9 @@ fn violation(message: String) -> anyhow::Error {
 /// load's, which reach storage only when it is published.
 #[derive(Debug, Default)]
 pub struct SeenKeys {
-    vertices: HashSet<Vec<u8>>,
-    edges: HashSet<Vec<u8>>,
-    ext_ids: HashSet<String>,
+    pub(crate) vertices: HashSet<Vec<u8>>,
+    pub(crate) edges: HashSet<Vec<u8>>,
+    pub(crate) ext_ids: HashSet<String>,
 }
 
 impl SeenKeys {
@@ -743,7 +744,7 @@ impl SeenKeys {
         self.ext_ids.extend(batch.ext_ids);
     }
 
-    fn of(&self, owner: Owner<'_>) -> &HashSet<Vec<u8>> {
+    pub(crate) fn of(&self, owner: Owner<'_>) -> &HashSet<Vec<u8>> {
         if owner.is_edge() {
             &self.edges
         } else {
@@ -759,7 +760,7 @@ impl SeenKeys {
 pub struct BatchCheck<'s> {
     /// How a row is located in a message: `at index` or `at row`.
     place: &'static str,
-    load: Option<&'s SeenKeys>,
+    load: Option<&'s LoadKeys>,
     batch: SeenKeys,
 }
 
@@ -777,7 +778,7 @@ impl<'s> BatchCheck<'s> {
 
     /// Checks against the earlier rows of a load too.
     #[must_use]
-    pub fn beside(mut self, load: &'s SeenKeys) -> Self {
+    pub fn beside(mut self, load: &'s LoadKeys) -> Self {
         self.load = Some(load);
         self
     }
@@ -814,7 +815,7 @@ impl<'s> BatchCheck<'s> {
                     Some(format!("the row {} {first} of the same batch", self.place))
                 } else if self
                     .load
-                    .is_some_and(|load| load.of(owner).contains(&key.bytes))
+                    .is_some_and(|load| load.holds_key(owner, &key.bytes))
                 {
                     Some("a row loaded earlier".to_string())
                 } else {
@@ -874,7 +875,7 @@ impl<'s> BatchCheck<'s> {
                     "{place} {row}: ext_id '{ext_id}' duplicated in batch, first {place} {first}"
                 )));
             }
-            if self.load.is_some_and(|load| load.ext_ids.contains(ext_id)) {
+            if self.load.is_some_and(|load| load.holds_ext_id(ext_id)) {
                 return Err(violation(format!(
                     "{place} {row}: ext_id '{ext_id}' already exists in this load"
                 )));

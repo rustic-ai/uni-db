@@ -6724,6 +6724,18 @@ given up by `SET`, `REMOVE` or a relabel. A commit merges the slots, so the main
 buffer learns that a key was given up. `L0Chain::key_holder` ignores an entry
 that a newer buffer gave up.
 
+*A bulk load and what commits beside it* (`crates/uni-store/src/runtime/load_keys.rs`).
+Neither sees the other before its commit, so each side's own check can pass. The
+writer's `LoadRegistry` compares their keys and `ext_id`s: a commit marks every
+open load that already accepted one of its keys (`committed`); the load claims
+its keys under `flush_lock` just before its commit point (`Writer::claim_load`)
+and is refused if one was taken; while it is claimed, and for a transaction that
+began before it was shown (`L0Buffer::loads_seen`), `check_commit` refuses the
+transaction. The refusal is `ConstraintConflict`, which a retry resolves into a
+success or a final `Constraint`. A load whose commit outcome is unknown keeps its
+claim until the process exits. Unvalidated loads enter no keys, and with
+`ssi_enabled = false` neither side compares, as between two transactions.
+
 Every constraint refusal is the typed `UniError::Constraint`, which reaches the
 caller as that variant through every boundary (see "Typed errors across
 boundaries").

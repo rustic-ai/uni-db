@@ -456,6 +456,10 @@ pub struct L0Buffer {
     /// and consulted at commit to detect intervening conflicting commits. `0`
     /// for the main L0 and when SSI is disabled.
     pub occ_read_seq: u64,
+    /// The bulk loads that became visible since a transaction began, whose keys
+    /// its own checks could not see. `None` for the main L0 and when SSI is
+    /// disabled.
+    pub loads_seen: Option<Arc<crate::runtime::load_keys::LoadsSeen>>,
     /// The schema version a transaction's writes were validated under.
     /// Stamped on a transaction's private L0 at creation; `None` for the main
     /// L0. A commit that finds the schema moved since re-validates the
@@ -608,6 +612,7 @@ impl Clone for L0Buffer {
             edge_identity_memo: EdgeIdentityMemo::default(),
             pending_embeddings: self.pending_embeddings.clone(),
             occ_read_seq: self.occ_read_seq,
+            loads_seen: self.loads_seen.clone(),
             validated_schema_version: self.validated_schema_version,
             // Forked L0s (ASSUME/ABDUCE) do not participate in OCC tracking.
             occ_read_set: None,
@@ -958,6 +963,7 @@ impl L0Buffer {
             edge_identity_memo: EdgeIdentityMemo::default(),
             pending_embeddings: HashMap::new(),
             occ_read_seq: 0,
+            loads_seen: None,
             validated_schema_version: None,
             occ_read_set: None,
             plugin_registry: None,

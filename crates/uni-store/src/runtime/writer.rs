@@ -689,6 +689,9 @@ pub struct Writer {
     ///
     /// Always allocated; consulted only when `config.ssi_enabled` is `true`.
     committed_writes: Arc<PlMutex<crate::runtime::occ::CommitRegistry>>,
+    /// Keys of the bulk loads that are not visible yet, and of those some open
+    /// transaction cannot see.
+    load_keys: Arc<crate::runtime::load_keys::LoadRegistry>,
     /// Orders commit announcements by commit order. Tickets are issued under
     /// `flush_lock` (see [`Writer::commit_transaction_l0_sequenced`] and
     /// [`Writer::sequence_announcement`]).
@@ -1008,6 +1011,7 @@ impl Writer {
             flush_coordinator,
             commit_sequence,
             committed_writes,
+            load_keys: Arc::default(),
             publish_sequencer,
             for_update_locks,
             throttle_stats: Arc::new(WriteThrottleStats::default()),
@@ -2075,6 +2079,7 @@ impl Writer {
             buf.occ_read_seq = self
                 .commit_sequence
                 .load(crate::runtime::sync::Ordering::Relaxed);
+            buf.loads_seen = Some(self.load_keys.watch());
             // The read path records observed ids here for SSI antidependency
             // detection; commit consults it.
             buf.occ_read_set = Some(Arc::new(parking_lot::Mutex::new(
@@ -2426,6 +2431,10 @@ impl Writer {
             // Lance write completes (the Bug #9A window, here at the
             // commit-time layer) — so every check walks [current, pending…].
             {
+                // The keys of a bulk load that is being published, or became
+                // visible since this transaction began, are in no buffer.
+                self.load_keys.check_commit(&tx_l0)?;
+
                 let overlay = self.l0_manager.chain(None);
 
                 // SSI / serializable MERGE: abort if a concurrent transaction has
@@ -2833,6 +2842,7 @@ impl Writer {
         if let Some(write_set) = occ_write_set
             && !write_set.is_empty()
         {
+            self.load_keys.committed(&write_set);
             // Bump-then-record via the shared OCC seam (see `CommitRegistry::commit`)
             // so production and the loom/shuttle models exercise identical logic.
             self.committed_writes
@@ -3010,6 +3020,36 @@ impl Writer {
     /// to.
     pub fn track_labels_removed(&self, vid: Vid, n: usize, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) {
         self.resolve_l0(tx_l0).write().record_labels_removed(vid, n);
+    }
+
+    /// Enters a bulk load, so that it and the commits beside it cannot both
+    /// store one key; see [`load_keys`](crate::runtime::load_keys).
+    #[must_use]
+    pub fn open_load(&self) -> crate::runtime::load_keys::LoadEntry {
+        self.load_keys.open()
+    }
+
+    /// Reserves a load's keys just before its commit point. Until
+    /// [`LoadEntry::shown`](crate::runtime::load_keys::LoadEntry::shown) or
+    /// [`LoadEntry::withdraw`](crate::runtime::load_keys::LoadEntry::withdraw),
+    /// a transaction or a load that holds one of them cannot commit.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::ConstraintConflict` when another commit took one of the keys
+    /// after the load checked them.
+    pub async fn claim_load(&self, load: &crate::runtime::load_keys::LoadEntry) -> Result<()> {
+        // A transaction checks the claims, merges and records its keys under
+        // this lock, so none is between two of the three.
+        let _serialized = self.flush_lock.lock().await;
+        Ok(self.load_keys.claim(load)?)
+    }
+
+    /// Starts watching for bulk loads again, for a transaction that moves its
+    /// begin to now.
+    #[must_use]
+    pub fn watch_loads(&self) -> Arc<crate::runtime::load_keys::LoadsSeen> {
+        self.load_keys.watch()
     }
 
     /// The probe for keys and `ext_id`s other entities hold, over what a write

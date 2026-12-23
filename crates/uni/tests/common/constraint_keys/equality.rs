@@ -325,3 +325,106 @@ async fn typed_columns_collide_after_conversion() -> Result<()> {
     .collect();
     check(&cases).await
 }
+
+/// The key a constraint compares and the key `DISTINCT` groups by follow one
+/// rule, except where openCypher separates equality from equivalence and where
+/// a zoned value is written in two offsets.
+#[tokio::test]
+async fn constraint_and_grouping_keys_agree() -> Result<()> {
+    /// Pairs the two rules tell apart, as `(a, b, key equal, one group)`.
+    const APART: &[(&str, &str, bool, bool)] = &[
+        // Nothing equals null or NaN, yet DISTINCT makes one group of them.
+        ("0.0 / 0.0", "0.0 / 0.0", false, true),
+        ("[0.0 / 0.0]", "[0.0 / 0.0]", false, true),
+        ("[1, null]", "[1, null]", false, true),
+        ("{a: null}", "{a: null}", false, true),
+        // One instant in two offsets: equal, and two groups.
+        ("time('10:00:00Z')", "time('11:00:00+01:00')", true, false),
+        (
+            "datetime('2020-01-01T10:00:00Z')",
+            "datetime('2020-01-01T11:00:00+01:00')",
+            true,
+            false,
+        ),
+        (
+            "[datetime('2020-01-01T10:00:00Z')]",
+            "[datetime('2020-01-01T11:00:00+01:00')]",
+            true,
+            false,
+        ),
+        (
+            "{t: datetime('2020-01-01T10:00:00Z')}",
+            "{t: datetime('2020-01-01T11:00:00+01:00')}",
+            true,
+            false,
+        ),
+    ];
+    /// Nested values [`PAIRS`] does not have.
+    const NESTED: &[(&str, &str, bool)] = &[
+        ("{a: 1}", "{a: 1.0}", true),
+        ("{a: 1, b: 2}", "{b: 2, a: 1}", true),
+        ("{a: 1}", "{a: 1, b: 2}", false),
+        ("{a: {b: [1, 2.0]}}", "{a: {b: [1.0, 2]}}", true),
+        ("{a: {b: [1, 2.0]}}", "{a: {b: [1.0, 3]}}", false),
+        ("[{a: 1}, {b: -0.0}]", "[{a: 1.0}, {b: 0}]", true),
+        ("[[], [1]]", "[[1], []]", false),
+        ("[true]", "['true']", false),
+        ("[9007199254740993]", "[9007199254740992.0]", false),
+        // Both encodings are 1 KB or more, where grouping uses a digest.
+        ("range(1, 500)", "[x IN range(1, 500) | x * 1.0]", true),
+        ("range(1, 500)", "range(1, 499) + [501]", false),
+    ];
+    let db = Uni::in_memory().build().await?;
+    let mut wrong = Vec::new();
+    let mut found = Vec::new();
+    for (a, b) in PAIRS
+        .iter()
+        .map(|(a, b, _)| (*a, *b))
+        .chain(ZONED.iter().copied())
+        .chain(NESTED.iter().map(|(a, b, _)| (*a, *b)))
+        .chain(APART.iter().map(|(a, b, ..)| (*a, *b)))
+    {
+        let key = |v: &Value| uni_store::runtime::constraints::value_key(v);
+        let left = scalar(&db, &format!("RETURN {a} AS v")).await?;
+        let right = scalar(&db, &format!("RETURN {b} AS v")).await?;
+        let keys_equal = key(&left).is_some() && key(&left) == key(&right);
+        let groups = scalar(
+            &db,
+            &format!("WITH {a} AS a, {b} AS b UNWIND [a, b] AS x WITH DISTINCT x RETURN count(*)"),
+        )
+        .await?;
+        let grouped = scalar(
+            &db,
+            &format!(
+                "WITH {a} AS a, {b} AS b UNWIND [a, b] AS x WITH x, count(*) AS n RETURN count(*)"
+            ),
+        )
+        .await?;
+        if groups != grouped {
+            wrong.push(format!(
+                "{a} | {b}: DISTINCT {groups:?}, GROUP BY {grouped:?}"
+            ));
+        }
+        let one_group = groups == Value::Int(1);
+        let nested = NESTED.iter().find(|(x, y, _)| (*x, *y) == (a, b));
+        if let Some((_, _, equal)) = nested
+            && (*equal != keys_equal || *equal != one_group)
+        {
+            wrong.push(format!(
+                "{a} | {b}: expected {equal}, constraint {keys_equal}, one group {one_group}"
+            ));
+        }
+        if keys_equal != one_group && !found.contains(&(a, b, keys_equal, one_group)) {
+            found.push((a, b, keys_equal, one_group));
+        }
+    }
+    let unexpected: Vec<_> = found.iter().filter(|p| !APART.contains(p)).collect();
+    let missing: Vec<_> = APART.iter().filter(|p| !found.contains(p)).collect();
+    assert!(
+        wrong.is_empty() && unexpected.is_empty() && missing.is_empty(),
+        "{}\nunexpected differences (constraint equal, one group): {unexpected:#?}\n\
+         differences that are gone: {missing:#?}",
+        wrong.join("\n")
+    );
+    Ok(())
+}

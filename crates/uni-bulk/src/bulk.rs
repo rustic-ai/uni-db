@@ -41,6 +41,7 @@ use uni_plugin_host::shutdown::ShutdownHandle;
 use uni_store::backend::table_names;
 use uni_store::backend::traits::{StagedAppend, StagedFilesHold};
 use uni_store::runtime::constraints::{BatchCheck, HeldKeys, Owner, SeenKeys};
+use uni_store::runtime::load_keys::LoadEntry;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::bulk_gate::GateHold;
 use uni_store::storage::delta::{L1Entry, Op};
@@ -323,9 +324,10 @@ impl BulkWriterBuilder {
     /// `UniError::BulkLoadUnsupported` if its storage backend cannot stage
     /// rows invisibly until commit (`StorageBackend::stages_invisibly`).
     pub fn build(self) -> Result<BulkWriter> {
-        if self.backend.writer.is_none() {
+        let Some(writer) = &self.backend.writer else {
             return Err(anyhow!("BulkWriter requires a writable database instance"));
-        }
+        };
+        let entry = writer.open_load();
         // Without staging every write is visible as it lands, so the load
         // would be neither isolated nor atomic, and the only undo -- for an
         // abort or a crash -- would roll each table back by version, dropping
@@ -358,7 +360,7 @@ impl BulkWriterBuilder {
             written_vids: HashMap::new(),
             uid_mappings: HashMap::new(),
             load_vid_labels: std::collections::BTreeMap::new(),
-            seen_keys: SeenKeys::default(),
+            entry: Some(entry),
             held_keys: HeldKeys::default(),
             buffer_size_bytes: 0,
             committed: false,
@@ -573,8 +575,10 @@ pub struct BulkWriter {
     // be checked against vertices the load has not published yet.
     load_vid_labels: std::collections::BTreeMap<u64, (u64, String)>,
     // Keys and `ext_id`s accepted over the WHOLE load, not just the current
-    // buffer, which a flush drains: a duplicate may span two flushes.
-    seen_keys: SeenKeys,
+    // buffer, which a flush drains: a duplicate may span two flushes. The
+    // writer compares them with every commit beside the load. `None` once the
+    // load is shown, discarded or handed to a re-drive.
+    entry: Option<LoadEntry>,
     // The same keys by entity id, handed to the writer's candidate maps around
     // the publish: storage cannot be asked who holds them.
     held_keys: HeldKeys,
@@ -898,7 +902,7 @@ impl BulkWriter {
 
         self.touched_labels.insert(label.to_string());
         self.record_load_vid_labels(&vids, label);
-        self.seen_keys.extend(unique_keys);
+        self.accept_keys(unique_keys);
         self.flush_full_buffers(BufferOf::Label(label)).await?;
 
         self.stats.vertices_inserted += vids.len();
@@ -1021,7 +1025,7 @@ impl BulkWriter {
     /// key or an `ext_id` must not repeat within the batch, within this load, or
     /// against what the database holds, flushed or not.
     ///
-    /// Returns the batch's keys, for [`Self::seen_keys`] once the rows are
+    /// Returns the batch's keys, for [`Self::accept_keys`] once the rows are
     /// buffered: recorded here, a call that failed afterwards left them behind
     /// and its retry was refused as a duplicate of itself.
     ///
@@ -1040,10 +1044,16 @@ impl BulkWriter {
             .writer
             .as_ref()
             .expect("build() refuses a backend without a writer");
+        let entry = self
+            .entry
+            .as_ref()
+            .expect("an open load has an entry: a load that ended takes no rows");
+        // Before the probe: a commit it misses is one the entry hears of.
+        entry.keys().begin_batch();
         let probe = writer.horizon_probe(None);
         // The rows have no ids yet, so there is nothing to exclude.
         let exclude = HashSet::new();
-        let mut check = BatchCheck::new("at row").beside(&self.seen_keys);
+        let mut check = BatchCheck::new("at row").beside(entry.keys());
         check
             .check_rows(&schema, owner, rows.iter().copied(), &probe, &exclude)
             .await?;
@@ -1053,6 +1063,13 @@ impl BulkWriter {
                 .await?;
         }
         Ok(check.into_seen())
+    }
+
+    /// Adds the keys of a batch the load has taken.
+    fn accept_keys(&self, batch: SeenKeys) {
+        if let Some(entry) = &self.entry {
+            entry.keys().accept(batch);
+        }
     }
 
     /// Remember which of the rows just given ids hold a UNIQUE or NODE KEY key,
@@ -1390,7 +1407,7 @@ impl BulkWriter {
             seen.sources.extend(external.sources);
             seen.targets.extend(external.targets);
         }
-        self.seen_keys.extend(unique_keys);
+        self.accept_keys(unique_keys);
         self.flush_full_buffers(BufferOf::EdgeType(edge_type))
             .await?;
 
@@ -2605,7 +2622,9 @@ impl BulkWriter {
     ///
     /// # Errors
     ///
-    /// As listed above, `UniError::BulkLoadBlockedByTrigger`, and
+    /// As listed above, `UniError::BulkLoadBlockedByTrigger`,
+    /// `UniError::ConstraintConflict` when a transaction or another load
+    /// committed a key or `ext_id` of this one after its rows were checked, and
     /// `UniError::BulkLoadFailed` when an earlier call ended the load: nothing
     /// of it is stored.
     pub async fn commit(mut self) -> Result<BulkStats> {
@@ -2630,6 +2649,11 @@ impl BulkWriter {
                 return Err(e);
             }
         };
+
+        if let Err(e) = self.claim_keys().await {
+            self.discard_after_failure().await;
+            return Err(e);
+        }
 
         match self.reach_commit_point(&plan).await {
             CommitPoint::Reached => {}
@@ -2699,6 +2723,9 @@ impl BulkWriter {
         let visible = hold.is_some();
         show_load(&self.backend.storage, hold, &self.touched_edge_types);
         self.offer_held_keys();
+        if let Some(entry) = self.entry.take() {
+            entry.shown();
+        }
         // Visible now: a ceiling captured from here on includes the load.
         self.version_reservation = None;
         // Every staged file is referenced by a table version now.
@@ -2725,6 +2752,15 @@ impl BulkWriter {
         self.committed = true;
         self.stats.duration = self.start_time.elapsed();
         Ok(self.stats.clone())
+    }
+
+    /// Reserves the load's keys until it is visible; see
+    /// [`uni_store::runtime::load_keys`].
+    async fn claim_keys(&self) -> Result<()> {
+        match (&self.backend.writer, &self.entry) {
+            (Some(writer), Some(entry)) => writer.claim_load(entry).await,
+            _ => Ok(()),
+        }
     }
 
     /// Discard the load after a failure, before its commit point, as
@@ -2874,6 +2910,7 @@ impl BulkWriter {
             events: self.backend.events.clone(),
             load_rows: self.stats.vertices_inserted + self.stats.edges_inserted,
             vertex_labels: self.touched_labels.iter().cloned().collect(),
+            entry: self.entry.take(),
         }
     }
 
@@ -2923,6 +2960,9 @@ impl BulkWriter {
         self.written_vids.clear();
         self.uid_mappings.clear();
         self.buffer_size_bytes = 0;
+        if let Some(entry) = self.entry.take() {
+            entry.withdraw();
+        }
 
         let storage = Arc::clone(&self.backend.storage);
         let backend = storage.head_backend();
@@ -3052,6 +3092,8 @@ pub(crate) struct Redrive {
     load_rows: usize,
     /// Labels the load wrote vertices under, for its announcement.
     vertex_labels: Vec<String>,
+    /// The load's keys, released once it is shown.
+    entry: Option<LoadEntry>,
 }
 
 impl Redrive {
@@ -3142,6 +3184,9 @@ impl Redrive {
         if let Some(writer) = &self.writer {
             // A map built while the load was hidden lacks its rows.
             writer.l0_manager.key_candidates().invalidate();
+        }
+        if let Some(entry) = self.entry.take() {
+            entry.shown();
         }
         self.version_reservation = None;
         // The load is visible from here: announce it and deliver its events,

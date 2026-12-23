@@ -7,6 +7,7 @@
 // Rust guideline compliant
 
 mod compacted_edges;
+mod concurrent_load;
 mod differential;
 mod equality;
 mod relabel;
