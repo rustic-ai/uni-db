@@ -4107,10 +4107,8 @@ impl UniBuilder {
         // (ttl_sweep, etc.).
         scheduler_job_host.set_host_executor(Arc::clone(&host_cypher_exec));
 
-        // M11 A.7: wire the executor into the meta-plugin persistence sink so
-        // subsequent `declareFunction` / `declareProcedure` calls dual-write
-        // into the `_DeclaredPlugin` graph label (in addition to the JSON
-        // sidecar source-of-truth).
+        // M11 A.7: wire the executor into the meta-plugin persistence sink,
+        // for `_DeclaredPlugin` records the declaring transaction cannot hold.
         if let Some(sink) = &custom_persistence_sink {
             sink.set_host_executor(Arc::clone(&host_cypher_exec));
         }

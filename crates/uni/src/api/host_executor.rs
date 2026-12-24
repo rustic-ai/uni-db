@@ -130,6 +130,16 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
         })
     }
 
+    fn write_system_record(&self, record: &uni_plugin::host::SystemRecord) -> Result<(), UniError> {
+        let record = record.clone();
+        self.block_on_session(&CallerContext::system(), |session| async move {
+            let tx = session.tx().await?;
+            tx.write_system_record(record).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+
     fn query_read_cypher(
         &self,
         caller: &CallerContext,

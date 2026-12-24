@@ -11,19 +11,22 @@
 //!    — atomic write-then-rename, source-of-truth at startup
 //!    (`load_all`). The sidecar lives next to
 //!    `declared_plugins.json` under the same `_system/` reservation.
-//! 2. **`_BackgroundJob` graph label** (best-effort) — issued via the
-//!    shared [`crate::persistence::LazyCypherSink`] once
-//!    `Uni::build` finishes wiring it. Gives operators
+//! 2. **`_BackgroundJob` graph label** (best-effort) — an internal record
+//!    ([`SystemRecord`]) written through the shared
+//!    [`crate::persistence::LazyCypherSink`] once `Uni::build` has wired it. Gives operators
 //!    `MATCH (j:_BackgroundJob) RETURN j` visibility without needing
 //!    a separate introspection procedure.
 
 // Rust guideline compliant
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use uni_common::Value;
+use uni_plugin::host::SystemRecord;
 use uni_plugin::qname::QName;
 use uni_plugin::scheduler::{
     SchedulerJobRecord, SchedulerJobStatus, SchedulerPersistence, SchedulerPersistenceError,
@@ -111,17 +114,13 @@ impl SystemLabelSchedulerPersistence {
         self.write_all(&rows)
     }
 
-    /// Best-effort Cypher mirror: issue `cypher` against the lazy sink,
-    /// logging (but not propagating) a skip at debug. `context` labels the
-    /// log line (e.g. `"cypher mirror skipped"`).
-    fn mirror_cypher(&self, qname: &str, cypher: &str, context: &str) {
-        if let Err(e) = self.cypher_sink.try_write_cypher(cypher) {
-            tracing::debug!(
-                qname = %qname,
-                error = %e,
-                "SystemLabelSchedulerPersistence: {context}",
-            );
-        }
+    /// Writes the job's graph record: its status, or `None` once it is gone.
+    fn publish(&self, qname: String, status: Option<String>) {
+        self.cypher_sink.write_record(&SystemRecord {
+            label: "_BackgroundJob",
+            key: qname,
+            properties: status.map(|s| HashMap::from([("status".to_owned(), Value::String(s))])),
+        });
     }
 
     fn upsert(
@@ -143,12 +142,7 @@ impl SystemLabelSchedulerPersistence {
                 }),
             },
         )?;
-        let cypher = format!(
-            "MERGE (j:_BackgroundJob {{qname: '{q}'}}) SET j.status = '{s}'",
-            q = qname_str.replace('\'', "''"),
-            s = status_str.replace('\'', "''"),
-        );
-        self.mirror_cypher(&qname_str, &cypher, "cypher mirror skipped");
+        self.publish(qname_str, Some(status_str));
         Ok(())
     }
 }
@@ -203,11 +197,7 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
     fn cancel(&self, id: &QName) -> Result<(), SchedulerPersistenceError> {
         let qname_str = id.to_string();
         self.mutate_rows(|rows| rows.retain(|r| r.qname != qname_str))?;
-        let cypher = format!(
-            "MATCH (j:_BackgroundJob {{qname: '{q}'}}) DETACH DELETE j",
-            q = qname_str.replace('\'', "''"),
-        );
-        self.mirror_cypher(&qname_str, &cypher, "cypher cancel mirror skipped");
+        self.publish(qname_str, None);
         Ok(())
     }
 

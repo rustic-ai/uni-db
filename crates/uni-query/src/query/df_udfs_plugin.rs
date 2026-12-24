@@ -307,6 +307,9 @@ pub struct PluginContext {
     pub instance: Option<std::sync::Arc<uni_plugin::PluginRegistry>>,
     /// Who the statement runs for; `None` is the anonymous principal.
     pub principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    /// What the statement's transaction changed outside the graph; `None`
+    /// outside a transaction.
+    pub effects: Option<std::sync::Arc<uni_plugin::host::TransactionEffects>>,
 }
 
 impl PluginContext {
@@ -322,7 +325,18 @@ impl PluginContext {
             session: Some(session),
             instance: Some(instance),
             principal,
+            effects: None,
         }
+    }
+
+    /// This context for the statements of the transaction `effects` belong to.
+    #[must_use]
+    pub fn with_effects(
+        mut self,
+        effects: std::sync::Arc<uni_plugin::host::TransactionEffects>,
+    ) -> Self {
+        self.effects = Some(effects);
+        self
     }
 
     /// The context in scope now: the task-locals [`Self::scope`] installed.
@@ -335,6 +349,7 @@ impl PluginContext {
             session: current_session_plugin_registry(),
             instance: current_instance_plugin_registry(),
             principal: current_principal(),
+            effects: uni_plugin::host::current_effects(),
         }
     }
 
@@ -391,6 +406,13 @@ impl PluginContext {
     /// the task-locals every resolver reads.
     pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
         let fut = maybe_scope_with_principal(self.principal.clone(), fut);
+        let effects = self.effects.clone();
+        let fut = async move {
+            match effects {
+                Some(effects) => uni_plugin::host::CURRENT_EFFECTS.scope(effects, fut).await,
+                None => fut.await,
+            }
+        };
         match (self.session.clone(), self.instance.clone()) {
             (Some(session), Some(instance)) => {
                 INSTANCE_PLUGIN_REGISTRY
@@ -406,9 +428,13 @@ impl PluginContext {
     /// [`Self::scope`] for synchronous work (planning a statement prepared
     /// for later execution).
     pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        let with_principal = || match self.principal.clone() {
-            Some(principal) => CURRENT_PRINCIPAL.sync_scope(principal, f),
+        let with_effects = || match self.effects.clone() {
+            Some(effects) => uni_plugin::host::CURRENT_EFFECTS.sync_scope(effects, f),
             None => f(),
+        };
+        let with_principal = || match self.principal.clone() {
+            Some(principal) => CURRENT_PRINCIPAL.sync_scope(principal, with_effects),
+            None => with_effects(),
         };
         let with_session = || match self.session.clone() {
             Some(session) => SESSION_PLUGIN_REGISTRY.sync_scope(session, with_principal),

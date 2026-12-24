@@ -33,27 +33,18 @@
 //!
 //! # Persistence
 //!
-//! Proposal §9.7 anchors the persistence schema in a Cypher-visible
-//! system label `_DeclaredPlugin`. Writing to that label from inside
-//! a procedure requires write-enabled
-//! [`uni_plugin::traits::procedure::ProcedureHost`] execution, which
-//! now exists: `execute_inner_query` binds named parameters and runs
-//! in write mode when the host is constructed with a writer (see
-//! `crates/uni-query/src/query/executor/procedure_host.rs`). The
-//! system-label cutover is therefore unblocked but not yet wired.
-//!
-//! M9 ships persistence behind a [`persistence::Persistence`] trait
-//! with a JSON-sidecar implementation that preserves the exact
-//! [`DeclaredPlugin`] shape from §9.7. The cutover to system-label
-//! persistence — once write-enabled host execution lands — is a
-//! drop-in replacement of the backend; no schema, store, or
-//! procedure code changes.
+//! A declaration is an effect of the transaction that makes it
+//! ([`uni_plugin::host::TransactionEffect`]): it is registered at once, its
+//! sidecar entry ([`persistence::Persistence`]) and its `_DeclaredPlugin`
+//! graph record are written as the transaction commits, and a rollback
+//! restores what was declared before.
 
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 #![warn(missing_debug_implementations)]
 
 mod aggregate;
+mod declarations;
 mod decode;
 mod eval;
 mod scalar;
@@ -108,13 +99,7 @@ pub enum CustomError {
     CapabilityDenied(String),
 }
 
-/// Persistent record of a declared plugin (written to
-/// `uni_system.declared_plugins` per proposal §9.7 — currently
-/// shipped via JSON sidecar; see crate docs).
-///
-/// Round-trips through `serde` so the same shape persists into the
-/// JSON sidecar today and a Cypher property map (system-label
-/// persistence) at the M9 cutover commit.
+/// Persistent record of a declared plugin: a row of the JSON sidecar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredPlugin {
     /// Qualified name claimed by the declaration.
@@ -383,46 +368,11 @@ impl CustomPlugin {
     /// other than `DuplicateRegistration` (which is expected for
     /// shadowed declarations and downgrades the record to inactive).
     pub fn reactivate_into_registry(&self) -> Result<(), CustomError> {
+        let declarations = self.declarations();
         let mut records = self.store.list();
         records.sort_by_key(|a| a.dependencies.len());
         for record in records {
-            let install_result = match record.kind.as_str() {
-                "function" => procedures::install_function_into_registry(&self.registry, &record),
-                "aggregate" => {
-                    crate::aggregate::install_aggregate_into_registry(&self.registry, &record)
-                }
-                "procedure" => {
-                    // M11 A.3: if the host wired a procedure-body
-                    // synthesizer (uni-db installs one at Uni::build
-                    // time), use it to register an executable
-                    // SyntheticProcedurePlugin. Otherwise this is a
-                    // record-only declaration (pre-M11 behavior).
-                    match self.procedure_synthesizer.as_ref() {
-                        Some(synth) => procedures::install_synthesized_procedure(
-                            &self.registry,
-                            &record,
-                            synth.as_ref(),
-                        ),
-                        None => continue,
-                    }
-                }
-                "trigger" => {
-                    // WS-A: route trigger kinds through the trigger
-                    // synthesizer so they land in `reg.triggers()` (fired
-                    // by the commit-path router) rather than as a
-                    // callable procedure. Record-only when no synthesizer
-                    // is wired.
-                    match self.trigger_synthesizer.as_ref() {
-                        Some(synth) => procedures::install_synthesized_trigger(
-                            &self.registry,
-                            &record,
-                            synth.as_ref(),
-                        ),
-                        None => continue,
-                    }
-                }
-                _ => continue,
-            };
+            let install_result = declarations.install_into(&self.registry, &record);
             let mut record = record;
             match install_result {
                 Ok(()) => {}
@@ -470,6 +420,18 @@ impl CustomPlugin {
             }
         }
         Ok(())
+    }
+
+    /// The declarations with everything that installs them.
+    fn declarations(&self) -> declarations::Declarations {
+        let mut declarations = declarations::Declarations::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.persistence),
+            procedures::HomeRegistry::new(&self.registry),
+        );
+        declarations.procedures = self.procedure_synthesizer.clone();
+        declarations.triggers = self.trigger_synthesizer.clone();
+        declarations
     }
 
     fn manifest_value() -> uni_plugin::PluginManifest {
@@ -526,64 +488,31 @@ impl uni_plugin::Plugin for CustomPlugin {
                 &self.store,
             ))),
         )?;
+        let declarations = self.declarations();
         r.procedure(
             QName::new(Self::ID, "plugin.dropDeclared"),
             procedures::drop_declared_signature(),
-            std::sync::Arc::new(procedures::DropDeclaredProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DropDeclaredProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareFunction"),
             procedures::declare_function_signature(),
-            std::sync::Arc::new(procedures::DeclareFunctionProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DeclareFunctionProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareProcedure"),
             procedures::declare_procedure_signature(),
-            std::sync::Arc::new(match self.procedure_synthesizer.as_ref() {
-                Some(synth) => procedures::DeclareProcedureProcedure::new_with_synthesis(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                    Arc::clone(&self.registry),
-                    Arc::clone(synth),
-                ),
-                None => procedures::DeclareProcedureProcedure::new(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                ),
-            }),
+            Arc::new(procedures::DeclareProcedureProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareAggregate"),
             procedures::declare_aggregate_signature(),
-            std::sync::Arc::new(procedures::DeclareAggregateProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DeclareAggregateProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareTrigger"),
             procedures::declare_trigger_signature(),
-            std::sync::Arc::new(match self.trigger_synthesizer.as_ref() {
-                Some(synth) => procedures::DeclareTriggerProcedure::new_with_trigger_synthesis(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                    Arc::clone(&self.registry),
-                    Arc::clone(synth),
-                ),
-                None => procedures::DeclareTriggerProcedure::new(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                ),
-            }),
+            Arc::new(procedures::DeclareTriggerProcedure(declarations)),
         )?;
         Ok(())
     }
@@ -603,6 +532,9 @@ pub mod procedures;
 #[derive(Debug, Default)]
 pub struct DeclaredPluginStore {
     by_qname: std::sync::RwLock<std::collections::BTreeMap<String, DeclaredPlugin>>,
+    /// The qnames with an uncommitted change: which transaction made it, and
+    /// how many it made.
+    claims: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
 }
 
 impl DeclaredPluginStore {
@@ -610,6 +542,47 @@ impl DeclaredPluginStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserves `qname` for a change by `owner`, until [`Self::release`].
+    ///
+    /// # Errors
+    ///
+    /// The name, `qname` or one of `dependencies`, that another owner is
+    /// changing: what it will be is not decided yet.
+    pub(crate) fn claim(
+        &self,
+        owner: usize,
+        qname: &str,
+        dependencies: &[String],
+    ) -> Result<(), String> {
+        let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
+        for name in std::iter::once(qname).chain(dependencies.iter().map(String::as_str)) {
+            if claims.get(name).is_some_and(|(by, _)| *by != owner) {
+                return Err(name.to_owned());
+            }
+        }
+        claims.entry(qname.to_owned()).or_insert((owner, 0)).1 += 1;
+        Ok(())
+    }
+
+    /// Ends one change of `qname`.
+    pub(crate) fn release(&self, qname: &str) {
+        let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
+        if let Some((_, changes)) = claims.get_mut(qname) {
+            *changes -= 1;
+            if *changes == 0 {
+                claims.remove(qname);
+            }
+        }
+    }
+
+    /// Removes `qname` whatever depends on it, to undo its declaration.
+    pub(crate) fn remove(&self, qname: &str) {
+        self.by_qname
+            .write()
+            .expect("declared-plugin lock poisoned")
+            .remove(qname);
     }
 
     /// Declare a new plugin or replace an existing declaration with

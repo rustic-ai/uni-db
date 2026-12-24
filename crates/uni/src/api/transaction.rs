@@ -156,6 +156,10 @@ pub struct Transaction {
     /// `Self::execute` and the authorization of the Locy programs this
     /// transaction runs.
     pub(crate) plugins: uni_query::PluginContext,
+    /// What this transaction's procedures changed outside the graph (declared
+    /// plugins), settled with it. Every statement reaches it through
+    /// `plugins`.
+    effects: Arc<uni_plugin::host::TransactionEffects>,
     /// Pinned L0 snapshot for snapshot-isolated reads (Component C1). Captured at
     /// begin (after `occ_read_seq`), threaded into reads via the executor.
     /// Released (`take`n) at the start of commit/rollback — **before** the
@@ -417,6 +421,7 @@ impl Transaction {
             snapshot.clone(),
         );
 
+        let effects = Arc::new(uni_plugin::host::TransactionEffects::default());
         let tx = Self {
             db,
             tx_l0,
@@ -434,7 +439,8 @@ impl Transaction {
             query_timeout: session.query_timeout,
             cancellation_token,
             hooks: session.hooks.values().cloned().collect(),
-            plugins: session.plugin_context(),
+            plugins: session.plugin_context().with_effects(Arc::clone(&effects)),
+            effects,
             snapshot,
             ephemeral,
         };
@@ -1257,12 +1263,13 @@ impl Transaction {
         result
     }
 
-    /// Run the phased `on_abort` hooks, once per transaction, with panics
-    /// contained.
+    /// Undo what procedures changed outside the graph and run the phased
+    /// `on_abort` hooks, once per transaction, with panics contained.
     fn fire_abort(&mut self, reason: &str) {
         if std::mem::replace(&mut self.abort_fired, true) {
             return;
         }
+        self.effects.rollback();
         let hooks = self.db.plugin_registry.hooks();
         if hooks.is_empty() {
             return;
@@ -1276,6 +1283,46 @@ impl Transaction {
                 tracing::error!("registry on_abort hook panicked: {:?}", e);
             }
         }
+    }
+
+    /// Writes or deletes a record the database keeps about itself, in this
+    /// transaction.
+    ///
+    /// The database's own write: it runs with no principal and no session
+    /// plugins and is not judged by the policies, and the text a caller chose
+    /// is a parameter, so nothing of the caller's steers it.
+    pub(crate) async fn write_system_record(
+        &self,
+        record: uni_plugin::host::SystemRecord,
+    ) -> Result<()> {
+        let label = uni_common::cypher_text::quote_identifier(record.label);
+        let mut params = HashMap::from([("key".to_owned(), Value::String(record.key))]);
+        let cypher = match record.properties {
+            Some(properties) => {
+                params.insert("properties".to_owned(), Value::Map(properties));
+                format!("MERGE (r:{label} {{qname: $key}}) SET r += $properties")
+            }
+            None => format!("MATCH (r:{label} {{qname: $key}}) DETACH DELETE r"),
+        };
+        let context = uni_query::PluginContext {
+            instance: Some(Arc::clone(&self.db.plugin_registry)),
+            ..Default::default()
+        };
+        context
+            .scope(self.db.execute_internal_with_tx_l0(
+                &cypher,
+                params.into(),
+                self.tx_l0.clone(),
+                Some(self.id_reservoir.clone()),
+                self.read_snapshot(),
+                self.cancel_scope(None),
+                QueryOverrides {
+                    system_record: true,
+                    ..Default::default()
+                },
+            ))
+            .await?;
+        Ok(())
     }
 
     /// The body of [`Self::commit`]; an `Err` leaves the transaction
@@ -1292,6 +1339,16 @@ impl Transaction {
         let writer_lock = self.db.writer.as_ref().ok_or_else(|| UniError::ReadOnly {
             operation: "commit".to_string(),
         })?;
+
+        // With the transaction's own rows, so the records commit with it and
+        // hooks, triggers and change streams see them. A fork's graph is not
+        // where the database keeps them: they are published after the commit.
+        let on_fork = self.db.storage.fork_scope().is_some();
+        if !on_fork {
+            for record in self.effects.records() {
+                self.write_system_record(record).await?;
+            }
+        }
 
         // Read mutation count from the private L0 (no lock needed)
         let mutations = self.tx_l0.read().mutation_count;
@@ -1394,6 +1451,13 @@ impl Transaction {
             trigger_router.dispatch_before(ctx, events)?;
         }
 
+        // Durable just before the commit point: nothing can refuse the commit
+        // from here on but the commit itself, which undoes this again.
+        self.effects.prepare().map_err(|e| UniError::Query {
+            message: e.to_string(),
+            query: None,
+        })?;
+
         // Component C1: release this transaction's OWN snapshot pin before the
         // commit runs, so the commit-time freeze (`is_current_pinned`) only fires
         // when ANOTHER live transaction pins this generation. Without this, the
@@ -1482,6 +1546,10 @@ impl Transaction {
                 Ok(typed) => typed,
                 Err(other) => UniError::Internal(other),
             })?;
+        if on_fork {
+            self.effects.publish();
+        }
+        self.effects.commit();
         // Test seam: the commit is durable and visible, the writer's
         // serialization lock is released, and its notification is not yet
         // published. Another commit can complete in this window, which is what

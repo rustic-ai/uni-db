@@ -603,6 +603,9 @@ pub(crate) struct QueryOverrides {
     pub(crate) timeout: Option<Duration>,
     /// Replaces `UniConfig::max_query_memory` when set (`0` disables it).
     pub(crate) max_memory: Option<usize>,
+    /// Writes a record of the database's own, whose label no user declares:
+    /// `UniConfig::strict_schema` does not apply to it.
+    pub(crate) system_record: bool,
 }
 
 impl QueryOverrides {
@@ -611,6 +614,7 @@ impl QueryOverrides {
         Self {
             timeout,
             max_memory,
+            system_record: false,
         }
     }
 
@@ -622,6 +626,9 @@ impl QueryOverrides {
         }
         if let Some(m) = self.max_memory {
             config.max_query_memory = m;
+        }
+        if self.system_record {
+            config.strict_schema = false;
         }
         config
     }

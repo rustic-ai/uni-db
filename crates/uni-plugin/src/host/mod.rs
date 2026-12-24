@@ -19,10 +19,15 @@
 // Rust guideline compliant
 
 pub mod context;
+pub mod effects;
 pub mod principal;
 
 #[doc(inline)]
 pub use context::build_procedure_context;
+#[doc(inline)]
+pub use effects::{
+    CURRENT_EFFECTS, SystemRecord, TransactionEffect, TransactionEffects, current_effects,
+};
 #[doc(inline)]
 pub use principal::{
     CURRENT_PRINCIPAL, current_principal, maybe_scope_with_principal, scoped_with_principal,

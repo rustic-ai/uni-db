@@ -3874,6 +3874,7 @@ impl Writer {
         let schema = self.schema_manager.schema();
         match labels
             .iter()
+            .filter(|label| !uni_common::config::SYSTEM_LABELS.contains(&label.as_str()))
             .find(|label| schema.get_label_case_insensitive(label).is_none())
         {
             Some(label) => Err(anyhow!(

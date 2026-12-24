@@ -512,6 +512,13 @@ pub enum CrdtDecodeMode {
 /// retrieval, small enough that hydrating every hit stays cheap.
 pub const DEFAULT_VECTOR_KNN_K: usize = 100;
 
+/// Labels of the records a database keeps in its own graph.
+///
+/// No user declares them, so the writer accepts them under
+/// [`UniConfig::strict_schema`]. The executor still refuses a statement of a
+/// caller that writes one there.
+pub const SYSTEM_LABELS: &[&str] = &["_DeclaredPlugin", "_BackgroundJob"];
+
 #[derive(Clone, Debug)]
 pub struct UniConfig {
     /// Maximum adjacency cache size in bytes (default: 1GB)

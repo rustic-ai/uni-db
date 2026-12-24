@@ -52,6 +52,17 @@ pub trait HostCypherExecutor: Send + Sync + std::fmt::Debug {
         params: &std::collections::HashMap<String, uni_common::Value>,
     ) -> Result<(), uni_common::UniError>;
 
+    /// Writes a record the database keeps about itself, in its own
+    /// transaction, as the database itself: no policy judges it.
+    ///
+    /// # Errors
+    ///
+    /// Why the write did not commit.
+    fn write_system_record(
+        &self,
+        record: &uni_plugin::host::SystemRecord,
+    ) -> Result<(), uni_common::UniError>;
+
     /// Run a read-only Cypher query with `params` as `caller` in a fresh
     /// session and return its rows. A statement that writes is refused.
     ///

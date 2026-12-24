@@ -6660,7 +6660,7 @@ YIELD status
 
 ### Declared Plugins (`uni.plugin.declare*`)
 
-Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The definitions are persisted (`_DeclaredPlugin` node + JSON sidecar) and survive restart. Cycle detection, dependency-missing detection, and drop-with-dependents protection are enforced.
+Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The definitions are persisted (`_DeclaredPlugin` node + JSON sidecar) and survive restart. A declaration or drop belongs to its transaction: a rollback undoes it. Cycle detection, dependency-missing detection, and drop-with-dependents protection are enforced.
 
 ```cypher
 // A scalar function whose body is Cypher:
@@ -11448,7 +11448,9 @@ CALL uni.plugin.dropDeclared('myco.discount')
 ```
 
 - **Integrity.** `uni-plugin-custom` performs dependency-missing detection, cycle detection (`CustomError::DependencyCycle` raised on insert), and drop-with-dependents protection (cascade/leaves-first removal).
-- **Persistence.** Declarations are durable: a dual-write via `LazyCypherSink` (`crates/uni-plugin-host/src/persistence.rs`) materializes a `_DeclaredPlugin` system-label node (`MERGE (p:_DeclaredPlugin {qname:…})`) *and* a JSON sidecar, so declared extensions survive restart and re-register at startup. (Note: `crates/uni/src/persistence.rs` is a thin re-export of the host crate's module.)
+- **Persistence.** Declarations are durable: the JSON sidecar (`SystemLabelPersistence`, `crates/uni-plugin-host/src/persistence.rs`) is what startup reads; a `_DeclaredPlugin` node shows the declaration to `MATCH`.
+- **A declaration is an effect of its transaction** (`uni_plugin::host::effects`). `PluginContext::effects` carries the transaction's `TransactionEffects`; `uni.plugin.declare*` registers the plugin and adds a `Change` (`uni-plugin-custom/src/declarations.rs`). `commit_inner` writes the graph records into the transaction itself, writes the sidecar (`prepare`) just before the commit point, and settles with `commit()`; an abort or a drop calls `rollback()`, which restores the previous declaration in the registry, the store and the sidecar. A name with an uncommitted change is refused to any other transaction (0xB0B). Other sessions can call the plugin before the commit. A crash between the sidecar write and the commit point leaves the declaration without the rest of its transaction.
+- **The record is an internal write.** `Transaction::write_system_record` runs fixed statement text with the key and properties bound, for no principal and past the policies and hooks, so nothing a caller declares is read as Cypher. A declaration on a fork publishes its record on primary after the commit, in a transaction of its own and best effort, as the scheduler's `_BackgroundJob` records are. (Note: `crates/uni/src/persistence.rs` is a thin re-export of the host crate's module.)
 
 ## Background Jobs & Scheduler
 
