@@ -307,3 +307,6 @@ pub mod unread_columns;
 
 // Only the engine makes nodes and relationships; a name is what it was bound to.
 pub mod only_the_engine_makes_elements;
+
+// A name that holds a separator is not taken for another name.
+pub mod names_with_separators;

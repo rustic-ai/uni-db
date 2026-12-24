@@ -348,6 +348,7 @@ impl LanceDirectory {
     /// lancedb-written data and with `lance_branch`, not a free choice.
     #[must_use]
     pub fn dataset_uri(&self, table: &str) -> String {
+        let table = crate::location::uri_path(&self.base_uri, table);
         if self.base_uri.ends_with('/') {
             format!("{}{table}.{LANCE_EXTENSION}", self.base_uri)
         } else {
@@ -394,6 +395,27 @@ impl LanceDirectory {
         Ok(names)
     }
 
+    /// The path of `table`'s dataset within the store.
+    ///
+    /// The name is taken as it is. `Path::join` percent-encodes what it takes
+    /// for unsafe, every letter beyond ASCII included, while Lance writes the
+    /// dataset under the name as given: a label `Café` was looked for as
+    /// `Caf%C3%A9` and read as empty after the store was opened again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is no single path segment.
+    fn table_path(&self, table: &str) -> Result<ObjectPath> {
+        let segment = object_store::path::PathPart::parse(table)
+            .with_context(|| format!("table name '{table}' is no path segment"))?;
+        ObjectPath::parse(format!(
+            "{}/{}.{LANCE_EXTENSION}",
+            self.base_path,
+            segment.as_ref()
+        ))
+        .with_context(|| format!("path of table '{table}'"))
+    }
+
     /// Whether `table` has a committed version.
     ///
     /// A Lance dataset exists once its first manifest is committed under
@@ -405,11 +427,7 @@ impl LanceDirectory {
     /// the store refuse to open at all: the issue #72 guard saw WAL segments, a
     /// table and no snapshot manifest.
     pub(crate) async fn is_committed(&self, table: &str) -> Result<bool> {
-        let versions = self
-            .base_path
-            .clone()
-            .join(format!("{table}.{LANCE_EXTENSION}"))
-            .join("_versions");
+        let versions = self.table_path(table)?.join("_versions");
         match self.store.read_dir(versions).await {
             Ok(entries) => Ok(entries.iter().any(|e| e.ends_with(".manifest"))),
             Err(e) if is_not_found(&e) => Ok(false),
@@ -502,10 +520,7 @@ impl LanceDirectory {
     ///
     /// Returns an error if the table is absent or the delete fails.
     pub async fn remove_table(&self, table: &str) -> Result<()> {
-        let path = self
-            .base_path
-            .clone()
-            .join(format!("{table}.{LANCE_EXTENSION}"));
+        let path = self.table_path(table)?;
         self.store
             .remove_dir_all(path)
             .await

@@ -583,7 +583,7 @@ impl IndexManager {
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
         // update of the same postings dataset (issue #95).
-        let postings_path = format!("{}/indexes/{}/{}_inverted", self.base_uri, label, property);
+        let postings_path = InvertedIndex::postings_path(&self.base_uri, label, property);
         let _postings_guard = self.postings_write_guard(&postings_path).await;
 
         let mut index =
@@ -2423,10 +2423,8 @@ impl IndexManager {
 
         // Serialize this load-modify-overwrite against a concurrent DDL backfill of the
         // same postings dataset (issue #95).
-        let postings_path = format!(
-            "{}/indexes/{}/{}_inverted",
-            self.base_uri, config.label, config.property
-        );
+        let postings_path =
+            InvertedIndex::postings_path(&self.base_uri, &config.label, &config.property);
         let _postings_guard = self.postings_write_guard(&postings_path).await;
 
         let mut index =
@@ -2455,7 +2453,7 @@ impl IndexManager {
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
         // update of the same postings dataset (issue #95).
-        let postings_path = format!("{}/indexes/{}/{}_sparse", self.base_uri, label, property);
+        let postings_path = SparseVectorIndex::postings_path(&self.base_uri, label, property);
         let _postings_guard = self.postings_write_guard(&postings_path).await;
 
         let mut index =
@@ -2512,10 +2510,8 @@ impl IndexManager {
         );
         // Serialize this load-modify-overwrite against a concurrent DDL backfill of the
         // same postings dataset (issue #95).
-        let postings_path = format!(
-            "{}/indexes/{}/{}_sparse",
-            self.base_uri, config.label, config.property
-        );
+        let postings_path =
+            SparseVectorIndex::postings_path(&self.base_uri, &config.label, &config.property);
         let _postings_guard = self.postings_write_guard(&postings_path).await;
 
         let mut index =

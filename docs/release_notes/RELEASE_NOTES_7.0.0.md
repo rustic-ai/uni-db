@@ -360,6 +360,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - Compacting the in-memory edge overlay no longer hides stored edges of a relationship type the session had not traversed. This needed `frozen_segments_compact_threshold = 0`. Overlay compaction, which never ran at its default setting, now runs.
 - A failed commit or DDL statement has no effect. A commit whose log write failed could become durable with the next one, and half of a failed DDL could be saved later (#366).
 - A crash during the first flush no longer leaves the store unopenable.
+- A declared label or relationship type whose name holds a letter beyond ASCII, `|`, `%` or other punctuation no longer reads as empty after the store is opened again. The rows were stored and are read again.
+- In a store given as a URL (`s3://`, `gs://`, `az://`, `file://`), names that differ after a `#` or `?` have tables of their own. The second one failed at its first flush, after its rows were committed.
 - CRDT merges no longer drop concurrent register values, and two writes to a CRDT before a flush merge instead of overwriting.
 - Committed rows that lack a required value no longer block every flush after recovery. They are kept, and later writes are held to the declaration.
 - A `NOT NULL` declared on primary after a fork was created no longer blocks the fork's flushes. The fork's writes are not held to it; promoting a row without the value is refused.

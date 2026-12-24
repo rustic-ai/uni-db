@@ -1,0 +1,154 @@
+// Rust guideline compliant
+//! Two names never stand for one thing.
+//!
+//! Names travel through the engine as parts of longer texts: a table, an
+//! index, a column, a location, a key. A name that holds what separates the
+//! parts must not be taken for another, or for two.
+
+use uni_db::api::schema::{IndexType, ScalarType};
+use uni_db::{DataType, Uni};
+
+/// The rows of `statement`, each as text, sorted.
+async fn rows(session: &uni_db::Session, statement: &str) -> anyhow::Result<Vec<String>> {
+    let result = session.query(statement).await?;
+    let mut rows: Vec<String> = result
+        .rows()
+        .iter()
+        .map(|row| format!("{:?}", row.values()))
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+async fn count(session: &uni_db::Session, statement: &str) -> anyhow::Result<i64> {
+    let result = session.query(statement).await?;
+    Ok(result.rows()[0].get::<i64>("c")?)
+}
+
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// A table was looked for under the percent-encoded name and stored under the
+/// name as given: after a reopen the label read as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for url in [false, true] {
+        for name in [
+            "Caf\u{e9}",
+            "a|b",
+            "a:b",
+            "a`b",
+            "a%2Fb",
+            "a%b",
+            "a#b",
+            "a?b",
+            "A.B",
+            "a*b",
+            "a~b",
+            "a..b",
+            "a,b",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("db");
+            let uri = if url {
+                format!("file://{}", path.display())
+            } else {
+                path.display().to_string()
+            };
+            let label = quoted(name);
+            let edge = quoted(&format!("{name}T"));
+            let nodes = format!("MATCH (n:{label}) RETURN count(n) AS c");
+            let steps = format!("MATCH (:{label})-[r:{edge}]->(:{label}) RETURN count(r) AS c");
+
+            let db = Uni::open(&uri).build().await?;
+            db.schema()
+                .label(name)
+                .property_nullable("id", DataType::Int64)
+                .apply()
+                .await?;
+            db.session()
+                .run(&format!(
+                    "CREATE (:{label} {{id: 1}})-[:{edge}]->(:{label} {{id: 2}})"
+                ))
+                .await?;
+            db.flush().await?;
+            db.shutdown().await?;
+
+            let db = Uni::open(&uri).build().await?;
+            let session = db.session();
+            for (statement, expected) in [(&nodes, 2), (&steps, 1)] {
+                let got = count(&session, statement).await;
+                if !matches!(got, Ok(n) if n == expected) {
+                    wrong.push(format!("url={url} {statement}: {got:?}"));
+                }
+            }
+            // The table format reads what follows a `?` as no part of the path
+            // of a branch, also where it is escaped.
+            if url && name.contains('?') {
+                db.shutdown().await?;
+                continue;
+            }
+            let written: anyhow::Result<i64> = async {
+                let fork = session.fork("f").await?;
+                db.tag_fork("f", "t").await?;
+                assert_eq!(db.list_fork_tags("f").await?, ["t"]);
+                db.untag_fork("f", "t").await?;
+                fork.run(&format!("CREATE (:{label} {{id: 3}})")).await?;
+                fork.flush().await?;
+                count(&fork, &nodes).await
+            }
+            .await;
+            if !matches!(written, Ok(3)) {
+                wrong.push(format!("url={url} {name} in a fork: {written:?}"));
+            }
+            let got = count(&session, &nodes).await;
+            if !matches!(got, Ok(2)) {
+                wrong.push(format!("url={url} {name} beside the fork: {got:?}"));
+            }
+            if let Err(error) = db.drop_fork("f").await {
+                wrong.push(format!("url={url} {name}: {error}"));
+            }
+            db.shutdown().await?;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// In a URL, `#` and `?` end the path, so both labels were stored in one table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_at_a_url_have_tables_of_their_own() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = format!("file://{}", dir.path().join("db").display());
+    let names = ["a#b", "a#c", "a?b", "a?c", "a", "a%23b"];
+    let db = Uni::open(&uri).build().await?;
+    let mut schema = db.schema();
+    for name in names {
+        schema = schema
+            .label(name)
+            .property_nullable("name", DataType::String)
+            .index("name", IndexType::Scalar(ScalarType::BTree))
+            .done();
+    }
+    schema.apply().await?;
+    for name in names {
+        db.session()
+            .run(&format!("CREATE (:{} {{name: '{name}'}})", quoted(name)))
+            .await?;
+    }
+    db.flush().await?;
+    db.shutdown().await?;
+    let db = Uni::open(&uri).build().await?;
+    let mut wrong = Vec::new();
+    for name in names {
+        let statement = format!("MATCH (n:{}) RETURN n.name", quoted(name));
+        let got = rows(&db.session(), &statement).await?;
+        if got != [format!("[String({name:?})]")] {
+            wrong.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

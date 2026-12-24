@@ -76,6 +76,15 @@ impl std::fmt::Debug for InvertedIndex {
 }
 
 impl InvertedIndex {
+    /// The location of the postings of the index on `label`'s `property`.
+    pub(crate) fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
+        let rel = format!("{label}/{property}");
+        format!(
+            "{base_uri}/indexes/{}_inverted",
+            crate::location::uri_path(base_uri, &rel)
+        )
+    }
+
     /// Whether the postings dataset exists: a build (even over no rows)
     /// writes it, so a recorded index without one was never built.
     #[must_use]
@@ -100,10 +109,7 @@ impl InvertedIndex {
         read_cut: Option<Arc<crate::storage::read_cut::ReadCut>>,
         at_cut: bool,
     ) -> Result<Self> {
-        let path = format!(
-            "{}/indexes/{}/{}_inverted",
-            base_uri, config.label, config.property
-        );
+        let path = Self::postings_path(base_uri, &config.label, &config.property);
 
         // #233 Tier 1: `.ok()` mapped every open failure — permissions, a
         // corrupt manifest, IO — to "index not initialized", which a full-text
@@ -294,10 +300,7 @@ impl InvertedIndex {
             ),
         ])?;
 
-        let path = format!(
-            "{}/indexes/{}/{}_inverted",
-            self.base_uri, self.label, self.property
-        );
+        let path = Self::postings_path(&self.base_uri, &self.label, &self.property);
         let write_params = lance::dataset::WriteParams {
             mode: lance::dataset::WriteMode::Overwrite,
             ..Default::default()

@@ -520,7 +520,8 @@ mod index_datasets {
     }
 
     fn uri(storage: &StorageManager, rel: &str) -> String {
-        format!("{}/{rel}", storage.base_path().trim_end_matches('/'))
+        let base = storage.base_path().trim_end_matches('/');
+        format!("{base}/{}", crate::location::uri_path(base, rel))
     }
 
     /// Record and pin the current version of every index dataset.

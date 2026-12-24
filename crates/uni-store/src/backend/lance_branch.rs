@@ -1178,6 +1178,7 @@ impl LanceBranching {
     /// Resolve a logical table name to its dataset URI, matching the layout
     /// `lancedb` uses when it stores tables.
     fn dataset_uri(&self, table: &str) -> String {
+        let table = crate::location::uri_path(&self.base_uri, table);
         if self.base_uri.ends_with('/') {
             format!("{}{table}.lance", self.base_uri)
         } else {

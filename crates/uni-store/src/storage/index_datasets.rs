@@ -44,8 +44,8 @@ impl DatasetCut {
         let key = uri
             .strip_prefix(base_uri.trim_end_matches('/'))
             .unwrap_or(uri)
-            .trim_matches('/')
-            .to_string();
+            .trim_matches('/');
+        let key = crate::location::path_in_uri(base_uri, key).into_owned();
         Self { cut, key, at_cut }
     }
 
@@ -165,7 +165,8 @@ async fn list(storage: &StorageManager) -> Result<Vec<String>> {
 
 #[cfg(feature = "lance-backend")]
 fn uri(storage: &StorageManager, key: &str) -> String {
-    format!("{}/{key}", storage.base_path().trim_end_matches('/'))
+    let base = storage.base_path().trim_end_matches('/');
+    format!("{base}/{}", crate::location::uri_path(base, key))
 }
 
 /// The newest version of every index dataset.

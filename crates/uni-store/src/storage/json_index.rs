@@ -23,6 +23,7 @@ impl JsonPathIndex {
     pub fn new(base_uri: &str, label: &str, path: &str) -> Self {
         // Path might contain special chars like $.title -> idx_label_title
         let safe_path = path.replace(|c: char| !c.is_alphanumeric(), "_");
+        let label = crate::location::uri_path(base_uri, label);
         let uri = format!("{}/indexes/idx_{}_{}", base_uri, label, safe_path);
         Self {
             uri,

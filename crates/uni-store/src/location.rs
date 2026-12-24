@@ -302,6 +302,35 @@ pub fn join_uri(base: &str, rel: &str) -> String {
     }
 }
 
+/// `rel`, a path of names, as it is written in a location under `base`.
+///
+/// A local path takes it as it is. In a URL, `%` starts an escape and `?` and
+/// `#` end the path: the tables of the labels `a#b` and `a#c` had one
+/// location, `vertices_a`, and shared their rows.
+#[must_use]
+pub fn uri_path<'a>(base: &str, rel: &'a str) -> std::borrow::Cow<'a, str> {
+    if !base.contains("://") || !rel.contains(['%', '?', '#']) {
+        return rel.into();
+    }
+    rel.replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+        .into()
+}
+
+/// The path of names that [`uri_path`] wrote as `written` under `base`.
+#[must_use]
+pub fn path_in_uri<'a>(base: &str, written: &'a str) -> std::borrow::Cow<'a, str> {
+    if !base.contains("://") || !written.contains('%') {
+        return written.into();
+    }
+    written
+        .replace("%23", "#")
+        .replace("%3F", "?")
+        .replace("%25", "%")
+        .into()
+}
+
 const SUPPORTED: &str = "s3://, s3a://, gs://, gcs://, az://, abfss://, file://, or a local path";
 
 /// Canonical `object_store` key for `key` under `scheme`, or `None` when the
@@ -2152,6 +2181,32 @@ mod tests {
         assert_eq!(join_uri("s3://b/p/", "/indexes/x/"), "s3://b/p/indexes/x");
         assert_eq!(join_uri("/tmp/db", ""), "/tmp/db");
         assert_eq!(join_uri("s3://b", "t.lance"), "s3://b/t.lance");
+    }
+
+    #[test]
+    fn a_name_keeps_its_characters_in_a_url() {
+        let names = [
+            "a#b",
+            "a#c",
+            "a?b",
+            "a%23b",
+            "a%2523b",
+            "a%b",
+            "Caf\u{e9}",
+            "a|b",
+            "a:b",
+        ];
+        for base in ["s3://b/p", "file:///tmp/p"] {
+            for name in names {
+                let written = uri_path(base, name);
+                assert_eq!(path_in_uri(base, &written), name);
+                let url = url::Url::parse(&format!("{base}/{written}.lance")).unwrap();
+                let read = object_store::path::Path::from_url_path(url.path()).unwrap();
+                assert_eq!(read.filename(), Some(format!("{name}.lance").as_str()));
+            }
+        }
+        assert_eq!(uri_path("/tmp/p", "a#b%"), "a#b%");
+        assert_eq!(path_in_uri("/tmp/p", "a%23"), "a%23");
     }
 
     // ---- layout probing --------------------------------------------------

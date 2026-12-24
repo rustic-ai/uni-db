@@ -224,8 +224,12 @@ impl SparseVectorIndex {
     }
 
     /// The on-disk dataset path for this index's postings.
-    fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
-        format!("{base_uri}/indexes/{label}/{property}_sparse")
+    pub(crate) fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
+        let rel = format!("{label}/{property}");
+        format!(
+            "{base_uri}/indexes/{}_sparse",
+            crate::location::uri_path(base_uri, &rel)
+        )
     }
 
     /// Open or initialize a sparse index at `base_uri` for the given config.
