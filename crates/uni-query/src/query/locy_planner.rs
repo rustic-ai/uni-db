@@ -1049,11 +1049,6 @@ fn reused_stratum_stub(stratum: &Stratum) -> LocyStratum {
 pub struct LocyPlanBuilder<'a> {
     planner: &'a QueryPlanner,
     derived_scan_handles: RefCell<Vec<DerivedScanHandle>>,
-    /// Plugin registry used to resolve Locy aggregates for the recursive-stratum
-    /// monotonicity check. Defaults to the process-wide built-in registry; hosts
-    /// with user-registered aggregates should override via
-    /// [`Self::with_plugin_registry`].
-    plugin_registry: std::sync::Arc<uni_plugin::PluginRegistry>,
     /// Positions of strata whose facts the run copies from an earlier
     /// evaluation (incremental `ASSUME` / `ABDUCE`). They are never
     /// evaluated, so their clause bodies are not planned; see
@@ -2028,7 +2023,6 @@ impl<'a> LocyPlanBuilder<'a> {
         Self {
             planner,
             derived_scan_handles: RefCell::new(Vec::new()),
-            plugin_registry: crate::query::df_graph::locy_fold::default_locy_plugin_registry(),
             reused_strata: std::collections::BTreeSet::new(),
             provenance: false,
         }
@@ -2061,16 +2055,6 @@ impl<'a> LocyPlanBuilder<'a> {
     #[must_use]
     pub fn with_reused_strata(mut self, positions: std::collections::BTreeSet<usize>) -> Self {
         self.reused_strata = positions;
-        self
-    }
-
-    /// Replace the plugin registry used for aggregate monotonicity resolution.
-    #[must_use]
-    pub fn with_plugin_registry(
-        mut self,
-        registry: std::sync::Arc<uni_plugin::PluginRegistry>,
-    ) -> Self {
-        self.plugin_registry = registry;
         self
     }
 
@@ -2601,7 +2585,7 @@ impl<'a> LocyPlanBuilder<'a> {
         let classifier_provenance_store = classifiers.provenance_store.as_ref().map(Arc::clone);
 
         // Reject non-monotone FOLD aggregates in recursive strata using the
-        // plugin registry's Semilattice metadata. Defense in depth: the
+        // Semilattice metadata of the statement's plugin registry. Defense in depth: the
         // uni-locy typecheck pass usually rejects this upstream, but
         // direct LocyPlanBuilder consumers (in-process tests, future API
         // surfaces) might bypass that pass.
@@ -2617,7 +2601,7 @@ impl<'a> LocyPlanBuilder<'a> {
                     }
                 };
                 match crate::query::df_graph::locy_fold::locy_monotonicity_verdict(
-                    &self.plugin_registry,
+                    &self.planner.env().plugin_registry,
                     &fname,
                 ) {
                     Some(true) => {}

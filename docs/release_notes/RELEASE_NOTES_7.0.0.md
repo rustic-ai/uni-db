@@ -264,6 +264,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 ### Rust API
 
 - **Capability lists are `AllowList`, not `Vec<SmolStr>`.** Build them with `AllowList::only([..])?`, `AllowList::everything()` or `AllowList::nothing()`. `HostQuery { scopes: Vec::new() }` becomes `everything()`, and an empty `allow` becomes `nothing()`.
+- **`LocyPlanBuilder::with_plugin_registry` is removed.** The builder uses the registry of the planner it is given.
+- **`StorageBackend::delete_rows` refuses a filter that matches every row**, as the fork path does. Use `replace_table_atomic` with no batches to clear a table.
 - **`HttpEgress` methods take a `&PermittedUrl`**, which only `CapabilitySet::permit_url` builds. Request `as_url()` and do not follow redirects. `HttpPolicyError::NotAllowed` carries a `UrlRefusal`.
 - **`PluginTrustConfig::pinned_artifacts` is an `Option`.** `None` does not pin; an empty set refuses every artifact, where it used to allow every one.
 - **`filesystem_read_allows` and `filesystem_write_allows` take a path**, which must be resolved.
@@ -501,6 +503,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A shared Locy classifier cache no longer serves values of a previously registered calibrator, and EXPLAIN reports the raw probability of a cached output.
 - `allPairsShortestPath` returns distances instead of NULL, and `harmonicCentrality` returns `0.0`, not `-0.0`.
 - `EXPLAIN RULE` reports a failed entity lookup instead of explaining without the entities, and no longer attributes a fact to a clause whose yielded value it could not compute when another clause's value matches.
+- A monotone aggregate that a plugin registers works in a recursive rule. The program compiled and then failed with "non-monotonic aggregate" while it was planned.
 
 ### Other fixes
 

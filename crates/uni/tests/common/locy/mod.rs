@@ -155,3 +155,5 @@ pub mod locy_issue_315_dependency_diagnostics;
 // #307: a failed deferred derivation of left-out rules caches nothing and
 // is retried (failpoints).
 pub mod locy_lazy_derived_resilience;
+// A plugin aggregate in recursion.
+pub mod locy_recursion_limits;
