@@ -353,7 +353,7 @@ impl SchedulerHost {
         match persistence.load_all() {
             Ok(records) => {
                 for record in records {
-                    scheduler.add_scheduled_job(record.id.clone(), record.schedule);
+                    scheduler.restore_job(record);
                 }
                 // Anything previously stuck in `Running` is now
                 // `Pending` and will fire on next tick.

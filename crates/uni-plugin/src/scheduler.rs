@@ -137,13 +137,39 @@ impl Scheduler {
     /// first [`Self::tick`] / [`Self::tick_at`] whose `now` is at or
     /// past `next_fire_at` (no-op while paused).
     pub fn add_scheduled_job(&self, id: QName, schedule: Schedule) {
-        let now = SystemTime::now();
-        let record = SchedulerJobRecord::pending_with_schedule(id.clone(), schedule, now);
+        self.upsert(SchedulerJobRecord::pending_with_schedule(
+            id,
+            schedule,
+            SystemTime::now(),
+        ));
+    }
+
+    /// Register a job loaded from a [`SchedulerPersistence`] backend.
+    ///
+    /// Its schedule is evaluated from now on, as by
+    /// [`Self::add_scheduled_job`], unless nothing is left of it: a `Once` or
+    /// `Manual` job whose run succeeded ([`SchedulerJobStatus::Idle`]) stays
+    /// listed and does not fire again. One that failed, or that a crash or a
+    /// shutdown interrupted, is still owed its run.
+    pub fn restore_job(&self, record: SchedulerJobRecord) {
+        let done = record.status == SchedulerJobStatus::Idle
+            && matches!(record.schedule, Schedule::Once(_) | Schedule::Manual);
+        if done {
+            self.upsert(SchedulerJobRecord {
+                next_fire_at: None,
+                ..record
+            });
+        } else {
+            self.add_scheduled_job(record.id, record.schedule);
+        }
+    }
+
+    fn upsert(&self, record: SchedulerJobRecord) {
         let mut records = self.records.lock();
         // Upsert by id: re-registering the same job REPLACES its record rather
         // than pushing a duplicate. Two records for one id would double-fire, and
         // a single `cancel` would leave the stale copy behind.
-        if let Some(existing) = records.iter_mut().find(|r| r.id == id) {
+        if let Some(existing) = records.iter_mut().find(|r| r.id == record.id) {
             *existing = record;
         } else {
             records.push(record);

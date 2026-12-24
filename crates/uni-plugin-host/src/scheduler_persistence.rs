@@ -60,6 +60,20 @@ fn default_schedule() -> Schedule {
     Schedule::Manual
 }
 
+/// The status a row names; `Pending` for one this version does not know, so
+/// that its job runs rather than being lost.
+fn status_from_str(status: &str) -> SchedulerJobStatus {
+    [
+        SchedulerJobStatus::Running,
+        SchedulerJobStatus::Idle,
+        SchedulerJobStatus::FailedRetrying,
+        SchedulerJobStatus::Cancelled,
+    ]
+    .into_iter()
+    .find(|known| format!("{known:?}") == status)
+    .unwrap_or(SchedulerJobStatus::Pending)
+}
+
 /// Durable [`SchedulerPersistence`] backed by a JSON sidecar.
 ///
 /// The Cypher mirror is best-effort; failures are logged at debug.
@@ -158,6 +172,8 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
         self.mutate_rows(
             |rows| match rows.iter_mut().find(|r| r.qname == qname_str) {
                 Some(existing) => {
+                    // Scheduled anew: an earlier run does not count for it.
+                    existing.status = format!("{:?}", SchedulerJobStatus::Pending);
                     existing.schedule = schedule.clone();
                     existing.next_fire_at = next_fire_at;
                 }
@@ -218,11 +234,8 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
                 let qname = QName::new(ns, local);
                 Some(SchedulerJobRecord {
                     id: qname,
-                    // Restored jobs always re-enter as `Pending`: on restart the
-                    // scheduler re-evaluates each schedule from scratch, so the
-                    // persisted run-state (`Running`/`Idle`/...) is intentionally
-                    // not resurrected — it would be stale across the restart.
-                    status: SchedulerJobStatus::Pending,
+                    // `Scheduler::restore_job` decides what is left to run.
+                    status: status_from_str(&r.status),
                     next_fire_at: r.next_fire_at,
                     last_started_at: None,
                     last_finished_at: None,
@@ -392,6 +405,23 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(matches!(loaded[0].schedule, Schedule::Manual));
         assert!(loaded[0].next_fire_at.is_none());
+    }
+
+    #[test]
+    fn a_finished_run_is_loaded_and_a_new_schedule_clears_it() {
+        let tmp = TempDir::new().unwrap();
+        let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
+        let id = QName::new("myorg", "once");
+        let now = std::time::SystemTime::now();
+        let status = || p.load_all().expect("load_all")[0].status;
+        p.record_scheduled(&id, &Schedule::Once(now)).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Pending);
+        p.record_started(&id, now).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Running);
+        p.record_finished(&id, now, true).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Idle);
+        p.record_scheduled(&id, &Schedule::Once(now)).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Pending);
     }
 
     #[test]

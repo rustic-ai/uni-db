@@ -1,3 +1,4 @@
+pub mod once_job_across_restarts;
 pub mod optimizer_rule_dispatch;
 pub mod periodic_iterate;
 pub mod plugin_custom_declare;

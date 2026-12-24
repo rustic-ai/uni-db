@@ -535,6 +535,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A predicate of any shape over the rows entering a `CALL proc()` filters them before the call.
 - Zero-argument plugin procedures, functions and aggregates can be called.
 - `uni.periodic.list` and `elementId()` over a computed expression work, and `uni.system.statistics_refresh` refreshes statistics.
+- A background job scheduled with `Schedule::Once` or `Schedule::Manual` runs once. After it succeeded, it ran again each time the database was opened. One that failed or was interrupted still runs at the next open.
 - Rules inside an `ASSUME` body can invoke the program's models. `USE module` resolves registered modules.
 - Window functions work in `WITH`; `pow` accepts integers; the bitwise shift functions can be called.
 - DDL `DEFAULT` values apply to new rows on every write path.
