@@ -210,6 +210,11 @@ struct Accepted {
 impl Pass<'_> {
     fn rewrite(&mut self, plan: LogicalPlan) -> LogicalPlan {
         let plan = plan.map_children(|child| self.rewrite(child));
+        // Each subquery asks for all the variables below it. A statement out
+        // of time keeps its plan, and planning refuses it at its next node.
+        if uni_common::statement_limits::check().is_err() {
+            return plan;
+        }
         match plan {
             LogicalPlan::Filter {
                 input,

@@ -10025,6 +10025,11 @@ pub(crate) fn variable_kinds_anywhere(plan: &LogicalPlan) -> HashMap<String, Var
     collect_variable_kinds(plan, &mut kinds);
     let mut pending = vec![plan];
     while let Some(plan) = pending.pop() {
+        // Each projection is walked to its end. A statement out of time gets
+        // the names found so far, and planning refuses it at its first node.
+        if uni_common::statement_limits::check().is_err() {
+            break;
+        }
         match plan {
             LogicalPlan::Project { input, .. } => {
                 let mut below = HashMap::new();
