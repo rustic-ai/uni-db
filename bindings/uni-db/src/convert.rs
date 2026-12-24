@@ -356,8 +356,64 @@ fn truncated_variant_debug(value: &Value) -> String {
     format!("{}… ({} bytes total)", &rendered[..cut], rendered.len())
 }
 
+/// A list or dict being converted, and those it is inside.
+///
+/// Python nests without a limit and a container can hold itself, while the
+/// conversion recurses on the native stack, which cannot be recovered once it
+/// overflows.
+struct Container<'a, 'py> {
+    object: &'a Bound<'py, PyAny>,
+    outer: Option<&'a Container<'a, 'py>>,
+    depth: usize,
+}
+
+impl<'a, 'py> Container<'a, 'py> {
+    /// Enters `object`, an element of `outer`.
+    ///
+    /// # Errors
+    ///
+    /// A `UniInvalidArgumentError` for a container that holds itself, or one
+    /// nested deeper than a value may be.
+    fn enter(
+        object: &'a Bound<'py, PyAny>,
+        outer: Option<&'a Container<'a, 'py>>,
+    ) -> PyResult<Self> {
+        let refused =
+            |message: String| Err(crate::exceptions::UniInvalidArgumentError::new_err(message));
+        let depth = outer.map_or(1, |o| o.depth + 1);
+        if std::iter::successors(outer, |o| o.outer).any(|o| o.object.is(object)) {
+            return refused(format!(
+                "a {} that contains itself is not a value",
+                object.get_type().name()?
+            ));
+        }
+        if depth > uni_common::MAX_VALUE_DEPTH {
+            return refused(uni_common::value_too_deep().to_string());
+        }
+        Ok(Self {
+            object,
+            outer,
+            depth,
+        })
+    }
+}
+
 /// Convert a Python object to a serde_json::Value.
+///
+/// # Errors
+///
+/// A `TypeError` for a type with no counterpart, and a
+/// `UniInvalidArgumentError` for one that nests deeper than a value may, or holds itself.
 pub fn py_object_to_json(py: Python, obj: &Py<PyAny>) -> PyResult<serde_json::Value> {
+    py_object_to_json_inside(py, obj, None)
+}
+
+/// [`py_object_to_json`] for an element of `outer`.
+fn py_object_to_json_inside(
+    py: Python,
+    obj: &Py<PyAny>,
+    outer: Option<&Container<'_, '_>>,
+) -> PyResult<serde_json::Value> {
     if obj.is_none(py) {
         return Ok(serde_json::Value::Null);
     }
@@ -376,18 +432,20 @@ pub fn py_object_to_json(py: Python, obj: &Py<PyAny>) -> PyResult<serde_json::Va
 
     let bound = obj.bind(py);
     if let Ok(l) = bound.cast::<PyList>() {
+        let this = Container::enter(bound, outer)?;
         let mut vec = Vec::new();
         for item in l {
-            vec.push(py_object_to_json(py, &item.into())?);
+            vec.push(py_object_to_json_inside(py, &item.into(), Some(&this))?);
         }
         return Ok(serde_json::Value::Array(vec));
     }
 
     if let Ok(d) = bound.cast::<PyDict>() {
+        let this = Container::enter(bound, outer)?;
         let mut map = serde_json::Map::new();
         for (k, v) in d {
             let key = k.extract::<String>()?;
-            let val = py_object_to_json(py, &v.into())?;
+            let val = py_object_to_json_inside(py, &v.into(), Some(&this))?;
             map.insert(key, val);
         }
         return Ok(serde_json::Value::Object(map));
@@ -440,8 +498,18 @@ pub fn json_value_to_py(py: Python, val: &serde_json::Value) -> PyResult<Py<PyAn
 /// A `TypeError` for a type with no counterpart; an `OverflowError` for an
 /// integer beyond 64 bits or a datetime outside the nanosecond range; a
 /// `ValueError` for a number or a UTC offset the engine cannot hold exactly.
-/// A value is refused, never rounded or wrapped.
+/// A value is refused, never rounded or wrapped. A `UniInvalidArgumentError`
+/// for one that nests deeper than a value may, or holds itself.
 pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
+    py_object_to_value_inside(py, obj, None)
+}
+
+/// [`py_object_to_value`] for an element of `outer`.
+fn py_object_to_value_inside(
+    py: Python,
+    obj: &Py<PyAny>,
+    outer: Option<&Container<'_, '_>>,
+) -> PyResult<Value> {
     if obj.is_none(py) {
         return Ok(Value::Null);
     }
@@ -559,18 +627,20 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
     }
 
     if let Ok(l) = bound.cast::<PyList>() {
+        let this = Container::enter(bound, outer)?;
         let mut vec = Vec::new();
         for item in l {
-            vec.push(py_object_to_value(py, &item.into())?);
+            vec.push(py_object_to_value_inside(py, &item.into(), Some(&this))?);
         }
         return Ok(Value::List(vec));
     }
 
     if let Ok(d) = bound.cast::<PyDict>() {
+        let this = Container::enter(bound, outer)?;
         let mut map = HashMap::new();
         for (k, v) in d {
             let key = k.extract::<String>()?;
-            let val = py_object_to_value(py, &v.into())?;
+            let val = py_object_to_value_inside(py, &v.into(), Some(&this))?;
             map.insert(key, val);
         }
         return Ok(Value::Map(map));
