@@ -6,8 +6,10 @@
 //! A statement runs under its [`StatementScope`], but only on the thread that
 //! polls it. `CoalescePartitionsExec` starts a task per input partition, and
 //! each runs, polls and drops its part of the plan on a runtime thread, with an
-//! ordinary stack and the default CRDT read mode. This operator goes under it
-//! and enters the statement's scope there.
+//! ordinary stack, the default CRDT read mode and no statement limits. This
+//! operator goes under it and enters the statement's scope there. `EXPLAIN`
+//! names it `DeepStackExec` where that includes a larger stack, which only a
+//! deep statement has, and `StatementScopeExec` elsewhere.
 
 // Rust guideline compliant
 
@@ -43,7 +45,8 @@ pub(crate) struct DeepStackExec {
 
 impl DeepStackExec {
     /// Wraps `input` if a task of its own would run it differently: the
-    /// statement needs extra stack, or a CRDT read mode that is not the default.
+    /// statement needs extra stack, a CRDT read mode that is not the default, or
+    /// has limits its evaluators must keep.
     ///
     /// The operators that need the plugin context carry it themselves.
     pub(crate) fn if_needed(
@@ -72,13 +75,17 @@ impl DeepStackExec {
 
 impl DisplayAs for DeepStackExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "DeepStackExec")
+        f.write_str(self.name())
     }
 }
 
 impl ExecutionPlan for DeepStackExec {
     fn name(&self) -> &str {
-        "DeepStackExec"
+        if self.scope.stack() > 0 {
+            "DeepStackExec"
+        } else {
+            "StatementScopeExec"
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {

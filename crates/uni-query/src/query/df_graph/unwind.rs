@@ -674,19 +674,24 @@ impl GraphUnwindStream {
                                         .to_string(),
                                 ));
                             }
-                            let mut result = Vec::new();
-                            let mut i = s;
-                            while (st > 0 && i <= e) || (st < 0 && i >= e) {
-                                result.push(Value::Int(i));
-                                // Checked step: stop at the i64 boundary instead of
-                                // panicking (debug) or wrapping into an infinite loop
-                                // (release). (review H5)
-                                match i.checked_add(st) {
-                                    Some(next) => i = next,
-                                    None => break,
-                                }
+                            let span = uni_query_functions::sized::RangeSpan::counted(s, e, st)
+                                .map_err(crate::typed_error::df_error)?;
+                            // Asked of this operator's own account before the
+                            // list exists. The first chunk leaves with this
+                            // poll, so it is the rest that `charge` will hold.
+                            let rest = span
+                                .len()
+                                .saturating_sub(self.chunk_size)
+                                .saturating_mul(std::mem::size_of::<Value>());
+                            if rest > isize::MAX as usize {
+                                // Refused with no limit set too, and too big
+                                // for a pool to add up.
+                                uni_common::statement_limits::reserve(rest)
+                                    .map_err(crate::typed_error::df_error)?;
                             }
-                            return Ok(Value::List(result));
+                            self.reservation.try_grow(rest)?;
+                            self.reservation.shrink(rest);
+                            return Ok(span.to_value());
                         }
                         Ok(Value::List(vec![]))
                     }

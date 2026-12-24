@@ -3745,12 +3745,14 @@ CREATE patterns, however many, are not deep.
 **Deep plans get stack space** (`uni_query::deep_stack`, #374). Every phase after the
 parser recurses once per plan node or operator, in this code, in DataFusion's
 operators and in drop glue: about 10 KB per step in a release build. So whatever
-plans, runs or drops a statement must do it under `on_statement_stack`
+plans, runs or drops a statement must do it under `run_statement`
 (`api/statement_stack.rs`), which reads the depth off the text and switches to a
 larger stack (`stacker`) when the thread has less left; an ordinary statement needs
 none. A deep plan is not put in the plan cache, whose eviction would drop it on some
 other statement's stack, and `DeepStackExec` goes under every
-`CoalescePartitionsExec`, which runs its inputs on other threads. The threads that
+`CoalescePartitionsExec`, which runs its inputs on other threads. It carries the
+statement's limits and CRDT read mode there too, and is named `StatementScopeExec` when
+the statement needs no larger stack. The threads that
 `EXISTS` and pattern comprehensions start for their bodies ask `deep_stack::needed`. A new entry point
 or a new operator that spawns must do the same.
 `cypher_read::deep_statements` runs the deepest accepted statement of each kind on
@@ -10098,6 +10100,28 @@ the shape of a **required failure**: an unaccounted allocation passes every
 ceiling, so no successful query can witness one. Each sets a ceiling below what
 the operator holds, requires a refusal naming it, and pairs that with a higher
 ceiling asserting the answer is unchanged.
+
+### Statement limits outside the operators
+
+The pool sees what operators reserve, and the deadline is checked where a
+stream yields. Three things a caller controls reach neither, so
+`uni_common::statement_limits` holds the running statement's deadline,
+cancellation and memory budget where any code can ask for them:
+
+- **Planning and other synchronous work.** `run_statement` / `run_program`
+  (`api/statement_stack.rs`) install the limits before parsing. Expression
+  planning, `reduce` and the graph algorithms (`uni_algo::algo::interrupt`,
+  which stops an infallible algorithm by unwinding to its caller) call
+  `check()`. The planner's own type lookup, `df_expr::type_of`, is linear;
+  `Expr::get_type` is quadratic in depth.
+- **Outputs an argument sizes.** `range`, `repeat`, `lpad`, `rpad`, `replace`,
+  algorithm steps and plugin columns call `reserve(bytes)` or
+  `reserve_elements(count, size)` *before* they allocate. A function whose
+  result is as large as an argument asks must do the same; the text functions
+  DataFusion supplies are overridden by name (`sized.rs`).
+- **Nesting.** A `Value` nests at most `MAX_VALUE_DEPTH` (200) levels.
+  Parameters are checked before hooks and planning, every encoding is checked
+  when it is decoded, and `refuse_handle` checks what is written.
 
 **The nested encoding.** Releases before 7.0.0 wrote each child of a list or map as an array of
 integers, which doubled its size at every level. A child that itself nests

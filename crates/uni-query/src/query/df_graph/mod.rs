@@ -325,6 +325,9 @@ pub struct GraphExecutionContext {
     /// executor-built plan.
     memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
 
+    /// See [`Self::statement_limits`].
+    limits: Option<Arc<uni_common::statement_limits::StatementLimits>>,
+
     /// Cooperative cancellation token, threaded from `QueryContext`.
     cancellation_token: Option<tokio_util::sync::CancellationToken>,
 
@@ -428,6 +431,7 @@ impl GraphExecutionContext {
             csr_leases: Arc::default(),
             counters: None,
             memory_pool: None,
+            limits: None,
             cancellation_token,
             writer: None,
             handle_scope: Arc::new(HandleScope::new()),
@@ -558,6 +562,56 @@ impl GraphExecutionContext {
     /// executor-built plan.
     pub fn memory_pool(&self) -> Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>> {
         self.memory_pool.as_ref()
+    }
+
+    /// Hold the expression evaluators to this context's deadline, token and
+    /// memory pool, set before. `config` holds the numbers a refusal reports.
+    ///
+    /// When the statement runs under limits already, the deadline has passed
+    /// only if it has for those too: a Locy program's evaluators outlast its
+    /// own check of the time, which reports what was derived so far.
+    #[must_use]
+    pub fn with_statement_limits(mut self, config: &uni_common::UniConfig) -> Self {
+        use uni_common::statement_limits::{Interrupt, StatementLimits};
+        let budget = self.budget();
+        let pool = self.memory_pool.clone();
+        let outer = uni_common::statement_limits::current();
+        self.limits = Some(Arc::new(
+            StatementLimits::new(config.max_query_memory, config.query_timeout)
+                .with_interrupt(move || {
+                    let cancelled = budget.token.as_ref().is_some_and(|t| t.is_cancelled());
+                    match budget.check() {
+                        Ok(()) => None,
+                        Err(_) if cancelled => Some(Interrupt::Cancelled),
+                        Err(_) => match &outer {
+                            Some(outer) => outer.interrupted(),
+                            None => Some(Interrupt::TimedOut),
+                        },
+                    }
+                })
+                .with_used(move || pool.as_ref().map_or(0, |p| p.reserved())),
+        ));
+        self
+    }
+
+    /// What this statement's expression evaluators ask before a large
+    /// allocation or in a long loop: see [`uni_common::statement_limits`].
+    ///
+    /// Without limits of its own, those the calling thread runs under.
+    pub(crate) fn statement_limits(
+        &self,
+    ) -> Option<Arc<uni_common::statement_limits::StatementLimits>> {
+        self.limits
+            .clone()
+            .or_else(uni_common::statement_limits::current)
+    }
+
+    /// Runs `f` with [`Self::statement_limits`] installed on this thread.
+    pub(crate) fn under_limits<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.limits {
+            Some(limits) => limits.enter(f),
+            None => f(),
+        }
     }
 
     /// The per-query counter set, if this context belongs to a counted query.

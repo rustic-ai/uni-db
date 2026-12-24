@@ -122,7 +122,7 @@ impl AppenderBuilder {
             writer: Some(writer),
             label,
             batch_size,
-            buffer: Vec::with_capacity(batch_size),
+            buffer: Vec::new(),
         })
     }
 }
@@ -242,7 +242,7 @@ impl StreamingAppender {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let rows = std::mem::replace(&mut self.buffer, Vec::with_capacity(self.batch_size));
+        let rows = std::mem::take(&mut self.buffer);
         // The rows leave the buffer here, and a failure does not say which of
         // them were good, so it ends the load. Marked for the duration: a
         // dropped future loses them too.

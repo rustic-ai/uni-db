@@ -15,6 +15,7 @@ pub mod locy;
 pub mod muvera;
 pub mod options;
 pub mod params;
+pub mod statement_limits;
 pub mod sync;
 pub mod value;
 pub mod vector_index_opts;

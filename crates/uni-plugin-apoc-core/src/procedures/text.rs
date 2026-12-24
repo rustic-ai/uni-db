@@ -327,6 +327,19 @@ impl ProcedurePlugin for TextProc {
                 let text = str_arg(0)?;
                 let search = str_arg(1)?;
                 let replacement = str_arg(2)?;
+                // The output is up to the product of two arguments. A text that
+                // is over the cap to begin with may keep its length.
+                let grown = text
+                    .matches(search.as_str())
+                    .count()
+                    .saturating_mul(replacement.len().saturating_sub(search.len()))
+                    .saturating_add(text.len());
+                support::reject_over_cap(
+                    "text.replace",
+                    "bytes",
+                    grown as u64,
+                    MAX_SYNTHESIZED_LEN.max(text.len()) as u64,
+                )?;
                 string_result(text.replace(&search, &replacement))
             }
             Self::Trim => string_result(str_arg(0)?.trim().to_owned()),
@@ -431,5 +444,22 @@ mod tests {
     async fn reverse_handles_unicode() {
         // Reversing by chars (Unicode scalars), not bytes.
         assert_eq!(invoke_one(TextProc::Reverse, vec!["café"]).await, "éfac");
+    }
+
+    #[test]
+    fn replace_over_the_cap_is_refused() {
+        let args = |text: usize, to: usize| {
+            [text, 1, to].map(|n| ColumnarValue::Scalar(ScalarValue::Utf8(Some("a".repeat(n)))))
+        };
+        let replace = |text, to| {
+            TextProc::Replace
+                .invoke(ProcedureContext::default(), &args(text, to))
+                .err()
+                .map(|e| e.code)
+        };
+        assert_eq!(replace(2_000, 2_000), Some(FnError::CODE_RESOURCE_LIMIT));
+        assert_eq!(replace(1_000, 1_000), None);
+        // Not grown, so not synthesized.
+        assert_eq!(replace(MAX_SYNTHESIZED_LEN + 1, 1), None);
     }
 }

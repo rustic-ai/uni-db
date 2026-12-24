@@ -629,7 +629,8 @@ impl SparseVectorIndex {
     /// using a bounded min-heap so memory stays O(k).
     fn top_k_from_scores(scores: HashMap<u64, f32>, k: usize) -> Vec<(Vid, f32)> {
         // Min-heap keyed on score (via OrderedF32 + Reverse) capped at k.
-        let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Reverse<HeapEntry>> =
+            BinaryHeap::with_capacity(k.min(scores.len()).saturating_add(1));
         for (vid, score) in scores {
             heap.push(Reverse(HeapEntry { score, vid }));
             if heap.len() > k {

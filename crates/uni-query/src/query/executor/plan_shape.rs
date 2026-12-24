@@ -102,6 +102,7 @@ pub fn assert_uses_any(ops: &[String], any_of: &[&str], ctx: &str) {
 pub const PASS_THROUGH_OPERATORS: &[&str] = &[
     "DeadlineGuardExec",
     "DeepStackExec",
+    "StatementScopeExec",
     "ReadSetRecordingExec",
     "OptionalSourceRowIdExec",
     "ProjectionExec",

@@ -467,6 +467,7 @@ fn only_a_deep_union_runs_its_branches_on_a_larger_stack() {
             };
             assert_plan_uses(&session, &union(200), "DeepStackExec").await;
             assert_plan_avoids(&session, &union(2), "DeepStackExec").await;
+            assert_plan_uses(&session, &union(2), "StatementScopeExec").await;
         });
     });
 }

@@ -307,12 +307,18 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
 ///
 /// # Errors
 ///
-/// Fails if the algorithm panics.
+/// Why the statement had to stop, or that the algorithm panicked.
 pub(crate) async fn run_blocking<A: Algorithm>(
     projection: crate::algo::GraphProjection,
     config: A::Config,
 ) -> Result<A::Result> {
-    Ok(tokio::task::spawn_blocking(move || A::run(&projection, config)).await?)
+    let limits = uni_common::statement_limits::current();
+    let work = move || crate::algo::interrupt::run(|| A::run(&projection, config));
+    let result = tokio::task::spawn_blocking(move || match limits {
+        Some(limits) => limits.enter(work),
+        None => work(),
+    });
+    Ok(result.await??)
 }
 
 /// Generic implementation of `AlgoProcedure` for any `GraphAlgoAdapter`.

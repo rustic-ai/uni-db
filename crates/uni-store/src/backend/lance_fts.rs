@@ -66,6 +66,11 @@ const ROW_ID: &str = "_rowid";
 /// The score column a Lance full-text search appends.
 const SCORE: &str = "_score";
 
+/// `k` rows as the storage layer counts them; more than it can count is all.
+pub(crate) fn row_limit(k: usize) -> i64 {
+    i64::try_from(k).unwrap_or(i64::MAX)
+}
+
 /// Sets `scanner` up for the full-text search of `query` on `column`: the top
 /// `k` by BM25, with `filter` applied before the top `k` is taken.
 ///
@@ -81,14 +86,14 @@ pub(crate) fn configure_search(
     scanner
         .full_text_search(FullTextSearchQuery {
             query: lance_query(column, query)?,
-            limit: Some(k as i64),
+            limit: Some(row_limit(k)),
             wand_factor: None,
         })
         .map_err(|e| anyhow!("FTS query on '{column}': {e}"))?;
     // `k` is applied both inside the FTS query and as a scan limit: the inner
     // bound caps the BM25 candidate set, the outer one the returned rows.
     scanner
-        .limit(Some(k as i64), None)
+        .limit(Some(row_limit(k)), None)
         .map_err(|e| anyhow!("FTS limit on '{column}': {e}"))?;
     if let Some(sql) = filter {
         // Prefilter: the FTS query is bounded by `k` before the filter runs,

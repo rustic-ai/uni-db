@@ -758,6 +758,15 @@ impl HybridPhysicalPlanner {
         self
     }
 
+    /// Hold the expression evaluators to the deadline, token and memory pool
+    /// attached so far: see [`GraphExecutionContext::with_statement_limits`].
+    #[must_use]
+    pub fn with_statement_limits(mut self, config: &uni_common::UniConfig) -> Self {
+        let ctx = self.take_graph_ctx().with_statement_limits(config);
+        self.graph_ctx = Arc::new(ctx);
+        self
+    }
+
     /// Attach the outer transaction's writer handle so declared
     /// `WRITE`-mode procedures invoked through this plan can run
     /// their Cypher bodies via the write-enabled inner-query host
@@ -1081,6 +1090,12 @@ impl HybridPhysicalPlanner {
     ///
     /// Returns an error if planning fails (unsupported operation, schema mismatch, etc.)
     pub fn plan(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
+        self.graph_ctx
+            .under_limits(|| self.plan_under_limits(logical))
+    }
+
+    /// [`Self::plan`], held to the statement's deadline.
+    fn plan_under_limits(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // A root `MultiplicityInsensitive` marker becomes the planner flag and
         // is stripped before the logical pre-passes below, which would
@@ -1254,6 +1269,16 @@ impl HybridPhysicalPlanner {
         logical: &LogicalPlan,
         extra_properties: HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.graph_ctx
+            .under_limits(|| self.plan_with_properties_under_limits(logical, extra_properties))
+    }
+
+    /// [`Self::plan_with_properties`], held to the statement's deadline.
+    fn plan_with_properties_under_limits(
+        &self,
+        logical: &LogicalPlan,
+        extra_properties: HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // Same pre-pass as `plan()` — see commentary there.
         let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
@@ -1316,6 +1341,7 @@ impl HybridPhysicalPlanner {
         logical: &LogicalPlan,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        uni_common::statement_limits::check()?;
         let inherited = self.multiplicity_insensitive.load(Ordering::Relaxed);
         let here = match logical {
             LogicalPlan::MultiplicityInsensitive { .. } | LogicalPlan::Distinct { .. } => true,

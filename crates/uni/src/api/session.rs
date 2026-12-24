@@ -22,7 +22,7 @@ use crate::api::hooks::{HookContext, QueryType, SessionHook};
 use crate::api::impl_locy::LocyRuleRegistry;
 use crate::api::locy_result::LocyResult;
 use crate::api::retry::RetryOptions;
-use crate::api::statement_stack::{on_statement_stack, stack_for};
+use crate::api::statement_stack::{run_statement, stack_for};
 use crate::api::transaction::{IsolationLevel, Transaction};
 use uni_common::{Result, UniError, Value};
 use uni_query::{ExecuteResult, ExplainOutput, ProfileOutput, QueryCursor, QueryResult, Row};
@@ -1661,8 +1661,13 @@ impl Session {
         cypher: &str,
         params: uni_common::Params,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        let limits = self
+            .query_overrides(None, None)
+            .limits(&self.db.config, &self.cancel_scope(None));
+        run_statement(
             cypher,
+            &params.clone(),
+            limits,
             self.execute_cached_in_scope_on_stack(cypher, params),
         )
         .await

@@ -170,7 +170,17 @@ pub(crate) fn try_reconstruct_map(arr: &ArrayRef) -> Option<HashMap<String, Valu
 ///
 /// `elem_type` is the schema hint for each element — `Some(DataType::Bytes)` when the
 /// list child field is marked `uni_raw_bytes`, so raw `Bytes` elements decode verbatim.
+///
+/// # Errors
+///
+/// An element that does not decode, and a list too long for the memory limit of
+/// the statement this thread runs: as `Value`s it takes many times its size here.
 fn array_to_value_list(arr: &ArrayRef, elem_type: Option<&DataType>) -> anyhow::Result<Vec<Value>> {
+    /// Shorter lists are not worth asking about.
+    const LONG: usize = 4096;
+    if arr.len() > LONG && uni_common::statement_limits::current().is_some() {
+        uni_common::statement_limits::reserve_elements(arr.len(), size_of::<Value>())?;
+    }
     (0..arr.len())
         .map(|i| arrow_to_value(arr.as_ref(), i, elem_type))
         .collect()

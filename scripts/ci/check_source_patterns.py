@@ -1453,14 +1453,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the question is whether it decodes",
     ),
-    ("crates/uni-query-functions/src/df_udfs.rs", "get_value_from_array"): (
-        1,
-        "not a CypherValue: tried as JSON, whose failure is an error",
-    ),
-    ("crates/uni-query-functions/src/df_udfs.rs", "scalar_to_value"): (
-        1,
-        "as `get_value_from_array`",
-    ),
     ("crates/uni-query-functions/src/df_udfs.rs", "try_fast_compare"): (
         1,
         "`None` leaves the comparison to the slow path, which reports the failure",
@@ -1509,13 +1501,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-plugin-host/src/triggers.rs", "encode_rows"): (
         1,
         "a deferral that does not encode stays in memory; logged",
-    ),
-    (
-        "crates/uni-plugin-apoc-core/src/procedures/convert.rs",
-        "decode_cypher_envelope",
-    ): (
-        1,
-        "not a CypherValue: tried as JSON, whose failure is an error",
     ),
     ("crates/uni-cypher/src/ast.rs", "to_value"): (
         1,

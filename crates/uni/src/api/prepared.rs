@@ -14,7 +14,7 @@ use crate::api::UniInner;
 use crate::api::hooks::{QueryType, SessionHook};
 use crate::api::impl_locy::{LocyRuleRegistry, map_compile_error, merge_registered_rules};
 use crate::api::locy_result::LocyResult;
-use crate::api::statement_stack::{on_statement_stack, stack_for, stack_for_locy};
+use crate::api::statement_stack::{limits, run_statement, stack_for, stack_for_locy};
 use crate::api::tx_gate::{Statement, TxGate};
 use uni_common::{Result, UniError, Value};
 use uni_locy::LocyConfig;
@@ -209,9 +209,13 @@ impl PreparedQuery {
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
         // Planned under the caller's plugin context, as a live statement is.
         let stack = stack_for(cypher);
+        let timeout = query_timeout.unwrap_or(db.config.query_timeout);
         let plan = guards
             .plugins
-            .sync_scope(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
+            .sync_scope(|| {
+                limits(timeout, db.config.max_query_memory, &cancel)
+                    .enter(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
+            })
             .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
 
         Ok(Self {
@@ -293,13 +297,22 @@ impl PreparedQuery {
         let params = uni_common::Params::from(params);
         // Execute under the preparing caller's plugin context, as the live
         // paths do.
+        let limits = self.limits();
         self.guards
             .plugins
-            .scope(on_statement_stack(
+            .scope(run_statement(
                 &self.query_text,
+                &params.clone(),
+                limits,
                 self.execute_unguarded(statement, params),
             ))
             .await
+    }
+
+    /// The limits an execution starting now is held to.
+    fn limits(&self) -> Arc<uni_common::statement_limits::StatementLimits> {
+        crate::api::impl_query::QueryOverrides::new(self.query_timeout, None)
+            .limits(&self.db.config, &self.cancel)
     }
 
     /// Execute after the guards have passed: through the transaction's L0 when
@@ -384,7 +397,7 @@ impl PreparedQuery {
             uni_query::ParamBinding::Deferred,
             inner.env.replacement_scans,
         );
-        // Runs under `on_statement_stack`, as all of an execution does.
+        // Runs under `run_statement`, as all of an execution does.
         inner.plan = env
             .planner()
             .plan(inner.ast.clone())

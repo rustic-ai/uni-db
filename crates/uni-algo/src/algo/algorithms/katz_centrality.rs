@@ -8,6 +8,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use uni_common::core::id::Vid;
 
 pub struct KatzCentrality;
@@ -58,6 +59,7 @@ impl Algorithm for KatzCentrality {
         let mut iterations = 0;
 
         for iter in 0..config.max_iterations {
+            checkpoint();
             iterations = iter + 1;
             // next_x = beta + alpha * A^T * x
             // Initialize with beta

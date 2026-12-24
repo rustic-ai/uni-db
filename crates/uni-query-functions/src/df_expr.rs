@@ -39,7 +39,7 @@ use datafusion::prelude::ExprFunctionExt;
 use std::hash::{Hash, Hasher};
 use std::ops::Not;
 use std::sync::Arc;
-use uni_common::Value;
+use uni_common::{Value, statement_limits};
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, MapProjectionItem, UnaryOp};
 
 // Internal column names for graph entities
@@ -294,6 +294,7 @@ impl VariableKind {
 /// // Result: col("n.age") > lit(30)
 /// ```
 pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> Result<DfExpr> {
+    statement_limits::check()?;
     match expr {
         Expr::PatternComprehension { .. } => Err(anyhow!(
             "Pattern comprehensions require fallback executor (graph traversal)"
@@ -3248,6 +3249,46 @@ fn contains_division(expr: &DfExpr) -> bool {
     }
 }
 
+/// The functions typed by [`crate::df_udfs::cypher_arith_return_type`], as
+/// placeholders and once resolved.
+const ARITHMETIC_UDFS: [&str; 5] = [
+    "_cypher_add",
+    "_cypher_sub",
+    "_cypher_mul",
+    "_cypher_div",
+    "_cypher_mod",
+];
+
+/// The type of `expr`.
+///
+/// As `ExprSchemable::get_type`, but a Cypher function whose type its name or
+/// the types of its arguments decide answers from those. The library's own
+/// answer builds a field, name included, for everything below each call: a
+/// chain of `n` additions, typed at each of its levels, took on the order of
+/// `n³` steps (`1+1+..` of 256 terms planned for minutes).
+fn type_of(
+    expr: &DfExpr,
+    schema: &datafusion::common::DFSchema,
+) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> {
+    use datafusion::logical_expr::ExprSchemable;
+    if let DfExpr::ScalarFunction(call) = expr {
+        let name = call.func.name();
+        if ARITHMETIC_UDFS.contains(&name) {
+            let args = call
+                .args
+                .iter()
+                .map(|arg| type_of(arg, schema))
+                .collect::<datafusion::error::Result<Vec<_>>>()?;
+            return Ok(crate::df_udfs::cypher_arith_return_type(&args));
+        }
+        let fixed = dummy_udf_return_type(name);
+        if !fixed.is_null() {
+            return Ok(fixed);
+        }
+    }
+    expr.get_type(schema)
+}
+
 /// Apply type coercion to a DataFusion expression.
 ///
 /// Resolves numeric type mismatches (e.g., Int32 vs Int64, Boolean vs Int64)
@@ -3255,8 +3296,9 @@ fn contains_division(expr: &DfExpr) -> bool {
 /// declare properties as one numeric type while literals are a different type.
 pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
+    // Typing a node walks what is below it, so a deep expression takes long.
+    statement_limits::check()?;
     match expr {
         DfExpr::BinaryExpr(binary) => coerce_binary_expr(binary, schema),
         DfExpr::ScalarFunction(func) => coerce_scalar_function(func, schema),
@@ -3268,8 +3310,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
                 .iter()
                 .map(|e| apply_type_coercion(e, schema))
                 .collect::<Result<Vec<_>>>()?;
-            let expr_type = coerced_expr
-                .get_type(schema)
+            let expr_type = type_of(&coerced_expr, schema)
                 .map_err(|e| anyhow!("Failed to get IN expr type: {}", e))?;
             crate::cypher_type_coerce::build_cypher_in_list(
                 coerced_expr,
@@ -3281,7 +3322,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         }
         DfExpr::Not(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
-            let inner_type = coerced_inner.get_type(schema).ok();
+            let inner_type = type_of(&coerced_inner, schema).ok();
             let final_inner = if inner_type
                 .as_ref()
                 .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8))
@@ -3307,7 +3348,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         }
         DfExpr::Negative(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
-            let inner_type = coerced_inner.get_type(schema).ok();
+            let inner_type = type_of(&coerced_inner, schema).ok();
             // A CypherValue, or a temporal point (Arrow negates a timestamp's
             // epoch offset, where openCypher has no negative date): the
             // Cypher evaluator, which negates a number and rejects the rest.
@@ -3357,7 +3398,6 @@ fn coerce_logical_operands(
     schema: &datafusion::common::DFSchema,
 ) -> Option<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
     if !matches!(
         op,
@@ -3365,8 +3405,8 @@ fn coerce_logical_operands(
     ) {
         return None;
     }
-    let left_type = left.get_type(schema).ok();
-    let right_type = right.get_type(schema).ok();
+    let left_type = type_of(&left, schema).ok();
+    let right_type = type_of(&right, schema).ok();
     let left_needs_cast = left_type
         .as_ref()
         .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8));
@@ -3907,7 +3947,6 @@ fn coerce_binary_expr(
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
     use datafusion::logical_expr::Operator;
 
     let left = apply_type_coercion(&binary.left, schema)?;
@@ -3933,7 +3972,7 @@ fn coerce_binary_expr(
     }
 
     if is_comparison || is_arithmetic {
-        let left_type = match left.get_type(schema) {
+        let left_type = match type_of(&left, schema) {
             Ok(t) => t,
             Err(e) => {
                 if let Some(t) = resolve_column_type_fallback(&left, schema) {
@@ -3944,7 +3983,7 @@ fn coerce_binary_expr(
                 }
             }
         };
-        let right_type = match right.get_type(schema) {
+        let right_type = match type_of(&right, schema) {
             Ok(t) => t,
             Err(e) => {
                 if let Some(t) = resolve_column_type_fallback(&right, schema) {
@@ -4124,7 +4163,6 @@ fn coerce_scalar_function(
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
     let coerced_args: Vec<DfExpr> = func
         .args
@@ -4148,7 +4186,7 @@ fn coerce_scalar_function(
     if func.func.name().eq_ignore_ascii_case("make_array") && coerced_args.len() > 1 {
         let types: Vec<_> = coerced_args
             .iter()
-            .filter_map(|a| a.get_type(schema).ok())
+            .filter_map(|a| type_of(a, schema).ok())
             .filter(|t| !matches!(t, DataType::Null))
             .collect();
         let has_mixed_types = types.windows(2).any(|w| w[0] != w[1]);
@@ -4162,7 +4200,7 @@ fn coerce_scalar_function(
     if func.func.name().eq_ignore_ascii_case("coalesce") && coerced_args.len() > 1 {
         let types: Vec<_> = coerced_args
             .iter()
-            .filter_map(|a| a.get_type(schema).ok())
+            .filter_map(|a| type_of(a, schema).ok())
             .collect();
         let has_mixed_types = types.windows(2).any(|w| w[0] != w[1]);
         if has_mixed_types {
@@ -4255,7 +4293,6 @@ fn decode_cypher_value_arguments(
     schema: &datafusion::common::DFSchema,
 ) -> Vec<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
     let decodable: Vec<usize> = args
         .iter()
@@ -4269,7 +4306,7 @@ fn decode_cypher_value_arguments(
 
     let Ok(arg_types) = args
         .iter()
-        .map(|a| a.get_type(schema))
+        .map(|a| type_of(a, schema))
         .collect::<Result<Vec<_>, _>>()
     else {
         return args;
@@ -4357,7 +4394,6 @@ fn coerce_case_expr(
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
     let coerced_operand = case
         .expr
@@ -4378,7 +4414,7 @@ fn coerce_case_expr(
         .map(|(w, t)| {
             let cw = apply_type_coercion(w, schema)?;
             let cw = if is_searched_case {
-                match cw.get_type(schema).ok() {
+                match type_of(&cw, schema).ok() {
                     Some(DataType::LargeBinary) => dummy_udf_expr("_cv_to_bool", vec![cw]),
                     _ => cw,
                 }
@@ -4420,7 +4456,6 @@ fn coerce_aggregate_function(
     agg: &datafusion::logical_expr::expr::AggregateFunction,
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
-    use datafusion::logical_expr::ExprSchemable;
     let coerced_args: Vec<DfExpr> = agg
         .params
         .args
@@ -4440,7 +4475,7 @@ fn coerce_aggregate_function(
             Ok(
                 if !agg.params.distinct || agg.func.name() == "_cypher_collect" {
                     a
-                } else if a.get_type(schema).is_ok_and(|t| {
+                } else if type_of(&a, schema).is_ok_and(|t| {
                     matches!(
                         t,
                         datafusion::arrow::datatypes::DataType::Float32
@@ -4450,7 +4485,7 @@ fn coerce_aggregate_function(
                     dummy_udf_expr(crate::df_udfs::CYPHER_FLOAT_KEY_UDF, vec![a])
                 } else if agg.func.name() == "count"
                     && (is_decodable_cypher_value(&a, schema)
-                        || a.get_type(schema)
+                        || type_of(&a, schema)
                             .is_ok_and(|t| crate::df_udfs::nested_value_needs_key(&t)))
                 {
                     dummy_udf_expr(crate::df_udfs::CYPHER_VALUE_KEY_UDF, vec![a])
@@ -4627,6 +4662,71 @@ mod tests {
     }
 
     use super::*;
+
+    /// `type_of` answers from the table, also for a call already resolved.
+    #[test]
+    fn a_fixed_return_type_is_the_functions_own() {
+        use datafusion::arrow::datatypes::DataType;
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        crate::df_udfs::register_cypher_udfs(&ctx).unwrap();
+        let mut checked = 0;
+        for (name, udf) in ctx.state().scalar_functions() {
+            let fixed = dummy_udf_return_type(name);
+            if fixed.is_null() || ARITHMETIC_UDFS.contains(&name.as_str()) {
+                continue;
+            }
+            for arg in [DataType::LargeBinary, DataType::Int64, DataType::Float64] {
+                for arity in 1..=3 {
+                    if let Ok(own) = udf.return_type(&vec![arg.clone(); arity]) {
+                        assert_eq!(own, fixed, "{name} of {arity} {arg}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 60, "{checked}");
+    }
+
+    /// Arithmetic keeps the type of its operands, however deep, as a
+    /// placeholder and once resolved.
+    #[test]
+    fn the_type_of_arithmetic_is_the_librarys_answer() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{ExprSchemable, col};
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        crate::df_udfs::register_cypher_udfs(&ctx).unwrap();
+        let schema = datafusion::common::DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("v", DataType::LargeBinary, true),
+        ]))
+        .unwrap();
+        for name in ARITHMETIC_UDFS {
+            let resolved = Arc::clone(&ctx.state().scalar_functions()[name]);
+            for (a, b, c) in [
+                ("i", "i", "i"),
+                ("i", "f", "i"),
+                ("f", "f", "f"),
+                ("i", "v", "f"),
+                ("i", "i", "v"),
+            ] {
+                let nested = resolved.call(vec![resolved.call(vec![col(a), col(b)]), col(c)]);
+                let placeholder = dummy_udf_expr(
+                    name,
+                    vec![dummy_udf_expr(name, vec![col(a), col(b)]), col(c)],
+                );
+                for expr in [nested, placeholder] {
+                    assert_eq!(
+                        type_of(&expr, &schema).unwrap(),
+                        expr.get_type(&schema).unwrap(),
+                        "{expr}"
+                    );
+                }
+            }
+        }
+    }
     use arrow_array::{
         Array, Int32Array, StringArray, Time64NanosecondArray, TimestampNanosecondArray,
     };

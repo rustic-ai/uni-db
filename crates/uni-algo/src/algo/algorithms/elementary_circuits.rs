@@ -8,6 +8,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, Scc, SccConfig, on_growing_stack};
+use crate::algo::interrupt::checkpoint;
 use std::collections::{HashMap, HashSet};
 use uni_common::core::id::Vid;
 
@@ -138,6 +139,7 @@ impl CircuitCtx<'_> {
 }
 
 fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
+    checkpoint();
     if *ctx.count >= ctx.config.limit {
         return false;
     }

@@ -572,6 +572,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
     /// Compile a Cypher expression into a DataFusion PhysicalExpr.
     pub fn compile(&self, expr: &Expr, input_schema: &Schema) -> Result<Arc<dyn PhysicalExpr>> {
+        uni_common::statement_limits::check()?;
         match expr {
             Expr::ListComprehension {
                 variable,

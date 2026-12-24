@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use std::collections::HashMap;
 use uni_common::core::id::Vid;
 
@@ -87,6 +88,7 @@ impl Algorithm for Louvain {
         let mut community_weights = node_weights.clone();
 
         for _ in 0..config.max_iterations {
+            checkpoint();
             let mut improved = false;
 
             // Phase 1: Local moves

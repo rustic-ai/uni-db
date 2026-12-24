@@ -9,6 +9,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, on_growing_stack};
+use crate::algo::interrupt::checkpoint;
 use std::collections::HashSet;
 use uni_common::core::id::Vid;
 
@@ -107,6 +108,7 @@ fn bron_kerbosch_pivot(
     min_size: usize,
     cliques: &mut Vec<Vec<usize>>,
 ) {
+    checkpoint();
     if p.is_empty() && x.is_empty() {
         if r.len() >= min_size {
             cliques.push(r.into_iter().collect());

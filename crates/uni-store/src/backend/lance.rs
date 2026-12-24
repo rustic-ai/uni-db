@@ -324,7 +324,7 @@ impl LanceDbBackend {
 
         if let Some(limit) = request.limit {
             scanner
-                .limit(Some(limit as i64), None)
+                .limit(Some(super::lance_fts::row_limit(limit)), None)
                 .map_err(|e| anyhow!("Limit on scan of '{}': {}", request.table_name, e))?;
         }
 
@@ -385,7 +385,7 @@ impl LanceDbBackend {
 
         if let Some(limit) = request.limit {
             scanner
-                .limit(Some(limit as i64), None)
+                .limit(Some(super::lance_fts::row_limit(limit)), None)
                 .map_err(|e| anyhow!("Limit on branched scan failed: {}", e))?;
         }
 

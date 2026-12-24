@@ -357,7 +357,7 @@ pub async fn full_text_search_on_branch(
     let on_branch = open_branch(uri, branch).await?;
     let fts_query = FullTextSearchQuery {
         query: super::lance_fts::lance_query(column, query)?,
-        limit: Some(k as i64),
+        limit: Some(super::lance_fts::row_limit(k)),
         wand_factor: None,
     };
     let mut scanner = on_branch.scan();

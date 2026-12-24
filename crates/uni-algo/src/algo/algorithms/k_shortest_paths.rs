@@ -7,6 +7,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
+use crate::algo::interrupt::checkpoint;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use uni_common::core::id::Vid;
@@ -73,6 +74,7 @@ impl Algorithm for KShortestPaths {
 
             // The spur node ranges from the first node to the next-to-last node in the previous k-shortest path.
             for i in 0..prev_path.len() - 1 {
+                checkpoint();
                 let spur_node = prev_path[i];
                 let root_path = &prev_path[0..=i];
                 let root_path_cost = calculate_path_cost(graph, root_path);

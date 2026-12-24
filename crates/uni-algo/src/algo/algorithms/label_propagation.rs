@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::collections::HashMap;
@@ -87,6 +88,7 @@ impl Algorithm for LabelPropagation {
         let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or(DEFAULT_SEED));
 
         while iterations < config.max_iterations {
+            checkpoint();
             let mut changes = 0;
 
             // Shuffle processing order to prevent oscillation

@@ -2553,7 +2553,11 @@ impl GraphCompute for AlgoSession {
         } else {
             seeds.len()
         };
-        self.charge((start_count * walks_per_node * walk_length.max(1)) as u64)?;
+        self.charge(
+            start_count
+                .saturating_mul(walks_per_node)
+                .saturating_mul(walk_length.max(1)) as u64,
+        )?;
 
         let config = RandomWalkConfig {
             walk_length,
@@ -2563,7 +2567,8 @@ impl GraphCompute for AlgoSession {
             in_out_param: q,
             seed: Some(seed),
         };
-        let result = RandomWalk::run(&graph, config)
+        let result = uni_algo::algo::interrupt::run(|| RandomWalk::run(&graph, config))
+            .map_err(|e| error::arg_validation(format!("random_walks: {e}")).with_cause(e))?
             .map_err(|e| error::arg_validation(format!("random_walks: {e}")))?;
         // Store walks as slot sequences (translate each Vid back to its slot).
         let mut walks: Vec<Vec<u32>> = Vec::with_capacity(result.walks.len());
@@ -3759,11 +3764,11 @@ fn slot_ids(t: &Tensor) -> Vec<u32> {
 
 impl GraphArenaCompute for AlgoSession {
     fn arena_new(&mut self, capacity: u32, branching: u32) -> Result<Handle, FnError> {
-        let arena = GraphArena::new(capacity, branching)?;
-        // Charge the zeroing work and reserve the backing arrays before the
-        // arena becomes reachable, so a rejected allocation leaves no trace.
+        // Charge the zeroing work and reserve the backing arrays before they
+        // are allocated: the sizes are the guest's.
         self.charge(u64::from(capacity))?;
-        self.reserve(arena.heap_bytes())?;
+        self.reserve(GraphArena::bytes_for(capacity, branching))?;
+        let arena = GraphArena::new(capacity, branching)?;
         Ok(self.table.insert_arena(arena))
     }
 

@@ -921,9 +921,9 @@ impl Default for UniConfig {
             file_sandbox: FileSandboxConfig::default(),
             query_timeout: Duration::from_secs(30),
             commit_timeout: Duration::from_secs(5),
-            max_query_memory: 1024 * 1024 * 1024,       // 1GB
-            max_transaction_memory: 1024 * 1024 * 1024, // 1GB
-            max_compaction_rows: 5_000_000,             // 5M rows
+            max_query_memory: crate::statement_limits::DEFAULT_MAX_QUERY_MEMORY, // 1GB
+            max_transaction_memory: 1024 * 1024 * 1024,                          // 1GB
+            max_compaction_rows: 5_000_000,                                      // 5M rows
             regex_backtrack_limit: 10_000_000,
             max_recursive_cte_iterations: 1000,
             vector_knn_default_k: DEFAULT_VECTOR_KNN_K,

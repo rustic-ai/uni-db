@@ -206,6 +206,7 @@ fn node_is_insertable(name: &str) -> bool {
             | "DeadlineGuardExec"
             // A pass-through with its child's properties, as this one is.
             | "DeepStackExec"
+            | "StatementScopeExec"
             // Holds column *indices* resolved against its input schema and
             // clones them verbatim on rebuild. The guard is a pass-through that
             // inherits its child's properties exactly, so those indices stay

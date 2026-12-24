@@ -20,7 +20,7 @@ use uni_locy::{
 use uni_query::QueryMetrics;
 
 use crate::api::locy_result::LocyResult;
-use crate::api::statement_stack::{on_stack, stack_for_locy};
+use crate::api::statement_stack::{program_limits, run_program, stack_for_locy};
 use uni_query::query::df_graph::locy_ast_builder::build_match_return_query;
 use uni_query::query::df_graph::locy_delta::{RowRelation, RowStore};
 use uni_query::query::df_graph::locy_derive::CollectedDeriveOutput;
@@ -538,6 +538,22 @@ pub(crate) async fn evaluate_with_db_and_config(
     .await
 }
 
+/// The error of a program that could not be planned; reaching a limit of the
+/// statement stays that error.
+fn plan_build_error(e: impl std::fmt::Display + Send + Sync + 'static) -> UniError {
+    match uni_query::typed_error::recover(&e) {
+        Some(
+            limit @ (UniError::Timeout { .. }
+            | UniError::Cancelled
+            | UniError::MemoryLimitExceeded { .. }),
+        ) => limit,
+        _ => UniError::Query {
+            message: format!("LocyPlanBuildError: {e:#}"),
+            query: None,
+        },
+    }
+}
+
 /// Like [`evaluate_with_db_and_config`], but optionally captures a structured
 /// execution profile into `profile_capture` (the session `profile()` path).
 #[expect(
@@ -554,8 +570,15 @@ pub(crate) async fn evaluate_with_db_and_config_capturing(
     max_memory: Option<usize>,
     plugins: uni_query::PluginContext,
 ) -> Result<LocyResult> {
-    on_stack(
-        stack_for_locy(program),
+    let limits = program_limits(
+        config.effective_timeout(),
+        max_memory.unwrap_or(db.config.max_query_memory),
+        &cancel,
+    );
+    run_program(
+        program,
+        &config.params,
+        limits,
         evaluate_with_db_and_config_capturing_on_stack(
             db,
             program,
@@ -974,8 +997,15 @@ impl<'a> LocyEngine<'a> {
         config: &LocyConfig,
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
-        on_stack(
-            stack_for_locy(program),
+        let limits = program_limits(
+            config.effective_timeout(),
+            self.max_memory.unwrap_or(self.db.config.max_query_memory),
+            &self.cancel,
+        );
+        run_program(
+            program,
+            &config.params,
+            limits,
             self.evaluate_compiled_capturing_on_stack(compiled, program, config, profile_capture),
         )
         .await
@@ -1181,10 +1211,7 @@ impl<'a> LocyEngine<'a> {
                     classifier_cache.clone(),
                     classifier_provenance_store.clone(),
                 )
-                .map_err(|e| UniError::Query {
-                    message: format!("LocyPlanBuildError: {e:#}"),
-                    query: None,
-                })
+                .map_err(plan_build_error)
         };
         // What the run records. Derivations (annotations) are read only by an
         // `EXPLAIN RULE` of this program, and kept for top-k proof retention.
@@ -2012,10 +2039,7 @@ impl<'a> LocyEngine<'a> {
                     .clone()
                     .or_else(|| Some(std::sync::Arc::new(uni_locy::NeuralProvenanceStore::new()))),
             )
-            .map_err(|e| UniError::Query {
-                message: format!("LocyPlanBuildError: {e:#}"),
-                query: None,
-            })?;
+            .map_err(plan_build_error)?;
         let plan_time = plan_start.elapsed();
 
         // The handle's statement executor, as the program's own run uses.

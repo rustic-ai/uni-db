@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use rayon::prelude::*;
 use uni_common::core::id::Vid;
 
@@ -65,6 +66,7 @@ impl Algorithm for PageRank {
         let mut converged = false;
 
         for iter in 0..config.max_iterations {
+            checkpoint();
             iterations = iter + 1;
 
             // Total mass held by dangling nodes (out-degree 0) in the current

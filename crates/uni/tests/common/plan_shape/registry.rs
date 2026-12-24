@@ -92,6 +92,16 @@ pub const OPERATORS: &[Operator] = &[
             in_file: "crates/uni/tests/common/cypher_read/deep_statements.rs",
         },
     },
+    // The same operator for a statement that needs no larger stack: it carries
+    // the statement's limits and CRDT read mode to the branch's task.
+    Operator {
+        ty: "DeepStackExec",
+        runtime_name: "StatementScopeExec",
+        status: Status::Proven {
+            by: "only_a_deep_union_runs_its_branches_on_a_larger_stack",
+            in_file: "crates/uni/tests/common/cypher_read/deep_statements.rs",
+        },
+    },
     // ── Measured 2026-08-14 ────────────────────────────────────────────────
     // ── Added 2026-10-18 (P9 / A7) ────────────────────────────────────────
     Operator {

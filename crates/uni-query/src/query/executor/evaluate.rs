@@ -1382,7 +1382,13 @@ impl Executor {
                     let Value::List(items) = &*list_val else {
                         return Err(anyhow!("REDUCE list argument must evaluate to a list"));
                     };
-                    for item in items {
+                    for (step, item) in items.iter().enumerate() {
+                        uni_common::statement_limits::check()?;
+                        // Each step may nest the accumulator deeper. The check
+                        // walks all of it, so not at every step.
+                        if step % 64 == 63 {
+                            acc.check_depth()?;
+                        }
                         let next = {
                             let total = scope.bind(accumulator, &acc);
                             let with_total = scope.with(&total);

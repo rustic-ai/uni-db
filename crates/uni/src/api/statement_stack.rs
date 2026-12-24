@@ -1,17 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Runs a statement with the stack its plan needs.
+//! Runs a statement with the stack its plan needs and the limits it is held to.
 //!
 //! Every entry point that plans or runs a statement goes through
-//! [`on_statement_stack`]: see [`uni_query::deep_stack`] for why.
+//! [`run_statement`] (a Locy program through [`run_program`]). It
+//!
+//! - refuses a parameter nested past [`uni_common::MAX_VALUE_DEPTH`], before
+//!   anything walks it by recursion;
+//! - gives a deep statement the stack it needs: see [`uni_query::deep_stack`];
+//! - installs the statement's timeout, cancellation and memory limit for
+//!   planning and the expression evaluators: see
+//!   [`uni_common::statement_limits`]. Execution has a deadline of its own,
+//!   which starts when planning is done.
 
 // Rust guideline compliant
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::future::Either;
+use uni_common::statement_limits::{self, Interrupt, Limited, StatementLimits};
+use uni_common::{Params, Result, Value};
 use uni_query::deep_stack::{OnStack, bytes_for, bytes_for_statement};
+
+use crate::api::impl_query::CancelScope;
 
 /// Text shorter than this cannot chain enough to need extra stack.
 const SHORT: usize = 256;
@@ -30,15 +45,121 @@ pub(crate) fn stack_for_locy(program: &str) -> usize {
     }
 }
 
+/// The limits a statement starting now is held to.
+pub(crate) fn limits(
+    timeout: Duration,
+    max_memory: usize,
+    cancel: &CancelScope,
+) -> Arc<StatementLimits> {
+    limits_until(timeout, timeout, max_memory, cancel)
+}
+
+/// [`limits`] for a Locy program.
+///
+/// The program checks its timeout itself, between iterations and rules, and
+/// then reports what it derived so far. An evaluator that failed at the same
+/// moment would replace that report with a bare error, so this deadline is
+/// later: it only stops what never gets back to the program's own check, such
+/// as planning a rule that takes hours.
+pub(crate) fn program_limits(
+    timeout: Duration,
+    max_memory: usize,
+    cancel: &CancelScope,
+) -> Arc<StatementLimits> {
+    const GRACE: Duration = Duration::from_secs(1);
+    let backstop = timeout.saturating_mul(2).saturating_add(GRACE);
+    limits_until(backstop, timeout, max_memory, cancel)
+}
+
+/// Limits that expire after `after` and report `timeout`.
+///
+/// They interrupt nothing for the first moments. Planning an ordinary statement
+/// takes less, and its execution then checks the deadline and the token itself:
+/// a cursor opens and its stream reports the end, however short the timeout.
+fn limits_until(
+    after: Duration,
+    timeout: Duration,
+    max_memory: usize,
+    cancel: &CancelScope,
+) -> Arc<StatementLimits> {
+    const UNINTERRUPTED: Duration = Duration::from_millis(250);
+    let start = Instant::now();
+    let deadline = uni_common::deadline::deadline_after(start, after);
+    let cancel = cancel.clone();
+    Arc::new(
+        StatementLimits::new(max_memory, timeout).with_interrupt(move || {
+            if start.elapsed() < UNINTERRUPTED {
+                None
+            } else if cancel.is_cancelled() {
+                Some(Interrupt::Cancelled)
+            } else {
+                (Instant::now() > deadline).then_some(Interrupt::TimedOut)
+            }
+        }),
+    )
+}
+
 /// `work`, polled and dropped with `bytes` of stack.
-pub(crate) fn on_stack<F: Future>(bytes: usize, work: F) -> Either<F, OnStack<F>> {
+fn on_stack<F: Future>(bytes: usize, work: F) -> Either<F, OnStack<F>> {
     match bytes {
         0 => Either::Left(work),
         bytes => Either::Right(OnStack::new(work, bytes)),
     }
 }
 
-/// `work`, which plans or runs `cypher`, with the stack that takes.
-pub(crate) fn on_statement_stack<F: Future>(cypher: &str, work: F) -> Either<F, OnStack<F>> {
-    on_stack(stack_for(cypher), work)
+/// Runs `work`, which plans or runs `cypher`, as the module documentation says.
+///
+/// `work` is boxed at once: a statement's future takes hundreds of kilobytes in
+/// an unoptimized build, and every `async` layer that held it by value would
+/// put another copy on the caller's stack.
+///
+/// # Errors
+///
+/// `UniError::InvalidArgument` for a parameter nested too deeply, and what
+/// `work` returns.
+pub(crate) fn run_statement<T>(
+    cypher: &str,
+    params: &Params,
+    limits: Arc<StatementLimits>,
+    work: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    let checked = check_params(params.iter());
+    let work = on_stack(stack_for(cypher), Box::pin(Limited::new(work, limits)));
+    async move {
+        checked?;
+        work.await
+    }
+}
+
+/// [`run_statement`] for a Locy program.
+///
+/// # Errors
+///
+/// As [`run_statement`].
+pub(crate) fn run_program<T>(
+    program: &str,
+    params: &HashMap<String, Value>,
+    limits: Arc<StatementLimits>,
+    work: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    let checked = check_params(params);
+    let work = on_stack(
+        stack_for_locy(program),
+        Box::pin(Limited::new(work, limits)),
+    );
+    async move {
+        checked?;
+        work.await
+    }
+}
+
+/// Checks the parameters of the outermost statement; one it runs in turn gets
+/// parameters this process computed, which their own boundary has checked.
+fn check_params<'a, N: std::fmt::Display>(
+    params: impl IntoIterator<Item = (N, &'a Value)>,
+) -> Result<()> {
+    match statement_limits::current() {
+        Some(_) => Ok(()),
+        None => uni_common::params::check_param_depth(params),
+    }
 }

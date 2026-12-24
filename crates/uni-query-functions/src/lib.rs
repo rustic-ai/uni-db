@@ -23,4 +23,5 @@ pub mod percentile;
 pub mod pushdown;
 pub mod rewrite;
 pub mod similar_to;
+pub mod sized;
 pub mod spatial;

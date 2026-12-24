@@ -2364,18 +2364,22 @@ async fn an_optional_filter_accounts_for_the_null_rows_it_buffers() -> Result<()
 /// same 300 000 values. It expands to fill whatever it is given, so it refuses
 /// first at every ceiling and the operator under test never runs.
 ///
-/// `UNWIND range(...)` produces the same one-huge-list shape with nothing else
-/// in the plan, so the only consumer that can refuse is the one being tested.
+/// `UNWIND range(...)` made the same one-huge-list shape until `range` itself
+/// came to ask for its memory first. A parameter holds a list that exists
+/// already, with nothing else in the plan, so the only consumer that can refuse
+/// is the one being tested.
 #[tokio::test]
 async fn an_unwind_accounts_for_the_list_it_is_expanding() -> Result<()> {
-    const N: i64 = 2_000_000;
-    let query = format!("UNWIND range(0, {}) AS x RETURN count(x) AS c", N - 1);
+    const N: i64 = 200_000;
+    let query = "UNWIND $list AS x RETURN count(x) AS c";
+    let list = uni_db::Value::List((0..N).map(uni_db::Value::Int).collect());
 
     let db = Uni::in_memory().build().await?;
     let session = db.session();
 
     match session
-        .query_with(&query)
+        .query_with(query)
+        .param("list", list.clone())
         .max_memory(8 * 1024 * 1024)
         .timeout(Duration::from_secs(300))
         .fetch_all()
@@ -2396,7 +2400,8 @@ async fn an_unwind_accounts_for_the_list_it_is_expanding() -> Result<()> {
     }
 
     let rows = session
-        .query_with(&query)
+        .query_with(query)
+        .param("list", list.clone())
         .max_memory(512 * 1024 * 1024)
         .timeout(Duration::from_secs(300))
         .fetch_all()

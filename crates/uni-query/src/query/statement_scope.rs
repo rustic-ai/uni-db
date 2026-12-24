@@ -5,13 +5,15 @@
 //!
 //! Most of a statement's context travels in its
 //! [`GraphExecutionContext`]: parameters, deadline, cancellation, counters,
-//! memory pool, statement clock and interned values. Three things are found
+//! memory pool, statement clock and interned values. Four things are found
 //! through the thread or task instead: the plugin registries and principal
-//! ([`PluginContext`]), the CRDT read mode ([`uni_crdt::read_mode`]) and the
+//! ([`PluginContext`]), the CRDT read mode ([`uni_crdt::read_mode`]), the limits
+//! the expression evaluators ask for ([`uni_common::statement_limits`]) and the
 //! room on the stack ([`deep_stack`]). Work moved to another thread or task
 //! loses them, and each fails in its own way: a call is judged as the anonymous
 //! principal's, a CRDT is refused that the database is configured to read, a
-//! deep plan overflows.
+//! `range()` is held to the default limit and no deadline, a deep plan
+//! overflows.
 //!
 //! [`StatementScope`] is the one place that carries them. Threads are started
 //! with [`StatementScope::on_thread`]; a plan handed to tasks of DataFusion's
@@ -24,7 +26,10 @@
 
 // Rust guideline compliant
 
+use std::sync::Arc;
+
 use uni_common::CrdtDecodeMode;
+use uni_common::statement_limits::StatementLimits;
 
 use crate::PluginContext;
 use crate::query::deep_stack;
@@ -35,6 +40,7 @@ use crate::query::df_graph::GraphExecutionContext;
 pub(crate) struct StatementScope {
     plugins: PluginContext,
     crdt_mode: CrdtDecodeMode,
+    limits: Option<Arc<StatementLimits>>,
     /// Bytes of stack the statement needs; 0 if an ordinary one will do.
     stack: usize,
 }
@@ -46,13 +52,15 @@ impl StatementScope {
         Self {
             plugins: graph_ctx.plugin_context().clone(),
             crdt_mode: graph_ctx.storage().config.crdt_decode_mode,
+            limits: graph_ctx.statement_limits(),
             stack: deep_stack::needed(),
         }
     }
 
-    /// Whether another thread's own stack and CRDT read mode would do.
+    /// Whether another thread's own stack and CRDT read mode would do, with no
+    /// limits to ask for.
     pub(crate) fn is_default(&self) -> bool {
-        self.stack == 0 && self.crdt_mode == CrdtDecodeMode::default()
+        self.stack == 0 && self.limits.is_none() && self.crdt_mode == CrdtDecodeMode::default()
     }
 
     /// Bytes of stack the statement needs; 0 if an ordinary one will do.
@@ -63,7 +71,10 @@ impl StatementScope {
     /// Runs `f`, on whatever thread this is, as part of the statement.
     pub(crate) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         deep_stack::run(self.stack, || {
-            uni_crdt::with_read_mode(self.crdt_mode, || self.plugins.sync_scope(f))
+            uni_crdt::with_read_mode(self.crdt_mode, || match &self.limits {
+                Some(limits) => limits.enter(|| self.plugins.sync_scope(f)),
+                None => self.plugins.sync_scope(f),
+            })
         })
     }
 

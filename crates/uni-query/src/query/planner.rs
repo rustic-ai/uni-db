@@ -1792,6 +1792,7 @@ fn validate_merge_clause(merge_clause: &MergeClause, vars_in_scope: &[VariableIn
 
 /// Recursively validate an expression for type errors, undefined variables, etc.
 fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()> {
+    uni_common::statement_limits::check()?;
     // Validate boolean operators and nested aggregation first
     validate_boolean_expression(expr)?;
     validate_no_nested_aggregation(expr)?;
@@ -4090,6 +4091,7 @@ impl QueryPlanner {
         query: Query,
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
+        uni_common::statement_limits::check()?;
         // Apply query rewrites before planning
         let rewritten_query = crate::query::rewrite::rewrite_query(query)?;
         // M5 follow-up #5: function-call rewrite via ReplacementScanProvider.
@@ -4718,6 +4720,7 @@ impl QueryPlanner {
 
         let clause_count = query.clauses.len();
         for (clause_idx, clause) in query.clauses.into_iter().enumerate() {
+            uni_common::statement_limits::check()?;
             match clause {
                 Clause::Match(match_clause) => {
                     plan = self.plan_match_clause(&match_clause, plan, &mut vars_in_scope)?;

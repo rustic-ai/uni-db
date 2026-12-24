@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use crate::api::statement_stack::{on_statement_stack, stack_for};
+use crate::api::statement_stack::{limits, run_statement, stack_for};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -328,56 +328,14 @@ fn estimate_result_bytes(results: &[HashMap<String, ApiValue>]) -> usize {
         .iter()
         .map(|row| {
             row.iter()
-                .map(|(key, v)| key.capacity() + ROW_ENTRY_OVERHEAD + value_bytes(v))
+                .map(|(key, v)| key.capacity() + ROW_ENTRY_OVERHEAD + v.approximate_bytes())
                 .sum::<usize>()
         })
         .sum()
 }
 
-/// Per-entry bookkeeping charged on top of the key and value: the `HashMap`
-/// slot, its hash, and the `Value` discriminant.
-const ROW_ENTRY_OVERHEAD: usize = 64;
-
-/// Heap bytes a single result value holds, including anything it owns.
-///
-/// Containers recurse, so a list of long strings is charged for the strings.
-/// Approximate by construction — it does not chase `Arc` sharing or allocator
-/// slack — but it moves with the data, which the previous constant did not.
-fn value_bytes(v: &ApiValue) -> usize {
-    let own = std::mem::size_of_val(v);
-    own + match v {
-        ApiValue::String(s) => s.capacity(),
-        ApiValue::Bytes(b) => b.capacity(),
-        ApiValue::Vector(f) => f.capacity() * std::mem::size_of::<f32>(),
-        ApiValue::BinaryVector(b) => b.capacity(),
-        ApiValue::SparseVector { indices, values } => {
-            indices.capacity() * std::mem::size_of::<u32>()
-                + values.capacity() * std::mem::size_of::<f32>()
-        }
-        ApiValue::List(items) => items.iter().map(value_bytes).sum(),
-        ApiValue::Map(entries) => entries
-            .iter()
-            .map(|(k, val)| k.capacity() + ROW_ENTRY_OVERHEAD + value_bytes(val))
-            .sum(),
-        ApiValue::Node(node) => {
-            node.labels.iter().map(String::capacity).sum::<usize>()
-                + node
-                    .properties
-                    .iter()
-                    .map(|(k, val)| k.capacity() + ROW_ENTRY_OVERHEAD + value_bytes(val))
-                    .sum::<usize>()
-        }
-        ApiValue::Edge(edge) => {
-            edge.edge_type.capacity()
-                + edge
-                    .properties
-                    .iter()
-                    .map(|(k, val)| k.capacity() + ROW_ENTRY_OVERHEAD + value_bytes(val))
-                    .sum::<usize>()
-        }
-        _ => 0,
-    }
-}
+/// Bookkeeping charged for one column of one row: a `HashMap` entry.
+const ROW_ENTRY_OVERHEAD: usize = uni_common::value::MAP_ENTRY_OVERHEAD;
 
 /// The error both paths raise when the result-size estimate exceeds
 /// `max_query_memory`.
@@ -416,9 +374,9 @@ pub(crate) fn classify_limit_refusal(
         uni_query_functions::java_regex::parse_backtrack_limit_message(msg)
     {
         Some(UniError::RegexBacktrackLimit { pattern, limit })
-    } else if msg.contains("Query cancelled") {
+    } else if msg.contains("Query cancelled") || msg.contains("Operation cancelled") {
         Some(UniError::Cancelled)
-    } else if msg.contains("Query timed out") {
+    } else if msg.contains("Query timed out") || msg.contains("Operation timed out after") {
         Some(query_timed_out_error(timeout))
     } else if msg.contains("Resources exhausted") || msg.contains("Query exceeded memory limit") {
         Some(UniError::MemoryLimitExceeded {
@@ -666,6 +624,15 @@ impl QueryOverrides {
             config.max_query_memory = m;
         }
         config
+    }
+
+    /// The limits a statement starting now against `base` is held to.
+    pub(crate) fn limits(
+        &self,
+        base: &UniConfig,
+        cancel: &CancelScope,
+    ) -> Arc<uni_common::statement_limits::StatementLimits> {
+        limits(self.timeout_or(base), self.max_memory_or(base), cancel)
     }
 
     /// The effective `query_timeout` against `base`.
@@ -919,8 +886,14 @@ impl crate::api::UniInner {
         params: uni_common::Params,
         replacement_scans: bool,
     ) -> Result<ExplainOutput> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(
+                self.config.query_timeout,
+                self.config.max_query_memory,
+                &CancelScope::default(),
+            ),
             self.explain_internal_on_stack(cypher, params, replacement_scans),
         )
         .await
@@ -1024,8 +997,10 @@ impl crate::api::UniInner {
         overrides: QueryOverrides,
         replacement_scans: bool,
     ) -> Result<(QueryResult, ProfileOutput)> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            overrides.limits(&self.config, &cancel),
             self.profile_internal_on_stack(cypher, params, cancel, overrides, replacement_scans),
         )
         .await
@@ -1120,8 +1095,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryCursor> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_cursor_internal_with_config_on_stack(
                 cypher,
                 params,
@@ -1432,8 +1409,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         overrides: QueryOverrides,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            overrides.limits(&self.config, &cancel),
             self.execute_internal_with_tx_l0_on_stack(
                 cypher,
                 params,
@@ -1655,8 +1634,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         overrides: QueryOverrides,
     ) -> Result<(QueryResult, ProfileOutput)> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            overrides.limits(&self.config, &cancel),
             self.profile_internal_with_tx_l0_on_stack(
                 cypher,
                 params,
@@ -1760,8 +1741,10 @@ impl crate::api::UniInner {
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryCursor> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_cursor_internal_with_tx_l0_on_stack(
                 cypher,
                 params,
@@ -1825,8 +1808,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_internal_with_config_on_stack(
                 cypher,
                 params,
@@ -1882,8 +1867,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_internal_with_config_and_token_on_stack(
                 cypher,
                 params,
@@ -1947,8 +1934,10 @@ impl crate::api::UniInner {
         tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_ast_internal_with_tx_l0_on_stack(
                 ast, cypher, params, config, tx_l0, cancel,
             ),
@@ -2043,8 +2032,10 @@ impl crate::api::UniInner {
         cancel: CancelScope,
         replacement_scans: bool,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_ast_internal_on_stack(
                 ast,
                 cypher,
@@ -2178,8 +2169,10 @@ impl crate::api::UniInner {
         config: UniConfig,
         cancel: CancelScope,
     ) -> Result<QueryResult> {
-        on_statement_stack(
+        run_statement(
             cypher,
+            &params.clone(),
+            limits(config.query_timeout, config.max_query_memory, &cancel),
             self.execute_plan_internal_on_stack(plan, env, cypher, params, config, cancel),
         )
         .await

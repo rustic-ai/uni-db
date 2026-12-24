@@ -175,6 +175,7 @@ impl PhysicalExpr for ReduceExecExpr {
         }
 
         for i in 0..max_len {
+            uni_common::statement_limits::check().map_err(crate::typed_error::df_error)?;
             // Identify active rows (list len > i)
             let mut active_indices_builder =
                 datafusion::arrow::array::UInt32Builder::with_capacity(batch.num_rows());

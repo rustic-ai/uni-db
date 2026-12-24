@@ -9,7 +9,7 @@
 use anyhow::{Result, anyhow};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use uni_common::{TemporalValue, Value};
+use uni_common::{TemporalValue, UniError, Value, statement_limits};
 
 use crate::datetime::{
     CypherDuration, TemporalType, add_cypher_duration_to_date, add_cypher_duration_to_datetime,
@@ -563,6 +563,35 @@ fn add_temporal_duration_typed(tv: &TemporalValue, dur: &CypherDuration) -> Resu
     }
 }
 
+/// `list + list`, `list + value` and `value + list`; `None` for no list.
+///
+/// # Errors
+///
+/// `UniError::MemoryLimitExceeded` for a list the statement has no room for.
+pub(crate) fn concat_lists(left: &Value, right: &Value) -> Result<Option<Value>, UniError> {
+    fn items(v: &Value) -> &[Value] {
+        match v {
+            Value::List(items) => items,
+            one => std::slice::from_ref(one),
+        }
+    }
+    if !matches!(left, Value::List(_)) && !matches!(right, Value::List(_)) {
+        return Ok(None);
+    }
+    let (l, r) = (items(left), items(right));
+    statement_limits::reserve(left.approximate_bytes() + right.approximate_bytes())?;
+    let mut list = Vec::with_capacity(l.len() + r.len());
+    list.extend_from_slice(l);
+    list.extend_from_slice(r);
+    Ok(Some(Value::List(list)))
+}
+
+/// `left` followed by `right`.
+fn concat_strings(left: &str, right: &str) -> Result<Value> {
+    statement_limits::reserve(left.len() + right.len())?;
+    Ok(Value::String([left, right].concat()))
+}
+
 /// Evaluate addition with temporal-aware dispatch.
 fn eval_add(left: &Value, right: &Value) -> Result<Value> {
     // Null propagation
@@ -570,24 +599,8 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
 
-    // List concatenation: list + list, list + scalar, scalar + list
-    match (left, right) {
-        (Value::List(l), Value::List(r)) => {
-            let mut result = l.clone();
-            result.extend(r.iter().cloned());
-            return Ok(Value::List(result));
-        }
-        (Value::List(l), _) => {
-            let mut result = l.clone();
-            result.push(right.clone());
-            return Ok(Value::List(result));
-        }
-        (_, Value::List(r)) => {
-            let mut result = vec![left.clone()];
-            result.extend(r.iter().cloned());
-            return Ok(Value::List(result));
-        }
-        _ => {}
+    if let Some(list) = concat_lists(left, right)? {
+        return Ok(list);
     }
 
     // Numeric addition
@@ -679,7 +692,7 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
                 return Ok(Value::String(d1.add(&d2).to_iso8601()));
             }
             // Not temporal: string concatenation
-            _ => return Ok(Value::String(format!("{}{}", l, r))),
+            _ => return concat_strings(l, r),
         }
     }
 
@@ -687,10 +700,10 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
     // `toString`, in either order (`'ab' + 1` is `'ab1'`).
     match (left, right) {
         (Value::String(s), other) if concatenates_to_string(other) => {
-            return Ok(Value::String(format!("{s}{}", cypher_to_string(other)?)));
+            return concat_strings(s, &cypher_to_string(other)?);
         }
         (other, Value::String(s)) if concatenates_to_string(other) => {
-            return Ok(Value::String(format!("{}{s}", cypher_to_string(other)?)));
+            return concat_strings(&cypher_to_string(other)?, s);
         }
         _ => {}
     }
@@ -1779,9 +1792,12 @@ fn eval_replace(args: &[&Value]) -> Result<Value> {
         return Err(anyhow!("replace() requires 3 arguments"));
     }
     match (&args[0], &args[1], &args[2]) {
-        (Value::String(s), Value::String(search), Value::String(replacement)) => Ok(Value::String(
-            s.replace(search.as_str(), replacement.as_str()),
-        )),
+        (Value::String(s), Value::String(search), Value::String(replacement)) => {
+            statement_limits::reserve(crate::sized::replaced_len(s, search, replacement.len()))?;
+            Ok(Value::String(
+                s.replace(search.as_str(), replacement.as_str()),
+            ))
+        }
         (Value::Null, _, _) => Ok(Value::Null),
         _ => Err(anyhow!("replace() expects string arguments")),
     }
@@ -2046,27 +2062,7 @@ fn eval_range_function(args: &[&Value]) -> Result<Value> {
             "ArgumentError: NumberOutOfRange - range() step cannot be zero"
         ));
     }
-    let mut result = Vec::new();
-    let mut i = start;
-    if step > 0 {
-        while i <= end {
-            result.push(Value::Int(i));
-            // Stop cleanly at the i64 boundary instead of panicking on overflow.
-            match i.checked_add(step) {
-                Some(n) => i = n,
-                None => break,
-            }
-        }
-    } else {
-        while i >= end {
-            result.push(Value::Int(i));
-            match i.checked_add(step) {
-                Some(n) => i = n,
-                None => break,
-            }
-        }
-    }
-    Ok(Value::List(result))
+    Ok(crate::sized::RangeSpan::new(start, end, step)?.to_value())
 }
 
 /// Evaluate a built-in scalar function.

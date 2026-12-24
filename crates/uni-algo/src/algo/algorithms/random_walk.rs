@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
+use crate::algo::interrupt::Produced;
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::*;
@@ -18,6 +19,15 @@ use uni_common::core::id::Vid;
 /// database). Callers pass `RandomWalkConfig::seed` for a different but still
 /// reproducible stream.
 const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Steps between two looks at the statement's limits.
+const STEPS_PER_CHECK: usize = 1024;
+
+/// Memory of one step: its id here and as the JSON number a row returns.
+const STEP_BYTES: usize = size_of::<Vid>() + size_of::<serde_json::Value>();
+
+/// Memory of a walk beside its steps.
+const WALK_BYTES: usize = 2 * size_of::<Vec<Vid>>() + size_of::<serde_json::Value>();
 
 /// Tolerance for treating a p/q parameter as "1.0" (the unbiased case).
 const PARAM_EPS: f64 = 1e-12;
@@ -204,17 +214,19 @@ impl Algorithm for RandomWalk {
         // `flat_map_iter(..).collect()` preserves the input (start-slot) order
         // regardless of how rayon schedules the work, so the result is fully
         // deterministic for a given seed.
+        let produced = Produced::new();
         let walks: Vec<Vec<Vid>> = start_slots
             .par_iter()
             .flat_map_iter(|&start_node| {
-                let mut local_walks = Vec::with_capacity(config.walks_per_node);
+                let mut local_walks = Vec::new();
 
                 for w in 0..config.walks_per_node {
                     // Deterministic per-walk RNG: result is independent of the
                     // order in which rayon schedules start nodes.
                     let mut rng = StdRng::seed_from_u64(walk_seed(base_seed, start_node, w));
 
-                    let mut walk = Vec::with_capacity(config.walk_length + 1);
+                    let mut walk = Vec::new();
+                    let mut counted = 0;
                     let mut curr = start_node;
                     walk.push(graph.to_vid(curr));
                     let mut prev: Option<u32> = None;
@@ -241,7 +253,12 @@ impl Algorithm for RandomWalk {
                         prev = Some(curr);
                         curr = next;
                         walk.push(graph.to_vid(curr));
+                        if walk.len() - counted == STEPS_PER_CHECK {
+                            counted = walk.len();
+                            produced.add(STEPS_PER_CHECK * STEP_BYTES);
+                        }
                     }
+                    produced.add((walk.len() - counted) * STEP_BYTES + WALK_BYTES);
                     local_walks.push(walk);
                 }
                 local_walks.into_iter()

@@ -3828,6 +3828,7 @@ impl<'a> SchemaDraft<'a> {
         description: Option<String>,
     ) -> Result<()> {
         validate_property_name(prop_name)?;
+        validate_vector_width(&data_type)?;
         let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
@@ -3911,6 +3912,7 @@ impl<'a> SchemaDraft<'a> {
             ));
         }
 
+        validate_vector_width(&data_type)?;
         props.insert(
             prop_name.to_string(),
             PropertyMeta {
@@ -4505,6 +4507,36 @@ pub fn check_written_property_names<'a>(
     match keys.into_iter().find(|k| refused(k)) {
         Some(name) => Err(crate::UniError::reserved_property_name(name)),
         None => Ok(()),
+    }
+}
+
+/// The most dimensions a vector property can be declared with.
+///
+/// Every row of the label stores the full width, one without the vector too,
+/// so the declared width is what a row costs.
+pub const MAX_VECTOR_DIMENSIONS: usize = 65_536;
+
+/// Refuses a vector type wider than [`MAX_VECTOR_DIMENSIONS`].
+fn validate_vector_width(data_type: &DataType) -> Result<()> {
+    match data_type {
+        DataType::Vector { dimensions } | DataType::BinaryVector { dimensions }
+            if *dimensions > MAX_VECTOR_DIMENSIONS =>
+        {
+            Err(crate::UniError::InvalidArgument {
+                arg: "dimensions".into(),
+                message: format!(
+                    "a vector property has at most {MAX_VECTOR_DIMENSIONS} dimensions, \
+                     got {dimensions}"
+                ),
+            }
+            .into())
+        }
+        DataType::List(inner) => validate_vector_width(inner),
+        DataType::Map(key, value) => {
+            validate_vector_width(key)?;
+            validate_vector_width(value)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -5750,6 +5782,22 @@ mod tests {
     /// L6: label/edge-type names with path separators, whitespace, or
     /// control chars are rejected at definition; benign names (incl. `.`)
     /// are accepted.
+    #[test]
+    fn a_vector_width_is_bounded() {
+        let vector = |dimensions| DataType::Vector { dimensions };
+        assert!(validate_vector_width(&vector(MAX_VECTOR_DIMENSIONS)).is_ok());
+        for wide in [
+            vector(MAX_VECTOR_DIMENSIONS + 1),
+            DataType::List(Box::new(vector(usize::MAX))),
+            DataType::BinaryVector {
+                dimensions: 1 << 31,
+            },
+        ] {
+            let e = validate_vector_width(&wide).unwrap_err();
+            assert!(e.to_string().contains("at most 65536"), "{e}");
+        }
+    }
+
     #[test]
     fn validate_schema_element_name_rejects_unsafe() {
         for bad in ["", "   ", "a/b", "a b", "a\nb", "a\\b", "x\0y"] {

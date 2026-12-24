@@ -383,6 +383,7 @@ impl Executor {
                     .with_deadline_and_cancellation(ctx.deadline, ctx.cancellation_token.clone()),
             };
         }
+        planner = planner.with_statement_limits(&self.config);
         planner = planner.with_algo_registry(self.algo_registry.clone());
         if let Some(ref registry) = self.procedure_registry {
             planner = planner.with_procedure_registry(registry.clone());
@@ -594,6 +595,7 @@ impl Executor {
                 Ok(all_batches)
             },
             crdt_mode,
+            graph_ctx.and_then(|ctx| ctx.statement_limits()),
         ))
     }
 
@@ -656,6 +658,7 @@ impl Executor {
             state.next_partition = state.partition_count;
         }
 
+        let limits = graph_ctx.statement_limits();
         let state = DrainState {
             plan: execution_plan,
             task_ctx,
@@ -730,7 +733,7 @@ impl Executor {
         });
         // Every poll of the plan decodes stored CRDTs under the database's
         // mode; see `crdt_read_scope`.
-        super::crdt_read_scope::ReadModeScoped::new(batches, crdt_mode).boxed()
+        super::crdt_read_scope::ReadModeScoped::new(batches, crdt_mode, limits).boxed()
     }
 
     /// Executes a query using the DataFusion-based engine.
