@@ -309,7 +309,9 @@ async fn a_name_that_reads_as_a_property_is_refused() -> anyhow::Result<()> {
         "MATCH (a:P) WITH a CALL { RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
         "WITH {id: 1} AS a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
         "UNWIND [{id: 1}] AS a WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P) WITH a, a.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P), (b:Q) WITH a, b.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P), (b:Q) WITH b AS a, a.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P), (b:Q) WITH a, b, a.id AS `a.id` WITH b AS a, `a.id` RETURN a.id AS x, `a.id` AS y",
         "MATCH (a:P) CALL { WITH a RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
         "MATCH (a:P) CALL { WITH a MATCH (b:Q) WITH b AS a RETURN a.id } RETURN a.id AS x",
     ] {
@@ -346,6 +348,133 @@ async fn a_name_that_reads_as_a_property_is_refused() -> anyhow::Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// `` a.id AS `a.id` `` beside `a` holds what the property does, so it is let
+/// in, and stays what it was: every statement answers as with the alias `k`,
+/// or is refused because it writes the property.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_property_may_be_carried_under_its_own_name() -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    let with = "MATCH (a:P)-[r:T]->(b:Q) WITH a, b, r, a.id AS KEY, r.id AS EDGE";
+    for rest in [
+        "RETURN KEY, EDGE",
+        "RETURN a.id AS x, KEY, r.id AS y, EDGE",
+        "WHERE KEY = 1 RETURN KEY",
+        "ORDER BY KEY RETURN a, KEY",
+        "WITH a, KEY RETURN a.id AS x, KEY",
+        "WITH KEY RETURN KEY",
+        "WITH * RETURN a.id AS x, KEY",
+        "WITH a, KEY, count(b) AS n RETURN a.id AS x, KEY, n",
+        "WITH DISTINCT a, KEY RETURN a.id AS x, KEY",
+        "MATCH (a)-->(c) RETURN c.id AS x, KEY",
+        "OPTIONAL MATCH (a)<--(c) RETURN c, a.id AS x, KEY",
+        "CALL { WITH a RETURN a.id AS n } RETURN n, KEY",
+        "UNWIND [1, 2] AS n RETURN n + KEY AS s",
+        "RETURN [x IN [1] | x + KEY] AS l, EXISTS { MATCH (a) WHERE a.id = KEY } AS e",
+        "RETURN collect(KEY) AS l, sum(KEY) AS s",
+        "SET b.id = 8 RETURN a.id AS x, KEY, b.id AS y",
+        "SET a.other = 8 RETURN a.id AS x, KEY",
+        "SET a.id = 9 RETURN a.id AS x, KEY",
+        "SET a.id = 9 WITH a, KEY RETURN a.id AS x, KEY",
+        "SET a.id = 9 WITH KEY RETURN KEY",
+        "SET a += {id: 9} RETURN a.id AS x, KEY",
+        "SET a = {id: 9} RETURN a.id AS x, KEY",
+        "SET a.id = KEY + 1 SET a.copy = KEY RETURN a.id AS x, a.copy AS y, KEY",
+        "MATCH (c:P) SET c.id = 9 RETURN a.id AS x, KEY",
+        "REMOVE a.id RETURN a.id AS x, KEY",
+        "SET r.id = 9 RETURN r.id AS x, EDGE",
+        "REMOVE r.id RETURN r.id AS x, EDGE",
+        "MERGE (c:P {id: 1}) ON MATCH SET c.id = 9 RETURN KEY",
+        "FOREACH (x IN [1] | SET a.id = 9) RETURN a.id AS x, KEY",
+        "CREATE (c:R {id: KEY}) RETURN c.id AS x, KEY",
+        "DELETE r RETURN KEY, EDGE",
+        "DETACH DELETE a RETURN KEY",
+        "CALL { WITH a SET a.id = 9 RETURN 1 AS n } RETURN a.id AS x, KEY",
+        "MATCH (a) SET a:New RETURN a.id AS x, KEY",
+        "SET a.b = 9, b.id = 3 RETURN KEY",
+    ] {
+        let mut answers = Vec::new();
+        for (key, edge) in [("k", "e"), ("`a.id`", "`r.id`")] {
+            let db = Uni::temporary().build().await?;
+            db.session()
+                .run("CREATE (:P {id: 1})-[:T {id: 7}]->(:Q {id: 2})")
+                .await?;
+            db.flush().await?;
+            let statement = format!("{with} {rest}")
+                .replace("KEY", key)
+                .replace("EDGE", edge);
+            let tx = db.session().tx().await?;
+            answers.push(match tx.query(&statement).await {
+                Ok(result) => result
+                    .rows()
+                    .iter()
+                    .map(|row| format!("{:?}", row.values()))
+                    .collect::<Vec<_>>(),
+                Err(error) => vec![error.to_string()],
+            });
+        }
+        let writes = [
+            "SET a.id", "SET r.id", "SET b.id", "SET c.id", "SET a +", "SET a =", "b.id =",
+        ]
+        .iter()
+        .any(|write| rest.contains(write))
+            || rest.starts_with("REMOVE");
+        let refused = answers[1].iter().any(|a| a.contains("property of `"));
+        if refused != writes {
+            wrong.push(format!("{rest}: refused is {refused}: {:?}", answers[1]));
+        } else if !refused && answers[0] != answers[1] {
+            wrong.push(format!(
+                "{rest}: {:?}, expected {:?}",
+                answers[1], answers[0]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Forms in common use beside the refused ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_property_is_returned_under_its_own_name() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session.run("CREATE (:P {id: 1})").await?;
+    for (statement, columns) in [
+        ("MATCH (a:P) RETURN a, a.id", vec!["a", "a.id"]),
+        ("MATCH (a:P) RETURN a, a.id AS `a.id`", vec!["a", "a.id"]),
+        (
+            "MATCH (a:P) WITH a, a.id AS id RETURN a.id, id",
+            vec!["a.id", "id"],
+        ),
+        (
+            "MATCH (a:P) WITH a.id AS `a.id` RETURN `a.id`",
+            vec!["a.id"],
+        ),
+        (
+            "MATCH (a:P) WITH a, a.id AS `a.id` RETURN `a.id`",
+            vec!["a.id"],
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a RETURN a.id } RETURN a.id",
+            vec!["a.id"],
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a RETURN a.id AS i } RETURN a.id, i",
+            vec!["a.id", "i"],
+        ),
+        (
+            "CALL { MATCH (a:P) RETURN a.id } RETURN `a.id`",
+            vec!["a.id"],
+        ),
+    ] {
+        let result = session.query(statement).await?;
+        assert_eq!(result.columns(), columns, "{statement}");
+        for column in columns.iter().filter(|c| **c != "a") {
+            assert_eq!(result.rows()[0].get::<i64>(column)?, 1, "{statement}");
+        }
+    }
     Ok(())
 }
 

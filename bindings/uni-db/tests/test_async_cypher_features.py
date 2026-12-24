@@ -420,3 +420,13 @@ class TestAsyncPatternMatching:
         names = [r["name"] for r in results]
         assert "Alice" in names
         assert "Charlie" in names
+
+    @pytest.mark.asyncio
+    async def test_a_property_column_is_keyed_by_its_text(self, db):
+        _, session = db
+        for statement in (
+            "MATCH (a:Person {name: 'Bob'}) RETURN a, a.name",
+            "MATCH (a:Person {name: 'Bob'}) WITH a, a.name AS `a.name` RETURN `a.name`",
+        ):
+            (row,) = await session.query(statement)
+            assert row["a.name"] == "Bob"

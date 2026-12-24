@@ -18,8 +18,8 @@ use crate::authz::Misused;
 use anyhow::{Result, anyhow};
 use uni_common::Value;
 use uni_cypher::ast::{
-    CypherLiteral, Expr, NodePattern, PathPattern, Pattern, PatternElement, Query,
-    RelationshipPattern, ReturnItem,
+    CallClause, CallKind, Clause, CypherLiteral, Expr, NodePattern, PathPattern, Pattern,
+    PatternElement, Query, RelationshipPattern, RemoveItem, ReturnItem, SetItem,
 };
 use uni_cypher::visit::{Visitor, walk_node_pattern, walk_relationship_pattern};
 
@@ -228,24 +228,143 @@ pub(crate) fn add_var_to_scope(
 /// column `a.b` of `a` among them. Those are of type `Imported`, and no
 /// variables of the statement.
 pub(crate) fn refuse_shared_column(vars: &[VariableInfo], name: &str) -> Result<()> {
+    match shared_columns(vars, name).next() {
+        Some((dotted, owner)) => Err(shared_column_error(dotted, owner)),
+        None => Ok(()),
+    }
+}
+
+/// The pairs of `name` and a name of `vars` that [`refuse_shared_column`]
+/// refuses: the one with the dot, and the one it reads as a property of.
+fn shared_columns<'a>(
+    vars: &'a [VariableInfo],
+    name: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
     let is_property = |name: &str, owner: &str| {
         name.strip_prefix(owner)
             .is_some_and(|rest| rest.starts_with('.'))
     };
-    for other in vars {
-        let (dotted, owner) = if is_property(name, &other.name) {
-            (name, other.name.as_str())
+    vars.iter().filter_map(move |other| {
+        if is_property(name, &other.name) {
+            Some((name, other.name.as_str()))
         } else if is_property(&other.name, name) && other.var_type != VariableType::Imported {
-            (other.name.as_str(), name)
+            Some((other.name.as_str(), name))
         } else {
-            continue;
+            None
+        }
+    })
+}
+
+fn shared_column_error(dotted: &str, owner: &str) -> anyhow::Error {
+    anyhow!(
+        "SyntaxError: VariableTypeConflict - `{dotted}` cannot be told from a property of \
+         `{owner}`; choose another name for one of them"
+    )
+}
+
+/// [`refuse_shared_column`] for the names `items` project to `vars`.
+///
+/// `` WITH a, a.id AS `a.id` `` is no conflict: the variable holds what the
+/// property does. Nor is carrying on two names that were let in together.
+pub(crate) fn refuse_projected_shared_columns(
+    items: &[ReturnItem],
+    vars: &[VariableInfo],
+) -> Result<()> {
+    let projected = |name: &str| {
+        items.iter().find_map(|item| match item {
+            ReturnItem::Expr { expr, alias, .. } => match (alias, expr) {
+                (Some(alias), _) => (alias == name).then_some(expr),
+                (None, Expr::Variable(variable)) => (variable == name).then_some(expr),
+                _ => None,
+            },
+            ReturnItem::All => None,
+        })
+    };
+    // Not among the items: a wildcard carried it on.
+    let carried =
+        |name: &str| projected(name).is_none_or(|e| matches!(e, Expr::Variable(v) if v == name));
+    let holds_the_property = |dotted: &str, owner: &str| match projected(dotted) {
+        Some(Expr::Property(of, key)) => {
+            matches!(of.as_ref(), Expr::Variable(of) if of == owner)
+                && dotted[owner.len()..].strip_prefix('.') == Some(key.as_str())
+        }
+        _ => carried(dotted),
+    };
+    for item in items {
+        let name = match item {
+            ReturnItem::Expr {
+                alias: Some(name), ..
+            }
+            | ReturnItem::Expr {
+                expr: Expr::Variable(name),
+                ..
+            } => name,
+            _ => continue,
         };
-        return Err(anyhow!(
-            "SyntaxError: VariableTypeConflict - `{dotted}` cannot be told from a property of \
-             `{owner}`; choose another name for one of them"
-        ));
+        for (dotted, owner) in shared_columns(vars, name) {
+            if !(carried(owner) && holds_the_property(dotted, owner)) {
+                return Err(shared_column_error(dotted, owner));
+            }
+        }
     }
     Ok(())
+}
+
+/// Refuses `clause` if it may write a property that a variable of `scope` is
+/// named after, as `` SET a.id = 9 `` after `` WITH a, a.id AS `a.id` ``.
+///
+/// The variable keeps the value from before, and the property has the new one,
+/// in a single column. The write may go through another name of the element.
+pub(crate) fn refuse_write_to_shared_column(clause: &Clause, scope: &[VariableInfo]) -> Result<()> {
+    for dotted in scope {
+        if dotted.var_type == VariableType::Imported || !dotted.name.contains('.') {
+            continue;
+        }
+        for (name, owner) in shared_columns(scope, &dotted.name) {
+            if name == dotted.name && may_write_property(clause, &name[owner.len() + 1..]) {
+                return Err(shared_column_error(name, owner));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `clause` may write the property `key` of some element.
+fn may_write_property(clause: &Clause, key: &str) -> bool {
+    // An index expression may name any key.
+    let property = |expr: &Expr| !matches!(expr, Expr::Property(_, name) if name != key);
+    let set = |item: &SetItem| match item {
+        SetItem::Property { expr, .. } => property(expr),
+        SetItem::Labels { .. } => false,
+        SetItem::Variable { .. } | SetItem::VariablePlus { .. } => true,
+    };
+    match clause {
+        Clause::Set(c) => c.items.iter().any(set),
+        Clause::Merge(c) => c.on_match.iter().chain(&c.on_create).any(set),
+        Clause::Remove(c) => c.items.iter().any(|item| match item {
+            RemoveItem::Property(expr) => property(expr),
+            RemoveItem::Labels { .. } => false,
+        }),
+        Clause::Foreach(c) => c.body.iter().any(|clause| may_write_property(clause, key)),
+        Clause::Call(CallClause {
+            kind: CallKind::Subquery(body),
+            ..
+        }) => subquery_may_write_property(body, key),
+        _ => false,
+    }
+}
+
+fn subquery_may_write_property(body: &Query, key: &str) -> bool {
+    match body {
+        Query::Single(statement) => statement
+            .clauses
+            .iter()
+            .any(|clause| may_write_property(clause, key)),
+        Query::Union { left, right, .. } => {
+            subquery_may_write_property(left, key) || subquery_may_write_property(right, key)
+        }
+        _ => false,
+    }
 }
 
 /// The binding type for a relationship variable: a single edge for a

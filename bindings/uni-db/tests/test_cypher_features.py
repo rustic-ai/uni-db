@@ -398,3 +398,23 @@ class TestQuotedIdentifiers:
         for name in ("a.b", "has`tick"):
             with pytest.raises(Exception, match="cannot contain"):
                 db.schema().label("Doc").property(name, "string").apply()
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "MATCH (a:P) RETURN a, a.id",
+            "MATCH (a:P) RETURN a, a.id AS `a.id`",
+            "MATCH (a:P) WITH a.id AS `a.id` RETURN `a.id`",
+            "MATCH (a:P) WITH a, a.id AS `a.id` RETURN a, `a.id`",
+            "MATCH (a:P) CALL { WITH a RETURN a.id } RETURN a, a.id",
+        ],
+    )
+    def test_a_property_column_is_keyed_by_its_text(self, statement):
+        db = uni_db.UniBuilder.temporary().build()
+        session = db.session()
+        tx = session.tx()
+        tx.execute("CREATE (:P {id: 1})")
+        tx.commit()
+        (row,) = session.query(statement)
+        assert row["a.id"] == 1
+        assert row.to_dict()["a.id"] == 1

@@ -8,7 +8,8 @@ use crate::query::pushdown::{
 };
 use crate::query::scope::{
     add_var_to_scope, edge_binding_type, find_var_in_scope, infer_unwind_output_type,
-    is_var_in_scope, projected_name, refuse_shared_column,
+    is_var_in_scope, projected_name, refuse_projected_shared_columns,
+    refuse_write_to_shared_column,
 };
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
@@ -4461,6 +4462,7 @@ impl QueryPlanner {
         let clause_count = query.clauses.len();
         for (clause_idx, clause) in query.clauses.into_iter().enumerate() {
             uni_common::statement_limits::check()?;
+            refuse_write_to_shared_column(&clause, &vars_in_scope)?;
             match clause {
                 Clause::Match(match_clause) => {
                     plan = self.plan_match_clause(&match_clause, plan, &mut vars_in_scope)?;
@@ -9737,17 +9739,7 @@ impl QueryPlanner {
             }
         }
 
-        for item in &with_clause.items {
-            if let ReturnItem::Expr { expr, alias, .. } = item
-                && let Some(name) = match (alias, expr) {
-                    (Some(alias), _) => Some(alias),
-                    (None, Expr::Variable(name)) => Some(name),
-                    _ => None,
-                }
-            {
-                refuse_shared_column(&new_vars, name)?;
-            }
-        }
+        refuse_projected_shared_columns(&with_clause.items, &new_vars)?;
 
         // Collect extra variables that need to survive the projection stage
         // for later WHERE / ORDER BY evaluation, then strip them afterwards.
