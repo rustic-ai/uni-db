@@ -1,0 +1,4 @@
+crates/uni-bulk/src/values.rs | fn listed_values_equal | 1 | B2 | listed with its count
+crates/uni-bulk/src/values.rs | ScalarKey | 2 | B3 | one of the two is gone
+crates/uni-bulk/src/values.rs | fn gone_key | 1 | B2 | no longer in source
+crates/uni-bulk/src/values.rs | fn unowned_key | 1 | later | no such owner

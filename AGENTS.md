@@ -173,6 +173,20 @@
   `canonical_cypher_value_key`, or decode. A handle differs from the equal inline
   value and from the handle of an equal list, and `1` encodes unlike `1.0`.
 
+## Value semantics — invariants
+- **Compare, key and order values only with `uni_common::semantics`**: `equals`
+  for `=`, `equality_key` for UNIQUE and joins, `equivalence_key` for `DISTINCT`
+  and grouping, `compare` for `<`, `order_key` for `ORDER BY` and `min`/`max`,
+  `truth` for a condition, `key_domain` for a column that is its own key. `Value ==`
+  is structural (`1` is not `1.0`) and never answers a query.
+- **A copy needs a line in `scripts/ci/value_key_sites.txt`** (rule `value-key`)
+  with its exact count. Removing one of the listed copies removes its line.
+- **Tables of answers hold the engines to openCypher**
+  (`crates/uni/tests/common/value_semantics/`). Expected answers cite the
+  openCypher 9 reference or a TCK scenario, never an engine.
+  `known_failures.txt` lists the cells that are wrong today; a fix removes its
+  lines, and a new line needs a reason in review.
+
 ## Required columns and per-row values — invariants
 - **A column nothing reads is dropped where rows are multiplied**
   (`planner/required.rs`, `LogicalPlan::DropColumns`). A new `LogicalPlan` variant

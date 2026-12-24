@@ -39,6 +39,12 @@ MUST_REPORT = [
     "crdt-decode: `: Crdt = serde_json::from_` at crates/demo/src/crdt.rs:22",
     "constraint-key: `serialize_constraint_key(` at crates/uni-bulk/src/keys.rs:5",
     "constraint-key: `.unique_properties(` at crates/uni-bulk/src/keys.rs:9",
+    # value-key.
+    "value-key: `fn row_sort_key` at crates/uni-bulk/src/values.rs:4 compares or keys",
+    "value-key: `.to_bits()` at crates/uni-bulk/src/values.rs:5 compares or keys",
+    "value-key: `ScalarKey` appears 1 times in crates/uni-bulk/src/values.rs, and 2 are",
+    "value-key: `fn gone_key` is no longer in crates/uni-bulk/src/values.rs",
+    "value-key: line 4 of the listing is not a new",
     "metered-operator: `NoMetrics` (crates/demo/src/exec.rs:5) implements ExecutionPlan without",
     "metered-operator: `HandTimed` (crates/demo/src/unmetered.rs:6) is in a file that builds no",
     # consumed-inputs (a): exhaustive destructure.
@@ -134,6 +140,13 @@ MUST_NOT_REPORT = [
     "crates/uni-bulk/src/keys.rs:12",
     "crates/uni-bulk/src/keys.rs:17",
     "crates/demo/src/keys.rs",
+    # value-key: a listed site, prose, a call, a name that keys no value, and a
+    # unit test pass.
+    "`fn listed_values_equal`",
+    "crates/uni-bulk/src/values.rs:14",
+    "crates/uni-bulk/src/values.rs:16",
+    "`fn canonical_label_name`",
+    "`fn unit_value_key`",
     # A metered operator, one in prose and one in a unit-test module pass.
     "`Metered`",
     "`InComment`",
@@ -207,7 +220,8 @@ def main() -> int:
         [sys.executable, str(HERE / "check_source_patterns.py"), "--root", str(FIXTURE),
          "--registry", str(FIXTURE / "failpoints.txt"),
          "--exhaustive", str(FIXTURE / "exhaustive_fns.txt"),
-         "--consumed", str(FIXTURE / "consumed_inputs.txt")],
+         "--consumed", str(FIXTURE / "consumed_inputs.txt"),
+         "--value-keys", str(FIXTURE / "value_key_sites.txt")],
         capture_output=True,
         text=True,
     )

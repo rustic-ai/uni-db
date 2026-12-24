@@ -53,6 +53,16 @@ allowlist entry carrying its reason. The rules:
                       executor need an entry in CONSTRAINT_KEY_ALLOWLIST. Five
                       validators built keys in three encodings, and dates,
                       lists and compacted edges could be duplicated.
+  value-key           which values are equal, equivalent or in order is decided
+                      only in crates/uni-common/src/semantics.rs. In other
+                      non-test code of the crates that evaluate or store
+                      values, a function named like a key or an equality of
+                      values, `ScalarKey`, `RowConverter::new` or `.to_bits()`
+                      needs a line in scripts/ci/value_key_sites.txt with its
+                      exact count: a copy too many is a new one, and a copy too
+                      few means the line is out of date. About thirty copies
+                      gave different answers for 1 and 1.0, for one instant in
+                      two zones, and for lists that hold null.
   metered-operator    every `impl ExecutionPlan for T` in non-test code has a
                       `fn metrics(` inside its impl block, and its file
                       builds an `OperatorMeter::new(` (the shared
@@ -565,6 +575,91 @@ def check_constraint_keys(root: Path) -> list[str]:
                 f"constraint-key: `{name}(` at {where} builds a constraint key outside "
                 f"runtime/constraints.rs ({allowed} allowed)"
             )
+    return problems
+
+
+# A function that builds a key of a value or compares two values, or one of the
+# primitives such a function is made of.
+VALUE_KEY = re.compile(
+    r"(\bfn\s+\w*(?:"
+    r"canonical_(?:key|row|value|cypher|float|number|numeric|temporal|params|f(?:32|64)\b)"
+    r"|distinct_(?:key|value)|values?_(?:may_)?equal|(?:cypher|item|aware|value)_eq\b"
+    r"|cypher_(?:not_)?equal|equality_key|equivalence_(?:group_)?key"
+    r"|exact_(?:native_)?key|(?:sort|order|join|group|value|scalar)_key|(?:fact|row)_hash"
+    r")\w*(?=\s*[<(])"
+    r"|\bScalarKey\b|\bRowConverter::new\b|\.to_bits\(\))"
+)
+VALUE_KEY_FILE = "crates/uni-common/src/semantics.rs"
+VALUE_KEY_ROOTS = (
+    "crates/uni-bulk/src/",
+    "crates/uni-common/src/",
+    "crates/uni-fork/src/",
+    "crates/uni-plugin-custom/src/",
+    "crates/uni-query-functions/src/",
+    "crates/uni-query/src/",
+    "crates/uni-store/src/",
+    "crates/uni/src/",
+)
+VALUE_KEY_SITES = Path("scripts/ci/value_key_sites.txt")
+# Who removes a site; `stays` is for one that decides no equality of values.
+VALUE_KEY_OWNERS = {"B2", "B3", "B4b", "stays"}
+
+
+def read_value_key_sites(path: Path) -> tuple[dict[tuple[str, str], int], list[str]]:
+    """((file, spelling) -> count, malformed lines) of the listing."""
+    sites: dict[tuple[str, str], int] = {}
+    problems = []
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [f.strip() for f in line.split("|", 4)]
+        if (
+            len(fields) != 5
+            or not fields[2].isdigit()
+            or fields[3] not in VALUE_KEY_OWNERS
+            or not fields[4]
+            or (fields[0], fields[1]) in sites
+        ):
+            problems.append(
+                f"value-key: line {n} of the listing is not a new "
+                "`file | spelling | count | owner | reason`"
+            )
+            continue
+        sites[(fields[0], fields[1])] = int(fields[2])
+    return sites, problems
+
+
+def check_value_keys(root: Path, listing: Path) -> list[str]:
+    counts: dict[tuple[str, str], list[int]] = {}
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(VALUE_KEY_ROOTS) or rel == VALUE_KEY_FILE:
+            continue
+        # A file of unit tests is test code as a `mod tests` block is.
+        if path.name == "tests.rs":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, line in production_matches(text, VALUE_KEY):
+            counts.setdefault((rel, " ".join(name.split())), []).append(line)
+    sites, problems = read_value_key_sites(listing)
+    for (rel, name), lines in sorted(counts.items()):
+        allowed = sites.get((rel, name), 0)
+        where = ", ".join(f"{rel}:{n}" for n in lines)
+        if len(lines) > allowed:
+            problems.append(
+                f"value-key: `{name}` at {where} compares or keys values outside "
+                f"{VALUE_KEY_FILE} ({allowed} listed)"
+            )
+        elif len(lines) < allowed:
+            problems.append(
+                f"value-key: `{name}` appears {len(lines)} times in {rel}, and {allowed} "
+                "are listed: lower the count"
+            )
+    for rel, name in sorted(sites.keys() - counts.keys()):
+        problems.append(
+            f"value-key: `{name}` is no longer in {rel}: remove its line from the listing"
+        )
     return problems
 
 
@@ -1787,11 +1882,13 @@ def main() -> int:
     parser.add_argument("--registry", type=Path, default=None)
     parser.add_argument("--exhaustive", type=Path, default=None)
     parser.add_argument("--consumed", type=Path, default=None)
+    parser.add_argument("--value-keys", type=Path, default=None)
     args = parser.parse_args()
     root = args.root.resolve()
     registry = args.registry or (root / REGISTRY)
     exhaustive = args.exhaustive or (ROOT / EXHAUSTIVE)
     consumed = args.consumed or (ROOT / CONSUMED)
+    value_keys = args.value_keys or (ROOT / VALUE_KEY_SITES)
     failpoint_problems = check_failpoint_registry(root, registry)
     construction_problems = check_fresh_construction(root)
     exhaustive_problems = check_exhaustive_match(root, exhaustive)
@@ -1802,6 +1899,7 @@ def main() -> int:
     thread_problems = check_statement_threads(root)
     classifier_problems = check_text_classifiers(root)
     constraint_problems = check_constraint_keys(root)
+    value_key_problems = check_value_keys(root, value_keys)
     binding_lock_problems = check_binding_locks(root)
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
@@ -1821,6 +1919,7 @@ def main() -> int:
         + thread_problems
         + classifier_problems
         + constraint_problems
+        + value_key_problems
         + binding_lock_problems
         + cancel_lock_problems
         + notify_problems
@@ -1886,6 +1985,13 @@ def main() -> int:
                 "`key_slots`, `HorizonProbe`) instead of building the key; a site that must "
                 "goes in CONSTRAINT_KEY_ALLOWLIST with its reason"
             )
+        if value_key_problems:
+            print(
+                "\nfix: compare and key values with `uni_common::semantics` (`equals`, "
+                "`compare`, `equality_key`, `equivalence_key`, `order_key`, `key_domain`); a "
+                "site that decides no equality of values goes in scripts/ci/value_key_sites.txt "
+                "as `stays` with its reason, and a removed copy leaves the list"
+            )
         if consumed_problems:
             print(
                 "\nfix: read option maps through `uni_common::options::OptionMap` and end with "
@@ -1941,6 +2047,8 @@ def main() -> int:
         f"{len(read_exhaustive(exhaustive))} exhaustive matches keep their lint; "
         f"CRDTs decoded only in uni_crdt::decode; "
         f"constraint keys built only in runtime/constraints.rs; "
+        f"values compared and keyed only in uni_common::semantics "
+        f"({len(read_value_key_sites(value_keys)[0])} listed sites); "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"statement threads only through StatementScope ({len(THREAD_ALLOWLIST)} allowlisted); "
