@@ -417,6 +417,10 @@ A policy should deny verbs it does not know.
 An error can still tell a principal that something exists: `DELETE n` (without
 `DETACH`) fails when `n` has a relationship of any type.
 
+The order of rows can do the same. Without `ORDER BY` it is not specified, and after an
+`OPTIONAL MATCH` it can differ when a node has a barred relationship, though the rows are the
+same. Add `ORDER BY` where that matters.
+
 ### Declared procedures, functions and triggers
 
 What `uni.plugin.declare*` declares belongs to the principal that declared it
