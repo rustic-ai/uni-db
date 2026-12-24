@@ -372,7 +372,8 @@ fn push_f32s(items: &[f32], buf: &mut Vec<u8>) {
     for f in items {
         // One bit pattern for both zeros and one for every NaN.
         let canonical = match *f {
-            f if f == 0.0 => 0.0,
+            // Matches -0.0 too.
+            0.0 => 0.0,
             f if f.is_nan() => f32::NAN,
             f => f,
         };
