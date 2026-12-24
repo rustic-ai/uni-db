@@ -370,6 +370,14 @@ async fn constraint_and_grouping_keys_agree() -> Result<()> {
         ("[[], [1]]", "[[1], []]", false),
         ("[true]", "['true']", false),
         ("[9007199254740993]", "[9007199254740992.0]", false),
+        // Three levels and more are encoded in another form than fewer.
+        ("[[[[1]]]]", "[[[[1.0]]]]", true),
+        ("[[[[1]]]]", "[[[[2]]]]", false),
+        ("[[[[1]]]]", "[[[1]]]", false),
+        ("[1, [[[[2]]]]]", "[1.0, [[[[2.0]]]]]", true),
+        ("{a: {b: {c: {d: [1]}}}}", "{a: {b: {c: {d: [1.0]}}}}", true),
+        ("{a: {b: {c: {d: [1]}}}}", "{a: {b: {c: {e: [1]}}}}", false),
+        ("[{a: [{b: [-0.0]}]}]", "[{a: [{b: [0]}]}]", true),
         // Both encodings are 1 KB or more, where grouping uses a digest.
         ("range(1, 500)", "[x IN range(1, 500) | x * 1.0]", true),
         ("range(1, 500)", "range(1, 499) + [501]", false),
