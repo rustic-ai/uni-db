@@ -19,6 +19,7 @@
 
 // Rust guideline compliant
 
+mod check;
 mod equality;
 mod functions;
 mod order;

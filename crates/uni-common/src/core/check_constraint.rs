@@ -28,6 +28,13 @@
 //! was simply never updated. This module takes the union of what actually ran:
 //! bulk's numeric coercion plus the writer's warnings.
 //!
+//! # Values
+//!
+//! Operands compare as they do in a query ([`crate::semantics`]): numbers by
+//! exact value, and NaN neither equal to anything nor before or after it. So
+//! `CHECK (x >= 5)` refuses NaN and `CHECK (x <> 5)` accepts it. Values of two kinds
+//! have no order, and an ordering between them is an error.
+//!
 //! # Shape constraints
 //!
 //! [`evaluate`] is a free, **synchronous** function returning
@@ -62,6 +69,7 @@ use std::cmp::Ordering;
 
 use anyhow::{Result, anyhow};
 
+use crate::semantics::{compare, equals};
 use crate::{Properties, Value};
 
 /// Evaluate a `CHECK` constraint expression against a property bag.
@@ -100,31 +108,31 @@ pub fn evaluate(expression: &str, properties: &Properties) -> Result<bool> {
 
     let target_val = parse_target(val_str);
 
+    // The literal is no null, a list or a map, so equality is never unknown.
+    let equal = || equals(prop_val, &target_val) == Some(true);
     match op {
-        // Route numeric equality through `compare_values` so Int/Float coerce,
-        // matching the ordering operators below. `Value`'s `PartialEq` is
-        // type-strict and has no Int/Float arm, so `Float(5.0) == Int(5)` would
-        // otherwise be false. Non-numeric operands keep strict structural
-        // equality.
-        "=" | "==" => Ok(if prop_val.is_number() && target_val.is_number() {
-            compare_values(prop_val, &target_val)?.is_eq()
-        } else {
-            prop_val == &target_val
-        }),
-        "!=" | "<>" => Ok(if prop_val.is_number() && target_val.is_number() {
-            !compare_values(prop_val, &target_val)?.is_eq()
-        } else {
-            prop_val != &target_val
-        }),
-        ">" => Ok(compare_values(prop_val, &target_val)?.is_gt()),
-        "<" => Ok(compare_values(prop_val, &target_val)?.is_lt()),
-        ">=" => Ok(compare_values(prop_val, &target_val)?.is_ge()),
-        "<=" => Ok(compare_values(prop_val, &target_val)?.is_le()),
+        "=" | "==" => Ok(equal()),
+        "!=" | "<>" => Ok(!equal()),
+        ">" => ordered(prop_val, &target_val, Ordering::is_gt),
+        "<" => ordered(prop_val, &target_val, Ordering::is_lt),
+        ">=" => ordered(prop_val, &target_val, Ordering::is_ge),
+        "<=" => ordered(prop_val, &target_val, Ordering::is_le),
         _ => {
             tracing::warn!("Unsupported operator '{}' in CHECK constraint", op);
             Ok(true)
         }
     }
+}
+
+/// Whether an ordering operator `holds` between `a` and `b`; false for NaN.
+///
+/// # Errors
+///
+/// Returns an error when the two values are not of comparable kinds.
+fn ordered(a: &Value, b: &Value, holds: fn(Ordering) -> bool) -> Result<bool> {
+    compare(a, b)
+        .test(holds)
+        .ok_or_else(|| anyhow!("Cannot compare incompatible types: {:?} vs {:?}", a, b))
 }
 
 /// Checks that `expression` is in the grammar [`evaluate`] enforces and
@@ -271,39 +279,6 @@ fn parse_target(val_str: &str) -> Value {
     Value::String(val_str.to_string())
 }
 
-/// Compare two values for ordering.
-///
-/// Incomparable floats (NaN) compare as [`Ordering::Equal`], matching the
-/// branch-based implementations this replaces.
-///
-/// # Errors
-///
-/// Returns an error when the two values are not of comparable kinds.
-fn compare_values(a: &Value, b: &Value) -> Result<Ordering> {
-    match (a, b) {
-        (Value::Int(n1), Value::Int(n2)) => Ok(n1.cmp(n2)),
-        (Value::Float(f1), Value::Float(f2)) => Ok(f1.partial_cmp(f2).unwrap_or(Ordering::Equal)),
-        // Exact i64-vs-f64 order (no lossy `as f64` cast above 2^53); preserve
-        // the NaN-as-Equal behaviour for the degenerate case.
-        (Value::Int(n), Value::Float(f)) => Ok(if f.is_nan() {
-            Ordering::Equal
-        } else {
-            crate::cmp_i64_f64(*n, *f)
-        }),
-        (Value::Float(f), Value::Int(n)) => Ok(if f.is_nan() {
-            Ordering::Equal
-        } else {
-            crate::cmp_i64_f64(*n, *f).reverse()
-        }),
-        (Value::String(s1), Value::String(s2)) => Ok(s1.cmp(s2)),
-        _ => Err(anyhow!(
-            "Cannot compare incompatible types: {:?} vs {:?}",
-            a,
-            b
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +354,29 @@ mod tests {
         assert!(evaluate("(n.v < 6)", &p).unwrap());
         assert!(evaluate("(n.v <= 5)", &p).unwrap());
         assert!(!evaluate("(n.v > 5)", &p).unwrap());
+    }
+
+    /// NaN is in no order with a number and equal to none (TCK Comparison2
+    /// \[5\], Comparison1 \[8\]), so only `<>` holds.
+    #[test]
+    fn nan_satisfies_only_an_inequality() {
+        let p = props(&[("x", Value::Float(f64::NAN))]);
+        for target in ["5", "5.0", "0"] {
+            for op in [">=", "<=", ">", "<", "=", "=="] {
+                assert!(!evaluate(&format!("x {op} {target}"), &p).unwrap(), "{op}");
+            }
+            for op in ["<>", "!="] {
+                assert!(evaluate(&format!("x {op} {target}"), &p).unwrap(), "{op}");
+            }
+        }
+    }
+
+    /// Booleans are ordered (openCypher 9 reference, p. 28).
+    #[test]
+    fn booleans_are_ordered() {
+        let p = props(&[("b", Value::Bool(true))]);
+        assert!(evaluate("b > false", &p).unwrap());
+        assert!(!evaluate("b < true", &p).unwrap());
     }
 
     /// Unsupported shapes allow the write rather than blocking it.

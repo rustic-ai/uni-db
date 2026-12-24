@@ -17,6 +17,7 @@ pub mod locy;
 pub mod muvera;
 pub mod options;
 pub mod params;
+pub mod semantics;
 pub mod statement_limits;
 pub mod sync;
 pub mod value;

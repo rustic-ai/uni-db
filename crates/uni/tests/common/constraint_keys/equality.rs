@@ -392,7 +392,7 @@ async fn constraint_and_grouping_keys_agree() -> Result<()> {
         .chain(NESTED.iter().map(|(a, b, _)| (*a, *b)))
         .chain(APART.iter().map(|(a, b, ..)| (*a, *b)))
     {
-        let key = |v: &Value| uni_store::runtime::constraints::value_key(v);
+        let key = |v: &Value| uni_common::semantics::equality_key(v);
         let left = scalar(&db, &format!("RETURN {a} AS v")).await?;
         let right = scalar(&db, &format!("RETURN {b} AS v")).await?;
         let keys_equal = key(&left).is_some() && key(&left) == key(&right);

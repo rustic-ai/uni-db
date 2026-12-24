@@ -53,11 +53,11 @@ mod refused_write_leaves_no_trace;
 #[path = "common/ssi_occ_test.rs"]
 mod ssi_occ_test;
 // Content UIDs and stored key columns, pinned by value.
-#[path = "common/stored_encodings.rs"]
-mod stored_encodings;
 #[cfg(feature = "lance-backend")]
 #[path = "common/storage/mod.rs"]
 mod storage;
+#[path = "common/stored_encodings.rs"]
+mod stored_encodings;
 
 // --- consolidated from former standalone binaries (see docs/test_layout.md) ---
 #[path = "compaction_crdt_registry_dispatch.rs"]

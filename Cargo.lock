@@ -10548,6 +10548,7 @@ dependencies = [
  "fail",
  "multibase",
  "object_store 0.13.2",
+ "proptest",
  "rmp",
  "rmp-serde",
  "rustc-hash",

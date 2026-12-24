@@ -10,19 +10,8 @@
 //! # Equality
 //!
 //! Two keys collide exactly when openCypher's `=` holds between them, member
-//! by member ([`value_key`]):
-//!
-//! - numbers compare by value: `1` equals `1.0`, `0.0` equals `-0.0`, and
-//!   `2^53 + 1` does not equal the float `2^53`;
-//! - values of different kinds never equal: `1` and `'1'`, a date and its text;
-//! - strings compare by code points: case and Unicode normalization matter;
-//! - lists and maps compare element by element, at any depth;
-//! - points compare by coordinate system and coordinates;
-//! - a time with an offset and a datetime with a zone compare by instant,
-//!   whatever the offset or zone they are written in; a local one never equals a
-//!   zoned one;
-//! - `null` and NaN equal nothing, themselves included, so a value that is or
-//!   contains one never collides.
+//! by member ([`semantics::equality_key`]). `null` and NaN equal nothing,
+//! themselves included, so a value that is or contains one never collides.
 //!
 //! UNIQUE does not apply to a row with an absent or null member. NODE KEY
 //! refuses such a row.
@@ -46,8 +35,7 @@ use futures::StreamExt as _;
 use parking_lot::{Mutex, RwLock};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, PropertyMeta, Schema};
-use uni_common::value::EntityRef;
-use uni_common::{Properties, TemporalValue, Value};
+use uni_common::{Properties, Value, semantics};
 
 use crate::backend::table_names;
 use crate::backend::types::{CmpOp, FilterExpr, Scalar, ScanRequest};
@@ -113,236 +101,8 @@ impl<'a> Owner<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Equality keys
+// Stored form
 // ---------------------------------------------------------------------------
-
-const TAG_NULL: u8 = 0;
-const TAG_BOOL: u8 = 1;
-const TAG_INT: u8 = 2;
-const TAG_FLOAT: u8 = 3;
-const TAG_STRING: u8 = 4;
-const TAG_BYTES: u8 = 5;
-const TAG_LIST: u8 = 6;
-const TAG_MAP: u8 = 7;
-const TAG_VERTEX: u8 = 8;
-const TAG_EDGE: u8 = 9;
-const TAG_TEMPORAL: u8 = 10;
-const TAG_VECTOR: u8 = 11;
-const TAG_SPARSE: u8 = 12;
-const TAG_BITS: u8 = 13;
-const TAG_OTHER: u8 = 14;
-
-/// The bytes that two values share exactly when openCypher's `=` holds between
-/// them; `None` for a value that does not equal itself (`null`, NaN, or a list
-/// or map containing one).
-///
-/// # Examples
-/// ```
-/// use uni_common::Value;
-/// use uni_store::runtime::constraints::value_key;
-///
-/// assert_eq!(value_key(&Value::Int(1)), value_key(&Value::Float(1.0)));
-/// assert_ne!(value_key(&Value::Int(1)), value_key(&Value::String("1".into())));
-/// assert_eq!(value_key(&Value::Float(f64::NAN)), None);
-/// ```
-#[must_use]
-pub fn value_key(value: &Value) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(16);
-    push_value(value, &mut buf).then_some(buf)
-}
-
-fn push_len(len: usize, buf: &mut Vec<u8>) {
-    buf.extend_from_slice(&(len as u64).to_le_bytes());
-}
-
-fn push_bytes(tag: u8, bytes: &[u8], buf: &mut Vec<u8>) {
-    buf.push(tag);
-    push_len(bytes.len(), buf);
-    buf.extend_from_slice(bytes);
-}
-
-/// One bit pattern per `f32` value: both zeros share one, and so do all NaNs,
-/// which the language's `=` takes for equal inside a vector.
-fn canonical_f32(f: f32) -> [u8; 4] {
-    if f == 0.0 {
-        0.0f32.to_le_bytes()
-    } else if f.is_nan() {
-        f32::NAN.to_le_bytes()
-    } else {
-        f.to_le_bytes()
-    }
-}
-
-/// Appends `value`'s key; `false` when the value does not equal itself. The
-/// encoding is self-delimiting, so concatenated values cannot run together.
-fn push_value(value: &Value, buf: &mut Vec<u8>) -> bool {
-    // An entity compares by identity, in either of its encodings.
-    if let Some(entity) = value.entity_ref() {
-        let (tag, id) = match entity {
-            EntityRef::Vertex(vid) => (TAG_VERTEX, vid.as_u64()),
-            EntityRef::Edge(eid) => (TAG_EDGE, eid.as_u64()),
-        };
-        buf.push(tag);
-        buf.extend_from_slice(&id.to_le_bytes());
-        return true;
-    }
-    match value {
-        Value::Null => {
-            buf.push(TAG_NULL);
-            false
-        }
-        Value::Bool(b) => {
-            buf.extend_from_slice(&[TAG_BOOL, u8::from(*b)]);
-            true
-        }
-        Value::Int(i) => {
-            buf.push(TAG_INT);
-            buf.extend_from_slice(&i.to_le_bytes());
-            true
-        }
-        // An integral float an `i64` holds exactly is that integer.
-        Value::Float(f) => match uni_common::f64_to_exact_i64(*f) {
-            Some(i) => push_value(&Value::Int(i), buf),
-            None => {
-                buf.push(TAG_FLOAT);
-                buf.extend_from_slice(&f.to_bits().to_le_bytes());
-                !f.is_nan()
-            }
-        },
-        Value::String(s) => {
-            push_bytes(TAG_STRING, s.as_bytes(), buf);
-            true
-        }
-        Value::Bytes(b) => {
-            push_bytes(TAG_BYTES, b, buf);
-            true
-        }
-        Value::BinaryVector(b) => {
-            push_bytes(TAG_BITS, b, buf);
-            true
-        }
-        Value::List(items) => {
-            buf.push(TAG_LIST);
-            push_len(items.len(), buf);
-            // Every member is encoded, also after one that equals nothing.
-            let mut equal = true;
-            for item in items {
-                equal &= push_value(item, buf);
-            }
-            equal
-        }
-        Value::Map(map) => {
-            // A point is a map whose absent coordinate is a null: a 2-D
-            // Cartesian one has `z: null`, and equals itself all the same.
-            let point = is_point(map);
-            let mut entries: Vec<_> = map
-                .iter()
-                .filter(|(_, v)| !(point && v.is_null()))
-                .collect();
-            entries.sort_unstable_by_key(|(k, _)| *k);
-            buf.push(TAG_MAP);
-            push_len(entries.len(), buf);
-            let mut equal = true;
-            for (k, v) in entries {
-                push_bytes(TAG_STRING, k.as_bytes(), buf);
-                equal &= push_value(v, buf);
-            }
-            equal
-        }
-        Value::Vector(items) => {
-            buf.push(TAG_VECTOR);
-            push_len(items.len(), buf);
-            for f in items {
-                buf.extend_from_slice(&canonical_f32(*f));
-            }
-            true
-        }
-        Value::SparseVector { indices, values } => {
-            buf.push(TAG_SPARSE);
-            push_len(indices.len(), buf);
-            for i in indices {
-                buf.extend_from_slice(&i.to_le_bytes());
-            }
-            push_len(values.len(), buf);
-            for f in values {
-                buf.extend_from_slice(&canonical_f32(*f));
-            }
-            true
-        }
-        Value::Temporal(t) => {
-            push_temporal(t, buf);
-            true
-        }
-        // A path, or a kind added later: not storable as a property. Its codec
-        // bytes keep unequal values apart.
-        other => {
-            push_bytes(
-                TAG_OTHER,
-                &uni_common::cypher_value_codec::encode(other),
-                buf,
-            );
-            true
-        }
-    }
-}
-
-/// Whether `map` is what `point(...)` builds.
-fn is_point(map: &HashMap<String, Value>) -> bool {
-    map.get("type").and_then(Value::as_str) == Some("Point")
-        && map.get("crs").is_some_and(|crs| crs.as_str().is_some())
-}
-
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-
-fn push_temporal(t: &TemporalValue, buf: &mut Vec<u8>) {
-    buf.push(TAG_TEMPORAL);
-    match t {
-        TemporalValue::Date { days_since_epoch } => {
-            buf.push(0);
-            buf.extend_from_slice(&days_since_epoch.to_le_bytes());
-        }
-        TemporalValue::LocalTime {
-            nanos_since_midnight,
-        } => {
-            buf.push(1);
-            buf.extend_from_slice(&nanos_since_midnight.to_le_bytes());
-        }
-        TemporalValue::Time {
-            nanos_since_midnight,
-            offset_seconds,
-        } => {
-            buf.push(2);
-            let utc = nanos_since_midnight - i64::from(*offset_seconds) * NANOS_PER_SECOND;
-            buf.extend_from_slice(&utc.to_le_bytes());
-        }
-        TemporalValue::LocalDateTime { nanos_since_epoch } => {
-            buf.push(3);
-            buf.extend_from_slice(&nanos_since_epoch.to_le_bytes());
-        }
-        TemporalValue::DateTime {
-            nanos_since_epoch, ..
-        } => {
-            buf.push(4);
-            buf.extend_from_slice(&nanos_since_epoch.to_le_bytes());
-        }
-        TemporalValue::Duration {
-            months,
-            days,
-            nanos,
-        } => {
-            buf.push(5);
-            for part in [months, days, nanos] {
-                buf.extend_from_slice(&part.to_le_bytes());
-            }
-        }
-        TemporalValue::Btic { lo, hi, meta } => {
-            buf.push(6);
-            buf.extend_from_slice(&lo.to_le_bytes());
-            buf.extend_from_slice(&hi.to_le_bytes());
-            buf.extend_from_slice(&meta.to_le_bytes());
-        }
-    }
-}
 
 /// Whether a column of `declared` returns every value it accepts unchanged, so
 /// that [`stored_form`] has nothing to do.
@@ -388,7 +148,7 @@ fn stored_form(declared: &DataType, value: &Value) -> Value {
 // ---------------------------------------------------------------------------
 
 /// Serializes a composite key: `u32` length of the shape, the shape (owner and
-/// sorted property names), then each value's [`value_key`] bytes.
+/// sorted property names), then each value's [`semantics::push_key`] bytes.
 ///
 /// The order of `key_values` does not matter. A key holding a value that does
 /// not equal itself is serialized too; such a key must not be compared, and
@@ -399,7 +159,7 @@ pub fn serialize_constraint_key(owner: &str, key_values: &[(String, Value)]) -> 
     sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut buf = shape_prefix(owner, sorted.iter().map(|(name, _)| name.as_str()));
     for (_, value) in sorted {
-        push_value(value, &mut buf);
+        semantics::push_key(value, &mut buf);
     }
     buf
 }
@@ -407,10 +167,12 @@ pub fn serialize_constraint_key(owner: &str, key_values: &[(String, Value)]) -> 
 /// The length-prefixed shape of keys over `names`, which must be sorted.
 fn shape_prefix<'a>(owner: &str, names: impl Iterator<Item = &'a str>) -> Vec<u8> {
     let mut buf = vec![0; SHAPE_LEN_BYTES];
-    push_bytes(TAG_STRING, owner.as_bytes(), &mut buf);
-    for name in names {
-        push_bytes(TAG_STRING, name.as_bytes(), &mut buf);
-    }
+    let mut push = |name: &str| {
+        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+    };
+    push(owner);
+    names.for_each(&mut push);
     let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     buf[..SHAPE_LEN_BYTES].copy_from_slice(&len.to_le_bytes());
     buf
@@ -490,7 +252,7 @@ fn key_over(
                 None => value.clone(),
             };
             // Absent, null and NaN alike: nothing equals it.
-            value_key(&value).map(|_| (name.clone(), value))
+            semantics::equality_key(&value).map(|_| (name.clone(), value))
         })
         .collect::<Option<Vec<_>>>()?;
     (!values.is_empty()).then(|| RowKey {
@@ -1605,8 +1367,8 @@ mod tests {
             key(&[("a", text("x")), ("b", text("y:z"))])
         );
         assert_ne!(
-            value_key(&Value::List(vec![text("a|b")])),
-            value_key(&Value::List(vec![text("a"), text("b")]))
+            semantics::equality_key(&Value::List(vec![text("a|b")])),
+            semantics::equality_key(&Value::List(vec![text("a"), text("b")]))
         );
     }
 
@@ -1621,13 +1383,16 @@ mod tests {
                 ("z".to_string(), z),
             ]))
         };
-        let flat = value_key(&point(1.0, Value::Null));
+        let flat = semantics::equality_key(&point(1.0, Value::Null));
         assert!(flat.is_some());
-        assert_ne!(flat, value_key(&point(3.0, Value::Null)));
-        assert_ne!(flat, value_key(&point(1.0, Value::Float(0.0))));
+        assert_ne!(flat, semantics::equality_key(&point(3.0, Value::Null)));
+        assert_ne!(
+            flat,
+            semantics::equality_key(&point(1.0, Value::Float(0.0)))
+        );
         // A null in any other map still equals nothing.
         let map = Value::Map(HashMap::from([("z".to_string(), Value::Null)]));
-        assert_eq!(value_key(&map), None);
+        assert_eq!(semantics::equality_key(&map), None);
     }
 
     #[test]
