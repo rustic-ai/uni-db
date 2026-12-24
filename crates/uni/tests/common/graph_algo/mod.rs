@@ -5,6 +5,7 @@ pub mod deep_graphs;
 pub mod graph_compute_epochs;
 pub mod graph_compute_l0_ladder;
 pub mod graph_compute_pagerank;
+pub mod host_query_scopes;
 pub mod named_projection;
 pub mod pregel_algos;
 pub mod projection_contract;

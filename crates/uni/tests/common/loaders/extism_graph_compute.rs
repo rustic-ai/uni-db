@@ -79,14 +79,14 @@ async fn extism_guest_ppr_via_call() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let outcome = db.load_wasm_extism(&loader, &bytes, &host_grants, &registrar_caps)?;
@@ -158,14 +158,14 @@ async fn extism_guest_emits_two_declared_columns() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_wasm_extism(&loader, &bytes, &host_grants, &registrar_caps)?;
@@ -242,14 +242,14 @@ async fn extism_guest_reads_a_named_scope_from_its_graphs_map() -> anyhow::Resul
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_wasm_extism(&loader, &bytes, &host_grants, &registrar_caps)?;

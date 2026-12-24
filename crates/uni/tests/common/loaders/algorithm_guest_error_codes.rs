@@ -63,7 +63,7 @@ fn graph_caps() -> CapabilitySet {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ])
 }
@@ -73,7 +73,7 @@ fn host_grants() -> CapabilitySet {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ])
 }
@@ -151,7 +151,7 @@ mod wasm {
     use std::sync::Arc;
     use uni_plugin_builtin::algorithms::graph_compute::GraphComputeRegistry;
 
-    const MANIFEST: &str = r#"{"id":"t.wg","version":"0.1.0","capabilities":[{"kind":"graph-compute"},{"kind":"host-query","read_only":true,"scopes":[]}]}"#;
+    const MANIFEST: &str = r#"{"id":"t.wg","version":"0.1.0","capabilities":[{"kind":"graph-compute"},{"kind":"host-query","read_only":true,"scopes":["**"]}]}"#;
 
     /// Algorithms are told apart by qname length inside the guest (6, 7 and 8
     /// bytes).
@@ -256,7 +256,7 @@ mod extism {
     use std::sync::Arc;
     use uni_plugin_builtin::algorithms::graph_compute::GraphComputeRegistry;
 
-    const MANIFEST: &str = r#"{"id":"t.xg","version":"0.1.0","abi-extism":"^1","capabilities":[{"kind":"graph-compute"},{"kind":"host-query","read_only":true,"scopes":[]}]}"#;
+    const MANIFEST: &str = r#"{"id":"t.xg","version":"0.1.0","abi-extism":"^1","capabilities":[{"kind":"graph-compute"},{"kind":"host-query","read_only":true,"scopes":["**"]}]}"#;
     const REGISTER: &str = r#"{"entries":[{"kind":"algorithm","qname":"t.xg.c","args":[],"yields":["nodeId:int","score:float"]},{"kind":"algorithm","qname":"t.xg.rr","args":[],"yields":["nodeId:int","score:float"]},{"kind":"algorithm","qname":"t.xg.ttt","args":[],"yields":["nodeId:int","score:float"]}]}"#;
 
     /// An Extism guest against the kernel imports: `manifest` / `register`

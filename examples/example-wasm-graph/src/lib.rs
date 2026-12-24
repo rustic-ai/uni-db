@@ -113,7 +113,7 @@ impl Guest for GraphPlugin {
             "version": "0.1.0",
             "capabilities": [
                 {"kind": "graph-compute"},
-                {"kind": "host-query", "read_only": true, "scopes": []}
+                {"kind": "host-query", "read_only": true, "scopes": ["**"]}
             ],
             "determinism": "pure",
             "description": "Personalized PageRank via the host-graph interface."

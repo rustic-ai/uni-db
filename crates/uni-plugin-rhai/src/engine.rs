@@ -189,8 +189,8 @@ mod tests {
         host_fns.register(RhaiHostFnSpec {
             name: "uni.fs.read".to_owned(),
             required_capability: Some(Capability::Filesystem {
-                read: vec!["/data/**".into()],
-                write: vec![],
+                read: uni_plugin::AllowList::only(["/data/**"]).unwrap(),
+                write: uni_plugin::AllowList::nothing(),
             }),
             docs: String::new(),
             register: Arc::new(|engine: &mut Engine, _caps: &CapabilitySet| {
@@ -206,8 +206,8 @@ mod tests {
     fn granted_host_fn_callable() {
         let mut host_fns = RhaiHostFnRegistry::new();
         let cap = Capability::Filesystem {
-            read: vec!["/data/**".into()],
-            write: vec![],
+            read: uni_plugin::AllowList::only(["/data/**"]).unwrap(),
+            write: uni_plugin::AllowList::nothing(),
         };
         host_fns.register(RhaiHostFnSpec {
             name: "uni.fs.read".to_owned(),

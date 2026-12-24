@@ -47,7 +47,7 @@ fn kms_grant_exposes_kms_fns_only() {
     // host grants only Kms. Effective therefore contains Kms but not Network.
     let manifest = r#"{"id":"a.b","version":"0.0.1","capabilities":["kms","network"]}"#;
     let grants = CapabilitySet::from_iter_of([Capability::Kms {
-        key_ids: vec!["*".into()],
+        key_ids: uni_plugin::AllowList::everything(),
     }]);
     let prepared = loader.prepare(manifest.as_bytes(), &grants).unwrap();
 
@@ -91,13 +91,13 @@ fn granted_service_fns_build_against_real_wasm() {
     let manifest = r#"{"id":"a.b","version":"0.0.1","capabilities":["kms","secret","network"]}"#;
     let grants = CapabilitySet::from_iter_of([
         Capability::Kms {
-            key_ids: vec!["*".into()],
+            key_ids: uni_plugin::AllowList::everything(),
         },
         Capability::Secret {
-            ids: vec!["*".into()],
+            ids: uni_plugin::AllowList::everything(),
         },
         Capability::Network {
-            allow: vec!["**".into()],
+            allow: uni_plugin::AllowList::everything(),
         },
     ]);
     let prepared = loader.prepare(manifest.as_bytes(), &grants).unwrap();

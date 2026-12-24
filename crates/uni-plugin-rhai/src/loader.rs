@@ -208,6 +208,7 @@ impl RhaiLoader {
 
         // Phase 3: register entries.
         registrar.set_plugin_id(plugin_id.clone());
+        registrar.limit_call_capabilities(&effective);
 
         // Per proposal §10.2 / §M7: only register entries whose
         // declared capability is in the effective set. Entries whose
@@ -328,12 +329,12 @@ fn build_procedure_signature(entry: &ProcedureEntry) -> Result<ProcedureSignatur
         })
         .collect::<Result<_, RhaiError>>()?;
 
-    let mode = match entry.mode.trim().to_ascii_lowercase().as_str() {
-        "write" => ProcedureMode::Write,
-        "schema" => ProcedureMode::Schema,
-        "dbms" => ProcedureMode::Dbms,
-        _ => ProcedureMode::Read,
-    };
+    let mode = ProcedureMode::from_name(&entry.mode).ok_or_else(|| {
+        RhaiError::ManifestInvalid(format!(
+            "procedure `{}` declares unknown mode `{}`; expected read, write, schema or dbms",
+            entry.name, entry.mode
+        ))
+    })?;
     let side_effects = match mode {
         ProcedureMode::Read => SideEffects::ReadOnly,
         _ => SideEffects::Writes,
@@ -433,7 +434,7 @@ fn derive_declared_capabilities(m: &RhaiManifest) -> CapabilitySet {
         set.insert(Capability::GraphCompute);
         set.insert(Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         });
     }
     set

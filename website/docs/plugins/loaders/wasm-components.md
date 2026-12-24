@@ -40,8 +40,10 @@ host's grants and reports the result as `effective_capabilities` /
 `host-log` (plugin-side tracing) and `host-trace-context` (W3C `traceparent`
 propagation). The capability-gated `host-net` interface (HTTP GET/POST) is added
 to the linker only when `Network` is granted — a plugin importing it without the
-grant fails at link time, and the host additionally enforces the granted URL
-allow-list and byte/timeout ceilings at call time. `host-graph` and `host-arena`
+grant fails at link time, and the host additionally enforces the granted
+[URL patterns](../trust-and-capabilities.md#url-patterns) and byte/timeout
+ceilings at call time. The `manifest` export runs before anything is granted, so
+a request it makes is refused. `host-graph` and `host-arena`
 (the GraphCompute kernels an `algorithm-plugin` drives) are linked only when
 `GraphCompute` is granted. (`host-fs` is not yet exposed on the Component Model;
 [Extism](extism.md) wires HTTP, KMS, secret and GraphCompute host functions, and
@@ -340,7 +342,7 @@ to project the graph).
 Internally the loader does a two-pass negotiation: it instantiates once
 to read the `manifest` export, intersects the declared capabilities with
 the host grants, rebuilds the engine with the effective capability set (and
-any per-call fuel / memory / timeout limits from the manifest), then reads
+any per-call fuel / memory / timeout limits from the manifest, lowered to the granted quotas), then reads
 the `register` export and installs an adapter for each qname.
 
 A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /

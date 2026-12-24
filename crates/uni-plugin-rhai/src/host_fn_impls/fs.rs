@@ -36,8 +36,8 @@ use crate::loader::RhaiLoader;
 /// effective capability set contains a `Filesystem` variant.
 pub fn register(loader: &mut RhaiLoader) {
     let placeholder = Capability::Filesystem {
-        read: vec!["**".into()],
-        write: vec!["**".into()],
+        read: uni_plugin::AllowList::everything(),
+        write: uni_plugin::AllowList::everything(),
     };
     loader.host_fns_mut().register(RhaiHostFnSpec::gated(
         "uni.fs.read",
@@ -75,8 +75,7 @@ fn register_fs_write(engine: &mut Engine, caps: &CapabilitySet) {
 
 fn read(caps: &CapabilitySet, path: &str) -> Result<String, String> {
     let resolved = resolve_granted(path, "read", |p| {
-        caps.iter()
-            .any(|c| c.filesystem_read_allows(&p.to_string_lossy()))
+        caps.iter().any(|c| c.filesystem_read_allows(p))
     })?;
     let bytes = confined::read(&resolved).map_err(|e| format!("`{path}`: {e}"))?;
     String::from_utf8(bytes).map_err(|_| format!("`{path}` is not UTF-8"))
@@ -84,8 +83,7 @@ fn read(caps: &CapabilitySet, path: &str) -> Result<String, String> {
 
 fn write(caps: &CapabilitySet, path: &str, data: &str) -> Result<(), String> {
     let resolved = resolve_granted(path, "write", |p| {
-        caps.iter()
-            .any(|c| c.filesystem_write_allows(&p.to_string_lossy()))
+        caps.iter().any(|c| c.filesystem_write_allows(p))
     })?;
     confined::write(&resolved, data.as_bytes()).map_err(|e| format!("`{path}`: {e}"))
 }
@@ -128,8 +126,8 @@ fn resolve_granted(
 #[doc(hidden)]
 pub fn _register_for_test(reg: &mut RhaiHostFnRegistry) {
     let cap = Capability::Filesystem {
-        read: vec!["**".into()],
-        write: vec![],
+        read: uni_plugin::AllowList::everything(),
+        write: uni_plugin::AllowList::nothing(),
     };
     reg.register(RhaiHostFnSpec {
         name: "uni.fs.read".into(),

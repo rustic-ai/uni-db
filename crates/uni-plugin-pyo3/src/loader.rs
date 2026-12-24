@@ -491,7 +491,7 @@ fn derive_declared_capabilities(m: &PyManifest) -> CapabilitySet {
         set.insert(Capability::GraphCompute);
         set.insert(Capability::HostQuery {
             read_only: true,
-            scopes: vec![],
+            scopes: uni_plugin::AllowList::everything(),
         });
     }
     set

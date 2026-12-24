@@ -52,12 +52,12 @@ struct RecordingEgress {
 impl HttpEgress for RecordingEgress {
     fn get(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         _timeout: Duration,
         _max_bytes: usize,
         _traceparent: Option<&str>,
     ) -> Result<HttpResponse, FnError> {
-        *self.last_url.lock().unwrap() = Some(url.to_owned());
+        *self.last_url.lock().unwrap() = Some(url.to_string());
         Ok(HttpResponse {
             status: 200,
             body: b"pong".to_vec(),
@@ -65,13 +65,13 @@ impl HttpEgress for RecordingEgress {
     }
     fn post(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         _body: &[u8],
         _timeout: Duration,
         _max_bytes: usize,
         _traceparent: Option<&str>,
     ) -> Result<HttpResponse, FnError> {
-        *self.last_url.lock().unwrap() = Some(url.to_owned());
+        *self.last_url.lock().unwrap() = Some(url.to_string());
         Ok(HttpResponse {
             status: 200,
             body: Vec::new(),
@@ -85,7 +85,7 @@ fn network_grant() -> CapabilitySet {
     CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Network {
-            allow: vec!["**".into()],
+            allow: uni_plugin::AllowList::everything(),
         },
     ])
 }

@@ -95,8 +95,8 @@ fn instantiate_filters_host_fns_through_effective_capabilities() {
         HostFnSpec {
             name: "host_fs_read".to_owned(),
             required_capability: Some(Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: uni_plugin::AllowList::nothing(),
+                write: uni_plugin::AllowList::nothing(),
             }),
             docs: "Filesystem-gated".to_owned(),
         },

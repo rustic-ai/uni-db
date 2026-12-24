@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::capability::{Capability, CapabilitySet};
 use crate::errors::FnError;
+use crate::url_pattern::{PermittedUrl, UrlRefusal};
 
 /// A signing / verification service backing the `uni.kms.*` host functions.
 ///
@@ -55,10 +56,13 @@ pub struct HttpResponse {
 /// Methods are synchronous because the Rhai engine runs scripts synchronously
 /// (inside DataFusion scalar/procedure execution). Implementations must be safe
 /// to call from within a Tokio runtime context — e.g. by running the request on
-/// a dedicated OS thread rather than blocking a Tokio worker. URL allow-listing,
-/// timeout, and response-size limits are enforced by the caller against the
-/// plugin's granted [`crate::Capability::Network`]; the `timeout` and
-/// `max_bytes` arguments carry those decisions into the request.
+/// a dedicated OS thread rather than blocking a Tokio worker.
+///
+/// The URL has been checked against the plugin's granted
+/// [`crate::Capability::Network`]: a [`PermittedUrl`] exists only after that
+/// check. Request [`PermittedUrl::as_url`] as it is, and do not follow
+/// redirects: where they lead has not been checked. `timeout` and `max_bytes`
+/// carry the caller's limits into the request.
 ///
 /// `traceparent`, when `Some`, is injected as the W3C `traceparent` request
 /// header so the host's trace context propagates across the plugin boundary
@@ -71,7 +75,7 @@ pub trait HttpEgress: Send + Sync {
     /// Returns [`FnError`] on connection, timeout, or transport failure.
     fn get(
         &self,
-        url: &str,
+        url: &PermittedUrl,
         timeout: Duration,
         max_bytes: usize,
         traceparent: Option<&str>,
@@ -85,7 +89,7 @@ pub trait HttpEgress: Send + Sync {
     /// Returns [`FnError`] on connection, timeout, or transport failure.
     fn post(
         &self,
-        url: &str,
+        url: &PermittedUrl,
         body: &[u8],
         timeout: Duration,
         max_bytes: usize,
@@ -117,8 +121,8 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// changing its published error contract.
 #[derive(Debug)]
 pub enum HttpPolicyError {
-    /// The URL is outside the granted [`Capability::Network`] allow-list.
-    NotAllowed,
+    /// No granted [`Capability::Network`] admits the URL.
+    NotAllowed(UrlRefusal),
     /// No [`HttpEgress`] implementation was wired in.
     NoEgress,
     /// The transport itself failed.
@@ -129,15 +133,16 @@ pub enum HttpPolicyError {
 
 /// Resolve the per-call HTTP timeout from the granted capabilities.
 ///
-/// The first [`Capability::WallClockMillisPerCall`] in the set wins; absent
+/// The lowest [`Capability::WallClockMillisPerCall`] in the set holds; absent
 /// one, [`DEFAULT_HTTP_TIMEOUT`].
 #[must_use]
 pub fn resolve_http_timeout(caps: &CapabilitySet) -> Duration {
     caps.iter()
-        .find_map(|c| match c {
+        .filter_map(|c| match c {
             Capability::WallClockMillisPerCall(ms) => Some(Duration::from_millis(*ms)),
             _ => None,
         })
+        .min()
         .unwrap_or(DEFAULT_HTTP_TIMEOUT)
 }
 
@@ -158,15 +163,13 @@ pub fn http_request(
     body: Option<&[u8]>,
     traceparent: Option<&str>,
 ) -> Result<HttpResponse, HttpPolicyError> {
-    if !caps.iter().any(|c| c.network_allows(url)) {
-        return Err(HttpPolicyError::NotAllowed);
-    }
+    let url = caps.permit_url(url).map_err(HttpPolicyError::NotAllowed)?;
     let egress = egress.ok_or(HttpPolicyError::NoEgress)?;
     let timeout = resolve_http_timeout(caps);
 
     let response = match body {
-        Some(b) => egress.post(url, b, timeout, MAX_HTTP_RESPONSE_BYTES, traceparent),
-        None => egress.get(url, timeout, MAX_HTTP_RESPONSE_BYTES, traceparent),
+        Some(b) => egress.post(&url, b, timeout, MAX_HTTP_RESPONSE_BYTES, traceparent),
+        None => egress.get(&url, timeout, MAX_HTTP_RESPONSE_BYTES, traceparent),
     }
     .map_err(HttpPolicyError::Transport)?;
 

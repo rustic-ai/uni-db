@@ -96,17 +96,17 @@ bytes (the `allow()` shape-only path) is **rejected**, not waved through.
 
 ### Artifact hash-pinning
 
-`PluginTrustConfig::pinned_artifacts` is a set of Blake3 hex digests. Left empty
-(the default) pinning is off. When populated, every loader entry point that
-receives payload bytes — WASM component, Extism, Rhai, PyO3 — rejects a payload
-whose digest is not in the set, before it is instantiated and before any
-capability is granted.
+`PluginTrustConfig::pinned_artifacts` is an optional set of Blake3 hex digests.
+With `None` (the default) pinning is off. With a set, every loader entry point
+that receives payload bytes — WASM component, Extism, Rhai, PyO3 — rejects a
+payload whose digest is not in it, before it is instantiated and before any
+capability is granted. An empty set refuses every artifact.
 
 ```rust
 let mut trust = PluginTrustConfig::default();
-trust.pinned_artifacts.insert(
+trust.pinned_artifacts = Some(BTreeSet::from([
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
-);
+]));
 ```
 
 The pin is deliberately **external** to the artifact. A digest carried inside a
@@ -151,7 +151,7 @@ the `grants` argument is a list of capability *name* strings. Common grants:
 | `Algorithm` | Register graph algorithms |
 | `GraphCompute` | Drive the GraphCompute coarse kernels (guest-authored graph algorithms) |
 | `Filesystem` | Filesystem read/write host import |
-| `Network` | HTTP/TCP egress host import |
+| `Network` | HTTP egress host import |
 | `HostQuery` | Query back into the host session (also: project a graph for `GraphCompute`) |
 | `Kms` | KMS sign/verify host import |
 | `Secret` | Acquire named secret handles |
@@ -162,13 +162,92 @@ surfaces — is the single source of truth in `uni_plugin::Capability`; see the
 guest-authored graph algorithm needs the triple `Algorithm` + `GraphCompute` +
 `HostQuery`.
 
+### Allow-lists
+
+`Network`, `Filesystem`, `HostQuery`, `Kms`, `Secret` and `Config` carry lists of
+what they reach. An empty or omitted list reaches **nothing**; `["**"]` (or
+`["*"]`) alone reaches **everything**. The two are different values
+(`AllowList::nothing()` and `AllowList::everything()` in Rust), and a pattern that
+does not parse refuses the manifest or the grant.
+
+The effective list admits only what both the plugin's and the host's list admit.
+Two lists with nothing in common leave the capability in the effective set
+reaching nothing, and it is reported in `denied_capabilities`. When two patterns
+overlap without one containing the other (`*-eu` and `prod-*`), the overlap is not
+granted: write the narrower pattern on one side.
+
+```rust
+use uni_plugin::{AllowList, Capability, CapabilitySet};
+
+let grants = CapabilitySet::from_iter_of([
+    Capability::Network {
+        allow: AllowList::only(["https://api.example.com/v1/**"])?,
+    },
+    Capability::HostQuery {
+        read_only: true,
+        scopes: AllowList::only(["Person", "KNOWS"])?,
+    },
+]);
+```
+
+#### URL patterns
+
+`Network` patterns are written `scheme://host[:port][/path]`. A URL is parsed once,
+by the parser the HTTP client uses, and each part is matched on its own.
+
+| Part | Write | Matches |
+| --- | --- | --- |
+| Scheme | `http`, `https` | That scheme. No other scheme can be granted. |
+| Host | `api.example.com`, `10.0.0.1`, `[::1]` | That host. |
+| | `*.example.com`, `api-*.example.com` | `*` stays inside one label: `eu.example.com`, not `a.eu.example.com`. |
+| | `**.example.com` | One or more labels in front, not `example.com` itself. |
+| | `**` | Any host, addresses included. |
+| Port | nothing | The scheme's default port only. |
+| | `:8443`, `:*` | That port; any port. |
+| Path | nothing | `/` only. |
+| | `/v1/*/items` | `*` stays inside one segment. |
+| | `/v1/**` | Anything below `/v1/`. `**` must be the last segment. |
+
+- Hosts are compared after normalization: letter case, one final dot,
+  internationalized names, and every way to write an IPv4 address
+  (`0x7f.1` is `127.0.0.1`). A wildcard never matches an address.
+- Paths are compared after `.` and `..` are resolved. A URL whose path would gain a
+  `..` when decoded again (`..%2f`, `%252e%252e`) is refused, and `*` does not match a
+  segment holding an escaped `/`.
+- A URL with a user name or password is refused. The query string is not
+  matched.
+- Redirects are not followed; the plugin gets the redirect response.
+
+!!! warning "Names are not resolved"
+
+    The check is on the name, not on the address it resolves to. A permitted name
+    that resolves to a private or link-local address is requested, and so is one
+    whose address changes between two requests. Grant names whose DNS you trust,
+    and block private ranges in the network the process runs in if plugins must not
+    reach them. `**` as a host, and `["**"]`, include private addresses.
+
+#### Other patterns
+
+- **`Filesystem`** patterns are absolute paths. `*` stays inside one segment
+  (`/data/*.csv`) and a final `**` is everything below (`/data/**`). A path is matched
+  as written, then again after its links are followed, and is opened without
+  following any link, so one put in its place meanwhile is refused. A link to a path
+  that does not exist and anything but a regular file are refused. Hard links and
+  mounts inside the granted directory are not detected. On Windows only the last
+  part of the path is protected from being replaced during the call.
+- **`HostQuery` `scopes`** are prefixes of label and edge-type names, compared with
+  case: `Person` admits `Person` and `PersonArchive`. Under a list, a projection must
+  name both `nodeLabels` and `edgeTypes`, because leaving one out reads them all.
+- **`Kms`, `Secret`, `Config`** patterns are plain text where `*` matches any run of
+  characters.
+
 ### What is *not* grantable from a string
 
 Two classes of capability are deliberately unreachable through the `grants` list:
 
 - **Resource quotas** (`MemoryBytes`, `FuelPerCall`, `GraphComputeWork`, …) carry
-  a numeric value and are declared in the plugin **manifest's** `capabilities:`
-  list, never as a bare grant string.
+  a numeric value, never a bare grant string. A quota the host grants holds for the
+  plugin whether or not its manifest names it; the lower value wins.
 - **Internal / first-party** capabilities (`Auth`, `Authz`, `Cdc`, `Catalog`,
   `PluginDeclare`) are never granted to a guest; only host code constructs them.
 
@@ -336,13 +415,14 @@ Per-call resource limits enforced today:
 | `MemoryBytes` | Maximum linear memory per instance |
 | `GraphComputeWork` | Maximum GraphCompute kernel work per algorithm call |
 | `GraphComputeArenaBytes` | Maximum GraphCompute handle-arena bytes per algorithm call |
-| `WallClockMillisPerCall` | GraphCompute deadline per call, and the ceiling on host HTTP request timeouts |
+| `WallClockMillisPerCall` | GraphCompute deadline per call, the ceiling on host HTTP request timeouts, and on each call of a WASM or Extism plugin |
 
 The Rhai engine enforces `FuelPerCall` / `MemoryBytes` from the granted quota
-capabilities; the WASM Component Model and Extism loaders take the equivalent
-fuel/memory limits from their manifest fields. Without a `MemoryBytes` grant a
-Rhai string holds at most 64 MiB, an array 4,194,304 entries and a map
-1,048,576. The GraphCompute and wall-clock
+capabilities; the WASM Component Model and Extism loaders take fuel, memory and
+timeout from their manifest fields and defaults, lowered to the granted
+`FuelPerCall`, `MemoryBytes` and `WallClockMillisPerCall`. Without a
+`MemoryBytes` grant a Rhai string holds at most 64 MiB, an array 4,194,304
+entries and a map 1,048,576. The GraphCompute and wall-clock
 limits are read from the plugin's effective capabilities. `ConcurrentInstances`,
 `TotalMemoryBytes` and `MaxResultRows` are recognized but not yet enforced. There is intentionally **no global `PluginConfig`**
 struct — per-load grants and limits are the only knobs.

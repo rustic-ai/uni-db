@@ -116,7 +116,7 @@ A capability is permission to do one thing — register a particular surface, or
 
 > **effective = declared ∩ granted**
 
-The manifest *declares* the capabilities the plugin wants; the host *grants* a set at load time; the plugin runs with the intersection. A capability the plugin declared but the host did not grant is simply absent — and absence is enforced, not advisory. There is intentionally **no global `PluginConfig`**: every grant is a deliberate, per-load decision.
+The manifest *declares* the capabilities the plugin wants; the host *grants* a set at load time; the plugin runs with the intersection, resource by resource: an allow-list reaches only what [both lists reach](trust-and-capabilities.md#allow-lists), and an empty one reaches nothing. A capability the plugin declared but the host did not grant is simply absent — and absence is enforced, not advisory. There is intentionally **no global `PluginConfig`**: every grant is a deliberate, per-load decision.
 
 How that absence takes effect differs by loader:
 
@@ -125,7 +125,7 @@ How that absence takes effect differs by loader:
 
 Either way, a registrar call that needs a capability outside the effective set fails the whole `register()` — partial registration is never observable, and the load outcome surfaces a `denied_capabilities` list.
 
-**Per-call resource limits.** `FuelPerCall` and `MemoryBytes` cap per-call fuel/operations and linear memory. The Rhai engine enforces them from the granted quota capabilities; the WASM Component Model and Extism loaders take the equivalent limits from their manifest fields. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call, and `WallClockMillisPerCall` sets the GraphCompute deadline and the ceiling on host HTTP timeouts. The other quota variants are recognized but not enforced.
+**Per-call resource limits.** `FuelPerCall` and `MemoryBytes` cap per-call fuel/operations and linear memory. The Rhai engine enforces them from the granted quota capabilities; the WASM Component Model and Extism loaders take the equivalent limits from their manifest fields, lowered to a granted quota. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call, and `WallClockMillisPerCall` sets the GraphCompute deadline and the ceiling on host HTTP timeouts. The other quota variants are recognized but not enforced.
 
 See [Trust & Capabilities](trust-and-capabilities.md) for the full capability taxonomy, signing, and trust policy.
 

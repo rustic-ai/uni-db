@@ -73,14 +73,14 @@ async fn wasm_guest_ppr_via_call() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let outcome = db.load_wasm_component(&loader, &bytes, &host_grants, &registrar_caps)?;
@@ -149,14 +149,14 @@ async fn wasm_guest_emits_two_declared_columns() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_wasm_component(&loader, &bytes, &host_grants, &registrar_caps)?;
@@ -231,14 +231,14 @@ async fn wasm_guest_reads_a_named_scope_from_its_graphs_map() -> anyhow::Result<
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let host_grants = CapabilitySet::from_iter_of([
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_wasm_component(&loader, &bytes, &host_grants, &registrar_caps)?;
@@ -263,5 +263,44 @@ async fn wasm_guest_reads_a_named_scope_from_its_graphs_map() -> anyhow::Result<
         "the scope must contribute its 2 SECOND edges on top of the primary's 4 \
          LINKS edges, got {total}"
     );
+    Ok(())
+}
+
+/// The scopes in `host_grants` bind the guest's projection.
+///
+/// The projection was checked against `registrar_caps`, which gate what a
+/// plugin may register, so a scope the host put in `host_grants` had no effect.
+#[tokio::test]
+async fn host_grant_scopes_bind_a_guest_projection() -> anyhow::Result<()> {
+    let grant = |scope: &str| {
+        serde_json::from_value::<CapabilitySet>(serde_json::json!([
+            {"kind": "algorithm"},
+            {"kind": "graph-compute"},
+            {"kind": "host-query", "read_only": true, "scopes": [scope]},
+        ]))
+    };
+    for (host_grants, registrar_caps, allowed) in [
+        (grant("Other")?, grant("**")?, false),
+        (grant("**")?, grant("Other")?, false),
+        (grant("**")?, grant("**")?, true),
+    ] {
+        let db = Uni::in_memory().build().await?;
+        let vid = build_graph(&db).await?;
+        let loader =
+            uni_plugin_wasm::WasmLoader::new().with_graph(Arc::new(GraphComputeRegistry::new()));
+        db.load_wasm_component(&loader, &load_wasm_bytes(), &host_grants, &registrar_caps)?;
+        let run = db
+            .session()
+            .query(&format!(
+                "CALL ai.example.wasmgc.ppr({vid}, {{nodeLabels: ['Node'], edgeTypes: ['LINKS']}}) \
+                 YIELD nodeId RETURN nodeId"
+            ))
+            .await
+            .map(|r| r.rows().len());
+        match run {
+            Ok(rows) => assert!(allowed, "{host_grants:?} read {rows} rows"),
+            Err(e) => assert!(!allowed && e.to_string().contains("scope"), "{e}"),
+        }
+    }
     Ok(())
 }

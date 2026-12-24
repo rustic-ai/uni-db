@@ -141,7 +141,7 @@ fn builtin_algorithm_count_is_pinned() {
         Capability::Algorithm,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         Capability::GraphCompute,
     ]);

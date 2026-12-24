@@ -155,8 +155,8 @@ mod tests {
         r.register(RhaiHostFnSpec {
             name: "uni.fs.read".to_owned(),
             required_capability: Some(Capability::Filesystem {
-                read: vec!["/data/**".into()],
-                write: vec![],
+                read: uni_plugin::AllowList::only(["/data/**"]).unwrap(),
+                write: uni_plugin::AllowList::nothing(),
             }),
             docs: "Read a file from the host filesystem.".to_owned(),
             register: Arc::new(|_engine, _caps| { /* stub */ }),

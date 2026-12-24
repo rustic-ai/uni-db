@@ -57,6 +57,7 @@
 
 pub mod adapter_common;
 pub mod adapters;
+pub mod allow;
 pub mod capability;
 pub mod circuit_breaker;
 pub mod convert;
@@ -79,9 +80,12 @@ pub mod scheduler;
 pub mod secrets;
 pub mod surfaces;
 pub mod traits;
+pub mod url_pattern;
 pub mod verify;
 pub mod wire_manifest;
 
+#[doc(inline)]
+pub use crate::allow::{AllowList, PatternError};
 #[doc(inline)]
 pub use crate::capability::{
     Capability, CapabilitySet, Determinism, GrantError, ManifestCapability, Scope, SideEffects,
@@ -106,3 +110,5 @@ pub use crate::registry::{PluginRecordSnapshot, PluginRegistry};
 pub use crate::reload::{
     CdcHandoff, IndexHandoff, OldProviders, ReloadDispatcher, ReloadKindHandlers, ReloadOutcome,
 };
+#[doc(inline)]
+pub use crate::url_pattern::{PermittedUrl, UrlRefusal};

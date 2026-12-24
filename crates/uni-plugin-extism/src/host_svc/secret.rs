@@ -79,7 +79,7 @@ mod tests {
 
     fn secret_caps(pattern: &str) -> CapabilitySet {
         CapabilitySet::from_iter_of([Capability::Secret {
-            ids: vec![pattern.into()],
+            ids: uni_plugin::AllowList::only([pattern]).unwrap(),
         }])
     }
 

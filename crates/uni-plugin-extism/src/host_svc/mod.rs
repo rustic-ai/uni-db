@@ -174,30 +174,36 @@ pub fn register_default_host_svc(loader: &mut ExtismLoader) {
         (
             FN_KMS_SIGN,
             Capability::Kms {
-                key_ids: Vec::new(),
+                key_ids: uni_plugin::AllowList::nothing(),
             },
             "Sign bytes with a host-managed key (hex in/out).",
         ),
         (
             FN_KMS_VERIFY,
             Capability::Kms {
-                key_ids: Vec::new(),
+                key_ids: uni_plugin::AllowList::nothing(),
             },
             "Verify a hex signature against a host-managed key.",
         ),
         (
             FN_SECRET_ACQUIRE,
-            Capability::Secret { ids: Vec::new() },
+            Capability::Secret {
+                ids: uni_plugin::AllowList::nothing(),
+            },
             "Acquire an opaque handle for a named secret.",
         ),
         (
             FN_HTTP_GET,
-            Capability::Network { allow: Vec::new() },
+            Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            },
             "HTTP GET against a URL in the granted allow-list.",
         ),
         (
             FN_HTTP_POST,
-            Capability::Network { allow: Vec::new() },
+            Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            },
             "HTTP POST against a URL in the granted allow-list.",
         ),
         (

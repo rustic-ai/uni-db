@@ -8,17 +8,18 @@
 //! execution, which is itself driven on Tokio worker threads — and
 //! `reqwest::blocking` panics if used from within a Tokio runtime context. So
 //! each request runs on a freshly-spawned OS thread (via [`std::thread::scope`])
-//! that carries no Tokio context; the calling thread blocks on its join. URL
-//! allow-listing is enforced by the caller against the plugin's granted
-//! [`uni_plugin::Capability::Network`]; this layer only honors the `timeout`
-//! and `max_bytes` it is handed.
+//! that carries no Tokio context; the calling thread blocks on its join.
+//!
+//! A [`PermittedUrl`] was checked against the plugin's granted
+//! [`uni_plugin::Capability::Network`] and is requested as it is, without
+//! parsing it again; redirects are returned to the caller, not followed.
 
 // Rust guideline compliant
 
 use std::io::Read as _;
 use std::time::Duration;
 
-use uni_plugin::{FnError, HttpEgress, HttpResponse};
+use uni_plugin::{FnError, HttpEgress, HttpResponse, PermittedUrl};
 
 /// FnError code: HTTP client could not be constructed.
 const ERR_CLIENT_BUILD: u32 = 0xB00;
@@ -42,7 +43,7 @@ impl BlockingHttpEgress {
 impl HttpEgress for BlockingHttpEgress {
     fn get(
         &self,
-        url: &str,
+        url: &PermittedUrl,
         timeout: Duration,
         max_bytes: usize,
         traceparent: Option<&str>,
@@ -52,7 +53,7 @@ impl HttpEgress for BlockingHttpEgress {
 
     fn post(
         &self,
-        url: &str,
+        url: &PermittedUrl,
         body: &[u8],
         timeout: Duration,
         max_bytes: usize,
@@ -65,7 +66,7 @@ impl HttpEgress for BlockingHttpEgress {
 /// Run a blocking request on a dedicated OS thread (no inherited Tokio context),
 /// blocking the caller until it completes.
 fn run_on_dedicated_thread(
-    url: &str,
+    url: &PermittedUrl,
     body: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
@@ -85,7 +86,7 @@ fn run_on_dedicated_thread(
 
 /// Perform one blocking request, reading at most `max_bytes` of the body.
 fn do_request(
-    url: &str,
+    url: &PermittedUrl,
     body: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
@@ -101,8 +102,8 @@ fn do_request(
         .build()
         .map_err(|e| FnError::new(ERR_CLIENT_BUILD, format!("http client build: {e}")))?;
     let mut request = match body {
-        Some(b) => client.post(url).body(b.to_vec()),
-        None => client.get(url),
+        Some(b) => client.post(url.as_url().clone()).body(b.to_vec()),
+        None => client.get(url.as_url().clone()),
     };
     // Propagate the host's trace context across the plugin boundary when present.
     if let Some(tp) = traceparent {
@@ -128,6 +129,15 @@ fn do_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uni_plugin::{Capability, CapabilitySet};
+
+    /// `url` under a grant of every URL.
+    fn permitted(url: &str) -> PermittedUrl {
+        let allow = uni_plugin::AllowList::everything();
+        CapabilitySet::from_iter_of([Capability::Network { allow }])
+            .permit_url(url)
+            .expect("an http URL")
+    }
 
     #[test]
     fn build_and_default() {
@@ -160,7 +170,7 @@ mod tests {
         });
 
         let egress = BlockingHttpEgress::new();
-        let url = format!("http://{addr}/");
+        let url = permitted(&format!("http://{addr}/"));
         // Short timeout: if redirects WERE followed, the connect to the
         // unroutable 169.254.169.254 would hang/error rather than return 302.
         let resp = egress
@@ -178,7 +188,7 @@ mod tests {
         let egress = BlockingHttpEgress::new();
         let err = egress
             .get(
-                "http://127.0.0.1:1/",
+                &permitted("http://127.0.0.1:1/"),
                 Duration::from_millis(200),
                 1024,
                 None,

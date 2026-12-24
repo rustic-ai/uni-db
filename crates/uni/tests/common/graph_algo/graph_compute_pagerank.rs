@@ -231,7 +231,7 @@ async fn l2_kernels_denied_without_graph_compute_cap() -> anyhow::Result<()> {
         Capability::Algorithm,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.add_plugin(ExampleGcPlugin::new(caps))?;
@@ -264,7 +264,7 @@ async fn gcpagerank_deadline_surfaces_typed_timeout_e2e() -> anyhow::Result<()> 
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         // A 0ms budget: the first `charge` sees the deadline already elapsed.
         Capability::WallClockMillisPerCall(0),
@@ -299,7 +299,7 @@ async fn e5_hostquery_scopes_restrict_projection() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: vec!["Other".into()],
+            scopes: uni_plugin::AllowList::only(["Other"]).unwrap(),
         },
     ]);
     db.add_plugin(ExampleGcPlugin::new(caps))?;
@@ -335,7 +335,7 @@ async fn l1_runaway_budget_surfaces_typed_exhausted_e2e() -> anyhow::Result<()> 
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         // A 1-unit work budget: the first metered kernel exceeds it.
         Capability::GraphComputeWork(1),
@@ -376,7 +376,7 @@ async fn g1_grant_above_size_budget_is_honored_e2e() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         // A grant well above the size-derived default and the 1e9 ceiling.
         Capability::GraphComputeWork(5_000_000_000),
@@ -498,7 +498,7 @@ impl Plugin for DfFlagPlugin {
                 Capability::GraphCompute,
                 Capability::HostQuery {
                     read_only: true,
-                    scopes: Vec::new(),
+                    scopes: uni_plugin::AllowList::everything(),
                 },
             ]),
             determinism: Determinism::Pure,
@@ -777,7 +777,7 @@ async fn q3_projected_reads_are_pinned_across_concurrent_commits() -> anyhow::Re
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let writer = db.writer().expect("in-memory db has a writer");
@@ -844,7 +844,7 @@ async fn fail_closed_unscoped_projection_under_restricted_scope() -> anyhow::Res
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: vec!["Person".into()],
+            scopes: uni_plugin::AllowList::only(["Person"]).unwrap(),
         },
     ]);
     let bridge = host_bridge_from_storage(storage, None, caps);

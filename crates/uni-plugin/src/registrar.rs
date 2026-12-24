@@ -54,6 +54,9 @@ use crate::traits::window::{WindowPluginFn, WindowSignature};
 pub struct PluginRegistrar<'a> {
     plugin_id: PluginId,
     effective_caps: &'a CapabilitySet,
+    /// What registered algorithms may use when called, if less than
+    /// `effective_caps`; see [`Self::limit_call_capabilities`].
+    call_caps: Option<CapabilitySet>,
     registry: &'a PluginRegistry,
     pending: Vec<Box<dyn DynPendingRegistration>>,
     /// Triggers staged via [`Self::trigger`]. The pending registrations are
@@ -109,6 +112,7 @@ impl<'a> PluginRegistrar<'a> {
         Self {
             plugin_id,
             effective_caps,
+            call_caps: None,
             registry,
             pending: Vec::new(),
             triggers: Vec::new(),
@@ -142,6 +146,17 @@ impl<'a> PluginRegistrar<'a> {
     /// declared namespace.
     pub fn set_plugin_id(&mut self, plugin_id: PluginId) {
         self.plugin_id = plugin_id;
+    }
+
+    /// Limits what algorithms registered from here on may use when called.
+    ///
+    /// A loader is given two sets: the one of this registrar, which gates what
+    /// may be registered, and the host's grants for the plugin, which it
+    /// intersects with the plugin's declaration. An algorithm reads the graph
+    /// through both, so a loader passes the intersection here before it
+    /// registers entries. Without this call the registrar's own set holds.
+    pub fn limit_call_capabilities(&mut self, effective: &CapabilitySet) {
+        self.call_caps = Some(self.effective_caps.restrict(effective));
     }
 
     fn require(&self, cap: &Capability) -> Result<(), PluginError> {
@@ -491,7 +506,11 @@ impl<'a> PluginRegistrar<'a> {
             .map_err(|e| PluginError::SliceUnavailable(e.message))?;
         // Snapshot the effective caps so the stored entry can gate host
         // graph access (e.g. `HostQuery`) at CALL time.
-        let effective_caps = self.effective_caps.clone();
+        let effective_caps = self
+            .call_caps
+            .as_ref()
+            .unwrap_or(self.effective_caps)
+            .clone();
         self.pending
             .push(Box::new(NamedUniqueReg::<AlgorithmSurface> {
                 q: qname,

@@ -57,7 +57,7 @@ struct CountingEgress {
 impl HttpEgress for CountingEgress {
     fn get(
         &self,
-        _url: &str,
+        _url: &uni_plugin::PermittedUrl,
         _timeout: Duration,
         _max_bytes: usize,
         _traceparent: Option<&str>,
@@ -70,14 +70,14 @@ impl HttpEgress for CountingEgress {
     }
     fn post(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         body: &[u8],
         _timeout: Duration,
         _max_bytes: usize,
         _traceparent: Option<&str>,
     ) -> Result<HttpResponse, FnError> {
         self.posts.fetch_add(1, Ordering::SeqCst);
-        *self.last_post.lock().unwrap() = Some((url.to_owned(), body.to_vec()));
+        *self.last_post.lock().unwrap() = Some((url.to_string(), body.to_vec()));
         Ok(HttpResponse {
             status: 200,
             body: Vec::new(),
@@ -92,7 +92,7 @@ fn permissive_host_grants() -> CapabilitySet {
     CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Network {
-            allow: vec!["**".into()],
+            allow: uni_plugin::AllowList::everything(),
         },
     ])
 }

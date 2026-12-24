@@ -243,8 +243,8 @@ mod tests {
         assert_eq!(m.timeout_ms, Some(500));
         assert!(m.declared_capability_set().contains_variant(
             &uni_plugin::Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: uni_plugin::AllowList::nothing(),
+                write: uni_plugin::AllowList::nothing(),
             }
         ));
     }

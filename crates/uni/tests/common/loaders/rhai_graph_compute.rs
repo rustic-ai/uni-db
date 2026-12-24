@@ -103,7 +103,7 @@ async fn rhai_guest_ppr_via_call() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let outcome = db
@@ -203,7 +203,7 @@ async fn rhai_guest_value_arg_takes_variable_length_set() -> anyhow::Result<()> 
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_rhai_plugin(&loader, SET_ARG_SCRIPT, &caps)
@@ -348,7 +348,7 @@ fn gc_caps() -> CapabilitySet {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ])
 }
@@ -609,7 +609,7 @@ async fn rhai_string_yield_is_rejected_at_load() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
 
@@ -638,7 +638,7 @@ async fn rhai_numeric_yields_still_load() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_rhai_plugin(&loader, PPR_SCRIPT, &caps)
@@ -662,7 +662,7 @@ async fn rhai_guest_projection_keys_are_honoured_or_refused() -> anyhow::Result<
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.load_rhai_plugin(&loader, PPR_SCRIPT, &caps)

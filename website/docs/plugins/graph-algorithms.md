@@ -16,7 +16,7 @@ A guest-authored graph algorithm needs three grants and should declare two slice
 | --- | --- |
 | `Algorithm` | Register the algorithm so `CALL` can resolve it. |
 | `GraphCompute` | Drive the kernels. |
-| `HostQuery` | Project a graph from the store. Without it you can compute over a graph you were *handed*, but cannot project one yourself. |
+| `HostQuery` | Project a graph from the store. Without it you can compute over a graph you were *handed*, but cannot project one yourself. Its `scopes` limit which labels and edge types; under a list, name both `nodeLabels` and `edgeTypes`. |
 
 **Slices** are versioned kernel families, checked at registration. Declaring them buys a clear load-time failure (`0x86A`, naming the slice) instead of a mysterious unknown-kernel error at call time.
 

@@ -15,60 +15,67 @@
 //!    corresponding capability is granted. Ungranted host functions are
 //!    not present in the plugin's imports table.
 //! 3. **Runtime pattern checks** — capability grants with patterns
-//!    (`Filesystem { read: vec!["/data/**"] }`) validate the actual call
+//!    (`Filesystem { read: ["/data/**"], .. }`) validate the actual call
 //!    arguments against the pattern before dispatching.
+//!
+//! What a grant reaches is an [`AllowList`], where nothing and everything are
+//! different values: an omitted or emptied list never means "unrestricted".
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+
+use crate::allow::{AllowList, IdPattern, PathPattern, Pattern, ScopePattern};
+use crate::url_pattern::{PermittedUrl, Target, UrlPattern, UrlRefusal};
 
 /// A single permission grant.
 ///
 /// `Capability` is the leaf node of the permission model. A
 /// [`CapabilitySet`] is a collection of capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum Capability {
     // ---- Host import surfaces (capability-gated host functions) ----
-    /// HTTP / TCP egress; allow-list of URI patterns.
+    /// HTTP egress; allow-list of URL patterns.
     Network {
-        /// Glob patterns of permitted URIs (`https://api.example/**`). Defaults
-        /// to empty (deny-all) so a bare `"network"` declaration grants no
-        /// egress until patterns are specified.
+        /// Permitted URLs (`https://api.example/**`); see
+        /// [`url_pattern`](crate::url_pattern) for the syntax. Omitted is
+        /// nothing, so a bare `"network"` declaration grants no egress.
         #[serde(default)]
-        allow: Vec<SmolStr>,
+        allow: AllowList<UrlPattern>,
     },
     /// Filesystem read / write access with per-direction path patterns.
     Filesystem {
-        /// Glob patterns of readable paths (empty = deny-all).
+        /// Readable paths (`/data/**`); omitted is none.
         #[serde(default)]
-        read: Vec<SmolStr>,
-        /// Glob patterns of writable paths (empty = deny-all).
+        read: AllowList<PathPattern>,
+        /// Writable paths; omitted is none.
         #[serde(default)]
-        write: Vec<SmolStr>,
+        write: AllowList<PathPattern>,
     },
     /// Invoking Cypher / Locy queries back into the host session.
     HostQuery {
-        /// If `true`, only read queries are permitted.
-        #[serde(default)]
+        /// If `true`, only read queries are permitted. Omitted is `true`.
+        #[serde(default = "read_only_by_default")]
         read_only: bool,
-        /// Optional scope-restriction (label / edge-type prefixes).
+        /// Labels and edge types that may be read, by name prefix; omitted is
+        /// none and `["**"]` is all.
         #[serde(default)]
-        scopes: Vec<SmolStr>,
+        scopes: AllowList<ScopePattern>,
     },
     /// KMS access for sign / verify operations.
     Kms {
-        /// Permitted key identifiers (empty = deny-all).
+        /// Permitted key identifiers; omitted is none.
         #[serde(default)]
-        key_ids: Vec<SmolStr>,
+        key_ids: AllowList<IdPattern>,
     },
     /// Acquiring named secret handles (opaque to the plugin).
     Secret {
-        /// Permitted secret identifiers (empty = deny-all).
+        /// Permitted secret identifiers; omitted is none.
         #[serde(default)]
-        ids: Vec<SmolStr>,
+        ids: AllowList<IdPattern>,
     },
     /// Explicit lock primitives (`host.lock_nodes`, `host.lock_edges`).
     Lock {
@@ -77,9 +84,9 @@ pub enum Capability {
     },
     /// Scoped configuration K/V access (`host.config_get`).
     Config {
-        /// Patterns of permitted config keys (empty = deny-all).
+        /// Permitted config keys; omitted is none.
         #[serde(default)]
-        keys: Vec<SmolStr>,
+        keys: AllowList<IdPattern>,
     },
     /// Per-plugin K/V store (scoped namespace).
     PluginStorage,
@@ -151,22 +158,58 @@ pub enum Capability {
     PluginDeclare,
 
     // ---- Resource quotas ----
+    // Ceilings, not permissions: see `CapabilitySet::intersect`. Serialized
+    // with the number as `value`: `{"kind": "memory-bytes", "value": 65536}`.
     /// Maximum wasm linear memory per instance.
-    MemoryBytes(u64),
+    MemoryBytes(#[serde(with = "quota_value")] u64),
     /// Maximum wasmtime fuel per call.
-    FuelPerCall(u64),
+    FuelPerCall(#[serde(with = "quota_value")] u64),
     /// Maximum wall-clock milliseconds per call.
-    WallClockMillisPerCall(u64),
+    WallClockMillisPerCall(#[serde(with = "quota_value")] u64),
     /// Maximum concurrent instances in the wasm pool.
-    ConcurrentInstances(u32),
+    ConcurrentInstances(#[serde(with = "quota_value")] u32),
     /// Maximum total memory across all instances.
-    TotalMemoryBytes(u64),
+    TotalMemoryBytes(#[serde(with = "quota_value")] u64),
     /// Cap on rows yielded by a procedure.
-    MaxResultRows(u64),
+    MaxResultRows(#[serde(with = "quota_value")] u64),
     /// Cap on GraphCompute native-work units per invocation (proposal §12).
-    GraphComputeWork(u64),
+    GraphComputeWork(#[serde(with = "quota_value")] u64),
     /// Cap on GraphCompute handle-arena bytes per invocation (proposal §12).
-    GraphComputeArenaBytes(u64),
+    GraphComputeArenaBytes(#[serde(with = "quota_value")] u64),
+}
+
+/// The omitted `read_only`: a declaration that does not ask for writes does
+/// not get them.
+const fn read_only_by_default() -> bool {
+    true
+}
+
+/// A quota's number as a `value` field. An internally tagged enum has no place
+/// for a bare number, so quotas could not be written in a manifest at all.
+mod quota_value {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Quota<T> {
+        value: T,
+    }
+
+    pub(super) fn serialize<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize + Copy,
+        S: Serializer,
+    {
+        Quota { value: *value }.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Quota::deserialize(deserializer).map(|quota| quota.value)
+    }
 }
 
 /// Granularity of lock-capability grants.
@@ -239,25 +282,44 @@ impl CapabilitySet {
         self.set.iter().any(|c| variant_matches(c, target))
     }
 
-    /// Intersect this (guest-declared) set with the host-granted `other`,
+    /// Intersect this (guest-declared) set with the host-granted `host`,
     /// returning the effective capability set.
     ///
-    /// Loaders call `declared.intersect(grants)`, so `self` is the guest
-    /// manifest and `other` is the host ceiling. A guest capability survives
-    /// only if the host grants the same variant, and its **payload is attenuated
-    /// against the host**: for the allow-list variants (`Network`,
-    /// `Filesystem`, `Kms`, `Secret`, `Config`) and `HostQuery`, the effective
-    /// grant permits a resource only if *both* the guest and the host permit it
-    /// — the host is a true ceiling a guest cannot widen. Non-payload variants
-    /// (registration gates, resource quotas) retain the guest value as before.
+    /// Loaders call `declared.intersect(grants)`. A guest capability survives
+    /// only if the host grants the same variant, and it reaches a resource
+    /// only if *both* sides reach it: allow-lists are met pattern by pattern,
+    /// `read_only` holds if either side sets it, and a lock granularity is the
+    /// one both cover. Lists with nothing in common give a capability that
+    /// reaches nothing. Several grants of one variant on a side add up.
+    ///
+    /// A resource quota limits instead of permitting, so the lower value wins,
+    /// and the host's holds for a guest that does not mention it. A quota only
+    /// the guest names is dropped: it asks for an allowance the host did not
+    /// give, and the host's defaults apply.
     #[must_use]
-    pub fn intersect(&self, other: &Self) -> Self {
-        let mut out = Self::new();
-        for c in &self.set {
-            if other.contains_variant(c) {
-                out.insert(attenuate_to_host(c, other));
-            }
-        }
+    pub fn intersect(&self, host: &Self) -> Self {
+        let mut out = Self::from_iter_of(
+            self.set
+                .iter()
+                .filter(|c| !is_quota(c) && host.contains_variant(c))
+                .flat_map(|c| attenuate_to_host(c, host)),
+        );
+        out.set.extend(
+            lowest_quotas(self, host)
+                .filter(|q| host.contains_variant(q))
+                .cloned(),
+        );
+        out
+    }
+
+    /// What remains of this set under a second set of grants of the host.
+    ///
+    /// Like [`Self::intersect`], except that a quota of either side holds: both
+    /// sides speak for the host, so neither may drop a ceiling of the other.
+    #[must_use]
+    pub fn restrict(&self, other: &Self) -> Self {
+        let mut out = self.intersect(other);
+        out.set.extend(lowest_quotas(self, other).cloned());
         out
     }
 
@@ -267,7 +329,8 @@ impl CapabilitySet {
     /// `effective` set: a payload capability that survived
     /// [`CapabilitySet::intersect`] with a narrowed allow-list (e.g. a
     /// `HostQuery` whose `scopes` the host tightened) is **granted, not denied**,
-    /// even though its effective payload differs from what was declared. Exact
+    /// even though its effective payload differs from what was declared. One
+    /// that asked for something and reaches nothing is denied. Exact
     /// equality against the raw grant would misreport such a cap as denied; this
     /// helper — shared by every loader — is the single correct derivation.
     ///
@@ -288,9 +351,50 @@ impl CapabilitySet {
     pub fn denied_against(&self, effective: &CapabilitySet) -> Vec<Capability> {
         self.set
             .iter()
-            .filter(|c| !effective.contains_variant(c))
+            .filter(|c| {
+                !effective.contains_variant(c)
+                    || (!reaches_nothing(c)
+                        && effective
+                            .set
+                            .iter()
+                            .filter(|e| variant_matches(e, c))
+                            .all(reaches_nothing))
+            })
             .cloned()
             .collect()
+    }
+
+    /// Checks `url` against every [`Capability::Network`] grant of the set.
+    ///
+    /// The URL is parsed and normalized once; the result is what to request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UrlRefusal`] when `url` cannot be permitted by any pattern (it
+    /// does not parse, is not HTTP, names a user, hides a `..` segment) or no
+    /// granted pattern admits it.
+    pub fn permit_url(&self, url: &str) -> Result<PermittedUrl, UrlRefusal> {
+        let target = Target::parse(url)?;
+        if self.set.iter().any(|c| c.network_admits(&target)) {
+            Ok(target.into_permitted())
+        } else {
+            Err(UrlRefusal::NotGranted)
+        }
+    }
+
+    /// The labels and edge types every [`Capability::HostQuery`] grant of the
+    /// set reaches together; `None` without such a grant.
+    #[must_use]
+    pub fn host_query_scopes(&self) -> Option<AllowList<ScopePattern>> {
+        self.set
+            .iter()
+            .filter_map(|c| match c {
+                Capability::HostQuery { scopes, .. } => Some(scopes),
+                _ => None,
+            })
+            .fold(None, |all, scopes| {
+                Some(all.unwrap_or_default().join(scopes))
+            })
     }
 
     /// Returns an iterator over the contained capabilities.
@@ -315,184 +419,228 @@ fn variant_matches(a: &Capability, b: &Capability) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-/// Attenuate a guest capability against the host grant (the ceiling).
+/// Whether `c` is a ceiling rather than a permission.
 ///
-/// For the allow-list payload variants and `HostQuery`, returns a capability
-/// whose effective grant is the conjunction of guest and host; for every other
-/// variant, returns the guest capability unchanged (registration gates and
-/// quotas have no allow-list to narrow). See [`CapabilitySet::intersect`].
-fn attenuate_to_host(guest: &Capability, host: &CapabilitySet) -> Capability {
-    match guest {
+/// [`Capability::BackgroundJob`] is not: it permits registering jobs and
+/// carries its ceiling along.
+fn is_quota(c: &Capability) -> bool {
+    matches!(
+        c,
+        Capability::MemoryBytes(_)
+            | Capability::FuelPerCall(_)
+            | Capability::WallClockMillisPerCall(_)
+            | Capability::ConcurrentInstances(_)
+            | Capability::TotalMemoryBytes(_)
+            | Capability::MaxResultRows(_)
+            | Capability::GraphComputeWork(_)
+            | Capability::GraphComputeArenaBytes(_)
+    )
+}
+
+/// The lowest value of each quota named in `a` or `b`.
+fn lowest_quotas<'a>(
+    a: &'a CapabilitySet,
+    b: &'a CapabilitySet,
+) -> impl Iterator<Item = &'a Capability> {
+    let quotas: BTreeSet<&Capability> =
+        a.set.iter().chain(&b.set).filter(|c| is_quota(c)).collect();
+    let mut last: Option<&Capability> = None;
+    // Ordered by variant, then by value: the first of each variant is lowest.
+    quotas.into_iter().filter(move |quota| {
+        let first = last.is_none_or(|l| !variant_matches(l, quota));
+        last = Some(quota);
+        first
+    })
+}
+
+/// Whether `c` carries allow-lists and all of them are empty.
+fn reaches_nothing(c: &Capability) -> bool {
+    match c {
+        Capability::Network { allow } => allow.is_nothing(),
+        Capability::Filesystem { read, write } => read.is_nothing() && write.is_nothing(),
+        Capability::HostQuery { scopes, .. } => scopes.is_nothing(),
+        Capability::Kms { key_ids: ids }
+        | Capability::Secret { ids }
+        | Capability::Config { keys: ids } => ids.is_nothing(),
+        _ => false,
+    }
+}
+
+/// Attenuate a guest capability against the host's grants of its variant.
+///
+/// Usually one capability; the host's separate grants of a lock granularity or
+/// of read-only and writable queries stay separate.
+fn attenuate_to_host(guest: &Capability, host: &CapabilitySet) -> Vec<Capability> {
+    vec![match guest {
         Capability::Network { allow } => Capability::Network {
-            allow: intersect_globs(allow, &host_lists(host, network_allow)),
+            allow: allow.meet(&host_list(host, |c| match c {
+                Capability::Network { allow } => Some(allow),
+                _ => None,
+            })),
         },
         Capability::Filesystem { read, write } => Capability::Filesystem {
-            read: intersect_globs(read, &host_lists(host, fs_read)),
-            write: intersect_globs(write, &host_lists(host, fs_write)),
+            read: read.meet(&host_list(host, |c| match c {
+                Capability::Filesystem { read, .. } => Some(read),
+                _ => None,
+            })),
+            write: write.meet(&host_list(host, |c| match c {
+                Capability::Filesystem { write, .. } => Some(write),
+                _ => None,
+            })),
         },
         Capability::Kms { key_ids } => Capability::Kms {
-            key_ids: intersect_globs(key_ids, &host_lists(host, kms_ids)),
+            key_ids: key_ids.meet(&host_list(host, |c| match c {
+                Capability::Kms { key_ids } => Some(key_ids),
+                _ => None,
+            })),
         },
         Capability::Secret { ids } => Capability::Secret {
-            ids: intersect_globs(ids, &host_lists(host, secret_ids)),
+            ids: ids.meet(&host_list(host, |c| match c {
+                Capability::Secret { ids } => Some(ids),
+                _ => None,
+            })),
         },
         Capability::Config { keys } => Capability::Config {
-            keys: intersect_globs(keys, &host_lists(host, config_keys)),
+            keys: keys.meet(&host_list(host, |c| match c {
+                Capability::Config { keys } => Some(keys),
+                _ => None,
+            })),
         },
         Capability::HostQuery { read_only, scopes } => {
-            // `read_only` is restrictive-true: either side may force read-only.
-            // `scopes` empty means "unrestricted", so an empty list on a side
-            // imposes no narrowing (unlike the deny-on-empty allow-lists above).
-            let host_read_only = host.set.iter().any(|c| {
-                matches!(
-                    c,
-                    Capability::HostQuery {
-                        read_only: true,
-                        ..
-                    }
-                )
-            });
-            let host_scopes = host_lists(host, host_query_scopes);
-            let scopes = if scopes.is_empty() {
-                host_scopes
-            } else if host_scopes.is_empty() {
-                scopes.clone()
+            return attenuate_host_query(*read_only, scopes, host);
+        }
+        Capability::Lock { granularity } => {
+            return host
+                .set
+                .iter()
+                .filter_map(|c| match c {
+                    Capability::Lock { granularity: h } => granularity.meet(*h),
+                    _ => None,
+                })
+                .map(|granularity| Capability::Lock { granularity })
+                .collect();
+        }
+        Capability::BackgroundJob { max_concurrent } => Capability::BackgroundJob {
+            max_concurrent: host
+                .set
+                .iter()
+                .filter_map(|c| match c {
+                    Capability::BackgroundJob { max_concurrent } => Some(*max_concurrent),
+                    _ => None,
+                })
+                .fold(*max_concurrent, u32::min),
+        },
+        // A registration gate has nothing to narrow.
+        other => other.clone(),
+    }]
+}
+
+/// Meets a guest's `HostQuery` with each of the host's.
+///
+/// Grant by grant, because `read_only` belongs to the scopes it was granted
+/// with: writes to `A` and reads of `B` are not writes to `B`.
+fn attenuate_host_query(
+    read_only: bool,
+    scopes: &AllowList<ScopePattern>,
+    host: &CapabilitySet,
+) -> Vec<Capability> {
+    let mut writable = AllowList::nothing();
+    let mut readable = AllowList::nothing();
+    for grant in &host.set {
+        if let Capability::HostQuery {
+            read_only: host_read_only,
+            scopes: host_scopes,
+        } = grant
+        {
+            let common = scopes.meet(host_scopes);
+            if read_only || *host_read_only {
+                readable = readable.join(&common);
             } else {
-                intersect_globs(scopes, &host_scopes)
-            };
-            Capability::HostQuery {
-                read_only: *read_only || host_read_only,
-                scopes,
+                writable = writable.join(&common);
             }
         }
-        // Registration gates and resource quotas carry no allow-list to narrow.
-        other => other.clone(),
     }
-}
-
-// Per-variant payload extractors used to gather the host ceiling. Each returns
-// the allow-list for capabilities of its variant, `None` otherwise.
-fn network_allow(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Network { allow } => Some(allow),
-        _ => None,
+    let mut out = Vec::new();
+    if !writable.is_nothing() {
+        out.push(Capability::HostQuery {
+            read_only: false,
+            scopes: writable,
+        });
     }
-}
-fn fs_read(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Filesystem { read, .. } => Some(read),
-        _ => None,
-    }
-}
-fn fs_write(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Filesystem { write, .. } => Some(write),
-        _ => None,
-    }
-}
-fn kms_ids(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Kms { key_ids } => Some(key_ids),
-        _ => None,
-    }
-}
-fn secret_ids(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Secret { ids } => Some(ids),
-        _ => None,
-    }
-}
-fn config_keys(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::Config { keys } => Some(keys),
-        _ => None,
-    }
-}
-fn host_query_scopes(c: &Capability) -> Option<&[SmolStr]> {
-    match c {
-        Capability::HostQuery { scopes, .. } => Some(scopes),
-        _ => None,
-    }
-}
-
-/// Union the allow-lists of every host capability matching `extract`'s variant.
-fn host_lists<'a>(
-    host: &'a CapabilitySet,
-    extract: impl Fn(&'a Capability) -> Option<&'a [SmolStr]>,
-) -> Vec<SmolStr> {
-    host.set
-        .iter()
-        .filter_map(extract)
-        .flatten()
-        .cloned()
-        .collect()
-}
-
-/// Intersect two glob allow-lists with each side acting as a ceiling on the
-/// other.
-///
-/// A pattern is kept only when some pattern in the opposite list *subsumes* it
-/// (`wildcard_match(other_pattern, pattern)`), so the result permits a resource
-/// only if both inputs would. Incomparable patterns are dropped (deny — the
-/// safe direction). This is sound for the prefix-glob patterns capability
-/// allow-lists use; it can under-grant only for exotic overlapping-but-
-/// incomparable globs, never over-grant. An empty input yields an empty result
-/// (deny-all), matching the allow-list "empty = deny" convention.
-fn intersect_globs(a: &[SmolStr], b: &[SmolStr]) -> Vec<SmolStr> {
-    let mut out: Vec<SmolStr> = Vec::new();
-    let mut keep = |pat: &SmolStr, ceiling: &[SmolStr]| {
-        if ceiling.iter().any(|q| wildcard_match(q, pat)) && !out.contains(pat) {
-            out.push(pat.clone());
-        }
-    };
-    for pat in a {
-        keep(pat, b);
-    }
-    for pat in b {
-        keep(pat, a);
+    if !readable.is_nothing() || out.is_empty() {
+        out.push(Capability::HostQuery {
+            read_only: true,
+            scopes: readable,
+        });
     }
     out
 }
 
+/// Joins the allow-lists that `extract` finds in the host's grants.
+fn host_list<'a, P: Pattern + 'a>(
+    host: &'a CapabilitySet,
+    extract: impl Fn(&'a Capability) -> Option<&'a AllowList<P>>,
+) -> AllowList<P> {
+    host.set
+        .iter()
+        .filter_map(extract)
+        .fold(AllowList::nothing(), AllowList::join)
+}
+
+impl LockGranularity {
+    /// The granularity both sides cover, if any.
+    fn meet(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (a, b) if a == b => Some(a),
+            (Self::Global, narrower) | (narrower, Self::Global) => Some(narrower),
+            (Self::Both, narrower) | (narrower, Self::Both) => Some(narrower),
+            // Nodes with edges.
+            _ => None,
+        }
+    }
+}
+
 impl Capability {
-    /// True if this is a [`Capability::Network`] grant whose allow-list
-    /// matches `url`.
+    /// True if this is a [`Capability::Network`] grant that admits `url`.
     ///
-    /// Used for layer-3 (call-time) attenuation of `uni.http.*` host fns: a
-    /// granted `Network { allow }` only permits URLs matching one of its
-    /// patterns. Non-`Network` capabilities never match.
+    /// A URL that is refused under every grant (see
+    /// [`CapabilitySet::permit_url`]) is not admitted. To make a request, use
+    /// `permit_url`: it returns the URL that was checked.
     #[must_use]
     pub fn network_allows(&self, url: &str) -> bool {
-        matches!(self, Capability::Network { allow } if allow.iter().any(|p| wildcard_match(p, url)))
+        Target::parse(url).is_ok_and(|target| self.network_admits(&target))
+    }
+
+    fn network_admits(&self, target: &Target) -> bool {
+        matches!(self, Self::Network { allow } if allow.admits(|p| p.admits(target)))
     }
 
     /// True if this is a [`Capability::Kms`] grant permitting `key_id`.
     #[must_use]
     pub fn kms_allows(&self, key_id: &str) -> bool {
-        matches!(self, Capability::Kms { key_ids } if key_ids.iter().any(|p| wildcard_match(p, key_id)))
+        matches!(self, Self::Kms { key_ids } if key_ids.admits(|p| p.admits(key_id)))
     }
 
     /// True if this is a [`Capability::Secret`] grant permitting `id`.
     #[must_use]
     pub fn secret_allows(&self, id: &str) -> bool {
-        matches!(self, Capability::Secret { ids } if ids.iter().any(|p| wildcard_match(p, id)))
+        matches!(self, Self::Secret { ids } if ids.admits(|p| p.admits(id)))
     }
 
     /// True if this is a [`Capability::Filesystem`] grant whose `read`
-    /// allow-list matches `path`.
-    ///
-    /// Patterns are matched with `wildcard_match` (path-opaque — `*` and `**`
-    /// both span `/`), which suits the `/data/**`-style grants in use.
+    /// allow-list admits `path`, which must be resolved: absolute, without
+    /// `.`, `..` or links.
     #[must_use]
-    pub fn filesystem_read_allows(&self, path: &str) -> bool {
-        matches!(self, Capability::Filesystem { read, .. } if read.iter().any(|p| wildcard_match(p, path)))
+    pub fn filesystem_read_allows(&self, path: impl AsRef<Path>) -> bool {
+        matches!(self, Self::Filesystem { read, .. } if read.admits(|p| p.admits(path.as_ref())))
     }
 
     /// True if this is a [`Capability::Filesystem`] grant whose `write`
-    /// allow-list matches `path`.
+    /// allow-list admits `path`, which must be resolved as for
+    /// [`Self::filesystem_read_allows`].
     #[must_use]
-    pub fn filesystem_write_allows(&self, path: &str) -> bool {
-        matches!(self, Capability::Filesystem { write, .. } if write.iter().any(|p| wildcard_match(p, path)))
+    pub fn filesystem_write_allows(&self, path: impl AsRef<Path>) -> bool {
+        matches!(self, Self::Filesystem { write, .. } if write.admits(|p| p.admits(path.as_ref())))
     }
 }
 
@@ -753,24 +901,24 @@ fn grant_default_for_key(key: &str) -> Option<Capability> {
         "pluginstorage" => Capability::PluginStorage,
         // Bucket B — allow-list host surfaces, permissive default payload.
         "network" => Capability::Network {
-            allow: vec!["**".into()],
+            allow: AllowList::everything(),
         },
         "filesystem" => Capability::Filesystem {
-            read: vec!["**".into()],
-            write: vec!["**".into()],
+            read: AllowList::everything(),
+            write: AllowList::everything(),
         },
         "hostquery" => Capability::HostQuery {
             read_only: true,
-            scopes: vec!["**".into()],
+            scopes: AllowList::everything(),
         },
         "kms" => Capability::Kms {
-            key_ids: vec!["*".into()],
+            key_ids: AllowList::everything(),
         },
         "secret" => Capability::Secret {
-            ids: vec!["*".into()],
+            ids: AllowList::everything(),
         },
         "config" => Capability::Config {
-            keys: vec!["**".into()],
+            keys: AllowList::everything(),
         },
         "lock" => Capability::Lock {
             granularity: LockGranularity::Global,
@@ -785,7 +933,7 @@ fn grant_default_for_key(key: &str) -> Option<Capability> {
 /// (`{"kind":"network","allow":["https://api.example/**"]}`).
 ///
 /// Bare names normalize to their **zero-attenuation** variant — e.g.
-/// `"network"` → `Network { allow: [] }` (deny-all egress) — so a guest must
+/// `"network"` → `Network { allow: [] }` (no egress) — so a guest must
 /// spell out patterns to gain real host-surface access. This lets guest
 /// manifests opt into the same rich [`Capability`] model the in-process Rhai /
 /// Rust paths use, while staying backward-compatible with manifests that listed
@@ -819,47 +967,6 @@ impl<'de> Deserialize<'de> for ManifestCapability {
         };
         Ok(ManifestCapability(cap))
     }
-}
-
-/// Anchored wildcard match where `*` (and `**`) match any run of characters.
-///
-/// Capability attenuation patterns (network URL allow-lists, KMS key ids,
-/// secret ids) are globs over opaque strings, not paths, so `**` is treated
-/// identically to `*` — both match any sequence including `/`. Uses the
-/// standard greedy two-pointer algorithm with backtracking; matching is
-/// anchored at both ends.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            // Collapse consecutive `*` so `**` behaves like `*`.
-            while pi < p.len() && p[pi] == b'*' {
-                pi += 1;
-            }
-            if pi == p.len() {
-                return true;
-            }
-            star = Some(pi);
-            mark = ti;
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(s) = star {
-            pi = s;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Determinism characterization — drives planner caching and hoisting.
@@ -914,6 +1021,11 @@ pub enum Scope {
 mod tests {
     use super::*;
 
+    /// An allow-list of patterns that parse.
+    fn only<P: Pattern>(patterns: &[&str]) -> AllowList<P> {
+        AllowList::only(patterns).expect("the patterns parse")
+    }
+
     /// One representative value per `Capability` variant.
     ///
     /// Used by the grant-parsing tests to assert every variant is classified.
@@ -922,21 +1034,29 @@ mod tests {
     /// forces the new variant to be added here too.
     fn all_capability_variants() -> Vec<Capability> {
         vec![
-            Capability::Network { allow: vec![] },
+            Capability::Network {
+                allow: AllowList::nothing(),
+            },
             Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: AllowList::nothing(),
+                write: AllowList::nothing(),
             },
             Capability::HostQuery {
                 read_only: true,
-                scopes: vec![],
+                scopes: AllowList::nothing(),
             },
-            Capability::Kms { key_ids: vec![] },
-            Capability::Secret { ids: vec![] },
+            Capability::Kms {
+                key_ids: AllowList::nothing(),
+            },
+            Capability::Secret {
+                ids: AllowList::nothing(),
+            },
             Capability::Lock {
                 granularity: LockGranularity::Both,
             },
-            Capability::Config { keys: vec![] },
+            Capability::Config {
+                keys: AllowList::nothing(),
+            },
             Capability::PluginStorage,
             Capability::ScalarFn,
             Capability::AggregateFn,
@@ -1024,7 +1144,7 @@ mod tests {
         );
         assert!(matches!(
             Capability::parse_grant("HostQuery").unwrap(),
-            Capability::HostQuery { read_only: true, scopes } if scopes == vec![SmolStr::new("**")]
+            Capability::HostQuery { read_only: true, scopes } if scopes.is_everything()
         ));
     }
 
@@ -1061,14 +1181,14 @@ mod tests {
         let declared = CapabilitySet::from_iter_of([
             Capability::HostQuery {
                 read_only: true,
-                scopes: vec![SmolStr::new("a")],
+                scopes: only(&["a"]),
             },
             Capability::Algorithm,
         ]);
         let granted = CapabilitySet::from_iter_of([
             Capability::HostQuery {
                 read_only: true,
-                scopes: vec![SmolStr::new("a"), SmolStr::new("b")],
+                scopes: only(&["a", "b"]),
             },
             // Algorithm withheld.
         ]);
@@ -1099,19 +1219,21 @@ mod tests {
             Capability::ScalarFn,
             Capability::Storage,
             Capability::Network {
-                allow: vec![SmolStr::new("https://api.example/**")],
+                allow: only(&["https://api.example/**"]),
             },
         ]);
         let b = CapabilitySet::from_iter_of([
             Capability::ScalarFn,
             Capability::Network {
-                allow: vec![SmolStr::new("https://api.example/**")],
+                allow: only(&["https://api.example/**"]),
             },
         ]);
         let inter = a.intersect(&b);
         assert!(inter.contains(&Capability::ScalarFn));
         assert!(!inter.contains_variant(&Capability::Storage));
-        assert!(inter.contains_variant(&Capability::Network { allow: vec![] }));
+        assert!(inter.contains_variant(&Capability::Network {
+            allow: AllowList::nothing()
+        }));
     }
 
     /// G-3 (proposal §9): a `GraphComputeWork` grant is a resource quota with no
@@ -1185,10 +1307,10 @@ mod tests {
     #[test]
     fn intersect_attenuates_network_to_host_ceiling() {
         let guest = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![SmolStr::new("**")],
+            allow: only(&["**"]),
         }]);
         let host = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![SmolStr::new("https://api.example/**")],
+            allow: only(&["https://api.example/**"]),
         }]);
 
         // Loaders call declared.intersect(grants) — guest is `self`.
@@ -1212,10 +1334,10 @@ mod tests {
     #[test]
     fn intersect_keeps_guest_when_narrower_than_host() {
         let guest = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![SmolStr::new("https://api.example/v1/**")],
+            allow: only(&["https://api.example/v1/**"]),
         }]);
         let host = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![SmolStr::new("https://api.example/**")],
+            allow: only(&["https://api.example/**"]),
         }]);
         let effective = guest.intersect(&host);
         assert!(
@@ -1236,26 +1358,24 @@ mod tests {
     fn intersect_attenuates_kms_secret_fs() {
         let guest = CapabilitySet::from_iter_of([
             Capability::Kms {
-                key_ids: vec![SmolStr::new("**")],
+                key_ids: only(&["**"]),
             },
-            Capability::Secret {
-                ids: vec![SmolStr::new("**")],
-            },
+            Capability::Secret { ids: only(&["**"]) },
             Capability::Filesystem {
-                read: vec![SmolStr::new("**")],
-                write: vec![SmolStr::new("**")],
+                read: only(&["**"]),
+                write: only(&["**"]),
             },
         ]);
         let host = CapabilitySet::from_iter_of([
             Capability::Kms {
-                key_ids: vec![SmolStr::new("prod/signing/**")],
+                key_ids: only(&["prod/signing/**"]),
             },
             Capability::Secret {
-                ids: vec![SmolStr::new("db/**")],
+                ids: only(&["db/**"]),
             },
             Capability::Filesystem {
-                read: vec![SmolStr::new("/data/**")],
-                write: vec![], // host grants no write
+                read: only(&["/data/**"]),
+                write: AllowList::nothing(), // host grants no write
             },
         ]);
         let effective = guest.intersect(&host);
@@ -1268,7 +1388,7 @@ mod tests {
         assert!(
             !effective.iter().any(|c| matches!(
                 c,
-                Capability::Filesystem { write, .. } if !write.is_empty()
+                Capability::Filesystem { write, .. } if !write.is_nothing()
             )),
             "guest write `**` must not survive an empty host write grant"
         );
@@ -1277,11 +1397,15 @@ mod tests {
     #[test]
     fn contains_variant_ignores_attenuation() {
         let s = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![SmolStr::new("https://x.example/*")],
+            allow: only(&["https://x.example/*"]),
         }]);
-        assert!(s.contains_variant(&Capability::Network { allow: vec![] }));
+        assert!(s.contains_variant(&Capability::Network {
+            allow: AllowList::nothing()
+        }));
         // Exact equality requires identical attenuation.
-        assert!(!s.contains(&Capability::Network { allow: vec![] }));
+        assert!(!s.contains(&Capability::Network {
+            allow: AllowList::nothing()
+        }));
     }
 
     #[test]
@@ -1291,6 +1415,8 @@ mod tests {
 
     #[test]
     fn wildcard_match_basics() {
+        let wildcard_match =
+            |pattern: &str, text: &str| only::<IdPattern>(&[pattern]).admits(|p| p.admits(text));
         assert!(wildcard_match("*", "anything"));
         assert!(wildcard_match("**", "any/thing"));
         assert!(wildcard_match(
@@ -1310,7 +1436,7 @@ mod tests {
     #[test]
     fn network_allows_matches_only_network_variant() {
         let net = Capability::Network {
-            allow: vec![SmolStr::new("https://api.example/**")],
+            allow: only(&["https://api.example/**"]),
         };
         assert!(net.network_allows("https://api.example/v1/data"));
         assert!(!net.network_allows("https://evil.example/x"));
@@ -1321,11 +1447,11 @@ mod tests {
     #[test]
     fn kms_and_secret_allow_wildcard_and_exact() {
         let kms = Capability::Kms {
-            key_ids: vec![SmolStr::new("*")],
+            key_ids: only(&["*"]),
         };
         assert!(kms.kms_allows("signing-key-1"));
         let secret = Capability::Secret {
-            ids: vec![SmolStr::new("db-password")],
+            ids: only(&["db-password"]),
         };
         assert!(secret.secret_allows("db-password"));
         assert!(!secret.secret_allows("other"));
@@ -1335,7 +1461,7 @@ mod tests {
     fn manifest_capability_parses_bare_and_structured() {
         // Bare name → zero-attenuation variant (deny-all egress).
         let bare: ManifestCapability = serde_json::from_str("\"network\"").unwrap();
-        assert!(matches!(&bare.0, Capability::Network { allow } if allow.is_empty()));
+        assert!(matches!(&bare.0, Capability::Network { allow } if allow.is_nothing()));
         assert!(!bare.0.network_allows("https://api.example/x"));
         // Bare unit variant.
         let scalar: ManifestCapability = serde_json::from_str("\"scalar-fn\"").unwrap();
@@ -1348,15 +1474,17 @@ mod tests {
         assert!(!structured.0.network_allows("https://evil.example/x"));
         // A whole manifest list folds into a CapabilitySet.
         let set = CapabilitySet::from_manifest([bare, scalar, structured]);
-        assert!(set.contains_variant(&Capability::Network { allow: vec![] }));
+        assert!(set.contains_variant(&Capability::Network {
+            allow: AllowList::nothing()
+        }));
         assert!(set.contains(&Capability::ScalarFn));
     }
 
     #[test]
     fn filesystem_allows_read_and_write_separately() {
         let fs = Capability::Filesystem {
-            read: vec![SmolStr::new("/data/**")],
-            write: vec![SmolStr::new("/tmp/out/**")],
+            read: only(&["/data/**"]),
+            write: only(&["/tmp/out/**"]),
         };
         assert!(fs.filesystem_read_allows("/data/x/y.txt"));
         assert!(!fs.filesystem_read_allows("/etc/passwd"));

@@ -6669,7 +6669,8 @@ Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The def
 CALL uni.plugin.declareFunction(
   'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
 // (qname, body, return_type, arg_names_json[, deps_json])
-// A procedure (WRITE mode requires Capability::ProcedureWrites). It takes no
+// A procedure (WRITE, SCHEMA and DBMS modes require Capability::ProcedureWrites,
+// ProcedureSchema and ProcedureDbms). It takes no
 // arguments, and yields one string column, `row_json`, per row of its body:
 CALL uni.plugin.declareProcedure('myco.settle',
   'MATCH (a:Account) WHERE a.due <= 0 SET a.settled = true', 'WRITE', '[]')
@@ -10553,6 +10554,11 @@ Security configuration for file I/O operations (BACKUP, COPY, EXPORT):
 Prevents CWE-22 (path traversal) attacks in server mode. The executor reads
 it from its `UniConfig` (`Executor::validate_path`); before Wave P0 it read a
 separate field nothing set, so the sandbox was never enforced.
+`FileSandboxConfig::validate_path` resolves links (`uni_common::confined::resolve`,
+which refuses a dangling one) and `COPY` opens the result with
+`confined::read` / `write`, which follow none. `BACKUP` checks its destination
+the same way but writes by path, so a directory of the destination replaced
+while the copy runs is followed.
 
 ### IndexRebuildConfig
 
@@ -11149,6 +11155,12 @@ The foundation crate is `uni-plugin` (traits, manifest, capability, registry, re
 
 **Host-import surfaces** (gate which host services the plugin may call):
 `Network { allow }`, `Filesystem { read, write }`, `HostQuery { read_only, scopes }`, `Kms { key_ids }`, `Secret { ids }`, `Lock { granularity }` (where `LockGranularity ∈ {Nodes, Edges, Both, Global}`), `Config { keys }`, `PluginStorage`. `HostQuery` additionally gates the GraphCompute data-read `project` kernel (the CSR topology snapshot).
+
+**Allow-lists** (`crates/uni-plugin/src/allow.rs`, `url_pattern.rs`). The lists in these variants are `AllowList<P>`: either everything or a list of patterns, with an empty list meaning nothing. A caller asks `admits`/`is_everything`; no code path may read an empty list as unrestricted. `P` is `UrlPattern`, `PathPattern`, `ScopePattern` or `IdPattern`; parsing is fallible and happens at deserialization, so a bad pattern refuses the manifest. `Pattern::meet` must never admit what one input refuses (`tests/it/capability_grants.rs` checks it with generated patterns). `CapabilitySet::intersect(guest, host)` meets lists, takes the lower quota and keeps host-only quotas; `restrict` joins two host-side sets and keeps quotas of either.
+
+**Checked value = used value.** `CapabilitySet::permit_url` parses with the `url` crate (reqwest's parser) and returns a `PermittedUrl`, the only type `HttpEgress` accepts. Paths go through `uni_common::confined`: `resolve` (follows links, refuses dangling ones), the caller's allow-list check, then `read`/`write`, which walk from `/` with `openat` and `O_NOFOLLOW`. The Rhai file functions and sandboxed `COPY` use it.
+
+**Call-time capabilities of algorithms.** `PluginRegistrar::limit_call_capabilities` narrows what `algorithm()` stores in `AlgorithmEntry` to the loader's `declared ∩ host_grants`; every loader calls it before registering entries.
 
 **Resource quotas:**
 `MemoryBytes(u64)`, `TotalMemoryBytes(u64)`, `FuelPerCall(u64)`, `WallClockMillisPerCall(u64)`, `ConcurrentInstances(u32)`, `MaxResultRows(u64)`, and the GraphCompute-specific `GraphComputeWork(u64)` (native-work budget) and `GraphComputeArenaBytes(u64)` (per-session handle-memory arena) — both fail-closed.

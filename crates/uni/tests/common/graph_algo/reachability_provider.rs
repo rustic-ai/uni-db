@@ -143,7 +143,7 @@ async fn third_party_provider_with_hostquery_runs() -> anyhow::Result<()> {
         Capability::Algorithm,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     db.add_plugin(ExampleAlgoPlugin::new(caps))?;

@@ -111,8 +111,8 @@ fn granted_filesystem_host_fn_callable() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: vec!["**".into()],
-            write: vec![],
+            read: uni_plugin::AllowList::everything(),
+            write: uni_plugin::AllowList::nothing(),
         },
     ]);
     let mut r = PluginRegistrar::new(PluginId::new("rhai.loading"), &caps, &registry);
@@ -212,8 +212,8 @@ fn granted_fs_read_denies_parent_traversal() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: vec![format!("{}/data/**", root.display()).into()],
-            write: vec![],
+            read: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
+            write: uni_plugin::AllowList::nothing(),
         },
     ]);
 
@@ -250,8 +250,8 @@ fn granted_fs_read_denies_symlink_escape() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: vec![format!("{}/data/**", root.display()).into()],
-            write: vec![],
+            read: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
+            write: uni_plugin::AllowList::nothing(),
         },
     ]);
 
@@ -275,8 +275,8 @@ fn granted_fs_write_denies_parent_traversal() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: vec![],
-            write: vec![format!("{}/data/**", root.display()).into()],
+            read: uni_plugin::AllowList::nothing(),
+            write: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
         },
     ]);
 

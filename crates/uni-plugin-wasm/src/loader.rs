@@ -536,13 +536,12 @@ impl WasmLoader {
     /// Build the pass-1 bootstrap `PreparedComponent` used to instantiate a
     /// component far enough to read its `manifest` export.
     ///
-    /// The manifest is empty (unknown until pass 1), and `effective` is the
-    /// host's *offered* grants (not empty) so a plugin importing a
-    /// capability-gated interface (e.g. host-net) can link. This is the
-    /// tightest safe upper bound — the plugin can never exceed what the host
-    /// offered, and the execution pool (pass 2) further restricts to
-    /// `declared ∩ grants`. A plugin importing an interface the host did NOT
-    /// offer still fails here at instantiate (link absence).
+    /// The manifest is empty (unknown until pass 1), so nothing is granted
+    /// yet: `effective` holds only the host's quotas, and a host function
+    /// called from inside `manifest` is refused by its own check. The linker
+    /// is built from the host's offer instead (see
+    /// [`Self::instantiate_control`]), so that a plugin importing a
+    /// capability-gated interface can be instantiated at all.
     fn bootstrap_prepared(&self, host_grants: &uni_plugin::CapabilitySet) -> PreparedComponent {
         PreparedComponent {
             manifest: ComponentManifest {
@@ -556,7 +555,7 @@ impl WasmLoader {
                 memory_max_pages: None,
                 timeout_ms: None,
             },
-            effective: host_grants.clone(),
+            effective: uni_plugin::CapabilitySet::new().intersect(host_grants),
             denied_capabilities: Vec::new(),
             http: self.http.clone(),
             graph: self.graph.clone(),
@@ -627,7 +626,7 @@ impl WasmLoader {
         bytes: &[u8],
         prepared: &PreparedComponent,
     ) -> Result<ScalarPluginInstance, WasmError> {
-        let limits = EffectiveLimits::resolve(&prepared.manifest);
+        let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
         let engine = build_engine(&limits)?;
         let component = Component::from_binary(&engine, bytes)
             .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
@@ -649,18 +648,23 @@ impl WasmLoader {
     }
 
     /// Instantiate `bytes` far enough to call its `manifest` and `register`
-    /// exports, under `prepared`'s limits and linker.
+    /// exports, under `prepared`'s limits and grants.
+    ///
+    /// `linked` decides which gated interfaces are there to import, and only
+    /// that: before the manifest is read it is the host's offer, after it the
+    /// negotiated set.
     fn instantiate_control(
         &self,
         bytes: &[u8],
         prepared: &PreparedComponent,
+        linked: &uni_plugin::CapabilitySet,
     ) -> Result<ControlInstance, WasmError> {
-        let limits = EffectiveLimits::resolve(&prepared.manifest);
+        let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
         let engine = build_engine(&limits)?;
         let component = Component::from_binary(&engine, bytes)
             .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
         let linker: Linker<HostState> =
-            select_linker_for_manifest(&engine, &prepared.manifest, &prepared.effective)?;
+            select_linker_for_manifest(&engine, &prepared.manifest, linked)?;
         let mut store = fresh_store(&engine, prepared, &limits);
         let instance = linker
             .instantiate(&mut store, &component)
@@ -685,11 +689,11 @@ impl WasmLoader {
         host_grants: &uni_plugin::CapabilitySet,
         registrar: &mut uni_plugin::PluginRegistrar<'_>,
     ) -> Result<LoadOutcome, WasmError> {
-        // Pass 1 — minimal prepared state (offered grants, empty manifest),
+        // Pass 1 — minimal prepared state (no grants, empty manifest),
         // instantiate to read manifest.
         let bootstrap = self.bootstrap_prepared(host_grants);
         let parsed_manifest = self
-            .instantiate_control(bytes, &bootstrap)?
+            .instantiate_control(bytes, &bootstrap, host_grants)?
             .read_manifest()?;
 
         // Rewrite the registrar's plugin id to match the manifest —
@@ -703,7 +707,7 @@ impl WasmLoader {
         // round-trip.
         let prepared = self.prepare_parsed(parsed_manifest, host_grants);
         let registration = self
-            .instantiate_control(bytes, &prepared)?
+            .instantiate_control(bytes, &prepared, &prepared.effective)?
             .read_register()?;
 
         let (names, pool) = apply_registration(bytes, &prepared, registration, registrar)?;
@@ -746,17 +750,16 @@ impl WasmLoader {
         bytes: &[u8],
         host_grants: &uni_plugin::CapabilitySet,
     ) -> Result<Box<dyn uni_plugin::Plugin + Send + Sync>, WasmError> {
-        // Pass 1 — instantiate with the offered grants to read the manifest
-        // export.
+        // Pass 1 — instantiate without grants to read the manifest export.
         let bootstrap = self.bootstrap_prepared(host_grants);
         let parsed_manifest = self
-            .instantiate_control(bytes, &bootstrap)?
+            .instantiate_control(bytes, &bootstrap, host_grants)?
             .read_manifest()?;
 
         // Pass 2 — intersect caps, read register.
         let prepared = self.prepare_parsed(parsed_manifest, host_grants);
         let registration = self
-            .instantiate_control(bytes, &prepared)?
+            .instantiate_control(bytes, &prepared, &prepared.effective)?
             .read_register()?;
         let manifest = synthesize_plugin_manifest(&prepared.manifest, &registration)?;
         Ok(Box::new(ComponentPlugin {
@@ -884,6 +887,30 @@ impl EffectiveLimits {
                 .unwrap_or(DEFAULT_MEMORY_MAX_PAGES),
             fuel_per_call: manifest.fuel_per_call,
         }
+    }
+
+    /// These limits, lowered to the quotas the host granted.
+    ///
+    /// A quota is a ceiling over what the plugin asked for and over the
+    /// defaults; it never raises either.
+    #[must_use]
+    pub fn within(mut self, effective: &uni_plugin::CapabilitySet) -> Self {
+        for capability in effective.iter() {
+            match capability {
+                uni_plugin::Capability::WallClockMillisPerCall(ms) => {
+                    self.timeout_ms = self.timeout_ms.min(*ms);
+                }
+                uni_plugin::Capability::MemoryBytes(bytes) => {
+                    let pages = u32::try_from(bytes / 65_536).unwrap_or(u32::MAX);
+                    self.memory_max_pages = self.memory_max_pages.min(pages);
+                }
+                uni_plugin::Capability::FuelPerCall(fuel) => {
+                    self.fuel_per_call = Some(self.fuel_per_call.map_or(*fuel, |f| f.min(*fuel)));
+                }
+                _ => {}
+            }
+        }
+        self
     }
 
     /// Epoch ticks corresponding to `timeout_ms` at the ticker granularity.
@@ -1015,7 +1042,7 @@ where
 {
     // Compile + link once; cache the artifact for cheap per-invoke
     // instantiation.
-    let limits = EffectiveLimits::resolve(&prepared.manifest);
+    let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
     let engine = build_engine(&limits)?;
     let component = Component::from_binary(&engine, bytes)
         .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
@@ -1082,6 +1109,7 @@ fn apply_registration(
     let mut agg_pool: Option<Arc<WasmInstancePool<AggregatePluginInstance>>> = None;
     let mut proc_pool: Option<Arc<WasmInstancePool<ProcedurePluginInstance>>> = None;
     let mut algo_pool: Option<Arc<WasmInstancePool<AlgorithmPluginInstance>>> = None;
+    registrar.limit_call_capabilities(&prepared.effective);
 
     for entry in registration.entries {
         match entry {
@@ -1484,7 +1512,7 @@ fn build_algorithm_pool(
     bytes: &[u8],
     prepared: &PreparedComponent,
 ) -> Result<Arc<WasmInstancePool<AlgorithmPluginInstance>>, WasmError> {
-    let limits = EffectiveLimits::resolve(&prepared.manifest);
+    let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
     let engine = build_engine(&limits)?;
     let component = Component::from_binary(&engine, bytes)
         .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
@@ -1805,22 +1833,21 @@ mod tests {
         // Host grants only filesystem + network.
         let grants = CapabilitySet::from_iter_of([
             Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: uni_plugin::AllowList::nothing(),
+                write: uni_plugin::AllowList::nothing(),
             },
-            Capability::Network { allow: vec![] },
+            Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            },
         ]);
         let prep = l.prepare(json.as_bytes(), &grants).unwrap();
         assert_eq!(prep.effective.len(), 2);
-        assert!(
-            prep.effective
-                .contains_variant(&Capability::Network { allow: vec![] })
-        );
-        assert!(
-            !prep
-                .effective
-                .contains_variant(&Capability::Kms { key_ids: vec![] })
-        );
+        assert!(prep.effective.contains_variant(&Capability::Network {
+            allow: uni_plugin::AllowList::nothing()
+        }));
+        assert!(!prep.effective.contains_variant(&Capability::Kms {
+            key_ids: uni_plugin::AllowList::nothing()
+        }));
     }
 
     #[test]
@@ -1830,7 +1857,7 @@ mod tests {
         let json = r#"{ "id": "a.b", "version": "1.0.0",
             "capabilities": [{"kind":"network","allow":["https://api.example/**"]}] }"#;
         let grants = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec!["https://api.example/**".into()],
+            allow: uni_plugin::AllowList::only(["https://api.example/**"]).unwrap(),
         }]);
         let prep = l.prepare(json.as_bytes(), &grants).unwrap();
         // The intersected grant retains the host's allow-list patterns.
@@ -1887,6 +1914,41 @@ mod tests {
 
         fn test_store(engine: &Engine) -> Store<HostState> {
             Store::new(engine, HostState::new(CapabilitySet::new(), None))
+        }
+
+        #[test]
+        fn host_quotas_lower_the_limits() {
+            use uni_plugin::Capability;
+            let quotas = CapabilitySet::from_iter_of([
+                Capability::WallClockMillisPerCall(100),
+                Capability::MemoryBytes(3 * 65_536),
+                Capability::FuelPerCall(7),
+            ]);
+            let ceiling = EffectiveLimits {
+                timeout_ms: 100,
+                memory_max_pages: 3,
+                fuel_per_call: Some(7),
+            };
+            let greedy = manifest_with(
+                r#"{"id":"a.b","version":"0.0.0",
+                    "timeout_ms":120000,"memory_max_pages":64,"fuel_per_call":5000}"#,
+            );
+            let loader = WasmLoader::new();
+            for manifest in [empty_manifest(), greedy] {
+                let prepared = loader.prepare_parsed(manifest, &quotas);
+                let limits =
+                    EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
+                assert_eq!(limits, ceiling);
+            }
+            let modest = manifest_with(r#"{"id":"a.b","version":"0.0.0","timeout_ms":50}"#);
+            let prepared = loader.prepare_parsed(modest, &quotas);
+            assert_eq!(
+                EffectiveLimits::resolve(&prepared.manifest)
+                    .within(&prepared.effective)
+                    .timeout_ms,
+                50,
+                "a quota does not raise what the plugin asked for"
+            );
         }
 
         #[test]

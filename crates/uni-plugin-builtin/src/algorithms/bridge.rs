@@ -26,6 +26,7 @@ use futures::future::BoxFuture;
 use uni_algo::algo::procedures::{AlgoContext, AlgoProcedure, AlgoResultRow, ValueType};
 use uni_algo::algo::projection::{GraphProjection, ProjectionBuilder};
 use uni_common::core::id::Vid;
+use uni_plugin::allow::{AllowList, ScopePattern};
 use uni_plugin::traits::algorithm::{
     AlgorithmContext, AlgorithmHost, AlgorithmProvider, AlgorithmSignature, GraphProjectionSpec,
     GraphScopeSpec, GraphView,
@@ -181,20 +182,43 @@ impl AlgorithmHostBridge {
         self
     }
 
-    /// Whether the effective `HostQuery` grant names a restricting scope (a
-    /// non-empty prefix list that is not the universal `**`/`*` wildcard).
-    fn host_query_scope_restricted(&self) -> bool {
-        let scopes: Vec<String> = self
-            .effective_caps
+    /// Checks a Native projection against the granted `HostQuery` scopes.
+    ///
+    /// Every projected label and edge type must be admitted. Under anything
+    /// but an unrestricted grant both lists must be named, because an empty
+    /// one projects every label or every edge type of the schema; `project_all`
+    /// does not override that.
+    fn check_scopes(
+        spec: &GraphProjectionSpec,
+        scopes: &AllowList<ScopePattern>,
+        context: &str,
+    ) -> Result<(), FnError> {
+        if scopes.is_everything() {
+            return Ok(());
+        }
+        let granted = scopes.to_strings().join(", ");
+        if spec.node_labels.is_empty() || spec.edge_types.is_empty() {
+            return Err(FnError::new(
+                0x804,
+                format!(
+                    "{context}: an unscoped projection is not allowed under restricted \
+                     HostQuery scopes [{granted}]; name both nodeLabels and edgeTypes \
+                     explicitly (projectAll does not override a restricting scope)"
+                ),
+            ));
+        }
+        match spec
+            .node_labels
             .iter()
-            .find_map(|c| match c {
-                Capability::HostQuery { scopes, .. } => {
-                    Some(scopes.iter().map(ToString::to_string).collect())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        !scopes.is_empty() && !scopes.iter().any(|p| p == "**" || p == "*")
+            .chain(&spec.edge_types)
+            .find(|name| !scopes.admits_name(name))
+        {
+            Some(name) => Err(FnError::new(
+                0x804,
+                format!("{context}: `{name}` is outside the granted HostQuery scopes [{granted}]"),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Builds a concrete projection for GraphCompute kernels, gated on caps.
@@ -246,20 +270,14 @@ impl AlgorithmHostBridge {
                 ))
             });
         }
-        if !self
-            .effective_caps
-            .contains_variant(&Capability::HostQuery {
-                read_only: false,
-                scopes: Vec::new(),
-            })
-        {
+        let Some(scopes) = self.effective_caps.host_query_scopes() else {
             return Box::pin(async {
                 Err(FnError::new(
                     0x804,
                     "GraphCompute: `project` additionally requires `HostQuery`",
                 ))
             });
-        }
+        };
 
         // Cypher/Named graphRef (issue #151 P3): resolved by the injected
         // uni-query resolver in this async context, since the bridge cannot reach
@@ -267,7 +285,7 @@ impl AlgorithmHostBridge {
         // cannot be checked against a query-defined subgraph, so reject
         // fail-closed and require an unscoped grant.
         if let (Some(resolver), Some(graph_ref)) = (self.resolver.clone(), graph_ref) {
-            let restricted = self.host_query_scope_restricted();
+            let restricted = !scopes.is_everything();
             return Box::pin(async move {
                 if restricted {
                     return Err(FnError::new(
@@ -280,31 +298,11 @@ impl AlgorithmHostBridge {
             });
         }
 
-        // Enforce the HostQuery scope restriction (E5): when the grant names
-        // scopes (label / edge-type prefixes), every projected label and edge
-        // type must match one — a plugin scoped to `Person` cannot project the
-        // whole graph. An empty scope list is unrestricted (the default).
-        let scope_prefixes: Vec<String> = self
-            .effective_caps
-            .iter()
-            .find_map(|c| match c {
-                Capability::HostQuery { scopes, .. } => {
-                    Some(scopes.iter().map(ToString::to_string).collect())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        // A `**`/`*` scope (the default `HostQuery` grant, and what the Python
-        // `"HostQuery"` grant string parses to) is unrestricted; only a narrower
-        // prefix list actually gates which labels a guest may project.
-        let scope_restricted =
-            !scope_prefixes.is_empty() && !scope_prefixes.iter().any(|p| p == "**" || p == "*");
-
         // Fail-loud (G9): projecting the whole graph must be a deliberate choice,
         // not the silent default. Regardless of grant width, an unscoped
         // projection (empty node_labels AND edge_types) requires either explicit
         // nodeLabels/edgeTypes or an explicit `projectAll: true`. The #151 guard
-        // below only fired under a *restricted* scope, so under the default `**`
+        // below only fires under a *restricted* scope, so under the default `**`
         // grant an unscoped projection used to silently pull in every declared
         // label — corrupting index-keyed kernels when unrelated data (e.g. a
         // coexisting MCTS search tree) shares the store. First-party providers
@@ -320,42 +318,10 @@ impl AlgorithmHostBridge {
                 ))
             });
         }
-        if scope_restricted {
-            // Fail-closed (issue #151): a whole-graph projection under a restricted
-            // HostQuery grant defeats the scope, so it is rejected even when the
-            // caller opted in via `projectAll` — the opt-in cannot override a
-            // restricting scope. The guest must name in-scope labels / edge types.
-            if spec.node_labels.is_empty() && spec.edge_types.is_empty() {
-                let scopes = scope_prefixes.join(", ");
-                return Box::pin(async move {
-                    Err(FnError::new(
-                        0x804,
-                        format!(
-                            "GraphCompute: an unscoped projection is not allowed under restricted \
-                             HostQuery scopes [{scopes}]; name nodeLabels/edgeTypes explicitly \
-                             (projectAll does not override a restricting scope)"
-                        ),
-                    ))
-                });
-            }
-            let in_scope = |name: &str| scope_prefixes.iter().any(|p| name.starts_with(p.as_str()));
-            let denied = spec
-                .node_labels
-                .iter()
-                .chain(spec.edge_types.iter())
-                .find(|name| !in_scope(name));
-            if let Some(name) = denied {
-                let name = name.clone();
-                let scopes = scope_prefixes.join(", ");
-                return Box::pin(async move {
-                    Err(FnError::new(
-                        0x804,
-                        format!(
-                            "GraphCompute: `{name}` is outside the granted HostQuery scopes [{scopes}]"
-                        ),
-                    ))
-                });
-            }
+        // Enforce the HostQuery scopes (E5, issue #151): a plugin scoped to
+        // `Person` cannot project the whole graph.
+        if let Err(refusal) = Self::check_scopes(spec, &scopes, "GraphCompute") {
+            return Box::pin(async move { Err(refusal) });
         }
         // G11: a whole-graph projection (no nodeLabels/edgeTypes named) must not
         // silently omit vertices whose label is present in storage/L0 but absent
@@ -461,21 +427,16 @@ impl AlgorithmHost for AlgorithmHostBridge {
         &self,
         spec: &GraphProjectionSpec,
     ) -> BoxFuture<'static, Result<Arc<dyn GraphView>, FnError>> {
-        // Gate topology access on `HostQuery` (variant match; payload
-        // attenuation is applied at registration-time intersection).
-        if !self
-            .effective_caps
-            .contains_variant(&Capability::HostQuery {
-                read_only: false,
-                scopes: Vec::new(),
-            })
-        {
-            return Box::pin(async {
-                Err(FnError::new(
-                    0x804,
-                    "AlgorithmHost::project: capability `HostQuery` not granted",
-                ))
-            });
+        // Gate topology access on `HostQuery` and its scopes.
+        let checked = match self.effective_caps.host_query_scopes() {
+            Some(scopes) => Self::check_scopes(spec, &scopes, "AlgorithmHost::project"),
+            None => Err(FnError::new(
+                0x804,
+                "AlgorithmHost::project: capability `HostQuery` not granted",
+            )),
+        };
+        if let Err(refusal) = checked {
+            return Box::pin(async move { Err(refusal) });
         }
 
         // Clone owned inputs into the `'static` future so it can be moved

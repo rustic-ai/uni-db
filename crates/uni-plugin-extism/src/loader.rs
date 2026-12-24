@@ -485,8 +485,9 @@ impl ExtismLoader {
                 memory_max_pages: None,
                 timeout_ms: None,
             },
-            // Empty, NOT host_grants: bootstrap host-fn bodies must grant nothing.
-            effective: uni_plugin::CapabilitySet::new(),
+            // Only the host's quotas, NOT host_grants: bootstrap host-fn bodies
+            // must grant nothing.
+            effective: uni_plugin::CapabilitySet::new().intersect(host_grants),
             allowed_host_fns: bootstrap_allowed,
             denied_capabilities: Vec::new(),
         };
@@ -529,6 +530,7 @@ impl ExtismLoader {
         let mut procedures_registered: Vec<String> = Vec::new();
         let mut algorithms_registered: Vec<String> = Vec::new();
 
+        registrar.limit_call_capabilities(&prepared.effective);
         for entry in registration.entries {
             match entry {
                 crate::exports::RegistrationEntry::Scalar { qname, signature } => {
@@ -704,9 +706,14 @@ fn build_plugin_from_parts(
     prepared: &PreparedExtismPlugin,
     runtime_fns: &BTreeMap<String, extism::Function>,
 ) -> Result<extism::Plugin, ExtismError> {
-    let manifest = build_extism_manifest(bytes, &prepared.manifest);
+    let manifest = build_extism_manifest(bytes, prepared);
     let mut builder = extism::PluginBuilder::new(manifest).with_wasi(true);
-    if let Some(fuel) = prepared.manifest.fuel_per_call {
+    let granted_fuel = lowest_quota(&prepared.effective, |c| match c {
+        uni_plugin::Capability::FuelPerCall(fuel) => Some(*fuel),
+        _ => None,
+    });
+    let declared_fuel = prepared.manifest.fuel_per_call;
+    if let Some(fuel) = declared_fuel.into_iter().chain(granted_fuel).min() {
         builder = builder.with_fuel_limit(fuel);
     }
     let mut selected: Vec<extism::Function> = Vec::with_capacity(prepared.allowed_host_fns.len());
@@ -725,17 +732,41 @@ fn build_plugin_from_parts(
         .map_err(|e| ExtismError::Instantiate(e.to_string()))
 }
 
-fn build_extism_manifest(bytes: &[u8], plugin_manifest: &ExtismPluginManifest) -> extism::Manifest {
+/// The lowest value of one quota in `effective`.
+fn lowest_quota(
+    effective: &uni_plugin::CapabilitySet,
+    value: impl Fn(&uni_plugin::Capability) -> Option<u64>,
+) -> Option<u64> {
+    effective.iter().filter_map(value).min()
+}
+
+fn build_extism_manifest(bytes: &[u8], prepared: &PreparedExtismPlugin) -> extism::Manifest {
     // Apply the host memory cap and wall-clock timeout UNCONDITIONALLY: an
     // undeclared limit resolves to the host default rather than "unbounded", so
     // an untrusted manifest cannot opt out of its own sandbox (a manifest with
     // all limits `None` previously ran with no memory cap and no timeout).
     // Mirrors the Component-Model loader's `EffectiveLimits::resolve`. A plugin
     // may still declare a *larger* value if it genuinely needs one. (review H15)
+    // A quota the host granted is a ceiling over both.
+    let plugin_manifest = &prepared.manifest;
+    let granted_pages = lowest_quota(&prepared.effective, |c| match c {
+        uni_plugin::Capability::MemoryBytes(bytes) => Some(bytes / 65_536),
+        _ => None,
+    })
+    .map_or(u32::MAX, |pages| u32::try_from(pages).unwrap_or(u32::MAX));
+    let granted_ms = lowest_quota(&prepared.effective, |c| match c {
+        uni_plugin::Capability::WallClockMillisPerCall(ms) => Some(*ms),
+        _ => None,
+    })
+    .unwrap_or(u64::MAX);
     let pages = plugin_manifest
         .memory_max_pages
-        .unwrap_or(DEFAULT_MEMORY_MAX_PAGES);
-    let ms = plugin_manifest.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        .unwrap_or(DEFAULT_MEMORY_MAX_PAGES)
+        .min(granted_pages);
+    let ms = plugin_manifest
+        .timeout_ms
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .min(granted_ms);
     extism::Manifest::new([extism::Wasm::data(bytes.to_vec())])
         .with_memory_max(pages)
         .with_timeout(std::time::Duration::from_millis(ms))
@@ -890,8 +921,8 @@ mod tests {
 
     fn fs_cap() -> Capability {
         Capability::Filesystem {
-            read: vec![],
-            write: vec![],
+            read: uni_plugin::AllowList::nothing(),
+            write: uni_plugin::AllowList::nothing(),
         }
     }
 
@@ -923,20 +954,22 @@ mod tests {
         let l = ExtismLoader::new();
         // Declared (kebab bare names → zero-attenuation variants).
         let json = manifest_json(&["filesystem", "network", "kms"]);
-        let grants = CapabilitySet::from_iter_of([fs_cap(), Capability::Network { allow: vec![] }]);
+        let grants = CapabilitySet::from_iter_of([
+            fs_cap(),
+            Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            },
+        ]);
         let prep = l.prepare(json.as_bytes(), &grants).unwrap();
         // Granted: Filesystem + Network. Denied: Kms.
         assert_eq!(prep.effective.len(), 2);
         assert!(prep.effective.contains_variant(&fs_cap()));
-        assert!(
-            prep.effective
-                .contains_variant(&Capability::Network { allow: vec![] })
-        );
-        assert!(
-            !prep
-                .effective
-                .contains_variant(&Capability::Kms { key_ids: vec![] })
-        );
+        assert!(prep.effective.contains_variant(&Capability::Network {
+            allow: uni_plugin::AllowList::nothing()
+        }));
+        assert!(!prep.effective.contains_variant(&Capability::Kms {
+            key_ids: uni_plugin::AllowList::nothing()
+        }));
     }
 
     #[test]
@@ -949,7 +982,9 @@ mod tests {
         });
         l.host_fns_mut().register(HostFnSpec {
             name: "host_net_http_get".to_owned(),
-            required_capability: Some(Capability::Network { allow: vec![] }),
+            required_capability: Some(Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            }),
             docs: "HTTP GET.".to_owned(),
         });
         l.host_fns_mut().register(HostFnSpec {
@@ -1015,7 +1050,7 @@ mod tests {
         assert_eq!(prep.manifest.memory_max_pages, None);
         assert_eq!(prep.manifest.timeout_ms, None);
 
-        let m = build_extism_manifest(b"\0asm", &prep.manifest);
+        let m = build_extism_manifest(b"\0asm", &prep);
         assert_eq!(
             m.memory.max_pages,
             Some(DEFAULT_MEMORY_MAX_PAGES),
@@ -1035,8 +1070,39 @@ mod tests {
         let l = ExtismLoader::new();
         let json = r#"{ "id": "ai.example.test", "version": "1.0.0", "capabilities": [], "memory_max_pages": 4, "timeout_ms": 500 }"#;
         let prep = l.prepare(json.as_bytes(), &CapabilitySet::new()).unwrap();
-        let m = build_extism_manifest(b"\0asm", &prep.manifest);
+        let m = build_extism_manifest(b"\0asm", &prep);
         assert_eq!(m.memory.max_pages, Some(4));
         assert_eq!(m.timeout_ms, Some(500));
+    }
+
+    /// A quota the host granted is a ceiling over a declared limit and over the
+    /// default, and never raises either.
+    #[test]
+    fn host_quotas_lower_the_limits() {
+        let l = ExtismLoader::new();
+        let quotas = CapabilitySet::from_iter_of([
+            Capability::MemoryBytes(3 * 65_536),
+            Capability::WallClockMillisPerCall(200),
+        ]);
+        for limits in [
+            "",
+            r#", "memory_max_pages": 64, "timeout_ms": 500"#,
+            r#", "memory_max_pages": 2, "timeout_ms": 100"#,
+        ] {
+            let json = format!(
+                r#"{{ "id": "ai.example.test", "version": "1.0.0", "capabilities": []{limits} }}"#
+            );
+            let prep = l.prepare(json.as_bytes(), &quotas).unwrap();
+            let m = build_extism_manifest(b"\0asm", &prep);
+            let declared = &prep.manifest;
+            assert_eq!(
+                m.memory.max_pages,
+                Some(declared.memory_max_pages.unwrap_or(3).min(3))
+            );
+            assert_eq!(
+                m.timeout_ms,
+                Some(declared.timeout_ms.unwrap_or(200).min(200))
+            );
+        }
     }
 }

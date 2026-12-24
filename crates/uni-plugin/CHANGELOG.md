@@ -5,6 +5,22 @@ the workspace version unless an entry is annotated otherwise — the
 workspace stays on `1.3.x` while individual crates publish additive
 v1.4 minor bumps when their ABI grows.
 
+## Unreleased — Allow-lists (breaking)
+
+- **`AllowList<P>`** replaces `Vec<SmolStr>` in `Network`, `Filesystem`, `HostQuery`, `Kms`,
+  `Secret` and `Config`. "Nothing" and "everything" are different values; `[]` in a manifest is
+  nothing and `["**"]` everything. Patterns (`UrlPattern`, `PathPattern`, `ScopePattern`,
+  `IdPattern`) are parsed when they are read, and one that does not parse is an error.
+- **`CapabilitySet::permit_url`** returns a `PermittedUrl`, which `HttpEgress` takes instead of
+  text. `HttpPolicyError::NotAllowed` carries the `UrlRefusal`.
+- **Quotas are ceilings** in `CapabilitySet::intersect`, a host quota applies to a guest that does
+  not declare it, and quotas can be written in a manifest (`{"kind": .., "value": ..}`).
+- **`CapabilitySet::restrict`** and **`PluginRegistrar::limit_call_capabilities`** narrow what an
+  algorithm may use when called to the host's grants.
+- **`ProcedureMode::from_name`** and **`required_capability`**; unknown modes are refused.
+- Unknown fields of a capability are refused, and an omitted `HostQuery::read_only` is `true`.
+- `verify_payload_in_allowlist` accepts nothing for an empty allowlist.
+
 ## Unreleased — Plugin Compute ABI, Phase 0 (additive)
 
 First phase of the Plugin Compute ABI (`docs/proposals/plugin_compute_abi_2026-07-13.md`),

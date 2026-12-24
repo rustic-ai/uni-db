@@ -32,7 +32,7 @@ pub fn manifest(_: ()) -> FnResult<String> {
         "abi-extism": "^1",
         "capabilities": [
             {"kind": "graph-compute"},
-            {"kind": "host-query", "read_only": true, "scopes": []}
+            {"kind": "host-query", "read_only": true, "scopes": ["**"]}
         ],
         "determinism": "pure",
         "description": "Personalized PageRank via the GraphCompute host fn."

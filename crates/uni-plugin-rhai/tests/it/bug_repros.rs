@@ -323,7 +323,7 @@ fn kms_verify_multibyte_hex_returns_error_not_panic() {
     let mut loader = RhaiLoader::new().with_kms(Arc::new(NoopKms));
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Kms {
-        key_ids: vec!["*".into()],
+        key_ids: uni_plugin::AllowList::everything(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
 

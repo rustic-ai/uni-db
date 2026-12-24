@@ -258,18 +258,22 @@ Rust; as plain grant strings they request the variant.
 
 | Name | Attenuation | Gates |
 | --- | --- | --- |
-| `Network` | `allow` URI glob patterns | HTTP / TCP egress. |
-| `Filesystem` | `read` / `write` path globs | Filesystem read / write. |
-| `HostQuery` | `read_only`, `scopes` | Cypher / Locy queries back into the host session. |
+| `Network` | `allow` [URL patterns](trust-and-capabilities.md#url-patterns) | HTTP egress. |
+| `Filesystem` | `read` / `write` [path patterns](trust-and-capabilities.md#other-patterns) | Filesystem read / write. |
+| `HostQuery` | `read_only`, `scopes` (label / edge-type prefixes) | Cypher / Locy queries back into the host session. |
 | `Kms` | `key_ids` | KMS sign / verify. |
 | `Secret` | `ids` | Acquiring named secret handles. |
-| `Lock` | `granularity` (`Nodes`/`Edges`/`Both`/`Global`) | Explicit node / edge lock primitives. **Reserved** — the capability is declared and intersected, but the host functions are not yet callable. |
+| `Lock` | `granularity` (`Nodes`/`Edges`/`Both`/`Global`; the narrower side holds) | Explicit node / edge lock primitives. **Reserved** — the capability is declared and intersected, but the host functions are not yet callable. |
 | `Config` | `keys` patterns | Scoped configuration K/V access. |
 
 Grant strings accept either the PascalCase variant name (`HostQuery`) or the
 serde kebab-case tag (`host-query`); both fold to the same capability. Bucket-B
 names build with a permissive default payload (e.g. `HostQuery` → `read_only`,
 `scopes: ["**"]`), which the host then attenuates against its own grant.
+
+In a manifest, an omitted or empty list is **nothing** and `["**"]` (or `["*"]`)
+is **everything**; an omitted `read_only` is `true`. An unknown field and a
+pattern that does not parse refuse the manifest.
 
 ### Extension surfaces
 
@@ -370,9 +374,13 @@ the Python plugin loaders, the decorator surface, and the CLI, which warns).
 
 Quota variants carry a numeric bound.
 
-Quotas are **manifest-only** — they carry a value and cannot be requested as a
-bare grant string; `Capability::parse_grant` rejects a quota name with guidance
-to declare it in the plugin manifest's `capabilities:` list instead.
+Quotas carry a value and cannot be requested as a bare grant string;
+`Capability::parse_grant` rejects a quota name. In a manifest's `capabilities:`
+list the number is `value`: `{"kind": "memory-bytes", "value": 1048576}`.
+
+A quota is a ceiling. The lower of the plugin's and the host's value holds, and
+the host's holds for a plugin that does not mention it. A quota only the plugin
+names is dropped; the host's default applies.
 
 | Name | Bound | Limits |
 | --- | --- | --- |
@@ -388,9 +396,10 @@ to declare it in the plugin manifest's `capabilities:` list instead.
 
 Enforced today: `FuelPerCall` and `MemoryBytes` (Rhai from the granted
 capability; the WASM Component Model and Extism loaders from their manifest
-fields); `GraphComputeWork` and `GraphComputeArenaBytes` (the GraphCompute
+fields and defaults, lowered to a granted quota); `GraphComputeWork` and `GraphComputeArenaBytes` (the GraphCompute
 bridge reads them for every guest algorithm call); and `WallClockMillisPerCall`
-(the GraphCompute deadline, and the ceiling on host HTTP request timeouts).
+(the GraphCompute deadline, the ceiling on host HTTP request timeouts, and on
+the per-call timeout of WASM Component Model and Extism plugins).
 `ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are recognized but
 not yet enforced.
 

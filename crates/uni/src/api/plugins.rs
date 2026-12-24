@@ -265,7 +265,7 @@ pub(crate) fn register_builtin_plugins(
         // must declare `HostQuery` in their manifest to earn the same.
         caps.insert(Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         });
         // GraphCompute (Phase 1): the first-party `uni.algo.gcpagerank`
         // provider drives the coarse kernel catalog, gated on

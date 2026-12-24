@@ -42,6 +42,9 @@ blake3 = "1.8"
 toml = "1"
 dashmap = "6.2"
 smallvec = { version = "1.15", features = ["serde"] }
+# The parser the HTTP egress uses, so a `Network` grant is checked against the
+# URL that is requested.
+url = { workspace = true }
 # Signed-manifest verification is a security primitive, so ed25519 + base64 are
 # non-optional: a build that could be configured to skip signature verification
 # is a footgun whose failure mode is silent acceptance of forged manifests. The

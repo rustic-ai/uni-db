@@ -31,10 +31,6 @@ use crate::host_state::HostState;
 use uni_plugin_builtin::algorithms::graph_compute::handle::Handle;
 use uni_plugin_builtin::algorithms::graph_compute::session::{AlgoSession, GraphArenaCompute};
 
-/// Default per-call HTTP timeout ceiling when the grant carries no
-/// `WallClockMillisPerCall`. The guest may request *less* via `timeout-ms`.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
-
 /// Maximum response body bytes the host will read — bounds host memory
 /// regardless of the guest's `max-bytes` request.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -406,31 +402,22 @@ fn host_http(
     timeout_ms: u64,
     max_bytes: u32,
 ) -> Result<WasmHttpResponse, WasmFnError> {
-    if !state.effective.iter().any(|c| c.network_allows(url)) {
-        return Err(fn_err(
-            0xD20,
-            format!("host-net: url `{url}` not in granted Network allow-list"),
-        ));
-    }
+    let url = state
+        .effective
+        .permit_url(url)
+        .map_err(|refusal| fn_err(0xD20, format!("host-net: url `{url}` {refusal}")))?;
     let Some(egress) = state.http.as_ref() else {
         return Err(fn_err(0xD21, "host-net: no HTTP egress configured"));
     };
     // Host-authoritative bounds: the granted ceiling (cap `WallClockMillisPerCall`
     // else default) caps the guest-requested timeout; the response size is hard
     // capped regardless of the guest's request.
-    let ceiling_ms = state
-        .effective
-        .iter()
-        .find_map(|c| match c {
-            Capability::WallClockMillisPerCall(ms) => Some(*ms),
-            _ => None,
-        })
-        .unwrap_or(DEFAULT_TIMEOUT_MS);
-    let timeout = Duration::from_millis(if timeout_ms == 0 {
-        ceiling_ms
+    let ceiling = uni_plugin::host_services::resolve_http_timeout(&state.effective);
+    let timeout = if timeout_ms == 0 {
+        ceiling
     } else {
-        timeout_ms.min(ceiling_ms)
-    });
+        Duration::from_millis(timeout_ms).min(ceiling)
+    };
     let max = if max_bytes == 0 {
         MAX_RESPONSE_BYTES
     } else {
@@ -441,8 +428,8 @@ fn host_http(
     let traceparent = uni_plugin::observability::current_trace_context().to_traceparent();
     let tp = traceparent.as_deref();
     let response = match body {
-        Some(b) => egress.post(url, &b, timeout, max, tp),
-        None => egress.get(url, timeout, max, tp),
+        Some(b) => egress.post(&url, &b, timeout, max, tp),
+        None => egress.get(&url, timeout, max, tp),
     }
     .map_err(|e| fn_err(0xD22, format!("host-net(`{url}`): {e}")))?;
     Ok(WasmHttpResponse {
