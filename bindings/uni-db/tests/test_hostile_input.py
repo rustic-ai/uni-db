@@ -93,7 +93,9 @@ def bulk_writer(value):
 
 
 def index_options(value):
-    _db().schema().label("M").property("e", "vector:4").index("e", {"type": "vector", "m": value})
+    _db().schema().label("M").property("e", "vector:4").index(
+        "e", {"type": "vector", "m": value}
+    )
 
 
 def async_query(value):

@@ -6,7 +6,7 @@
 //! [`Algorithm::run`](crate::algo::algorithms::Algorithm::run) has no error to
 //! return, and an iteration count from an argument, or a search over paths,
 //! can keep it busy for as long as anyone likes. So the loops call
-//! [`checkpoint`], which unwinds to [`run`]; the unwinding carries the
+//! `checkpoint`, which unwinds to [`run`]; the unwinding carries the
 //! statement's own error and is not a panic (no hook runs, nothing prints).
 
 // Rust guideline compliant
@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use uni_common::UniError;
 use uni_common::statement_limits::{self, StatementLimits};
 
-/// The error [`checkpoint`] unwinds with.
+/// The error `checkpoint` unwinds with.
 struct Interrupted(UniError);
 
-/// Runs an algorithm that calls [`checkpoint`].
+/// Runs an algorithm that calls `checkpoint`.
 ///
 /// # Errors
 ///

@@ -10,9 +10,9 @@
 //!
 //! - [`RangeSpan`] is the one implementation of `range()`, for the columnar
 //!   function, the row evaluator and `UNWIND`;
-//! - [`register`] puts a check in front of the library functions a query can
+//! - `register` puts a check in front of the library functions a query can
 //!   call by name. A function added to that library with an output size of its
-//!   own choosing belongs in [`GUARDED`].
+//!   own choosing belongs in `GUARDED`.
 
 // Rust guideline compliant
 
