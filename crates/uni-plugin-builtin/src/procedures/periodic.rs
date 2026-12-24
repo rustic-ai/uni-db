@@ -525,9 +525,16 @@ enum DriverColumn {
     Nodes(Vec<String>),
     /// Relationships or nulls, with the types they have.
     Relationships(Vec<String>),
+    /// What another column's property of that name holds; not bound.
+    Property,
 }
 
 impl DriverColumn {
+    /// Whether a batch matches what the column holds by id.
+    fn holds_elements(&self) -> bool {
+        matches!(self, Self::Nodes(_) | Self::Relationships(_))
+    }
+
     /// Classifies the column `index` of `rows`.
     ///
     /// Elements that are in no storage (`uni.create.vNode`) are values.
@@ -563,6 +570,35 @@ impl DriverColumn {
     }
 }
 
+/// Whether column `index` holds, in every row, the property its name reads as
+/// of another column: `n.id` beside `n`.
+///
+/// It is not bound then. The mutating query reads `n.id` from `n`, and a
+/// variable `` `n.id` `` beside `n` is refused.
+fn is_property_of_another(names: &[String], rows: &[Vec<Value>], index: usize) -> bool {
+    names.iter().enumerate().any(|(owner, name)| {
+        let Some(property) = names[index]
+            .strip_prefix(name.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+        else {
+            return false;
+        };
+        rows.iter().all(|row| {
+            let (Some(owner), Some(value)) = (row.get(owner), row.get(index)) else {
+                return false;
+            };
+            let properties = match owner {
+                Value::Node(node) => &node.properties,
+                Value::Edge(edge) => &edge.properties,
+                Value::Map(map) => map,
+                Value::Null => return *value == Value::Null,
+                _ => return false,
+            };
+            properties.get(property).unwrap_or(&Value::Null) == value
+        })
+    })
+}
+
 /// How a batch binds the driver's columns.
 ///
 /// A parameter holds values, never elements of the graph, so a batch matches
@@ -584,12 +620,19 @@ impl BatchPlan {
     fn new(names: &[String], rows: &[Vec<Value>], mutating_query: &str, judged: bool) -> Self {
         let columns: Vec<DriverColumn> = (0..names.len())
             .map(|index| match DriverColumn::of(rows, index) {
+                _ if is_property_of_another(names, rows, index) => DriverColumn::Property,
                 DriverColumn::Nodes(_) if !judged => DriverColumn::Nodes(Vec::new()),
                 column => column,
             })
             .collect();
-        let statement = if columns.iter().all(|c| *c == DriverColumn::Value) {
-            batch_statement(names, mutating_query)
+        let statement = if !columns.iter().any(DriverColumn::holds_elements) {
+            let bound: Vec<&String> = names
+                .iter()
+                .zip(&columns)
+                .filter(|(_, column)| **column == DriverColumn::Value)
+                .map(|(name, _)| name)
+                .collect();
+            batch_statement(&bound, mutating_query)
         } else {
             matching_batch_statement(names, &columns, mutating_query)
         };
@@ -598,7 +641,7 @@ impl BatchPlan {
 
     /// Whether the statement reads [`BATCH_ROWS_PARAM`].
     fn matches_elements(&self) -> bool {
-        self.columns.iter().any(|c| *c != DriverColumn::Value)
+        self.columns.iter().any(DriverColumn::holds_elements)
     }
 
     /// The rows of `chunk` as [`matching_batch_statement`] reads them.
@@ -627,7 +670,7 @@ impl BatchPlan {
 /// The statement one batch runs when no driver column holds elements:
 /// `mutating_query` behind a prefix that unwinds `$_batch` and binds every
 /// driver column by its name.
-fn batch_statement(columns: &[String], mutating_query: &str) -> String {
+fn batch_statement(columns: &[&String], mutating_query: &str) -> String {
     let bindings: Vec<String> = columns
         .iter()
         .map(|c| {
@@ -659,6 +702,7 @@ fn matching_batch_statement(
             quoted.join(separator)
         };
         match column {
+            DriverColumn::Property => continue,
             DriverColumn::Value => {
                 bindings.push(format!("{BATCH_PARAM}.c{index} AS {alias}"));
                 continue;
@@ -1195,8 +1239,26 @@ mod tests {
     #[test]
     fn batch_statement_quotes_column_names() {
         assert_eq!(
-            batch_statement(&["n.id".to_owned(), "a`b".to_owned()], "RETURN 1"),
+            batch_statement(&[&"n.id".to_owned(), &"a`b".to_owned()], "RETURN 1"),
             "UNWIND $_batch AS _batch WITH _batch.`n.id` AS `n.id`, _batch.`a``b` AS `a``b` RETURN 1"
+        );
+    }
+
+    #[test]
+    fn a_property_beside_its_owner_is_not_bound() {
+        let names = ["n", "n.id", "n.x"].map(str::to_owned);
+        let map = |id: i64| Value::Map(HashMap::from([("id".to_owned(), Value::Int(id))]));
+        let statement =
+            |rows: &[Vec<Value>]| BatchPlan::new(&names, rows, "RETURN 1", false).statement;
+        let same = vec![map(1), Value::Int(1), Value::Null];
+        assert_eq!(
+            statement(&[same.clone(), vec![Value::Null, Value::Null, Value::Null]]),
+            "UNWIND $_batch AS _batch WITH _batch.`n` AS `n` RETURN 1"
+        );
+        // Another value is no property of `n`, and stays for the planner to refuse.
+        assert_eq!(
+            statement(&[same, vec![map(2), Value::Int(3), Value::Null]]),
+            "UNWIND $_batch AS _batch WITH _batch.`n` AS `n`, _batch.`n.id` AS `n.id` RETURN 1"
         );
     }
 

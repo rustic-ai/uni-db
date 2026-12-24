@@ -53,6 +53,9 @@ WHERE `the paper`.`order` = $`min order`
 RETURN `the paper`.`has``tick` AS `a``b`   // property has`tick, column a`b
 ```
 
+A variable cannot be named like a property of another variable in scope:
+``WITH a, 5 AS `a.id` `` is an error, because `a.id` would be both.
+
 The quoted and the bare spelling of a name are the same name: `` `p` `` and
 `p` are one variable.
 

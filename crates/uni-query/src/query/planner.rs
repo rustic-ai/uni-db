@@ -8,7 +8,7 @@ use crate::query::pushdown::{
 };
 use crate::query::scope::{
     add_var_to_scope, edge_binding_type, find_var_in_scope, infer_unwind_output_type,
-    is_var_in_scope, projected_name,
+    is_var_in_scope, projected_name, refuse_shared_column,
 };
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
@@ -4731,7 +4731,9 @@ impl QueryPlanner {
                             let subquery_vars =
                                 projection_columns(&subquery_plan).unwrap_or_default();
                             for var in subquery_vars {
-                                if !is_var_in_scope(&vars_in_scope, &var) {
+                                if !is_var_in_scope(&vars_in_scope, &var)
+                                    && !returns_outer_property(query, &var, &vars_in_scope)
+                                {
                                     add_var_to_scope(
                                         &mut vars_in_scope,
                                         &var,
@@ -9731,6 +9733,18 @@ impl QueryPlanner {
             }
         }
 
+        for item in &with_clause.items {
+            if let ReturnItem::Expr { expr, alias, .. } = item
+                && let Some(name) = match (alias, expr) {
+                    (Some(alias), _) => Some(alias),
+                    (None, Expr::Variable(name)) => Some(name),
+                    _ => None,
+                }
+            {
+                refuse_shared_column(&new_vars, name)?;
+            }
+        }
+
         // Collect extra variables that need to survive the projection stage
         // for later WHERE / ORDER BY evaluation, then strip them afterwards.
         let projected_names: HashSet<&str> = new_vars.iter().map(|v| v.name.as_str()).collect();
@@ -10575,6 +10589,48 @@ impl QueryPlanner {
 pub(crate) fn passes_on(projections: &[(Expr, Option<String>)], var: &str) -> bool {
     projections.iter().any(|(expr, alias)| {
         matches!(expr, Expr::Variable(v) if v == var) && alias.as_deref().is_none_or(|a| a == var)
+    })
+}
+
+/// Whether `column` of the subquery `body` is a property of a variable of
+/// `outer` that the body returns as it is: `MATCH (p) CALL { MATCH (p) RETURN
+/// p.age }`. It is no variable of its own then; `p.age` is read from `p`.
+fn returns_outer_property(body: &Query, column: &str, outer: &[VariableInfo]) -> bool {
+    let statement = match body {
+        Query::Union { left, right, .. } => {
+            return returns_outer_property(left, column, outer)
+                && returns_outer_property(right, column, outer);
+        }
+        Query::Single(statement) => statement,
+        _ => return false,
+    };
+    let Some(Clause::Return(returned)) = statement.clauses.last() else {
+        return false;
+    };
+    let owner = returned.items.iter().find_map(|item| match item {
+        ReturnItem::Expr {
+            expr: Expr::Property(owner, key),
+            alias,
+            ..
+        } if alias.as_deref().is_none_or(|alias| alias == column) => match owner.as_ref() {
+            Expr::Variable(owner) if format!("{owner}.{key}") == column => Some(owner),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(owner) = owner.filter(|owner| is_var_in_scope(outer, owner)) else {
+        return false;
+    };
+    // A `WITH` that drops the variable leaves its name to another one.
+    statement.clauses.iter().all(|clause| match clause {
+        Clause::With(with) => with.items.iter().any(|item| match item {
+            ReturnItem::All => true,
+            ReturnItem::Expr { expr, alias, .. } => {
+                matches!(expr, Expr::Variable(name) if name == owner)
+                    && alias.as_ref().is_none_or(|alias| alias == owner)
+            }
+        }),
+        _ => true,
     })
 }
 

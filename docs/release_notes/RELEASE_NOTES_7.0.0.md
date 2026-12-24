@@ -81,6 +81,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A pattern variable already bound to something else is an error** where the type is known (`UNWIND ['x'] AS n MATCH (n)`: `VariableTypeConflict`), and one bound to `null` matches nothing. Both matched as if the variable were free.
 - **A relationship variable used twice in one `MATCH` is an error**, also when an earlier clause bound it.
 - **Column names that contain `._` are reserved**, as in ``RETURN 1 AS `n._vid` ``. Choose another name.
+- **A variable that reads as a property of another one is refused**: `` `a.id` `` beside `a`, as in ``WITH a, 5 AS `a.id` ``, is a `VariableTypeConflict`. Both are the column `a.id`, and one silently had the value of the other. Choose another name. A name with a dot is fine where no variable `a` is bound beside it, and as a column of the final `RETURN`.
 - **`f(DISTINCT x)` on a scalar function, `REMOVE n:A|B`, and `WHERE` inside a `CREATE` or `MERGE` pattern are refused**; each was ignored or misread.
 - **`RETURN` or `WITH DISTINCT ... ORDER BY` a value that is not projected is refused** with `UndefinedVariable`. Project the value you sort by.
 - **`Session::query` refuses a write inside `FOREACH`**, as it refuses any other write. Use a transaction.

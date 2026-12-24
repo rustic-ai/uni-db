@@ -288,3 +288,131 @@ async fn an_edge_type_no_table_can_hold_is_refused() -> anyhow::Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// The property `b.c` of `a` and the property `c` of `` `a.b` `` are both the
+/// column `a.b.c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_reads_as_a_property_is_refused() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session
+        .run("CREATE (:P {id: 1, `b.c`: 'p'})-[:T {id: 7}]->(:Q {id: 2, c: 'q'})")
+        .await?;
+    let mut wrong = Vec::new();
+    for statement in [
+        "MATCH (a:P), (`a.b`:Q) RETURN a.`b.c` AS x, `a.b`.c AS y",
+        "MATCH (`a.b`:Q), (a:P) RETURN a.`b.c` AS x, `a.b`.c AS y",
+        "MATCH (a:P) WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P) WITH a, 5 AS `a.id` WHERE `a.id` = 5 RETURN a.id AS x",
+        "MATCH (a:P) UNWIND [5] AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH ()-[r:T]->() WITH r, 5 AS `r.id` RETURN r.id AS x, `r.id` AS y",
+        "MATCH (a:P) WITH a CALL { RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
+        "WITH {id: 1} AS a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "UNWIND [{id: 1}] AS a WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P) WITH a, a.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P) CALL { WITH a RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
+        "MATCH (a:P) CALL { WITH a MATCH (b:Q) WITH b AS a RETURN a.id } RETURN a.id AS x",
+    ] {
+        match rows(&session, statement).await {
+            Ok(got) => wrong.push(format!("{statement}: {got:?}")),
+            Err(error) if error.to_string().contains("property of `") => {}
+            Err(error) => wrong.push(format!("{statement}: {error}")),
+        }
+    }
+    // Where only one of the two is bound, or the names merely look alike.
+    for (statement, expected) in [
+        ("MATCH (a:P) RETURN a.id AS `a.id`", "[Int(1)]"),
+        ("MATCH (a:P) WITH a.id AS `a.id` RETURN `a.id`", "[Int(1)]"),
+        (
+            "MATCH (a:P) WITH a.id AS `a.id`, 3 AS b RETURN `a.id` + b",
+            "[Int(4)]",
+        ),
+        (
+            "MATCH (a:P), (`ab.c`:Q) RETURN a.id, `ab.c`.id",
+            "[Int(1), Int(2)]",
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a MATCH (a)-->(b) RETURN a.id, b.id AS c } RETURN a.id, c",
+            "[Int(1), Int(2)]",
+        ),
+        (
+            "MATCH (`a.b`:P) RETURN `a.b`.id, `a.b`.`b.c`",
+            "[Int(1), String(\"p\")]",
+        ),
+    ] {
+        match rows(&session, statement).await {
+            Ok(got) if got == [expected] => {}
+            got => wrong.push(format!("{statement}: {got:?}, expected {expected}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The driver's column `n.id` is what `n.id` reads from its column `n`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iterate_takes_an_element_beside_its_property() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session
+        .run("UNWIND range(1, 5) AS i CREATE (:P {id: i})")
+        .await?;
+    session
+        .run(
+            "CALL uni.periodic.iterate('MATCH (n:P) RETURN n, n.id', \
+             'SET n.copy = n.id * 2', '{\"batchSize\": 2}') YIELD total RETURN total",
+        )
+        .await?;
+    let sum = "MATCH (n:P) WHERE n.copy = 2 * n.id RETURN count(n) AS c";
+    assert_eq!(count(&session, sum).await?, 5);
+    Ok(())
+}
+
+/// The index on `doc.x.y` holds nothing about the key `x.y` of `doc`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_with_a_dot_is_no_path_of_an_index() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    db.schema()
+        .label("D")
+        .property_nullable("id", DataType::Int64)
+        .property_nullable("doc", DataType::CypherValue)
+        .apply()
+        .await?;
+    let session = db.session();
+    session
+        .run("CREATE JSON FULLTEXT INDEX docs FOR (n:D) ON doc")
+        .await?;
+    session
+        .run(
+            "CREATE (:D {id: 1, doc: {`x.y`: 'alpha', x: {y: 'beta'}}}), \
+                    (:D {id: 2, doc: {`x.y`: 'beta', x: {y: 'alpha'}}})",
+        )
+        .await?;
+    db.flush().await?;
+    let mut wrong = Vec::new();
+    for (statement, expected) in [
+        (
+            "MATCH (n:D) WHERE n.doc.`x.y` CONTAINS 'alpha' RETURN n.id",
+            "[Int(1)]",
+        ),
+        (
+            "MATCH (n:D) WHERE n.doc.x.y CONTAINS 'alpha' RETURN n.id",
+            "[Int(2)]",
+        ),
+        (
+            "MATCH (n:D) WHERE n.doc['x.y'] = 'alpha' RETURN n.id",
+            "[Int(1)]",
+        ),
+        (
+            "MATCH (n:D) WHERE n.doc.x.y = 'alpha' RETURN n.id",
+            "[Int(2)]",
+        ),
+    ] {
+        match rows(&session, statement).await {
+            Ok(got) if got == [expected] => {}
+            got => wrong.push(format!("{statement}: {got:?}, expected {expected}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

@@ -210,7 +210,40 @@ pub(crate) fn add_var_to_scope(
             ));
         }
     } else {
+        refuse_shared_column(vars, name)?;
         vars.push(VariableInfo::new(name.to_string(), var_type));
+    }
+    Ok(())
+}
+
+/// Refuses to bind `name` beside a name of `vars` where one is the other, a
+/// dot and more.
+///
+/// The property `b` of `a` is the column `a.b` of a row. With a variable
+/// `` `a.b` `` beside `a`, one column is two things: `` WITH a, 5 AS `a.id` ``
+/// made `` `a.id` `` the property of `a`, or the property 5. What `a` holds
+/// makes no difference: a map has properties too.
+///
+/// A subquery planned for one row has the row's columns in its scope, the
+/// column `a.b` of `a` among them. Those are of type `Imported`, and no
+/// variables of the statement.
+pub(crate) fn refuse_shared_column(vars: &[VariableInfo], name: &str) -> Result<()> {
+    let is_property = |name: &str, owner: &str| {
+        name.strip_prefix(owner)
+            .is_some_and(|rest| rest.starts_with('.'))
+    };
+    for other in vars {
+        let (dotted, owner) = if is_property(name, &other.name) {
+            (name, other.name.as_str())
+        } else if is_property(&other.name, name) && other.var_type != VariableType::Imported {
+            (other.name.as_str(), name)
+        } else {
+            continue;
+        };
+        return Err(anyhow!(
+            "SyntaxError: VariableTypeConflict - `{dotted}` cannot be told from a property of \
+             `{owner}`; choose another name for one of them"
+        ));
     }
     Ok(())
 }
