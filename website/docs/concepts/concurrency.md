@@ -165,13 +165,27 @@ SET c.n = c.n + 1
 
 `FOR UPDATE` requires SSI; with `ssi_enabled = false` it is a no-op (a `tracing::warn!` is emitted when a query requests it).
 
+### Deleting a Vertex While It Gets a Relationship
+
+`DELETE` fails for a vertex that has relationships, and `DETACH DELETE` removes the relationships it finds. Both look at what their transaction can see. If another transaction commits a relationship to the vertex in the meantime, the one that commits second fails with `SerializationConflict` and stores nothing:
+
+| Commits first | Commits second | Retried, it |
+|---|---|---|
+| New relationship | `DELETE` | fails: the vertex has a relationship |
+| New relationship | `DETACH DELETE` | removes the vertex and the relationship |
+| `DELETE` or `DETACH DELETE` | New relationship | does not match the vertex |
+
+This holds with `ssi_enabled = false` too. A relationship that was removed again before the delete commits does not conflict, nor does one the deleting transaction removes itself.
+
+Uni keeps the new relationships and deleted vertices of recent commits for this, while other transactions are open. After about a million new relationships committed beside a transaction, a delete in that transaction is refused without a closer look; retry it.
+
 ### CRDT Carve-Out
 
 Pure CRDT-mergeable property writes (e.g. counters, LWW registers/maps, OR-sets — see [CRDT Types](crdt-types.md)) are excluded from a transaction's write-set. Because their merge semantics are commutative, concurrent CRDT writes can be combined deterministically and therefore never trigger a spurious `SerializationConflict`.
 
 ### Disabling SSI
 
-Setting `UniConfig.ssi_enabled = false` reverts to the legacy **last-writer-wins (LWW)** model: read-write transactions read the live L0 with no snapshot pinning, no read/write-set is tracked, and commits are not validated. This reproduces the pre-2.0 behavior and skips the (near-zero) validation overhead, but concurrent read-modify-write transactions can **silently lose updates** and concurrent `MERGE` can create duplicate unique keys. Use it only for single-writer workloads or when read-modify-write is guarded externally.
+Setting `UniConfig.ssi_enabled = false` reverts to the legacy **last-writer-wins (LWW)** model: read-write transactions read the live L0 with no snapshot pinning, no read/write-set is tracked, and commits are validated only for a [deleted vertex that gets a relationship](#deleting-a-vertex-while-it-gets-a-relationship) and against [bulk loads](../guides/data-ingestion.md). This reproduces the pre-2.0 behavior and skips the (near-zero) validation overhead, but concurrent read-modify-write transactions can **silently lose updates** and concurrent `MERGE` can create duplicate unique keys. Use it only for single-writer workloads or when read-modify-write is guarded externally.
 
 ---
 

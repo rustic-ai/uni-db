@@ -2367,9 +2367,10 @@ impl Writer {
         fail::fail_point!("commit::after-flush-lock");
 
         // The keys and edges of a bulk load that is being published, or became
-        // visible since this transaction began, are in no buffer. Checked with
-        // SSI off too: a load's edge must not lose its vertex. Like the checks
-        // below, before any WAL write.
+        // visible since this transaction began, are in no buffer; and an edge
+        // and the deletion of its vertex exclude each other. Checked with SSI
+        // off too: an edge must not lose its vertex, nor a delete take along
+        // an edge it never saw. Like the checks below, before any WAL write.
         self.load_keys.check_commit(&tx_l0_arc.read())?;
 
         // SSI: optimistic conflict detection. This MUST run before any WAL
@@ -2802,7 +2803,7 @@ impl Writer {
             // lacks, so the merge below merges instead of replaces.
             self.seed_crdt_state_from_chain(&tx_l0, &mut main_l0);
             let cascaded = main_l0.merge_take(&mut tx_l0)?;
-            // The merge leaves the keys and the deletions in place.
+            // The merge leaves the keys, edges and deletions in place.
             self.load_keys.committed(&tx_l0);
             // Edges cascaded off a deleted vertex that live in MAIN L0 — the
             // transaction never touched them, so the tx-scoped mirror below

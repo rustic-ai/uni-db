@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Keys and vertices shared by a bulk load and the commits beside it.
+//! What a commit must not share with a commit or a bulk load it never saw.
+//!
+//! # Keys
 //!
 //! A load checks each batch against what is committed at that moment and is
 //! seen by nobody until its own commit, so neither a transaction's check nor
@@ -14,9 +16,21 @@
 //! - a transaction that began before the load became visible commits one after:
 //!   that commit is refused, since its own check could not see the load.
 //!
+//! # Vertices
+//!
 //! A vertex that an edge of the load joins is held the same way against a commit
 //! that deletes it: the delete sees no edge, and the load's edge would be left
 //! without its vertex.
+//!
+//! Between two transactions [`Ends`] does this. Conflict detection does not: an
+//! edge does not write its vertices, and that a deleted vertex had no edge is
+//! not part of what a transaction is recorded to have read. `DELETE` must fail
+//! for a vertex with relationships, and `DETACH DELETE` removes those it finds,
+//! so either is refused when the vertex got an edge that the transaction did
+//! not see. In the other order the edge is refused. An edge the transaction
+//! deletes itself is one it saw.
+//!
+//! # Refusals
 //!
 //! A refusal is `UniError::ConstraintConflict` for a key and
 //! `UniError::SerializationConflict` for a vertex: on a retry the other side is
@@ -27,15 +41,16 @@
 
 // Rust guideline compliant
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use uni_common::UniError;
-use uni_common::core::id::Vid;
+use uni_common::core::id::{Eid, Vid};
 
 use crate::runtime::constraints::{Owner, SeenKeys};
 use crate::runtime::l0::L0Buffer;
+
 /// The keys a commit adds and the vertices it deletes, borrowed from its
 /// buffer.
 #[derive(Debug)]
@@ -223,10 +238,181 @@ impl LoadKeys {
     }
 }
 
-/// The loads that became visible since a transaction began.
+/// The loads that became visible since a transaction began, and when that was.
 #[derive(Debug, Default)]
 pub struct LoadsSeen {
     loads: Mutex<Vec<Arc<LoadKeys>>>,
+    /// The last commit in [`Ends`] when a transaction began; `None` for a load,
+    /// which is told of commits through its [`LoadKeys`].
+    since: Option<u64>,
+}
+
+/// Edge ends, and deleted vertices, above which a pass that dropped the old
+/// ones forgets the rest too: about 100 MB each.
+const MAX_ENDS: usize = 1 << 21;
+
+/// Fewest entries worth a pass that drops the old ones.
+const MIN_ENDS: usize = 1024;
+
+/// The vertices that recent commits joined with a new edge or deleted.
+///
+/// Holds what a transaction that is still open may have missed, so nothing
+/// while no other one is. Beyond [`MAX_ENDS`] it forgets, and a transaction
+/// begun before then is refused if it would have to know.
+#[derive(Debug)]
+struct Ends {
+    /// Commits entered so far.
+    commits: u64,
+    /// The commit that added an edge, for each of its ends.
+    joined: BTreeMap<(Vid, Eid), u64>,
+    /// The commit that deleted a vertex.
+    deleted: HashMap<Vid, u64>,
+    /// Commits up to these may be missing from `joined` and `deleted`.
+    joined_after: u64,
+    deleted_after: u64,
+    /// Number of entries at which the old ones are dropped.
+    prune_at: usize,
+    max: usize,
+    /// Entries and watchers looked at, for tests of the cost.
+    #[cfg(test)]
+    visited: std::cell::Cell<usize>,
+}
+
+impl Default for Ends {
+    fn default() -> Self {
+        Self {
+            commits: 0,
+            joined: BTreeMap::new(),
+            deleted: HashMap::new(),
+            joined_after: 0,
+            deleted_after: 0,
+            prune_at: MIN_ENDS,
+            max: MAX_ENDS,
+            #[cfg(test)]
+            visited: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Ends {
+    #[cfg(test)]
+    fn visit(&self, n: usize) {
+        self.visited.set(self.visited.get() + n);
+    }
+
+    #[cfg(not(test))]
+    fn visit(&self, _n: usize) {}
+
+    fn is_empty(&self) -> bool {
+        self.joined.is_empty() && self.deleted.is_empty()
+    }
+
+    /// Refuses `tx_l0`, begun after commit `since`, when it deletes a vertex
+    /// that got an edge it does not know, or has an edge to a vertex deleted
+    /// meanwhile.
+    fn check(&self, tx_l0: &L0Buffer, since: u64) -> Result<(), UniError> {
+        const TOO_MANY: &str = "too much was committed since this transaction began to rule out \
+                                a conflict between an edge and the deletion of its vertex";
+        if !tx_l0.vertex_tombstones.is_empty() {
+            if since < self.joined_after {
+                return Err(vertex_conflict(TOO_MANY));
+            }
+            if !self.joined.is_empty() {
+                for vid in &tx_l0.vertex_tombstones {
+                    self.visit(1);
+                    let edges = (*vid, Eid::new(0))..=(*vid, Eid::new(u64::MAX));
+                    for ((_, eid), commit) in self.joined.range(edges) {
+                        self.visit(1);
+                        if *commit > since && !tx_l0.tombstones.contains_key(eid) {
+                            return Err(vertex_conflict(
+                                "a vertex this transaction deletes was given a relationship by a \
+                                 concurrent transaction",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if (since < self.deleted_after || !self.deleted.is_empty())
+            && !tx_l0.edge_endpoints.is_empty()
+        {
+            for (eid, (src, dst, _)) in &tx_l0.edge_endpoints {
+                self.visit(1);
+                if tx_l0.tombstones.contains_key(eid) {
+                    continue;
+                }
+                if since < self.deleted_after {
+                    return Err(vertex_conflict(TOO_MANY));
+                }
+                if [src, dst]
+                    .iter()
+                    .any(|vid| self.deleted.get(vid).is_some_and(|c| *c > since))
+                {
+                    return Err(vertex_conflict(
+                        "a vertex that an edge of this transaction joins was deleted by a \
+                         concurrent transaction",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enters the commit of `tx_l0`. The oldest other open transaction began
+    /// after commit `oldest`; `None` when there is no other.
+    fn committed(&mut self, tx_l0: &L0Buffer, oldest: Option<u64>) {
+        let Some(oldest) = oldest else {
+            self.joined = BTreeMap::new();
+            self.deleted = HashMap::new();
+            self.prune_at = MIN_ENDS;
+            return;
+        };
+        self.commits += 1;
+        if !self.joined.is_empty() {
+            self.visit(tx_l0.tombstones.len());
+            for edge in tx_l0.tombstones.values() {
+                self.joined.remove(&(edge.src_vid, edge.eid));
+                self.joined.remove(&(edge.dst_vid, edge.eid));
+            }
+        }
+        for eid in &tx_l0.created_edges {
+            self.visit(1);
+            let Some((src, dst, _)) = tx_l0.edge_endpoints.get(eid) else {
+                continue;
+            };
+            if tx_l0.tombstones.contains_key(eid) {
+                continue;
+            }
+            for vid in [src, dst] {
+                // Nobody can delete a vertex of this commit without seeing its
+                // edges.
+                if !tx_l0.created_vertices.contains(vid) {
+                    self.joined.insert((*vid, *eid), self.commits);
+                }
+            }
+        }
+        self.visit(tx_l0.vertex_tombstones.len());
+        self.deleted.extend(
+            tx_l0
+                .vertex_tombstones
+                .iter()
+                .map(|vid| (*vid, self.commits)),
+        );
+        if self.joined.len() + self.deleted.len() > self.prune_at {
+            self.visit(self.joined.len() + self.deleted.len());
+            self.joined.retain(|_, commit| *commit > oldest);
+            self.deleted.retain(|_, commit| *commit > oldest);
+            if self.joined.len() > self.max {
+                self.joined = BTreeMap::new();
+                self.joined_after = self.commits;
+            }
+            if self.deleted.len() > self.max {
+                self.deleted = HashMap::new();
+                self.deleted_after = self.commits;
+            }
+            self.prune_at = (2 * (self.joined.len() + self.deleted.len())).max(MIN_ENDS);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -235,25 +421,53 @@ struct Lists {
     open: Vec<Weak<LoadKeys>>,
     /// Loads that may be committed and are not visible.
     claimed: Vec<Arc<LoadKeys>>,
-    /// Transactions, and loads, that began before a load now open becomes
-    /// visible.
+    /// Transactions, and loads, that are open.
     watchers: Vec<Weak<LoadsSeen>>,
     /// Length of `watchers` at which the dead ones are dropped.
     prune_at: usize,
+    /// The vertices of recent commits.
+    ends: Ends,
 }
 
 /// Fewest watchers worth a pass that drops the dead ones.
 const MIN_WATCHERS: usize = 64;
 
 impl Lists {
-    fn watch(&mut self) -> Arc<LoadsSeen> {
+    fn watch(&mut self, since: Option<u64>) -> Arc<LoadsSeen> {
         if self.watchers.len() >= self.prune_at.max(MIN_WATCHERS) {
             self.watchers.retain(|w| w.strong_count() > 0);
             self.prune_at = self.watchers.len() * 2;
         }
-        let seen = Arc::new(LoadsSeen::default());
+        let seen = Arc::new(LoadsSeen {
+            since,
+            ..LoadsSeen::default()
+        });
         self.watchers.push(Arc::downgrade(&seen));
         seen
+    }
+
+    /// Enters the vertices of the commit of `tx_l0`.
+    fn enter_ends(&mut self, tx_l0: &L0Buffer) {
+        let concerned = !tx_l0.created_edges.is_empty()
+            || !tx_l0.vertex_tombstones.is_empty()
+            || !self.ends.is_empty();
+        if !concerned {
+            return;
+        }
+        self.ends.visit(self.watchers.len());
+        // Every watcher is dropped once, so a commit pays for those now open.
+        let own = tx_l0.loads_seen.as_ref().map(Arc::downgrade);
+        let mut oldest: Option<u64> = None;
+        self.watchers.retain(|watcher| {
+            let Some(open) = watcher.upgrade() else {
+                return false;
+            };
+            if !own.as_ref().is_some_and(|own| own.ptr_eq(watcher)) {
+                oldest = oldest.into_iter().chain(open.since).min();
+            }
+            true
+        });
+        self.ends.committed(tx_l0, oldest);
     }
 }
 
@@ -311,15 +525,19 @@ impl LoadRegistry {
         lists.open.push(Arc::downgrade(&keys));
         LoadEntry {
             keys,
-            seen: lists.watch(),
+            seen: lists.watch(None),
             registry: Arc::clone(self),
         }
     }
 
-    /// Watches for loads that become visible from now on.
+    /// Watches for loads that become visible, and commits, from now on. Call
+    /// before the snapshot of the transaction is taken: what falls in between
+    /// is then checked needlessly, not missed.
     #[must_use]
     pub fn watch(&self) -> Arc<LoadsSeen> {
-        self.lists.lock().watch()
+        let mut lists = self.lists.lock();
+        let since = lists.ends.commits;
+        lists.watch(Some(since))
     }
 
     /// Reserves the keys of `load` until it is shown or withdrawn. The caller
@@ -352,18 +570,22 @@ impl LoadRegistry {
     }
 
     /// Refuses the commit of `tx_l0` when a load that its own checks could not
-    /// see holds one of its keys, or joins a vertex it deletes. The caller
-    /// holds the writer's `flush_lock`.
+    /// see holds one of its keys, or joins a vertex it deletes, and when a
+    /// commit it did not see joins such a vertex or deleted one that its edges
+    /// join. The caller holds the writer's `flush_lock`.
     ///
     /// # Errors
     ///
     /// `UniError::ConstraintConflict`, `UniError::SerializationConflict`.
     pub(crate) fn check_commit(&self, tx_l0: &L0Buffer) -> Result<(), UniError> {
         let keys = CommitKeys::of(tx_l0);
+        let lists = self.lists.lock();
+        if let Some(since) = tx_l0.loads_seen.as_ref().and_then(|seen| seen.since) {
+            lists.ends.check(tx_l0, since)?;
+        }
         if keys.is_empty() {
             return Ok(());
         }
-        let lists = self.lists.lock();
         let seen = tx_l0.loads_seen.as_ref().map(|seen| seen.loads.lock());
         for load in lists
             .claimed
@@ -377,15 +599,17 @@ impl LoadRegistry {
         Ok(())
     }
 
-    /// Tells every open load what the commit of `tx_l0` took. The caller holds
+    /// Tells every open load and transaction what the commit of `tx_l0` took. The caller holds
     /// the writer's `flush_lock` and the lock of the buffer `tx_l0` was merged
     /// into, so a probe made now waits and sees the commit.
     pub(crate) fn committed(&self, tx_l0: &L0Buffer) {
+        let mut lists = self.lists.lock();
+        lists.enter_ends(tx_l0);
         let keys = CommitKeys::of(tx_l0);
         if keys.is_empty() {
             return;
         }
-        self.lists.lock().open.retain(|open| {
+        lists.open.retain(|open| {
             let Some(open) = open.upgrade() else {
                 return false;
             };
@@ -529,6 +753,151 @@ mod tests {
         load.shown();
         assert!(registry.check_commit(&before).is_err());
         assert!(registry.check_commit(&deleting(&registry, 1)).is_ok());
+    }
+
+    /// A transaction on `registry` with new edges, each its own id, between
+    /// the given vertices.
+    fn edges(registry: &LoadRegistry, ends: impl IntoIterator<Item = (u64, u64, u64)>) -> L0Buffer {
+        let mut l0 = L0Buffer::new(0, None);
+        l0.loads_seen = Some(registry.watch());
+        for (eid, src, dst) in ends {
+            let (src, dst) = (Vid::from(src), Vid::from(dst));
+            l0.insert_edge(src, dst, 1, Eid::from(eid), Default::default(), None)
+                .expect("the vertices are there");
+        }
+        l0
+    }
+
+    fn entries(registry: &LoadRegistry) -> usize {
+        let lists = registry.lists.lock();
+        lists.ends.joined.len() + lists.ends.deleted.len()
+    }
+
+    /// Entries looked at since the last call.
+    fn visited(registry: &LoadRegistry) -> usize {
+        registry.lists.lock().ends.visited.take()
+    }
+
+    #[test]
+    fn an_edge_and_the_deletion_of_its_vertex_exclude_each_other() {
+        let registry = LoadRegistry::default();
+        let (delete, other) = (deleting(&registry, 1), deleting(&registry, 3));
+        let edge = edges(&registry, [(7, 1, 2)]);
+        assert!(registry.check_commit(&edge).is_ok());
+        registry.committed(&edge);
+        drop(edge);
+        let refused = registry.check_commit(&delete);
+        assert!(matches!(
+            refused,
+            Err(UniError::SerializationConflict { .. })
+        ));
+        assert!(registry.check_commit(&other).is_ok());
+        // One begun now sees the edge.
+        let mut late = deleting(&registry, 1);
+        assert!(registry.check_commit(&late).is_ok());
+
+        let edge = edges(&registry, [(8, 1, 2)]);
+        // It takes along the first edge, and does not know the second.
+        late.delete_edge(Eid::from(7), Vid::from(1), Vid::from(2), 1)
+            .expect("deletable");
+        registry.committed(&late);
+        assert!(registry.check_commit(&edge).is_err());
+        assert!(
+            registry
+                .check_commit(&edges(&registry, [(9, 1, 2)]))
+                .is_ok()
+        );
+        // The first edge is gone, so the delete that never saw it may commit.
+        assert!(registry.check_commit(&delete).is_ok());
+    }
+
+    #[test]
+    fn a_commit_beside_no_other_transaction_leaves_nothing() {
+        let registry = LoadRegistry::default();
+        for n in 0..100_u64 {
+            let edge = edges(&registry, (0..100).map(|i| (n * 100 + i, i, i + 1)));
+            registry.check_commit(&edge).expect("nothing is open");
+            registry.committed(&edge);
+        }
+        assert_eq!(entries(&registry), 0);
+        // Its own watcher, and that of the transaction before it: not the
+        // edges.
+        assert!(visited(&registry) <= 200);
+
+        // What an open transaction needed goes with the next commit after it.
+        let open = deleting(&registry, 1);
+        registry.committed(&edges(&registry, [(1, 1, 2)]));
+        assert_eq!(entries(&registry), 2);
+        drop(open);
+        registry.committed(&L0Buffer::new(0, None));
+        assert_eq!(entries(&registry), 0);
+    }
+
+    #[test]
+    fn a_commit_pays_for_its_own_edges_and_the_open_transactions() {
+        let registry = LoadRegistry::default();
+        let open: Vec<_> = (0..10).map(|_| registry.watch()).collect();
+        visited(&registry);
+        let mut most = 0;
+        for n in 0..1000_u64 {
+            let edge = edges(&registry, (0..10).map(|i| (n * 10 + i, i, i + 1)));
+            registry.check_commit(&edge).expect("no deletion");
+            registry.committed(&edge);
+            most = most.max(entries(&registry));
+        }
+        // 10 edges and at most 12 watchers a commit, and the passes that found
+        // nothing to drop, each at twice the size of the one before.
+        assert!(visited(&registry) < 1000 * (10 + 12) + 2 * 20_000);
+        assert_eq!(most, 20_000);
+
+        // A vertex-only commit looks at no edge while nothing is kept.
+        drop(open);
+        registry.committed(&L0Buffer::new(0, None));
+        visited(&registry);
+        let mut vertex = L0Buffer::new(0, None);
+        vertex.loads_seen = Some(registry.watch());
+        vertex.insert_vertex(Vid::from(1), Default::default());
+        registry.check_commit(&vertex).expect("no conflict");
+        registry.committed(&vertex);
+        assert_eq!(visited(&registry), 0);
+    }
+
+    #[test]
+    fn what_no_open_transaction_needs_is_dropped() {
+        let registry = LoadRegistry::default();
+        let mut open = registry.watch();
+        for n in 0..100_000_u64 {
+            registry.committed(&edges(&registry, [(n, n, n + 1)]));
+            // One transaction is always open, none for long.
+            let next = registry.watch();
+            open = next;
+        }
+        assert!(entries(&registry) <= MIN_ENDS + 2);
+        drop(open);
+    }
+
+    #[test]
+    fn a_transaction_older_than_what_is_kept_is_refused() {
+        let registry = LoadRegistry::default();
+        registry.lists.lock().ends.max = 2000;
+        let delete = deleting(&registry, 1_000_000);
+        let edge = edges(&registry, [(1_000_000, 1_000_000, 1_000_001)]);
+        registry.committed(&edges(&registry, (0..1001).map(|n| (n, n, n + 1))));
+        assert_eq!(entries(&registry), 0);
+        assert!(registry.check_commit(&delete).is_err());
+        // Only deletions are missing from what an edge asks for.
+        assert!(registry.check_commit(&edge).is_ok());
+        assert!(registry.check_commit(&deleting(&registry, 5)).is_ok());
+
+        let mut many = L0Buffer::new(0, None);
+        many.vertex_tombstones.extend((0..2001).map(Vid::from));
+        registry.committed(&many);
+        assert!(registry.check_commit(&edge).is_err());
+        assert!(
+            registry
+                .check_commit(&edges(&registry, [(1, 1, 2)]))
+                .is_ok()
+        );
     }
 
     #[test]

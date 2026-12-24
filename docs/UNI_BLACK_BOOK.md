@@ -6864,8 +6864,23 @@ and is refused if one was taken; while it is claimed, and for a transaction that
 began before it was shown (`L0Buffer::loads_seen`), `check_commit` refuses the
 transaction. The refusal is `ConstraintConflict`, which a retry resolves into a
 success or a final `Constraint`. A load whose commit outcome is unknown keeps its
-claim until the process exits. Unvalidated loads enter no keys, and with
-`ssi_enabled = false` neither side compares, as between two transactions.
+claim until the process exits. Unvalidated loads enter no keys. Both sides
+compare with `ssi_enabled = false` too, unlike two transactions.
+
+*An edge and the deletion of its vertex* are kept apart by the same registry, with
+SSI on or off (`load_keys::Ends`). Neither writes what the other writes: an edge is
+not a write of its vertices, and a transaction's read set does not say that a vertex
+had no edge. While another transaction is open, a commit enters the ends of the edges
+it created, except those at its own new vertices, and the vertices it deleted, under
+a number of its own; it takes out the edges it deleted. `LoadsSeen::since` is that
+number when a transaction began. `check_commit` refuses, with `SerializationConflict`,
+a transaction that deletes a vertex with an edge entered since, unless it deletes that
+edge too, and one with an edge to a vertex deleted since. `DETACH DELETE` is treated
+as `DELETE` is: its pre-pass deletes the edges it finds, and the merge's cascade must
+not take another. Entries no open transaction needs are dropped at every doubling;
+above `MAX_ENDS` all are, and older transactions that would need them are refused.
+A commit that adds no edge and deletes nothing enters nothing. Writes
+straight to the main buffer (`tx_l0` of `None`, no API path) are not entered.
 
 Every constraint refusal is the typed `UniError::Constraint`, which reaches the
 caller as that variant through every boundary (see "Typed errors across

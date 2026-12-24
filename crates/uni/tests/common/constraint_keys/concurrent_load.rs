@@ -215,7 +215,7 @@ async fn unrelated_keys_and_discarded_loads_do_not_conflict() -> Result<()> {
 
 /// A database with two `:P`, and `[:E]` between them with or without declared
 /// endpoints; the ids of the two.
-async fn pair(declared: bool, flushed: bool, ssi: bool) -> Result<(Uni, Vid, Vid)> {
+pub(super) async fn pair(declared: bool, flushed: bool, ssi: bool) -> Result<(Uni, Vid, Vid)> {
     let config = UniConfig {
         ssi_enabled: ssi,
         ..Default::default()
@@ -250,12 +250,12 @@ async fn stored(db: &Uni) -> Result<(usize, usize)> {
     ))
 }
 
-const DELETES: [&str; 2] = [
+pub(super) const DELETES: [&str; 2] = [
     "MATCH (n:P {k: 2}) DELETE n",
     "MATCH (n:P {k: 2}) DETACH DELETE n",
 ];
 
-fn serialization<E: std::fmt::Display>(e: &E) -> bool {
+pub(super) fn serialization<E: std::fmt::Display>(e: &E) -> bool {
     format!("{e:#}").contains("Serialization conflict")
 }
 

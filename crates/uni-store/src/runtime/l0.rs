@@ -457,8 +457,7 @@ pub struct L0Buffer {
     /// for the main L0 and when SSI is disabled.
     pub occ_read_seq: u64,
     /// The bulk loads that became visible since a transaction began, whose keys
-    /// its own checks could not see. `None` for the main L0 and when SSI is
-    /// disabled.
+    /// its own checks could not see, and when it began. `None` for the main L0.
     pub loads_seen: Option<Arc<crate::runtime::load_keys::LoadsSeen>>,
     /// The schema version a transaction's writes were validated under.
     /// Stamped on a transaction's private L0 at creation; `None` for the main
