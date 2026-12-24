@@ -24,6 +24,7 @@ pub mod merge_failclosed_test;
 pub mod merge_keyed_endpoint_semantics;
 pub mod merge_matches_as_match;
 pub mod mutation_stress_test;
+pub mod null_endpoints;
 pub mod partial_lance_delete_test;
 pub mod partial_lance_edge_state;
 pub mod partial_lance_edges_test;

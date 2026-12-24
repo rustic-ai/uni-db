@@ -1001,6 +1001,10 @@ CREATE (p)-[:AUTHORED_BY {position: 1}]->(a)
 CREATE (p:Paper {title: 'New Paper'})-[:AUTHORED_BY]->(a:Author {name: 'New Author'})
 ```
 
+A relationship needs both of its nodes. If a variable at an end is null, for
+example after an `OPTIONAL MATCH` that found nothing, `CREATE` and `MERGE` are
+refused with a type error. Leave such rows out first: `WITH a WHERE a IS NOT NULL`.
+
 ### Returning Created Elements
 
 ```cypher

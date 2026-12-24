@@ -3607,7 +3607,12 @@ impl Executor {
                         if let Some(var) = &n.variable
                             && let Some(val) = row.get(var)
                         {
-                            vid = Self::bound_node(var, val)?;
+                            // A null is no free name: the relationship has
+                            // no node to end at.
+                            vid = Some(
+                                Self::bound_node(var, val)?
+                                    .ok_or_else(|| not_an_entity(var, "a node", val))?,
+                            );
                         }
 
                         // If not bound, create it
