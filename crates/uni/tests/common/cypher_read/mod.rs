@@ -1,3 +1,4 @@
+pub mod admin_call_keeps_the_rows;
 pub mod aggregate_window_test;
 pub mod case_test;
 pub mod collected_list_interning_test;

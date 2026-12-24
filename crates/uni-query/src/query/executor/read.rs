@@ -922,6 +922,26 @@ impl Executor {
         }
     }
 
+    /// Runs the matching part of a statement whose other clauses this executor
+    /// evaluates row by row.
+    ///
+    /// Planned on its own, this part does not know what the clauses above read
+    /// of its elements, so it returns them whole. With the id alone, `RETURN r`
+    /// was null and a subquery that names `n` matched every node.
+    async fn execute_match_part(
+        &self,
+        plan: LogicalPlan,
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+    ) -> Result<Vec<HashMap<String, Value>>> {
+        let elements = crate::query::df_planner::variable_kinds_anywhere(&plan)
+            .into_keys()
+            .filter(|name| !crate::query::scope::is_made_up(name))
+            .collect();
+        self.execute_merge_read_plan(plan, prop_manager, params, elements)
+            .await
+    }
+
     /// Execute a MERGE read sub-plan, or a match around an administrative
     /// procedure, through the DataFusion engine.
     ///
@@ -1714,10 +1734,6 @@ impl Executor {
                 }
                 // Scan/traverse nodes: delegate to DataFusion for data access,
                 // then convert results to HashMaps for the fallback executor.
-                // Planned on its own, this part does not know what the clauses
-                // above read of its elements, so it returns them whole. With
-                // the id alone, `RETURN r` was null and a subquery that names
-                // `n` matched every node.
                 LogicalPlan::Scan { .. }
                 | LogicalPlan::FusedIndexScan { .. }
                 | LogicalPlan::FusedIndexScanWrapped { .. }
@@ -1730,137 +1746,32 @@ impl Executor {
                 | LogicalPlan::BindPath { .. }
                 | LogicalPlan::BindZeroLengthPath { .. }
                 | LogicalPlan::VectorKnn { .. } => {
-                    let elements = crate::query::df_planner::variable_kinds_anywhere(&plan)
-                        .into_keys()
-                        .filter(|name| !crate::query::scope::is_made_up(name))
-                        .collect();
-                    self.execute_merge_read_plan(plan, prop_manager, params, elements)
-                        .await
+                    self.execute_match_part(plan, prop_manager, params).await
+                }
+                // The filter of an `OPTIONAL MATCH` keeps one row for each that
+                // entered the clause. Which that was is known where the clause
+                // is matched, not from the rows it yields.
+                LogicalPlan::Filter {
+                    ref optional_variables,
+                    ..
+                } if !optional_variables.is_empty() => {
+                    self.execute_match_part(plan, prop_manager, params).await
                 }
                 LogicalPlan::Filter {
                     input,
                     predicate,
-                    optional_variables,
+                    optional_variables: _,
                 } => {
                     let input_matches = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
 
                     tracing::debug!(
-                        "Filter: Evaluating predicate {:?} on {} input rows, optional_vars={:?}",
+                        "Filter: Evaluating predicate {:?} on {} input rows",
                         predicate,
-                        input_matches.len(),
-                        optional_variables
+                        input_matches.len()
                     );
 
-                    // For OPTIONAL MATCH with WHERE: we need LEFT OUTER JOIN semantics.
-                    // Group rows by non-optional variables, apply filter, and ensure
-                    // at least one row per group (with NULLs if filter removes all).
-                    if !optional_variables.is_empty() {
-                        // Helper to check if a key belongs to an optional variable.
-                        // Keys can be "var" or "var.field" (e.g., "m" or "m._vid").
-                        let is_optional_key = |k: &str| -> bool {
-                            optional_variables.contains(k)
-                                || optional_variables
-                                    .iter()
-                                    .any(|var| k.starts_with(&format!("{}.", var)))
-                        };
-
-                        // Helper to check if a key is internal (should not affect grouping)
-                        let is_internal_key =
-                            |k: &str| -> bool { k.starts_with("__") || k.starts_with("_") };
-
-                        // Compute the key (non-optional, non-internal variables) for grouping
-                        let non_optional_vars: Vec<String> = input_matches
-                            .first()
-                            .map(|row| {
-                                row.keys()
-                                    .filter(|k| !is_optional_key(k) && !is_internal_key(k))
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        // Group rows by their non-optional variable values
-                        let mut groups: std::collections::HashMap<
-                            Vec<u8>,
-                            Vec<HashMap<String, Value>>,
-                        > = std::collections::HashMap::new();
-
-                        for row in &input_matches {
-                            // Create a key from non-optional variable values
-                            let key: Vec<u8> = non_optional_vars
-                                .iter()
-                                .map(|var| {
-                                    row.get(var).map(|v| format!("{v:?}")).unwrap_or_default()
-                                })
-                                .collect::<Vec<_>>()
-                                .join("|")
-                                .into_bytes();
-
-                            groups.entry(key).or_default().push(row.clone());
-                        }
-
-                        let mut filtered = Vec::new();
-                        for (_key, group_rows) in groups {
-                            let mut group_passed = Vec::new();
-
-                            for row in &group_rows {
-                                // If optional variables are already NULL, preserve the row
-                                let has_null_optional = optional_variables.iter().any(|var| {
-                                    // Check both "var" and "var._vid" style keys
-                                    let direct_null =
-                                        matches!(row.get(var), Some(Value::Null) | None);
-                                    let prefixed_null = row
-                                        .keys()
-                                        .filter(|k| k.starts_with(&format!("{}.", var)))
-                                        .any(|k| matches!(row.get(k), Some(Value::Null)));
-                                    direct_null || prefixed_null
-                                });
-
-                                if has_null_optional {
-                                    group_passed.push(row.clone());
-                                    continue;
-                                }
-
-                                let res = self
-                                    .evaluate_expr(&predicate, row, prop_manager, params, ctx)
-                                    .await?;
-
-                                if res.as_bool().unwrap_or(false) {
-                                    group_passed.push(row.clone());
-                                }
-                            }
-
-                            if group_passed.is_empty() {
-                                // No rows passed - emit one row with NULLs for optional variables
-                                // Use the first row's non-optional values as a template
-                                if let Some(template) = group_rows.first() {
-                                    let mut null_row = HashMap::new();
-                                    for (k, v) in template {
-                                        if is_optional_key(k) {
-                                            null_row.insert(k.clone(), Value::Null);
-                                        } else {
-                                            null_row.insert(k.clone(), v.clone());
-                                        }
-                                    }
-                                    filtered.push(null_row);
-                                }
-                            } else {
-                                filtered.extend(group_passed);
-                            }
-                        }
-
-                        tracing::debug!(
-                            "Filter (OPTIONAL): {} input rows -> {} output rows",
-                            input_matches.len(),
-                            filtered.len()
-                        );
-
-                        return Ok(filtered);
-                    }
-
-                    // Standard filter for non-OPTIONAL MATCH
                     let mut filtered = Vec::new();
                     for row in input_matches.iter() {
                         let res = self
