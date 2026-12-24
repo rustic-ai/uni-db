@@ -37,9 +37,9 @@ use uni_plugin::verify::{SignaturePolicy, TrustRoot};
 /// let trust = PluginTrustConfig {
 ///     signature_policy: SignaturePolicy::RequireSigned,
 ///     trust_root: Arc::new(root),
-///     // Blake3 hex digests of the artifacts this instance may load; empty
-///     // disables artifact pinning.
-///     pinned_artifacts: Default::default(),
+///     // Blake3 hex digests of the artifacts this instance may load; `None`
+///     // does not pin artifacts.
+///     pinned_artifacts: None,
 /// };
 /// // let db = Uni::open("./db").plugin_trust(trust).build().await?;
 /// # let _ = trust;
@@ -53,14 +53,15 @@ pub struct PluginTrustConfig {
     pub trust_root: Arc<TrustRoot>,
     /// Blake3 hex digests of the plugin artifacts this instance may load.
     ///
-    /// Empty (the default) disables artifact pinning. When non-empty, every
+    /// `None` (the default) disables artifact pinning. With a set, every
     /// byte-carrying loader entry point — WASM component, Extism, Rhai,
-    /// PyO3 — rejects a payload whose digest is absent from the set.
+    /// PyO3 — rejects a payload whose digest is absent from it, so an empty
+    /// set refuses every artifact.
     ///
     /// This is the *externally supplied* pin, which is the only kind that
     /// carries security weight: a digest embedded in the artifact's own
     /// manifest can be rewritten alongside the payload it describes.
-    pub pinned_artifacts: BTreeSet<String>,
+    pub pinned_artifacts: Option<BTreeSet<String>>,
 }
 
 impl Default for PluginTrustConfig {
@@ -68,7 +69,7 @@ impl Default for PluginTrustConfig {
         Self {
             signature_policy: SignaturePolicy::Disabled,
             trust_root: Arc::new(TrustRoot::new()),
-            pinned_artifacts: BTreeSet::new(),
+            pinned_artifacts: None,
         }
     }
 }
@@ -80,7 +81,7 @@ impl PluginTrustConfig {
         Self {
             signature_policy,
             trust_root: Arc::new(trust_root),
-            pinned_artifacts: BTreeSet::new(),
+            pinned_artifacts: None,
         }
     }
 
@@ -112,8 +113,8 @@ impl PluginTrustConfig {
 
     /// Enforce the artifact hash-pin allowlist against a plugin payload.
     ///
-    /// A no-op when [`Self::pinned_artifacts`] is empty (the default). When it
-    /// is populated, the payload's Blake3 digest must appear in the set, so an
+    /// A no-op when [`Self::pinned_artifacts`] is `None` (the default).
+    /// Otherwise the payload's Blake3 digest must appear in the set, so an
     /// instance can be restricted to a known-good list of plugin binaries
     /// regardless of what the artifacts claim about themselves.
     ///
@@ -125,6 +126,9 @@ impl PluginTrustConfig {
     /// Returns [`uni_plugin::PluginError::HashMismatch`] when the payload's
     /// digest is not in the allowlist.
     pub fn enforce_artifact_pin(&self, payload: &[u8]) -> Result<(), uni_plugin::PluginError> {
-        uni_plugin::verify::verify_payload_in_allowlist(&self.pinned_artifacts, payload)
+        match &self.pinned_artifacts {
+            Some(pins) => uni_plugin::verify::verify_payload_in_allowlist(pins, payload),
+            None => Ok(()),
+        }
     }
 }

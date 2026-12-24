@@ -1044,6 +1044,44 @@ mod tests {
             .expect("READ mode declaration must not require ProcedureWrites");
     }
 
+    /// A declared body runs in the declared mode, so a mode that admits
+    /// writes needs the capability naming it. Only `WRITE` was checked.
+    #[test]
+    fn declare_procedure_needs_the_capability_of_its_mode() {
+        use uni_plugin::Capability;
+        let declare = |mode: &str, capability: Option<Capability>| {
+            let args =
+                ["mycorp.wipe", "MATCH (n) DETACH DELETE n", mode, "[]", "[]"].map(utf8_scalar);
+            let principal = uni_plugin::traits::connector::Principal {
+                id: "alice".to_owned(),
+                groups: vec![],
+                capabilities: uni_plugin::CapabilitySet::from_iter_of(capability),
+            };
+            drive_declare_procedure(&args, Some(&principal)).map_err(|e| e.code)
+        };
+        for (mode, needed) in [
+            ("WRITE", Capability::ProcedureWrites),
+            ("schema", Capability::ProcedureSchema),
+            ("DBMS", Capability::ProcedureDbms),
+        ] {
+            assert_eq!(
+                declare(mode, None),
+                Err(0xB09),
+                "{mode} without its capability"
+            );
+            assert_eq!(declare(mode, Some(needed)), Ok(()), "{mode} with it");
+        }
+        assert_eq!(
+            declare("DBMS", Some(Capability::ProcedureWrites)),
+            Err(0xB09)
+        );
+        assert_eq!(
+            declare("WIRTE", Some(Capability::ProcedureWrites)),
+            Err(uni_plugin::FnError::CODE_TYPE_COERCION),
+            "an unknown mode was stored and later read as READ"
+        );
+    }
+
     fn make(qname: &str, deps: &[&str]) -> DeclaredPlugin {
         DeclaredPlugin {
             qname: qname.to_owned(),

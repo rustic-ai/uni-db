@@ -150,7 +150,11 @@ pub fn declare_procedure_signature() -> ProcedureSignature {
         vec![
             named_arg("qname", DataType::Utf8, "Qualified name to register."),
             named_arg("body", DataType::Utf8, "Cypher query body."),
-            named_arg("mode", DataType::Utf8, "'READ' or 'WRITE'."),
+            named_arg(
+                "mode",
+                DataType::Utf8,
+                "'READ', 'WRITE', 'SCHEMA' or 'DBMS'; all but 'READ' need the matching capability.",
+            ),
             named_arg(
                 "yield_json",
                 DataType::Utf8,
@@ -524,9 +528,12 @@ pub(super) fn install_synthesized_procedure(
     record: &DeclaredPlugin,
     synthesizer: &dyn crate::ProcedureBodySynthesizer,
 ) -> Result<(), CustomError> {
+    // A declaration the synthesizer cannot read (a mode this build does not
+    // know) is a body failure: a restart's replay leaves it inactive instead of
+    // failing the open.
     let plugin = synthesizer
         .synthesize(record)
-        .map_err(CustomError::Registration)?;
+        .map_err(CustomError::BodyParse)?;
     let qname = QName::new(
         declared_plugin_id(&record.qname),
         local_part(&record.qname).to_ascii_lowercase(),
@@ -535,22 +542,9 @@ pub(super) fn install_synthesized_procedure(
     let caps = {
         let mut s = uni_plugin::CapabilitySet::new();
         s.insert(uni_plugin::Capability::Procedure);
-        // Inherit declared write/schema/dbms variant from the
-        // signature so the registrar's capability gate accepts
-        // the registration.
-        match signature.mode {
-            uni_plugin::traits::procedure::ProcedureMode::Write => {
-                s.insert(uni_plugin::Capability::ProcedureWrites);
-            }
-            uni_plugin::traits::procedure::ProcedureMode::Schema => {
-                s.insert(uni_plugin::Capability::ProcedureSchema);
-            }
-            uni_plugin::traits::procedure::ProcedureMode::Dbms => {
-                s.insert(uni_plugin::Capability::ProcedureDbms);
-            }
-            // `Read` and any future modes require no extra
-            // capability beyond the base `Procedure`.
-            _ => {}
+        // The registrar's gate asks for the capability of the mode.
+        if let Some(needed) = signature.mode.required_capability() {
+            s.insert(needed);
         }
         s
     };
@@ -788,36 +782,40 @@ macro_rules! declare_kind_procedure {
                     let v = extract_string(args, i, &key)?;
                     sig.insert(key, serde_json::Value::String(v));
                 }
-                // M11 A.1: for procedure-kind declarations, extract
-                // the `mode` arg (position 2 — qname=0, body=1,
-                // mode=2) and (a) gate WRITE-mode declarations on
-                // the principal's `ProcedureWrites` capability,
-                // (b) stash `mode` under a named key so the host's
-                // `SyntheticProcedurePlugin` can read it back
-                // without relying on positional `arg2`.
+                // M11 A.1: a declared procedure runs its body in the
+                // declared `mode` (position 2 — qname=0, body=1), so a
+                // mode that admits writes, DDL or administration needs the
+                // principal to hold the capability naming it. `mode` is
+                // stored normalized, under its name, for the host's
+                // `SyntheticProcedurePlugin` to read back.
                 if $kind == "procedure" {
-                    if let Ok(mode_str) = extract_string(args, 2, "mode") {
-                        let mode_uc = mode_str.to_ascii_uppercase();
-                        if mode_uc == "WRITE" {
-                            let has_writes = ctx
-                                .principal
-                                .map(|p| {
-                                    p.capabilities
-                                        .contains_variant(&uni_plugin::Capability::ProcedureWrites)
-                                })
-                                .unwrap_or(false);
-                            if !has_writes {
-                                return Err(FnError::new(
-                                    0xB09,
-                                    format!(
-                                        "declareProcedure WRITE for `{qname}` denied: \
-                                         principal lacks `Capability::ProcedureWrites`"
-                                    ),
-                                ));
-                            }
+                    let name = extract_string(args, 2, "mode")?.to_ascii_uppercase();
+                    let mode = ProcedureMode::from_name(&name).ok_or_else(|| {
+                        FnError::new(
+                            FnError::CODE_TYPE_COERCION,
+                            format!(
+                                "declareProcedure `{qname}`: unknown mode `{name}`; \
+                                 expected READ, WRITE, SCHEMA or DBMS"
+                            ),
+                        )
+                    })?;
+                    if let Some(needed) = mode.required_capability() {
+                        let held = ctx
+                            .principal
+                            .is_some_and(|p| p.capabilities.contains_variant(&needed));
+                        if !held {
+                            return Err(FnError::new(
+                                0xB09,
+                                format!(
+                                    "declareProcedure {name} for `{qname}` denied: \
+                                     principal lacks `Capability::{}`",
+                                    needed.grant_name()
+                                ),
+                            ));
                         }
-                        sig.insert("mode".to_owned(), serde_json::Value::String(mode_uc));
                     }
+                    let name = name.trim().to_owned();
+                    sig.insert("mode".to_owned(), serde_json::Value::String(name));
                 }
                 let dependencies = parse_deps(args, $field_count - 1)?;
                 let declared_by = principal_id(&ctx);

@@ -36,7 +36,7 @@ const FOREIGN_DIGEST: &str = "00000000000000000000000000000000000000000000000000
 
 async fn open_pinned(digest: &str) -> anyhow::Result<Uni> {
     let mut trust = PluginTrustConfig::default();
-    trust.pinned_artifacts = BTreeSet::from([digest.to_string()]);
+    trust.pinned_artifacts = Some(BTreeSet::from([digest.to_string()]));
     Ok(Uni::in_memory().plugin_trust(trust).build().await?)
 }
 

@@ -173,6 +173,44 @@ pub enum ProcedureMode {
     Dbms,
 }
 
+impl ProcedureMode {
+    /// The mode a manifest or declaration names, in any case.
+    ///
+    /// `None` for an unknown name. Refuse it: taken for [`Self::Read`], a
+    /// misspelled `write` would need less than it asked for.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::traits::procedure::ProcedureMode;
+    ///
+    /// assert_eq!(ProcedureMode::from_name("WRITE"), Some(ProcedureMode::Write));
+    /// assert_eq!(ProcedureMode::from_name("wirte"), None);
+    /// ```
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "schema" => Some(Self::Schema),
+            "dbms" => Some(Self::Dbms),
+            _ => None,
+        }
+    }
+
+    /// The capability this mode needs on top of
+    /// [`Capability::Procedure`](crate::Capability::Procedure).
+    #[must_use]
+    pub fn required_capability(self) -> Option<crate::Capability> {
+        match self {
+            Self::Read => None,
+            Self::Write => Some(crate::Capability::ProcedureWrites),
+            Self::Schema => Some(crate::Capability::ProcedureSchema),
+            Self::Dbms => Some(crate::Capability::ProcedureDbms),
+        }
+    }
+}
+
 /// Retry contract for procedures with optimistic-CAS semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

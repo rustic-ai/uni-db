@@ -206,6 +206,7 @@ impl PyPluginLoader {
         let (effective, denied) = intersect_caps(&declared, registrar_caps);
 
         registrar.set_plugin_id(resolved_id.clone());
+        registrar.limit_call_capabilities(&effective);
 
         let scalars_registered = if effective.contains(&Capability::ScalarFn) {
             register_scalars(
@@ -418,12 +419,12 @@ fn register_procedures(
                 Ok(Field::new(format!("col{i}"), dt, true))
             })
             .collect::<Result<_, PyPluginError>>()?;
-        let mode = match entry.mode.trim().to_ascii_lowercase().as_str() {
-            "write" => ProcedureMode::Write,
-            "schema" => ProcedureMode::Schema,
-            "dbms" => ProcedureMode::Dbms,
-            _ => ProcedureMode::Read,
-        };
+        let mode = ProcedureMode::from_name(&entry.mode).ok_or_else(|| {
+            PyPluginError::ManifestInvalid(format!(
+                "procedure `{}` declares unknown mode `{}`; expected read, write, schema or dbms",
+                entry.name, entry.mode
+            ))
+        })?;
         let side_effects = match mode {
             ProcedureMode::Read => SideEffects::ReadOnly,
             _ => SideEffects::Writes,
@@ -490,7 +491,7 @@ fn derive_declared_capabilities(m: &PyManifest) -> CapabilitySet {
         set.insert(Capability::GraphCompute);
         set.insert(Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: vec![],
         });
     }
     set
@@ -1096,6 +1097,28 @@ mod tests {
             Capability::Procedure,
         ]);
         (loader, caps)
+    }
+
+    /// A misspelled procedure mode registered a read-only procedure.
+    #[test]
+    fn loader_refuses_an_unknown_procedure_mode() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (loader, caps) = loader_with_caps();
+            let registry = PluginRegistry::new();
+            let mut r =
+                PluginRegistrar::new(PluginId::new("ai.test.placeholder"), &caps, &registry);
+            let src = r#"
+@db.procedure("p", args=[], yields=["int"], mode="wirte")
+def p():
+    return []
+"#;
+            let err = loader
+                .load(py, src, "ai.test.pyloader", &mut r, &caps)
+                .expect_err("the mode is not one of the four")
+                .to_string();
+            assert!(err.contains("wirte"), "{err}");
+        });
     }
 
     #[test]

@@ -68,16 +68,14 @@ impl SyntheticProcedurePlugin {
                     .collect()
             })
             .unwrap_or_default();
-        let mode = match sig_meta
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .map(str::to_ascii_uppercase)
-            .as_deref()
-        {
-            Some("WRITE") => ProcedureMode::Write,
-            Some("SCHEMA") => ProcedureMode::Schema,
-            Some("DBMS") => ProcedureMode::Dbms,
-            _ => ProcedureMode::Read,
+        // An absent mode is READ; one this build does not know is refused,
+        // since the body would run with fewer rights than it was given.
+        let mode = match sig_meta.get("mode") {
+            None => ProcedureMode::Read,
+            Some(mode) => mode
+                .as_str()
+                .and_then(ProcedureMode::from_name)
+                .ok_or_else(|| format!("unknown procedure mode {mode}"))?,
         };
         let yields = vec![Field::new("row_json", DataType::Utf8, false)];
         let signature = ProcedureSignature {
@@ -398,6 +396,15 @@ mod tests {
         .to_string();
         let p = SyntheticProcedurePlugin::from_declaration(&decl).expect("synthesize");
         assert_eq!(p.mode, ProcedureMode::Write);
+    }
+
+    #[test]
+    fn from_declaration_refuses_an_unknown_mode() {
+        for mode in [serde_json::json!("wirte"), serde_json::json!(1)] {
+            let mut decl = fixture_decl();
+            decl.signature_json = serde_json::json!({"mode": mode}).to_string();
+            assert!(SyntheticProcedurePlugin::from_declaration(&decl).is_err());
+        }
     }
 
     #[test]

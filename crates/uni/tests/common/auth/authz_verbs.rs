@@ -89,7 +89,10 @@ fn as_groups<S: AsRef<str>>(db: &Uni, groups: &[S]) -> Session {
     db.session().with_principal(Arc::new(Principal {
         id: format!("user{groups:?}"),
         groups,
-        capabilities: CapabilitySet::from_iter_of([Capability::ProcedureWrites]),
+        capabilities: CapabilitySet::from_iter_of([
+            Capability::ProcedureWrites,
+            Capability::ProcedureSchema,
+        ]),
     }))
 }
 
