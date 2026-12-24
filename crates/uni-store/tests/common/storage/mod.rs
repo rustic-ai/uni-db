@@ -8,6 +8,7 @@ pub mod lance_backtick_column_probe;
 pub mod lance_merge_insert_probe;
 pub mod lance_version_policy;
 pub mod overflow_json_tests;
+pub mod row_rules;
 pub mod snapshot_manager_test;
 pub mod storage_at_fork;
 pub mod storage_layer_test;

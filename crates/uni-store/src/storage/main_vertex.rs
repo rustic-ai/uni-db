@@ -22,6 +22,7 @@ use crate::backend::types::{FilterExpr, Scalar, ScalarIndexType, ScanRequest};
 use crate::runtime::counters::QueryCounters;
 use crate::storage::arrow_convert::build_timestamp_column_from_vid_map;
 use crate::storage::bulk_gate::IntoRowVisibility;
+use crate::storage::supersedes;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::{
     FixedSizeBinaryBuilder, LargeBinaryBuilder, ListBuilder, StringBuilder,
@@ -392,9 +393,17 @@ impl MainVertexDataset {
                     } else {
                         ver_arr.value(i)
                     };
-                    if v >= best_version {
+                    // Rows of several vertices: one deleted and one that took
+                    // its `ext_id` in the same commit tie, and the live one is
+                    // the holder. `current_ext_id_holders` below refuses a
+                    // live row whose own vertex has a tombstone.
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if best_vid.is_none()
+                        || v > best_version
+                        || (v == best_version && best_deleted && !deleted)
+                    {
                         best_version = v;
-                        best_deleted = deleted_col.is_some_and(|d| d.value(i));
+                        best_deleted = deleted;
                         best_vid = Some(Vid::from(vid_arr.value(i)));
                     }
                 }
@@ -478,12 +487,15 @@ impl MainVertexDataset {
                     } else {
                         ver_arr.value(i)
                     };
-                    // `>=`: the later row wins a tie, as in the lookups.
-                    if latest.get(&vid).is_none_or(|(best, ..)| v >= *best) {
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if latest
+                        .get(&vid)
+                        .is_none_or(|(best, dead, _)| supersedes((v, deleted), (*best, *dead)))
+                    {
                         let ext = ext_col
                             .filter(|c| !c.is_null(i))
                             .map(|c| c.value(i).to_string());
-                        latest.insert(vid, (v, deleted_col.is_some_and(|d| d.value(i)), ext));
+                        latest.insert(vid, (v, deleted, ext));
                     }
                 }
             }
@@ -587,17 +599,12 @@ impl MainVertexDataset {
                     } else {
                         ver_arr.value(i)
                     };
-                    // `>=` keeps the singular form's tie-breaking, where the
-                    // later row wins.
-                    if best.get(&key).is_none_or(|(best_v, ..)| v >= *best_v) {
-                        best.insert(
-                            key,
-                            (
-                                v,
-                                deleted_col.is_some_and(|d| d.value(i)),
-                                Vid::from(vid_arr.value(i)),
-                            ),
-                        );
+                    // The singular form's rule: a live row wins a tie.
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if best.get(&key).is_none_or(|(best_v, dead, _)| {
+                        v > *best_v || (v == *best_v && *dead && !deleted)
+                    }) {
+                        best.insert(key, (v, deleted, Vid::from(vid_arr.value(i))));
                     }
                 }
             }
@@ -709,9 +716,10 @@ impl MainVertexDataset {
                     } else {
                         ver_arr.value(i)
                     };
-                    if v >= best_version {
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if supersedes((v, deleted), (best_version, best_deleted)) {
                         best_version = v;
-                        best_deleted = deleted_col.is_some_and(|d| d.value(i));
+                        best_deleted = deleted;
                         best_labels = if best_deleted {
                             Some(Vec::new())
                         } else {
@@ -823,12 +831,14 @@ impl MainVertexDataset {
                         ver_arr.value(i)
                     };
 
-                    // Keep the highest-version row for this vid (>= so a later
-                    // equal-version row still wins, matching find_props_by_vid).
-                    if best.get(&vid).is_some_and(|(bv, _, _)| version < *bv) {
+                    // Keep the winning row for this vid, as find_props_by_vid.
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if best
+                        .get(&vid)
+                        .is_some_and(|(v, dead, _)| !supersedes((version, deleted), (*v, *dead)))
+                    {
                         continue;
                     }
-                    let deleted = deleted_col.is_some_and(|d| d.value(i));
                     let props: Properties =
                         if deleted || props_arr.is_null(i) || props_arr.value(i).is_empty() {
                             Properties::new()
@@ -1024,9 +1034,10 @@ impl MainVertexDataset {
                         ver_arr.value(i)
                     };
 
-                    if version >= best_version {
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if supersedes((version, deleted), (best_version, best_deleted)) {
                         best_version = version;
-                        best_deleted = deleted_col.is_some_and(|d| d.value(i));
+                        best_deleted = deleted;
                         if best_deleted || props_arr.is_null(i) || props_arr.value(i).is_empty() {
                             best_props = Some(Properties::new());
                         } else {
@@ -1126,10 +1137,13 @@ impl MainVertexDataset {
                         ver_arr.value(i)
                     };
 
-                    if best.get(&vid).is_some_and(|(bv, _, _)| version < *bv) {
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if best
+                        .get(&vid)
+                        .is_some_and(|(v, dead, _)| !supersedes((version, deleted), (*v, *dead)))
+                    {
                         continue;
                     }
-                    let deleted = deleted_col.is_some_and(|d| d.value(i));
                     let labels = if deleted {
                         Vec::new()
                     } else {

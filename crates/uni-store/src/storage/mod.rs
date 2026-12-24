@@ -111,3 +111,12 @@ pub use manager::StorageManager;
 pub use resilient_store::ResilientObjectStore;
 pub use vertex::VertexDataset;
 pub use vid_labels::{EidTypeIndex, VidLabelsIndex};
+
+/// Whether an entity's row replaces the best one read so far.
+///
+/// Both are `(_version, _deleted)`. The higher version wins, and a tombstone
+/// wins a tie against a live row: scans return rows in no set order, so
+/// "the last row read" would answer either way for the same data.
+fn supersedes(row: (u64, bool), best: (u64, bool)) -> bool {
+    row.0 > best.0 || (row.0 == best.0 && (row.1 || !best.1))
+}
