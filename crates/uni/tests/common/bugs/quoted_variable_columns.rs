@@ -10,9 +10,18 @@ async fn a_returned_variable_names_its_column() -> anyhow::Result<()> {
         ("WITH 1 AS `my var` RETURN `my var`", "my var"),
         ("WITH 1 AS `a``b` RETURN `a``b`", "a`b"),
         ("WITH 1 AS a RETURN `a`", "a"),
-        ("CALL { WITH 1 AS `my var` RETURN `my var` } RETURN `my var` AS v", "v"),
-        ("WITH 1 AS `my var` RETURN `my var` UNION RETURN 1 AS `my var`", "my var"),
-        ("WITH 1 AS `my var` RETURN `my var` ORDER BY `my var`", "my var"),
+        (
+            "CALL { WITH 1 AS `my var` RETURN `my var` } RETURN `my var` AS v",
+            "v",
+        ),
+        (
+            "WITH 1 AS `my var` RETURN `my var` UNION RETURN 1 AS `my var`",
+            "my var",
+        ),
+        (
+            "WITH 1 AS `my var` RETURN `my var` ORDER BY `my var`",
+            "my var",
+        ),
         ("WITH 1 AS `my var` RETURN DISTINCT `my var`", "my var"),
     ] {
         let result = session.query(statement).await?;
