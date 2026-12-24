@@ -442,6 +442,25 @@ to the write. They raise `QueryError` when combined with a search or a `traverse
 model. `traverse()` returns the nodes at the end of the traversal, hydrated as the
 `target_model` argument or else as the relationship's target model.
 
+After a `traverse()`, a condition applies to the node its property belongs to:
+
+```python
+# Books since 2000 of the authors named Ann
+books = (
+    session.query(Author)
+    .filter(Author.name == "Ann")
+    .traverse(Author.books)
+    .filter(Book.year >= 2000)
+    .order_by(Book.year)
+    .all()
+)
+```
+
+When a path visits several nodes of one model, the condition applies to the one reached last at
+that point of the chain. `filter_by()` and a property name given to `order_by()` mean the nodes
+reached last, and `eager_load()` loads relationships of the returned nodes. A property of a model
+that is not on the path raises `QueryError`.
+
 A stored row that does not satisfy its model raises `uni_pydantic.ValidationError` (label and
 vid in the message, the pydantic error as `__cause__`) from `all()`, `get()`, relationship
 loading and `cypher(result_type=...)`; rows are never dropped from a result.

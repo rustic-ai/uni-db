@@ -219,6 +219,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`edge_model=` relationships return `(node, edge)` pairs**, as documented; they returned bare nodes.
 - **A relationship to an unregistered model raises `NotRegisteredError`**; it returned `[]`.
 - **`delete()`, `update()` and `count()` honour the whole builder.** `.limit(1).delete()` deleted every match. `delete()` or `update()` with a search or `traverse()`, a second search on one builder, and a search with `traverse()` raise `QueryError`.
+- **A filter names the node it is about.** After `traverse()`, `filter()`, `filter_by()` and `order_by()` apply to the nearest node of the property's model on the path, so `query(Author).filter(Author.name == "A").traverse("books").filter(Book.year > 2000)` filters both ends. Every condition was applied to the first node before, whatever the model. A property of a model the query does not contain raises `QueryError`; it was applied to the queried nodes by its name.
 - **`hybrid_search` sends no `method` unless given one**, and refuses `weights`, `alpha` or `rrf_k` outside their methods. Pass `method='weighted'` with `weights`.
 - **`UniSession.commit()` is one transaction.** On failure nothing is written and the changes stay pending. `before_*` hooks all run before any write; `after_*` hooks, also on a transaction, run after the commit.
 - **`UniTransaction.create_edge` takes no keyword arguments**; they were dropped. Pass a `UniEdge` as `properties`.
@@ -509,6 +510,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 ### Other fixes
 
 - OGM: an assignment that validation refuses no longer marks the entity as changed. An unknown field name made every later `commit()` raise.
+- OGM: `filter()`, `filter_by()`, `order_by()` and `eager_load()` after `traverse()` work on the nodes reached. A filter returned nothing or was refused.
 - A write that reads one element of a long list or map parameter per row (`UNWIND $rows AS i CREATE (:N {v: $l[i]})`, and the same in `MERGE`, `SET`, `FOREACH` and `CALL {}`) no longer copies the whole parameter for every row. Time was proportional to rows times length. `WITH $l AS l` in front no longer changes that (#370).
 - A value that nothing reads after it is no longer copied into every row an `UNWIND`, `MATCH`, `CALL` or list comprehension makes. One unread 256 KiB value cost about 280 MiB at 1,024 rows. A value that is read after an `UNWIND` or a reading `CALL {}` is still copied per row, but in batches of about 16 MiB (#373).
 - A database that is shut down frees its memory. Every open and shutdown kept about 0.8 MiB (#371).

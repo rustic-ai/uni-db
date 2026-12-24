@@ -9,7 +9,7 @@ import copy
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -313,6 +313,11 @@ class FilterExpr:
     property_name: str
     op: FilterOp
     value: Any = None
+    # The model the property was read from (``Book`` in ``Book.title == "x"``);
+    # ``filter()`` uses it to choose which node of a traversal is meant.
+    model: type[UniNode] | type[UniEdge] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # The property name is written into the WHERE clause.
@@ -359,31 +364,35 @@ class PropertyProxy(Generic[T]):
         self._property_name = property_name
         self._model = model
 
+    def _expr(self, op: FilterOp, value: Any = None) -> FilterExpr:
+        """A filter on this property that remembers its model."""
+        return FilterExpr(self._property_name, op, value, model=self._model)
+
     def __eq__(self, other: Any) -> FilterExpr:  # type: ignore[override]
-        return FilterExpr(self._property_name, FilterOp.EQ, other)
+        return self._expr(FilterOp.EQ, other)
 
     def __ne__(self, other: Any) -> FilterExpr:  # type: ignore[override]
-        return FilterExpr(self._property_name, FilterOp.NE, other)
+        return self._expr(FilterOp.NE, other)
 
     def __lt__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.LT, other)
+        return self._expr(FilterOp.LT, other)
 
     def __le__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.LE, other)
+        return self._expr(FilterOp.LE, other)
 
     def __gt__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.GT, other)
+        return self._expr(FilterOp.GT, other)
 
     def __ge__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.GE, other)
+        return self._expr(FilterOp.GE, other)
 
     def in_(self, values: Sequence[T]) -> FilterExpr:
         """Check if value is in a list."""
-        return FilterExpr(self._property_name, FilterOp.IN, list(values))
+        return self._expr(FilterOp.IN, list(values))
 
     def not_in(self, values: Sequence[T]) -> FilterExpr:
         """Check if value is not in a list."""
-        return FilterExpr(self._property_name, FilterOp.NOT_IN, list(values))
+        return self._expr(FilterOp.NOT_IN, list(values))
 
     def like(self, pattern: str) -> FilterExpr:
         """Match a regex pattern against the whole value (Cypher ``=~``).
@@ -391,27 +400,27 @@ class PropertyProxy(Generic[T]):
         The pattern must match the entire string (whole-string match): use
         ``".*foo.*"`` to find ``foo`` anywhere.
         """
-        return FilterExpr(self._property_name, FilterOp.LIKE, pattern)
+        return self._expr(FilterOp.LIKE, pattern)
 
     def is_null(self) -> FilterExpr:
         """Check if value is null."""
-        return FilterExpr(self._property_name, FilterOp.IS_NULL)
+        return self._expr(FilterOp.IS_NULL)
 
     def is_not_null(self) -> FilterExpr:
         """Check if value is not null."""
-        return FilterExpr(self._property_name, FilterOp.IS_NOT_NULL)
+        return self._expr(FilterOp.IS_NOT_NULL)
 
     def starts_with(self, prefix: str) -> FilterExpr:
         """Check if string starts with prefix."""
-        return FilterExpr(self._property_name, FilterOp.STARTS_WITH, prefix)
+        return self._expr(FilterOp.STARTS_WITH, prefix)
 
     def ends_with(self, suffix: str) -> FilterExpr:
         """Check if string ends with suffix."""
-        return FilterExpr(self._property_name, FilterOp.ENDS_WITH, suffix)
+        return self._expr(FilterOp.ENDS_WITH, suffix)
 
     def contains(self, substring: str) -> FilterExpr:
         """Check if string contains substring."""
-        return FilterExpr(self._property_name, FilterOp.CONTAINS, substring)
+        return self._expr(FilterOp.CONTAINS, substring)
 
 
 class ModelProxy(Generic[NodeT]):
@@ -440,6 +449,8 @@ class OrderByClause:
 
     property_name: str
     descending: bool = False
+    # The query variable ordered by: the node ``order_by()`` was called on.
+    var: str = "n"
 
 
 @dataclass
@@ -596,6 +607,14 @@ def _coerce_sparse_query(query: Any) -> tuple[list[int], list[float]]:
 SelfT = TypeVar("SelfT", bound="_QueryBuilderBase[Any]")
 
 
+def _same_node_model(node: type[Any], model: type[Any]) -> bool:
+    """Whether a property of ``model`` can be read from a node of model ``node``."""
+    if issubclass(node, model) or issubclass(model, node):
+        return True
+    label = getattr(model, "__label__", None)
+    return label is not None and label == node.__label__
+
+
 class _QueryBuilderBase(Generic[NodeT]):
     """Shared state, cloning, and Cypher-building logic for query builders.
 
@@ -605,7 +624,8 @@ class _QueryBuilderBase(Generic[NodeT]):
 
     _session: Any  # UniSession or AsyncUniSession
     _model: type[NodeT]
-    _filters: list[FilterExpr]
+    # Each filter with the query variable it restricts.
+    _filters: list[tuple[str, FilterExpr]]
     _order_by: list[OrderByClause]
     _limit: int | None
     _skip: int | None
@@ -665,17 +685,38 @@ class _QueryBuilderBase(Generic[NodeT]):
     # ---- Immutable builder methods (shared) ----
 
     def filter(self: SelfT, expr: FilterExpr) -> SelfT:
-        """Add a filter condition. Returns a new builder."""
+        """Add a filter condition. Returns a new builder.
+
+        A filter written on a model's property (``Book.title == "x"``)
+        restricts the node of that model: the one the query has reached, else
+        the closest one before it. Two nodes of one model are told apart by
+        position: ``query(Person).filter(Person.age > 30)`` followed by
+        ``.traverse(Person.friends).filter(Person.age < 20)`` restricts the
+        person first and the friend second. An expression without a model
+        restricts the node the query has reached.
+
+        Raises:
+            QueryError: the query has no node of the expression's model, or a
+                ``traverse()`` step whose target model is unknown leaves it
+                open which node is meant.
+        """
         new = self._clone()
-        new._filters.append(expr)
+        new._filters.append((self._var_of(expr.model, "filter"), expr))
         return new
 
     def filter_by(self: SelfT, **kwargs: Any) -> SelfT:
-        """Add equality filters by keyword arguments. Returns a new builder."""
+        """Add equality filters by keyword arguments. Returns a new builder.
+
+        They restrict the node the query has reached: the queried model, or
+        the target of the last ``traverse()``.
+        """
         new = self._clone()
+        model = self._node_model(len(self._traversals))
         for prop, value in kwargs.items():
-            _validate_property(prop, self._model)
-            new._filters.append(FilterExpr(prop, FilterOp.EQ, value))
+            _validate_property(prop, model)
+            new._filters.append(
+                (self._get_final_var(), FilterExpr(prop, FilterOp.EQ, value))
+            )
         return new
 
     def order_by(
@@ -683,11 +724,22 @@ class _QueryBuilderBase(Generic[NodeT]):
         prop: PropertyProxy[Any] | str,
         descending: bool = False,
     ) -> SelfT:
-        """Add an ORDER BY clause. Returns a new builder."""
+        """Add an ORDER BY clause. Returns a new builder.
+
+        Orders by a property of the node ``prop`` belongs to, chosen as
+        :meth:`filter` chooses it; a property given by name belongs to the
+        node the query has reached.
+
+        Raises:
+            QueryError: as for :meth:`filter`.
+        """
         new = self._clone()
-        name = prop._property_name if isinstance(prop, PropertyProxy) else prop
+        if isinstance(prop, PropertyProxy):
+            name, var = prop._property_name, self._var_of(prop._model, "order_by")
+        else:
+            name, var = prop, self._get_final_var()
         _validate_property(name)
-        new._order_by.append(OrderByClause(name, descending))
+        new._order_by.append(OrderByClause(name, descending, var))
         return new
 
     def limit(self: SelfT, n: int) -> SelfT:
@@ -717,6 +769,10 @@ class _QueryBuilderBase(Generic[NodeT]):
 
         Results are the nodes at the end of the traversal, hydrated as
         ``target_model`` when given, else as the relationship's target model.
+        Later ``filter_by()`` and ``order_by("name")`` calls refer to those
+        nodes; :meth:`filter` says how a model's property is matched to a node.
+        ``distinct()``, ``skip()`` and ``limit()`` always apply to the results,
+        wherever they are called.
 
         Raises:
             QueryError: the builder already has a search (a search ranks the
@@ -739,7 +795,7 @@ class _QueryBuilderBase(Generic[NodeT]):
             _validate_property(relationship)
             edge_type = relationship
             direction = "outgoing"
-        owner = self._traversals[-1].target_model if self._traversals else self._model
+        owner = self._result_model()
         target_label = target_model.__label__ if target_model else None
         new._traversals.append(
             TraversalStep(
@@ -775,9 +831,74 @@ class _QueryBuilderBase(Generic[NodeT]):
 
     def _result_model(self) -> type[UniNode] | None:
         """The model results hydrate as, when known before execution."""
-        if not self._traversals:
+        return self._node_model(len(self._traversals))
+
+    def _node_model(self, index: int) -> type[UniNode] | None:
+        """The model of the query's ``index``-th node (0 is the queried one).
+
+        ``None`` when ``traverse()`` was given an edge type without a
+        ``target_model``, or a relationship whose target is not registered yet
+        (which execution refuses).
+        """
+        if index == 0:
             return self._model
-        return self._traversals[-1].target_model
+        step = self._traversals[index - 1]
+        if step.target_model is not None or step.descriptor is None:
+            return step.target_model
+        try:
+            return self._descriptor_target(step)
+        except NotRegisteredError:
+            return None
+
+    def _descriptor_target(self, step: TraversalStep) -> type[UniNode]:
+        """The registered model ``step``'s relationship points at."""
+        return resolve_relationship_target(
+            step.owner or self._model,
+            step.descriptor.field_name,
+            step.descriptor,
+            self._session._schema_gen._node_models,
+        )
+
+    def _var_of(self, model: type[Any] | None, method: str) -> str:
+        """The query variable of the node a property of ``model`` refers to.
+
+        The closest node of that model, counting back from the one the query
+        has reached. A node of unknown model in between might be meant as
+        well, so that is refused rather than guessed.
+        """
+        if model is None:
+            return self._get_final_var()
+        unknown: list[int] = []
+        for index in range(len(self._traversals), -1, -1):
+            candidate = self._node_model(index)
+            if candidate is None:
+                unknown.append(index)
+            elif _same_node_model(candidate, model):
+                if unknown:
+                    break
+                return self._node_var(index)
+        else:
+            if len(unknown) == 1:
+                return self._node_var(unknown[0])
+            if not unknown:
+                names = ", ".join(
+                    getattr(self._node_model(i), "__name__", "?")
+                    for i in range(len(self._traversals) + 1)
+                )
+                raise QueryError(
+                    f"{method}(): {model.__name__} is not a node of this query "
+                    f"(its nodes are: {names})"
+                )
+        raise QueryError(
+            f"{method}(): which node {model.__name__} refers to is not known, "
+            "because a traverse() step does not say which model it reaches; "
+            "pass target_model= to that traverse()"
+        )
+
+    @staticmethod
+    def _node_var(index: int) -> str:
+        """The variable of the query's ``index``-th node."""
+        return f"n{index}" if index else "n"
 
     def _refuse_second_search(self, method: str) -> None:
         if self._is_search():
@@ -1025,9 +1146,9 @@ class _QueryBuilderBase(Generic[NodeT]):
 
         if self._filters:
             where_parts = []
-            for f in self._filters:
+            for var, f in self._filters:
                 param_name = self._next_param()
-                clause, clause_params = f.to_cypher("n", param_name)
+                clause, clause_params = f.to_cypher(var, param_name)
                 where_parts.append(clause)
                 params.update(clause_params)
             cypher += " WHERE " + " AND ".join(where_parts)
@@ -1054,12 +1175,15 @@ class _QueryBuilderBase(Generic[NodeT]):
         """`` ORDER BY .. SKIP .. LIMIT ..`` for this builder, over ``var``.
 
         ``default_order`` (a search's score order) applies when no
-        ``order_by()`` was given.
+        ``order_by()`` was given. A search yields its one node as ``var``;
+        otherwise each ``order_by()`` names its own.
         """
         out = ""
         if self._order_by:
+            search = self._is_search()
             parts = [
-                f"{var}.{o.property_name}" + (" DESC" if o.descending else "")
+                f"{var if search else o.var}.{o.property_name}"
+                + (" DESC" if o.descending else "")
                 for o in self._order_by
             ]
             out += " ORDER BY " + ", ".join(parts)
@@ -1088,7 +1212,7 @@ class _QueryBuilderBase(Generic[NodeT]):
         parts = [f"(n:{label})"]
 
         for i, step in enumerate(self._traversals):
-            var = f"n{i + 1}"
+            var = self._node_var(i + 1)
             edge_var = f"r{i}"
 
             if step.direction == "outgoing":
@@ -1102,12 +1226,7 @@ class _QueryBuilderBase(Generic[NodeT]):
             if target_label is None and step.descriptor is not None:
                 # The relationship's annotated target: match only its label,
                 # since the rows are hydrated as that model.
-                target_label = resolve_relationship_target(
-                    step.owner or self._model,
-                    step.descriptor.field_name,
-                    step.descriptor,
-                    self._session._schema_gen._node_models,
-                ).__label__
+                target_label = self._descriptor_target(step).__label__
             node_pat = f"({var}:{target_label})" if target_label else f"({var})"
             parts.append(edge_pat + node_pat)
 
@@ -1115,9 +1234,7 @@ class _QueryBuilderBase(Generic[NodeT]):
 
     def _get_final_var(self) -> str:
         """Get the variable name for the final node in traversals."""
-        if self._traversals:
-            return f"n{len(self._traversals)}"
-        return "n"
+        return self._node_var(len(self._traversals))
 
     def _build_vector_search_cypher(self) -> tuple[str, dict[str, Any]]:
         """Build Cypher for vector search using uni.vector.query."""
@@ -1146,7 +1263,8 @@ class _QueryBuilderBase(Generic[NodeT]):
             where_parts.append(f"distance <= {vs.threshold}")
 
         if self._filters:
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -1197,7 +1315,8 @@ class _QueryBuilderBase(Generic[NodeT]):
             where_parts.append(f"score >= {ss.threshold}")
 
         if self._filters:
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -1285,7 +1404,8 @@ class _QueryBuilderBase(Generic[NodeT]):
         # Model-level filters as a trailing WHERE over the returned node.
         if self._filters:
             where_parts: list[str] = []
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -1391,14 +1511,9 @@ class _QueryBuilderBase(Generic[NodeT]):
         step = self._traversals[-1]
         if step.target_model is not None:
             return step.target_model
-        node_models = self._session._schema_gen._node_models
         if step.descriptor is not None:
-            return resolve_relationship_target(
-                step.owner or self._model,
-                step.descriptor.field_name,
-                step.descriptor,
-                node_models,
-            )
+            return self._descriptor_target(step)
+        node_models = self._session._schema_gen._node_models
         label = node_data.get("_label")
         model = node_models.get(label) if label else None
         if model is None:
