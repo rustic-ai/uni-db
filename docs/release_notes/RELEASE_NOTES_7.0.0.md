@@ -418,6 +418,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - `SET n:Label` is refused when the label declares a property with a type that cannot hold the vertex's value. It was accepted, and the next flush failed for every write in it.
 - `MERGE` no longer duplicates a relationship that is stored but not in memory, for example after a reopen.
 - `MERGE` compares the labels and properties of a node that has no variable. `MERGE (a)-[:T]->(:B {k: 7})` was taken as matched, and created nothing, if `a` had any `T` relationship to a `:B`; with an undeclared label, or with a second label, any neighbour was enough.
+- A key that an earlier `MERGE` created can be merged again after its node was deleted or got another value. The commit failed with "MERGE key already committed by a concurrent transaction" until the next flush.
 - A transaction keeps seeing an edge that a later transaction updated.
 - Removing a label an edge type requires is refused for stored edges too.
 - Each row of a writing clause sees the writes of earlier rows, in `SET`, `MERGE`, `FOREACH` and writing `CALL` subqueries.

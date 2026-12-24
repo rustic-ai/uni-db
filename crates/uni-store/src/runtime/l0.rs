@@ -395,12 +395,12 @@ pub struct L0Buffer {
     /// Implicit MERGE-key guard for phantom-free `MERGE` *without* a declared
     /// `UNIQUE` constraint. Same key format as `constraint_index` (built by
     /// [`serialize_constraint_key`]), but populated only by a `MERGE` that
-    /// *creates* a node, and re-probed at commit only against other concurrent
-    /// `MERGE`-creates — so two concurrent `MERGE`s of the same key converge to
+    /// *creates* a node, and compared at commit with those of the commits
+    /// since the transaction began (see `occ::WriteSet::merge_keys`) — so two concurrent `MERGE`s of the same key converge to
     /// one node (the loser aborts retriably) instead of silently duplicating,
     /// while a plain `CREATE` of the same properties is unaffected (it never
-    /// registers a key). Tombstoned with the owning vid; transient (not rebuilt
-    /// on recovery).
+    /// registers a key). Tombstoned with the owning vid. Not merged into the
+    /// main buffer: a key an earlier commit merged is nobody's to hold.
     pub merge_guard_index: HashMap<Vec<u8>, Vid>,
     merge_keys_by_vid: HashMap<Vid, Vec<Vec<u8>>>,
     /// Per-edge-constraint index for O(1) unique edge-key checks. Mirrors
@@ -1861,14 +1861,6 @@ impl L0Buffer {
         self.merge_guard_index.insert(key, vid);
     }
 
-    /// Check if a MERGE-guard key exists, owned by a different vertex than
-    /// `exclude_vid` — i.e. a concurrent MERGE already created this key.
-    pub fn has_merge_guard_key(&self, key: &[u8], exclude_vid: Vid) -> bool {
-        self.merge_guard_index
-            .get(key)
-            .is_some_and(|&v| v != exclude_vid)
-    }
-
     #[instrument(skip(self, other), level = "trace")]
     /// Validate that merging `other` into `self` will not bail on a tombstoned
     /// edge endpoint (issue #77), **without mutating** either buffer.
@@ -2102,12 +2094,6 @@ impl L0Buffer {
         // Merge constraint index
         for (vid, slots) in &other.constraint_keys_by_vid {
             self.record_vertex_keys(*vid, slots.clone());
-        }
-
-        // Merge the implicit MERGE-key guard so a committed MERGE-create is
-        // visible to a concurrent transaction's commit-time re-probe.
-        for (key, vid) in &other.merge_guard_index {
-            self.insert_merge_guard_key(key.clone(), *vid);
         }
 
         // Merge the edge unique-constraint index (parallel to `constraint_index`).

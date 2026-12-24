@@ -10,8 +10,8 @@
 //! match and all insert → duplicate nodes (SSI's `OccReadSet` tracks item-level
 //! reads only). uni-db now keeps a per-transaction implicit MERGE-key guard
 //! (`L0Buffer::merge_guard_index`): a MERGE that *creates* a node registers its
-//! `(label, key-props)`, and `commit_transaction_l0` re-probes it against the
-//! committed overlay (reusing the UNIQUE-constraint machinery) — so a concurrent
+//! `(label, key-props)`, and `commit_transaction_l0` compares it with those of the
+//! commits since the transaction began — so a concurrent
 //! MERGE of the same key aborts retriably (`ConstraintConflict`) instead of
 //! duplicating. A plain `CREATE` registers no key and is unaffected. Two guards
 //! below pin this: losers abort (no retry) with no duplicate, and converge to one
@@ -207,5 +207,36 @@ async fn atomic_set_without_retry_is_sound_but_needs_retry_to_reach_n() -> Resul
         "counter ({n}) must equal committed increments ({committed}) — no lost \
          update among committed transactions"
     );
+    Ok(())
+}
+
+/// The guard is for concurrent transactions only: a key that an earlier node
+/// was merged under is free again once that node is gone or has another key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_key_that_was_given_up_can_be_merged_again() -> Result<()> {
+    for (before, same) in [
+        ("", "MATCH (e:E {code: 'k'}) DETACH DELETE e"),
+        ("", "MATCH (e:E {code: 'k'}) SET e.code = 'other'"),
+        ("MATCH (e:E {code: 'k'}) DETACH DELETE e", ""),
+        ("MATCH (e:E {code: 'k'}) SET e.code = 'other'", ""),
+    ] {
+        let db = e_db().await?;
+        let merge = "MERGE (e:E {code: 'k'})";
+        for statement in [merge, before].into_iter().filter(|s| !s.is_empty()) {
+            db.session().run(statement).await?;
+        }
+        let tx = db.session().tx().await?;
+        for statement in [same, merge].into_iter().filter(|s| !s.is_empty()) {
+            tx.execute(statement).await?;
+        }
+        tx.commit()
+            .await
+            .unwrap_or_else(|e| panic!("{before:?}, {same:?}: {e}"));
+        let found = db
+            .session()
+            .query("MATCH (e:E {code: 'k'}) RETURN count(e) AS c")
+            .await?;
+        assert_eq!(found.rows()[0].get::<i64>("c")?, 1, "{before:?}, {same:?}");
+    }
     Ok(())
 }
