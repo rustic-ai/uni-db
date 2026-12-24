@@ -5167,13 +5167,14 @@ impl Executor {
             })
             .collect();
         let no_where = HashMap::new();
+        let mut unnamed = Vec::new();
 
         // Reconstruct Match logic from Planner (simplified for MERGE pattern)
         for original_path in &pattern.paths {
             let reversed = planner
                 .reversed_for_bound_anchor(original_path, &anchor_scope, &no_where)
                 .filter(|rev| Self::merge_reversal_is_legal(rev, row));
-            let path = reversed.as_ref().unwrap_or(original_path);
+            let path = Self::name_nodes(reversed.as_ref().unwrap_or(original_path), &mut unnamed);
             let elements = &path.elements;
             let mut i = 0;
             while i < elements.len() {
@@ -5183,7 +5184,7 @@ impl Executor {
                         let variable = n.variable.clone().unwrap_or_default();
 
                         // If variable is already bound in the input row, we filter
-                        let is_bound = !variable.is_empty() && row.contains_key(&variable);
+                        let is_bound = row.contains_key(&variable);
 
                         if is_bound {
                             // If bound, we must Scan this specific VID to start the chain
@@ -5306,7 +5307,6 @@ impl Executor {
                             //    nodes, so we must filter to only those with the
                             //    specified label(s).
                             if !n.labels.is_empty()
-                                && !variable.is_empty()
                                 && (label_id == 0 || n.labels.len() > 1)
                                 && let Some(label_filter) =
                                     planner.node_filter_expr(&variable, &n.labels, &None)
@@ -5318,7 +5318,7 @@ impl Executor {
                                 };
                             }
 
-                            if !variable.is_empty() {
+                            if !unnamed.contains(&variable) {
                                 vars_in_scope.push(variable.clone());
                             }
                         }
@@ -5522,28 +5522,35 @@ impl Executor {
                                         }
                                     }
 
-                                    // Apply property filters for target node if it was new
-                                    if !target_variable.is_empty() {
-                                        let resolved_target_props = self
-                                            .resolve_merge_properties(
-                                                &n_target.properties,
-                                                row,
-                                                prop_manager,
-                                                params,
-                                                ctx,
-                                            )
-                                            .await?;
-                                        if let Some(prop_filter) = planner.properties_to_expr(
-                                            &target_variable,
-                                            &resolved_target_props,
-                                        ) {
-                                            plan = LogicalPlan::Filter {
-                                                input: Box::new(plan),
-                                                predicate: prop_filter,
-                                                optional_variables: std::collections::HashSet::new(
-                                                ),
-                                            };
-                                        }
+                                    // The target's labels and properties. The
+                                    // traversal checks one declared label.
+                                    let target_labels =
+                                        if target_label_id == 0 || n_target.labels.len() > 1 {
+                                            &n_target.labels
+                                        } else {
+                                            &uni_cypher::ast::LabelExpr::Empty
+                                        };
+                                    let resolved_target_props = self
+                                        .resolve_merge_properties(
+                                            &n_target.properties,
+                                            row,
+                                            prop_manager,
+                                            params,
+                                            ctx,
+                                        )
+                                        .await?;
+                                    if let Some(predicate) = planner.node_filter_expr(
+                                        &target_variable,
+                                        target_labels,
+                                        &resolved_target_props,
+                                    ) {
+                                        plan = LogicalPlan::Filter {
+                                            input: Box::new(plan),
+                                            predicate,
+                                            optional_variables: std::collections::HashSet::new(),
+                                        };
+                                    }
+                                    if !unnamed.contains(&target_variable) {
                                         vars_in_scope.push(target_variable.clone());
                                     }
 
@@ -5611,12 +5618,35 @@ impl Executor {
             })
             .map(|db_match| {
                 let mut merged = row.clone();
-                merged.extend(db_match);
+                merged.extend(db_match.into_iter().filter(|(key, _)| {
+                    let element = key.split_once('.').map_or(key.as_str(), |(base, _)| base);
+                    !unnamed.iter().any(|name| name == element)
+                }));
                 merged
             })
             .collect();
 
         Ok(final_matches)
+    }
+
+    /// `path` with a name for each node that has none, so that a filter can
+    /// speak of its labels and properties. Adds the names to `added`.
+    fn name_nodes(
+        path: &uni_cypher::ast::PathPattern,
+        added: &mut Vec<String>,
+    ) -> uni_cypher::ast::PathPattern {
+        let mut path = path.clone();
+        for element in &mut path.elements {
+            if let PatternElement::Node(n) = element
+                && n.variable.as_ref().is_none_or(String::is_empty)
+            {
+                // Not `_anon_*`, which the row may hold from an earlier clause.
+                let name = format!("__merge_n{}", added.len());
+                n.variable = Some(name.clone());
+                added.push(name);
+            }
+        }
+        path
     }
 
     /// Prepare a CREATE or MERGE pattern for path variable binding.

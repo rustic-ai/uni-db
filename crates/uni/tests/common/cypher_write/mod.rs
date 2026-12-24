@@ -22,6 +22,7 @@ pub mod inlined_unwind_pushdown_test;
 pub mod label_write_shared_vertex;
 pub mod merge_failclosed_test;
 pub mod merge_keyed_endpoint_semantics;
+pub mod merge_matches_as_match;
 pub mod mutation_stress_test;
 pub mod partial_lance_delete_test;
 pub mod partial_lance_edge_state;
