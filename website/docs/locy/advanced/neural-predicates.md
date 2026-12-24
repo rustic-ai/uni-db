@@ -223,13 +223,14 @@ The `CALIBRATE` command runs its own `MATCH ... [WHERE ...]` as a query, calls t
 
 The classifier is called once over every collected row. When the registered classifier already carries a calibrator, `CALIBRATE` fits on the base classifier's raw outputs (and `raw_brier` / `raw_ece` describe those), never on calibrated ones.
 
-The classifier is called with one dict per row, keyed by the model's `INPUT` binding names, with the same values a rule's call site passes: the model's `FEATURES` expressions supply the `INPUT` values by position. With `INPUT (a) FEATURES a.score` and `ON MATCH (a:Asset)`, a Python classifier receives `{'a': <a.score>}` rows, exactly what `failure_likelihood(a.score)` gives it inside a rule, so the calibrator is fitted on the scores the rules produce. A model without `FEATURES` passes the `INPUT` variable itself; a node arrives as its vid there and at a call site alike. A `FEATURES` list whose length differs from the `INPUT` list is a compile error, and a feature that is null on every collected row is a runtime error. `TARGET` reads booleans, numbers (non-zero is positive) and strings (`'false'`, `'0'` and the empty string are negative).
+The classifier is called with one dict per row, keyed by the model's `INPUT` binding names, with the same values a rule's call site passes: the model's `FEATURES` expressions supply the `INPUT` values by position. With `INPUT (a) FEATURES a.score` and `ON MATCH (a:Asset)`, a Python classifier receives `{'a': <a.score>}` rows, exactly what `failure_likelihood(a.score)` gives it inside a rule, so the calibrator is fitted on the scores the rules produce. A model without `FEATURES` passes the `INPUT` variable itself; a node arrives as its vid there and at a call site alike. A `FEATURES` list whose length differs from the `INPUT` list is a compile error, and a feature that is null on every collected row is a runtime error. `TARGET` reads booleans, numbers (non-zero is positive) and strings (`'false'`, `'0'` and the empty string are negative). A row whose `TARGET` is null has no label and is left out; it is an error when that leaves no row, and when a `TARGET` is anything else, such as NaN or a list. A raw classifier output that is NaN or outside `[0, 1]` is an error too.
 
 | Field | Meaning |
 |---|---|
 | `model_name` | The `CREATE MODEL` name |
 | `method` | The calibration method used |
-| `n_samples` | Rows collected and classified (training plus holdout) |
+| `n_samples` | Labelled rows collected and classified (training plus holdout) |
+| `n_unlabelled` | Rows left out because their `TARGET` is null |
 | `holdout_size` | Number of held-out rows (an integer count) the four scores below are computed on |
 | `raw_brier` | Brier score of the raw outputs on the holdout |
 | `calibrated_brier` | Brier score on the holdout after calibration |
@@ -284,7 +285,7 @@ VALIDATE at_risk
   METRICS brier_score, ece
 ```
 
-`VALIDATE <rule> ON MATCH <pattern> [WHERE ...] TARGET <expr> METRICS <metric_list>` — the rule's `PROB` output is joined against the `TARGET` ground-truth expression over the MATCH rows, and the requested metrics are computed on the resulting `(prediction, label)` pairs.
+`VALIDATE <rule> ON MATCH <pattern> [WHERE ...] TARGET <expr> METRICS <metric_list>` — the rule's `PROB` output is joined against the `TARGET` ground-truth expression over the MATCH rows, and the requested metrics are computed on the resulting `(prediction, label)` pairs. `TARGET` is read as in `CALIBRATE`: a row where it is null is left out. A `PROB` value that is NaN or outside `[0, 1]` is an error.
 
 Returns a validate command result (in Python, a dict with `type: 'validate'`):
 
@@ -293,6 +294,7 @@ Returns a validate command result (in Python, a dict with `type: 'validate'`):
 | `rule_name` | The rule whose `PROB` column is being validated |
 | `prob_column` | The column name |
 | `n_samples` | Number of label-prediction pairs scored |
+| `n_unlabelled` | Joined rows left out because their `TARGET` is null |
 | `metrics` | Dict mapping metric to value, keyed `BrierScore`, `LogLoss`, `Ece`, `DebiasedEce`, `Accuracy`, `Auc` |
 
 Supported metrics: `brier_score`, `log_loss`, `ece`, `debiased_ece`, `accuracy`, `auc`. Multi-metric validation in one call.

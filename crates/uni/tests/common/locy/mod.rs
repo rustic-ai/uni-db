@@ -155,5 +155,8 @@ pub mod locy_issue_315_dependency_diagnostics;
 // #307: a failed deferred derivation of left-out rules caches nothing and
 // is retried (failpoints).
 pub mod locy_lazy_derived_resilience;
+// Rows without a TARGET, and predictions that are no probability, in
+// CALIBRATE, VALIDATE and a rule's model call.
+pub mod locy_calibration_inputs;
 // `max_derived_bytes` under BEST BY, and a plugin aggregate, in recursion.
 pub mod locy_recursion_limits;

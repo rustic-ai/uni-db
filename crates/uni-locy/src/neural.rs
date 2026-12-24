@@ -209,6 +209,25 @@ pub trait NeuralClassifier: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// How far outside `[0, 1]` rounding may put a probability.
+///
+/// A softmax in single precision can sum to a little more than one.
+const PROBABILITY_ROUNDING: f64 = 1e-6;
+
+/// `value` as a probability, with a rounding error beyond `[0, 1]` removed.
+///
+/// # Errors
+///
+/// [`ClassifierError::DomainViolation`] when `value` is NaN or further
+/// outside `[0, 1]` than rounding explains.
+pub fn checked_probability(value: f64) -> ClassifierResult<f64> {
+    if (-PROBABILITY_ROUNDING..=1.0 + PROBABILITY_ROUNDING).contains(&value) {
+        Ok(value.clamp(0.0, 1.0))
+    } else {
+        Err(ClassifierError::DomainViolation { value })
+    }
+}
+
 /// Deterministic mock classifier for tests and TCK scenarios.
 ///
 /// Holds a closure `Fn(&ClassifyInput) -> f64` so each scenario can

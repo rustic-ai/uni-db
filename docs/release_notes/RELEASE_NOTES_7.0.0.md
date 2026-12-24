@@ -143,6 +143,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`CREATE MODEL ... CALIBRATION <method>` is enforced.** Evaluation fails with `UniError::ModelCalibrationNotRegistered` unless the registered classifier carries a calibrator of that method. Register it with one (Python `register_classifier(..., calibrator=...)`), or remove the clause.
 - **`dirichlet` calibration, `OUTPUT LABEL` and `OUTPUT VECTOR` are compile errors.** Use a binary method, and `OUTPUT PROB` or `OUTPUT SCORE`.
 - **`CALIBRATE` fits on the base classifier's raw outputs**, not on already calibrated ones. A mismatch between the FEATURES and INPUT counts is a compile error.
+- **`CALIBRATE` and `VALIDATE` refuse what they cannot measure.** A prediction that is NaN or outside `[0, 1]` is an error; it was clamped, or fitted and reported as NaN. So is a `TARGET` that is NaN, a list, a map or a temporal value; it counted as a negative label. A `TARGET` that is null on every row is an error too.
+- **A model output that is no probability fails the rule.** A classifier that returned NaN or a value outside `[0, 1]` had it stored in the `PROB` column. Rounding errors up to 1e-6 are clamped.
 - **Annotations other than `@independent` before `CREATE MODEL` are parse errors.** Remove them.
 - **An unknown function in a program is a parse error** (`UniError::Parse`, `UniParseError`).
 - **Errors from commands and rules keep their type**, for example `UniError::Constraint`. They were `UniError::Query` with a `LocyRuntimeError:` prefix.
@@ -504,6 +506,8 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - `similar_to` finds the full-text score of every row. A row that ranked below the 1,000 best matches of its label scored 0.
 - A shared Locy classifier cache no longer serves values of a previously registered calibrator, and EXPLAIN reports the raw probability of a cached output.
 - `allPairsShortestPath` returns distances instead of NULL, and `harmonicCentrality` returns `0.0`, not `-0.0`.
+- `CALIBRATE` and `VALIDATE` leave out rows whose `TARGET` is null. They counted as negative examples, which skewed the fitted calibrator and the metrics. The new result field `n_unlabelled` says how many were left out.
+- `CALIBRATE ... METHOD conformal` reports quantiles above 0.5 in `confidence_band_quantile`; it reported 0.5.
 - `EXPLAIN RULE` reports a failed entity lookup instead of explaining without the entities, and no longer attributes a fact to a clause whose yielded value it could not compute when another clause's value matches.
 - A monotone aggregate that a plugin registers works in a recursive rule. The program compiled and then failed with "non-monotonic aggregate" while it was planned.
 

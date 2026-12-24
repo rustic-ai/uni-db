@@ -811,6 +811,7 @@ impl MulticlassCalibratorFitter for DirichletFitter {
                     "Dirichlet fit: label index out of range for K classes",
                 ));
             }
+            check_probabilities(p)?;
         }
         let n = predictions.len() as f64;
         // Empirical mean per class.
@@ -1005,9 +1006,15 @@ pub fn expected_calibration_error(preds: &[f64], labels: &[bool], n_bins: usize)
 /// Empty bins contribute zero. Output is in `[0, 1]`. For large `n`
 /// per bin this converges to the naive ECE; for small `n` it shrinks
 /// toward zero, removing the dominant noise term flagged by Kumar.
+///
+/// NaN when a prediction is NaN, as for the other metrics.
 pub fn debiased_ece(preds: &[f64], labels: &[bool], n_bins: usize) -> f64 {
     if preds.is_empty() || n_bins == 0 {
         return 0.0;
+    }
+    // The `max` below would turn a NaN gap into a perfect 0.
+    if preds.iter().any(|p| p.is_nan()) {
+        return f64::NAN;
     }
     let mut bin_sum: Vec<f64> = vec![0.0; n_bins];
     let mut bin_pos: Vec<f64> = vec![0.0; n_bins];
@@ -1038,9 +1045,14 @@ pub fn debiased_ece(preds: &[f64], labels: &[bool], n_bins: usize) -> f64 {
 
 /// Accuracy: fraction of predictions whose argmax at threshold 0.5
 /// matches the label. Binary classification only in this slice.
+///
+/// NaN when a prediction is NaN, as for the other metrics.
 pub fn accuracy(preds: &[f64], labels: &[bool]) -> f64 {
     if preds.is_empty() {
         return 0.0;
+    }
+    if preds.iter().any(|p| p.is_nan()) {
+        return f64::NAN;
     }
     let hits = preds
         .iter()
@@ -1061,11 +1073,15 @@ pub fn accuracy(preds: &[f64], labels: &[bool]) -> f64 {
 /// negative labels. Ties are handled with average ranks.
 ///
 /// Returns 0.5 (chance level) when all labels are the same class or
-/// when the dataset is empty — both are degenerate cases for AUC.
+/// when the dataset is empty — both are degenerate cases for AUC. NaN when a
+/// prediction is NaN: it has no rank.
 pub fn auc(preds: &[f64], labels: &[bool]) -> f64 {
     let n = preds.len();
     if n == 0 {
         return 0.5;
+    }
+    if preds.iter().any(|p| p.is_nan()) {
+        return f64::NAN;
     }
     let n_pos = labels.iter().filter(|y| **y).count();
     let n_neg = n - n_pos;
@@ -1114,12 +1130,64 @@ fn validate_inputs(preds: &[f64], labels: &[bool]) -> Result<(), CalibrationErro
             labels: labels.len(),
         });
     }
-    Ok(())
+    check_probabilities(preds)
+}
+
+/// Refuses predictions that are not probabilities.
+///
+/// Fitted, a NaN spreads to every parameter of the calibrator, and a value
+/// outside `[0, 1]` was clamped by some methods and used as is by others.
+fn check_probabilities(preds: &[f64]) -> Result<(), CalibrationError> {
+    if preds.iter().all(|p| (0.0..=1.0).contains(p)) {
+        Ok(())
+    } else {
+        Err(CalibrationError::NumericIssue(
+            "predictions must be probabilities: numbers in [0, 1], not NaN",
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_fitter_refuses_what_is_no_probability() {
+        let labels = [true, false, true, false];
+        let fitters: [(&str, &dyn CalibratorFitter); 5] = [
+            ("platt", &PlattFitter),
+            ("isotonic", &IsotonicFitter),
+            ("temperature", &TemperatureFitter),
+            ("beta", &BetaFitter),
+            ("conformal", &ConformalFitter { alpha: 0.1 }),
+        ];
+        for bad in [f64::NAN, f64::INFINITY, 1.5, -0.25] {
+            for (name, fitter) in fitters {
+                let fit = fitter.fit(&[0.9, 0.2, bad, 0.4], &labels);
+                assert!(
+                    matches!(fit, Err(CalibrationError::NumericIssue(_))),
+                    "{name} fitted {bad}"
+                );
+            }
+            let fit = DirichletFitter.fit(&[vec![0.5, 0.5], vec![bad, 0.5]], &[0, 1]);
+            assert!(fit.is_err(), "dirichlet fitted {bad}");
+        }
+    }
+
+    #[test]
+    fn a_metric_of_a_nan_prediction_is_nan() {
+        let (preds, labels) = ([0.9, f64::NAN, 0.8], [true, false, true]);
+        for (name, value) in [
+            ("brier", brier_score(&preds, &labels)),
+            ("log_loss", log_loss(&preds, &labels)),
+            ("ece", expected_calibration_error(&preds, &labels, 10)),
+            ("debiased_ece", debiased_ece(&preds, &labels, 10)),
+            ("accuracy", accuracy(&preds, &labels)),
+            ("auc", auc(&preds, &labels)),
+        ] {
+            assert!(value.is_nan(), "{name}: {value}");
+        }
+    }
 
     fn synthetic_overconfident(n: usize) -> (Vec<f64>, Vec<bool>) {
         // n samples with prediction = 0.95 each; true positive rate = 0.5.

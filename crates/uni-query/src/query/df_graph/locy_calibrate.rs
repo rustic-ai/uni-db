@@ -60,6 +60,16 @@ pub enum CalibrateRuntimeError {
         train: usize,
         holdout: usize,
     },
+    /// The TARGET is null on every row.
+    NoLabels {
+        model_name: String,
+        rows: usize,
+    },
+    /// A TARGET value that says neither yes nor no.
+    InvalidTarget {
+        model_name: String,
+        message: String,
+    },
     FitFailure {
         model_name: String,
         message: String,
@@ -102,6 +112,15 @@ impl std::fmt::Display for CalibrateRuntimeError {
                  split (got train={train}, holdout={holdout}); increase the data \
                  set or pick a different HOLDOUT fraction"
             ),
+            Self::NoLabels { model_name, rows } => write!(
+                f,
+                "CALIBRATE: model '{model_name}' has no label to fit: TARGET is null on all \
+                 {rows} matched rows"
+            ),
+            Self::InvalidTarget {
+                model_name,
+                message,
+            } => write!(f, "CALIBRATE: model '{model_name}': {message}"),
             Self::FitFailure {
                 model_name,
                 message,
@@ -195,22 +214,31 @@ pub(crate) fn value_to_feature(v: &Value) -> FeatureValue {
     }
 }
 
-/// Convert a target Value to a bool label. Non-null truthy values
-/// (true, non-zero numbers, non-empty strings) become 1; null /
-/// false / 0 become 0. A string spelling a false boolean (`'false'`, `'0'`,
-/// any case) is false: a label column loaded as text would otherwise read
-/// every row as positive.
-pub(crate) fn target_to_label(v: Option<&Value>) -> bool {
+/// The label a TARGET value stands for, or `None` for a row without one.
+///
+/// `true`, a number other than zero and a non-empty string are positive;
+/// `false`, zero and the empty string are negative. A string spelling a false
+/// boolean (`'false'`, `'0'`, any case) is negative too: a label column loaded
+/// as text would otherwise read every row as positive. NULL is no label.
+///
+/// # Errors
+///
+/// Describes the value when it says neither, as NaN, a list or a date.
+pub(crate) fn target_to_label(v: Option<&Value>) -> Result<Option<bool>, String> {
     match v {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Int(i)) => *i != 0,
-        Some(Value::Float(f)) => *f != 0.0,
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::Int(i)) => Ok(Some(*i != 0)),
+        Some(Value::Float(f)) if !f.is_nan() => Ok(Some(*f != 0.0)),
         Some(Value::String(s)) => {
             let s = s.trim();
-            !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false"))
+            let negative = s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false");
+            Ok(Some(!negative))
         }
-        Some(Value::Null) | None => false,
-        Some(_) => false,
+        Some(other) => Err(format!(
+            "TARGET must be a boolean, a number or a string, or null for a row without a \
+             label; got {other}"
+        )),
     }
 }
 
@@ -297,10 +325,19 @@ pub async fn run_calibrate(
             model_name: cmd.model_name.clone(),
         });
     }
-    // Build ClassifyInputs and labels in row order.
+    // Build ClassifyInputs and labels in row order. A row without a label
+    // has nothing to teach or to test: it is left out, not taken for a
+    // negative one.
     let mut inputs: Vec<ClassifyInput> = Vec::with_capacity(rows.len());
     let mut labels: Vec<bool> = Vec::with_capacity(rows.len());
     for row in &rows {
+        let label = target_to_label(row.get("__calibrate_target")).map_err(|message| {
+            CalibrateRuntimeError::InvalidTarget {
+                model_name: cmd.model_name.clone(),
+                message,
+            }
+        })?;
+        let Some(label) = label else { continue };
         let mut features = HashMap::with_capacity(model.inputs.len());
         for binding in &model.inputs {
             features.insert(
@@ -309,8 +346,15 @@ pub async fn run_calibrate(
             );
         }
         inputs.push(ClassifyInput { features });
-        labels.push(target_to_label(row.get("__calibrate_target")));
+        labels.push(label);
     }
+    if labels.is_empty() {
+        return Err(CalibrateRuntimeError::NoLabels {
+            model_name: cmd.model_name.clone(),
+            rows: rows.len(),
+        });
+    }
+    let n_unlabelled = rows.len() - labels.len();
     for binding in &model.inputs {
         if inputs
             .iter()
@@ -335,8 +379,12 @@ pub async fn run_calibrate(
             message: e.to_string(),
         })?
         .into_iter()
-        .map(|(raw, _calibrated)| raw)
-        .collect();
+        .map(|(raw, _calibrated)| uni_locy::checked_probability(raw))
+        .collect::<Result<_, _>>()
+        .map_err(|e| CalibrateRuntimeError::FitFailure {
+            model_name: cmd.model_name.clone(),
+            message: e.to_string(),
+        })?;
     if predictions.len() != labels.len() {
         return Err(CalibrateRuntimeError::FitFailure {
             model_name: cmd.model_name.clone(),
@@ -389,16 +437,16 @@ pub async fn run_calibrate(
     // Phase C C1a: surface the conformal quantile in the result row
     // for downstream EXPLAIN / band reporting. Only populated when
     // the method is Conformal — extracted via the calibrator's
-    // confidence_band probe at p = 0.5 (the band half-width equals
-    // the quantile regardless of the probe point).
-    let confidence_band_quantile = calibrator
-        .confidence_band(0.5)
-        .map(|band| (band.upper - band.lower) / 2.0);
+    // confidence_band probe at p = 0, whose upper bound is the
+    // quantile. At any other point the band may be clipped to [0, 1]
+    // before it is a full quantile wide.
+    let confidence_band_quantile = calibrator.confidence_band(0.0).map(|band| band.upper);
 
     Ok(CalibrationResult {
         model_name: cmd.model_name.clone(),
         method: method_kind(cmd.method),
         n_samples: predictions.len(),
+        n_unlabelled,
         holdout_size: holdout_preds.len(),
         calibrator,
         raw_brier,
@@ -589,9 +637,24 @@ mod tests {
         ] {
             assert_eq!(
                 target_to_label(Some(&Value::String(text.into()))),
-                label,
+                Ok(Some(label)),
                 "{text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_target_is_a_label_or_none_or_refused() {
+        for (value, label) in [
+            (Value::Null, None),
+            (Value::Bool(false), Some(false)),
+            (Value::Int(-1), Some(true)),
+            (Value::Float(0.0), Some(false)),
+        ] {
+            assert_eq!(target_to_label(Some(&value)), Ok(label), "{value:?}");
+        }
+        for value in [Value::Float(f64::NAN), Value::List(vec![Value::Int(1)])] {
+            assert!(target_to_label(Some(&value)).is_err(), "{value:?}");
         }
     }
 

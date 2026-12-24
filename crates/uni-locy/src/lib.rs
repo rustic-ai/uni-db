@@ -51,6 +51,7 @@ pub use neural::{
     CalibratedClassifier, CandleLinearClassifier, ClassifierError, ClassifierResult, ClassifyInput,
     FeatureValue, MockClassifier, ModelInvocationCache, NeuralClassifier, NeuralProvenanceRecord,
     NeuralProvenanceStore, calibrator_fingerprint, check_declared_calibrations,
+    checked_probability,
 };
 pub use result::{
     AbductionResult, CalibrationResult, CommandResult, ConfidenceBand, ConfidenceSource,

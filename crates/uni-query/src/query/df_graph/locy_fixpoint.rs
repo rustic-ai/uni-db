@@ -3953,8 +3953,8 @@ pub(crate) async fn apply_model_invocations(
                         miss_inputs.len()
                     )));
                 }
-                let raws: Vec<f64> = pairs.iter().map(|(r, _)| *r).collect();
-                let cals: Vec<f64> = pairs.iter().map(|(r, c)| c.unwrap_or(*r)).collect();
+                let raws = checked_model_output(pairs.iter().map(|(r, _)| *r))?;
+                let cals = checked_model_output(pairs.iter().map(|(r, c)| c.unwrap_or(*r)))?;
                 (raws, cals)
             } else {
                 let r = classifier
@@ -3970,6 +3970,7 @@ pub(crate) async fn apply_model_invocations(
                     )));
                 }
                 // No calibrator → raw == final.
+                let r = checked_model_output(r)?;
                 (r.clone(), r)
             };
             // The memoization cache stores the *final* (calibrated when
@@ -4011,7 +4012,8 @@ pub(crate) async fn apply_model_invocations(
                             unknown_inputs.len()
                         )));
                     }
-                    for (&row_idx, (raw, _)) in unknown.iter().zip(pairs) {
+                    let raws = checked_model_output(pairs.into_iter().map(|(r, _)| r))?;
+                    for (&row_idx, raw) in unknown.iter().zip(raws) {
                         row_raw[row_idx] = Some(raw);
                     }
                 }
@@ -4188,6 +4190,17 @@ impl NeighborAgg {
             NeighborAgg::Sum => Some(values.iter().sum()),
         }
     }
+}
+
+/// A classifier's outputs as the probabilities a PROB column holds.
+///
+/// Nothing downstream looks at them again: a NaN spreads through every product
+/// it takes part in, and a value above one makes its complement negative.
+fn checked_model_output(values: impl IntoIterator<Item = f64>) -> DFResult<Vec<f64>> {
+    values
+        .into_iter()
+        .map(|value| uni_locy::checked_probability(value).map_err(crate::typed_error::df_error))
+        .collect()
 }
 
 /// One side of a `similar_to` feature: either a column index in the

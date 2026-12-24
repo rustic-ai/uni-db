@@ -1016,6 +1016,7 @@ fn command_result_to_py(py: Python, cmd: uni_locy::CommandResult) -> PyResult<Py
             d.set_item("model_name", &c.model_name)?;
             d.set_item("method", format!("{:?}", c.method))?;
             d.set_item("n_samples", c.n_samples)?;
+            d.set_item("n_unlabelled", c.n_unlabelled)?;
             d.set_item("holdout_size", c.holdout_size)?;
             d.set_item("raw_brier", c.raw_brier)?;
             d.set_item("raw_ece", c.raw_ece)?;
@@ -1043,6 +1044,7 @@ fn command_result_to_py(py: Python, cmd: uni_locy::CommandResult) -> PyResult<Py
             d.set_item("rule_name", &v.rule_name)?;
             d.set_item("prob_column", &v.prob_column)?;
             d.set_item("n_samples", v.n_samples)?;
+            d.set_item("n_unlabelled", v.n_unlabelled)?;
             let metrics = PyDict::new(py);
             for (m, val) in &v.metrics {
                 metrics.set_item(format!("{:?}", m), *val)?;

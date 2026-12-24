@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::locy_calibrate::target_to_label;
 use uni_common::Value;
 use uni_cypher::ast::{Clause, Expr, MatchClause, ReturnClause, ReturnItem, Statement};
 use uni_cypher::locy_ast::ValidationMetric;
@@ -36,9 +37,32 @@ const ECE_BINS: usize = 10;
 
 #[derive(Debug)]
 pub enum ValidateRuntimeError {
-    RuleNotDerived { rule_name: String },
-    EmptyDataset { rule_name: String },
-    JoinKeysMissing { rule_name: String, key: String },
+    RuleNotDerived {
+        rule_name: String,
+    },
+    EmptyDataset {
+        rule_name: String,
+    },
+    JoinKeysMissing {
+        rule_name: String,
+        key: String,
+    },
+    /// The TARGET is null on every joined row.
+    NoLabels {
+        rule_name: String,
+        rows: usize,
+    },
+    /// A TARGET value that says neither yes nor no.
+    InvalidTarget {
+        rule_name: String,
+        message: String,
+    },
+    /// A value of the PROB column that is no probability.
+    InvalidPrediction {
+        rule_name: String,
+        column: String,
+        value: String,
+    },
 }
 
 impl std::fmt::Display for ValidateRuntimeError {
@@ -58,6 +82,23 @@ impl std::fmt::Display for ValidateRuntimeError {
                 f,
                 "VALIDATE: rule '{rule_name}' KEY column '{key}' missing \
                  from either the rule's derived facts or the TARGET query rows"
+            ),
+            Self::NoLabels { rule_name, rows } => write!(
+                f,
+                "VALIDATE: rule '{rule_name}' has no label to be measured against: TARGET is \
+                 null on all {rows} joined rows"
+            ),
+            Self::InvalidTarget { rule_name, message } => {
+                write!(f, "VALIDATE: rule '{rule_name}': {message}")
+            }
+            Self::InvalidPrediction {
+                rule_name,
+                column,
+                value,
+            } => write!(
+                f,
+                "VALIDATE: rule '{rule_name}' yields {value} as '{column}', which is no \
+                 probability: it must be a number in [0, 1]"
             ),
         }
     }
@@ -107,11 +148,6 @@ pub fn validate_collection_query(
         ],
     };
     uni_cypher::ast::Query::Single(stmt)
-}
-
-/// Convert a target Value to a bool label. Same rules as CALIBRATE.
-fn target_to_label(v: Option<&Value>) -> bool {
-    super::locy_calibrate::target_to_label(v)
 }
 
 /// Canonicalize a Value for join-key comparison.
@@ -195,14 +231,31 @@ pub fn run_validate(
         let prob = match row.get(&cmd.prob_column) {
             Some(Value::Float(f)) => *f,
             Some(Value::Int(i)) => *i as f64,
-            _ => continue,
+            // A fact without a prediction joins nothing.
+            None | Some(Value::Null) => continue,
+            Some(other) => {
+                return Err(ValidateRuntimeError::InvalidPrediction {
+                    rule_name: cmd.rule_name.clone(),
+                    column: cmd.prob_column.clone(),
+                    value: other.to_string(),
+                });
+            }
         };
-        by_key.insert(key, prob.clamp(0.0, 1.0));
+        let prob = uni_locy::checked_probability(prob).map_err(|_| {
+            ValidateRuntimeError::InvalidPrediction {
+                rule_name: cmd.rule_name.clone(),
+                column: cmd.prob_column.clone(),
+                value: prob.to_string(),
+            }
+        })?;
+        by_key.insert(key, prob);
     }
 
     // Join target rows onto the by_key index.
     let mut preds: Vec<f64> = Vec::new();
     let mut labels: Vec<bool> = Vec::new();
+    // A row without a label is left out, not taken for a negative one.
+    let mut n_unlabelled = 0;
     for row in &target_rows {
         let key = join_key(row, rule_key_columns).ok_or_else(|| {
             ValidateRuntimeError::JoinKeysMissing {
@@ -211,9 +264,26 @@ pub fn run_validate(
             }
         })?;
         if let Some(&pred) = by_key.get(&key) {
-            preds.push(pred);
-            labels.push(target_to_label(row.get("__validate_target")));
+            let label = target_to_label(row.get("__validate_target")).map_err(|message| {
+                ValidateRuntimeError::InvalidTarget {
+                    rule_name: cmd.rule_name.clone(),
+                    message,
+                }
+            })?;
+            match label {
+                Some(label) => {
+                    preds.push(pred);
+                    labels.push(label);
+                }
+                None => n_unlabelled += 1,
+            }
         }
+    }
+    if preds.is_empty() && n_unlabelled > 0 {
+        return Err(ValidateRuntimeError::NoLabels {
+            rule_name: cmd.rule_name.clone(),
+            rows: n_unlabelled,
+        });
     }
     if preds.is_empty() {
         // Diagnostic: surface what we saw on each side of the join so
@@ -261,6 +331,7 @@ pub fn run_validate(
         rule_name: cmd.rule_name.clone(),
         prob_column: cmd.prob_column.clone(),
         n_samples: preds.len(),
+        n_unlabelled,
         metrics: metrics_out,
     })
 }
