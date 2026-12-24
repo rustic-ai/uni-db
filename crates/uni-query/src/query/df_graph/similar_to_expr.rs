@@ -432,7 +432,7 @@ impl PhysicalExpr for SimilarToExecExpr {
                 .as_ref()
                 .and_then(|var| batch.column_by_name(&format!("{var}._vid")))
                 .and_then(|column| column.as_any().downcast_ref::<UInt64Array>());
-            for row in 0..num_rows {
+            for (row, row_scores) in scores.iter_mut().enumerate() {
                 let source_value = columnar_value_to_value(&source_cvs[i], batch, row)?;
                 let query = columnar_value_to_value(&query_cvs[i], batch, row)?;
                 let mode =
@@ -491,7 +491,7 @@ impl PhysicalExpr for SimilarToExecExpr {
                         continue;
                     }
                 };
-                scores[row][i] = RowScore::Done(score);
+                row_scores[i] = RowScore::Done(score);
             }
         }
 
