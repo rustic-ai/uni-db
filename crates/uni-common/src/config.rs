@@ -424,8 +424,18 @@ impl FileSandboxConfig {
         !self.enabled || self.allowed_paths.is_empty()
     }
 
-    /// Validate that a path is within the allowed sandbox.
-    /// Returns Ok(canonical_path) if allowed, Err if not.
+    /// Checks that a path is within the allowed directories.
+    ///
+    /// Returns the real path, links followed; the file itself may not exist
+    /// yet. With the sandbox enabled, open it with [`crate::confined`], which
+    /// follows no link put in its place since. With the sandbox disabled every
+    /// path is returned as given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the path does not resolve (its directory does not
+    /// exist, or it is a link to a path that does not exist) or resolves
+    /// outside every allowed directory.
     pub fn validate_path(&self, path: &str) -> Result<PathBuf, String> {
         if !self.enabled {
             // Sandbox disabled - allow all paths
@@ -436,46 +446,16 @@ impl FileSandboxConfig {
             return Err("File sandbox is enabled but no allowed paths configured".to_string());
         }
 
-        // Resolve the path to canonical form to prevent traversal attacks
-        let input_path = Path::new(path);
+        let canonical = crate::confined::resolve(Path::new(path))
+            .map_err(|e| format!("Failed to resolve path '{path}': {e}"))?;
 
-        // For paths that don't exist yet (e.g., export destinations), we need to
-        // check their parent directory exists and is within allowed paths
-        let canonical = if input_path.exists() {
-            input_path
-                .canonicalize()
-                .map_err(|e| format!("Failed to canonicalize path: {}", e))?
-        } else {
-            // Path doesn't exist - check parent
-            let parent = input_path
-                .parent()
-                .ok_or_else(|| "Invalid path: no parent directory".to_string())?;
-            if !parent.exists() {
-                return Err(format!(
-                    "Parent directory does not exist: {}",
-                    parent.display()
-                ));
-            }
-            let canonical_parent = parent
-                .canonicalize()
-                .map_err(|e| format!("Failed to canonicalize parent: {}", e))?;
-            // Reconstruct with canonical parent + original filename
-            let filename = input_path
-                .file_name()
-                .ok_or_else(|| "Invalid path: no filename".to_string())?;
-            canonical_parent.join(filename)
-        };
-
-        // Check if the canonical path is within any allowed directory
         for allowed in &self.allowed_paths {
-            // Ensure allowed path is canonical too
-            let canonical_allowed = if allowed.exists() {
-                allowed.canonicalize().unwrap_or_else(|_| allowed.clone())
-            } else {
-                allowed.clone()
+            // A directory that does not resolve holds no file, and an empty
+            // path names none though every path starts with it.
+            let Ok(allowed) = allowed.canonicalize() else {
+                continue;
             };
-
-            if canonical.starts_with(&canonical_allowed) {
+            if canonical.starts_with(&allowed) {
                 return Ok(canonical);
             }
         }
@@ -1295,6 +1275,29 @@ mod security_tests {
             let result = config.validate_path("/etc/passwd");
             assert!(result.is_err());
             assert!(result.unwrap_err().contains("outside allowed sandbox"));
+        }
+
+        /// A link to a file that does not exist yet passed as a new file, and
+        /// the write created its target.
+        #[cfg(unix)]
+        #[test]
+        fn a_dangling_link_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("in")).unwrap();
+            std::os::unix::fs::symlink(root.join("out.csv"), root.join("in/link.csv")).unwrap();
+            let config = FileSandboxConfig::sandboxed(vec![root.join("in")]);
+            let link = root.join("in/link.csv");
+            let checked = config.validate_path(link.to_str().unwrap());
+            assert!(checked.is_err(), "{checked:?}");
+        }
+
+        /// Every path starts with the empty path.
+        #[test]
+        fn an_empty_allowed_path_allows_nothing() {
+            let config = FileSandboxConfig::sandboxed(vec![PathBuf::new()]);
+            let checked = config.validate_path("/etc/hostname");
+            assert!(checked.is_err(), "{checked:?}");
         }
 
         #[test]

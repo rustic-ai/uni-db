@@ -509,7 +509,12 @@ impl Executor {
                 .object_handle();
             store.put(&path, bytes::Bytes::from(bytes).into()).await?;
         } else {
-            std::fs::write(self.validate_path(dest)?, bytes)?;
+            let path = self.validate_path(dest)?;
+            if self.config.file_sandbox.enabled {
+                uni_common::confined::write(&path, &bytes)?;
+            } else {
+                std::fs::write(path, bytes)?;
+            }
         }
         Ok(())
     }
@@ -525,9 +530,12 @@ impl Executor {
                 .object_handle();
             Ok(store.get(&path).await?.bytes().await?)
         } else {
-            Ok(bytes::Bytes::from(std::fs::read(
-                self.validate_path(source)?,
-            )?))
+            let path = self.validate_path(source)?;
+            Ok(bytes::Bytes::from(if self.config.file_sandbox.enabled {
+                uni_common::confined::read(&path)?
+            } else {
+                std::fs::read(path)?
+            }))
         }
     }
 

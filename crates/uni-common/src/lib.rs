@@ -7,6 +7,7 @@ pub mod api {
 }
 
 pub mod config;
+pub mod confined;
 pub mod cypher_sum;
 pub mod cypher_text;
 pub mod cypher_value_codec;

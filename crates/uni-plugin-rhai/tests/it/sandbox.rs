@@ -301,3 +301,68 @@ fn granted_fs_write_denies_parent_traversal() {
         "the escaping write must not have happened"
     );
 }
+
+/// Write caps covering `<root>/data/**` only.
+fn data_write_caps(root: &std::path::Path) -> CapabilitySet {
+    serde_json::from_value(serde_json::json!([
+        {"kind": "scalar-fn"},
+        {"kind": "filesystem", "read": [], "write": [format!("{}/data/**", root.display())]},
+    ]))
+    .expect("the grant parses")
+}
+
+/// A link whose target does not exist yet is still a link: writing through it
+/// created the target wherever it pointed.
+#[cfg(unix)]
+#[test]
+fn granted_fs_write_refuses_a_dangling_symlink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    std::fs::create_dir(root.join("data")).expect("mkdir data");
+    std::os::unix::fs::symlink(root.join("outside.txt"), root.join("data/link")).expect("symlink");
+
+    let link = format!("{}/data/link", root.display());
+    let written = write_path_via_script(&data_write_caps(&root), &link, "pwned");
+    assert!(
+        !root.join("outside.txt").exists(),
+        "the write left the grant: {written:?}"
+    );
+    written.expect_err("a dangling link must be refused");
+}
+
+/// A link put in place between the check and the open must not redirect the
+/// write. The swapper races the writer until it has had many chances.
+#[cfg(unix)]
+#[test]
+fn granted_fs_write_survives_a_link_swapped_in_during_the_call() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    std::fs::create_dir(root.join("data")).expect("mkdir data");
+    std::fs::create_dir(root.join("data/sub")).expect("mkdir sub");
+    std::fs::create_dir(root.join("outside")).expect("mkdir outside");
+    let caps = data_write_caps(&root);
+    let stop = AtomicBool::new(false);
+    let escaped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // `sub` alternates between a directory and a link out of the grant.
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::rename(root.join("data/sub"), root.join("data/kept"));
+                let _ = std::os::unix::fs::symlink(root.join("outside"), root.join("data/sub"));
+                let _ = std::fs::remove_file(root.join("data/sub"));
+                let _ = std::fs::rename(root.join("data/kept"), root.join("data/sub"));
+            }
+        });
+        let target = format!("{}/data/sub/f", root.display());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut escaped = false;
+        while !escaped && std::time::Instant::now() < deadline {
+            let _ = write_path_via_script(&caps, &target, "x");
+            escaped = root.join("outside/f").exists();
+        }
+        stop.store(true, Ordering::Relaxed);
+        escaped
+    });
+    assert!(!escaped, "a write followed the swapped-in link");
+}

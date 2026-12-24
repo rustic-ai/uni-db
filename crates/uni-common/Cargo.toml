@@ -30,6 +30,10 @@ uni-sparse-vector = { workspace = true }
 # feature onto this one `fail` crate).
 fail = "0.5"
 
+# Opening an allow-listed path without following links (`confined`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "fs", "io-util"] }

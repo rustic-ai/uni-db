@@ -388,6 +388,10 @@ pub struct FileSandboxConfig {
 
 **Security Note:** File sandbox MUST be enabled in server mode to prevent path traversal attacks (CWE-22).
 
+With no allowed path every local file is refused. A path is checked after its links
+are followed, `COPY` then opens it without following any, and a link to a path that
+does not exist is refused.
+
 ### ObjectStoreConfig
 
 ```rust

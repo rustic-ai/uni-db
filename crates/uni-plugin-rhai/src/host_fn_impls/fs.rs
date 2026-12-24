@@ -8,21 +8,23 @@
 //! - **Layer 3a (lexical):** each call's `path` is normalized via
 //!   [`uni_plugin::normalize_capability_path`] — relative paths and `..`
 //!   escapes above the root are refused — and the **normalized** path is
-//!   matched against the grant's `read` / `write` glob allow-list *before* any
+//!   matched against the grant's `read` / `write` allow-list *before* any
 //!   filesystem access (so a disallowed path cannot even probe existence).
-//! - **Layer 3b (symlink hardening):** the path is then canonicalized
-//!   (resolving symlinks to the real target; for writes, the parent dir is
-//!   canonicalized so a symlinked directory cannot redirect a create) and the
-//!   **resolved** path is re-matched against the allow-list. The syscall acts on
-//!   that resolved path, so the checked path and the acted-upon path are
-//!   identical — closing both `..` traversal and symlink escape.
+//! - **Layer 3b (links):** the path is resolved
+//!   ([`uni_common::confined::resolve`]), following links to the real target
+//!   and refusing one whose target does not exist, and the **resolved** path is
+//!   matched again.
+//! - **Layer 3c (open):** the resolved path is opened without following any
+//!   link, component by component, so a link put in place after 3b is refused
+//!   and not followed. Only regular files are opened.
 
 #![cfg(feature = "rhai-runtime")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rhai::Engine;
+use uni_common::confined;
 use uni_plugin::{Capability, CapabilitySet, normalize_capability_path};
 
 use crate::host_fn_impls::rt_err;
@@ -56,9 +58,7 @@ fn register_fs_read(engine: &mut Engine, caps: &CapabilitySet) {
     engine.register_fn(
         "uni_fs_read",
         move |path: &str| -> Result<String, Box<rhai::EvalAltResult>> {
-            let resolved = resolve_read_path(&caps, path)?;
-            std::fs::read_to_string(&resolved)
-                .map_err(|e| rt_err(format!("uni.fs.read({path}): {e}")))
+            read(&caps, path).map_err(|e| rt_err(format!("uni.fs.read: {e}")))
         },
     );
 }
@@ -68,108 +68,57 @@ fn register_fs_write(engine: &mut Engine, caps: &CapabilitySet) {
     engine.register_fn(
         "uni_fs_write",
         move |path: &str, data: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-            let resolved = resolve_write_path(&caps, path)?;
-            std::fs::write(&resolved, data)
-                .map_err(|e| rt_err(format!("uni.fs.write({path}): {e}")))
+            write(&caps, path, data).map_err(|e| rt_err(format!("uni.fs.write: {e}")))
         },
     );
 }
 
-/// Resolve a read path to a canonical, symlink-free target that the `read`
-/// allow-list admits, or error.
-///
-/// Order matters for security: the allow-list is matched on the lexically
-/// normalized path *before* any filesystem access (so a disallowed path cannot
-/// probe existence via `canonicalize` errors), then the canonicalized (symlink-
-/// resolved) path is re-matched so a symlink inside an allowed tree cannot
-/// redirect the read outside it.
-///
-/// # Errors
-/// Errors if `path` is relative / escapes the root, is outside the granted
-/// `read` allow-list (before or after symlink resolution), or cannot be
-/// canonicalized (e.g. does not exist).
-fn resolve_read_path(
-    caps: &CapabilitySet,
-    path: &str,
-) -> Result<PathBuf, Box<rhai::EvalAltResult>> {
-    let norm = normalize_capability_path(path).ok_or_else(|| {
-        rt_err(format!(
-            "uni.fs.read: path `{path}` is not an absolute, traversal-free path"
-        ))
+fn read(caps: &CapabilitySet, path: &str) -> Result<String, String> {
+    let resolved = resolve_granted(path, "read", |p| {
+        caps.iter()
+            .any(|c| c.filesystem_read_allows(&p.to_string_lossy()))
     })?;
-    if !caps
-        .iter()
-        .any(|c| c.filesystem_read_allows(&norm.to_string_lossy()))
-    {
-        return Err(rt_err(format!(
-            "uni.fs.read: path `{path}` not in granted Filesystem read allow-list"
-        )));
-    }
-    let canonical =
-        std::fs::canonicalize(&norm).map_err(|e| rt_err(format!("uni.fs.read({path}): {e}")))?;
-    if !caps
-        .iter()
-        .any(|c| c.filesystem_read_allows(&canonical.to_string_lossy()))
-    {
-        return Err(rt_err(format!(
-            "uni.fs.read: path `{path}` resolves outside the granted Filesystem read allow-list"
-        )));
-    }
-    Ok(canonical)
+    let bytes = confined::read(&resolved).map_err(|e| format!("`{path}`: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("`{path}` is not UTF-8"))
 }
 
-/// Resolve a write path to a target that the `write` allow-list admits, or
-/// error.
+fn write(caps: &CapabilitySet, path: &str, data: &str) -> Result<(), String> {
+    let resolved = resolve_granted(path, "write", |p| {
+        caps.iter()
+            .any(|c| c.filesystem_write_allows(&p.to_string_lossy()))
+    })?;
+    confined::write(&resolved, data.as_bytes()).map_err(|e| format!("`{path}`: {e}"))
+}
+
+/// Resolves `path` to the real path of a file that `granted` admits.
 ///
-/// The target may not exist yet, so the existing target is canonicalized when
-/// present; otherwise the **parent directory** is canonicalized (it must exist)
-/// and the file name re-joined — preventing a symlinked parent from redirecting
-/// a create outside the sandbox. The allow-list is matched on both the
-/// normalized and the resolved path, mirroring [`resolve_read_path`].
+/// Order matters: the allow-list is matched on the lexically normalized path
+/// *before* any filesystem access, so that errors do not tell which files exist
+/// outside it, and again on the resolved path, so that a link inside an allowed
+/// directory does not lead out of it.
 ///
 /// # Errors
-/// Errors if `path` is relative / escapes the root, has no file-name component
-/// (e.g. `/`), is outside the granted `write` allow-list (before or after
-/// resolution), or its parent directory cannot be canonicalized.
-fn resolve_write_path(
-    caps: &CapabilitySet,
+///
+/// Returns a message when `path` is relative or escapes the root, is outside
+/// the `kind` allow-list before or after resolution, or does not resolve (its
+/// directory is missing, or it is a link to a path that does not exist).
+fn resolve_granted(
     path: &str,
-) -> Result<PathBuf, Box<rhai::EvalAltResult>> {
-    let norm = normalize_capability_path(path).ok_or_else(|| {
-        rt_err(format!(
-            "uni.fs.write: path `{path}` is not an absolute, traversal-free path"
-        ))
-    })?;
-    if !caps
-        .iter()
-        .any(|c| c.filesystem_write_allows(&norm.to_string_lossy()))
-    {
-        return Err(rt_err(format!(
-            "uni.fs.write: path `{path}` not in granted Filesystem write allow-list"
-        )));
+    kind: &str,
+    granted: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let normal = normalize_capability_path(path)
+        .ok_or_else(|| format!("path `{path}` is not an absolute, traversal-free path"))?;
+    if !granted(&normal) {
+        return Err(format!(
+            "path `{path}` not in granted Filesystem {kind} allow-list"
+        ));
     }
-    let resolved = if norm.exists() {
-        std::fs::canonicalize(&norm).map_err(|e| rt_err(format!("uni.fs.write({path}): {e}")))?
-    } else {
-        let parent = norm.parent().ok_or_else(|| {
-            rt_err(format!(
-                "uni.fs.write: path `{path}` has no parent directory"
-            ))
-        })?;
-        let file_name = norm
-            .file_name()
-            .ok_or_else(|| rt_err(format!("uni.fs.write: path `{path}` has no file name")))?;
-        let canonical_parent = std::fs::canonicalize(parent)
-            .map_err(|e| rt_err(format!("uni.fs.write({path}): parent: {e}")))?;
-        canonical_parent.join(file_name)
-    };
-    if !caps
-        .iter()
-        .any(|c| c.filesystem_write_allows(&resolved.to_string_lossy()))
-    {
-        return Err(rt_err(format!(
-            "uni.fs.write: path `{path}` resolves outside the granted Filesystem write allow-list"
-        )));
+    let resolved = confined::resolve(&normal).map_err(|e| format!("`{path}`: {e}"))?;
+    if !granted(&resolved) {
+        return Err(format!(
+            "path `{path}` resolves outside the granted Filesystem {kind} allow-list"
+        ));
     }
     Ok(resolved)
 }
