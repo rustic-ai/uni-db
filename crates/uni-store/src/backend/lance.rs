@@ -896,6 +896,11 @@ impl StorageBackend for LanceDbBackend {
 
     async fn delete_rows(&self, table_name: &str, filter: &FilterExpr) -> Result<()> {
         self.ensure_writable(table_name)?;
+        // Asked here and not by taking a commit ticket: one dropped without a
+        // commit leaves the table's newest version in doubt.
+        if let Some(cut) = self.read_cut.get() {
+            cut.check_fence()?;
+        }
         // As on a branch: a filter that came out empty would empty the table.
         if filter.is_trivially_true() {
             return Err(anyhow!(
