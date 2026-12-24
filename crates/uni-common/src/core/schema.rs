@@ -3194,7 +3194,7 @@ impl SchemaManager {
     /// after it failed on the table's name.
     ///
     /// # Errors
-    /// As [`SchemaDraft::validate_schema_element_name`], for a name that is
+    /// As [`SchemaManager::validate_schema_element_name`], for a name that is
     /// not known yet.
     ///
     /// # Panics
