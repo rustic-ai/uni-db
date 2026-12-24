@@ -2783,8 +2783,9 @@ async fn a_deadline_is_enforced_under_a_pipeline_breaking_operator() {
         db
     }
 
-    // Three-way cartesian under an aggregate: 600^3 rows to count.
-    const SLOW: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n";
+    // Four-way cartesian under an aggregate: 600^4 rows to count. 600^3 are
+    // counted in about a second, inside the budget, on an idle machine.
+    const SLOW: &str = "MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n";
     const BUDGET: Duration = Duration::from_secs(2);
 
     // The guard is actually in this plan. Without this, a fast failure could
@@ -2853,7 +2854,7 @@ async fn a_locy_deadline_is_enforced_on_a_pipeline_breaking_plan() {
     let started = Instant::now();
     let err = db
         .session()
-        .locy_with("MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n")
+        .locy_with("MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n")
         .timeout(Duration::from_secs(2))
         .run()
         .await
@@ -2897,7 +2898,11 @@ async fn short_default_timeout_db(n: usize, query_timeout: Duration) -> Uni {
     db
 }
 
+/// `n^3` rows, which completes.
 const CARTESIAN: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n";
+
+/// `n^4` rows, which does not complete within any budget used here.
+const ENDLESS: &str = "MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n";
 
 /// Issue #289: an explicit Locy timeout above the database's `query_timeout`
 /// was silently discarded.
@@ -2914,7 +2919,7 @@ const CARTESIAN: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) 
 /// is the timeout being honoured rather than the fixture being trivial.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_explicit_locy_timeout_above_the_database_default_is_honoured() {
-    let db = short_default_timeout_db(250, Duration::from_millis(250)).await;
+    let db = short_default_timeout_db(600, Duration::from_millis(250)).await;
     let session = db.session();
 
     let err = session
@@ -2967,7 +2972,7 @@ async fn locy_cost_refusals_are_typed_and_distinct_from_broken_programs() {
     let db = short_default_timeout_db(250, Duration::from_secs(30)).await;
     let err = db
         .session()
-        .locy_with(CARTESIAN)
+        .locy_with(ENDLESS)
         .timeout(Duration::from_millis(300))
         .run()
         .await
