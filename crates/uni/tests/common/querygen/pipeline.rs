@@ -83,6 +83,12 @@ const LABELS: [&str; 5] = ["P", "Q", "S", "R", "Z"];
 const TYPES: [&str; 3] = ["A", "B", "C"];
 /// Beyond this many rows a case is skipped instead of evaluated.
 const MAX_ROWS: usize = 3000;
+/// Beyond this many bindings in one clause a case is skipped too. A binding is
+/// one way to match a pattern up to one of its nodes, for one entering row and
+/// before the `WHERE`: rows an engine has to build, whatever is left of them.
+///
+/// Of 20,000 random cases it skips 14 that [`MAX_ROWS`] keeps.
+const MAX_BINDINGS: usize = 3000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -1030,8 +1036,10 @@ fn match_hops(
     at: usize,
     row: &Row,
     used: &[usize],
+    bindings: &mut usize,
     out: &mut Vec<(Row, Vec<usize>)>,
 ) {
+    *bindings += 1;
     let Some((rel, node)) = path.hops.get(hop) else {
         out.push((row.clone(), used.to_vec()));
         return;
@@ -1043,29 +1051,41 @@ fn match_hops(
         }
         if node_matches(node, end, &mut row) {
             let used = [used, edges.as_slice()].concat();
-            match_hops(path, hop + 1, end, &row, &used, out);
+            match_hops(path, hop + 1, end, &row, &used, bindings, out);
         }
     }
 }
 
-fn eval_match(paths: &[Path], row: &Row) -> Vec<Row> {
+/// Every match of `paths` for `row`, or `None` once `bindings`, which counts on
+/// over the rows of a clause, passes [`MAX_BINDINGS`].
+fn eval_match(paths: &[Path], row: &Row, bindings: &mut usize) -> Option<Vec<Row>> {
     let mut states = vec![(row.clone(), Vec::new())];
+    let mut matched = true;
     for path in paths {
         let mut next = Vec::new();
         for (row, used) in &states {
             for n in 0..GRAPH.nodes.len() {
                 let mut row = row.clone();
                 if node_matches(&path.start, n, &mut row) {
-                    match_hops(path, 0, n, &row, used, &mut next);
+                    match_hops(path, 0, n, &row, used, bindings, &mut next);
+                }
+                if *bindings > MAX_BINDINGS {
+                    return None;
                 }
             }
         }
-        states = next;
-        if states.len() > MAX_ROWS {
-            break;
+        // Nothing matched, but an engine may carry the row through the other
+        // paths before it finds that out, so their bindings count.
+        if next.is_empty() {
+            matched = false;
+        } else {
+            states = next;
         }
     }
-    states.into_iter().map(|(row, _)| row).collect()
+    if !matched {
+        states.clear();
+    }
+    Some(states.into_iter().map(|(row, _)| row).collect())
 }
 
 fn eval_item(item: &Item, row: &Row) -> Val {
@@ -1134,8 +1154,9 @@ impl Pipeline {
                     created,
                     preds,
                 } => {
+                    let mut bindings = 0;
                     for row in &rows {
-                        let mut found = eval_match(paths, row);
+                        let mut found = eval_match(paths, row, &mut bindings)?;
                         let before = found.len();
                         found.retain(|r| passes(preds, r));
                         *rejected += before - found.len();
