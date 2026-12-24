@@ -1113,45 +1113,29 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             ],
         });
 
-        let mut pattern_vars: HashSet<String> = HashSet::new();
-        for path in &pattern.paths {
-            if let Some(v) = &path.variable {
-                pattern_vars.insert(v.clone());
-            }
-            for elem in &path.elements {
-                match elem {
-                    uni_cypher::ast::PatternElement::Node(n) => {
-                        if let Some(v) = &n.variable {
-                            pattern_vars.insert(v.clone());
-                        }
-                    }
-                    uni_cypher::ast::PatternElement::Relationship(r) => {
-                        if let Some(v) = &r.variable {
-                            pattern_vars.insert(v.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         // Uncorrelated iff nothing the body reads comes from outside the
-        // pattern. `free_variables` returns `None` for any form it does not
-        // model, and that collapses to "correlated" here — the safe direction.
-        let uncorrelated = [where_clause, Some(map_expr)]
-            .into_iter()
-            .flatten()
-            .try_fold(HashSet::new(), |mut acc: HashSet<String>, e| {
-                acc.extend(free_variables(e)?);
-                Some(acc)
-            })
-            .is_some_and(|read| read.is_subset(&pattern_vars))
-            // A pattern variable bound in the outer row ties the answer to that
-            // row even when the body reads nothing else from outside.
-            && !pattern_vars.iter().any(|v| {
-                input_schema.column_with_name(&format!("{v}._vid")).is_some()
-                    || input_schema.column_with_name(v).is_some()
-            });
+        // pattern: neither its expressions, those inside the pattern
+        // included, nor a variable of the pattern that is bound already.
+        // `free_variables` returns `None` for any form it does not model, and
+        // that collapses to "correlated" here — the safe direction.
+        let pattern_reads = PatternReads::of(pattern);
+        let is_outer = |name: &String| {
+            let has = |column: &str| input_schema.column_with_name(column).is_some();
+            has(name)
+                || has(&format!("{name}._vid"))
+                || has(&format!("{name}._eid"))
+                || self.outer_entity_vars.contains(name)
+                // What a body further out binds arrives as a parameter.
+                || self.params.contains_key(name)
+        };
+        let uncorrelated = !pattern_reads.variables.iter().any(is_outer)
+            && [where_clause, Some(map_expr)]
+                .into_iter()
+                .flatten()
+                .chain(&pattern_reads.expressions)
+                .all(|e| {
+                    free_variables(e).is_some_and(|read| read.is_subset(&pattern_reads.variables))
+                });
 
         Ok(Arc::new(PatternComprehensionSubqueryExpr {
             query,
@@ -3954,6 +3938,42 @@ impl Eq for PatternComprehensionSubqueryExpr {}
 impl Hash for PatternComprehensionSubqueryExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         format!("{:?}", self.query).hash(state);
+    }
+}
+
+/// The variables a pattern names and the expressions its elements hold.
+#[derive(Debug, Default)]
+struct PatternReads {
+    variables: HashSet<String>,
+    expressions: Vec<Expr>,
+}
+
+impl PatternReads {
+    fn of(pattern: &uni_cypher::ast::Pattern) -> Self {
+        let mut reads = Self::default();
+        for path in &pattern.paths {
+            reads.add_path(path);
+        }
+        reads
+    }
+
+    fn add_path(&mut self, path: &uni_cypher::ast::PathPattern) {
+        use uni_cypher::ast::PatternElement;
+
+        self.variables.extend(path.variable.clone());
+        for element in &path.elements {
+            let (variable, properties, where_clause) = match element {
+                PatternElement::Node(n) => (&n.variable, &n.properties, &n.where_clause),
+                PatternElement::Relationship(r) => (&r.variable, &r.properties, &r.where_clause),
+                PatternElement::Parenthesized { pattern, .. } => {
+                    self.add_path(pattern);
+                    continue;
+                }
+            };
+            self.variables.extend(variable.clone());
+            self.expressions.extend(properties.clone());
+            self.expressions.extend(where_clause.clone());
+        }
     }
 }
 

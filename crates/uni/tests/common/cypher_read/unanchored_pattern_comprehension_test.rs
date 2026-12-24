@@ -459,3 +459,62 @@ async fn a_subquery_in_the_body_still_takes_the_per_row_path() {
         );
     }
 }
+
+/// A comprehension that no node ties to the row may be tied to it by a
+/// relationship, by a value read inside the pattern, or by a name of a body
+/// further out. Each row then has an answer of its own; the first row's was
+/// given to all of them.
+#[tokio::test]
+async fn what_ties_a_comprehension_to_its_row_need_not_be_a_node() {
+    let db = Uni::temporary().build().await.unwrap();
+    db.session()
+        .run(
+            "CREATE (a:D {n: 1}), (b:D {n: 2}), (c:D {n: 3}), \
+             (a)-[:L {n: 1}]->(b), (b)-[:L {n: 2}]->(c), (c)-[:L {n: 3}]->(a)",
+        )
+        .await
+        .unwrap();
+    // The comprehension, and the subquery that says the same.
+    let cases = [
+        (
+            "MATCH ()-[x:L]->() RETURN x.n AS k, [()-[x]->(t) | t.n] AS l ORDER BY k",
+            "MATCH ()-[x:L]->() RETURN x.n AS k, COLLECT { MATCH ()-[x]->(t) RETURN t.n } AS l ORDER BY k",
+        ),
+        (
+            "MATCH (a:D) RETURN a.n AS k, [(:D {n: a.n})-[:L]->(t) | t.n] AS l ORDER BY k",
+            "MATCH (a:D) RETURN a.n AS k, COLLECT { MATCH (:D {n: a.n})-[:L]->(t) RETURN t.n } AS l ORDER BY k",
+        ),
+        (
+            "UNWIND [1, 2, 3] AS k RETURN k, [()-[:L {n: k}]->(t) | t.n] AS l ORDER BY k",
+            "UNWIND [1, 2, 3] AS k RETURN k, COLLECT { MATCH ()-[:L {n: k}]->(t) RETURN t.n } AS l ORDER BY k",
+        ),
+        (
+            "UNWIND [1, 2, 3] AS k RETURN k, [(p:D WHERE p.n = k)-[:L]->(t) | t.n] AS l ORDER BY k",
+            "UNWIND [1, 2, 3] AS k RETURN k, COLLECT { MATCH (p:D WHERE p.n = k)-[:L]->(t) RETURN t.n } AS l ORDER BY k",
+        ),
+        (
+            "MATCH ()-[x:L]->() RETURN x.n AS k, \
+             COLLECT { UNWIND [1, 2] AS i RETURN size([()-[x]->(t) | t.n]) + head([()-[x]->(t) | t.n]) } AS l \
+             ORDER BY k",
+            "MATCH ()-[x:L]->() RETURN x.n AS k, \
+             COLLECT { UNWIND [1, 2] AS i MATCH ()-[x]->(t) RETURN 1 + t.n } AS l ORDER BY k",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (comprehension, subquery) in cases {
+        let rows = |r: uni_db::QueryResult| {
+            r.rows()
+                .iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect::<Vec<_>>()
+        };
+        let expected = rows(db.session().query(subquery).await.unwrap());
+        assert_eq!(expected.len(), 3, "{subquery}");
+        assert_ne!(expected[0], expected[1], "{subquery}");
+        let got = rows(db.session().query(comprehension).await.unwrap());
+        if got != expected {
+            wrong.push(format!("{comprehension}\n  {got:?}\n  {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
