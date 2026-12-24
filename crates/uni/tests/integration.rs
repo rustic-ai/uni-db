@@ -249,6 +249,8 @@ mod lost_writes;
 // UNIQUE, NODE KEY, EXISTS and CHECK give one verdict on every write path.
 #[path = "common/constraint_keys/mod.rs"]
 mod constraint_keys;
+#[path = "common/value_semantics/mod.rs"]
+mod value_semantics;
 // A typed error crosses the executor, plugin-host and Locy boundaries as
 // the same `UniError` variant.
 #[path = "common/typed_error_boundaries.rs"]
