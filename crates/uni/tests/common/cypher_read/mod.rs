@@ -32,6 +32,7 @@ pub mod explain_test;
 pub mod expression_value_semantics_test;
 pub mod float_ieee_semantics_test;
 pub mod int_arithmetic_overflow_test;
+pub mod labels_with_a_colon;
 pub mod map_literal_test;
 pub mod map_projection_test;
 pub mod mixed_numeric_list_param_test;

@@ -6693,7 +6693,7 @@ impl StorageManager {
         let joined = crate::runtime::columnar_scan::label_only_l0_base_props(
             self,
             &l0_ctx,
-            label,
+            &[label],
             |_| true,
             ctx.counters.as_ref(),
         )
@@ -6746,7 +6746,7 @@ impl StorageManager {
         let label_only = crate::runtime::columnar_scan::label_only_l0_base_props(
             self,
             &l0_ctx,
-            label,
+            &[label],
             |_| true,
             ctx.counters.as_ref(),
         )

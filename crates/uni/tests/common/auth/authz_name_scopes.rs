@@ -159,3 +159,38 @@ async fn a_judged_name_is_bound_in_a_subquery() -> Result<()> {
     }
     Ok(())
 }
+
+/// A label is judged by its whole name, so the scan must not take a part of
+/// the name for a label. `` (n:`Secret:Secret`) `` was no label the policy
+/// knew, and read every `Secret`.
+#[tokio::test]
+async fn a_part_of_a_label_name_reads_nothing() -> Result<()> {
+    let db = store().await?;
+    let mut read = Vec::new();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        for label in ["Secret:Secret", "Secret:", ":Secret", ":", ""] {
+            for statement in [
+                format!("MATCH (n:`{label}`) RETURN n.t AS t"),
+                format!("MATCH (n:`{label}`) SET n.t = 'x' RETURN n.t AS t"),
+                format!("MATCH (d:Doc) RETURN COUNT {{ MATCH (n:`{label}`) }} AS t"),
+                format!("MATCH (d:Doc) OPTIONAL MATCH (n:`{label}`) RETURN n.t AS t"),
+            ] {
+                let tx = as_user(db.session(), "barred").tx().await?;
+                // Refused, or nothing found.
+                if let Ok(result) = tx.query(&statement).await {
+                    for row in result.rows() {
+                        if !matches!(row.values(), [Value::Null | Value::Int(0)]) {
+                            read.push(format!("{statement} (flushed {flushed}): {row:?}"));
+                        }
+                    }
+                }
+                tx.rollback();
+            }
+        }
+    }
+    assert!(read.is_empty(), "{}: {read:#?}", read.len());
+    Ok(())
+}

@@ -143,8 +143,16 @@ pub struct GraphScanExec {
     /// Graph execution context with storage and L0 access.
     graph_ctx: Arc<GraphExecutionContext>,
 
-    /// Label name for vertex scan, or edge type for edge scan.
+    /// The label whose table is read. For a schemaless scan only the text that
+    /// shows in a plan: what is read are `labels`.
     label: String,
+
+    /// The labels a vertex must have, all of them; none to read every vertex.
+    ///
+    /// A list, since a name can hold any character: joined with a colon,
+    /// `` `Secret:Secret` `` read the vertices labelled `Secret`, and a policy
+    /// had judged another label.
+    labels: Vec<String>,
 
     /// Variable name for column prefixing.
     variable: String,
@@ -303,6 +311,7 @@ impl GraphScanExec {
         Self {
             graph_ctx: self.graph_ctx.clone(),
             label: self.label.clone(),
+            labels: self.labels.clone(),
             variable: self.variable.clone(),
             projected_properties: self.projected_properties.clone(),
             filter: self.filter.clone(),
@@ -423,6 +432,7 @@ impl GraphScanExec {
 
         Self {
             graph_ctx,
+            labels: vec![label.clone()],
             label,
             variable,
             projected_properties,
@@ -456,7 +466,7 @@ impl GraphScanExec {
     ) -> Self {
         Self::new_schemaless_inner(
             graph_ctx,
-            label_name.into(),
+            vec![label_name.into()],
             variable.into(),
             projected_properties,
             filter,
@@ -465,11 +475,10 @@ impl GraphScanExec {
 
     /// Shared body of the schemaless vertex-scan constructors.
     ///
-    /// `label` carries the variant-specific encoding: a single label name, the
-    /// colon-joined multi-label set, or the empty string for "scan all".
+    /// A vertex must have all of `labels`; without any, every vertex is read.
     fn new_schemaless_inner(
         graph_ctx: Arc<GraphExecutionContext>,
-        label: String,
+        labels: Vec<String>,
         variable: String,
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
@@ -486,7 +495,7 @@ impl GraphScanExec {
         let uni_schema = graph_ctx.storage().schema_manager().schema();
         let schema = Self::build_schemaless_vertex_schema(
             &variable,
-            &label,
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
             &projected_properties,
             &uni_schema,
         );
@@ -494,7 +503,8 @@ impl GraphScanExec {
 
         Self {
             graph_ctx,
-            label,
+            label: labels.join(":"),
+            labels,
             variable,
             projected_properties,
             filter,
@@ -524,12 +534,9 @@ impl GraphScanExec {
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Self {
-        // Encode labels as colon-separated for the stream to parse
-        let encoded_labels = labels.join(":");
-
         Self::new_schemaless_inner(
             graph_ctx,
-            encoded_labels,
+            labels,
             variable.into(),
             projected_properties,
             filter,
@@ -547,10 +554,9 @@ impl GraphScanExec {
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Self {
-        // Empty label signals "scan all vertices"
         Self::new_schemaless_inner(
             graph_ctx,
-            String::new(),
+            Vec::new(),
             variable.into(),
             projected_properties,
             filter,
@@ -559,8 +565,7 @@ impl GraphScanExec {
 
     /// Build schema for schemaless vertex scan.
     ///
-    /// `label` is the scan's label encoding: one label, the colon-joined set
-    /// a vertex must carry all of, or empty for "scan all". A property takes
+    /// A vertex must carry all of `scanned`, none for "scan all". A property takes
     /// a declared type only when one of the scanned labels declares it (and
     /// those that do agree), since every scanned vertex then carries a label
     /// whose writes are coerced to that type. Anything else is LargeBinary
@@ -572,14 +577,13 @@ impl GraphScanExec {
     /// widened: `9007199254740993` as `9007199254740992.0`.
     fn build_schemaless_vertex_schema(
         variable: &str,
-        label: &str,
+        scanned: &[&str],
         properties: &[String],
         uni_schema: &uni_common::core::schema::Schema,
     ) -> SchemaRef {
-        let scanned: Vec<&str> = label.split(':').filter(|l| !l.is_empty()).collect();
         let declared = |prop: &str| {
             uni_schema
-                .scoped_property_meta(uni_common::core::schema::EntityScope::AllOf(&scanned), prop)
+                .scoped_property_meta(uni_common::core::schema::EntityScope::AllOf(scanned), prop)
         };
 
         let mut fields = vec![
@@ -745,6 +749,7 @@ impl ExecutionPlan for GraphScanExec {
         Ok(meter.output(Box::pin(GraphScanStream::new(
             self.graph_ctx.clone(),
             self.label.clone(),
+            self.labels.clone(),
             self.variable.clone(),
             self.projected_properties.clone(),
             self.is_schemaless,
@@ -786,6 +791,7 @@ impl ExecutionPlan for GraphScanExec {
         Some(Arc::new(Self {
             graph_ctx: self.graph_ctx.clone(),
             label: self.label.clone(),
+            labels: self.labels.clone(),
             variable: self.variable.clone(),
             projected_properties: self.projected_properties.clone(),
             filter: self.filter.clone(),
@@ -1120,8 +1126,11 @@ struct GraphScanStream {
     /// Graph execution context.
     graph_ctx: Arc<GraphExecutionContext>,
 
-    /// Label (vertex) or edge type name.
+    /// As [`GraphScanExec::label`].
     label: String,
+
+    /// As [`GraphScanExec::labels`].
+    labels: Vec<String>,
 
     /// Variable name for column prefixing (e.g., "n" in `n.name`).
     variable: String,
@@ -1192,6 +1201,7 @@ impl GraphScanStream {
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
         label: String,
+        labels: Vec<String>,
         variable: String,
         properties: Vec<String>,
         is_schemaless: bool,
@@ -1217,6 +1227,7 @@ impl GraphScanStream {
             fetch,
             graph_ctx,
             label,
+            labels,
             variable,
             properties,
             is_schemaless,
@@ -1246,6 +1257,7 @@ impl GraphScanStream {
     ) -> Pin<Box<dyn std::future::Future<Output = DFResult<Option<RecordBatch>>> + Send>> {
         let graph_ctx = self.graph_ctx.clone();
         let label = self.label.clone();
+        let labels = self.labels.clone();
         let variable = self.variable.clone();
         let properties = self.properties.clone();
         let is_schemaless = self.is_schemaless;
@@ -1260,9 +1272,10 @@ impl GraphScanStream {
             graph_ctx.check_timeout().map_err(exec_err)?;
 
             let batch = if is_schemaless {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 columnar_scan_schemaless_vertex_batch_static(
                     &graph_ctx,
-                    &label,
+                    &labels,
                     &variable,
                     &properties,
                     &schema,
@@ -2271,7 +2284,7 @@ fn apply_runtime_filter(
 #[expect(clippy::too_many_arguments)]
 async fn columnar_scan_schemaless_vertex_batch_static(
     graph_ctx: &GraphExecutionContext,
-    label: &str,
+    labels: &[&str],
     variable: &str,
     projected_properties: &[String],
     output_schema: &SchemaRef,
@@ -2314,15 +2327,11 @@ async fn columnar_scan_schemaless_vertex_batch_static(
         }
 
         // Label filter
-        if !label.is_empty() {
-            // Multi-label: each label must be present. The label travels as a
-            // `Scalar`, so `to_sql` escapes it — the previous `format!` did not.
-            for lbl in label.split(':') {
-                parts.push(FilterExpr::array_contains(
-                    "labels",
-                    Scalar::Str(lbl.to_string()),
-                ));
-            }
+        for label in labels {
+            parts.push(FilterExpr::array_contains(
+                "labels",
+                Scalar::Str((*label).to_string()),
+            ));
         }
 
         // Indexed-property pushdown — issue #57. Already-rendered SQL from the
@@ -2392,7 +2401,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     // filter does the same to a vertex relabeled away from `label`: its
     // current row lacks the label, so its older row, which has it, was the
     // only one left and the vertex matched a label it no longer carries.
-    let row_filtered = extra_lance_filter.is_some() || !label.is_empty();
+    let row_filtered = extra_lance_filter.is_some() || !labels.is_empty();
     let lance_batch = match (lance_batch, row_filtered) {
         (Some(b), true) => Some(
             drop_superseded_pushdown_rows(storage, None, b)
@@ -2447,7 +2456,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     let label_only = uni_store::runtime::columnar_scan::label_only_l0_base_props(
         storage,
         l0_ctx,
-        label,
+        labels,
         |vid| match l0_targets {
             SchemalessL0Targets::Vids(vids) => vids.contains(&vid),
             SchemalessL0Targets::Range(lo, hi) => vid >= lo && vid < hi,
@@ -2477,7 +2486,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
                 .unwrap_or_default();
             uni_store::runtime::columnar_scan::schemaless_l0_prefilter_candidates(
                 l0_ctx,
-                label,
+                labels,
                 range,
                 pf,
                 &label_only,
@@ -2494,8 +2503,13 @@ async fn columnar_scan_schemaless_vertex_batch_static(
         (Some(vids), _) => SchemalessL0Targets::Filtered { range: None, vids },
         (None, t) => t,
     };
-    let l0_batch =
-        build_l0_schemaless_vertex_batch(l0_ctx, label, &internal_schema, l0_targets, &label_only)?;
+    let l0_batch = build_l0_schemaless_vertex_batch(
+        l0_ctx,
+        labels,
+        &internal_schema,
+        l0_targets,
+        &label_only,
+    )?;
 
     // Merge Lance + L0
     let Some(merged) = merge_lance_and_l0(
@@ -2521,7 +2535,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
 
     // Drop stale flushed rows whose label was REMOVE'd in L0 (the flushed
     // `labels` array still lists it, but the newest L0 overwrite doesn't).
-    let filtered = filter_l0_label_overwrites(&filtered, label, l0_ctx).map_err(exec_err)?;
+    let filtered = filter_l0_label_overwrites(&filtered, labels, l0_ctx).map_err(exec_err)?;
 
     if filtered.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(output_schema.clone()));
@@ -2581,7 +2595,7 @@ enum SchemalessL0Targets<'a> {
 
 fn build_l0_schemaless_vertex_batch(
     l0_ctx: &crate::query::df_graph::L0Context,
-    label: &str,
+    label_filter: &[&str],
     internal_schema: &SchemaRef,
     targets: SchemalessL0Targets<'_>,
     label_only: &HashMap<u64, (Properties, u64)>,
@@ -2592,15 +2606,6 @@ fn build_l0_schemaless_vertex_batch(
     let mut tombstones: HashSet<u64> = HashSet::new();
     // System timestamps across the buffers: earliest creation, latest update.
     let mut stamps: HashMap<u64, (Option<i64>, Option<i64>)> = HashMap::new();
-
-    // Parse multi-label filter
-    let label_filter: Vec<&str> = if label.is_empty() {
-        vec![]
-    } else if label.contains(':') {
-        label.split(':').collect()
-    } else {
-        vec![label]
-    };
 
     for l0 in l0_ctx.iter_l0_buffers() {
         let guard = l0.read();
@@ -2657,7 +2662,7 @@ fn build_l0_schemaless_vertex_batch(
             } else if label_filter.len() == 1 {
                 guard.vids_for_label(label_filter[0])
             } else {
-                guard.vids_with_all_labels(&label_filter)
+                guard.vids_with_all_labels(label_filter)
             };
             if let SchemalessL0Targets::Range(lo, hi) = targets {
                 selected.retain(|vid| {
@@ -3483,7 +3488,7 @@ mod tests {
         let empty_schema = uni_common::core::schema::Schema::default();
         let schema = GraphScanExec::build_schemaless_vertex_schema(
             "n",
-            "Person",
+            &["Person"],
             &["name".to_string(), "age".to_string()],
             &empty_schema,
         );
@@ -3502,7 +3507,7 @@ mod tests {
     #[test]
     fn test_schemaless_all_scan_has_empty_label() {
         let empty_schema = uni_common::core::schema::Schema::default();
-        let schema = GraphScanExec::build_schemaless_vertex_schema("n", "", &[], &empty_schema);
+        let schema = GraphScanExec::build_schemaless_vertex_schema("n", &[], &[], &empty_schema);
 
         // Verify the schema has _vid and _labels columns for a scan with no properties
         assert_eq!(schema.fields().len(), 2);

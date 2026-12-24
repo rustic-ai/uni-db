@@ -1753,21 +1753,20 @@ pub fn filter_l0_tombstones(
 /// that set is authoritative: keep the row only if it still contains every
 /// requested label. Otherwise the label was resurrected in `MATCH (n:Label)`.
 ///
-/// `label` may be `"A:B"` (all required) or empty (bare `MATCH (n)` — nothing to
-/// filter). Mirrors the multi-label membership check in
+/// All of `labels` are required; none are for a bare `MATCH (n)`, which leaves
+/// nothing to filter. Mirrors the multi-label membership check in
 /// `build_l0_schemaless_vertex_batch`.
 ///
 /// # Errors
 /// Returns an error if the `_vid` column is missing or the mask filter fails.
 pub fn filter_l0_label_overwrites(
     batch: &RecordBatch,
-    label: &str,
+    labels: &[&str],
     l0_ctx: &L0Context,
 ) -> anyhow::Result<RecordBatch> {
-    if batch.num_rows() == 0 || label.is_empty() {
+    if batch.num_rows() == 0 || labels.is_empty() {
         return Ok(batch.clone());
     }
-    let required: Vec<&str> = label.split(':').collect();
 
     // vid -> resolved label set from the NEWEST buffer that marked it as a full
     // label overwrite. `iter_l0_buffers` yields oldest -> newest, so later writes
@@ -1795,7 +1794,7 @@ pub fn filter_l0_label_overwrites(
         .map(|i| match overwritten.get(&vid_col.value(i)) {
             // The vid's newest overwrite resolved its full label set: keep only
             // if that set still contains every requested label.
-            Some(resolved) => required.iter().all(|lf| resolved.iter().any(|l| l == lf)),
+            Some(resolved) => labels.iter().all(|lf| resolved.iter().any(|l| l == lf)),
             // No overwrite for this vid: the stored (Lance or L0) labels stand.
             None => true,
         })
@@ -1805,7 +1804,7 @@ pub fn filter_l0_label_overwrites(
 }
 
 /// Flushed properties of the L0 vertices a label mutation alone put under
-/// `label`, with each one's label-mutation version.
+/// all of `required`, with each one's label-mutation version.
 ///
 /// A `SET n:L` / `REMOVE n:L` on a flushed vertex leaves L0 holding its new
 /// labels but no property row, and the vertex's flushed row sits under its
@@ -1824,11 +1823,10 @@ pub fn filter_l0_label_overwrites(
 pub async fn label_only_l0_base_props(
     storage: &StorageManager,
     l0_ctx: &L0Context,
-    label: &str,
+    required: &[&str],
     in_targets: impl Fn(u64) -> bool,
     counters: Option<&Arc<crate::QueryCounters>>,
 ) -> anyhow::Result<HashMap<u64, (Properties, u64)>> {
-    let required: Vec<&str> = label.split(':').filter(|l| !l.is_empty()).collect();
     let mut tombstoned: HashSet<u64> = HashSet::new();
     // vid -> (newest resolved label set, newest label-mutation version)
     let mut relabeled: HashMap<u64, (Vec<String>, u64)> = HashMap::new();
@@ -2185,7 +2183,7 @@ pub fn l0_value_may_equal_untyped(stored: Option<&Value>, literal: &Value) -> bo
 ///
 /// Membership mirrors the schemaless L0 builder's unrestricted walk: with no
 /// label every vid in a buffer's property map, else the vids carrying every
-/// label of `label` (`"A:B"`) in that buffer; later buffers' values for the
+/// one of `labels` in that buffer; later buffers' values for the
 /// key win; a relabeled vid in `label_only` starts from its flushed
 /// properties.
 ///
@@ -2193,7 +2191,7 @@ pub fn l0_value_may_equal_untyped(stored: Option<&Value>, literal: &Value) -> bo
 /// "build every row".
 pub fn schemaless_l0_prefilter_candidates(
     l0_ctx: &L0Context,
-    label: &str,
+    labels: &[&str],
     range: Option<(u64, u64)>,
     prefilter: &L0PropertyPrefilter,
     label_only: &HashMap<u64, (Properties, u64)>,
@@ -2206,7 +2204,6 @@ pub fn schemaless_l0_prefilter_candidates(
             .iter()
             .any(|lit| l0_value_may_equal_untyped(stored, lit))
     };
-    let labels: Vec<&str> = label.split(':').filter(|l| !l.is_empty()).collect();
     let prop = prefilter.property.as_str();
     // Membership as the merged verdict, as in `l0_prefilter_candidates`.
     let mut keep: HashSet<u64> = HashSet::new();
@@ -3155,7 +3152,7 @@ pub async fn columnar_scan_vertex_batch(
     let label_only = label_only_l0_base_props(
         storage,
         l0_ctx,
-        label,
+        &[label],
         |vid| l0_targets.contains(vid),
         counters,
     )
@@ -3235,7 +3232,7 @@ pub async fn columnar_scan_vertex_batch(
     // Symmetric with the schemaless path: drop a flushed row whose scanned label
     // was REMOVE'd in L0 (a no-op unless a vid carries a label-overwrite marker
     // that no longer includes `label`).
-    let filtered = filter_l0_label_overwrites(&filtered, label, l0_ctx)?;
+    let filtered = filter_l0_label_overwrites(&filtered, &[label], l0_ctx)?;
 
     if filtered.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(output_schema.clone()));
