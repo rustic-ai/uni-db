@@ -1125,7 +1125,7 @@ impl HybridPhysicalPlanner {
         // (HashJoin, VidLookupJoin, etc.) so the scan-side filters
         // survive any downstream optimization bailout. See
         // `merge_unwind_in_filters` for the rationale.
-        let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
+        let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
         // Last, so no pass above has to see through the nodes it adds.
         let logical_rewritten = crate::query::planner::drop_unread_columns(logical_rewritten);
 
@@ -1294,7 +1294,7 @@ impl HybridPhysicalPlanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // Same pre-pass as `plan()` — see commentary there.
-        let logical_rewritten = merge_unwind_in_filters(&self.decorrelate(logical), &self.params);
+        let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
         let mut all_properties = collect_properties_from_plan(&logical_rewritten);
         for (var, props) in extra_properties {
             all_properties.entry(var).or_default().extend(props);
@@ -3009,7 +3009,7 @@ impl HybridPhysicalPlanner {
                 )));
             }
         };
-        let body_logical = merge_unwind_in_filters(&body_logical, &self.params);
+        let body_logical = merge_unwind_in_filters(body_logical, &self.params);
         let body_properties = Self::properties_for(&body_logical);
         let body_plan = match self.plan_internal(&body_logical, &body_properties) {
             Ok(plan) => single(plan),
@@ -11904,15 +11904,14 @@ fn merge_filter(existing: Option<Expr>, predicate: Expr) -> Option<Expr> {
 ///    handled by `classify_join_predicate` + the residual logic inside
 ///    `try_plan_cross_join_as_hash_join`. Decomposition is part of
 ///    HashJoin emission and conceptually belongs with it.
-///  - It does not touch non-CrossJoin nodes. Filters on other inputs
-///    (Scan, Traverse, Apply, etc.) already merge correctly via
-///    `wrap_with_filter` when needed.
+///  - It does not change a node other than a filter over a cross join. It
+///    descends through all of them, whatever their kind.
 ///
 /// **Idempotence**: running the pass twice produces the same result.
 /// The IN-list filters merged on the first pass are not equi-join
 /// predicates against the (now-already-filtered) subtree's UNWIND, so
 /// the second pass extracts nothing new.
-fn merge_unwind_in_filters(plan: &LogicalPlan, params: &uni_common::Params) -> LogicalPlan {
+fn merge_unwind_in_filters(plan: LogicalPlan, params: &uni_common::Params) -> LogicalPlan {
     match plan {
         // Target shape: Filter wrapping a CrossJoin — try IN-list pushdown.
         LogicalPlan::Filter {
@@ -11921,17 +11920,17 @@ fn merge_unwind_in_filters(plan: &LogicalPlan, params: &uni_common::Params) -> L
             optional_variables,
         } if matches!(input.as_ref(), LogicalPlan::CrossJoin { .. }) => {
             // Safe: matches! above guarantees this destructure succeeds.
-            let LogicalPlan::CrossJoin { left, right } = input.as_ref() else {
+            let LogicalPlan::CrossJoin { left, right } = *input else {
                 unreachable!("matches! above guarantees CrossJoin")
             };
 
             // Recurse into the subtrees first to catch nested CrossJoins.
-            let left_rewritten = merge_unwind_in_filters(left, params);
-            let right_rewritten = merge_unwind_in_filters(right, params);
+            let left_rewritten = merge_unwind_in_filters(*left, params);
+            let right_rewritten = merge_unwind_in_filters(*right, params);
 
             let left_vars = collect_plan_variables(&left_rewritten);
             let right_vars = collect_plan_variables(&right_rewritten);
-            let cls = classify_join_predicate(predicate, &left_vars, &right_vars);
+            let cls = classify_join_predicate(&predicate, &left_vars, &right_vars);
 
             let rebuild_unmodified = |l: LogicalPlan, r: LogicalPlan| LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::CrossJoin {
@@ -11988,148 +11987,11 @@ fn merge_unwind_in_filters(plan: &LogicalPlan, params: &uni_common::Params) -> L
             let right_merged = wrap_with_filter(right_rewritten, &right_extra_in);
             rebuild_unmodified(left_merged, right_merged)
         }
-        // Pass through Filter wrapping non-CrossJoin.
-        LogicalPlan::Filter {
-            input,
-            predicate,
-            optional_variables,
-        } => LogicalPlan::Filter {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            predicate: predicate.clone(),
-            optional_variables: optional_variables.clone(),
-        },
-        // Single-input wrappers: recurse on `input`.
-        LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            projections: projections.clone(),
-        },
-        LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            order_by: order_by.clone(),
-        },
-        LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            skip: skip.clone(),
-            fetch: fetch.clone(),
-        },
-        LogicalPlan::Distinct { input } => LogicalPlan::Distinct {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-        },
-        LogicalPlan::Unwind {
-            input,
-            expr,
-            variable,
-        } => LogicalPlan::Unwind {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            expr: expr.clone(),
-            variable: variable.clone(),
-        },
-        // Mutation nodes wrap a MATCH-side input — recurse so that
-        // `UNWIND $list AS u MATCH (n:Label) WHERE n.k = u.k SET ...` /
-        // REMOVE / DELETE / CREATE-with-MATCH / MERGE all benefit from
-        // the rewrite. The mutation operation itself isn't touched.
-        LogicalPlan::Set { input, items } => LogicalPlan::Set {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-        },
-        LogicalPlan::Remove { input, items } => LogicalPlan::Remove {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-        },
-        LogicalPlan::Delete {
-            input,
-            items,
-            detach,
-        } => LogicalPlan::Delete {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-            detach: *detach,
-        },
-        LogicalPlan::Create { input, pattern } => LogicalPlan::Create {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            pattern: pattern.clone(),
-        },
-        LogicalPlan::CreateBatch { input, patterns } => LogicalPlan::CreateBatch {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            patterns: patterns.clone(),
-        },
-        LogicalPlan::Merge {
-            input,
-            pattern,
-            on_match,
-            on_create,
-        } => LogicalPlan::Merge {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            pattern: pattern.clone(),
-            on_match: on_match.clone(),
-            on_create: on_create.clone(),
-        },
-        LogicalPlan::Foreach {
-            input,
-            variable,
-            list,
-            body,
-        } => LogicalPlan::Foreach {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            variable: variable.clone(),
-            list: list.clone(),
-            body: body
-                .iter()
-                .map(|b| merge_unwind_in_filters(b, params))
-                .collect(),
-        },
-        // Aggregation and windowing nodes wrap an input — recurse.
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalPlan::Aggregate {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            group_by: group_by.clone(),
-            aggregates: aggregates.clone(),
-        },
-        LogicalPlan::Window {
-            input,
-            window_exprs,
-        } => LogicalPlan::Window {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            window_exprs: window_exprs.clone(),
-        },
-        LogicalPlan::SubqueryCall {
-            input,
-            subquery,
-            source,
-        } => LogicalPlan::SubqueryCall {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            subquery: Box::new(merge_unwind_in_filters(subquery, params)),
-            source: source.clone(),
-        },
-        LogicalPlan::SubqueryJoin { input, spec } => LogicalPlan::SubqueryJoin {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            spec: spec.clone(),
-        },
-        // Two-input nodes: recurse on both.
-        LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-            left: Box::new(merge_unwind_in_filters(left, params)),
-            right: Box::new(merge_unwind_in_filters(right, params)),
-        },
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(merge_unwind_in_filters(left, params)),
-            right: Box::new(merge_unwind_in_filters(right, params)),
-            all: *all,
-        },
-        // Apply has input + correlated subquery; recurse on both.
-        LogicalPlan::Apply { input, subquery } => LogicalPlan::Apply {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            subquery: Box::new(merge_unwind_in_filters(subquery, params)),
-        },
-        // Leaf / unsupported / nodes whose internals don't currently
-        // benefit from this rewrite: pass through unchanged. Adding
-        // recursion for other variants (Aggregate, Window, Traverse,
-        // mutation nodes, etc.) is safe but unnecessary — the
-        // CrossJoin shape only appears under inputs we already recurse
-        // into above.
-        _ => plan.clone(),
+        // Every other node: rewrite its inputs. A subtree is replaced by one
+        // with the same rows, which is right below any parent. This was a list
+        // of nodes, and a traversal was not on it, so an id looked up before a
+        // hop read the whole label.
+        other => other.map_children(|child| merge_unwind_in_filters(child, params)),
     }
 }
 
@@ -12851,7 +12713,7 @@ mod tests {
             eq_property_predicate("n", "name", "u"),
         );
         let params = uni_common::Params::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let rewritten = merge_unwind_in_filters(plan, &params);
         assert_scan_filter_is_in_list(&rewritten, "Item");
     }
 
@@ -12870,8 +12732,8 @@ mod tests {
             eq_property_predicate("n", "name", "u"),
         );
         let params = uni_common::Params::new();
-        let pass1 = merge_unwind_in_filters(&plan, &params);
-        let pass2 = merge_unwind_in_filters(&pass1, &params);
+        let pass1 = merge_unwind_in_filters(plan, &params);
+        let pass2 = merge_unwind_in_filters(pass1, &params);
 
         // The second pass should leave the merged filter as-is (its
         // walker doesn't recurse into Scan.filter, so the IN-list is
@@ -12910,7 +12772,7 @@ mod tests {
         };
         let plan = make_filter_crossjoin_scan(unwind_source, "u", 1, "Item", "n", starts_with);
         let params = uni_common::Params::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let rewritten = merge_unwind_in_filters(plan, &params);
 
         // The Scan's filter should remain None (no equi-pair → no
         // IN-list lifted).
@@ -12982,7 +12844,7 @@ mod tests {
             optional_variables: HashSet::new(),
         };
         let params = uni_common::Params::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let rewritten = merge_unwind_in_filters(plan, &params);
 
         // Navigate to the Item scan (via outer Filter → CrossJoin.right
         // → CrossJoin (or Filter wrapping it) → leftmost Scan). The
