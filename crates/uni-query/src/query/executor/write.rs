@@ -784,6 +784,7 @@ impl Executor {
     }
 
     fn parse_data_type(type_str: &str) -> Result<DataType> {
+        uni_common::core::schema::check_type_nesting(type_str)?;
         use uni_common::core::schema::{CrdtType, PointType};
         let type_str = type_str.to_lowercase();
         let type_str = type_str.trim();

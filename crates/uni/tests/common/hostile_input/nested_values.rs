@@ -181,3 +181,38 @@ async fn nesting_built_by_a_statement_is_bounded_too() -> Result<()> {
     assert!(is_too_deep(&e), "{e}");
     Ok(())
 }
+
+/// The text of a data type is parsed by recursion, and a nested type is stored
+/// in a catalog whose own parser has a limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_type_nested_too_deep_is_refused() -> Result<()> {
+    if !is_child() {
+        in_child("a_data_type_nested_too_deep_is_refused");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().expect("UTF-8 path");
+    let db = Uni::open(path).build().await?;
+    let of = |n: usize| format!("{}INT64{}", "LIST<".repeat(n), ">".repeat(n));
+    for (label, levels, accepted) in [("Ok", 32, true), ("Bad", 33, false), ("Bad", 60_000, false)]
+    {
+        let tx = db.session().tx().await?;
+        let answer = tx
+            .execute_with(&format!(
+                "CALL uni.schema.createLabel('{label}', {{properties: {{v: {{type: $t}}}}}})"
+            ))
+            .param("t", Value::from(of(levels)))
+            .run()
+            .await;
+        match answer {
+            Ok(_) => assert!(accepted, "{levels} levels accepted"),
+            Err(e) => assert!(
+                !accepted && e.to_string().contains("a data type nests"),
+                "{levels}: {e}"
+            ),
+        }
+    }
+    db.shutdown().await?;
+    Uni::open(path).build().await?;
+    Ok(())
+}

@@ -837,6 +837,7 @@ fn declare_constraint(
 }
 
 fn parse_data_type(s: &str) -> Result<DataType> {
+    uni_common::core::schema::check_type_nesting(s)?;
     let s = s.trim();
     if s.to_uppercase().starts_with("LIST<") && s.ends_with('>') {
         let inner = &s[5..s.len() - 1];

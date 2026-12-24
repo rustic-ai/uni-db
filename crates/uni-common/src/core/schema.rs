@@ -3828,7 +3828,7 @@ impl<'a> SchemaDraft<'a> {
         description: Option<String>,
     ) -> Result<()> {
         validate_property_name(prop_name)?;
-        validate_vector_width(&data_type)?;
+        validate_declared_type(&data_type)?;
         let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
@@ -3912,7 +3912,7 @@ impl<'a> SchemaDraft<'a> {
             ));
         }
 
-        validate_vector_width(&data_type)?;
+        validate_declared_type(&data_type)?;
         props.insert(
             prop_name.to_string(),
             PropertyMeta {
@@ -4510,34 +4510,70 @@ pub fn check_written_property_names<'a>(
     }
 }
 
+/// How many lists and maps a declared data type may nest.
+///
+/// The catalog is JSON, whose parser stops at 128 levels: a type nested past
+/// that saved a catalog no later open could read.
+pub const MAX_TYPE_NESTING: usize = 32;
+
+fn type_too_deep() -> crate::UniError {
+    crate::UniError::InvalidArgument {
+        arg: "data type".into(),
+        message: format!("a data type nests at most {MAX_TYPE_NESTING} lists and maps"),
+    }
+}
+
+/// Refuses the text of a data type nested past [`MAX_TYPE_NESTING`].
+///
+/// For the parsers of type text, which recurse per `LIST<` and `MAP<` (`list:`
+/// and `map:` in Python) on the native stack.
+///
+/// # Errors
+///
+/// `UniError::InvalidArgument` for a type nested too deeply.
+pub fn check_type_nesting(text: &str) -> std::result::Result<(), crate::UniError> {
+    let text = text.to_ascii_lowercase();
+    let nested =
+        text.matches('<').count() + text.matches("list:").count() + text.matches("map:").count();
+    if nested > MAX_TYPE_NESTING {
+        return Err(type_too_deep());
+    }
+    Ok(())
+}
+
 /// The most dimensions a vector property can be declared with.
 ///
 /// Every row of the label stores the full width, one without the vector too,
 /// so the declared width is what a row costs.
 pub const MAX_VECTOR_DIMENSIONS: usize = 65_536;
 
-/// Refuses a vector type wider than [`MAX_VECTOR_DIMENSIONS`].
-fn validate_vector_width(data_type: &DataType) -> Result<()> {
-    match data_type {
-        DataType::Vector { dimensions } | DataType::BinaryVector { dimensions }
-            if *dimensions > MAX_VECTOR_DIMENSIONS =>
-        {
-            Err(crate::UniError::InvalidArgument {
-                arg: "dimensions".into(),
-                message: format!(
-                    "a vector property has at most {MAX_VECTOR_DIMENSIONS} dimensions, \
-                     got {dimensions}"
-                ),
+/// Refuses a type nested past [`MAX_TYPE_NESTING`], or one of a vector wider
+/// than [`MAX_VECTOR_DIMENSIONS`].
+fn validate_declared_type(data_type: &DataType) -> Result<()> {
+    fn within(data_type: &DataType, levels: usize) -> Result<()> {
+        let inside = || levels.checked_sub(1).ok_or_else(type_too_deep);
+        match data_type {
+            DataType::Vector { dimensions } | DataType::BinaryVector { dimensions }
+                if *dimensions > MAX_VECTOR_DIMENSIONS =>
+            {
+                Err(crate::UniError::InvalidArgument {
+                    arg: "dimensions".into(),
+                    message: format!(
+                        "a vector property has at most {MAX_VECTOR_DIMENSIONS} dimensions, \
+                         got {dimensions}"
+                    ),
+                }
+                .into())
             }
-            .into())
+            DataType::List(inner) => within(inner, inside()?),
+            DataType::Map(key, value) => {
+                within(key, inside()?)?;
+                within(value, inside()?)
+            }
+            _ => Ok(()),
         }
-        DataType::List(inner) => validate_vector_width(inner),
-        DataType::Map(key, value) => {
-            validate_vector_width(key)?;
-            validate_vector_width(value)
-        }
-        _ => Ok(()),
     }
+    within(data_type, MAX_TYPE_NESTING)
 }
 
 /// Reject names that collide with storage-layer Arrow column names.
@@ -5783,9 +5819,20 @@ mod tests {
     /// control chars are rejected at definition; benign names (incl. `.`)
     /// are accepted.
     #[test]
+    fn a_type_nesting_is_bounded() {
+        let nested = |n| (0..n).fold(DataType::Int64, |t, _| DataType::List(Box::new(t)));
+        assert!(validate_declared_type(&nested(MAX_TYPE_NESTING)).is_ok());
+        assert!(validate_declared_type(&nested(MAX_TYPE_NESTING + 1)).is_err());
+        for level in ["LIST<", "map<string,", "list:", "map:string:"] {
+            assert!(check_type_nesting(&level.repeat(MAX_TYPE_NESTING)).is_ok());
+            assert!(check_type_nesting(&level.repeat(MAX_TYPE_NESTING + 1)).is_err());
+        }
+    }
+
+    #[test]
     fn a_vector_width_is_bounded() {
         let vector = |dimensions| DataType::Vector { dimensions };
-        assert!(validate_vector_width(&vector(MAX_VECTOR_DIMENSIONS)).is_ok());
+        assert!(validate_declared_type(&vector(MAX_VECTOR_DIMENSIONS)).is_ok());
         for wide in [
             vector(MAX_VECTOR_DIMENSIONS + 1),
             DataType::List(Box::new(vector(usize::MAX))),
@@ -5793,7 +5840,7 @@ mod tests {
                 dimensions: 1 << 31,
             },
         ] {
-            let e = validate_vector_width(&wide).unwrap_err();
+            let e = validate_declared_type(&wide).unwrap_err();
             assert!(e.to_string().contains("at most 65536"), "{e}");
         }
     }

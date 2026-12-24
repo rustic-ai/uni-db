@@ -754,7 +754,12 @@ const CRDT_TYPES: &[uni_common::CrdtType] = &[
 ///
 /// The inverse of [`uni_common::DataType::type_spec`]; the two are pinned
 /// together by `data_type_specs_round_trip`.
+///
+/// # Errors
+///
+/// Why `data_type` names no type.
 pub fn parse_data_type(data_type: &str) -> Result<DataType, String> {
+    uni_common::core::schema::check_type_nesting(data_type).map_err(|e| e.to_string())?;
     // Checked before `vector:` — `sparse_vector:N` does not start with `vector:`,
     // but ordering it first keeps the learned-sparse case unambiguous.
     // `binary_vector:` and `sparse_vector:` are both checked before `vector:`:
