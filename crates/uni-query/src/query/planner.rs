@@ -3983,7 +3983,11 @@ impl QueryPlanner {
                         }
 
                         // Use source text as column name when no explicit alias
-                        let effective_alias = alias.clone().or_else(|| source_text.clone());
+                        // (a variable's name, without the backticks it may be written in)
+                        let effective_alias = alias.clone().or_else(|| match expr {
+                            Expr::Variable(name) => Some(name.clone()),
+                            _ => source_text.clone(),
+                        });
                         projections.push((expr.clone(), effective_alias));
                         if contains_window_function(expr) {
                             // Computed by a Window node, not grouped on; any

@@ -310,3 +310,6 @@ pub mod only_the_engine_makes_elements;
 
 // A name that holds a separator is not taken for another name.
 pub mod names_with_separators;
+
+// A returned variable names its column, however it is quoted.
+pub mod quoted_variable_columns;
