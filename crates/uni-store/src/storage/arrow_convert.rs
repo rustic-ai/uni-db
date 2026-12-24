@@ -1163,6 +1163,23 @@ fn values_to_timestamp_array(values: &[Value], tz: Option<&Arc<str>>) -> ArrayRe
     }
 }
 
+/// [`values_to_timestamp_array`] for a column in microseconds.
+///
+/// Values carry nanoseconds; an instant between two microseconds is stored as
+/// the earlier one, before 1970 too.
+fn values_to_timestamp_micros_array(values: &[Value], tz: Option<&Arc<str>>) -> ArrayRef {
+    use arrow_array::cast::AsArray;
+
+    let nanos = values_to_timestamp_array(values, None);
+    let micros: arrow_array::TimestampMicrosecondArray = nanos
+        .as_primitive::<arrow_array::types::TimestampNanosecondType>()
+        .unary(|n| n.div_euclid(1_000));
+    match tz {
+        Some(tz) => Arc::new(micros.with_timezone(tz.as_ref())),
+        None => Arc::new(micros),
+    }
+}
+
 /// Build a DateTime struct array from values.
 ///
 /// Encodes DateTime as a 3-field struct: (nanos_since_epoch, offset_seconds, timezone_name).
@@ -1380,7 +1397,7 @@ pub fn values_to_array(values: &[Value], dt: &ArrowDataType) -> Result<ArrayRef>
             Ok(values_to_timestamp_array(values, tz.as_ref()))
         }
         ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, tz) => {
-            Ok(values_to_timestamp_array(values, tz.as_ref()))
+            Ok(values_to_timestamp_micros_array(values, tz.as_ref()))
         }
         ArrowDataType::Date32 => {
             let mut builder = Date32Builder::with_capacity(values.len());
@@ -2650,6 +2667,25 @@ mod tests {
     use std::collections::HashMap;
     use uni_common::TemporalValue;
     use uni_crdt::{Crdt, GCounter};
+
+    #[test]
+    fn a_microsecond_column_holds_microseconds() {
+        use arrow_schema::TimeUnit;
+
+        let nanos = 1_577_836_800_000_000_000;
+        let value = Value::Temporal(TemporalValue::LocalDateTime {
+            nanos_since_epoch: nanos,
+        });
+        let want = ArrowDataType::Timestamp(TimeUnit::Microsecond, None);
+        let array = values_to_array(&[value], &want).unwrap();
+        assert_eq!(array.data_type(), &want);
+        let micros = array
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+            .expect("microsecond array")
+            .value(0);
+        assert_eq!(micros, nanos / 1000);
+    }
 
     #[test]
     fn test_sparse_vector_columnar_roundtrip_and_no_silent_null() {
