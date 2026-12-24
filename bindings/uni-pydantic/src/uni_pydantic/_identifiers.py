@@ -18,7 +18,8 @@ from typing import Any
 
 from .exceptions import CypherInjectionError
 
-IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# For ``fullmatch``: ``$`` also matches before a trailing newline.
+IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def validate_identifier(name: object, kind: str) -> str:
@@ -28,7 +29,7 @@ def validate_identifier(name: object, kind: str) -> str:
         CypherInjectionError: ``name`` is not a string of letters, digits and
             underscores starting with a letter or underscore.
     """
-    if not isinstance(name, str) or not IDENTIFIER_RE.match(name):
+    if not isinstance(name, str) or not IDENTIFIER_RE.fullmatch(name):
         raise CypherInjectionError(
             str(name),
             f"Invalid {kind} {name!r}: the OGM writes a {kind} into the Cypher "

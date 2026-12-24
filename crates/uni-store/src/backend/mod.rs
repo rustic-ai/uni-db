@@ -12,6 +12,7 @@ pub mod branching;
 pub mod capabilities;
 pub mod eval;
 #[cfg(feature = "lance-backend")]
+mod filter_text;
 pub mod fts_analyzer;
 pub mod fts_query;
 #[cfg(feature = "lance-backend")]

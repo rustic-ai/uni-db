@@ -33,6 +33,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+pub(super) use uni_common::cypher_text::quote_identifier;
 use uni_common::options::OptionMap;
 
 use anyhow::{Result, anyhow};
@@ -100,11 +101,6 @@ fn check_format(format: &str, direction: &str) -> Result<()> {
             "COPY {direction} only supports 'parquet' and 'csv' formats, got '{format}'"
         )),
     }
-}
-
-/// Backtick-quote a name for embedding in a Cypher statement.
-pub(super) fn quote_identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 /// The `WITH {..}` options of a COPY statement, read once and checked.

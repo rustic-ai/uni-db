@@ -10,7 +10,6 @@ use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use parking_lot::RwLock;
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use uni_common::Value;
@@ -96,11 +95,6 @@ pub(crate) const SUBQUERY_WILDCARD_KEY: &str = "__subquery_wildcard__";
 
 /// reaches scan planning.
 pub(crate) const ALIAS_OF_PREFIX: &str = "__alias_of__";
-
-/// Matches a `variable.property` reference so `strip_variable_prefix` can
-/// rewrite it to the bare property name. Compiled once — the index-DDL /
-/// EXPLAIN path would otherwise recompile it on every call.
-static VAR_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\.(\w+)").unwrap());
 
 /// Type of variable in scope for semantic validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11569,14 +11563,17 @@ impl QueryPlanner {
         }
     }
 
-    /// Helper functions for expression normalization
-    /// Normalize an expression for storage: strip variable prefixes
-    /// For simple property: u.email -> "email"
-    /// For expressions: lower(u.email) -> "lower(email)"
-    fn normalize_expression_for_storage(expr: &Expr) -> String {
-        // A property chain on the variable, `n.m.k` -> "m.k": the dotted
-        // path in full (stripping each `x.` prefix would turn `n.m.a.b`
-        // into "m.b").
+    /// The stored form of what an index is declared on: a property chain of
+    /// the node variable as its dotted path (`u.email` is `email`), and any
+    /// other expression as text over the property names alone (`lower(u.email)`
+    /// is `lower(email)`), which every write parses and evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an expression that no text over the node's own properties
+    /// spells exactly.
+    fn normalize_expression_for_storage(expr: &Expr) -> Result<String> {
+        // The dotted path in full (`n.m.a.b` is "m.a.b").
         fn property_path(expr: &Expr) -> Option<String> {
             match expr {
                 Expr::Property(base, prop) => match base.as_ref() {
@@ -11586,26 +11583,36 @@ impl QueryPlanner {
                 _ => None,
             }
         }
-        property_path(expr).unwrap_or_else(|| {
-            // Serialize expression and strip variable prefix
-            let expr_str = Self::strip_variable_prefix(&expr.to_string_repr());
-            // Anything but a property chain is an expression index. One
-            // without a call of its own (`n.m.a + 1` → "m.a + 1") is
-            // parenthesized, which is how the executor tells an expression
-            // from a property name; unwrapped, it read as a key path into the
-            // map entry named `a + 1`.
-            if expr_str.contains('(') && expr_str.contains(')') {
-                expr_str
-            } else {
-                format!("({expr_str})")
+        /// `n.p` becomes `p`, wherever it stands.
+        fn strip_variable(expr: &Expr) -> Expr {
+            match expr {
+                Expr::Property(base, prop) if matches!(**base, Expr::Variable(_)) => {
+                    Expr::Variable(prop.clone())
+                }
+                other => other
+                    .clone()
+                    .map_children(&mut |child| strip_variable(&child)),
             }
+        }
+        if let Some(path) = property_path(expr) {
+            return Ok(path);
+        }
+        let text = strip_variable(expr).to_source().ok_or_else(|| {
+            anyhow!(
+                "an expression index cannot be declared on `{}`: only literals, operators and \
+                 function calls over the node's own properties can be stored",
+                expr.to_string_repr()
+            )
+        })?;
+        // Anything but a property chain is an expression index. One without a
+        // call of its own (`n.m.a + 1` is "m.a + 1") is parenthesized, which is
+        // how the executor tells an expression from a property name; unwrapped,
+        // it read as a key path into the map entry named `a + 1`.
+        Ok(if text.contains('(') && text.contains(')') {
+            text
+        } else {
+            format!("({text})")
         })
-    }
-
-    /// Strip variable references like "u.prop" from expression strings
-    /// Converts "lower(u.email)" to "lower(email)"
-    fn strip_variable_prefix(expr_str: &str) -> String {
-        VAR_PREFIX_RE.replace_all(expr_str, "$1").to_string()
     }
 
     /// Plan a schema command from the new AST
@@ -11762,7 +11769,7 @@ impl QueryPlanner {
                 let properties: Vec<String> = expressions
                     .iter()
                     .map(Self::normalize_expression_for_storage)
-                    .collect();
+                    .collect::<Result<_>>()?;
 
                 Ok(LogicalPlan::CreateScalarIndex {
                     config: ScalarIndexConfig {

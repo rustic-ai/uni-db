@@ -879,6 +879,17 @@ class TestBuilderTextIsNotInjectable:
         with pytest.raises(CypherInjectionError, match="property"):
             FilterExpr("name = 'a' OR true //", FilterOp.EQ, 1)
 
+    def test_a_name_ending_in_a_newline_is_refused(self):
+        from uni_pydantic import FilterExpr, FilterOp
+
+        with pytest.raises(CypherInjectionError, match="property"):
+            FilterExpr("name\n", FilterOp.EQ, 1)
+        with pytest.raises(CypherInjectionError, match="label"):
+
+            class Bad(UniNode):
+                __label__ = "Bad\n"
+                name: str
+
     def test_a_filter_expression_is_refused_before_it_runs(self, db):
         s = UniSession(db)
         s.register(Peer)

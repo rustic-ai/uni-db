@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use uni_common::cypher_text::quote_identifier;
 use uni_common::value::EntityRef;
 use uni_common::{Eid, Value, Vid};
 use uni_cypher::ast::{
@@ -590,17 +591,13 @@ async fn enumerate_endpoints(
         tgt.push('_');
     }
     let node = |v: &str, labels: &LabelExpr| -> String {
-        let names: Vec<String> = labels
-            .names()
-            .iter()
-            .map(|l| format!("`{}`", l.replace('`', "``")))
-            .collect();
+        let names: Vec<String> = labels.names().iter().map(|l| quote_identifier(l)).collect();
         let labels = match labels {
             LabelExpr::Empty => String::new(),
             LabelExpr::Conjunction(_) => format!(":{}", names.join(":")),
             LabelExpr::Disjunction(_) => format!(":{}", names.join("|")),
         };
-        format!("(`{}`{labels})", v.replace('`', "``"))
+        format!("({}{labels})", quote_identifier(v))
     };
     let pattern = if self_loop {
         node(&src, &hop.source_labels)
@@ -611,12 +608,11 @@ async fn enumerate_endpoints(
             node(&tgt, &hop.target_labels)
         )
     };
-    let quoted = |v: &str| format!("`{}`", v.replace('`', "``"));
     let cypher = format!(
         "MATCH {pattern} RETURN id({s}) AS __abd_s, id({t}) AS __abd_t \
          ORDER BY __abd_s, __abd_t LIMIT {limit}",
-        s = quoted(&src),
-        t = quoted(if self_loop { &src } else { &tgt }),
+        s = quote_identifier(&src),
+        t = quote_identifier(if self_loop { &src } else { &tgt }),
     );
     let mut ast = uni_cypher::parse(&cypher).map_err(|e| LocyError::AbductionError {
         message: format!("ABDUCE endpoint enumeration failed to parse: {e}"),

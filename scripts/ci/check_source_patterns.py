@@ -101,6 +101,21 @@ allowlist entry carrying its reason. The rules:
                       (`AuthorizationDenied` among them) reached the caller
                       as `Query` (w13).
 
+  query-text          statement and filter text is not built from values.
+                      In non-test code: (a) no `.replace(..)` of a backtick or
+                      a single quote outside `uni_common::cypher_text` and the
+                      storage filter renderer (a second copy of an escaping
+                      rule is how one got it wrong); (b) `FilterExpr::Raw(..)`,
+                      a storage filter nothing checks, only as often as
+                      RAW_FILTER_ALLOWLIST says; (c) a `format!` / `write!`
+                      whose text is a statement with a placeholder in it only
+                      as often as STATEMENT_TEXT_ALLOWLIST says, with what
+                      makes each placeholder safe; (d) in the OGM, no
+                      `re.compile(r"^..$")`: `$` also matches before a trailing
+                      newline, so a name check uses `fullmatch`. The mirror of
+                      declared plugins escaped a body for one kind of quote and
+                      wrapped it in another, so a declared body ran as Cypher.
+                      Not seen: text put together from parts in variables.
   swallowed-lookup    a fallible lookup is never turned into "nothing there".
                       In non-test code, the result of an `.await` is not
                       discarded: no `.await.unwrap_or(..)`,
@@ -271,6 +286,77 @@ CRDT_DECODE = re.compile(
 CRDT_DECODE_ALLOWLIST: dict[str, str] = {
     "crates/uni-crdt/src/decode.rs": "uni_crdt::decode, the one validating CRDT decoder",
 }
+
+# Escaping a quote or a backtick by hand.
+QUOTING = re.compile(r"""(\.replace\s*\(\s*(?:'`'|"`"|'\\''|"'"))""")
+QUOTING_FILES = {
+    # Cypher text.
+    "crates/uni-common/src/cypher_text.rs",
+    # Lance SQL literals: `FilterExpr::to_sql`.
+    "crates/uni-store/src/backend/types.rs",
+}
+
+RAW_FILTER = re.compile(r"(\bFilterExpr::Raw)\s*\(")
+
+# path -> (allowed occurrences, reason).
+RAW_FILTER_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni-store/src/backend/filter_text.rs": (
+        1,
+        "FilterExpr::from_text, which parses a caller's text first",
+    ),
+    "crates/uni-store/src/backend/types.rs": (1, "to_sql: a match arm"),
+    "crates/uni-store/src/backend/eval.rs": (1, "the refusal of an unparsed filter: a match arm"),
+    "crates/uni-store/src/runtime/columnar_scan.rs": (
+        2,
+        "the planner's pushdown, rendered from a FilterExpr by to_sql",
+    ),
+    "crates/uni-query/src/query/df_graph/scan.rs": (
+        1,
+        "the planner's pushdown, rendered from a FilterExpr by to_sql",
+    ),
+}
+
+FORMATTED = re.compile(
+    r"(?:format!|write!|writeln!)\s*\((?:[^\"();]*,)?\s*(?:r#*)?\"((?:[^\"\\]|\\.)*)\"", re.S
+)
+STATEMENT = re.compile(
+    r"\b(?:MATCH|MERGE|CREATE)\s+[({]|\bUNWIND\s+[${]|^\s*CALL\s+uni\.|^\{\w+\} RETURN\b"
+)
+PLACEHOLDER = re.compile(r"(?<!\{)\{\w*(?::[^{}]*)?\}")
+
+# path -> (allowed occurrences, what makes the placeholders safe).
+STATEMENT_TEXT_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni/src/api/fork_admin.rs": (1, "a label through quote_identifier"),
+    "crates/uni/src/api/schema.rs": (2, "a label or type through quote_identifier"),
+    "crates/uni/src/api/transaction.rs": (
+        2,
+        "write_system_record: the label is a `&'static str` of the engine's",
+    ),
+    "crates/uni-query/src/procedures_plugin/schema.rs": (1, "a label through quote_identifier"),
+    "crates/uni-query/src/query/df_graph/locy_abduce.rs": (
+        1,
+        "names through quote_identifier, and a limit that is a number",
+    ),
+    "crates/uni-query/src/query/executor/copy.rs": (2, "a name through quote_identifier"),
+    "crates/uni-query/src/query/executor/write.rs": (5, "names through quote_identifier"),
+    "crates/uni-plugin-builtin/src/procedures/periodic.rs": (
+        1,
+        "periodic.iterate: column names quoted; the action is a statement the caller "
+        "wrote, run as the caller",
+    ),
+    "crates/uni-fork/src/diff.rs": (
+        99,
+        "labels and types through quote_identifier, ids that are integers, and a "
+        "caller's predicate parsed as one expression (`predicate`)",
+    ),
+    "crates/uni-query/src/query/df_graph/locy_ast_builder.rs": (1, "an error message"),
+    "crates/uni-locy-oracle/src/generator.rs": (2, "test oracle: programs it generates"),
+    "crates/uni-locy-oracle/src/surface.rs": (1, "test oracle: programs it generates"),
+    "crates/uni-locy-tck/src/steps/then_evaluate.rs": (9, "test harness: names of a feature file"),
+}
+
+OGM_SOURCES = "bindings/uni-pydantic/src"
+DOLLAR_ANCHOR = re.compile(r"re\.(?:compile|match|search)\(\s*r?[\"'][^\"'\n]*\$[\"']")
 
 # Building a constraint key, or taking a constraint apart to build one.
 CONSTRAINT_KEY = re.compile(r"(serialize_constraint_key|\.unique_properties)\s*\(")
@@ -546,6 +632,48 @@ def check_statement_threads(root: Path) -> list[str]:
 
 
 TEXT_CLASSIFIER = re.compile(r"\bfn\s+(\w+_from_message)\s*[<(]")
+
+
+def check_query_text(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if path.name == "tests.rs":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if rel not in QUOTING_FILES:
+            for call, line in production_matches(text, QUOTING):
+                problems.append(f"query-text: `{call}` at {rel}:{line} escapes text by hand")
+        raw = production_matches(text, RAW_FILTER)
+        allowed, _reason = RAW_FILTER_ALLOWLIST.get(rel, (0, ""))
+        if len(raw) > allowed:
+            where = ", ".join(str(line) for _, line in raw)
+            problems.append(
+                f"query-text: `FilterExpr::Raw(` appears {len(raw)} times in {rel} "
+                f"(lines {where}); the allowlist permits {allowed}"
+            )
+        built = [
+            line
+            for body, line in production_matches(text, FORMATTED)
+            if STATEMENT.search(body) and PLACEHOLDER.search(body)
+        ]
+        allowed, _reason = STATEMENT_TEXT_ALLOWLIST.get(rel, (0, ""))
+        if len(built) > allowed:
+            where = ", ".join(str(line) for line in built)
+            problems.append(
+                f"query-text: {rel} formats a statement from values {len(built)} times "
+                f"(lines {where}); the allowlist permits {allowed}"
+            )
+    ogm = root / OGM_SOURCES
+    for path in sorted(ogm.rglob("*.py")) if ogm.is_dir() else []:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for m in DOLLAR_ANCHOR.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            problems.append(
+                f"query-text: `{m.group(0)}` at {path.relative_to(root).as_posix()}:{line} "
+                "accepts a trailing newline"
+            )
+    return problems
 
 
 def check_text_classifiers(root: Path) -> list[str]:
@@ -1679,8 +1807,10 @@ def main() -> int:
     raw_seconds_problems = check_raw_seconds(root)
     swallow_problems = check_swallowed_lookups(root)
     default_problems = check_silent_defaults(root)
+    query_text_problems = check_query_text(root)
     problems = (
         failpoint_problems
+        + query_text_problems
         + construction_problems
         + exhaustive_problems
         + crdt_problems
@@ -1728,6 +1858,14 @@ def main() -> int:
                 "child stream through `meter.input(..)`, return `meter.output(..)`, and return "
                 "the operator's metrics set from `fn metrics()`; an operator that cannot goes "
                 "in METERED_ALLOWLIST with its reason"
+            )
+        if query_text_problems:
+            print(
+                "\nfix: bind the value as a parameter; write a name with "
+                "`uni_common::cypher_text::quote_identifier` and an expression with "
+                "`Expr::to_source`; build a storage filter from `FilterExpr` variants, or "
+                "from a caller's text with `FilterExpr::from_text`; then list the site with "
+                "what makes it safe"
             )
         if thread_problems:
             print(

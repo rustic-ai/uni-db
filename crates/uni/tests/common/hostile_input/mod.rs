@@ -7,4 +7,5 @@ mod declared_plugin_mirror;
 mod earlier_encodings;
 mod nested_values;
 mod planning_deadline;
+mod query_text;
 mod sized_outputs;

@@ -10131,6 +10131,15 @@ vertex scans rewrite an old encoding as they read it
 (`columnar_scan::with_current_encodings`); stored rows are not rewritten.
 Content UIDs hash the value, not its encoding.
 
+### Statement and filter text
+
+No statement is built from a value: values are bound. A name goes through
+`uni_common::cypher_text::quote_identifier`, an expression through
+`Expr::to_source`, a caller's storage filter through `FilterExpr::from_text`,
+which parses it as one expression. `check_source_patterns.py` (rule
+`query-text`) lists the sites that format a statement, with what makes each
+safe.
+
 ### Per-statement overrides, and what `PROFILE` measures
 
 Every Cypher terminal carries a crate-private `QueryOverrides { timeout,

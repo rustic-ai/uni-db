@@ -22,6 +22,7 @@ from typing import (
 
 from pydantic import ValidationError as PydanticValidationError
 
+from ._identifiers import IDENTIFIER_RE
 from .base import SearchScores, UniEdge, UniNode
 from .exceptions import (
     CypherInjectionError,
@@ -241,9 +242,6 @@ def _row_to_node_dict(row: dict[str, Any]) -> dict[str, Any] | None:
     return data
 
 
-# Valid property name pattern (alphanumeric + underscore, must start with letter/underscore)
-_VALID_PROPERTY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-
 # Known system properties that are always valid
 _SYSTEM_PROPERTIES = {"_id", "_label", "_type", "_src", "_dst"}
 
@@ -257,7 +255,7 @@ def _validate_property(
     """
     if name in _SYSTEM_PROPERTIES:
         return
-    if not _VALID_PROPERTY_RE.match(name):
+    if not IDENTIFIER_RE.fullmatch(name):
         raise CypherInjectionError(
             name, f"Invalid property name {name!r}: must be alphanumeric/underscore"
         )

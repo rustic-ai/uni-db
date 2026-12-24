@@ -84,6 +84,12 @@ MUST_REPORT = [
     "silent-default: `StorageBackend::notify` (crates/uni-store/src/backend/traits.rs:11)",
     # text-classifier.
     "text-classifier: `constraint_from_message` at crates/demo/src/classifier.rs:5",
+    # query-text.
+    "query-text: `.replace('`'` at crates/demo/src/text.rs:3 escapes text by hand",
+    "query-text: `.replace('\\''` at crates/demo/src/text.rs:6 escapes text by hand",
+    "`FilterExpr::Raw(` appears 1 times in crates/demo/src/text.rs (lines 9)",
+    "crates/demo/src/text.rs formats a statement from values 2 times (lines 12, 15)",
+    "at bindings/uni-pydantic/src/names.py:4 accepts a trailing newline",
     # binding-lock.
     "binding-lock: `inner` at bindings/uni-db/src/builders.rs:4",
     "binding-lock: `shared` at bindings/uni-db/src/builders.rs:5",
@@ -165,6 +171,10 @@ MUST_NOT_REPORT = [
     "crates/demo/src/classifier.rs:9",
     "crates/demo/src/classifier.rs:16",
     "from_tagged_message",
+    # query-text: a bound value, a message, prose and a unit test pass.
+    "crates/demo/src/text.rs:2",
+    "bindings/uni-pydantic/src/names.py:5",
+    "bindings/uni-pydantic/src/names.py:6",
     # binding-lock: a tokio mutex, the wrapper, prose, a unit test, the
     # wrapper's own file and an allowlisted field pass.
     "binding-lock: `tasks`",

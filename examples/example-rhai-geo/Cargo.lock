@@ -8698,6 +8698,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uni-common",
+ "uni-cypher",
  "uni-query",
  "uni-store",
 ]
@@ -9018,6 +9019,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3",
+ "sqlparser",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

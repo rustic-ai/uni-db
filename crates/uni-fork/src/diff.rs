@@ -20,6 +20,7 @@ use uni_common::Result;
 use uni_common::UniError;
 use uni_common::Value;
 use uni_common::core::id::{UniId, Vid};
+use uni_common::cypher_text::quote_identifier;
 
 use crate::host::{ForkPromoteSink, ForkQueryHost};
 use crate::types::{
@@ -243,7 +244,7 @@ async fn scan_label_nodes<Q: ForkQueryHost + ?Sized>(
     ext_ids: &HashMap<Vid, String>,
 ) -> Result<VertexBucket> {
     use uni_store::storage::vertex::VertexDataset;
-    let cypher = format!("MATCH (n:`{}`) RETURN n", escape_backticks(label));
+    let cypher = format!("MATCH (n:{}) RETURN n", quote_identifier(label));
     let result = s.query(&cypher).await?;
     let mut bucket = VertexBucket::new();
     for row in result.rows() {
@@ -301,8 +302,8 @@ async fn scan_edge_type<Q: ForkQueryHost + ?Sized>(
     use uni_store::storage::main_edge::MainEdgeDataset;
     use uni_store::storage::vertex::VertexDataset;
     let cypher = format!(
-        "MATCH (a)-[r:`{}`]->(b) RETURN a, r, b",
-        escape_backticks(edge_type)
+        "MATCH (a)-[r:{}]->(b) RETURN a, r, b",
+        quote_identifier(edge_type)
     );
     let result = s.query(&cypher).await?;
     let mut bucket = EdgeBucket::new();
@@ -595,8 +596,19 @@ fn property_changes(a: &Properties, b: &Properties) -> Vec<PropertyChange> {
     changes
 }
 
-fn escape_backticks(s: &str) -> String {
-    s.replace('`', "``")
+/// A promote pattern's predicate, on lines of its own between parentheses.
+///
+/// # Errors
+///
+/// `UniError::InvalidArgument` unless `clause` is one expression: it is text
+/// that joins a query, and more than an expression would be more of the query.
+fn predicate(clause: &str) -> Result<String> {
+    uni_cypher::parse_expression(clause).map_err(|e| UniError::InvalidArgument {
+        arg: "where_clause".into(),
+        message: format!("a promote pattern's where_clause is one Cypher expression: {e}"),
+    })?;
+    // The line breaks end a comment the expression may close with.
+    Ok(format!("(\n{clause}\n)"))
 }
 
 /// Render an iterator of VID-bearing values as a comma-separated list of
@@ -744,8 +756,8 @@ async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
     // never drops a pre-edit content-UID, so presence alone would let a fork row
     // dedup against a stale UID pointing at a since-edited primary vertex.
     let cypher = format!(
-        "MATCH (n:`{}`) WHERE id(n) IN [{}] RETURN n",
-        escape_backticks(label),
+        "MATCH (n:{}) WHERE id(n) IN [{}] RETURN n",
+        quote_identifier(label),
         vid_in_list(vid_set)
     );
     let rs = primary.query(&cypher).await?;
@@ -805,10 +817,10 @@ async fn resolve_primary_vids_by_scan_among<Q: ForkQueryHost + ?Sized>(
     let mut out: HashMap<UniId, Vid> = HashMap::new();
     let wanted: HashSet<&UniId> = uids.iter().collect();
     let cypher = match among {
-        None => format!("MATCH (n:`{}`) RETURN n", escape_backticks(label)),
+        None => format!("MATCH (n:{}) RETURN n", quote_identifier(label)),
         Some(vids) => format!(
-            "MATCH (n:`{}`) WHERE id(n) IN [{}] RETURN n",
-            escape_backticks(label),
+            "MATCH (n:{}) WHERE id(n) IN [{}] RETURN n",
+            quote_identifier(label),
             vid_in_list(vids.iter().map(|v| v.as_u64()))
         ),
     };
@@ -913,8 +925,8 @@ async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
         return Ok(out);
     }
     let cypher = format!(
-        "MATCH (n:`{}`) WHERE id(n) IN [{}] RETURN id(n) AS vid, n AS node",
-        escape_backticks(label),
+        "MATCH (n:{}) WHERE id(n) IN [{}] RETURN id(n) AS vid, n AS node",
+        quote_identifier(label),
         vid_in_list(ext_to_vid.values().map(|v| v.as_u64()))
     );
     let rs = primary.query(&cypher).await?;
@@ -1022,11 +1034,11 @@ where
             } => {
                 let cypher = match where_clause {
                     Some(w) => format!(
-                        "MATCH (n:`{}`) WHERE {} RETURN n",
-                        escape_backticks(label),
-                        w
+                        "MATCH (n:{}) WHERE {} RETURN n",
+                        quote_identifier(label),
+                        predicate(w)?
                     ),
-                    None => format!("MATCH (n:`{}`) RETURN n", escape_backticks(label)),
+                    None => format!("MATCH (n:{}) RETURN n", quote_identifier(label)),
                 };
 
                 let result = fork.query(&cypher).await?;
@@ -1198,13 +1210,13 @@ where
                 any_edge_pattern = true;
                 let cypher = match where_clause {
                     Some(w) => format!(
-                        "MATCH (a)-[r:`{}`]->(b) WHERE {} RETURN a, r, b",
-                        escape_backticks(edge_type),
-                        w
+                        "MATCH (a)-[r:{}]->(b) WHERE {} RETURN a, r, b",
+                        quote_identifier(edge_type),
+                        predicate(w)?
                     ),
                     None => format!(
-                        "MATCH (a)-[r:`{}`]->(b) RETURN a, r, b",
-                        escape_backticks(edge_type)
+                        "MATCH (a)-[r:{}]->(b) RETURN a, r, b",
+                        quote_identifier(edge_type)
                     ),
                 };
 
@@ -1323,10 +1335,10 @@ where
                     let dst_vids: HashSet<u64> =
                         resolved_pairs.iter().map(|(_, d)| d.as_u64()).collect();
                     let dedup_cypher = format!(
-                        "MATCH (a)-[r:`{}`]->(b) \
+                        "MATCH (a)-[r:{}]->(b) \
                          WHERE id(a) IN [{}] AND id(b) IN [{}] \
                          RETURN a, r, b",
-                        escape_backticks(edge_type),
+                        quote_identifier(edge_type),
                         vid_in_list(src_vids),
                         vid_in_list(dst_vids),
                     );
@@ -1424,7 +1436,7 @@ where
         del_labels.dedup();
 
         for label in del_labels {
-            let cypher = format!("MATCH (n:`{}`) RETURN n", escape_backticks(label));
+            let cypher = format!("MATCH (n:{}) RETURN n", quote_identifier(label));
             let result = fork.query(&cypher).await?;
             let mut fork_now_ext: HashSet<String> = HashSet::new();
             let mut fork_now_noext: HashSet<UniId> = HashSet::new();
@@ -1505,8 +1517,8 @@ where
         // edges are reported too (#306).
         for et in &edge_types_of(fork).await? {
             let cypher = format!(
-                "MATCH ()-[r:`{}`]->() RETURN count(r) AS c",
-                escape_backticks(et)
+                "MATCH ()-[r:{}]->() RETURN count(r) AS c",
+                quote_identifier(et)
             );
             if let Some(row) = fork.query(&cypher).await?.rows().first() {
                 edge_seen += row.get::<i64>("c")? as usize;

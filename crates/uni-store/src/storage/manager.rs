@@ -3310,15 +3310,17 @@ impl StorageManager {
     /// Build a filter expression that excludes soft-deleted rows and optionally
     /// includes a user-provided filter.
     ///
-    /// The user filter stays [`FilterExpr::Raw`] — it is opaque text nothing in
-    /// the engine parses, so only the visibility half can be structured.
-    fn build_active_filter(user_filter: Option<&str>) -> FilterExpr {
-        match user_filter {
-            Some(expr) => {
-                FilterExpr::all([FilterExpr::Raw(expr.to_string()), FilterExpr::not_deleted()])
+    /// # Errors
+    ///
+    /// Refuses a user filter that is not one expression
+    /// ([`FilterExpr::from_text`]).
+    fn build_active_filter(user_filter: Option<&str>) -> Result<FilterExpr> {
+        Ok(match user_filter {
+            Some(text) => {
+                FilterExpr::all([FilterExpr::from_text(text)?, FilterExpr::not_deleted()])
             }
             None => FilterExpr::not_deleted(),
-        }
+        })
     }
 
     pub fn store(&self) -> Arc<dyn ObjectStore> {
@@ -5837,7 +5839,7 @@ impl StorageManager {
             };
 
             // Build combined filter: _deleted = false + optional user filter + HWM
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             let hwm = ctx.and(self.version_high_water_mark());
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
@@ -5989,7 +5991,7 @@ impl StorageManager {
         }
 
         let hwm = ctx.and(self.version_high_water_mark());
-        let mut filter_parts = vec![Self::build_active_filter(filter)];
+        let mut filter_parts = vec![Self::build_active_filter(filter)?];
         if let Some(visible) = self.visibility_at(hwm).filter() {
             filter_parts.push(visible);
         }
@@ -6086,7 +6088,7 @@ impl StorageManager {
                     .map(|vid| (Vid::from(vid), 0.0_f32))
                     .collect());
             }
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             if let Some(visible) = self
                 .visibility_at(ctx.and(self.version_high_water_mark()))
                 .filter()
@@ -6123,7 +6125,7 @@ impl StorageManager {
             };
 
             let hwm = ctx.and(self.version_high_water_mark());
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
             }
@@ -6309,7 +6311,7 @@ impl StorageManager {
                         .collect());
                 }
                 let request = ScanRequest::all(&name)
-                    .with_filter(Self::build_active_filter(None))
+                    .with_filter(FilterExpr::not_deleted())
                     .with_columns(vec!["_vid".to_string()]);
                 let batches = backend.scan(request).await?;
                 let mut results = Vec::new();
@@ -6558,7 +6560,7 @@ impl StorageManager {
             Vec::new()
         } else {
             // Build combined filter: _deleted = false + optional user filter + HWM
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             let hwm = ctx.and(self.version_high_water_mark());
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
@@ -6649,7 +6651,7 @@ impl StorageManager {
         ctx: Option<&QueryContext>,
     ) -> Result<HashSet<u64>> {
         let hwm = ctx.and(self.version_high_water_mark());
-        let mut parts = vec![Self::build_active_filter(Some(filter))];
+        let mut parts = vec![Self::build_active_filter(Some(filter))?];
         if let Some(visible) = self.visibility_at(hwm).filter() {
             parts.push(visible);
         }
@@ -6763,7 +6765,7 @@ impl StorageManager {
         }
         let passes = self
             .backend
-            .filter_batch(&batch, &FilterExpr::Raw(filter.to_string()))?;
+            .filter_batch(&batch, &FilterExpr::from_text(filter)?)?;
         let vids = batch
             .column_by_name("_vid")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())

@@ -2,6 +2,7 @@ pub mod ast;
 mod grammar;
 pub mod locy_ast;
 pub mod pattern_requirements;
+mod source;
 pub mod visit;
 
 pub use ast::is_builtin_aggregate_name;

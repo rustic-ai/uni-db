@@ -72,6 +72,8 @@ impl Scalar {
         match value {
             uni_common::Value::String(s) => Some(Scalar::Str(s.clone())),
             uni_common::Value::Int(n) => Some(Scalar::Int(*n)),
+            // A NaN equals nothing in Cypher and itself in storage.
+            uni_common::Value::Float(f) if f.is_nan() => None,
             uni_common::Value::Float(f) => Some(Scalar::Float(*f)),
             uni_common::Value::Bool(b) => Some(Scalar::Bool(*b)),
             _ => None,
@@ -216,8 +218,10 @@ pub enum FilterExpr {
     /// Backend-specific predicate text, passed through verbatim.
     ///
     /// This is **not** transitional. The user-facing `filter` argument on
-    /// `uni.vector.query` and friends is opaque text that nothing in the engine
-    /// parses, so it can only ever arrive as `Raw`.
+    /// `uni.vector.query` and friends is text, so it can only ever arrive as
+    /// `Raw`. Text from a caller goes through [`Self::from_text`], which checks
+    /// that it is one expression; construct `Raw` itself only from SQL that
+    /// [`Self::to_sql`] rendered.
     ///
     /// A backend that cannot evaluate `Raw` MUST fail loudly. Treating it as
     /// "match all" would silently return rows the caller asked to exclude,
@@ -691,6 +695,8 @@ fn scalar_to_sql(v: &Scalar) -> String {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Int(i) => i.to_string(),
         Scalar::UInt(u) => u.to_string(),
+        // `inf` and `NaN` would be read as the names of columns.
+        Scalar::Float(f) if !f.is_finite() => format!("CAST('{f}' AS DOUBLE)"),
         Scalar::Float(f) => f.to_string(),
         // Doubling is the SQL-standard escape. Four hand-rolled copies of this
         // existed across the workspace; one of them was a live bug.

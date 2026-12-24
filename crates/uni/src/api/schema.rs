@@ -8,6 +8,7 @@ use uni_common::core::schema::{
     DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, ScalarIndexConfig,
     ScalarIndexType, TokenizerConfig, VectorIndexConfig, VectorIndexType,
 };
+use uni_common::cypher_text::quote_identifier;
 use uni_common::{Result, UniError};
 use uni_store::storage::declared_values::DeclaredEntity;
 
@@ -1412,19 +1413,6 @@ fn counted(result: &uni_query::QueryResult) -> Result<usize> {
     usize::try_from(count).map_err(|e| UniError::Internal(e.into()))
 }
 
-/// Backtick-quote a schema element name for interpolation into Cypher.
-///
-/// `validate_schema_element_name` admits far more than Cypher's unquoted
-/// identifier grammar (`[A-Za-z_][A-Za-z0-9_]*`): punctuation such as `-` and
-/// `.` — the latter explicitly documented as supported for qualified names —
-/// leading digits, and every non-ASCII character, since `cypher.pest` matches
-/// `ASCII_ALPHA` only. Interpolating any of those unquoted produces a parse
-/// error rather than a query. A backtick inside the name is written doubled,
-/// openCypher's escape (`` `a``b` `` is the name ``a`b``).
-fn quote_cypher_identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
-}
-
 /// Build the `PropertyInfo` projection for a label or edge type.
 ///
 /// Shared by [`Uni::get_label_info`] and [`Uni::get_edge_type_info`];
@@ -1953,7 +1941,7 @@ impl Uni {
             // raw-dataset `open_raw()` path, whose `.lance` URI was wrong so it
             // reported 0 for *flushed* tables. Cypher is a third path and is
             // subject to neither failure.
-            let quoted = quote_cypher_identifier(name);
+            let quoted = quote_identifier(name);
             let query = format!("MATCH (n:{quoted}) RETURN count(n) AS cnt");
             let result = self
                 .inner
@@ -2004,7 +1992,7 @@ impl Uni {
         // all non-ASCII. Paired with the `Err(_) => 0` this silently reported an
         // empty edge type instead of failing.
         let count = {
-            let quoted = quote_cypher_identifier(name);
+            let quoted = quote_identifier(name);
             let query = format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS cnt");
             let result = self
                 .inner

@@ -43,6 +43,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use uni_common::Value;
+use uni_common::cypher_text::quote_identifier;
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::scheduler::{CallerContext, SchedulerControl};
@@ -504,11 +505,6 @@ fn parse_iterate_options(options_json: &str) -> Result<IterateOptions, OptionErr
     }
     opts.finish()?;
     Ok(IterateOptions { batch_size, params })
-}
-
-/// Quotes `name` as a Cypher identifier.
-fn quote_identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 /// The statement one batch runs: `mutating_query` behind a prefix that

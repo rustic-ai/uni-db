@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 uni-common = { workspace = true }
+uni-cypher = { workspace = true }
 uni-store = { workspace = true }
 uni-query = { workspace = true }
 async-trait = { workspace = true }

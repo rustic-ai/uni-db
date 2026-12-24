@@ -107,8 +107,8 @@ fn string_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Value {
 /// read query so it follows the caller's transaction, snapshot and fork.
 async fn label_node_count(host: &QueryProcedureHost, label: &str) -> anyhow::Result<i64> {
     let cypher = format!(
-        "MATCH (n:`{}`) RETURN count(n) AS c",
-        label.replace('`', "``")
+        "MATCH (n:{}) RETURN count(n) AS c",
+        uni_common::cypher_text::quote_identifier(label)
     );
     let rows = host
         .execute_inner_query(&cypher, &uni_common::Params::new(), ProcedureMode::Read)

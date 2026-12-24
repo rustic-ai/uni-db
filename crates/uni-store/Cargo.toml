@@ -65,6 +65,8 @@ metrics = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 futures = "0.3"
 lance = { workspace = true, optional = true }
+# The parser the storage layer reads filter text with, for the same grammar.
+sqlparser = { version = "0.62", features = ["visitor"] }
 lance-index = { workspace = true, optional = true }
 lance-linalg = { workspace = true, optional = true }
 dashmap = "6.2"

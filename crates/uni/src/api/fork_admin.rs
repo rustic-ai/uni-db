@@ -751,8 +751,10 @@ impl Uni {
         labels.dedup();
 
         for label in labels {
-            let escaped = label.replace('`', "``");
-            let cypher = format!("MATCH (n:`{escaped}`) RETURN n");
+            let cypher = format!(
+                "MATCH (n:{}) RETURN n",
+                uni_common::cypher_text::quote_identifier(label)
+            );
             let rs = base_session.query(&cypher).await?;
             for row in rs.rows() {
                 if let Some(Value::Node(node)) = row.value("n") {
