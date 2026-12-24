@@ -135,6 +135,21 @@ pub enum IndexDefinition {
     Sparse(SparseVectorIndexConfig),
 }
 
+impl IndexDefinition {
+    /// The properties the index is on, as declared.
+    #[must_use]
+    pub fn properties(&self) -> Vec<&str> {
+        match self {
+            Self::Vector(c) => vec![&c.property],
+            Self::FullText(c) => c.properties.iter().map(String::as_str).collect(),
+            Self::Scalar(c) => c.properties.iter().map(String::as_str).collect(),
+            Self::Inverted(c) => vec![&c.property],
+            Self::JsonFullText(c) => vec![&c.column],
+            Self::Sparse(c) => vec![&c.property],
+        }
+    }
+}
+
 /// Single source of truth for the `IndexDefinition` variant table.
 ///
 /// Every accessor below (`name`, `label`, `metadata`, `metadata_mut`) drives
@@ -1205,23 +1220,37 @@ impl Schema {
         Some((head, KeyKind::for_map_path(value, &path)))
     }
 
-    /// Why `config` cannot be recorded under its name: another index already
-    /// holds the name with another kind, label or property list. Re-declaring
-    /// the same index is not a clash. Replacing it by name silently dropped
-    /// the index the name had (and let a refused type in as "recorded").
+    /// Why `config` cannot be recorded under its name; see
+    /// [`Self::index_name_clash`].
     #[must_use]
     pub fn scalar_index_name_clash(&self, config: &ScalarIndexConfig) -> Option<String> {
-        let existing = self.indexes.iter().find(|i| i.name() == config.name)?;
-        if self.records_scalar_index(config) {
+        self.index_name_clash(&IndexDefinition::Scalar(config.clone()))
+    }
+
+    /// Why `index` cannot be recorded under its name: another index already
+    /// holds the name with another kind, label or property list. Re-declaring
+    /// the same index is not a clash. Replacing it by name silently dropped
+    /// the index the name had (and let a refused type in as "recorded"). A
+    /// made-up name is enough for that: `idx_A_B_c` is the index on `A(B_c)`
+    /// and on `A_B(c)`.
+    #[must_use]
+    pub fn index_name_clash(&self, index: &IndexDefinition) -> Option<String> {
+        let existing = self.indexes.iter().find(|i| i.name() == index.name())?;
+        let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(index);
+        if same_kind
+            && existing.label() == index.label()
+            && existing.properties() == index.properties()
+        {
             return None;
         }
-        let on = match existing {
-            IndexDefinition::Scalar(c) => format!("{}({})", c.label, c.properties.join(", ")),
-            other => format!("{} (a different index kind)", other.label()),
+        let on = if same_kind {
+            format!("{}({})", existing.label(), existing.properties().join(", "))
+        } else {
+            format!("{} (a different index kind)", existing.label())
         };
         Some(format!(
             "an index named '{}' already exists on {on}; drop it first or choose another name",
-            config.name
+            index.name()
         ))
     }
 

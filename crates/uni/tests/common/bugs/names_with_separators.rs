@@ -189,3 +189,69 @@ async fn different_values_have_different_row_keys() -> anyhow::Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// `idx_A_B_c_..` is the name made up for the index on `A(B_c)` and on
+/// `A_B(c)`; the second replaced the first in the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_does_not_replace_another_of_its_name() -> anyhow::Result<()> {
+    let inverted = |label: &str, property: &str| {
+        IndexType::Inverted(uni_common::core::schema::InvertedIndexConfig {
+            name: String::new(),
+            label: label.to_owned(),
+            property: property.to_owned(),
+            normalize: true,
+            max_terms_per_doc: 100,
+            metadata: Default::default(),
+        })
+    };
+    let kinds: [(&str, Box<dyn Fn(&str, &str) -> IndexType>); 3] = [
+        ("full-text", Box::new(|_, _| IndexType::FullText)),
+        ("inverted", Box::new(inverted)),
+        (
+            "scalar",
+            Box::new(|_, _| IndexType::Scalar(ScalarType::BTree)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (kind, index) in kinds {
+        let column = if kind == "inverted" {
+            DataType::List(Box::new(DataType::String))
+        } else {
+            DataType::String
+        };
+        let db = Uni::temporary().build().await?;
+        for (label, property) in [("A", "B_c"), ("A_B", "c")] {
+            db.schema()
+                .label(label)
+                .property_nullable(property, column.clone())
+                .apply()
+                .await?;
+        }
+        let declare = |label: &'static str, property: &'static str| {
+            let index = index(label, property);
+            let schema = db.schema();
+            async move { schema.label(label).index(property, index).apply().await }
+        };
+        declare("A", "B_c").await?;
+        if let Err(error) = declare("A", "B_c").await {
+            wrong.push(format!("{kind}: declared again: {error}"));
+        }
+        match declare("A_B", "c").await {
+            Ok(()) => wrong.push(format!("{kind}: the second index was accepted")),
+            Err(error) if error.to_string().contains("already exists") => {}
+            Err(error) => wrong.push(format!("{kind}: {error}")),
+        }
+        let held: Vec<String> = db
+            .schema()
+            .current()
+            .indexes
+            .iter()
+            .map(|index| index.label().to_owned())
+            .collect();
+        if held != ["A"] {
+            wrong.push(format!("{kind}: the catalog holds indexes on {held:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

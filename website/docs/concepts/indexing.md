@@ -393,7 +393,7 @@ A `DURATION` or `JSON` BTree created by an earlier release keeps working.
 
 **An index never changes the answer.** The predicate is still applied to every row the index reads, so a query returns the same rows with or without it. It can change whether a query *fails*: a predicate that raises on some row (for example `a.doc.n CONTAINS '7'` on a row whose `doc` is a string) raises without the index, but with it that row may never be read.
 
-**An index name names one index.** `CREATE INDEX i …` is refused when `i` already names an index on a different label or property; drop it first or choose another name. Repeating the same declaration, or `IF NOT EXISTS`, is fine.
+**An index name names one index.** `CREATE INDEX i …` is refused when `i` already names an index on a different label or property, or of another kind; drop it first or choose another name. That holds for every kind of index and for the names made up when you give none: the full-text indexes on `A(B_c)` and on `A_B(c)` would both be `fts_A_B_c`. Repeating the same declaration, or `IF NOT EXISTS`, is fine.
 
 ### One Property per Scalar Index
 

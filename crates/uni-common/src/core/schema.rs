@@ -4142,10 +4142,13 @@ impl<'a> SchemaDraft<'a> {
         // column type it cannot index is refused (#356). One already in the
         // catalog is still accepted as it is: an existing catalog must open,
         // and the build records it `Failed`.
+        if let Some(clash) = schema.index_name_clash(&index_def) {
+            return Err(anyhow!(
+                "Cannot create index '{}': {clash}",
+                index_def.name()
+            ));
+        }
         if let IndexDefinition::Scalar(cfg) = &mut index_def {
-            if let Some(clash) = schema.scalar_index_name_clash(cfg) {
-                return Err(anyhow!("Cannot create index '{}': {clash}", cfg.name));
-            }
             let mut resolved = cfg.clone();
             match schema.resolve_scalar_index(&mut resolved) {
                 Ok(()) => *cfg = resolved,

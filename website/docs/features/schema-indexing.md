@@ -10,7 +10,7 @@ Uni lets you define schema, constraints, and indexes to enforce correctness and 
 
 An index never changes which rows a query returns: the predicate is still applied to every row the index reads. It can change whether a query fails. A predicate that raises an error on some row (for example `a.doc.n CONTAINS '7'` on a row whose `doc` is a string, not a map) raises it without the index, but with the index that row may never be read, and the query answers without it.
 
-An index name names one index: `CREATE INDEX i …` is refused when `i` is already an index on another label or property (drop it first, or choose another name); repeating the same declaration, or `IF NOT EXISTS`, is not an error. An expression that is not a property chain, such as `n.m.a + 1`, is an expression index, not a key path into the map.
+An index name names one index: `CREATE INDEX i …` is refused when `i` is already an index on another label or property, or of another kind (drop it first, or choose another name); repeating the same declaration, or `IF NOT EXISTS`, is not an error. An expression that is not a property chain, such as `n.m.a + 1`, is an expression index, not a key path into the map.
 
 ## Example
 
