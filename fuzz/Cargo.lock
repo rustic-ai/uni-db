@@ -6927,6 +6927,7 @@ dependencies = [
  "fail",
  "multibase",
  "object_store 0.13.2",
+ "rmp",
  "rmp-serde",
  "rustc-hash",
  "serde",

@@ -53,7 +53,8 @@ pub use uni_btic;
 pub use uni_sparse_vector;
 #[doc(inline)]
 pub use value::{
-    Edge, FromValue, Node, Path, TemporalType, TemporalValue, Value, cmp_i64_f64, f64_to_exact_i64,
+    Edge, FromValue, MAX_VALUE_DEPTH, Node, Path, TemporalType, TemporalValue, Value, cmp_i64_f64,
+    f64_to_exact_i64, value_too_deep,
 };
 
 /// String-keyed property map using [`Value`] for type-preserving storage.

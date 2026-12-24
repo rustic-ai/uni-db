@@ -8,7 +8,27 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::Value;
+use crate::{UniError, Value};
+
+/// [`Params::check_depth`] for parameters held in some other form.
+///
+/// # Errors
+///
+/// [`UniError::InvalidArgument`] naming the parameter.
+pub fn check_param_depth<'a, N: std::fmt::Display>(
+    params: impl IntoIterator<Item = (N, &'a Value)>,
+) -> Result<(), UniError> {
+    for (name, value) in params {
+        value.check_depth().map_err(|e| match e {
+            UniError::InvalidArgument { message, .. } => UniError::InvalidArgument {
+                arg: format!("${name}"),
+                message,
+            },
+            other => other,
+        })?;
+    }
+    Ok(())
+}
 
 /// The parameters of a statement, shared by everything that runs on its behalf.
 ///
@@ -64,6 +84,15 @@ impl Params {
             return;
         }
         Arc::make_mut(&mut self.0).extend(other.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    /// Refuses a value nested past [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH).
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] naming the parameter.
+    pub fn check_depth(&self) -> Result<(), UniError> {
+        check_param_depth(self.iter())
     }
 
     /// The names bound, in no particular order.

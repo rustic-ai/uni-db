@@ -2338,8 +2338,12 @@ fn get_value_from_array(
             }) {
                 return Ok(Value::Bytes(bytes.to_vec()));
             }
-            if let Ok(val) = uni_common::cypher_value_codec::decode(bytes) {
-                return Ok(val);
+            match uni_common::cypher_value_codec::decode(bytes) {
+                Ok(val) => return Ok(val),
+                Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
+                    return Err(to_datafusion_err(e));
+                }
+                Err(_) => {}
             }
             // UNWIND may produce JSON-encoded binary; try plain JSON decode.
             // A blob that is neither codec-tagged nor JSON used to become
@@ -2622,8 +2626,12 @@ pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
         ScalarValue::LargeBinary(Some(b)) => {
             // LargeBinary contains CypherValue (MessagePack-tagged) binary encoding.
             // Try CypherValue decode first; UNWIND may produce JSON-encoded binary.
-            if let Ok(val) = uni_common::cypher_value_codec::decode(b) {
-                return Ok(val);
+            match uni_common::cypher_value_codec::decode(b) {
+                Ok(val) => return Ok(val),
+                Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
+                    return Err(to_datafusion_err(e));
+                }
+                Err(_) => {}
             }
             // Neither is an error, as for an array of them (`get_value_from_array`).
             serde_json::from_slice::<serde_json::Value>(b)

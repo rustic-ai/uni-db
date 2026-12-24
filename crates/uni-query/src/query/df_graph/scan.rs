@@ -3002,7 +3002,9 @@ fn map_to_schemaless_output_schema(
         }
     }
 
-    RecordBatch::try_new(output_schema.clone(), columns).map_err(arrow_err)
+    let mapped = RecordBatch::try_new(output_schema.clone(), columns).map_err(arrow_err)?;
+    uni_store::runtime::columnar_scan::with_current_encodings(mapped)
+        .map_err(crate::typed_error::df_error)
 }
 
 impl Stream for GraphScanStream {

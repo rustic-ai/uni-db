@@ -351,8 +351,18 @@ fn tagged_scalar(d: &Dynamic) -> Result<ScalarValue, FnError> {
 ///
 /// # Errors
 /// Returns [`FnError`] for a value with no Cypher counterpart (a function
-/// pointer, a timestamp, a host object).
+/// pointer, a timestamp, a host object), or one nested deeper than a value may be.
 fn dynamic_to_value(d: &Dynamic) -> Result<Value, FnError> {
+    dynamic_within(d, uni_common::MAX_VALUE_DEPTH)
+}
+
+fn dynamic_within(d: &Dynamic, levels: usize) -> Result<Value, FnError> {
+    let inside = || {
+        levels.checked_sub(1).ok_or_else(|| {
+            let e = uni_common::value_too_deep();
+            FnError::new(0x13, e.to_string()).with_cause(e)
+        })
+    };
     if d.is_unit() {
         return Ok(Value::Null);
     }
@@ -372,16 +382,18 @@ fn dynamic_to_value(d: &Dynamic) -> Result<Value, FnError> {
         return Ok(Value::String(s.to_string()));
     }
     if let Ok(items) = d.as_array_ref() {
+        let levels = inside()?;
         return items
             .iter()
-            .map(dynamic_to_value)
+            .map(|item| dynamic_within(item, levels))
             .collect::<Result<_, _>>()
             .map(Value::List);
     }
     if let Ok(entries) = d.as_map_ref() {
+        let levels = inside()?;
         return entries
             .iter()
-            .map(|(k, v)| Ok((k.to_string(), dynamic_to_value(v)?)))
+            .map(|(k, v)| Ok((k.to_string(), dynamic_within(v, levels)?)))
             .collect::<Result<_, FnError>>()
             .map(Value::Map);
     }

@@ -54,8 +54,12 @@ use super::support::{
 /// every byte JSON can start a document with is >= `b'"'` (34) — so trying the
 /// codec first and falling back to JSON cannot mis-route a payload.
 fn decode_cypher_envelope(bytes: &[u8]) -> Result<Value, FnError> {
-    if let Ok(v) = uni_common::cypher_value_codec::decode(bytes) {
-        return Ok(v);
+    match uni_common::cypher_value_codec::decode(bytes) {
+        Ok(v) => return Ok(v),
+        Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
+            return Err(FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()).with_cause(e));
+        }
+        Err(_) => {}
     }
     // The codec probe failing is routing, not an error — that is the whole
     // point of the two-encoder sniff above. Both failing is different: the

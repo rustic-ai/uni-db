@@ -1457,8 +1457,17 @@ pub(crate) fn cypher_type_name(val: &Value) -> &'static str {
 ///
 /// The messages carry openCypher error-code prefixes (`TypeError:`,
 /// `ArgumentError:`) that TCK scenarios match on, so they must survive verbatim.
-pub(crate) fn to_datafusion_err(e: anyhow::Error) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.to_string())
+/// A typed engine error (a refused allocation) stays the source, so the API
+/// reports its own variant.
+pub(crate) fn to_datafusion_err<E>(e: E) -> datafusion::error::DataFusionError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    use datafusion::error::DataFusionError;
+    match uni_common::carry(e.to_string(), e) {
+        uni_common::Carried::Typed(e) => DataFusionError::External(Box::new(e)),
+        uni_common::Carried::Text(message) => DataFusionError::Execution(message),
+    }
 }
 
 pub(crate) fn eval_tointeger(arg: &Value) -> Result<Value> {

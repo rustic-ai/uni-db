@@ -10099,6 +10099,14 @@ ceiling, so no successful query can witness one. Each sets a ceiling below what
 the operator holds, requires a refusal naming it, and pairs that with a higher
 ceiling asserting the answer is unchanged.
 
+**The nested encoding.** Releases before 7.0.0 wrote each child of a list or map as an array of
+integers, which doubled its size at every level. A child that itself nests
+three levels or more is now a msgpack `bin`; a shallower one keeps the array,
+so a value of up to three levels has the bytes it always had. `decode` reads both. Statements compare encoded bytes, so the
+vertex scans rewrite an old encoding as they read it
+(`columnar_scan::with_current_encodings`); stored rows are not rewritten.
+Content UIDs hash the value, not its encoding.
+
 ### Per-statement overrides, and what `PROFILE` measures
 
 Every Cypher terminal carries a crate-private `QueryOverrides { timeout,

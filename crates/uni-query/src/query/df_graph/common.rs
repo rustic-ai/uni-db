@@ -1620,9 +1620,10 @@ pub fn cv_array_to_large_list(
                 nulls.push(true);
             }
             Err(e) => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "a list value failed to decode: {e}"
-                )));
+                return Err(crate::typed_error::df_error_with(
+                    format!("a list value failed to decode: {e}"),
+                    e,
+                ));
             }
         }
     }

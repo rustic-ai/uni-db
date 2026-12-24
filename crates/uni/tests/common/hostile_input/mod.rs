@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! Inputs a caller controls that used to run code, hang or abort the process.
+
+mod earlier_encodings;
+mod nested_values;

@@ -2430,6 +2430,8 @@ pub(crate) fn run_before_query_hooks_raw(
     query_type: QueryType,
     params: &HashMap<String, Value>,
 ) -> Result<()> {
+    // A hook walks the parameters, so their depth is checked before it runs.
+    uni_common::params::check_param_depth(params)?;
     // The context owns a copy of the parameters; make it for a hook only.
     if !hooks.is_empty() {
         let legacy_ctx = HookContext {

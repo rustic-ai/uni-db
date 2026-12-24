@@ -49,6 +49,9 @@ mod fork;
 // (`gen` is a reserved keyword in edition 2024, hence `querygen`.)
 #[path = "common/emulator_smoke.rs"]
 mod emulator_smoke;
+// Inputs a caller controls that ran code, hung or aborted the process.
+#[path = "common/hostile_input/mod.rs"]
+mod hostile_input;
 #[path = "common/hybrid_localstack_e2e.rs"]
 mod hybrid_localstack_e2e;
 #[path = "common/index/mod.rs"]

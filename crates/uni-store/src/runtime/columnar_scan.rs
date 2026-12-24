@@ -2621,6 +2621,75 @@ pub fn build_labels_column_for_known_label(
     Ok(Arc::new(labels_builder.finish()))
 }
 
+/// Rewrites stored values whose encoding is an earlier release's.
+///
+/// Before 7.0.0 a value nested four levels or more was encoded differently, and
+/// statements compare, group and join on encoded bytes. Raw `Bytes` columns
+/// ([`property_field`]) hold no encoding and stay as they are.
+///
+/// # Errors
+///
+/// Fails if a rewritten column does not fit its field.
+pub fn with_current_encodings(batch: RecordBatch) -> anyhow::Result<RecordBatch> {
+    use arrow_array::{LargeBinaryArray, OffsetSizeTrait};
+    use uni_common::cypher_value_codec::{may_be_old_nesting, recanonicalize};
+
+    fn rewrite(column: &ArrayRef, field: &Field) -> Option<ArrayRef> {
+        if BlobEncoding::of_field(field) == BlobEncoding::Raw {
+            return None;
+        }
+        fn list<O: OffsetSizeTrait>(column: &ArrayRef) -> Option<ArrayRef> {
+            let list = column
+                .as_any()
+                .downcast_ref::<arrow_array::GenericListArray<O>>()?;
+            let (item, offsets, values, nulls) = list.clone().into_parts();
+            let values = rewrite(&values, &item)?;
+            Some(Arc::new(arrow_array::GenericListArray::new(
+                item, offsets, values, nulls,
+            )))
+        }
+        match column.data_type() {
+            DataType::List(_) => list::<i32>(column),
+            DataType::LargeList(_) => list::<i64>(column),
+            DataType::LargeBinary => {
+                let blobs = column.as_any().downcast_ref::<LargeBinaryArray>()?;
+                if !may_be_old_nesting(blobs.value_data()) {
+                    return None;
+                }
+                let rewritten: LargeBinaryArray = blobs
+                    .iter()
+                    .map(|blob| {
+                        // One that does not decode is its reader's to report.
+                        blob.map(|b| match recanonicalize(b) {
+                            Ok(Some(current)) => std::borrow::Cow::Owned(current),
+                            Ok(None) | Err(_) => std::borrow::Cow::Borrowed(b),
+                        })
+                    })
+                    .collect();
+                Some(Arc::new(rewritten))
+            }
+            _ => None,
+        }
+    }
+
+    let schema = batch.schema();
+    let rewritten: Vec<Option<ArrayRef>> = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| rewrite(column, field))
+        .collect();
+    if rewritten.iter().all(Option::is_none) {
+        return Ok(batch);
+    }
+    let columns = rewritten
+        .into_iter()
+        .zip(batch.columns())
+        .map(|(new, old)| new.unwrap_or_else(|| Arc::clone(old)))
+        .collect();
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
 /// Map a Lance-schema batch to the DataFusion output schema.
 ///
 /// The output schema has `{variable}.{property}` column names, while Lance
@@ -2751,7 +2820,7 @@ pub fn map_to_output_schema(
         }
     }
 
-    RecordBatch::try_new(output_schema.clone(), columns).map_err(anyhow::Error::from)
+    with_current_encodings(RecordBatch::try_new(output_schema.clone(), columns)?)
 }
 
 /// Arrow type of the `_labels` column.

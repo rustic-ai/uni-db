@@ -528,7 +528,116 @@ pub enum Value {
 // Accessor methods (mirrors serde_json::Value API for migration ease)
 // ---------------------------------------------------------------------------
 
+/// Bytes [`Value::approximate_bytes`] charges for an entry of a map on top of
+/// its key and value: the slot, its hash and the key's own header.
+pub const MAP_ENTRY_OVERHEAD: usize = 64;
+
+/// How many containers a value may hold in each other: lists, maps and entities.
+///
+/// The encoding, comparison, hashing and drop of a value recurse this far on
+/// the native stack. The same bound a statement's text has for nested brackets.
+pub const MAX_VALUE_DEPTH: usize = 200;
+
+/// The refusal of a value nested past [`MAX_VALUE_DEPTH`].
+#[must_use]
+pub fn value_too_deep() -> UniError {
+    UniError::InvalidArgument {
+        arg: "value".to_string(),
+        message: format!(
+            "ValueTooDeep - lists, maps and entities nest more than {MAX_VALUE_DEPTH} levels deep"
+        ),
+    }
+}
+
 impl Value {
+    /// Bytes this value holds, itself and what it owns.
+    ///
+    /// Containers recurse, so a list of long strings is charged for the
+    /// strings. Approximate by construction: it does not chase `Arc` sharing or
+    /// allocator slack.
+    #[must_use]
+    pub fn approximate_bytes(&self) -> usize {
+        fn entries(map: &HashMap<String, Value>) -> usize {
+            map.iter()
+                .map(|(k, v)| k.capacity() + MAP_ENTRY_OVERHEAD + v.approximate_bytes())
+                .sum()
+        }
+        size_of_val(self)
+            + match self {
+                Value::String(s) => s.capacity(),
+                Value::Bytes(b) | Value::BinaryVector(b) => b.capacity(),
+                Value::Vector(f) => f.capacity() * size_of::<f32>(),
+                Value::SparseVector { indices, values } => {
+                    indices.capacity() * size_of::<u32>() + values.capacity() * size_of::<f32>()
+                }
+                Value::List(items) => items.iter().map(Value::approximate_bytes).sum(),
+                Value::Map(map) => entries(map),
+                Value::Node(node) => {
+                    node.labels.iter().map(String::capacity).sum::<usize>()
+                        + entries(&node.properties)
+                }
+                Value::Edge(edge) => edge.edge_type.capacity() + entries(&edge.properties),
+                Value::Path(path) => {
+                    let nodes = path.nodes.iter().map(|n| {
+                        size_of_val(n)
+                            + n.labels.iter().map(String::capacity).sum::<usize>()
+                            + entries(&n.properties)
+                    });
+                    let edges = path
+                        .edges
+                        .iter()
+                        .map(|e| size_of_val(e) + e.edge_type.capacity() + entries(&e.properties));
+                    nodes.sum::<usize>() + edges.sum::<usize>()
+                }
+                _ => 0,
+            }
+    }
+
+    /// Refuses a value that nests past [`MAX_VALUE_DEPTH`].
+    ///
+    /// Everything that takes values from outside calls it (parameters, bulk
+    /// rows, plugin results), and everything that puts a value inside another.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] saying `ValueTooDeep`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::Value;
+    ///
+    /// assert!(Value::List(vec![Value::Int(1)]).check_depth().is_ok());
+    /// let deep = (0..1000).fold(Value::Null, |v, _| Value::List(vec![v]));
+    /// assert!(deep.check_depth().is_err());
+    /// ```
+    pub fn check_depth(&self) -> Result<(), UniError> {
+        if self.fits_depth(MAX_VALUE_DEPTH) {
+            Ok(())
+        } else {
+            Err(value_too_deep())
+        }
+    }
+
+    /// Whether the value holds at most `levels` containers in each other.
+    pub(crate) fn fits_depth(&self, levels: usize) -> bool {
+        fn all(properties: &HashMap<String, Value>, levels: usize) -> bool {
+            levels > 0 && properties.values().all(|v| v.fits_depth(levels - 1))
+        }
+        match self {
+            Self::List(items) => levels > 0 && items.iter().all(|v| v.fits_depth(levels - 1)),
+            Self::Map(map) => all(map, levels),
+            Self::Node(node) => all(&node.properties, levels),
+            Self::Edge(edge) => all(&edge.properties, levels),
+            Self::Path(path) => {
+                levels > 0
+                    && path.nodes.iter().all(|n| all(&n.properties, levels - 1))
+                    && path.edges.iter().all(|e| all(&e.properties, levels - 1))
+            }
+            _ => true,
+        }
+    }
+
     /// The stable discriminator name for this value, as `Value.type_name`
     /// exposes it to Python and as anything else naming a value's kind across a
     /// boundary should use.

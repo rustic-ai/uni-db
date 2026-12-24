@@ -44,11 +44,29 @@
 //!
 //! Nested values (List elements, Map values, Node/Edge properties) are
 //! recursively encoded as `[tag][payload]` blobs.
+//!
+//! # How a nested blob is written
+//!
+//! A child that holds at most two further levels is a msgpack *array* of its
+//! bytes, one integer a byte. A deeper child is a msgpack *binary*. Before
+//! 7.0.0 every child was an array, and because an integer of 128 or more takes
+//! two bytes, each level could double the one below it: a list nested 40 deep
+//! took 2^40 bytes and never finished.
+//!
+//! Keeping the array for shallow children keeps the encoding of every value of
+//! three levels or fewer what it was, byte for byte, at a bounded cost. A
+//! deeper value written by an earlier release still decodes, but its bytes are
+//! not the ones [`encode`] gives: [`recanonicalize`] rewrites them, and a key
+//! built from bytes must go through it.
+//!
+//! No value nests more than [`MAX_VALUE_DEPTH`] levels:
+//! see [`Value::check_depth`].
 
 use crate::api::error::UniError;
 use crate::core::id::{Eid, Vid};
-use crate::value::{Edge, Node, Path, Value};
+use crate::value::{Edge, MAX_VALUE_DEPTH, Node, Path, Value, value_too_deep};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 // Tag constants
@@ -427,15 +445,21 @@ pub fn resolve_handle(bytes: &[u8]) -> Result<Option<std::sync::Arc<handle::Inte
 ///
 /// # Errors
 ///
-/// When a handle of this process is found, at any depth of lists and maps.
+/// When a handle of this process is found, at any depth of lists and maps, and
+/// for a value nested past [`MAX_VALUE_DEPTH`].
 pub fn refuse_handle(value: &Value) -> Result<(), UniError> {
+    value.check_depth()?;
+    refuse_handle_inside(value)
+}
+
+fn refuse_handle_inside(value: &Value) -> Result<(), UniError> {
     match value {
         Value::Bytes(bytes) if is_handle(bytes) => Err(UniError::Storage {
             message: "a query-internal reference reached a write in place of its value".to_string(),
             source: None,
         }),
-        Value::List(items) => items.iter().try_for_each(refuse_handle),
-        Value::Map(map) => map.values().try_for_each(refuse_handle),
+        Value::List(items) => items.iter().try_for_each(refuse_handle_inside),
+        Value::Map(map) => map.values().try_for_each(refuse_handle_inside),
         _ => Ok(()),
     }
 }
@@ -467,10 +491,12 @@ pub fn materialize(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, UniError>
 ///
 /// # Errors
 ///
-/// For a blob of the shape of a handle that does not resolve.
+/// For a blob of the shape of a handle that does not resolve, and as
+/// [`decode`] for a value nested past [`MAX_VALUE_DEPTH`].
 pub fn decode_or_opaque(bytes: &[u8]) -> Result<Value, UniError> {
     match decode(bytes) {
         Ok(value) => Ok(value),
+        Err(e) if is_too_deep(&e) => Err(e),
         Err(e)
             if bytes.first() == Some(&TAG_HANDLE)
                 && matches!(bytes.len(), HANDLE_LEN | LEGACY_HANDLE_LEN) =>
@@ -481,8 +507,28 @@ pub fn decode_or_opaque(bytes: &[u8]) -> Result<Value, UniError> {
     }
 }
 
+/// Whether [`decode`] failed on a value that nests too deep, not on bytes that
+/// are no encoding.
+///
+/// What tries another reading of undecodable bytes must not try it for these.
+#[must_use]
+pub fn is_too_deep(error: &UniError) -> bool {
+    matches!(error, UniError::InvalidArgument { .. })
+}
+
 /// Decode tagged MessagePack bytes to a Value.
+///
+/// # Errors
+///
+/// [`UniError::Storage`] for bytes that are no encoding, and
+/// [`UniError::InvalidArgument`] for a value nested past [`MAX_VALUE_DEPTH`].
 pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
+    decode_within(bytes, MAX_VALUE_DEPTH)
+}
+
+/// Decodes the value of `bytes`, which may hold `levels` containers in each
+/// other.
+fn decode_within(bytes: &[u8], levels: usize) -> Result<Value, UniError> {
     if bytes.is_empty() {
         return Err(UniError::Storage {
             message: "empty CypherValue bytes".to_string(),
@@ -491,6 +537,14 @@ pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
     }
     let tag = bytes[0];
     let payload = &bytes[1..];
+    let inside = || levels.checked_sub(1).ok_or_else(value_too_deep);
+    let decode_props = |props: Vec<(String, Blob<'_>)>| {
+        let levels = inside()?;
+        props
+            .into_iter()
+            .map(|(k, blob)| Ok((k, decode_within(&blob.0, levels)?)))
+            .collect::<Result<HashMap<_, _>, UniError>>()
+    };
 
     match tag {
         TAG_NULL => Ok(Value::Null),
@@ -498,7 +552,14 @@ pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
         // dangling id: a handle that outlived its scope is a scoping bug, and
         // returning Null here would turn it into a wrong answer.
         TAG_HANDLE => match resolve_handle(bytes)? {
-            Some(entry) => entry.value(),
+            Some(entry) => {
+                let value = entry.value()?;
+                if value.fits_depth(levels) {
+                    Ok(value)
+                } else {
+                    Err(value_too_deep())
+                }
+            }
             None => unreachable!("the tag was just matched"),
         },
         TAG_BOOL => Ok(Value::Bool(decode_msgpack(payload, "bool")?)),
@@ -507,50 +568,46 @@ pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
         TAG_STRING => Ok(Value::String(decode_msgpack(payload, "string")?)),
         TAG_BYTES => Ok(Value::Bytes(decode_msgpack(payload, "bytes")?)),
         TAG_LIST => {
-            let blobs: Vec<Vec<u8>> = decode_msgpack(payload, "list")?;
-            let items: Result<Vec<Value>, UniError> = blobs.iter().map(|b| decode(b)).collect();
+            let levels = inside()?;
+            let blobs: Vec<Blob<'_>> = decode_msgpack(payload, "list")?;
+            let items: Result<Vec<Value>, UniError> =
+                blobs.iter().map(|b| decode_within(&b.0, levels)).collect();
             Ok(Value::List(items?))
         }
         TAG_MAP => {
-            let blob_map: HashMap<String, Vec<u8>> = decode_msgpack(payload, "map")?;
-            let mut map = HashMap::new();
+            let levels = inside()?;
+            let blob_map: HashMap<String, Blob<'_>> = decode_msgpack(payload, "map")?;
+            let mut map = HashMap::with_capacity(blob_map.len());
             for (k, v_blob) in blob_map {
-                map.insert(k, decode(&v_blob)?);
+                map.insert(k, decode_within(&v_blob.0, levels)?);
             }
             Ok(Value::Map(map))
         }
         TAG_NODE => {
-            let np: NodePayload = decode_msgpack(payload, "node")?;
-            let mut props = HashMap::new();
-            for (k, v_blob) in np.properties {
-                props.insert(k, decode(&v_blob)?);
-            }
+            let np: NodePayload<'_> = decode_msgpack(payload, "node")?;
             Ok(Value::Node(Node {
                 vid: np.vid,
                 labels: np.labels,
-                properties: props,
+                properties: decode_props(np.properties)?,
             }))
         }
         TAG_EDGE => {
-            let ep: EdgePayload = decode_msgpack(payload, "edge")?;
-            let mut props = HashMap::new();
-            for (k, v_blob) in ep.properties {
-                props.insert(k, decode(&v_blob)?);
-            }
+            let ep: EdgePayload<'_> = decode_msgpack(payload, "edge")?;
             Ok(Value::Edge(Edge {
                 eid: ep.eid,
                 edge_type: ep.edge_type,
                 src: ep.src,
                 dst: ep.dst,
-                properties: props,
+                properties: decode_props(ep.properties)?,
             }))
         }
         TAG_PATH => {
-            let pp: PathPayload = decode_msgpack(payload, "path")?;
+            let levels = inside()?;
+            let pp: PathPayload<'_> = decode_msgpack(payload, "path")?;
             let nodes: Result<Vec<Node>, UniError> = pp
                 .nodes
                 .iter()
-                .map(|b| match decode(b)? {
+                .map(|b| match decode_within(&b.0, levels)? {
                     Value::Node(n) => Ok(n),
                     _ => Err(UniError::Storage {
                         message: "path node blob is not a Node".to_string(),
@@ -561,7 +618,7 @@ pub fn decode(bytes: &[u8]) -> Result<Value, UniError> {
             let edges: Result<Vec<Edge>, UniError> = pp
                 .edges
                 .iter()
-                .map(|b| match decode(b)? {
+                .map(|b| match decode_within(&b.0, levels)? {
                     Value::Edge(e) => Ok(e),
                     _ => Err(UniError::Storage {
                         message: "path edge blob is not an Edge".to_string(),
@@ -792,17 +849,180 @@ pub fn extract_map_entry_raw(blob: &[u8], key: &str) -> Result<Option<Vec<u8>>, 
         return Ok(None);
     }
     let payload = &blob[1..];
-    let blob_map: HashMap<String, Vec<u8>> =
+    let mut blob_map: HashMap<String, Blob<'_>> =
         rmp_serde::from_slice(payload).map_err(|e| UniError::Storage {
             message: format!("overflow map payload failed to deserialize: {e}"),
             source: None,
         })?;
-    Ok(blob_map.get(key).cloned())
+    Ok(blob_map.remove(key).map(|blob| blob.0.into_owned()))
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Levels a child may hold and still be written as an array of integers.
+///
+/// Each level at most doubles its bytes, so this bounds the encoding at a small
+/// multiple of the value. Changing it changes the bytes of stored values.
+const ARRAY_CHILD_LEVELS: usize = 2;
+
+/// Whether `value` holds more than `levels` containers in each other.
+///
+/// Looks no deeper than that, so it costs what those levels hold.
+fn nests_past(value: &Value, levels: usize) -> bool {
+    let any = |mut children: std::collections::hash_map::Values<'_, String, Value>| match levels {
+        0 => true,
+        _ => children.any(|v| nests_past(v, levels - 1)),
+    };
+    match value {
+        Value::List(items) => levels == 0 || items.iter().any(|v| nests_past(v, levels - 1)),
+        Value::Map(map) => any(map.values()),
+        Value::Node(node) => any(node.properties.values()),
+        Value::Edge(edge) => any(edge.properties.values()),
+        Value::Path(path) => {
+            levels < 2
+                || path
+                    .nodes
+                    .iter()
+                    .map(|n| &n.properties)
+                    .chain(path.edges.iter().map(|e| &e.properties))
+                    .any(|p| p.values().any(|v| nests_past(v, levels - 2)))
+        }
+        _ => false,
+    }
+}
+
+/// Appends `value` as the element of a container: see the module
+/// documentation for the two forms.
+fn encode_child(value: &Value, buf: &mut Vec<u8>) {
+    if nests_past(value, ARRAY_CHILD_LEVELS) {
+        // Written in place behind a header of fixed width, so a level costs its
+        // own bytes and not a copy of all it holds.
+        const BIN_32: u8 = 0xc6;
+        buf.push(BIN_32);
+        let header = buf.len();
+        buf.extend_from_slice(&[0; 4]);
+        encode_to_buf(value, buf);
+        let len = u32::try_from(buf.len() - header - 4).expect("a nested value is under 4 GiB");
+        buf[header..header + 4].copy_from_slice(&len.to_be_bytes());
+    } else {
+        let blob = encode(value);
+        write_len(buf, blob.len(), "nested value");
+        for byte in blob {
+            rmp::encode::write_uint8(buf, byte).expect("writing to memory cannot fail");
+        }
+    }
+}
+
+fn encode_properties(properties: &HashMap<String, Value>, buf: &mut Vec<u8>) {
+    write_len(buf, properties.len(), "properties");
+    for (k, v) in properties.iter().collect::<BTreeMap<_, _>>() {
+        write_len(buf, 2, "property");
+        write_field(buf, k);
+        encode_child(v, buf);
+    }
+}
+
+fn write_len(buf: &mut Vec<u8>, len: usize, what: &str) {
+    let len = u32::try_from(len).unwrap_or_else(|_| panic!("{what} has 2^32 elements or more"));
+    rmp::encode::write_array_len(buf, len).expect("writing to memory cannot fail");
+}
+
+fn write_field<T: Serialize>(buf: &mut Vec<u8>, field: &T) {
+    rmp_serde::encode::write(buf, field).expect("writing to memory cannot fail");
+}
+
+/// A nested blob in either form: binary bytes, or an array of integers.
+struct Blob<'a>(Cow<'a, [u8]>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Blob<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bytes;
+
+        impl<'de> serde::de::Visitor<'de> for Bytes {
+            type Value = Cow<'de, [u8]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a nested value: binary, or an array of bytes")
+            }
+
+            fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+                Ok(Cow::Borrowed(v))
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v.to_vec()))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                // The length is the input's claim: grow to it, do not trust it.
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(Cow::Owned(bytes))
+            }
+        }
+
+        deserializer.deserialize_any(Bytes).map(Blob)
+    }
+}
+
+/// `bytes` as [`encode`] writes the value they hold, or `None` if they are.
+///
+/// Only a value nested four levels or more and written before 7.0.0 differs.
+/// The vertex scans apply it to what they read, so the statement above them has
+/// one encoding per value.
+///
+/// # Errors
+///
+/// As [`decode`], for bytes that look like such a value.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::Value;
+/// use uni_common::cypher_value_codec::{encode, recanonicalize};
+///
+/// let bytes = encode(&Value::List(vec![Value::Int(300)]));
+/// assert!(recanonicalize(&bytes)?.is_none());
+/// # Ok::<(), uni_common::UniError>(())
+/// ```
+pub fn recanonicalize(bytes: &[u8]) -> Result<Option<Vec<u8>>, UniError> {
+    if !matches!(
+        bytes.first(),
+        Some(&(TAG_LIST | TAG_MAP | TAG_NODE | TAG_EDGE | TAG_PATH))
+    ) || !may_be_old_nesting(bytes)
+    {
+        return Ok(None);
+    }
+    let canonical = encode(&decode(bytes)?);
+    Ok((canonical != bytes).then_some(canonical))
+}
+
+/// Whether `bytes` may hold a child of three levels in the array form.
+///
+/// Whatever the values are, the header of the third container down is a byte of
+/// 128 or more, and each level writes such a byte as two, `cc` first: three
+/// levels turn it into seven `cc` and the byte.
+///
+/// Takes several values end to end too: a buffer without one holds no value
+/// that [`recanonicalize`] changes.
+#[must_use]
+pub fn may_be_old_nesting(bytes: &[u8]) -> bool {
+    // A run of seven covers one byte in seven, so the others need no look.
+    (6..bytes.len())
+        .step_by(7)
+        .filter(|&i| bytes[i] == 0xcc)
+        .any(|i| {
+            let around = &bytes[i - 6..bytes.len().min(i + 7)];
+            around.windows(7).any(|w| w == [0xcc; 7])
+        })
+}
 
 fn encode_to_buf(value: &Value, buf: &mut Vec<u8>) {
     match value {
@@ -813,58 +1033,50 @@ fn encode_to_buf(value: &Value, buf: &mut Vec<u8>) {
         Value::String(s) => encode_msgpack(buf, TAG_STRING, s, "string"),
         Value::Bytes(b) => encode_msgpack(buf, TAG_BYTES, b, "bytes"),
         Value::List(items) => {
-            let blobs: Vec<Vec<u8>> = items.iter().map(encode).collect();
-            encode_msgpack(buf, TAG_LIST, &blobs, "list");
+            buf.push(TAG_LIST);
+            write_len(buf, items.len(), "list");
+            for item in items {
+                encode_child(item, buf);
+            }
         }
         Value::Map(map) => {
-            let blob_map: BTreeMap<String, Vec<u8>> =
-                map.iter().map(|(k, v)| (k.clone(), encode(v))).collect();
-            encode_msgpack(buf, TAG_MAP, &blob_map, "map");
+            buf.push(TAG_MAP);
+            let len = u32::try_from(map.len()).expect("a map has under 2^32 entries");
+            rmp::encode::write_map_len(buf, len).expect("writing to memory cannot fail");
+            for (k, v) in map.iter().collect::<BTreeMap<_, _>>() {
+                rmp::encode::write_str(buf, k).expect("writing to memory cannot fail");
+                encode_child(v, buf);
+            }
         }
+        // An entity is what serde makes of its payload struct: an array of the
+        // fields in order, the properties sorted by name.
         Value::Node(node) => {
-            let mut props_blobs: Vec<(String, Vec<u8>)> = node
-                .properties
-                .iter()
-                .map(|(k, v)| (k.clone(), encode(v)))
-                .collect();
-            props_blobs.sort_by(|a, b| a.0.cmp(&b.0));
-            let payload = NodePayload {
-                vid: node.vid,
-                labels: node.labels.clone(),
-                properties: props_blobs,
-            };
-            encode_msgpack(buf, TAG_NODE, &payload, "node");
+            buf.push(TAG_NODE);
+            write_len(buf, 3, "node");
+            write_field(buf, &node.vid);
+            write_field(buf, &node.labels);
+            encode_properties(&node.properties, buf);
         }
         Value::Edge(edge) => {
-            let mut props_blobs: Vec<(String, Vec<u8>)> = edge
-                .properties
-                .iter()
-                .map(|(k, v)| (k.clone(), encode(v)))
-                .collect();
-            props_blobs.sort_by(|a, b| a.0.cmp(&b.0));
-            let payload = EdgePayload {
-                eid: edge.eid,
-                edge_type: edge.edge_type.clone(),
-                src: edge.src,
-                dst: edge.dst,
-                properties: props_blobs,
-            };
-            encode_msgpack(buf, TAG_EDGE, &payload, "edge");
+            buf.push(TAG_EDGE);
+            write_len(buf, 5, "edge");
+            write_field(buf, &edge.eid);
+            write_field(buf, &edge.edge_type);
+            write_field(buf, &edge.src);
+            write_field(buf, &edge.dst);
+            encode_properties(&edge.properties, buf);
         }
         Value::Path(path) => {
-            let payload = PathPayload {
-                nodes: path
-                    .nodes
-                    .iter()
-                    .map(|n| encode(&Value::Node(n.clone())))
-                    .collect(),
-                edges: path
-                    .edges
-                    .iter()
-                    .map(|e| encode(&Value::Edge(e.clone())))
-                    .collect(),
-            };
-            encode_msgpack(buf, TAG_PATH, &payload, "path");
+            buf.push(TAG_PATH);
+            write_len(buf, 2, "path");
+            write_len(buf, path.nodes.len(), "path");
+            for node in &path.nodes {
+                encode_child(&Value::Node(node.clone()), buf);
+            }
+            write_len(buf, path.edges.len(), "path");
+            for edge in &path.edges {
+                encode_child(&Value::Edge(edge.clone()), buf);
+            }
         }
         Value::Vector(v) => encode_msgpack(buf, TAG_VECTOR, v, "vector"),
         Value::BinaryVector(b) => encode_msgpack(buf, TAG_BINARY_VECTOR, b, "binary vector"),
@@ -937,26 +1149,30 @@ fn encode_to_buf(value: &Value, buf: &mut Vec<u8>) {
 // Serde-compatible payload structs for complex types
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
-struct NodePayload {
+#[derive(Deserialize)]
+struct NodePayload<'a> {
     vid: Vid,
     labels: Vec<String>,
-    properties: Vec<(String, Vec<u8>)>,
+    #[serde(borrow)]
+    properties: Vec<(String, Blob<'a>)>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct EdgePayload {
+#[derive(Deserialize)]
+struct EdgePayload<'a> {
     eid: Eid,
     edge_type: String,
     src: Vid,
     dst: Vid,
-    properties: Vec<(String, Vec<u8>)>,
+    #[serde(borrow)]
+    properties: Vec<(String, Blob<'a>)>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PathPayload {
-    nodes: Vec<Vec<u8>>,
-    edges: Vec<Vec<u8>>,
+#[derive(Deserialize)]
+struct PathPayload<'a> {
+    #[serde(borrow)]
+    nodes: Vec<Blob<'a>>,
+    #[serde(borrow)]
+    edges: Vec<Blob<'a>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -986,6 +1202,168 @@ struct DurationPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The encoding of releases before 7.0.0: every child an array of integers.
+    fn encode_before_7(value: &Value) -> Vec<u8> {
+        let props = |p: &HashMap<String, Value>| -> Vec<(String, Vec<u8>)> {
+            p.iter()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(k, v)| (k.clone(), encode_before_7(v)))
+                .collect()
+        };
+        let mut buf = Vec::new();
+        match value {
+            Value::List(items) => {
+                let blobs: Vec<Vec<u8>> = items.iter().map(encode_before_7).collect();
+                encode_msgpack(&mut buf, TAG_LIST, &blobs, "list");
+            }
+            Value::Map(map) => {
+                let blobs: BTreeMap<String, Vec<u8>> = props(map).into_iter().collect();
+                encode_msgpack(&mut buf, TAG_MAP, &blobs, "map");
+            }
+            Value::Node(n) => {
+                let payload = (n.vid, &n.labels, props(&n.properties));
+                encode_msgpack(&mut buf, TAG_NODE, &payload, "node");
+            }
+            Value::Edge(e) => {
+                let payload = (e.eid, &e.edge_type, e.src, e.dst, props(&e.properties));
+                encode_msgpack(&mut buf, TAG_EDGE, &payload, "edge");
+            }
+            Value::Path(p) => {
+                let nodes: Vec<Vec<u8>> = p
+                    .nodes
+                    .iter()
+                    .map(|n| encode_before_7(&Value::Node(n.clone())))
+                    .collect();
+                let edges: Vec<Vec<u8>> = p
+                    .edges
+                    .iter()
+                    .map(|e| encode_before_7(&Value::Edge(e.clone())))
+                    .collect();
+                encode_msgpack(&mut buf, TAG_PATH, &(nodes, edges), "path");
+            }
+            scalar => return encode(scalar),
+        }
+        buf
+    }
+
+    fn wrap(value: Value, depth: usize) -> Value {
+        (0..depth).fold(value, |v, i| {
+            if i % 2 == 0 {
+                Value::List(vec![Value::Int(300), v])
+            } else {
+                Value::Map(HashMap::from([
+                    ("ключ".to_string(), v),
+                    ("a".to_string(), Value::Float(-0.5)),
+                ]))
+            }
+        })
+    }
+
+    fn samples() -> Vec<Value> {
+        let properties = HashMap::from([
+            ("z".to_string(), wrap(Value::Bool(true), 1)),
+            ("é".to_string(), Value::String("ünï".to_string())),
+            ("bytes".to_string(), Value::Bytes(vec![0, 127, 128, 255])),
+        ]);
+        let node = |vid: u64| Node {
+            vid: Vid::from(vid),
+            labels: vec!["Å".to_string(), "B".to_string()],
+            properties: properties.clone(),
+        };
+        let edge = Edge {
+            eid: Eid::from(u64::MAX),
+            edge_type: "KNOWS".to_string(),
+            src: Vid::from(1),
+            dst: Vid::from(200),
+            properties: properties.clone(),
+        };
+        vec![
+            Value::List(vec![]),
+            Value::Map(HashMap::new()),
+            Value::List((0..300).map(Value::Int).collect()),
+            Value::Vector(vec![1.0, -2.5]),
+            Value::Node(node(1)),
+            Value::Edge(edge.clone()),
+            Value::Path(Path {
+                nodes: vec![node(1), node(200)],
+                edges: vec![edge],
+            }),
+        ]
+    }
+
+    /// Stored keys and pushed-down literals compare these bytes with ones an
+    /// earlier release wrote.
+    #[test]
+    fn a_value_of_three_levels_is_encoded_as_before_7() {
+        for sample in samples() {
+            for depth in 0..3 {
+                let v = wrap(sample.clone(), depth);
+                if nests_past(&v, ARRAY_CHILD_LEVELS + 1) {
+                    continue;
+                }
+                assert_eq!(encode(&v), encode_before_7(&v), "{v:?}");
+                assert_eq!(recanonicalize(&encode(&v)).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_encoding_decodes_and_recanonicalizes() {
+        for sample in samples() {
+            for depth in 0..8 {
+                let v = wrap(sample.clone(), depth);
+                let (old, new) = (encode_before_7(&v), encode(&v));
+                assert_eq!(decode(&old).unwrap(), v);
+                assert_eq!(decode(&new).unwrap(), v);
+                assert_eq!(recanonicalize(&new).unwrap(), None, "{v:?}");
+                assert_eq!(
+                    recanonicalize(&old).unwrap().unwrap_or(old),
+                    new,
+                    "depth {depth}: {v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_value_encodes_in_linear_size() {
+        let size = |depth| encode(&wrap(Value::Null, depth)).len();
+        assert!(size(200) < 200 * 64, "{}", size(200));
+        assert!(size(200) - size(100) <= size(100) + 64);
+    }
+
+    #[test]
+    fn a_value_past_the_depth_limit_is_refused() {
+        let at = |depth| wrap(Value::Null, depth);
+        assert_eq!(
+            decode(&encode(&at(MAX_VALUE_DEPTH))).unwrap(),
+            at(MAX_VALUE_DEPTH)
+        );
+        for e in [
+            decode(&encode(&at(MAX_VALUE_DEPTH + 1))).unwrap_err(),
+            at(MAX_VALUE_DEPTH + 1).check_depth().unwrap_err(),
+            refuse_handle(&at(MAX_VALUE_DEPTH + 1)).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("ValueTooDeep"), "{e}");
+        }
+        at(MAX_VALUE_DEPTH).check_depth().unwrap();
+    }
+
+    /// A length in the input is a claim, not a size to allocate.
+    #[test]
+    fn a_false_length_is_an_error() {
+        for tail in [
+            &[0xdd, 0xff, 0xff, 0xff, 0xff][..],
+            &[0xc6, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let mut bytes = vec![TAG_LIST, 0x91];
+            bytes.extend_from_slice(tail);
+            assert!(decode(&bytes).is_err());
+            assert!(decode(&[&[TAG_LIST], tail].concat()).is_err());
+        }
+    }
 
     #[test]
     fn test_round_trip_null() {
