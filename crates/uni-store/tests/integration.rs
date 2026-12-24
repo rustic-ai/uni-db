@@ -52,6 +52,9 @@ mod property_scan_failure_resilience;
 mod refused_write_leaves_no_trace;
 #[path = "common/ssi_occ_test.rs"]
 mod ssi_occ_test;
+// Content UIDs and stored key columns, pinned by value.
+#[path = "common/stored_encodings.rs"]
+mod stored_encodings;
 #[cfg(feature = "lance-backend")]
 #[path = "common/storage/mod.rs"]
 mod storage;
