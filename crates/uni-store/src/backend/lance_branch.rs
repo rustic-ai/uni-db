@@ -291,6 +291,9 @@ pub async fn vector_search_on_branch(
 
     let on_branch = open_branch(uri, branch).await?;
     let key = Float32Array::from(query.to_vec());
+    let (k, opts) = opts
+        .bounded(k, async { Ok(on_branch.count_rows(None).await?) })
+        .await?;
     let mut scanner = on_branch.scan();
     // Disable scalar-index pushdown: the ANN prefilter would otherwise engage scalar-index
     // discovery, whose `_indices/<id>/page_lookup.lance` is unresolvable across a >1-level

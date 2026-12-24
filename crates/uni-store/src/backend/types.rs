@@ -723,6 +723,46 @@ pub struct VectorQueryOpts {
     pub ef: Option<usize>,
 }
 
+impl VectorQueryOpts {
+    /// Candidates a search may hold whatever the size of its table.
+    ///
+    /// Many vectors may belong to one row, so this is well above the row
+    /// count of a table that has few.
+    pub const MIN_CANDIDATES: usize = 1 << 20;
+
+    /// Bounds `k` and the knobs by the rows there are to find.
+    ///
+    /// An index search allocates its candidate heap from `k`, `ef` and
+    /// `refine_factor * k` before it looks at a vector, and multiplies them by
+    /// `nprobes`. A count above the table's rows finds nothing more. `rows` is asked for only when some
+    /// count is above [`Self::MIN_CANDIDATES`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `rows` fails with.
+    pub async fn bounded<F>(mut self, k: usize, rows: F) -> anyhow::Result<(usize, Self)>
+    where
+        F: Future<Output = anyhow::Result<usize>>,
+    {
+        let refined = k.saturating_mul(self.refine_factor.unwrap_or(1) as usize);
+        let most = refined
+            .max(self.ef.unwrap_or(0))
+            .max(self.nprobes.unwrap_or(0));
+        if most <= Self::MIN_CANDIDATES {
+            return Ok((k, self));
+        }
+        let limit = rows.await?.max(Self::MIN_CANDIDATES);
+        let k = k.min(limit);
+        self.ef = self.ef.map(|ef| ef.min(limit));
+        self.nprobes = self.nprobes.map(|n| n.min(limit));
+        self.refine_factor = self.refine_factor.map(|r| {
+            let most = limit.div_ceil(k.max(1));
+            r.min(u32::try_from(most).unwrap_or(u32::MAX))
+        });
+        Ok((k, self))
+    }
+}
+
 /// Column projection for backend queries.
 #[derive(Debug, Clone)]
 pub enum ColumnProjection {

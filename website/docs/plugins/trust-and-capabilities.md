@@ -340,7 +340,9 @@ Per-call resource limits enforced today:
 
 The Rhai engine enforces `FuelPerCall` / `MemoryBytes` from the granted quota
 capabilities; the WASM Component Model and Extism loaders take the equivalent
-fuel/memory limits from their manifest fields. The GraphCompute and wall-clock
+fuel/memory limits from their manifest fields. Without a `MemoryBytes` grant a
+Rhai string holds at most 64 MiB, an array 4,194,304 entries and a map
+1,048,576. The GraphCompute and wall-clock
 limits are read from the plugin's effective capabilities. `ConcurrentInstances`,
 `TotalMemoryBytes` and `MaxResultRows` are recognized but not yet enforced. There is intentionally **no global `PluginConfig`**
 struct — per-load grants and limits are the only knobs.

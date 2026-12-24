@@ -1673,6 +1673,9 @@ impl StorageBackend for LanceDbBackend {
     ) -> Result<Vec<RecordBatch>> {
         let dataset = self.open_read(table).await?;
         let key = arrow_array::Float32Array::from(query.to_vec());
+        let (k, opts) = opts
+            .bounded(k, async { Ok(dataset.count_rows(None).await?) })
+            .await?;
         let mut scanner = dataset.scan();
         scanner
             .nearest(column, &key, k)
@@ -1753,6 +1756,9 @@ impl StorageBackend for LanceDbBackend {
         }
         let key = builder.finish();
 
+        let (k, opts) = opts
+            .bounded(k, async { Ok(dataset.count_rows(None).await?) })
+            .await?;
         let mut scanner = dataset.scan();
         scanner
             .nearest(column, &key, k)
@@ -1910,9 +1916,21 @@ impl StorageBackend for LanceDbBackend {
         // because the shorthands demand values lancedb never asked us for
         // (e.g. `max_iterations`). Going through `..Default::default()` keeps
         // whatever lancedb's builders were defaulting to.
+        // Both size a heap or a list for each vector inserted, before there are
+        // that many to put in it.
+        const MIN_NEIGHBORS: usize = 1024;
+        let most = match params.kind {
+            VectorIndexKind::HnswFlat { .. }
+            | VectorIndexKind::HnswSq { .. }
+            | VectorIndexKind::HnswPq { .. } => {
+                let rows = self.open_read(table).await?.count_rows(None).await?;
+                rows.max(MIN_NEIGHBORS)
+            }
+            _ => MIN_NEIGHBORS,
+        };
         let hnsw = |m: u32, ef_construction: u32| HnswBuildParams {
-            m: m as usize,
-            ef_construction: ef_construction as usize,
+            m: (m as usize).min(most),
+            ef_construction: (ef_construction as usize).min(most),
             ..Default::default()
         };
 

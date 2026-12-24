@@ -39,6 +39,18 @@ pub const DEFAULT_MAX_CALL_LEVELS: usize = 64;
 /// only *raise* this floor, never lower or disable it.
 pub const DEFAULT_MAX_OPERATIONS: u64 = 10_000_000;
 
+/// Longest string, in bytes, of a script without a `MemoryBytes` grant.
+///
+/// A string that doubles outgrows memory in a few dozen operations, so
+/// [`DEFAULT_MAX_OPERATIONS`] does not bound it.
+pub const DEFAULT_MAX_STRING_SIZE: usize = 64 << 20;
+
+/// Most entries of an array of a script without a `MemoryBytes` grant.
+pub const DEFAULT_MAX_ARRAY_SIZE: usize = 4 << 20;
+
+/// Most entries of a map of a script without a `MemoryBytes` grant.
+pub const DEFAULT_MAX_MAP_SIZE: usize = 1 << 20;
+
 /// Build a Rhai engine pre-configured for a single plugin's effective
 /// capability set.
 ///
@@ -69,6 +81,12 @@ pub fn build_engine(effective_caps: &CapabilitySet, host_fns: &RhaiHostFnRegistr
     // `FuelPerCall` grant could be wedged forever by an unbounded loop. A
     // grant raises this floor in `apply_resource_limits`; it never lowers it.
     engine.set_max_operations(DEFAULT_MAX_OPERATIONS);
+
+    // The same for sizes, which Rhai leaves unlimited too. A `MemoryBytes`
+    // grant replaces these.
+    engine.set_max_string_size(DEFAULT_MAX_STRING_SIZE);
+    engine.set_max_array_size(DEFAULT_MAX_ARRAY_SIZE);
+    engine.set_max_map_size(DEFAULT_MAX_MAP_SIZE);
 
     // Apply resource limits from capabilities.
     apply_resource_limits(&mut engine, effective_caps);
@@ -246,6 +264,22 @@ mod tests {
             result.is_err(),
             "the default op-limit floor must trip an unbounded loop without any fuel grant"
         );
+    }
+
+    /// A string or array that doubles each step outgrows memory within a few
+    /// dozen operations, long before the operation limit.
+    #[test]
+    fn default_size_limits_apply_without_a_memory_grant() {
+        let engine = build_engine(&CapabilitySet::new(), &RhaiHostFnRegistry::new());
+        for (start, steps) in [("\"ab\"", 28), ("[1, 2]", 23)] {
+            let script = format!("let x = {start}; for i in 0..{steps} {{ x += x; }} x.len()");
+            let err = engine.eval::<i64>(&script).unwrap_err().to_string();
+            assert!(err.contains("too large"), "{start}: {err}");
+        }
+        let n: i64 = engine
+            .eval("let x = \"ab\"; for i in 0..20 { x += x; } x.len()")
+            .unwrap();
+        assert_eq!(n, 2 << 20);
     }
 
     #[test]

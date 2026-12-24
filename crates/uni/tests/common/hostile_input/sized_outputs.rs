@@ -238,3 +238,61 @@ async fn a_vector_property_has_a_bounded_width() -> Result<()> {
     }
     Ok(())
 }
+
+/// An index search and an index build allocate from these numbers before they
+/// look at a vector. None can find or link more than there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vector_search_setting_costs_what_the_table_does() -> Result<()> {
+    if !is_child() {
+        in_child("a_vector_search_setting_costs_what_the_table_does");
+        return Ok(());
+    }
+    for index in [
+        "type: 'hnsw_sq', m: 16, ef_construction: 100",
+        "type: 'hnsw_sq', m: 4000000000, ef_construction: 4000000000",
+        "type: 'hnsw_flat', ef_construction: 4000000000",
+        "type: 'ivf_pq', partitions: 4000000000, sub_vectors: 2",
+    ] {
+        let db = Uni::in_memory().build().await?;
+        db.schema()
+            .label("V")
+            .property("e", DataType::Vector { dimensions: 4 })
+            .apply()
+            .await?;
+        let tx = db.session().tx().await?;
+        tx.execute("UNWIND range(1, 600) AS i CREATE (:V {e: [i * 1.0, 1.0, 2.0, 3.0]})")
+            .await?;
+        tx.commit().await?;
+        db.flush().await?;
+        let tx = db.session().tx().await?;
+        tx.execute(&format!(
+            "CREATE VECTOR INDEX vi FOR (n:V) ON (n.e) OPTIONS {{{index}}}"
+        ))
+        .await?;
+        tx.commit().await?;
+        for (args, found) in [
+            ("3", 3),
+            ("9000000000000000000", 600),
+            ("3, null, null, {ef_search: 4000000000000000}", 3),
+            ("3, null, null, {refine_factor: 4000000000}", 3),
+            ("3, null, null, {nprobes: 9000000000000000000}", 3),
+            ("4000000000, null, null, {refine_factor: 4000000000}", 600),
+        ] {
+            eprintln!("> {index} / {args}");
+            let rows = db
+                .session()
+                .query(&format!(
+                    "CALL uni.vector.query('V', 'e', [1.0, 1.0, 2.0, 3.0], {args}) \
+                     YIELD vid RETURN count(vid) AS n"
+                ))
+                .await?;
+            let n: i64 = rows.rows()[0].get("n")?;
+            // A graph search is approximate: at most all, at least the few asked for.
+            assert!(
+                n >= found.min(3) && n <= found,
+                "{index} / {args}: {n} of {found}"
+            );
+        }
+    }
+    Ok(())
+}
