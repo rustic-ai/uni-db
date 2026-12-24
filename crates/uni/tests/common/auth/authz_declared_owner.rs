@@ -45,7 +45,7 @@ impl AuthzPolicy for Rules {
 }
 
 /// Opens the database at `path`, under [`Rules`].
-async fn open(path: &Path) -> Result<Uni> {
+pub(super) async fn open(path: &Path) -> Result<Uni> {
     let db = Uni::open(path.to_str().expect("a UTF-8 path"))
         .build()
         .await?;
@@ -57,7 +57,7 @@ async fn open(path: &Path) -> Result<Uni> {
 }
 
 /// A database with one `Doc` and three `Secret`s.
-async fn store() -> Result<(Uni, tempfile::TempDir)> {
+pub(super) async fn store() -> Result<(Uni, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
     let db = open(dir.path()).await?;
     db.schema()
@@ -74,7 +74,7 @@ async fn store() -> Result<(Uni, tempfile::TempDir)> {
     Ok((db, dir))
 }
 
-fn as_user(db: &Uni, id: &str) -> Session {
+pub(super) fn as_user(db: &Uni, id: &str) -> Session {
     if id == "nobody" {
         return db.session();
     }
@@ -85,12 +85,12 @@ fn as_user(db: &Uni, id: &str) -> Session {
     }))
 }
 
-fn is_denied<T>(r: &uni_db::Result<T>) -> bool {
+pub(super) fn is_denied<T>(r: &uni_db::Result<T>) -> bool {
     matches!(r, Err(UniError::AuthorizationDenied { .. }))
 }
 
 /// A statement that declares `name` as each kind, answering or doing `v`.
-fn declarations(name: &str, v: i64) -> [(&'static str, String); 4] {
+pub(super) fn declarations(name: &str, v: i64) -> [(&'static str, String); 4] {
     [
         (
             "function",
@@ -119,7 +119,7 @@ fn declarations(name: &str, v: i64) -> [(&'static str, String); 4] {
 }
 
 /// What `name`, declared as `kind`, answers.
-async fn answer(s: &Session, kind: &str, name: &str) -> Result<String> {
+pub(super) async fn answer(s: &Session, kind: &str, name: &str) -> Result<String> {
     let statement = match kind {
         "function" => format!("RETURN {name}() AS o"),
         "aggregate" => format!("UNWIND [0] AS x RETURN {name}(x) AS o"),
