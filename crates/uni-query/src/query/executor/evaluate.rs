@@ -234,6 +234,29 @@ fn property_of<'v>(entity: &'v Value, name: &str) -> Option<&'v Value> {
     }
 }
 
+/// The field `name` that `entity` has as a node or a relationship, under the
+/// names a read answers to.
+fn system_field(entity: &Value, name: &str) -> Option<Value> {
+    let id = |id: u64| Value::Int(id as i64);
+    match entity {
+        Value::Node(node) => match name {
+            "_vid" | "_id" => Some(id(node.vid.as_u64())),
+            "_labels" => Some(Value::List(
+                node.labels.iter().cloned().map(Value::String).collect(),
+            )),
+            _ => None,
+        },
+        Value::Edge(edge) => match name {
+            "_eid" | "_id" => Some(id(edge.eid.as_u64())),
+            "_type" | "_type_name" => Some(Value::String(edge.edge_type.clone())),
+            "_src" | "_src_vid" => Some(id(edge.src.as_u64())),
+            "_dst" | "_dst_vid" => Some(id(edge.dst.as_u64())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Executor {
     /// The value of `expr` for `row`, for a caller that keeps it.
     pub(crate) async fn evaluate_expr(
@@ -328,17 +351,8 @@ impl Executor {
 
                     // Handle Value::Node - access properties directly or via prop manager
                     if let Value::Node(node) = &*base_val {
-                        // Handle system properties
-                        if prop_name == "_vid" || prop_name == "_id" {
-                            return Ok(Cow::Owned(Value::Int(node.vid.as_u64() as i64)));
-                        }
-                        if prop_name == "_labels" {
-                            return Ok(Cow::Owned(Value::List(
-                                node.labels
-                                    .iter()
-                                    .map(|l| Value::String(l.clone()))
-                                    .collect(),
-                            )));
+                        if let Some(field) = system_field(&base_val, prop_name) {
+                            return Ok(Cow::Owned(field));
                         }
                         // Check in-memory properties first
                         if let Some(val) = part(&base_val, |v| property_of(v, prop_name)) {
@@ -353,18 +367,8 @@ impl Executor {
 
                     // Handle Value::Edge - access properties directly or via prop manager
                     if let Value::Edge(edge) = &*base_val {
-                        // Handle system properties
-                        if prop_name == "_eid" || prop_name == "_id" {
-                            return Ok(Cow::Owned(Value::Int(edge.eid.as_u64() as i64)));
-                        }
-                        if prop_name == "_type" {
-                            return Ok(Cow::Owned(Value::String(edge.edge_type.clone())));
-                        }
-                        if prop_name == "_src" {
-                            return Ok(Cow::Owned(Value::Int(edge.src.as_u64() as i64)));
-                        }
-                        if prop_name == "_dst" {
-                            return Ok(Cow::Owned(Value::Int(edge.dst.as_u64() as i64)));
+                        if let Some(field) = system_field(&base_val, prop_name) {
+                            return Ok(Cow::Owned(field));
                         }
                         // Check in-memory properties first
                         if let Some(val) = part(&base_val, |v| property_of(v, prop_name)) {
@@ -506,6 +510,9 @@ impl Executor {
                     // Handle bracket access on Node: n['name'] returns property
                     if let Value::Node(node) = &*arr_val {
                         if let Some(key) = idx_val.as_str() {
+                            if let Some(field) = system_field(&arr_val, key) {
+                                return Ok(Cow::Owned(field));
+                            }
                             // Check in-memory properties first
                             if let Some(val) = part(&arr_val, |v| property_of(v, key)) {
                                 return Ok(val);
@@ -525,6 +532,9 @@ impl Executor {
                     // Handle bracket access on Edge: e['property'] returns property
                     if let Value::Edge(edge) = &*arr_val {
                         if let Some(key) = idx_val.as_str() {
+                            if let Some(field) = system_field(&arr_val, key) {
+                                return Ok(Cow::Owned(field));
+                            }
                             // Check in-memory properties first
                             if let Some(val) = part(&arr_val, |v| property_of(v, key)) {
                                 return Ok(val);
