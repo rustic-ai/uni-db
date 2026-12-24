@@ -2271,9 +2271,16 @@ impl Executor {
 
         pairs
             .into_iter()
-            .map(|(k, v)| format!("{k}={}", Self::canonical_value_key(v)))
+            .map(|(k, v)| format!("{}={}", Self::sized(k), Self::canonical_value_key(v)))
             .collect::<Vec<_>>()
             .join("|")
+    }
+
+    /// `text` behind its length, so that what follows it in a key cannot be
+    /// taken for a part of it, nor a part of it for what follows: without,
+    /// `['a,s:b']` and `['a', 'b']` had one key.
+    fn sized(text: &str) -> String {
+        format!("{}:{text}", text.len())
     }
 
     fn canonical_value_key(v: &Value) -> String {
@@ -2302,7 +2309,7 @@ impl Executor {
                 if let Some(k) = Self::temporal_string_key(s) {
                     format!("temporal:{k}")
                 } else {
-                    format!("s:{s}")
+                    format!("s:{}", Self::sized(s))
                 }
             }
             Value::Bytes(b) => format!("bytes:{:?}", b),
@@ -2321,7 +2328,11 @@ impl Executor {
                     "map:{{{}}}",
                     pairs
                         .into_iter()
-                        .map(|(k, v)| format!("{k}:{}", Self::canonical_value_key(v)))
+                        .map(|(k, v)| format!(
+                            "{}:{}",
+                            Self::sized(k),
+                            Self::canonical_value_key(v)
+                        ))
                         .collect::<Vec<_>>()
                         .join(",")
                 )
@@ -2332,14 +2343,14 @@ impl Executor {
                 format!(
                     "node:{}:{}:{}",
                     n.vid.as_u64(),
-                    labels.join(":"),
+                    labels.iter().map(|l| Self::sized(l)).collect::<String>(),
                     Self::canonical_value_key(&Value::Map(n.properties.clone()))
                 )
             }
             Value::Edge(e) => format!(
                 "edge:{}:{}:{}:{}:{}",
                 e.eid.as_u64(),
-                e.edge_type,
+                Self::sized(&e.edge_type),
                 e.src.as_u64(),
                 e.dst.as_u64(),
                 Self::canonical_value_key(&Value::Map(e.properties.clone()))

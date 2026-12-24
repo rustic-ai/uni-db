@@ -152,3 +152,40 @@ async fn labels_at_a_url_have_tables_of_their_own() -> anyhow::Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// An administrative call has the statement run row by row, where rows are
+/// compared by a key made of their values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_values_have_different_row_keys() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session.run("CREATE (:P {id: 1})").await?;
+    let call = "CALL uni.admin.compactionStatus() YIELD l1_runs";
+    let mut wrong = Vec::new();
+    for (pair, distinct) in [
+        ("['a,s:b'], ['a', 'b']", 2),
+        ("['a,s:1:b'], ['a', 'b']", 2),
+        ("['x'], ['x']", 1),
+        ("{a: '1,b:s:2'}, {a: '1', b: '2'}", 2),
+        ("{`a:s:1,b`: '2'}, {a: '1', b: '2'}", 2),
+        ("{a: 1, b: 2}, {b: 2, a: 1}", 1),
+    ] {
+        let unwind = format!("UNWIND [{pair}] AS v MATCH (p:P) {call}");
+        for statement in [
+            format!("{unwind} RETURN DISTINCT v"),
+            format!("{unwind} RETURN v, count(*) AS c"),
+        ] {
+            let got = rows(&session, &statement).await?;
+            if got.len() != distinct {
+                wrong.push(format!("{statement}: {got:?}"));
+            }
+        }
+        let statement = format!("{unwind} RETURN count(DISTINCT v) AS c");
+        let got = count(&session, &statement).await?;
+        if got != distinct as i64 {
+            wrong.push(format!("{statement}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
