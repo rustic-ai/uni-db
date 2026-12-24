@@ -3196,13 +3196,10 @@ impl HybridPhysicalPlanner {
             .iter()
             .map(|&i| {
                 let name = input_schema.field(i).name();
-                if let Some(dot) = name.find('.') {
-                    let base = &name[..dot];
-                    if sub_field_names.contains(base) {
-                        return Some((base.to_string(), name[dot + 1..].to_string()));
-                    }
-                }
-                None
+                let (base, field) = crate::query::df_expr::split_column(name, |base| {
+                    sub_field_names.contains(base)
+                })?;
+                Some((base.to_string(), field.to_string()))
             })
             .collect();
         let mut fields: Vec<Arc<arrow_schema::Field>> = kept_input_indices
@@ -9846,7 +9843,7 @@ fn resolve_best_by_criteria(
                 Expr::Variable(name) => {
                     let short = name.rsplit('.').next().unwrap_or(name).to_string();
                     if short != *name {
-                        vec![short, name.clone()]
+                        vec![name.clone(), short]
                     } else {
                         vec![name.clone()]
                     }

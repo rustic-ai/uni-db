@@ -62,6 +62,28 @@ fn is_primitive_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
     )
 }
 
+/// Splits the column `name` into its variable and what it holds of it:
+/// `n._vid` is `_vid` of `n`.
+///
+/// The names of a variable and of a property may hold dots themselves, so
+/// where a column splits is told by `is_variable`, which is asked about every
+/// prefix, the longest first. `None` when no prefix is a variable.
+///
+/// # Examples
+///
+/// ```
+/// use uni_query_functions::df_expr::split_column;
+///
+/// let is_variable = |name: &str| name == "a.b";
+/// assert_eq!(split_column("a.b._vid", is_variable), Some(("a.b", "_vid")));
+/// assert_eq!(split_column("a.b", is_variable), None);
+/// ```
+pub fn split_column(name: &str, is_variable: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+    name.rmatch_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .find(|(base, _)| is_variable(base))
+}
+
 /// Extract a named field from a struct expression using DataFusion's `get_field` function.
 pub fn struct_getfield(expr: DfExpr, field_name: &str) -> DfExpr {
     use datafusion::logical_expr::ScalarUDF;
@@ -335,8 +357,8 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             // A property column of such a variable (`d.k`, as the expression
             // compiler spells `d['k']` when the column exists), as in
             // `translate_property_access`.
-            if let Some((entity, _)) = name.split_once('.')
-                && context.is_some_and(|ctx| ctx.is_graph_entity(entity))
+            if context
+                .is_some_and(|ctx| split_column(name, |base| ctx.is_graph_entity(base)).is_some())
             {
                 return Ok(DfExpr::Column(Column::from_name(name)));
             }

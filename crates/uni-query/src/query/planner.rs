@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use crate::query::df_expr::VariableKind;
+use crate::query::df_expr::{VariableKind, split_column};
 use crate::query::df_graph::common::is_simple_evaluable;
 use crate::query::pushdown::{
     PredicateAnalyzer, orient_property_comparisons, try_label_or_to_union, try_type_or_to_union,
@@ -11911,9 +11911,7 @@ pub(crate) fn reconcile_passthrough_properties(
     match terminal {
         Some(projections) => {
             for (expr, _alias) in projections {
-                if let Expr::Variable(v) = expr
-                    && !v.contains('.')
-                {
+                if let Expr::Variable(v) = expr {
                     returned_whole.insert(v.clone());
                     returned_whole.extend(alias_sources.get(v).into_iter().flatten().cloned());
                 }
@@ -12402,7 +12400,7 @@ fn collect_properties_recursive(
                 // for variables returned whole and downgrades the rest to a
                 // struct-only projection of the accessed properties.
                 if let Expr::Variable(src) = expr
-                    && !src.contains('.')
+                    && !is_property_column(src, kinds)
                 {
                     properties
                         .entry(src.clone())
@@ -12459,7 +12457,7 @@ fn collect_properties_recursive(
                 // rest to a struct-only projection of the properties actually
                 // accessed.
                 if let Expr::Variable(src) = expr
-                    && !src.contains('.')
+                    && !is_property_column(src, kinds)
                 {
                     properties
                         .entry(src.clone())
@@ -12698,7 +12696,7 @@ fn collect_properties_recursive(
                     // Bare variable in LocyProject: only need _vid for node variables
                     // (plan_locy_project extracts VID directly). Adding "*" would create
                     // a structural Struct column that conflicts with derived scan columns.
-                    Expr::Variable(name) if !name.contains('.') => {
+                    Expr::Variable(name) if !is_property_column(name, kinds) => {
                         properties
                             .entry(name.clone())
                             .or_default()
@@ -12940,6 +12938,12 @@ fn mark_path_elements(
     }
 }
 
+/// Whether the variable `name` is a property access that an earlier transform
+/// spelled as one (`e.dept`), not a name of the statement (`` `a.b` ``).
+fn is_property_column(name: &str, kinds: &HashMap<String, VariableKind>) -> bool {
+    name.contains('.') && !kinds.contains_key(name)
+}
+
 /// Collect properties from an expression into a HashMap.
 fn collect_properties_from_expr_into(
     expr: &Expr,
@@ -12965,7 +12969,10 @@ fn collect_properties_from_expr_into(
         }
         Expr::Variable(name) => {
             // Handle transformed property expressions like "e.dept" (after transform_window_expr_properties)
-            if let Some((var, prop)) = name.split_once('.') {
+            if is_property_column(name, kinds)
+                && let Some((var, prop)) = split_column(name, |base| kinds.contains_key(base))
+                    .or_else(|| name.split_once('.'))
+            {
                 properties
                     .entry(var.to_string())
                     .or_default()
@@ -13053,7 +13060,8 @@ fn collect_properties_from_expr_into(
             // skipped) and still widens to "*", correctly, as it returns whole
             // nodes.
             for (i, arg) in args.iter().enumerate() {
-                if handled_args.contains(&i) && matches!(arg, Expr::Variable(v) if !v.contains('.'))
+                if handled_args.contains(&i)
+                    && matches!(arg, Expr::Variable(v) if !is_property_column(v, kinds))
                 {
                     continue;
                 }
@@ -14258,14 +14266,12 @@ fn narrow_endpoints_through_projection(
     if projections.iter().any(|(e, _)| matches!(e, Expr::Wildcard)) {
         return;
     }
-    // Variable -> the names it is visible under above this projection. A dotted
-    // name is a property access that survived an earlier transform, not a
-    // whole-entity passthrough.
+    // Variable -> the names it is visible under above this projection. A
+    // property access that an earlier transform spelled as a dotted name is
+    // listed too, and names no binding.
     let mut visible_as: HashMap<&str, String> = HashMap::new();
     for (expr, alias) in projections {
-        if let Expr::Variable(v) = expr
-            && !v.contains('.')
-        {
+        if let Expr::Variable(v) = expr {
             visible_as
                 .entry(v.as_str())
                 .or_insert_with(|| alias.clone().unwrap_or_else(|| v.clone()));

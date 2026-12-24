@@ -4080,9 +4080,7 @@ impl Produced {
     fn reads(&self, name: &str) -> bool {
         self.columns.contains(name)
             || self.entities.contains(name)
-            || name
-                .split_once('.')
-                .is_some_and(|(entity, _)| self.entities.contains(entity))
+            || super::df_expr::split_column(name, |base| self.entities.contains(base)).is_some()
     }
 
     fn extend(&mut self, other: Self) {

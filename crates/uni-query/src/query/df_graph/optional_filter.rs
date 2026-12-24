@@ -31,7 +31,9 @@
 //!    - If ALL rows fail the filter, emit one row with source columns preserved
 //!      and optional columns set to NULL
 
-use crate::query::df_graph::common::{arrow_err, batch_bytes, compute_plan_properties};
+use crate::query::df_graph::common::{
+    arrow_err, batch_bytes, compute_plan_properties, is_flat_column,
+};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -259,7 +261,7 @@ impl OptionalFilterExec {
                 continue;
             }
             if *field.data_type() == DataType::LargeBinary
-                && !field.name().contains('.')
+                && !is_flat_column(&self.schema, field.name())
                 && !field.name().starts_with("__")
                 && !covered_vars.contains(field.name())
             {

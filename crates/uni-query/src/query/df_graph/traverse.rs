@@ -35,7 +35,7 @@ use crate::query::df_graph::common::{
     EdgeAppendCtx, EntityPropertyCache, append_edge_to_struct_with, append_node_to_struct_with,
     append_traversed_edge, arrow_err, build_edge_list_field, build_node_list_field,
     build_path_struct_field, column_as_vid_array, compute_plan_properties, exec_err,
-    labels_data_type, new_edge_list_builder, new_node_list_builder,
+    is_flat_column, labels_data_type, new_edge_list_builder, new_node_list_builder,
 };
 use crate::query::df_graph::nfa::{
     NfaStateId, PathNfa, PathSelector, QppGroupBinding, QppGroupKind, VlpOutputMode,
@@ -1803,7 +1803,7 @@ fn source_group_key_columns(
         }
         let name = field.name();
         if *field.data_type() == DataType::LargeBinary
-            && !name.contains('.')
+            && !is_flat_column(&schema, name)
             && !name.starts_with("__")
             && !covered.contains(name)
         {

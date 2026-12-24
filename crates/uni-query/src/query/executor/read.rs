@@ -24,6 +24,7 @@ use uni_store::storage::arrow_convert;
 
 // DataFusion engine imports
 use crate::query::df_graph::L0Context;
+use crate::query::df_graph::mutation_common::is_binding;
 use crate::query::df_planner::HybridPhysicalPlanner;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::prelude::SessionContext;
@@ -1038,7 +1039,7 @@ impl Executor {
                 let bare_vars: Vec<String> = row
                     .keys()
                     .filter(|k| {
-                        !k.contains('.')
+                        is_binding(&row, k)
                             && matches!(
                                 row.get(*k),
                                 Some(Value::Map(_) | Value::Node(_) | Value::Edge(_))
@@ -1053,7 +1054,7 @@ impl Executor {
                 let vid_placeholder_vars: Vec<String> = row
                     .keys()
                     .filter(|k| {
-                        !k.contains('.')
+                        is_binding(&row, k)
                             && matches!(row.get(*k), Some(Value::String(_)))
                             && row.contains_key(&format!("{}._vid", k))
                     })
@@ -2179,8 +2180,8 @@ impl Executor {
                 let entities: Vec<String> = row
                     .iter()
                     .filter(|(name, value)| {
-                        !name.contains('.')
-                            && crate::query::df_graph::mutation_common::entity_id(value).is_some()
+                        crate::query::df_graph::mutation_common::entity_id(value).is_some()
+                            && is_binding(row, name)
                     })
                     .map(|(name, _)| name.clone())
                     .collect();

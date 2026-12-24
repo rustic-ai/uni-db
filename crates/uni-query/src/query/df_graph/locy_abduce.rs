@@ -32,6 +32,7 @@ use super::locy_eval::eval_condition;
 use super::locy_explain::explain_rule;
 use super::locy_sequence::SequencePrograms;
 use super::locy_traits::{LocyExecutionContext, StrataBaseline};
+use super::mutation_common::is_binding;
 
 /// Evaluate an ABDUCE query using a three-phase pipeline.
 pub async fn evaluate_abduce(
@@ -297,7 +298,7 @@ fn collect_evidence_candidates(
         let mut entity_bindings: Vec<(&String, &Value)> = node
             .bindings
             .iter()
-            .filter(|(key, _)| !key.contains('.') && !anonymous.contains(key))
+            .filter(|(key, _)| is_binding(&node.bindings, key) && !anonymous.contains(key))
             .collect();
         entity_bindings.sort_by(|a, b| a.0.cmp(b.0));
         for (key, value) in entity_bindings {

@@ -1007,9 +1007,10 @@ fn append_cross_join_row(
             //     the flat-column fallback — a stale Struct would shadow
             //     refreshed dotted columns.
             let field = &output_schema.fields()[col_idx];
-            let refreshed: Option<Value> = if let Some(dot) = field.name().find('.') {
-                let base = &field.name()[..dot];
-                let prop = &field.name()[dot + 1..];
+            let column = crate::query::df_expr::split_column(field.name(), |base| {
+                sub_row.contains_key(base)
+            });
+            let refreshed: Option<Value> = if let Some((base, prop)) = column {
                 // The native arms read only the *property* map, so a system
                 // field — `_vid` above all — resolved to `None` and the column
                 // kept its stale input value, which for a natively-encoded

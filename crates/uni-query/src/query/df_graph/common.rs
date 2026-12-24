@@ -2206,6 +2206,16 @@ async fn execute_subplan_planned_with(
     Ok((all_batches, execution_plan))
 }
 
+/// Whether `name` is a column of a variable of `schema` (`n._vid`, `n.k`)
+/// rather than one that holds a variable whole.
+pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool {
+    let has = |column: &str| schema.column_with_name(column).is_some();
+    crate::query::df_expr::split_column(name, |base| {
+        has(base) || has(&format!("{base}._vid")) || has(&format!("{base}._eid"))
+    })
+    .is_some()
+}
+
 /// Extract a single row from a RecordBatch as a HashMap of column name → Value.
 ///
 /// Used to build parameters for correlated subqueries (Apply, EXISTS).

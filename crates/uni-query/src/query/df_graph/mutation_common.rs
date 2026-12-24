@@ -10,6 +10,7 @@
 //! - [`MutationExec`]: Eager-barrier RecordBatchStream that collects all input, applies
 //!   mutations via Writer, and yields output batches.
 
+use crate::query::df_expr::split_column;
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
 use anyhow::Result;
 use arrow_array::RecordBatch;
@@ -358,7 +359,7 @@ fn sync_all_props_in_maps(rows: &mut [HashMap<String, Value>]) {
     for row in rows {
         let map_keys: Vec<String> = row
             .keys()
-            .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
+            .filter(|k| matches!(row.get(*k), Some(Value::Map(_))) && is_binding(row, k))
             .cloned()
             .collect();
 
@@ -399,9 +400,7 @@ fn sync_dotted_columns(rows: &mut [HashMap<String, Value>], schema: &SchemaRef) 
     for row in rows {
         for field in schema.fields() {
             let name = field.name();
-            if let Some(dot_pos) = name.find('.') {
-                let var_name = &name[..dot_pos];
-                let prop_name = &name[dot_pos + 1..];
+            if let Some((var_name, prop_name)) = split_column(name, |base| row.contains_key(base)) {
                 // Syncing only from a `Value::Map` left every dotted column of a
                 // natively-encoded entity unwritten, and a non-nullable
                 // `{var}._vid` then failed batch reconstruction outright (#234).
@@ -431,6 +430,21 @@ fn normalize_edge_field_names(map: &mut HashMap<String, Value>) {
     }
 }
 
+/// Whether `row` holds the identity column of a variable `name`.
+fn has_identity(row: &HashMap<String, Value>, name: &str) -> bool {
+    ["_vid", "_eid"]
+        .iter()
+        .any(|id| row.contains_key(&format!("{name}.{id}")))
+}
+
+/// Whether `name`, a key of `row`, is a variable rather than a column of one.
+pub(crate) fn is_binding(row: &HashMap<String, Value>, name: &str) -> bool {
+    split_column(name, |base| {
+        row.contains_key(base) || has_identity(row, base)
+    })
+    .is_none()
+}
+
 /// Binds every variable the row holds only as dotted columns.
 ///
 /// The write helpers read `n` itself; an operator that flattened it (a
@@ -441,8 +455,15 @@ fn normalize_edge_field_names(map: &mut HashMap<String, Value>) {
 fn bind_flattened_entities(row: &mut HashMap<String, Value>) {
     let dotted_vars: HashSet<String> = row
         .keys()
-        .filter_map(|key| key.split_once('.').map(|(var, _)| var.to_owned()))
-        .filter(|var| !row.contains_key(var))
+        .filter_map(|key| {
+            // `` `a.b` `` beside `a.b._vid` is a binding, not a column of `a`.
+            if has_identity(row, key) {
+                return None;
+            }
+            split_column(key, |base| has_identity(row, base)).or_else(|| key.split_once('.'))
+        })
+        .filter(|(var, _)| !row.contains_key(*var))
+        .map(|(var, _)| var.to_owned())
         .collect();
     for var in dotted_vars {
         let value = flattened_value(row, &var);
@@ -969,7 +990,7 @@ pub(crate) fn sync_flat_properties(row: &mut HashMap<String, Value>, var: &str) 
 /// The variables of `row` that bind a node or relationship.
 pub(crate) fn entity_variables(row: &HashMap<String, Value>) -> Vec<String> {
     row.iter()
-        .filter(|(name, value)| !name.contains('.') && entity_id(value).is_some())
+        .filter(|(name, value)| entity_id(value).is_some() && is_binding(row, name))
         .map(|(name, _)| name.clone())
         .collect()
 }

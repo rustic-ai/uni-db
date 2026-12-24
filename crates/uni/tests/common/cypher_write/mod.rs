@@ -15,6 +15,7 @@ pub mod declared_value_coercion_l0;
 pub mod defer_embeddings_test;
 pub mod delete_vertex_test;
 pub mod df_mutation_test;
+pub mod dotted_names;
 pub mod edge_endpoint_enforcement;
 pub mod execute_counters_matrix;
 pub mod foreach_test;

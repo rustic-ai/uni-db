@@ -3,6 +3,7 @@
 
 use super::core::*;
 use super::read::not_an_entity;
+use crate::query::df_expr::split_column;
 use crate::query::df_graph::mutation_common::{
     Prefetch, WriteMark, set_item_variable, sync_flat_properties,
 };
@@ -5610,7 +5611,10 @@ impl Executor {
                     // silently did not run. If the base variable is the same
                     // entity on both sides, its projections cannot disagree
                     // about identity (#234).
-                    if let Some((base, _)) = key.split_once('.')
+                    let base = split_column(key, |base| {
+                        row.contains_key(base) && db_match.contains_key(base)
+                    });
+                    if let Some((base, _)) = base
                         && let (Some(row_base), Some(db_base)) = (row.get(base), db_match.get(base))
                         && let (Some(a), Some(b)) = (row_base.entity_ref(), db_base.entity_ref())
                         && a == b

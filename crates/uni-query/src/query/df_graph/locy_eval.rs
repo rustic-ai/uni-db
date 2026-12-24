@@ -875,15 +875,14 @@ pub fn record_batches_to_locy_rows(batches: &[RecordBatch]) -> Result<Vec<FactRo
 /// This function detects these maps and converts them to proper `Value::Node` or
 /// `Value::Edge`, then strips the helpers.
 pub(crate) fn normalize_graph_row(row: &mut FactRow) {
-    // Detect bare graph-entity variables: keys without '.' that are Map values
-    // containing the internal `_vid` or `_eid` field.
+    // The graph-entity variables: `Value::Map`s whose key has an identity
+    // column beside it.
     let entity_vars: Vec<String> = row
         .keys()
         .filter(|k| {
             // Beside its helper columns, which only the engine writes: a
             // user's map with an `_vid` key has none and stays a map.
-            !k.contains('.')
-                && matches!(row.get(*k), Some(Value::Map(_)))
+            matches!(row.get(*k), Some(Value::Map(_)))
                 && ["_vid", "_eid"]
                     .iter()
                     .any(|id| row.contains_key(&format!("{k}.{id}")))
