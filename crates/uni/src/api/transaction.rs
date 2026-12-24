@@ -1031,7 +1031,14 @@ impl Transaction {
             .map(|meta| meta.id);
         let type_id = match declared {
             Some(id) => id,
-            None if allow_schemaless => self.db.schema.get_or_assign_edge_type_id(edge_type),
+            None if allow_schemaless => {
+                self.db
+                    .schema
+                    .edge_type_id_for_write(edge_type)
+                    .map_err(|e| UniError::Schema {
+                        message: e.to_string(),
+                    })?
+            }
             None => {
                 return Err(UniError::EdgeTypeNotFound {
                     edge_type: edge_type.to_string(),

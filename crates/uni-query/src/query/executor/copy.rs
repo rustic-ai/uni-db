@@ -638,7 +638,7 @@ impl Executor {
                 let type_id = self
                     .storage
                     .schema_manager()
-                    .get_or_assign_edge_type_id(type_name);
+                    .edge_type_id_for_write(type_name)?;
                 for chunk in rows.chunks(IMPORT_ID_CHUNK) {
                     let eids: Vec<Eid> = writer.allocate_eids(chunk.len()).await?;
                     for (row, eid) in chunk.iter().zip(eids) {

@@ -608,10 +608,7 @@ impl Executor {
                         })
                 } else {
                     // Schemaless: assign new ID if not found in schema or registry.
-                    Ok(self
-                        .storage
-                        .schema_manager()
-                        .get_or_assign_edge_type_id(name))
+                    self.storage.schema_manager().edge_type_id_for_write(name)
                 }
             }
             _ => Err(anyhow!(
@@ -1971,7 +1968,8 @@ impl Executor {
         } else {
             self.storage
                 .schema_manager()
-                .get_or_assign_edge_type_id(type_name)
+                .edge_type_id_for_write(type_name)
+                .ok()?
         };
         // The direction to walk FROM the bound endpoint TOWARDS the keyed one,
         // so both spellings of the same link probe correctly.
@@ -2084,7 +2082,8 @@ impl Executor {
         } else {
             self.storage
                 .schema_manager()
-                .get_or_assign_edge_type_id(type_name)
+                .edge_type_id_for_write(type_name)
+                .ok()?
         };
         let dir = match r.direction {
             uni_cypher::ast::Direction::Outgoing => {
@@ -3828,7 +3827,7 @@ impl Executor {
                             // Schemaless: get or assign edge type ID (bit 31 = 1 for dynamic).
                             self.storage
                                 .schema_manager()
-                                .get_or_assign_edge_type_id(type_name)
+                                .edge_type_id_for_write(type_name)?
                         };
 
                         rel_pending = Some((
@@ -5360,7 +5359,7 @@ impl Executor {
                                             // Schemaless: assign new ID if not found.
                                             self.storage
                                                 .schema_manager()
-                                                .get_or_assign_edge_type_id(type_name)
+                                                .edge_type_id_for_write(type_name)?
                                         };
                                         edge_type_ids.push(type_id);
                                     }

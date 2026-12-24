@@ -248,7 +248,8 @@ async fn periodic_principal_iterate_quotes_names_that_hold_a_backquote() -> Resu
     let (db, _policy) = setup().await?;
     // Each name would end its quoting early and add a write of its own.
     let label = "`L``) CREATE (:Injected) //`";
-    let edge_type = "`T``]->() CREATE (:Injected) //`";
+    // A type holds no space and no slash, so this one goes on to a valid end.
+    let edge_type = "`T``]->()CREATE(:Injected)WITH*MATCH()-[:``x`";
     let column = "`c`` CREATE (:Injected) //`";
     let tx = db.session().tx().await?;
     tx.execute(&format!(

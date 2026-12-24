@@ -3187,6 +3187,26 @@ impl SchemaManager {
         schema.get_or_assign_edge_type_id(type_name)
     }
 
+    /// [`Self::get_or_assign_edge_type_id`] for a type an edge is about to be
+    /// written with: a new name must be one its tables can be stored under.
+    ///
+    /// Such a name was accepted, and the edge committed, but every flush
+    /// after it failed on the table's name.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::validate_schema_element_name`], for a name that is
+    /// not known yet.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn edge_type_id_for_write(&self, type_name: &str) -> Result<u32> {
+        if let Some(id) = self.schema().edge_type_id_unified(type_name) {
+            return Ok(id);
+        }
+        SchemaManager::validate_schema_element_name("Edge type", type_name)?;
+        Ok(self.get_or_assign_edge_type_id(type_name))
+    }
+
     /// Publishes the schemaless edge types among `type_ids`; see
     /// [`Schema::publish_schemaless_edge_types`]. Call it once edges of
     /// those types are in the committed store.

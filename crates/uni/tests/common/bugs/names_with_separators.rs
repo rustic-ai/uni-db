@@ -255,3 +255,36 @@ async fn an_index_does_not_replace_another_of_its_name() -> anyhow::Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// The edge was committed and every flush after it failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edge_type_no_table_can_hold_is_refused() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session.run("CREATE (:P {id: 1}), (:P {id: 2})").await?;
+    let mut wrong = Vec::new();
+    for name in ["a b", "a/b", "a\\\\b", " ", "a\tb"] {
+        for statement in [
+            format!("CREATE (:P)-[:`{name}`]->(:P)"),
+            format!("MATCH (a:P {{id: 1}}), (b:P {{id: 2}}) CREATE (a)-[:`{name}`]->(b)"),
+            format!("MATCH (a:P {{id: 1}}), (b:P {{id: 2}}) MERGE (a)-[:`{name}`]->(b)"),
+            format!("MERGE (:P {{id: 3}})-[:`{name}`]->(:P {{id: 4}})"),
+        ] {
+            match session.run(&statement).await {
+                Ok(_) => wrong.push(format!("accepted: {statement}")),
+                Err(error) if error.to_string().contains("Edge type") => {}
+                Err(error) => wrong.push(format!("{statement}: {error}")),
+            }
+        }
+        let statement = format!("MATCH ()-[r:`{name}`]->() RETURN count(r) AS c");
+        let got = count(&session, &statement).await;
+        if !matches!(got, Ok(0)) {
+            wrong.push(format!("{statement}: {got:?}"));
+        }
+    }
+    if let Err(error) = db.flush().await {
+        wrong.push(format!("flush: {error}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

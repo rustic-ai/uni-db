@@ -238,6 +238,12 @@ as an undeclared property, written with backticks in Cypher (`` n.`a.b` ``,
 `` n.`has``tick` ``). Spaces, keywords and other punctuation are fine in a
 declared name.
 
+**Characters a relationship type cannot use.** Every relationship type has
+tables of its own, declared or not, so its name cannot hold whitespace, `/`,
+`\` or a control character. Declaring such a type, or writing a relationship of
+it, fails with a schema error. The same goes for a declared label; one that is
+not declared may hold any character.
+
 ### Avoid Property Bloat
 
 ```
