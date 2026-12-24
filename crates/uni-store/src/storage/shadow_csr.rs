@@ -21,8 +21,14 @@ pub struct ShadowEdge {
     pub eid: Eid,
     /// Edge type ID (bit 31 = 0 for schema'd, 1 for schemaless).
     pub edge_type: u32,
-    /// Version at which this edge was created.
-    pub created_version: u64,
+    /// The lowest version known to have created this edge.
+    ///
+    /// `None` when no layer that recorded the deletion held the edge: it was
+    /// created and deleted between two steps that move edges between layers,
+    /// or its creation is in storage and the next warm supplies it. No reader
+    /// is shown such an entry. Reading "not known" as version 0, which every
+    /// reader admits, showed an open transaction edges created after it began.
+    pub created_version: Option<u64>,
     /// Version at which this edge was deleted.
     pub deleted_version: u64,
 }
@@ -46,8 +52,8 @@ impl ShadowCsr {
         }
     }
 
-    /// Record a deleted edge with its version lifecycle, ignoring a repeat of
-    /// one already recorded.
+    /// Records a deleted edge with its version lifecycle, merging a repeat into
+    /// the entry already recorded.
     ///
     /// The dedup is load-bearing, not tidiness. `AdjacencyManager::warm` pushes
     /// a shadow entry for every `op == 1` row it scans out of the L1 delta, and
@@ -56,17 +62,22 @@ impl ShadowCsr {
     /// history. Growth was therefore unbounded in the number of warms rather
     /// than in the number of deletes, and invisible to the cache budget.
     ///
-    /// `Eid` identifies the edge, and a given edge has one deletion, so a
-    /// same-eid repeat carries no information. Reads dedupe by `Eid` downstream
-    /// already, which is why this only ever showed up as memory rather than as
-    /// wrong answers.
+    /// `Eid` identifies the edge, and a given edge has one deletion, so all a
+    /// same-eid repeat can add is an earlier creation: a compaction of a type
+    /// without a CSR knows only what the overlay held, and the warm that
+    /// follows finds the creation in storage. The lowest known version is kept.
     pub fn add_deleted_edge(&self, src_vid: Vid, edge: ShadowEdge, direction: Direction) {
         let mut bucket = self.entries.entry((edge.edge_type, direction)).or_default();
         let edges = bucket.entry(src_vid).or_default();
-        if edges.iter().any(|e| e.eid == edge.eid) {
-            return;
+        match edges.iter_mut().find(|e| e.eid == edge.eid) {
+            Some(known) => {
+                known.created_version = match (known.created_version, edge.created_version) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            None => edges.push(edge),
         }
-        edges.push(edge);
     }
 
     /// Drops every entry.
@@ -95,7 +106,8 @@ impl ShadowCsr {
     /// Returns edges that were alive at the given `version`.
     ///
     /// An edge is considered alive at `version` when
-    /// `created_version <= version < deleted_version`.
+    /// `created_version <= version < deleted_version`; one whose creation is
+    /// not known is not reported.
     pub fn get_entries_at_version(
         &self,
         vid: Vid,
@@ -109,7 +121,11 @@ impl ShadowCsr {
             && let Some(edges) = map.get(&vid)
         {
             for edge in edges {
-                if edge.created_version <= version && edge.deleted_version > version {
+                if edge
+                    .created_version
+                    .is_some_and(|created| created <= version)
+                    && edge.deleted_version > version
+                {
                     result.push((edge.neighbor_vid, edge.eid));
                 }
             }
@@ -135,7 +151,9 @@ impl ShadowCsr {
             && let Some(edges) = map.get(&vid)
         {
             for edge in edges {
-                if visibility.admits(edge.created_version)
+                if edge
+                    .created_version
+                    .is_some_and(|created| visibility.admits(created))
                     && !visibility.admits(edge.deleted_version)
                 {
                     result.push((edge.neighbor_vid, edge.eid));
@@ -236,7 +254,7 @@ mod tests {
             neighbor_vid: Vid::new(neighbor),
             eid: Eid::new(eid),
             edge_type: 1,
-            created_version: created,
+            created_version: Some(created),
             deleted_version: deleted,
         }
     }
@@ -261,6 +279,32 @@ mod tests {
         // At v0 the edge doesn't exist yet
         let result = shadow.get_entries_at_version(src, 1, Direction::Outgoing, 0);
         assert!(result.is_empty());
+    }
+
+    /// An edge whose creation is not known is shown to nobody, until a repeat
+    /// supplies it; the earliest creation wins, whatever the order.
+    #[test]
+    fn a_repeat_supplies_the_creation() {
+        let src = Vid::new(1);
+        let out = Direction::Outgoing;
+        let entry = |created| ShadowEdge {
+            created_version: created,
+            ..make_shadow_edge(2, 100, 0, 9)
+        };
+        let shadow = ShadowCsr::new();
+        let seen = || [2, 4, 6, 9].map(|v| shadow.get_entries_at_version(src, 1, out, v).len());
+        shadow.add_deleted_edge(src, entry(None), out);
+        assert_eq!(seen(), [0, 0, 0, 0]);
+        for (created, want) in [
+            (Some(5), [0, 0, 1, 0]),
+            (None, [0, 0, 1, 0]),
+            (Some(3), [0, 1, 1, 0]),
+            (Some(7), [0, 1, 1, 0]),
+        ] {
+            shadow.add_deleted_edge(src, entry(created), out);
+            assert_eq!(seen(), want, "after {created:?}");
+        }
+        assert_eq!(shadow.entry_count(), 1);
     }
 
     #[test]

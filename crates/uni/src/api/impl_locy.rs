@@ -1147,11 +1147,7 @@ impl<'a> LocyEngine<'a> {
         } else {
             self.db.writer.as_ref().map(|writer| {
                 let mut snap = writer.l0_manager.pin_snapshot();
-                snap.pinned_storage =
-                    Some(Arc::new(self.db.storage.pinned_at_version_excluding(
-                        snap.started_at_version,
-                        &snap.unpublished_bulk,
-                    )));
+                snap.pin_storage(&self.db.storage);
                 snap
             })
         };

@@ -1148,6 +1148,9 @@ impl AdjacencyManager {
                 tombstones.insert(*eid, ts.clone());
             }
         }
+        // Before the segments are drained: they and the CSRs still say when each
+        // deleted edge was created, which a reader pinned in between needs.
+        let created = self.creation_versions(&segments, &tombstones);
         for (eid, ts) in &tombstones {
             for direction in [Direction::Outgoing, Direction::Incoming] {
                 // ShadowCsr is keyed by the queried vid for the direction,
@@ -1165,7 +1168,7 @@ impl AdjacencyManager {
                         neighbor_vid,
                         eid: *eid,
                         edge_type: ts.edge_type,
-                        created_version: 0, // unknown; overlay tombstones don't track creation version
+                        created_version: created.get(eid).copied(),
                         deleted_version: ts.version,
                     },
                     direction,
@@ -1269,9 +1272,13 @@ impl AdjacencyManager {
                 }
             }
         }
+        // A type whose inserts were all kept keeps its tombstones too: the warm
+        // that made it so may have read storage before the deletes in it, and
+        // its CSR would list the deleted edges with nothing left to hide them.
+        let keep_types: HashSet<u32> = keep_all.iter().map(|&(edge_type, _)| edge_type).collect();
         let residual_tombstones: HashMap<Eid, OverlayTombstone> = tombstones
             .into_iter()
-            .filter(|(_, ts)| !covered(ts.version))
+            .filter(|(_, ts)| !covered(ts.version) || keep_types.contains(&ts.edge_type))
             .collect();
         let residual =
             (!residual_inserts.is_empty() || !residual_tombstones.is_empty()).then(|| {
@@ -1295,6 +1302,57 @@ impl AdjacencyManager {
         if let Some(residual) = residual {
             frozen.insert(0, residual);
         }
+    }
+
+    /// The lowest version at which `segments` and the Main CSRs list each edge
+    /// in `tombstones`; an edge none of them lists is absent.
+    ///
+    /// Reads each deleted edge's endpoint once however many of its edges were
+    /// deleted, so deleting a hub's edges stays linear in its degree.
+    fn creation_versions(
+        &self,
+        segments: &[Arc<FrozenCsrSegment>],
+        tombstones: &HashMap<Eid, OverlayTombstone>,
+    ) -> HashMap<Eid, u64> {
+        let mut created: HashMap<Eid, u64> = HashMap::new();
+        let mut note = |eid: Eid, version: u64| {
+            if tombstones.contains_key(&eid) {
+                created
+                    .entry(eid)
+                    .and_modify(|known| *known = version.min(*known))
+                    .or_insert(version);
+            }
+        };
+        let mut ends: HashMap<CsrKey, HashSet<Vid>> = HashMap::new();
+        for ts in tombstones.values() {
+            for (direction, vid) in [
+                (Direction::Outgoing, ts.src_vid),
+                (Direction::Incoming, ts.dst_vid),
+            ] {
+                ends.entry((ts.edge_type, direction))
+                    .or_default()
+                    .insert(vid);
+            }
+        }
+        for (key, vids) in &ends {
+            let csr = self.slots.map.get(key).map(|slot| Arc::clone(&slot.csr));
+            for &vid in vids {
+                if let Some(csr) = &csr {
+                    for entry in csr.get_entries(vid) {
+                        note(entry.eid, entry.created_version);
+                    }
+                }
+                for segment in segments {
+                    if let Some(neighbors) = segment.inserts.get(key).and_then(|adj| adj.get(&vid))
+                    {
+                        for &(_, eid, version) in neighbors {
+                            note(eid, version);
+                        }
+                    }
+                }
+            }
+        }
+        created
     }
 
     /// Warms the Main CSR from storage (L2 adjacency + L1 delta) for a specific edge type and direction.
@@ -1381,7 +1439,9 @@ impl AdjacencyManager {
         use arrow_array::{ListArray, UInt8Array, UInt64Array};
 
         let mut entries: Vec<(u64, Vid, Eid, u64)> = Vec::new();
-        let mut deleted_eids = HashSet::new();
+        // Each deletion with the vertex it is listed under, held back until
+        // every insert is read: the shadow records when the edge was created.
+        let mut deleted: Vec<(Vid, Direction, ShadowEdge)> = Vec::new();
 
         for &read_dir in direction.expand() {
             let dir_str = read_dir.as_str();
@@ -1526,18 +1586,17 @@ impl AdjacencyManager {
                             if op == 0 {
                                 entries.push((key_vid.as_u64(), neighbor_vid, eid, row_version));
                             } else {
-                                deleted_eids.insert(eid);
-                                self.shadow.add_deleted_edge(
+                                deleted.push((
                                     key_vid,
+                                    read_dir,
                                     ShadowEdge {
                                         neighbor_vid,
                                         eid,
                                         edge_type: edge_type_id,
-                                        created_version: 0,
+                                        created_version: None,
                                         deleted_version: row_version,
                                     },
-                                    read_dir,
-                                );
+                                ));
                             }
                         }
                     }
@@ -1546,8 +1605,31 @@ impl AdjacencyManager {
         }
 
         // Filter out deleted edges
-        if !deleted_eids.is_empty() {
-            entries.retain(|(_, _, eid, _)| !deleted_eids.contains(eid));
+        if !deleted.is_empty() {
+            // The lowest version storage lists each deleted edge at; an edge
+            // that reached storage only as a deletion has none.
+            let mut created: HashMap<Eid, Option<u64>> = deleted
+                .iter()
+                .map(|(_, _, edge)| (edge.eid, None))
+                .collect();
+            entries.retain(|&(_, _, eid, version)| match created.get_mut(&eid) {
+                Some(lowest) => {
+                    *lowest = Some(lowest.map_or(version, |known| known.min(version)));
+                    false
+                }
+                None => true,
+            });
+            for (vid, dir, edge) in deleted {
+                let created_version = created[&edge.eid];
+                self.shadow.add_deleted_edge(
+                    vid,
+                    ShadowEdge {
+                        created_version,
+                        ..edge
+                    },
+                    dir,
+                );
+            }
         }
 
         dedup_entries_by_eid(&mut entries);
@@ -1851,7 +1933,7 @@ mod tests {
                 neighbor_vid: Vid::new(10),
                 eid: Eid::new(100),
                 edge_type: 1,
-                created_version: 1,
+                created_version: Some(1),
                 deleted_version: 5,
             },
             Direction::Outgoing,
@@ -1865,6 +1947,41 @@ mod tests {
         // At version 5: deleted, not visible
         let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5, &NoCsrLease);
         assert!(n.is_empty());
+    }
+
+    /// An edge created at 5 and deleted at 8 does not exist at 3, also once
+    /// compaction moved it to the shadow.
+    #[test]
+    fn a_deleted_edge_is_absent_before_its_creation() {
+        let am = AdjacencyManager::new(1 << 20);
+        let (src, dst, eid) = (Vid::new(1), Vid::new(2), Eid::new(100));
+        am.insert_edge(src, dst, eid, 1, 5);
+        am.add_tombstone(eid, src, dst, 1, 8);
+        let at = |v: u64| am.get_neighbors_at_version(src, 1, Direction::Outgoing, v, &NoCsrLease);
+        let views = || [3, 5, 7, 8].map(|v| at(v).len());
+        assert_eq!(views(), [0, 1, 1, 0], "before compaction, at 3, 5, 7, 8");
+        am.compact(&PublishedThrough::everything());
+        assert_eq!(views(), [0, 1, 1, 0], "after compaction, at 3, 5, 7, 8");
+    }
+
+    /// A compaction beside a warm of the type keeps the type's deletions: the
+    /// warm may have read storage before them.
+    #[test]
+    fn a_deletion_outlives_a_warm_in_flight() {
+        let am = AdjacencyManager::new(1 << 20);
+        let (src, dst, eid) = (Vid::new(1), Vid::new(2), Eid::new(100));
+        am.add_tombstone(eid, src, dst, 1, 8);
+        {
+            let _reading = WarmInFlight::register(&am.warms_in_flight, (1, Direction::Outgoing));
+            am.compact(&PublishedThrough::everything());
+            // What the warm read before the delete was published.
+            let csr = MainCsr::from_edge_entries(vec![(src.as_u64(), dst, eid, 5)]);
+            let _lease = am.set_main_csr(1, Direction::Outgoing, csr);
+        }
+        let read = || am.get_neighbors(src, 1, Direction::Outgoing, &NoCsrLease);
+        assert_eq!(read(), [], "with the warm's CSR installed");
+        am.compact(&PublishedThrough::everything());
+        assert_eq!(read(), [], "after the next compaction");
     }
 
     /// H12: concurrent compaction must never drop an edge. `compact()` is the

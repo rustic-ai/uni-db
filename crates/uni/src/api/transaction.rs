@@ -388,10 +388,7 @@ impl Transaction {
         let snapshot = if db.config.ssi_enabled || ephemeral {
             let writer: &uni_store::Writer = writer_lock.as_ref();
             let mut snap = writer.l0_manager.pin_snapshot();
-            snap.pinned_storage = Some(Arc::new(
-                db.storage
-                    .pinned_at_version_excluding(snap.started_at_version, &snap.unpublished_bulk),
-            ));
+            snap.pin_storage(&db.storage);
             Arc::new(parking_lot::Mutex::new(Some(snap)))
         } else {
             Arc::new(parking_lot::Mutex::new(None))

@@ -28,7 +28,7 @@ fn edge(eid: u64) -> ShadowEdge {
         neighbor_vid: Vid::new(2),
         eid: Eid::new(eid),
         edge_type: 1,
-        created_version: 0,
+        created_version: Some(0),
         deleted_version: 10,
     }
 }

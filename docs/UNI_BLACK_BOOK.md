@@ -2214,14 +2214,14 @@ ShadowEdge {
     neighbor_vid: Vid,
     eid: Eid,
     edge_type: u32,
-    created_version: u64,
+    created_version: Option<u64>,
     deleted_version: u64,
 }
 ```
 
-An entry is alive at `version` when `created_version <= version < deleted_version` (`get_entries_at_version`). Entries arrive from two places: `AdjacencyManager::compact`, which moves overlay tombstones into the shadow as it merges frozen segments, and `AdjacencyManager::warm`, which pushes one for every `op = 1` row it reads out of the L1 delta. The regular (non-snapshot) read path never consults it.
+An entry is alive at `version` when `created_version <= version < deleted_version` (`get_entries_at_version`). `created_version` is `None` when the creation is not known: a tombstone names only its own version, and the creating row may be gone. Such an entry is shown to nobody. Recording 0 instead showed a pinned transaction every edge that was created *and* deleted after it began. `compact` takes the creation from the segments or the Main CSR, `warm` from the delta rows it reads, and an edge the pinned reader saw unflushed comes from its own L0 chain (below). Entries arrive from two places: `AdjacencyManager::compact`, which moves overlay tombstones into the shadow as it merges frozen segments, and `AdjacencyManager::warm`, which pushes one for every `op = 1` row it reads out of the L1 delta. The regular (non-snapshot) read path never consults it.
 
-**Retention.** `add_deleted_edge` ignores a repeat of an `Eid` it already holds. The dedup is load-bearing rather than tidiness: unlike `warm_coalesced`, `warm` has no `has_csr` short-circuit, so each warm of the same `(edge_type, direction)` re-pushed the *entire* delete history — growth was unbounded in the number of warms, not the number of deletes. Reads already dedupe by `Eid` downstream, which is why it surfaced as memory rather than as wrong answers.
+**Retention.** `add_deleted_edge` merges a repeat of an `Eid` it already holds into one entry, keeping the lowest creation known. The dedup is load-bearing rather than tidiness: unlike `warm_coalesced`, `warm` has no `has_csr` short-circuit, so each warm of the same `(edge_type, direction)` re-pushed the *entire* delete history — growth was unbounded in the number of warms, not the number of deletes. Reads already dedupe by `Eid` downstream, which is why it surfaced as memory rather than as wrong answers.
 
 **GC bound.** `AdjacencyManager::gc_shadow(current_version)` drops entries whose `deleted_version` is at or below a floor, and is called after CSR compaction. The floor is `min(min_pinned_version, current_version)`, collapsing to `current_version` when nothing is pinned. `StorageManager::pinned_at_version` registers a `PinGuard` for the lifetime of the view it builds, and `PinnedVersions` is refcounted so the floor cannot rise while another reader still holds the same version.
 
@@ -9181,6 +9181,14 @@ version (`storage::versioned_read_after_delete`, both declared and schemaless):
   transaction-local ones, so the filter compares like with like. The
   transaction's own unflushed edges come from its tx_l0 overlay, unfiltered
   (`ssi_edge_pinning`).
+- **A pinned view overlays the L0 chain it was pinned at.** A flush writes one
+  row per edge at its *latest* version, so an edge that was unflushed at the
+  pin and updated or deleted after it is stored only above the pin.
+  `SnapshotView::pin_storage` hands the view the frozen `main` and `extra`
+  buffers of the snapshot; `StorageManager::neighbors` adds their live edges
+  and removes their tombstones, and source discovery reads them too. These
+  buffers never change after the snapshot, so they hold exactly the unflushed
+  edges the transaction saw when it began (`ssi_edge_history`).
 - **The `ext_id` map takes each vertex's newest row.**
   `StorageManager::get_vertex_ext_ids` kept the first row it met per VID across
   fragments, so after an `ext_id` was deleted and reused it could resolve to a

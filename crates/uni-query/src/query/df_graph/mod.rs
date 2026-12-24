@@ -1052,8 +1052,8 @@ impl GraphExecutionContext {
     /// of `edge_type_ids` along `direction` — a superset of it.
     ///
     /// Reads the layers `get_neighbors` reads and no others: the adjacency
-    /// manager (with the shadow CSR when this is a versioned read) and, for a
-    /// live read, the transaction L0's edges. A vertex whose edges are all
+    /// manager (with the shadow CSR when this is a versioned read), the buffers
+    /// a transaction was pinned with and the transaction L0's edges. A vertex whose edges are all
     /// tombstoned may be reported; a vertex with a visible edge is never
     /// missed. Warm the types first ([`Self::ensure_adjacency_warmed`]), as
     /// a traversal does, or the Main CSR is not there to enumerate.
@@ -1069,26 +1069,16 @@ impl GraphExecutionContext {
         for &edge_type in edge_type_ids {
             am.collect_source_vids(edge_type, direction, pinned, &mut out, &*self.csr_leases);
         }
+        self.storage
+            .collect_pinned_edge_sources(edge_type_ids, direction, &mut out);
         // `neighbors_for_vid` overlays the transaction L0 on top.
         if let Some(tx_l0) = &self.l0_context.transaction_l0 {
-            let guard = tx_l0.read();
-            for edge in guard.graph.edges() {
-                if !edge_type_ids.contains(&edge.edge_type) {
-                    continue;
-                }
-                match direction {
-                    Direction::Outgoing => {
-                        out.insert(edge.src_vid);
-                    }
-                    Direction::Incoming => {
-                        out.insert(edge.dst_vid);
-                    }
-                    Direction::Both => {
-                        out.insert(edge.src_vid);
-                        out.insert(edge.dst_vid);
-                    }
-                }
-            }
+            uni_store::runtime::l0_visibility::collect_l0_edge_sources(
+                &tx_l0.read(),
+                edge_type_ids,
+                direction,
+                &mut out,
+            );
         }
         out
     }

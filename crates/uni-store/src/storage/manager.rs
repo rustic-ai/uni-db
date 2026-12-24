@@ -267,6 +267,10 @@ pub struct StorageManager {
     /// compaction merged when the view was made; see
     /// [`Self::history_is_whole`]. Always `true` for a live manager.
     history_whole: bool,
+    /// The unflushed buffers a transaction's view was pinned with, laid over
+    /// its adjacency reads ([`Self::overlay_pinned_edges`]). `None` for every
+    /// other view.
+    pinned_l0: Option<crate::runtime::l0_manager::L0Chain>,
     /// The table versions reads see; see [`crate::storage::read_cut`]. Shared
     /// by every view of the primary store; a fork has its own, never
     /// published, so it reads its branches' newest versions.
@@ -1083,6 +1087,7 @@ impl StorageManager {
             plugin_registry: None,
             bulk_gate: Arc::new(crate::storage::bulk_gate::BulkVisibilityGate::new()),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(Vec::new()),
         };
 
@@ -1856,6 +1861,7 @@ impl StorageManager {
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole,
+            pinned_l0: None,
             excluded_versions: Arc::from(snapshot_excluded),
         }
     }
@@ -1969,8 +1975,20 @@ impl StorageManager {
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(excluded),
         }
+    }
+
+    /// The storage tier of the transaction snapshot `view`: this manager at
+    /// the snapshot's version ceiling, without the bulk loads it had not seen,
+    /// and with the snapshot's own buffers under its adjacency reads.
+    #[must_use]
+    pub fn pinned_to(&self, view: &crate::runtime::l0_manager::SnapshotView) -> Self {
+        let mut pinned =
+            self.pinned_at_version_excluding(view.started_at_version, &view.unpublished_bulk);
+        pinned.pinned_l0 = Some(view.chain());
+        pinned
     }
 
     /// Construct a fork-scoped clone of this `StorageManager`.
@@ -2067,6 +2085,7 @@ impl StorageManager {
             // hide primary rows.
             bulk_gate: Arc::new(crate::storage::bulk_gate::BulkVisibilityGate::new()),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(Vec::new()),
         }
     }
@@ -3203,7 +3222,7 @@ impl StorageManager {
 
     /// The committed neighbours of `vid` this view sees: the adjacency
     /// manager's, filtered by [`Self::edge_visibility`] when the view is
-    /// pinned.
+    /// pinned, with a transaction's pinned buffers laid over them.
     ///
     /// Excludes a transaction's own uncommitted edges, which live in its
     /// private L0 buffer; callers holding one overlay it on top.
@@ -3219,16 +3238,103 @@ impl StorageManager {
         reader: &dyn crate::storage::adjacency_budget::CsrLeaseHolder,
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         match self.edge_visibility() {
-            Some(visibility) => self.adjacency_manager.get_neighbors_visible(
-                vid,
-                edge_type,
-                direction,
-                &visibility,
-                reader,
-            ),
+            Some(visibility) => {
+                let neighbors = self.adjacency_manager.get_neighbors_visible(
+                    vid,
+                    edge_type,
+                    direction,
+                    &visibility,
+                    reader,
+                );
+                self.overlay_pinned_edges(vid, edge_type, direction, neighbors)
+            }
             None => self
                 .adjacency_manager
                 .get_neighbors(vid, edge_type, direction, reader),
+        }
+    }
+
+    /// Adds the edges of the buffers this view was pinned with to `neighbors`,
+    /// read from the shared adjacency manager.
+    ///
+    /// The manager lists an edge under the versions storage gives it, and
+    /// storage never learns the version of a state that was replaced before
+    /// its flush: an edge created before the pin, unflushed, and updated or
+    /// deleted after it is written once, at the later version, and would be
+    /// missing here as soon as the manager reads it back from storage. The
+    /// pinned buffers still hold it as the transaction saw it.
+    fn overlay_pinned_edges(
+        &self,
+        vid: uni_common::core::id::Vid,
+        edge_type: u32,
+        direction: crate::storage::direction::Direction,
+        mut neighbors: Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)>,
+    ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
+        use crate::storage::direction::Direction;
+        use uni_common::graph::simple_graph::Direction as SimpleDirection;
+
+        let Some(chain) = &self.pinned_l0 else {
+            return neighbors;
+        };
+        let from_storage = neighbors.len();
+        for (age, layer) in chain.newest_first().enumerate() {
+            let first = neighbors.len();
+            let l0 = layer.read();
+            for &dir in direction.expand() {
+                let simple = match dir {
+                    Direction::Incoming => SimpleDirection::Incoming,
+                    _ => SimpleDirection::Outgoing,
+                };
+                for edge in l0.graph.neighbors(vid, simple) {
+                    if edge.edge_type == edge_type && !l0.is_tombstoned(edge.eid) {
+                        let neighbor = match simple {
+                            SimpleDirection::Outgoing => edge.dst_vid,
+                            SimpleDirection::Incoming => edge.src_vid,
+                        };
+                        neighbors.push((neighbor, edge.eid));
+                    }
+                }
+            }
+            drop(l0);
+            // The newest buffer that knows an edge decides.
+            if neighbors.len() > first {
+                for newer in chain.newest_first().take(age) {
+                    let newer = newer.read();
+                    let mut index = 0;
+                    neighbors.retain(|&(_, eid)| {
+                        index += 1;
+                        index <= first || !newer.is_tombstoned(eid)
+                    });
+                }
+            }
+        }
+        if neighbors.len() > from_storage {
+            // The order and uniqueness the adjacency manager promises.
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+        neighbors
+    }
+
+    /// Adds to `out` the endpoints, along `direction`, of every edge of
+    /// `edge_types` in the buffers this view was pinned with: the vertices
+    /// [`Self::neighbors`] can return a neighbor for only because of them.
+    pub fn collect_pinned_edge_sources(
+        &self,
+        edge_types: &[u32],
+        direction: crate::storage::direction::Direction,
+        out: &mut std::collections::HashSet<uni_common::core::id::Vid>,
+    ) {
+        let Some(chain) = &self.pinned_l0 else {
+            return;
+        };
+        for layer in chain.newest_first() {
+            crate::runtime::l0_visibility::collect_l0_edge_sources(
+                &layer.read(),
+                edge_types,
+                direction,
+                out,
+            );
         }
     }
 
@@ -3243,12 +3349,15 @@ impl StorageManager {
         direction: crate::storage::direction::Direction,
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         match self.edge_visibility() {
-            Some(visibility) => self.adjacency_manager.get_neighbors_visible_best_effort(
-                vid,
-                edge_type,
-                direction,
-                &visibility,
-            ),
+            Some(visibility) => {
+                let neighbors = self.adjacency_manager.get_neighbors_visible_best_effort(
+                    vid,
+                    edge_type,
+                    direction,
+                    &visibility,
+                );
+                self.overlay_pinned_edges(vid, edge_type, direction, neighbors)
+            }
             None => self
                 .adjacency_manager
                 .get_neighbors_best_effort(vid, edge_type, direction),

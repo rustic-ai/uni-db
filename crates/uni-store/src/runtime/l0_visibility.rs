@@ -126,6 +126,28 @@ pub fn overlay_l0_neighbors(
     neighbors.sort_unstable();
 }
 
+/// Adds to `out` every vertex that lists an edge of `edge_types` along
+/// `direction` in `l0`, deleted ones included.
+pub fn collect_l0_edge_sources(
+    l0: &L0Buffer,
+    edge_types: &[u32],
+    direction: crate::storage::direction::Direction,
+    out: &mut std::collections::HashSet<Vid>,
+) {
+    use crate::storage::direction::Direction;
+    for edge in l0.graph.edges() {
+        if !edge_types.contains(&edge.edge_type) {
+            continue;
+        }
+        if matches!(direction, Direction::Outgoing | Direction::Both) {
+            out.insert(edge.src_vid);
+        }
+        if matches!(direction, Direction::Incoming | Direction::Both) {
+            out.insert(edge.dst_vid);
+        }
+    }
+}
+
 /// Look up a vertex property in the L0 chain.
 /// Returns the value if found, or None if not present in any L0 buffer.
 /// Does NOT check tombstones - caller should check `is_vertex_deleted` first.

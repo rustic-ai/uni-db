@@ -86,6 +86,15 @@ impl SnapshotView {
         )
     }
 
+    /// Pins `storage` to this view as its storage tier.
+    ///
+    /// Call it on the view a transaction was begun with, once: the pinned
+    /// manager reads storage at the view's version ceiling and keeps the
+    /// versions above it apart until it is dropped.
+    pub fn pin_storage(&mut self, storage: &crate::storage::manager::StorageManager) {
+        self.pinned_storage = Some(Arc::new(storage.pinned_to(self)));
+    }
+
     /// A [`QueryContext`] reading exactly this view's layers, newest first:
     /// [`Self::transaction`], then `main`, then `extra`.
     ///
