@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Row rules every reader of a table shares: a tombstone wins a tie of versions.
+//! Row rules every reader and writer of a table shares: a tombstone wins a
+//! tie of versions, and a delete names the rows it removes.
 
 // Rust guideline compliant
 
@@ -11,6 +12,7 @@ use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
 use uni_store::backend::lance::LanceDbBackend;
 use uni_store::backend::traits::StorageBackend;
+use uni_store::backend::types::FilterExpr;
 use uni_store::storage::main_edge::MainEdgeDataset;
 use uni_store::storage::main_vertex::MainVertexDataset;
 
@@ -101,6 +103,29 @@ async fn a_tie_of_versions_goes_to_the_tombstone() {
         }
     }
     assert!(wrong.is_empty(), "want deleted\n{}", wrong.join("\n"));
+}
+
+/// A filter that matches everything does not empty a table, as on a branch.
+#[tokio::test]
+async fn a_delete_without_a_condition_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let be = LanceDbBackend::connect(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let batch = MainVertexDataset::build_record_batch(
+        &[(Vid::new(1), vec!["N".to_string()], HashMap::new(), false, 1)],
+        None,
+        None,
+    )
+    .unwrap();
+    MainVertexDataset::write_batch(&be, batch).await.unwrap();
+    let table = MainVertexDataset::table_name();
+    let result = be.delete_rows(table, &FilterExpr::default()).await;
+    let left = be.count_rows(table, None).await.unwrap();
+    assert!(
+        result.is_err() && left == 1,
+        "delete returned {result:?}, {left} rows left"
+    );
 }
 
 /// A vertex that takes over the `ext_id` of one deleted in the same commit is

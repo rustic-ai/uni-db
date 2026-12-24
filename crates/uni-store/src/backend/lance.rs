@@ -896,6 +896,14 @@ impl StorageBackend for LanceDbBackend {
 
     async fn delete_rows(&self, table_name: &str, filter: &FilterExpr) -> Result<()> {
         self.ensure_writable(table_name)?;
+        // As on a branch: a filter that came out empty would empty the table.
+        if filter.is_trivially_true() {
+            return Err(anyhow!(
+                "delete_rows on '{table_name}' requires an explicit predicate; a \
+                 trivially-true filter would delete every row. Use \
+                 replace_table_atomic with no batches to clear a table deliberately."
+            ));
+        }
         let (mut dataset, ticket) = self.open_for_commit(table_name).await?;
         let read = dataset.version().version;
         dataset

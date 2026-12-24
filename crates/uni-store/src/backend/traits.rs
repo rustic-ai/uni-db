@@ -308,6 +308,12 @@ pub trait StorageBackend: Send + Sync + 'static {
     }
 
     /// Delete rows matching a filter expression.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a filter that is trivially true, which is what a filter built
+    /// from nothing comes out as. Clear a table with
+    /// [`Self::replace_table_atomic`] and no batches.
     async fn delete_rows(&self, table_name: &str, filter: &FilterExpr) -> Result<()>;
 
     /// Atomically replace a table's contents.
