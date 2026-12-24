@@ -33,6 +33,16 @@ pub trait ScalarPluginFn: Send + Sync {
     /// Returns an [`FnError`] for any per-call failure; this is wrapped into
     /// `UniError::Plugin` at the call site.
     fn invoke(&self, args: &[ColumnarValue], rows: usize) -> Result<ColumnarValue, FnError>;
+
+    /// Whether a statement declared this function
+    /// (`uni.plugin.declareFunction`), rather than the application
+    /// installing it.
+    ///
+    /// A declared function is called by its qualified name. Its local name
+    /// alone also calls it, unless something else has that name.
+    fn is_declared(&self) -> bool {
+        false
+    }
 }
 
 /// Static signature of a scalar plugin function.

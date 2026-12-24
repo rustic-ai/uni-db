@@ -107,6 +107,10 @@ impl ScalarPluginFn for DeclaredScalarFn {
         &self.signature
     }
 
+    fn is_declared(&self) -> bool {
+        true
+    }
+
     fn invoke(&self, args: &[ColumnarValue], rows: usize) -> Result<ColumnarValue, FnError> {
         if args.len() != self.arg_names.len() {
             return Err(FnError::new(

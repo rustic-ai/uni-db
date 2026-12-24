@@ -225,6 +225,9 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A Rhai aggregate that returns `"map"`, `"object"` or `"any"` returns that value**: a map, a list or a string. It returned a map or list as JSON text. Its declared type is `CypherValue`, not `LargeUtf8`.
 - **Session plugins shadow instance plugins** of the same name on every surface; aggregates, window functions and generators resolved the other way. Rename one if you relied on that.
 - **Zero-argument aggregates must implement `update_rows`**; a native one that implements only `update_batch` is refused at its first batch.
+- **Only the declarer, or a principal with `dbms`, replaces or drops a declaration.** Others get `UniError::AuthorizationDenied`. A session without a principal is the declarer `anonymous`. With no policy registered everyone has `dbms`.
+- **Built-in and natively registered names cannot be declared**, in any case, nor anything under `uni.`; the declaration was recorded, and some of them replaced the built-in. A stored declaration of such a name is listed as inactive after the upgrade; drop it and declare it under a name of your own. Names that differ in case only are one name.
+- **The local name of a declared function no longer replaces another function.** `acme.head` was called by every `head()`. `price()` still calls `acme.price` when nothing else is named `price`; use the full name.
 - **Trigger declarations are validated.** A malformed event filter or a `WHEN` predicate that does not compile is refused. A stored trigger with a malformed filter is listed inactive; drop and re-declare it.
 - **A read-mode procedure that declares writes is refused.** Declare it in write mode, and do not use `ExternalIo` to mark nondeterminism.
 - **Guest errors keep the guest's code** (`0x100` and above). Other guest failures are `0x06`, and an exhausted budget is `0x04`. Match the code; the message text changed.
@@ -311,6 +314,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
     - a call inside `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or a `UNION` is judged for the session's principal and by its policies, like any other;
     - a trigger whose action does not show all it reads needs every label, because it runs for no principal;
     - `DROP INDEX`, `DROP CONSTRAINT` and their procedures send the label they are on; `BACKUP`, `SHOW STATISTICS` and `uni.schema.labels()` send every label; `DETACH DELETE` sends every edge type.
+- **Anyone who could write could replace another principal's declared procedure**, and so run a body of their own with the rights of whoever called it next. See [Plugins](#plugins) for the new rule, and "Declared procedures, functions and triggers" in the trust and capabilities guide for what a caller still trusts.
 - **`session.watch()` ignored policies.** It now shows only labels and edge types the principal may read. A commit with hidden parts has `redacted` set and `mutation_count` 0. Loading a Python plugin into a session needs `dbms`.
 - **A dropped declaration kept running.** `uni.plugin.dropDeclared` left procedures callable and triggers firing until the database was reopened, and declaring a procedure again kept the old body. Both now take effect at once.
 - **`session.locy()` ran schema and administrative statements at once** (`CREATE LABEL`, `VACUUM`, `COPY`), though it refused the procedures that do the same. It refuses both; use `session.run()` or `tx.locy()`.

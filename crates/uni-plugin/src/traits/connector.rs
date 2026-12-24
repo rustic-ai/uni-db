@@ -46,6 +46,20 @@ impl Principal {
             capabilities: crate::CapabilitySet::new(),
         }
     }
+
+    /// The group of [`Self::unattended`].
+    pub const UNATTENDED_GROUP: &'static str = "uni.unattended";
+
+    /// What a stored statement runs as when nobody runs it, such as the
+    /// action of a declared trigger: [`Self::anonymous`] to a policy that
+    /// tells principals apart by id, in [`Self::UNATTENDED_GROUP`].
+    #[must_use]
+    pub fn unattended() -> Self {
+        Self {
+            groups: vec![Self::UNATTENDED_GROUP.to_owned()],
+            ..Self::anonymous()
+        }
+    }
 }
 
 /// Authentication failure cause.
@@ -118,7 +132,9 @@ pub struct Resource {
     /// Relationship types the query touches, `"*"` and every known type for a
     /// relationship with no type. `DETACH DELETE` touches every type.
     pub rel_types: Vec<String>,
-    /// Property keys the query reads or writes.
+    /// Keys of the property maps written in patterns (`(n:Doc {t: 1})`). Not
+    /// every property the query reads or writes: `n.t` is not listed, so this
+    /// is no ground to deny access to a property.
     pub properties: Vec<String>,
     /// Operations the query performs (`"read"`, `"write"`, `"delete"`, …).
     pub operations: Vec<String>,

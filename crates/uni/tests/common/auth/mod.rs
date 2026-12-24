@@ -1,4 +1,5 @@
 pub mod auth_session;
+pub mod authz_declared_owner;
 pub mod authz_deep_stack;
 pub mod authz_labels;
 pub mod authz_not_known;

@@ -224,15 +224,19 @@ impl TriggerPlugin for SyntheticTriggerPlugin {
             // runs in Write mode so `CREATE` / `SET` / `MERGE` land and
             // commit through the outer writer.
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async move {
-                    host_clone
-                        .execute_inner_query(
-                            &body,
-                            &params,
-                            uni_plugin::traits::procedure::ProcedureMode::Write,
-                        )
-                        .await
-                })
+                // It runs for no one, whoever committed.
+                tokio::runtime::Handle::current().block_on(uni_query::scoped_with_principal(
+                    Arc::new(uni_plugin::traits::connector::Principal::unattended()),
+                    async move {
+                        host_clone
+                            .execute_inner_query(
+                                &body,
+                                &params,
+                                uni_plugin::traits::procedure::ProcedureMode::Write,
+                            )
+                            .await
+                    },
+                ))
             })
             .map_err(|e| {
                 uni_query::typed_error::fn_error_with(

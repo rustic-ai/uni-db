@@ -176,6 +176,31 @@ impl Executor {
     }
 }
 
+/// Whether `name`, in any case, is a function of the engine: an aggregate,
+/// one the expression translator implements, or a built-in UDF.
+#[must_use]
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    static UDFS: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            let session = SessionContext::new();
+            // A failed registration leaves the names registered before it.
+            if let Err(e) = crate::query::df_udfs::register_cypher_udfs(&session) {
+                tracing::error!(error = %e, "could not list the built-in functions");
+            }
+            let state = session.state();
+            state
+                .scalar_functions()
+                .keys()
+                .map(|name| name.to_lowercase())
+                .collect()
+        });
+    uni_cypher::ast::is_builtin_aggregate_name(name)
+        || UDFS.contains(&name.to_lowercase())
+        // Only the translator refuses or replaces a call; an unknown name
+        // comes back as a placeholder whatever its arguments.
+        || (0..=3).any(|arity| placeholder_for(name, arity).is_none())
+}
+
 /// The UDF name a call to `name` with `arity` arguments leaves for the
 /// statement's registered functions to resolve, or `None` when the
 /// expression translator implements the call itself. A call the translator

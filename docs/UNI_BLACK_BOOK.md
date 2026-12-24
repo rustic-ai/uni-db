@@ -6686,6 +6686,8 @@ CALL uni.plugin.listDeclared()              // enumerate declared extensions
 CALL uni.plugin.dropDeclared('myco.discount')
 ```
 
+A declaration belongs to its `declared_by`. `Declarations` (`uni-plugin-custom`, `declarations.rs`) is the one path to declare, replace and drop: the caller must be the declarer or have `dbms`, asked of the policies through the host's `DeclarationAuthority` (`PolicyAuthority` in `uni-plugin-host`); no principal is the declarer `anonymous`, and a trigger's action (`Principal::unattended`) `anonymous (unattended)`. The check covers every spelling of the name and is made once the name is claimed for the transaction, so it holds until that ends; a transaction that rolls back gives the name back to the declarer it had. Names built in or natively registered are refused (`Declarations::is_native`, `uni_query::is_callable_name`), at open too, where such a record is kept inactive and active records are replayed first. A failed replacement leaves the previous declaration installed. A declared scalar's local name is registered only when nothing else has it (`ScalarPluginFn::is_declared`).
+
 ### Background Job Procedures (`uni.periodic.*`)
 
 Schedule recurring or one-shot maintenance jobs against registered `BackgroundJobProvider`s (see [Part XVII](#part-xvii-plugin-framework)). Schedules and job state are durable (`_BackgroundJob` node + `background_jobs.json`).

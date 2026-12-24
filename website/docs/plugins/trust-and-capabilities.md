@@ -405,6 +405,39 @@ are not affected.
 
 A policy should deny verbs it does not know.
 
+### Declared procedures, functions and triggers
+
+What `uni.plugin.declare*` declares belongs to the principal that declared it
+(`declared_by` in `uni.plugin.listDeclared()`):
+
+- **Only the declarer, or a principal with `dbms`, may replace or drop it.**
+  Anyone else gets `AuthorizationDenied`. The replacement belongs to whoever
+  replaced it. With no policy registered everyone has `dbms`.
+- **A session without a principal is one declarer, `anonymous`**, not all of them.
+  A trigger's action is a different one, `anonymous (unattended)`.
+- **Names that differ in case only are one name.** Declare it again with the
+  spelling it has, or drop it first.
+- **Built-in and natively registered names cannot be declared**, by anyone and in
+  any case: everything under `uni.`, the built-in functions, and the functions and
+  procedures of loaded plugins.
+- **The part after the dot is a second name of a declared function** (`price()` for
+  `acme.price()`), unless a built-in, a native or another declared function has it.
+  Call it by its full name.
+
+**What you trust when you call someone else's declaration.** The body of a
+procedure runs with *your* rights, not its declarer's:
+
+- Its declarer, or a principal with `dbms`, can replace the body at any time.
+- The declarer needed the rights the body showed when it was declared. A label
+  computed when the body runs is judged then, for you. If you may read `Secret` and
+  the declarer may not, such a body can copy what you read to where the declarer
+  reads it.
+- A declared function or aggregate computes a value from its arguments; it reads
+  and writes nothing.
+
+So call only procedures of principals you trust with everything you may read and
+write. Have shared procedures declared by one administrative principal.
+
 ## Quotas
 
 Per-call resource limits enforced today:

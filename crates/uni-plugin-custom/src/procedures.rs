@@ -344,11 +344,11 @@ impl ProcedurePlugin for DropDeclaredProcedure {
 
     fn invoke(
         &self,
-        _ctx: ProcedureContext<'_>,
+        ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
         let qname = extract_string(args, 0, "qname")?;
-        single_bool("removed", self.0.drop_declared(&qname)?)
+        single_bool("removed", self.0.drop_declared(&qname, &ctx)?)
     }
 }
 
@@ -414,7 +414,7 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
             active: true,
         };
 
-        single_bool("registered", self.0.declare(record)?)
+        single_bool("registered", self.0.declare(record, &ctx)?)
     }
 }
 
@@ -726,7 +726,7 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
             active: true,
         };
 
-        single_bool("registered", self.0.declare(record)?)
+        single_bool("registered", self.0.declare(record, &ctx)?)
     }
 }
 
@@ -848,7 +848,7 @@ macro_rules! declare_kind_procedure {
                 } else if let Some(synth) = self.0.procedures.as_ref() {
                     synth.admit(&record, &ctx, &self.0.registry.get()?)?;
                 }
-                single_bool("registered", self.0.declare(record)?)
+                single_bool("registered", self.0.declare(record, &ctx)?)
             }
         }
     };
@@ -936,10 +936,17 @@ fn extract_string(args: &[ColumnarValue], i: usize, name: &str) -> Result<String
 /// Principal id of the declaring caller, or `"anonymous"` when the
 /// invocation carries no principal. Shared by every `declare*`
 /// procedure to stamp [`DeclaredPlugin::declared_by`].
-fn principal_id(ctx: &ProcedureContext<'_>) -> String {
-    ctx.principal
-        .map(|p| p.id.clone())
-        .unwrap_or_else(|| "anonymous".to_owned())
+pub(crate) fn principal_id(ctx: &ProcedureContext<'_>) -> String {
+    use uni_plugin::traits::connector::Principal;
+    match ctx.principal {
+        // Whoever declared the trigger would otherwise replace, through it,
+        // what a session without a principal declared.
+        Some(p) if p.groups.iter().any(|g| g == Principal::UNATTENDED_GROUP) => {
+            format!("{} (unattended)", p.id)
+        }
+        Some(p) => p.id.clone(),
+        None => Principal::anonymous().id,
+    }
 }
 
 fn single_bool(col: &str, v: bool) -> Result<SendableRecordBatchStream, FnError> {
@@ -959,6 +966,7 @@ pub(crate) fn custom_to_fn_err(e: CustomError) -> FnError {
         CustomError::Persistence(_) => 0xB07,
         CustomError::Registration(_) => 0xB08,
         CustomError::CapabilityDenied(_) => 0xB09,
+        CustomError::OtherSpelling { .. } => 0xB0C,
     };
     FnError::new(code, e.to_string())
 }

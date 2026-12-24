@@ -290,7 +290,8 @@ optional fourth `deps_json` (default `'[]'`). The procedure yields
   and logged a warning. A declaration stored by such a release whose filter
   no longer parses is not installed when the database is reopened:
   `uni.plugin.listDeclared()` reports it with `active = false`, and
-  `uni.plugin.dropDeclared(qname)` removes it so it can be declared again.
+  `uni.plugin.dropDeclared(qname)` removes it so it can be declared again. Only the
+  principal that declared it, or one with `dbms`, may drop it.
 
 How a declared trigger behaves:
 

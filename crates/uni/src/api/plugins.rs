@@ -313,7 +313,12 @@ pub(crate) fn register_builtin_plugins(
         let plugin = uni_plugin_custom::CustomPlugin::new(Arc::clone(registry), persistence)
             .map_err(|e| uni_plugin::PluginError::internal(format!("uni-plugin-custom: {e}")))?
             .with_procedure_synthesizer(synthesizer)
-            .with_trigger_synthesizer(trigger_synthesizer);
+            .with_trigger_synthesizer(trigger_synthesizer)
+            .with_authority(Arc::new(
+                uni_plugin_host::declaration_authority::PolicyAuthority::new(Arc::clone(
+                    custom_functions,
+                )),
+            ));
         plugin.reactivate_into_registry().map_err(|e| {
             uni_plugin::PluginError::internal(format!("uni-plugin-custom reactivate: {e}"))
         })?;

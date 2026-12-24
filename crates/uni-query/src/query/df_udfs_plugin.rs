@@ -273,6 +273,27 @@ pub fn user_procedure_in(
         })
 }
 
+/// Whether a statement can call something `registry` holds, or that is built
+/// in, by `name`: a procedure, an algorithm or a function of any kind.
+///
+/// What `uni.plugin.declare*` asks before it gives a name to a declaration.
+#[must_use]
+pub fn is_callable_name(registry: &uni_plugin::PluginRegistry, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [name, lower.as_str()].iter().any(|n| {
+        user_procedure_in(registry, n).is_some()
+            || user_algorithm_in(registry, n).is_some()
+            || crate::query::executor::procedure::builtin_procedure_mode(n).is_some()
+            || aggregate_in(registry, n).is_some()
+    }) || crate::query::executor::function_names::is_builtin_function(name)
+        || registry
+            .iter_scalars()
+            .iter()
+            .map(|(q, _)| q)
+            .chain(registry.iter_locy_predicates().iter().map(|(q, _)| q))
+            .any(|q| q.to_string().eq_ignore_ascii_case(name))
+}
+
 /// The algorithm a user-written `CALL` name names in `registry`, under the
 /// namespace rules of [`user_procedure_in`].
 #[must_use]
@@ -490,7 +511,8 @@ impl PluginContext {
 /// the session registry in scope, then `instance` ([`resolve_plugin`]).
 ///
 /// Matches the names the DataFusion path registers a scalar under: its
-/// qualified name and its local name, case-insensitively.
+/// qualified name and its local name, case-insensitively. The local name of a
+/// declared function counts only when no other function has it.
 #[must_use]
 pub fn find_plugin_scalar(
     instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
@@ -500,13 +522,21 @@ pub fn find_plugin_scalar(
         uni_plugin::QName::candidate_splits(name)
             .find_map(|q| r.scalar_fn(&q))
             .or_else(|| {
-                r.iter_scalars()
-                    .into_iter()
-                    .find(|(q, _)| {
-                        q.to_string().eq_ignore_ascii_case(name)
-                            || q.local().eq_ignore_ascii_case(name)
-                    })
-                    .map(|(_, entry)| entry)
+                let mut named = Vec::new();
+                for (q, entry) in r.iter_scalars() {
+                    if q.to_string().eq_ignore_ascii_case(name) {
+                        return Some(entry);
+                    }
+                    if q.local().eq_ignore_ascii_case(name) {
+                        named.push(entry);
+                    }
+                }
+                let native = named.iter().position(|e| !e.function.is_declared());
+                match native {
+                    Some(i) => Some(named.swap_remove(i)),
+                    None if named.len() == 1 => named.pop(),
+                    None => None,
+                }
             })
     })
 }
@@ -607,7 +637,11 @@ pub fn register_plugin_scalar_udfs(
     ctx: &SessionContext,
     plugin_registry: &uni_plugin::PluginRegistry,
 ) -> DFResult<()> {
-    for (qname, entry) in plugin_registry.iter_scalars() {
+    let (declared, native): (Vec<_>, Vec<_>) = plugin_registry
+        .iter_scalars()
+        .into_iter()
+        .partition(|(_, entry)| entry.function.is_declared());
+    for (qname, entry) in native {
         let local = qname.local();
         let lower_local = local.to_lowercase();
         let upper_local = local.to_uppercase();
@@ -631,6 +665,34 @@ pub fn register_plugin_scalar_udfs(
             qname.to_string(),
             Arc::clone(&entry),
         )));
+    }
+
+    // A declared function takes no name that something else has: its local
+    // name could be that of a built-in, or of another principal's function,
+    // whose callers would then have run it.
+    let locals: Vec<String> = declared
+        .iter()
+        .map(|(qname, _)| qname.local().to_lowercase())
+        .collect();
+    let taken = |name: &str| ctx.state_ref().read().scalar_functions().contains_key(name);
+    let add = |name: String, entry: &std::sync::Arc<uni_plugin::registry::ScalarEntry>| {
+        ctx.register_udf(ScalarUDF::new_from_impl(PluginScalarUdf::new(
+            name,
+            Arc::clone(entry),
+        )));
+    };
+    for ((qname, entry), lower) in declared.iter().zip(&locals) {
+        let full = qname.to_string();
+        if !taken(&full) {
+            add(full, entry);
+        }
+        let upper = lower.to_uppercase();
+        if locals.iter().filter(|l| *l == lower).count() == 1 && !taken(lower) && !taken(&upper) {
+            add(lower.clone(), entry);
+            if upper != *lower {
+                add(upper, entry);
+            }
+        }
     }
 
     // Locy filter predicates are exposed as boolean-returning scalar UDFs so a

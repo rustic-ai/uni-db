@@ -70,8 +70,21 @@ pub enum CustomError {
     BodyParse(String),
 
     /// Declared qname conflicts with an existing native registration.
-    #[error("declared qname `{0}` is shadowed by a native plugin registration")]
+    #[error(
+        "`{0}` is the name of something built in or natively registered, which no declaration replaces"
+    )]
     NativeShadow(String),
+
+    /// The name is declared with another spelling, which names the same.
+    #[error(
+        "`{qname}` is already declared as `{declared}`: names that differ in case only are one name"
+    )]
+    OtherSpelling {
+        /// The name of the new declaration.
+        qname: String,
+        /// The name it is declared under.
+        declared: String,
+    },
 
     /// Declared plugin depends on a missing or already-dropped qname.
     #[error("declared plugin `{dependent}` depends on missing `{dep}`")]
@@ -112,7 +125,11 @@ pub struct DeclaredPlugin {
     pub signature_json: String,
     /// Qualified names of other declared plugins this depends on.
     pub dependencies: Vec<String>,
-    /// Principal id that declared this plugin.
+    /// Id of the principal that declared this plugin, `"anonymous"` for a
+    /// session without one.
+    ///
+    /// Only that principal, or one with the `dbms` right, may replace or drop
+    /// the declaration.
     pub declared_by: String,
     /// Whether this declaration is active (shadowed declarations are
     /// inactive until the shadowing native plugin is removed).
@@ -151,7 +168,33 @@ pub struct CustomPlugin {
     /// triggers are recorded + persisted but no `TriggerPlugin` is
     /// registered (record-only, same as procedures without a synthesizer).
     trigger_synthesizer: Option<Arc<dyn TriggerBodySynthesizer>>,
+    /// What the host knows about names and rights. Without it the names of
+    /// the registry are still kept, and only a declarer replaces or drops
+    /// its own.
+    authority: Option<Arc<dyn DeclarationAuthority>>,
     manifest: std::sync::OnceLock<uni_plugin::PluginManifest>,
+}
+
+/// Host callback that says which names may be declared, and by whom.
+///
+/// A declared body runs for whoever calls it, with their rights. Were any
+/// principal allowed to replace a declaration, the next caller would run a
+/// body of that principal's under a name it trusts.
+pub trait DeclarationAuthority: Send + Sync + std::fmt::Debug {
+    /// Whether `qname` names something built in or natively registered.
+    ///
+    /// Asked for a name that has no active declaration, so whatever it finds
+    /// in `registry` is not one.
+    fn is_native(&self, qname: &str, registry: &PluginRegistry) -> bool;
+
+    /// Whether the principal of `ctx` has the `dbms` right, with which it may
+    /// replace or drop what others declared.
+    fn administers(
+        &self,
+        qname: &str,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> bool;
 }
 
 /// Host callback that turns a declared-procedure record into an
@@ -300,8 +343,17 @@ impl CustomPlugin {
             persistence,
             procedure_synthesizer: None,
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Attach the host's [`DeclarationAuthority`], before
+    /// [`Self::reactivate_into_registry`].
+    #[must_use]
+    pub fn with_authority(mut self, authority: Arc<dyn DeclarationAuthority>) -> Self {
+        self.authority = Some(authority);
+        self
     }
 
     /// Attach a host-side synthesizer so declared procedures (and
@@ -370,11 +422,33 @@ impl CustomPlugin {
     pub fn reactivate_into_registry(&self) -> Result<(), CustomError> {
         let declarations = self.declarations();
         let mut records = self.store.list();
-        records.sort_by_key(|a| a.dependencies.len());
+        // The active ones first: a record that was shadowed must not take the
+        // place of the declaration it was shadowed by. An earlier release
+        // recorded `lib.P` beside another principal's `lib.p`, which are one
+        // name to the registry, and the order of the spellings decided.
+        records.sort_by_key(|r| (!r.active, r.dependencies.len()));
         for record in records {
-            let install_result = declarations.install_into(&self.registry, &record);
+            let install_result = if declarations.is_native(&record.qname, &self.registry) {
+                Err(CustomError::NativeShadow(record.qname.clone()))
+            } else if declarations.installs(&record) {
+                declarations.install_into(&self.registry, &record)
+            } else {
+                // Record-only: nothing installs its kind here.
+                continue;
+            };
             let mut record = record;
             match install_result {
+                Ok(()) if !record.active => {
+                    record.active = true;
+                    self.store.replace(record.clone());
+                    if let Err(e) = self.persistence.save(&record) {
+                        tracing::error!(
+                            error = %e,
+                            "could not persist that a declaration is active again; it will be \
+                             re-derived on the next restart",
+                        );
+                    }
+                }
                 Ok(()) => {}
                 // A stored trigger declaration that no longer parses (an event
                 // filter an earlier release accepted and ignored, such as a
@@ -431,6 +505,7 @@ impl CustomPlugin {
         );
         declarations.procedures = self.procedure_synthesizer.clone();
         declarations.triggers = self.trigger_synthesizer.clone();
+        declarations.authority = self.authority.clone();
         declarations
     }
 
@@ -532,8 +607,9 @@ pub mod procedures;
 #[derive(Debug, Default)]
 pub struct DeclaredPluginStore {
     by_qname: std::sync::RwLock<std::collections::BTreeMap<String, DeclaredPlugin>>,
-    /// The qnames with an uncommitted change: which transaction made it, and
-    /// how many it made.
+    /// The qnames with an uncommitted change, in lower case, which is what the
+    /// registry tells them apart by: which transaction made it, and how many
+    /// it made.
     claims: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
 }
 
@@ -544,7 +620,9 @@ impl DeclaredPluginStore {
         Self::default()
     }
 
-    /// Reserves `qname` for a change by `owner`, until [`Self::release`].
+    /// Reserves `qname`, in any spelling, for a change by `owner`, until
+    /// [`Self::release`]. Owner `0`, a call outside a transaction, shares
+    /// nothing with another one.
     ///
     /// # Errors
     ///
@@ -558,21 +636,25 @@ impl DeclaredPluginStore {
     ) -> Result<(), String> {
         let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
         for name in std::iter::once(qname).chain(dependencies.iter().map(String::as_str)) {
-            if claims.get(name).is_some_and(|(by, _)| *by != owner) {
+            if claims
+                .get(&name.to_lowercase())
+                .is_some_and(|(by, _)| *by != owner || owner == 0)
+            {
                 return Err(name.to_owned());
             }
         }
-        claims.entry(qname.to_owned()).or_insert((owner, 0)).1 += 1;
+        claims.entry(qname.to_lowercase()).or_insert((owner, 0)).1 += 1;
         Ok(())
     }
 
     /// Ends one change of `qname`.
     pub(crate) fn release(&self, qname: &str) {
         let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
-        if let Some((_, changes)) = claims.get_mut(qname) {
+        let qname = qname.to_lowercase();
+        if let Some((_, changes)) = claims.get_mut(&qname) {
             *changes -= 1;
             if *changes == 0 {
-                claims.remove(qname);
+                claims.remove(&qname);
             }
         }
     }
@@ -639,6 +721,15 @@ impl DeclaredPluginStore {
             .expect("declared-plugin lock poisoned")
             .get(qname)
             .cloned()
+    }
+
+    /// The declarations of `qname` in any spelling.
+    ///
+    /// Names that differ in case only are one name to the registry.
+    #[must_use]
+    pub fn get_any_case(&self, qname: &str) -> Vec<DeclaredPlugin> {
+        let map = self.by_qname.read().expect("declared-plugin lock poisoned");
+        spelled(&map, qname).into_iter().cloned().collect()
     }
 
     /// Drop a declared plugin.
@@ -713,6 +804,17 @@ impl DeclaredPluginStore {
             .cloned()
             .collect()
     }
+}
+
+/// The records of `qname` in any spelling.
+fn spelled<'a>(
+    map: &'a std::collections::BTreeMap<String, DeclaredPlugin>,
+    qname: &str,
+) -> Vec<&'a DeclaredPlugin> {
+    let lower = qname.to_lowercase();
+    map.values()
+        .filter(|p| p.qname.to_lowercase() == lower)
+        .collect()
 }
 
 fn would_introduce_cycle(
@@ -927,6 +1029,7 @@ mod tests {
             persistence: Arc::new(NullPersistence),
             procedure_synthesizer: Some(synth.clone()),
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         };
         plugin
@@ -961,6 +1064,7 @@ mod tests {
             persistence: Arc::new(NullPersistence),
             procedure_synthesizer: None, // no synthesizer
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         };
         plugin
