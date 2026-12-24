@@ -12,7 +12,7 @@
 //! behind, and leaves everything barred as it was.
 //!
 //! The generator does not aim at any known hole. It draws names from a pool
-//! of six, so that a pattern often names what an earlier clause bound to a
+//! of ten, so that a pattern often names what an earlier clause bound to a
 //! node, a map, a number or a null, or has just dropped.
 //!
 //! Property keys are not barred: a request lists only those of inline maps.
@@ -345,8 +345,32 @@ enum Kind {
     Other,
 }
 
-/// The names statements bind. An underscore or a dot must not make a difference.
-const NAMES: [&str; 6] = ["a", "b", "`d.e`", "r", "_s", "x"];
+/// The names statements bind. An underscore, or a character that separates
+/// names somewhere, must not make a difference.
+const NAMES: [&str; 10] = [
+    "a", "b", "`d.e`", "`a:b`", "`a|b`", "`a``b`", "`a/b`", "r", "_s", "x",
+];
+
+/// Labels nothing has. Each is one name, not the ones it seems to hold.
+const ODD_LABELS: [&str; 7] = [
+    ":`Secret:Secret`",
+    ":`Doc:Secret`",
+    ":`Secret|Doc`",
+    ":`Secret```",
+    ":`Doc/Secret`",
+    ":`Secret.t`",
+    ":``",
+];
+
+/// Relationship types nothing has.
+const ODD_TYPES: [&str; 6] = [
+    ":`HID:HID`",
+    ":`LIKES|HID`",
+    ":`HID|HID`",
+    ":`HID```",
+    ":`LIKES/HID`",
+    ":`HID.t`",
+];
 
 /// Writes random statements.
 struct Gen {
@@ -425,7 +449,8 @@ impl Gen {
         let (name, held) = self.element(Kind::Node);
         let label = match self.rng.random_range(0..40) {
             0 => ":Secret",
-            1..=3 => "",
+            1 => self.of(&ODD_LABELS),
+            2..=3 => "",
             4..=33 if held && name.is_some() => "",
             _ => ":Doc",
         };
@@ -438,7 +463,8 @@ impl Gen {
         let (name, held) = self.element(Kind::Edge);
         let rel_type = match self.rng.random_range(0..40) {
             0 => ":HID",
-            1..=2 => "",
+            1 => self.of(&ODD_TYPES),
+            2 => "",
             3..=30 if held && name.is_some() => "",
             31..=33 => ":MIX",
             _ => ":LIKES",
@@ -561,7 +587,11 @@ impl Gen {
             return self.number();
         }
         match self.rng.random_range(0..30) {
-            0..=8 => format!("{}.{}", self.entity(), self.of(&["t", "n"])),
+            0..=8 => format!(
+                "{}.{}",
+                self.entity(),
+                self.of(&["t", "n", "t", "n", "t", "n", "`t:n`", "`n|t`", "`n/t`"])
+            ),
             9 | 10 => self.entity(),
             11 => format!("labels({})", self.entity()),
             12 => format!("type({})", self.entity()),
