@@ -265,11 +265,14 @@
   Arrow filter and in the `Filter` above. No key bound on a pinned view (a
   transaction's included) or a fork. A key may admit more rows than the
   predicate, never fewer.
-- **An index name names one index.** `Schema::scalar_index_name_clash` refuses
-  a scalar index whose name another index holds with another label or
-  property list; re-declaring the same index is not a clash. Check "already
-  recorded" with `records_scalar_index` (name, label and properties), never by
-  name alone: a name-only check let a refused type in as "recorded".
+- **An index name names one index, of any kind.** `Schema::index_name_clash`
+  refuses an index (scalar, vector, full-text, inverted, sparse or JSON
+  full-text) whose name another index holds with another kind, label or
+  property list; re-declaring the same index is not a clash. Made-up names
+  clash too: `fts_A_B_c` is the index on `A(B_c)` and on `A_B(c)`. Check
+  "already recorded" for a scalar index with `records_scalar_index` (name,
+  label and properties), never by name alone: a name-only check let a refused
+  type in as "recorded".
 - **An update of a flushed vertex keeps its stored `created_at`**:
   `Writer::write_vertex_row` carries it into the L0 row (batched for SET/REMOVE
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
