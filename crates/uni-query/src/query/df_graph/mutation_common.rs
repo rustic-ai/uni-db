@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::{Path, Properties, Value};
+use uni_common::{Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
 use uni_plugin::metered::OperatorMeter;
 use uni_store::QueryContext;
@@ -291,71 +291,18 @@ async fn collect_and_fetch_vertex_prefetch(
     Ok(prefetch)
 }
 
-/// Extract (vid, labels) from a bound vertex value (`Value::Node` or a
-/// `Value::Map` that has the `_vid`/`_labels` shape produced by the
-/// planner). Returns `None` for edges, paths, scalars, or untyped maps.
+/// The id and labels of a bound node; `None` for anything else.
 fn vertex_vid_and_labels(val: &Value) -> Option<(Vid, Vec<String>)> {
     match val {
         Value::Node(node) => Some((node.vid, node.labels.clone())),
-        Value::Map(map) => {
-            // Requiring `_vid` to be a `Value::Int` meant every other spelling
-            // of the same id resolved to `None`, and `None` here is not an
-            // error — the row is dropped, so the SET or DELETE reports success
-            // having touched nothing. `entity_ref_from_map` accepts every
-            // spelling and still refuses an edge, which is what the `_eid`
-            // guard here used to do by hand.
-            let vid = match uni_common::value::entity_ref_from_map(map) {
-                Some(uni_common::value::EntityRef::Vertex(vid)) => vid,
-                _ => return None,
-            };
-            let labels = map
-                .get("_labels")
-                .and_then(|v| match v {
-                    Value::List(items) => Some(
-                        items
-                            .iter()
-                            .filter_map(|x| {
-                                if let Value::String(s) = x {
-                                    Some(s.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            Some((vid, labels))
-        }
         _ => None,
     }
 }
 
-/// Extract (eid, type_name) from a bound edge value. Mirrors
-/// [`vertex_vid_and_labels`] for the edge case. The type name is
-/// resolved from `_type_name` (string) or `_type` (string) on map-encoded
-/// edges, and from `Value::Edge::edge_type` on typed edges.
+/// The id and type name of a bound relationship; `None` for anything else.
 fn edge_eid_and_type(val: &Value) -> Option<(Eid, String)> {
     match val {
         Value::Edge(edge) => Some((edge.eid, edge.edge_type.clone())),
-        Value::Map(map) => {
-            // Must be edge-shaped, and the id may be spelled several ways —
-            // see the vertex twin above for why a silent `None` is costly here.
-            let eid = match uni_common::value::entity_ref_from_map(map) {
-                Some(uni_common::value::EntityRef::Edge(eid)) => eid,
-                _ => return None,
-            };
-            // Through the accessor, so every spelling of the type resolves
-            // here and not just the two this knew. An id cannot become a name
-            // without the schema, and the empty string is what this reported
-            // for an unreadable type before.
-            let type_name = val
-                .edge_type_ref()
-                .and_then(|t| t.name().map(str::to_string))
-                .unwrap_or_default();
-            Some((eid, type_name))
-        }
         _ => None,
     }
 }
@@ -367,10 +314,8 @@ fn edge_eid_and_type(val: &Value) -> Option<(Eid, String)> {
 /// second pass that parsed it as JSON made `UNWIND ['123'] AS c CREATE (:A
 /// {code: c})` store the integer 123.
 ///
-/// NOTE: This does NOT merge system fields (like `n._vid`) into bare variable
-/// maps. The raw column names are preserved so that `rows_to_batches` can
-/// reconstruct the RecordBatch with the same schema. System field merging
-/// happens later in `Executor::record_batches_to_rows()` for user-facing output.
+/// The raw column names (like `n._vid`) are preserved so that
+/// `rows_to_batches` can reconstruct the RecordBatch with the same schema.
 pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Value>>> {
     let mut rows = Vec::new();
 
@@ -387,17 +332,12 @@ pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Va
                     column.as_ref(),
                     row_idx,
                     arrow_convert::field_type_hint(field),
-                )?
-                .canonical_entity();
+                )?;
 
                 row.insert(field.name().clone(), value);
             }
 
-            // Also merge system fields into bare variable maps for the write helpers.
-            // The write helpers (execute_set_items_locked, etc.) expect variables
-            // as bare Maps with _vid/_labels inside. We do this AFTER preserving
-            // the raw keys so rows_to_batches can reconstruct the schema.
-            merge_system_fields_for_write(&mut row);
+            bind_flattened_entities(&mut row);
 
             rows.push(row);
         }
@@ -491,80 +431,40 @@ fn normalize_edge_field_names(map: &mut HashMap<String, Value>) {
     }
 }
 
-/// Merge system fields into bare variable maps for write helper consumption.
+/// Binds every variable the row holds only as dotted columns.
 ///
-/// The write helpers expect variables like `n` to be a Map containing `_vid`, `_labels`, etc.
-/// This merges dotted columns (like `n._vid`, `n._labels`) into the variable Map,
-/// while KEEPING the dotted columns in the row so `rows_to_batches` still works.
-fn merge_system_fields_for_write(row: &mut HashMap<String, Value>) {
-    // Vertex system fields (overwrite into the bare map) and edge system fields
-    // (insert only if absent) that should be copied from dotted columns.
-    const VERTEX_FIELDS: &[&str] = &["_vid", "_labels"];
-    const EDGE_FIELDS: &[&str] = &["_eid", "_type", "_src_vid", "_dst_vid"];
-
-    // Collect all variable names that have dotted columns (var.field).
+/// The write helpers read `n` itself; an operator that flattened it (a
+/// schemaless traversal's relationship) left `n._eid`, `n._type`, ... alone.
+/// The dotted columns stay, so [`rows_to_batches`] can rebuild the batch. A
+/// row that holds `n` keeps the value it holds: a user's map beside such
+/// columns is not the element they describe.
+fn bind_flattened_entities(row: &mut HashMap<String, Value>) {
     let dotted_vars: HashSet<String> = row
         .keys()
-        .filter_map(|key| key.find('.').map(|pos| key[..pos].to_string()))
+        .filter_map(|key| key.split_once('.').map(|(var, _)| var.to_owned()))
+        .filter(|var| !row.contains_key(var))
         .collect();
-
-    // For each variable with dotted columns, ensure a bare Map exists.
-    // If the variable is only represented via dotted columns (e.g., edge from
-    // TraverseMainByType), assemble a Map from those columns.
-    for var in &dotted_vars {
-        if !row.contains_key(var) {
-            let prefix = format!("{var}.");
-            let mut map: HashMap<String, Value> = row
-                .iter()
-                .filter_map(|(k, v)| {
-                    k.strip_prefix(prefix.as_str())
-                        .map(|field| (field.to_string(), v.clone()))
-                })
-                .collect();
-            normalize_edge_field_names(&mut map);
-            if !map.is_empty() {
-                row.insert(var.clone(), Value::Map(map));
-            }
-        }
+    for var in dotted_vars {
+        let value = flattened_value(row, &var);
+        row.insert(var, value);
     }
+}
 
-    // Merge system fields from dotted columns into bare Maps and normalize edge names.
-    // Single pass: vertex fields overwrite, edge fields insert-if-absent, then normalize.
-    let bare_vars: Vec<String> = row
-        .keys()
-        .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
-        .cloned()
+/// The value of `var` made of its dotted columns in `row`: the node or
+/// relationship they describe, else a map of them.
+///
+/// A statement cannot name a column `n._vid`, so an identity among them is the
+/// engine's.
+pub(crate) fn flattened_value(row: &HashMap<String, Value>, var: &str) -> Value {
+    let mut map: HashMap<String, Value> = row
+        .iter()
+        .filter_map(|(k, v)| {
+            let field = k.strip_prefix(var)?.strip_prefix('.')?;
+            Some((field.to_string(), v.clone()))
+        })
         .collect();
-
-    for var in &bare_vars {
-        // Collect dotted values to merge (avoids borrowing row mutably while reading)
-        let vertex_vals: Vec<(&str, Value)> = VERTEX_FIELDS
-            .iter()
-            .filter_map(|&field| {
-                row.get(&format!("{var}.{field}"))
-                    .cloned()
-                    .map(|v| (field, v))
-            })
-            .collect();
-        let edge_vals: Vec<(&str, Value)> = EDGE_FIELDS
-            .iter()
-            .filter_map(|&field| {
-                row.get(&format!("{var}.{field}"))
-                    .cloned()
-                    .map(|v| (field, v))
-            })
-            .collect();
-
-        if let Some(Value::Map(map)) = row.get_mut(var) {
-            for (field, v) in vertex_vals {
-                map.insert(field.to_string(), v);
-            }
-            for (field, v) in edge_vals {
-                map.entry(field.to_string()).or_insert(v);
-            }
-            normalize_edge_field_names(map);
-        }
-    }
+    normalize_edge_field_names(&mut map);
+    Value::Map(map).canonical_entity()
 }
 
 /// Convert row-based HashMaps back to RecordBatches.
@@ -628,7 +528,10 @@ fn value_column_to_arrow(
         .get("cv_encoded")
         .is_some_and(|v| v == "true");
 
-    if BlobEncoding::of_field(field) == BlobEncoding::Raw {
+    if *arrow_type == DataType::Null && values.iter().all(Value::is_null) {
+        // `WITH null AS n SET n.t = 1`, which changes nothing.
+        Ok(arrow_array::new_null_array(arrow_type, values.len()))
+    } else if BlobEncoding::of_field(field) == BlobEncoding::Raw {
         // A declared `Bytes` column, whose readers take the cells verbatim.
         Ok(encode_as_raw_binary(values))
     } else if *arrow_type == DataType::LargeBinary || is_cv_encoded {
@@ -944,40 +847,30 @@ impl DeleteCollector {
         }
     }
 
-    fn add(&mut self, val: Value) {
-        if val.is_null() {
-            return;
-        }
-
-        // Try to resolve value as a Path (native or map-encoded).
-        let path = match &val {
-            Value::Path(p) => Some(p.clone()),
-            _ => Path::try_from(&val).ok(),
-        };
-
-        if let Some(path) = path {
-            for edge in &path.edges {
-                if !self.dedup || self.seen_eids.insert(edge.eid.as_u64()) {
-                    self.edge_vals.push(Value::Edge(edge.clone()));
+    /// Collects what one `DELETE` value names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a type error for a value that is not a node, relationship,
+    /// path or null.
+    fn add(&mut self, val: Value) -> Result<()> {
+        match val {
+            Value::Null => {}
+            Value::Path(path) => {
+                for edge in path.edges {
+                    if !self.dedup || self.seen_eids.insert(edge.eid.as_u64()) {
+                        self.edge_vals.push(Value::Edge(edge));
+                    }
+                }
+                for node in path.nodes {
+                    self.add_node(node.vid, Some(node.labels));
                 }
             }
-            for node in &path.nodes {
-                self.add_node(node.vid, Some(node.labels.clone()));
-            }
-            return;
+            Value::Node(node) => self.add_node(node.vid, Some(node.labels)),
+            Value::Edge(_) => self.edge_vals.push(val),
+            other => return Err(crate::query::executor::write::not_deletable(&other)),
         }
-
-        // Not a path -- try as a node (by VID).
-        if let Ok(vid) = Executor::vid_from_value(&val) {
-            let labels = Executor::extract_labels_from_node(&val);
-            self.add_node(vid, labels);
-            return;
-        }
-
-        // Otherwise treat as an edge value.
-        if matches!(&val, Value::Map(_) | Value::Edge(_)) {
-            self.edge_vals.push(val);
-        }
+        Ok(())
     }
 
     fn add_node(&mut self, vid: Vid, labels: Option<Vec<String>>) {
@@ -1440,7 +1333,7 @@ async fn apply_mutations(
                         .evaluate_expr(expr, row, pm, params, ctx)
                         .await
                         .map_err(|e| df_err("DELETE eval failed", e))?;
-                    collector.add(val);
+                    collector.add(val).map_err(|e| df_err("DELETE failed", e))?;
                 }
             }
 
@@ -2015,15 +1908,15 @@ mod tests {
         let field = Field::new("n", DataType::LargeBinary, true).with_metadata(metadata);
         let schema = Arc::new(Schema::new(vec![field]));
 
-        // A node's entity map, as the engine encodes one (`_vid` and `_labels`).
-        let mut node_map = HashMap::new();
-        node_map.insert("name".to_string(), Value::String("Alice".into()));
-        node_map.insert("_vid".to_string(), Value::Int(1));
-        node_map.insert("_labels".to_string(), Value::List(vec![]));
-        let map_val = Value::Map(node_map);
+        // A node, as the engine encodes one. A map with its fields is a map.
+        let node = Value::Node(uni_common::Node {
+            vid: uni_common::Vid::from(1),
+            labels: Vec::new(),
+            properties: HashMap::from([("name".to_owned(), Value::from("Alice"))]),
+        });
 
         // Encode to CypherValue bytes
-        let encoded = uni_common::cypher_value_codec::encode(&map_val);
+        let encoded = uni_common::cypher_value_codec::encode(&node);
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(
@@ -2036,11 +1929,8 @@ mod tests {
         let rows = batches_to_rows(&[batch]).unwrap();
         assert_eq!(rows.len(), 1);
 
-        // The decoded value is the entity itself, in its native form: the
-        // decoder canonicalises an entity map so one entity has one encoding
-        // (#234). Asserting identity and properties rather than the variant is
-        // the stronger check — it is what the round-trip has to preserve, and it
-        // holds whichever encoding the decoder settles on.
+        // Asserting identity and properties rather than the variant is the
+        // stronger check: it is what the round-trip has to preserve.
         let val = rows[0].get("n").unwrap();
         assert_eq!(
             val.entity_vid(),

@@ -32,7 +32,7 @@ use uni_store::storage::direction::Direction;
 
 use super::GraphExecutionContext;
 use super::pattern_comprehension::TraversalStep;
-use crate::query::df_graph::common::{block_on_scoped, column_as_vid_array};
+use crate::query::df_graph::common::{block_on_scoped, bound_node_vids};
 
 /// A property equality predicate extracted from a node pattern's property map.
 ///
@@ -191,23 +191,8 @@ impl PhysicalExpr for PatternExistsExecExpr {
         let num_rows = batch.num_rows();
 
         // Step 1: Extract anchor VIDs from the input batch.
-        let anchor_col = if let Some(col) = batch.column_by_name(&self.anchor_column) {
-            col
-        } else if let Some(var_name) = self.anchor_column.strip_suffix("._vid") {
-            batch.column_by_name(var_name).ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "PatternExists: anchor column '{}' not found in batch schema: {:?}",
-                    self.anchor_column,
-                    batch
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().as_str())
-                        .collect::<Vec<_>>()
-                ))
-            })?
-        } else {
-            return Err(DataFusionError::Execution(format!(
+        let anchor_vid_cow = bound_node_vids(batch, &self.anchor_column)?.ok_or_else(|| {
+            DataFusionError::Execution(format!(
                 "PatternExists: anchor column '{}' not found in batch schema: {:?}",
                 self.anchor_column,
                 batch
@@ -216,9 +201,8 @@ impl PhysicalExpr for PatternExistsExecExpr {
                     .iter()
                     .map(|f| f.name().as_str())
                     .collect::<Vec<_>>()
-            )));
-        };
-        let anchor_vid_cow = column_as_vid_array(anchor_col.as_ref())?;
+            ))
+        })?;
         let anchor_vids: &UInt64Array = &anchor_vid_cow;
 
         // Step 2: Warm CSR for all edge types in the traversal.
@@ -262,12 +246,7 @@ impl PhysicalExpr for PatternExistsExecExpr {
             // so we check adjacency to a specific node rather than any neighbor.
             let bound_target_vids: Option<std::borrow::Cow<'_, UInt64Array>> =
                 if let Some(Some(col_name)) = self.bound_target_columns.get(step_idx) {
-                    let col = batch.column_by_name(col_name).or_else(|| {
-                        col_name
-                            .strip_suffix("._vid")
-                            .and_then(|v| batch.column_by_name(v))
-                    });
-                    col.map(|c| column_as_vid_array(c.as_ref())).transpose()?
+                    bound_node_vids(batch, col_name)?
                 } else {
                     None
                 };

@@ -309,3 +309,65 @@ async fn periodic_list_yields_through_cypher() -> Result<()> {
     assert_eq!(rows.rows()[0].get::<i64>("c")?, 0);
     Ok(())
 }
+
+/// Runs `iterate` over nodes and relationships, which are matched by id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_elements_are_the_stored_ones() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        "CREATE (a:Item {id: 1})-[:LIKES {w: 1}]->(b:Item:Hot {id: 2}), \
+         (b)-[:HATES {w: 2}]->(a), (:Plain {id: 3}), ({id: 4})",
+    )
+    .await?;
+    tx.commit().await?;
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        // Several labels, one without any, and a null in the column.
+        let (_, total) = iterate(
+            &db,
+            "MATCH (n) OPTIONAL MATCH (n)-[r]->() RETURN n, r, n.id AS id",
+            "SET n.seen = coalesce(n.seen, 0) + 1, r.seen = coalesce(r.seen, 0) + 1 \
+             CREATE (:Log {id: id, had: r IS NOT NULL})",
+            "{\"batchSize\": 3}",
+        )
+        .await?;
+        assert_eq!(total, 4, "flushed {flushed}");
+        let nodes = count(&db, "MATCH (n) WHERE n.seen = 1 RETURN count(n) AS c").await?;
+        assert_eq!(nodes, 4, "flushed {flushed}");
+        let rels = count(
+            &db,
+            "MATCH ()-[r]->() WHERE r.seen = 1 RETURN count(r) AS c",
+        )
+        .await?;
+        assert_eq!(rels, 2, "flushed {flushed}");
+        let logged = count(&db, "MATCH (l:Log) WHERE l.had RETURN count(l) AS c").await?;
+        assert_eq!(logged, 2, "flushed {flushed}");
+        let tx = db.session().tx().await?;
+        tx.execute("MATCH (l:Log) DELETE l").await?;
+        tx.execute("MATCH (n) REMOVE n.seen").await?;
+        tx.execute("MATCH ()-[r]->() REMOVE r.seen").await?;
+        tx.commit().await?;
+    }
+
+    // The second batch's node is gone when it runs; its row still runs.
+    let (batches, _) = iterate(
+        &db,
+        "MATCH (n:Item) RETURN n ORDER BY n.id",
+        "OPTIONAL MATCH (n)-->(m) WITH n, m DETACH DELETE m CREATE (:Ran {left: n IS NOT NULL})",
+        "{\"batchSize\": 1}",
+    )
+    .await?;
+    assert_eq!(batches, 2);
+    assert_eq!(
+        count(&db, "MATCH (r:Ran) WHERE r.left RETURN count(r) AS c").await?,
+        1
+    );
+    assert_eq!(
+        count(&db, "MATCH (r:Ran) WHERE NOT r.left RETURN count(r) AS c").await?,
+        1
+    );
+    Ok(())
+}

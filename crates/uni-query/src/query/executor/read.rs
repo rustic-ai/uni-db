@@ -57,73 +57,21 @@ fn promote_vid_placeholder(row: &mut HashMap<String, Value>, var: &str) {
     }
 
     // Replace the VID-string placeholder with the constructed Map
-    row.insert(var.to_string(), Value::Map(map));
+    row.insert(var.to_string(), Value::Map(map).canonical_entity());
 }
 
-/// Merge the helper system columns (`var._vid`, `var._labels`, `var._eid`,
-/// `var._type`) and remaining USER property columns (`var.<prop>`) into the
-/// bare `Map` variable, removing the dotted helper columns from `row`.
+/// Removes the helper columns of `var` (`var._vid`, `var._labels`, ...), which
+/// repeat what its value holds.
 ///
-/// Merging user properties keeps `RETURN var.prop` consistent after a
-/// unit-subquery SET refreshes the dotted columns: without it the (now stale)
-/// bare entity Struct from the outer scan would override the post-SET values.
-/// Internal helpers (`_all_props`, `_src_vid`, …) and `overflow_json` are
-/// dropped silently.
-fn merge_dotted_columns(row: &mut HashMap<String, Value>, var: &str) {
-    // Merge node system fields (_vid, _labels)
-    let vid_key = format!("{}._vid", var);
-    let labels_key = format!("{}._labels", var);
-
-    let vid_val = row.remove(&vid_key);
-    let labels_val = row.remove(&labels_key);
-
-    if let Some(Value::Map(map)) = row.get_mut(var) {
-        if let Some(v) = vid_val {
-            map.insert("_vid".to_string(), v);
-        }
-        if let Some(v) = labels_val {
-            map.insert("_labels".to_string(), v);
-        }
-    }
-
-    // Merge edge system fields (_eid, _type, _src_vid, _dst_vid).
-    // These are emitted as helper columns by the traverse exec.
-    // The structural projection already includes them in the struct,
-    // but we still need to remove the dotted helper columns.
-    let eid_key = format!("{}._eid", var);
-    let type_key = format!("{}._type", var);
-
-    let eid_val = row.remove(&eid_key);
-    let type_val = row.remove(&type_key);
-
-    if (eid_val.is_some() || type_val.is_some())
-        && let Some(Value::Map(map)) = row.get_mut(var)
-    {
-        if let Some(v) = eid_val {
-            map.entry("_eid".to_string()).or_insert(v);
-        }
-        if let Some(v) = type_val {
-            map.entry("_type".to_string()).or_insert(v);
-        }
-    }
-
-    // Drain remaining dotted columns, merging surviving USER properties.
-    let prefix = format!("{}.", var);
-    let dotted_keys: Vec<String> = row
-        .keys()
-        .filter(|k| k.starts_with(&prefix))
-        .cloned()
-        .collect();
-    for key in dotted_keys {
-        let prop_name = key[prefix.len()..].to_string();
-        let val = row.remove(&key);
-        if uni_common::core::schema::is_reserved_property_name(&prop_name) {
-            continue;
-        }
-        if let (Some(val), Some(Value::Map(map))) = (val, row.get_mut(var)) {
-            map.insert(prop_name, val);
-        }
-    }
+/// A property column stays: it is one the statement returns, as in
+/// `RETURN m.a, m`.
+fn drop_helper_columns(row: &mut HashMap<String, Value>, var: &str) {
+    row.retain(|column, _| {
+        column
+            .strip_prefix(var)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_none_or(|field| !uni_common::core::schema::is_reserved_property_name(field))
+    });
 }
 
 /// Print every physical plan to stderr when `UNI_DUMP_PHYSICAL` is set.
@@ -186,30 +134,42 @@ fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
     ))
 }
 
+/// The type error of a value standing where a node or relationship belongs.
+pub(crate) fn not_an_entity(name: &str, expected: &str, val: &Value) -> anyhow::Error {
+    anyhow::Error::from(uni_common::UniError::Type {
+        expected: format!("{expected} bound to '{name}'"),
+        actual: super::write::value_type_name(val).to_owned(),
+    })
+}
+
 impl Executor {
-    /// The VID a value denotes, as an entity or as a raw id.
+    /// The id of the node `val` is, `None` when it is null.
     ///
-    /// This is the write path's lenient reader — `SET`, `DELETE` and the
-    /// importers all accept an id where an entity would do — so it delegates to
-    /// [`uni_common::Value::coerce_vid`] rather than the narrow
-    /// `entity_vid`. It is the only one of the five former hand-rolled
-    /// extractors that reports a failure instead of returning `None`, and that
-    /// is kept: a write that cannot identify its target must not proceed
-    /// silently.
-    pub(crate) fn vid_from_value(val: &Value) -> Result<Vid> {
-        val.coerce_vid()
-            .ok_or_else(|| anyhow!("Invalid Vid format: {:?}", val))
+    /// Only a node the engine produced is one: a map spelling `_vid` and
+    /// `_labels`, an integer or a numeric string is a value of its writer's.
+    /// Reading those as nodes let a statement write to, and learn about, a
+    /// vertex it never matched. `name` is the variable, for the message.
+    ///
+    /// # Errors
+    ///
+    /// Returns a type error for a value that is neither a node nor null.
+    pub(crate) fn bound_node(name: &str, val: &Value) -> Result<Option<Vid>> {
+        match val {
+            Value::Node(node) => Ok(Some(node.vid)),
+            Value::Null => Ok(None),
+            other => Err(not_an_entity(name, "a node", other)),
+        }
     }
 
     /// Find a node value in the row by VID.
     ///
-    /// Scans all values in the row, looking for a node (Map or Node) whose VID
+    /// Scans all values in the row, looking for a node whose VID
     /// matches the target. Returns the full node value if found, or a bare
     /// `Value::Node` carrying just the identity as fallback.
     pub(super) fn find_node_by_vid(scope: Scope<'_>, target_vid: Vid) -> Value {
         for val in scope.values() {
-            if let Ok(vid) = Self::vid_from_value(val)
-                && vid == target_vid
+            if let Value::Node(node) = val
+                && node.vid == target_vid
             {
                 return val.clone();
             }
@@ -941,13 +901,7 @@ impl Executor {
         let result =
             Self::collect_batches_checked(&session_ctx, execution_plan, planner.graph_ctx()).await;
 
-        // Harvest warnings from the graph execution context after query completion.
-        let graph_warnings = planner.graph_ctx().take_warnings();
-        if !graph_warnings.is_empty()
-            && let Ok(mut w) = self.warnings.lock()
-        {
-            w.extend(graph_warnings);
-        }
+        self.harvest_warnings(&planner);
 
         // Results outlive this function, and the planner owning the interning
         // scope does not — so any handle still in the batches has to become
@@ -957,11 +911,21 @@ impl Executor {
         Ok((batches, plan_clone))
     }
 
-    /// Execute a MERGE read sub-plan through the DataFusion engine.
+    /// Hands on the warnings `planner`'s execution recorded.
+    fn harvest_warnings(&self, planner: &HybridPhysicalPlanner) {
+        let graph_warnings = planner.graph_ctx().take_warnings();
+        if !graph_warnings.is_empty()
+            && let Ok(mut w) = self.warnings.lock()
+        {
+            w.extend(graph_warnings);
+        }
+    }
+
+    /// Execute a MERGE read sub-plan, or a match around an administrative
+    /// procedure, through the DataFusion engine.
     ///
-    /// Plans and executes the MERGE pattern match using flat columnar output
-    /// (no structural projections), then groups dotted columns (`a._vid`,
-    /// `a._labels`, etc.) into per-variable Maps for downstream MERGE logic.
+    /// The caller evaluates its rows one by one, so each of `merge_variables`
+    /// is in them as the whole element, with every property.
     pub(crate) async fn execute_merge_read_plan(
         &self,
         plan: LogicalPlan,
@@ -982,6 +946,7 @@ impl Executor {
         let all_batches =
             Self::collect_batches_checked(&session_ctx, execution_plan, planner.graph_ctx())
                 .await?;
+        self.harvest_warnings(&planner);
 
         // Convert to flat rows (dotted column names like "a._vid", "b._labels")
         let flat_rows = self.record_batches_to_rows(all_batches)?;
@@ -1010,7 +975,7 @@ impl Executor {
                                 map.insert(prop_name, val);
                             }
                         }
-                        row.insert(var.clone(), Value::Map(map));
+                        row.insert(var.clone(), Value::Map(map).canonical_entity());
                     }
                 }
                 row
@@ -1056,8 +1021,7 @@ impl Executor {
                         column.as_ref(),
                         row_idx,
                         arrow_convert::field_type_hint(field),
-                    )?
-                    .canonical_entity();
+                    )?;
 
                     // Normalize path structures to user-facing format
                     value = Self::normalize_path_if_needed(value);
@@ -1065,17 +1029,21 @@ impl Executor {
                     row.insert(field.name().clone(), value);
                 }
 
-                // Merge system fields into bare variable maps.
-                // The projection step emits helper columns like "n._vid" and "n._labels"
-                // alongside the materialized "n" column (a Map of user properties).
-                // Here we merge those system fields into the map and remove the helpers.
+                // The projection step emits helper columns like "n._vid"
+                // alongside the materialized "n" column.
                 //
                 // For search procedures (vector/FTS), the bare variable may be a VID
                 // string placeholder rather than a Map. In that case, promote it to a
                 // Map so we can merge system fields and properties into it.
                 let bare_vars: Vec<String> = row
                     .keys()
-                    .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
+                    .filter(|k| {
+                        !k.contains('.')
+                            && matches!(
+                                row.get(*k),
+                                Some(Value::Map(_) | Value::Node(_) | Value::Edge(_))
+                            )
+                    })
                     .cloned()
                     .collect();
 
@@ -1097,7 +1065,7 @@ impl Executor {
                 }
 
                 for var in &bare_vars {
-                    merge_dotted_columns(&mut row, var);
+                    drop_helper_columns(&mut row, var);
                 }
 
                 rows.push(row);
@@ -1343,10 +1311,9 @@ impl Executor {
             }
 
             // A procedure called with an input row (`MATCH … CALL p(…) YIELD …`).
-            // The fallback executor reads the rows around it without entity
-            // semantics — `RETURN a` gave the VID, `labels(a)` and an edge's
-            // properties NULL — and ran the call once over an empty input, so
-            // any procedure the DataFusion operator can dispatch runs there.
+            // The fallback executor evaluates the clauses around it row by row
+            // and ran the call once over an empty input, so any procedure the
+            // DataFusion operator can dispatch runs there.
             // Only the procedures the fallback alone implements stay here.
             LogicalPlan::Apply {
                 input, subquery, ..
@@ -1746,6 +1713,10 @@ impl Executor {
                 }
                 // Scan/traverse nodes: delegate to DataFusion for data access,
                 // then convert results to HashMaps for the fallback executor.
+                // Planned on its own, this part does not know what the clauses
+                // above read of its elements, so it returns them whole. With
+                // the id alone, `RETURN r` was null and a subquery that names
+                // `n` matched every node.
                 LogicalPlan::Scan { .. }
                 | LogicalPlan::FusedIndexScan { .. }
                 | LogicalPlan::FusedIndexScanWrapped { .. }
@@ -1753,9 +1724,17 @@ impl Executor {
                 | LogicalPlan::ScanAll { .. }
                 | LogicalPlan::ScanMainByLabels { .. }
                 | LogicalPlan::Traverse { .. }
-                | LogicalPlan::TraverseMainByType { .. } => {
-                    let batches = self.execute_datafusion(plan, prop_manager, params).await?;
-                    self.record_batches_to_rows(batches)
+                | LogicalPlan::TraverseMainByType { .. }
+                | LogicalPlan::QuantifiedPattern { .. }
+                | LogicalPlan::BindPath { .. }
+                | LogicalPlan::BindZeroLengthPath { .. }
+                | LogicalPlan::VectorKnn { .. } => {
+                    let elements = crate::query::df_planner::variable_kinds_anywhere(&plan)
+                        .into_keys()
+                        .filter(|name| !crate::query::scope::is_made_up(name))
+                        .collect();
+                    self.execute_merge_read_plan(plan, prop_manager, params, elements)
+                        .await
                 }
                 LogicalPlan::Filter {
                     input,
@@ -1945,9 +1924,6 @@ impl Executor {
                         Ok(aliased_results)
                     }
                 }
-                LogicalPlan::VectorKnn { .. } => {
-                    unreachable!("VectorKnn is handled by DataFusion engine")
-                }
                 LogicalPlan::Sort { input, order_by } => {
                     let rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
@@ -2115,15 +2091,6 @@ impl Executor {
                     };
                     self.execute_subplan(project, prop_manager, params, ctx)
                         .await
-                }
-                LogicalPlan::BindZeroLengthPath { .. } => {
-                    unreachable!("BindZeroLengthPath is handled by DataFusion engine")
-                }
-                LogicalPlan::BindPath { .. } => {
-                    unreachable!("BindPath is handled by DataFusion engine")
-                }
-                LogicalPlan::QuantifiedPattern { .. } => {
-                    unreachable!("QuantifiedPattern is handled by DataFusion engine")
                 }
                 LogicalPlan::LocyProgram { .. }
                 | LogicalPlan::LocyFold { .. }

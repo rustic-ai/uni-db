@@ -3394,7 +3394,7 @@ fn transient_features(
                                 e,
                             )
                         })?;
-                    Ok((field.name().clone(), value.canonical_entity()))
+                    Ok((field.name().clone(), value))
                 })
                 .collect::<DFResult<Vec<_>>>()?;
             features.insert(key, values);
@@ -3796,7 +3796,7 @@ fn batch_row_to_value_map(
                     field.name()
                 ))
             })?;
-            Ok((field.name().clone(), val.canonical_entity()))
+            Ok((field.name().clone(), val))
         })
         .collect()
 }

@@ -205,6 +205,9 @@ impl PhysicalExpr for ReduceExecExpr {
 
             // Construct inner schema with accumulator and variable fields
             let mut inner_fields = batch.schema().fields().to_vec();
+            for name in [&self.accumulator_name, &self.variable_name] {
+                super::common::hide_columns_of(&mut inner_fields, name);
+            }
             let acc_field = Arc::new(Field::new(
                 &self.accumulator_name,
                 current_acc.data_type().clone(),

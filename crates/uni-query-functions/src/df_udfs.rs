@@ -283,6 +283,7 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
 
     // List assembly UDF (heterogeneous args → CypherValue array)
     ctx.register_udf(create_make_cypher_list_udf());
+    ctx.register_udf(create_make_cypher_map_udf());
 
     // Cypher IN UDF (handles json-encoded and CypherValue list types)
     ctx.register_udf(create_cypher_in_udf());
@@ -3592,6 +3593,16 @@ pub fn create_btic_count_at_udaf() -> AggregateUDF {
 // String Matching UDFs (_cypher_starts_with, etc.)
 // ============================================================================
 
+/// Whether an argument is a column of raw `Bytes`, not of encoded values.
+fn holds_raw_bytes(args: &ScalarFunctionArgs) -> bool {
+    args.arg_fields.iter().any(|field| {
+        field
+            .metadata()
+            .get("uni_raw_bytes")
+            .is_some_and(|v| v == "true")
+    })
+}
+
 pub fn invoke_cypher_string_op<F>(
     args: &ScalarFunctionArgs,
     name: &str,
@@ -3609,6 +3620,11 @@ where
             "{}(): requires exactly 2 arguments",
             name
         )));
+    }
+
+    // Bytes are no string, whatever they spell.
+    if holds_raw_bytes(args) {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
     }
 
     let left = &args.args[0];
@@ -4113,8 +4129,11 @@ impl ScalarUDFImpl for CypherCompareUdf {
             )));
         }
 
-        // Try fast path first
-        if let Some(result) = try_fast_compare(&args.args[0], &args.args[1], &self.op) {
+        // The fast path reads every binary value as an encoded one: two raw
+        // `Bytes` that open with the same encoded integer compared as equal.
+        if !holds_raw_bytes(&args)
+            && let Some(result) = try_fast_compare(&args.args[0], &args.args[1], &self.op)
+        {
             return Ok(result);
         }
 
@@ -5354,6 +5373,30 @@ cypher_scalar_udf! {
     let output_type = DataType::LargeBinary;
     invoke_cypher_udf(args, &output_type, |val_args| {
         Ok(Value::List(val_args.to_vec()))
+    })
+    }
+}
+
+// ============================================================================
+// _make_cypher_map(key0, value0, ...) -> LargeBinary (CypherValue map)
+// ============================================================================
+
+cypher_scalar_udf! {
+    create_make_cypher_map_udf => MakeCypherMapUdf,
+    name: "_make_cypher_map",
+    signature: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+    return_type: DataType::LargeBinary,
+    invoke(args) {
+    let output_type = DataType::LargeBinary;
+    invoke_cypher_udf(args, &output_type, |val_args| {
+        Ok(Value::Map(
+            val_args
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|[key, value]| Some((key.as_str()?.to_owned(), value.clone())))
+                .collect(),
+        ))
     })
     }
 }

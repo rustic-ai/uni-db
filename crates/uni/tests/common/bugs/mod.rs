@@ -304,3 +304,6 @@ pub mod string_storage_matrix;
 // Columns nothing above a row-multiplying operator reads are dropped below it (#373).
 pub mod row_evaluated_like_reads;
 pub mod unread_columns;
+
+// Only the engine makes nodes and relationships; a name is what it was bound to.
+pub mod only_the_engine_makes_elements;

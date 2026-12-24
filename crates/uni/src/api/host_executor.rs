@@ -140,6 +140,13 @@ impl HostCypherExecutor for UniInnerCypherExecutor {
         })
     }
 
+    fn has_authz_policy(&self) -> bool {
+        // A dropped instance runs nothing.
+        self.inner
+            .upgrade()
+            .is_none_or(|inner| !inner.plugin_registry.authz_policies().is_empty())
+    }
+
     fn query_read_cypher(
         &self,
         caller: &CallerContext,

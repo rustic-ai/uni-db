@@ -242,6 +242,7 @@ impl PhysicalExpr for QuantifierExecExpr {
             super::common::repeat_outer_columns(batch, &indices, &self.outer_refs)?;
 
         let mut inner_fields = batch.schema().fields().to_vec();
+        super::common::hide_columns_of(&mut inner_fields, &self.variable_name);
         let loop_field = Arc::new(Field::new(
             &self.variable_name,
             values.data_type().clone(),

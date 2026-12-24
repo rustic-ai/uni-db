@@ -962,9 +962,7 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
 
 use super::df_graph::common::build_edge_list_field;
 use super::df_graph::locy_fixpoint::{DerivedScanEntry, DerivedScanRegistry, DerivedScanView};
-use super::planner::{
-    LogicalPlan, QueryPlanner, VariableInfo, WhereScope, collect_expr_variables, is_var_in_scope,
-};
+use super::planner::{LogicalPlan, QueryPlanner, WhereScope, collect_expr_variables};
 use super::planner_locy_types::{
     DERIV_EVENT_COL, DERIV_ISNOT_COL_PREFIX, DERIV_ISPROB_COL_PREFIX, DERIV_ISREF_COL_PREFIX,
     FOLD_DISCRIMINATOR_COL_PREFIX, ISNOT_VID_COL_PREFIX, ISPROB_COL_PREFIX, LIN_EVENT_COL,
@@ -972,6 +970,7 @@ use super::planner_locy_types::{
     LIN_SUPP_COL_PREFIX, LocyClausePlan, LocyCommand, LocyIsRef, LocyRulePlan, LocyStratum,
     LocyYieldColumn, NegatedLineageRef, NegationKey, PositiveProbRef, ProbRead, SupportRef,
 };
+use super::scope::{VariableInfo, is_var_in_scope};
 
 // ---------------------------------------------------------------------------
 // DerivedScanHandle

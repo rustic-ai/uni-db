@@ -434,7 +434,8 @@ pub fn walk_expr<V: Visitor + ?Sized>(visitor: &mut V, expr: &Expr) {
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn walk_return_items<V: Visitor + ?Sized>(visitor: &mut V, items: &[ReturnItem]) {
+/// Visits the expressions of projection items.
+pub fn walk_return_items<V: Visitor + ?Sized>(visitor: &mut V, items: &[ReturnItem]) {
     for item in items {
         match item {
             ReturnItem::Expr { expr, .. } => visitor.visit_expr(expr),
@@ -443,7 +444,8 @@ fn walk_return_items<V: Visitor + ?Sized>(visitor: &mut V, items: &[ReturnItem])
     }
 }
 
-fn walk_sort_items<V: Visitor + ?Sized>(visitor: &mut V, items: Option<&[SortItem]>) {
+/// Visits the expressions of an `ORDER BY`, if there is one.
+pub fn walk_sort_items<V: Visitor + ?Sized>(visitor: &mut V, items: Option<&[SortItem]>) {
     for item in items.unwrap_or_default() {
         visitor.visit_expr(&item.expr);
     }

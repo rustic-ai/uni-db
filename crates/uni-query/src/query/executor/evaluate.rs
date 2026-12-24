@@ -18,8 +18,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
-use uni_common::core::id::{Eid, Vid};
-use uni_common::{Params, Value};
+use uni_common::{Edge, Node, Params, Value};
 use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query, UnaryOp};
 use uni_cypher::visit::Mentions;
 use uni_store::QueryContext;
@@ -52,87 +51,37 @@ fn value_to_datetime_utc(val: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     }
 }
 
-/// Number of system fields on an edge map: `_eid`, `_src`, `_dst`, `_type`, `_type_name`.
-const EDGE_SYSTEM_FIELD_COUNT: usize = 5;
-/// Number of system fields on a vertex map: `_vid`, `_label`, `_uid`.
-const VERTEX_SYSTEM_FIELD_COUNT: usize = 3;
-
-/// Hydrate an entity map (vertex or edge) with properties if not already loaded.
+/// Loads the properties of a node or relationship that carries none.
 ///
-/// This is the fallback for pushdown hydration - if the entity only has system fields
-/// (indicating pushdown didn't load properties), we load all properties here.
-///
-/// System field counts:
-/// - Edge: 5 fields (_eid, _src, _dst, _type, _type_name)
-/// - Vertex: 3 fields (_vid, _label, _uid)
+/// The fallback for a pushdown that bound only the identity. An ephemeral
+/// entity (`uni.create.vNode` / `vEdge`) has no stored row: whatever it
+/// carries is all there is. Any other value is left alone, a map included:
+/// what its keys spell names nothing.
 async fn hydrate_entity_if_needed(
-    map: &mut HashMap<String, Value>,
+    val: &mut Cow<'_, Value>,
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
 ) -> Result<()> {
-    // Which kind of entity this is, and its id, asked once. Reading `_eid` and
-    // `_vid` as integers meant a map spelling its id `_id`, or carrying the
-    // serde form `"Vid(7)"`, was hydrated as neither — so `n.prop` came back
-    // NULL after a pushdown that emitted only the system fields (#234).
-    let entity = uni_common::value::entity_ref_from_map(map);
-
-    // An ephemeral entity (`uni.create.vNode` / `vEdge`) has no stored row:
-    // whatever it carries is all there is, so there is nothing to hydrate.
-    match entity {
-        Some(uni_common::value::EntityRef::Vertex(vid)) if vid.is_ephemeral() => return Ok(()),
-        Some(uni_common::value::EntityRef::Edge(eid)) if eid.is_ephemeral() => return Ok(()),
-        _ => {}
-    }
-
-    // Check for edge entity
-    if let Some(uni_common::value::EntityRef::Edge(eid)) = entity {
-        let eid_u64 = eid.as_u64();
-        if map.len() <= EDGE_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating edge {} at execution time",
-                eid_u64
-            );
-            if let Some(props) = prop_manager
-                .get_all_edge_props_with_ctx(Eid::from(eid_u64), ctx)
+    let stored = match &**val {
+        Value::Node(node) if node.properties.is_empty() && !node.vid.is_ephemeral() => {
+            prop_manager
+                .get_all_vertex_props_with_ctx(node.vid, ctx)
                 .await?
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: edge {} already has {} properties",
-                eid_u64,
-                map.len() - EDGE_SYSTEM_FIELD_COUNT
-            );
         }
+        Value::Edge(edge) if edge.properties.is_empty() && !edge.eid.is_ephemeral() => {
+            prop_manager
+                .get_all_edge_props_with_ctx(edge.eid, ctx)
+                .await?
+        }
+        _ => None,
+    };
+    let Some(stored) = stored.filter(|props| !props.is_empty()) else {
         return Ok(());
-    }
-
-    // Check for vertex entity
-    if let Some(uni_common::value::EntityRef::Vertex(vid)) = entity {
-        let vid_u64 = vid.as_u64();
-        if map.len() <= VERTEX_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating vertex {} at execution time",
-                vid_u64
-            );
-            if let Some(props) = prop_manager
-                .get_all_vertex_props_with_ctx(Vid::from(vid_u64), ctx)
-                .await?
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: vertex {} already has {} properties",
-                vid_u64,
-                map.len() - VERTEX_SYSTEM_FIELD_COUNT
-            );
-        }
+    };
+    if let Value::Node(Node { properties, .. }) | Value::Edge(Edge { properties, .. }) =
+        val.to_mut()
+    {
+        properties.extend(stored.into_iter().filter(|(_, v)| !v.is_null()));
     }
     Ok(())
 }
@@ -215,16 +164,27 @@ impl<'a> Scope<'a> {
     /// The names are those of the values passed on. The planner reads each name
     /// in scope as a parameter, and one without a value is an error.
     ///
-    /// A column belongs to the variable before its first dot. Internal columns
-    /// (`_`-prefixed) have no name a query could mention and are passed on.
-    fn for_subquery(&self, query: &Query, params: &Params) -> (Vec<String>, Params) {
+    /// A column belongs to the variable before its first dot. The planner's own
+    /// columns (`_anon_0._vid`, `_hop_count`) stay behind, as `query` has its
+    /// own of the same names; only the ends of a relationship, which
+    /// `startNode(r)` in `query` looks up, are passed on unasked.
+    ///
+    /// # Errors
+    ///
+    /// When a pattern of `query` names a value that is not the node or
+    /// relationship it is used as.
+    fn for_subquery(&self, query: &Query, params: &Params) -> Result<(Vec<String>, Params)> {
         let read = Mentions::of_query(query);
+        let named = |name: &str| {
+            read.names().contains(name)
+                || (read.everything() && !crate::query::scope::is_made_up(name))
+        };
         let wanted = |column: &str| {
-            column.starts_with('_')
-                || read.contains(column)
+            column.starts_with("_endpoint.")
+                || named(column)
                 || column
                     .match_indices('.')
-                    .any(|(dot, _)| read.contains(&column[..dot]))
+                    .any(|(dot, _)| named(&column[..dot]))
         };
         let mut sub_params = params.clone();
         sub_params.extend(
@@ -243,7 +203,13 @@ impl<'a> Scope<'a> {
         );
         let mut names = self.names();
         names.retain(|name| wanted(name) || self.locals().any(|local| local.name == name));
-        (names, sub_params)
+        let used = crate::query::scope::pattern_variables(query);
+        for name in names.iter().filter(|name| used.contains(*name)) {
+            if let Some(value) = self.get(name) {
+                crate::query::scope::check_outer_value(query, name, value)?;
+            }
+        }
+        Ok((names, sub_params))
     }
 }
 
@@ -263,9 +229,7 @@ fn property_of<'v>(entity: &'v Value, name: &str) -> Option<&'v Value> {
     match entity {
         Value::Node(node) => node.properties.get(name),
         Value::Edge(edge) => edge.properties.get(name),
-        Value::Map(map) => map
-            .get(name)
-            .or_else(|| uni_common::value::entity_property_container(map)?.get(name)),
+        Value::Map(map) => map.get(name),
         _ => None,
     }
 }
@@ -323,11 +287,17 @@ impl Executor {
                 Expr::Variable(name) => {
                     if let Some(val) = scope.get(name) {
                         Ok(Cow::Borrowed(val))
-                    } else if let Some(vid_val) = scope.get(&format!("{}._vid", name)) {
-                        // Fallback: scan results may have system columns like "d._vid"
-                        // without a materialized "d" Map. Return the VID so Property
-                        // evaluation can fetch properties from storage.
-                        Ok(Cow::Borrowed(vid_val))
+                    } else if let Some(vid) = scope.get(&format!("{name}._vid")) {
+                        // A scan need not materialize "d": its columns say which
+                        // node it is, and a property is fetched from storage.
+                        if vid.is_null() {
+                            return Ok(Cow::Borrowed(vid));
+                        }
+                        Ok(Cow::Owned(
+                            crate::query::df_graph::mutation_common::flattened_value(
+                                scope.row, name,
+                            ),
+                        ))
                     } else {
                         Ok(params
                             .get(name)
@@ -355,13 +325,6 @@ impl Executor {
                     let base_val = this
                         .eval(var_expr, scope, prop_manager, params, ctx)
                         .await?;
-
-                    // Handle system properties _vid and _id directly
-                    if (prop_name == "_vid" || prop_name == "_id")
-                        && let Ok(vid) = Self::vid_from_value(&base_val)
-                    {
-                        return Ok(Cow::Owned(Value::Int(vid.as_u64() as i64)));
-                    }
 
                     // Handle Value::Node - access properties directly or via prop manager
                     if let Value::Node(node) = &*base_val {
@@ -414,40 +377,11 @@ impl Executor {
                             .map(Cow::Owned);
                     }
 
-                    // If base_val is an object (node/edge), check its properties first
-                    // This handles properties from CREATE/MERGE that may not be persisted yet
-                    if let Value::Map(map) = &*base_val {
-                        // First the top level (system properties like _id, _label),
-                        // then the entity's property container (`_all_props`, or a
-                        // serialised entity's `properties`).
-                        if let Some(val) = part(&base_val, |v| property_of(v, prop_name)) {
-                            return Ok(val);
-                        }
-                        // Fallback to a storage lookup, whichever encoding carries
-                        // the identity. `_id` used to be read only as a *string*,
-                        // so a map spelling its id `_id` as an integer resolved to
-                        // neither vertex nor edge and the whole property access
-                        // returned NULL — a wrong answer with no error (#234).
-                        return match uni_common::value::entity_ref_from_map(map) {
-                            Some(uni_common::value::EntityRef::Vertex(vid)) => {
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                                    .await
-                            }
-                            Some(uni_common::value::EntityRef::Edge(eid)) => {
-                                prop_manager.get_edge_prop(eid, prop_name, ctx).await
-                            }
-                            None => Ok(Value::Null),
-                        }
-                        .map(Cow::Owned);
-                    }
-
-                    // If base_val is just a VID, fetch from property manager
-                    if let Ok(vid) = Self::vid_from_value(&base_val) {
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                            .await
-                            .map(Cow::Owned);
+                    // A map is the value its writer gave it: a key it lacks is
+                    // null, whatever its other keys spell.
+                    if matches!(&*base_val, Value::Map(_)) {
+                        return Ok(part(&base_val, |v| property_of(v, prop_name))
+                            .unwrap_or(Cow::Owned(Value::Null)));
                     }
 
                     if base_val.is_null() {
@@ -607,15 +541,6 @@ impl Executor {
                             ));
                         }
                     }
-                    // Handle bracket access on VID (integer): n['name'] where n is a VID
-                    if let Ok(vid) = Self::vid_from_value(&arr_val)
-                        && let Some(key) = idx_val.as_str()
-                    {
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(vid, key, ctx)
-                            .await
-                            .map(Cow::Owned);
-                    }
                     if arr_val.is_null() {
                         return Ok(Cow::Owned(Value::Null));
                     }
@@ -699,7 +624,7 @@ impl Executor {
                     // reference resolves, run it, and gather the single column
                     // it returns.
                     let planner = this.subquery_planner();
-                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params);
+                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params)?;
                     let plan = planner
                         .plan_with_scope(*query.clone(), vars_in_scope)
                         .map_err(|e| {
@@ -823,7 +748,7 @@ impl Executor {
                 Expr::Exists { query, .. } => {
                     // A subquery that cannot be planned or run is an error:
                     // `false` would claim that nothing matches.
-                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params);
+                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params)?;
                     let plan = this
                         .subquery_planner()
                         .plan_with_scope(*query.clone(), vars_in_scope)
@@ -848,7 +773,7 @@ impl Executor {
                     // Similar to Exists but returns count
                     let planner = this.subquery_planner();
 
-                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params);
+                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params)?;
 
                     match planner.plan_with_scope(*query.clone(), vars_in_scope) {
                         Ok(plan) => match this.execute(plan, prop_manager, &sub_params).await {
@@ -1127,15 +1052,8 @@ impl Executor {
                         let val = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
-                        // A nested `_startNode` is a whole node the plan
-                        // already resolved; prefer it over re-deriving one.
-                        if let Value::Map(map) = &*val
-                            && let Some(start_node) = map.get("_startNode")
-                        {
-                            return Ok(start_node.clone());
-                        }
-                        if let Some((Some(src), _)) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(scope, src));
+                        if let Value::Edge(edge) = &*val {
+                            return Ok(Self::find_node_by_vid(scope, edge.src));
                         }
                         return Ok(Value::Null);
                     }
@@ -1148,13 +1066,8 @@ impl Executor {
                         let val = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
-                        if let Value::Map(map) = &*val
-                            && let Some(end_node) = map.get("_endNode")
-                        {
-                            return Ok(end_node.clone());
-                        }
-                        if let Some((_, Some(dst))) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(scope, dst));
+                        if let Value::Edge(edge) = &*val {
+                            return Ok(Self::find_node_by_vid(scope, edge.dst));
                         }
                         return Ok(Value::Null);
                     }
@@ -1246,24 +1159,16 @@ impl Executor {
 
                         // Fetch temporal property values - supports both vertices and edges
                         let valid_from_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
+                            if let Value::Node(Node { vid, .. }) = &*node_val {
                                 Some(
                                     prop_manager
-                                        .get_vertex_prop_with_ctx(vid, &start_prop, ctx)
+                                        .get_vertex_prop_with_ctx(*vid, &start_prop, ctx)
                                         .await?,
                                 )
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                Some(prop_manager.get_edge_prop(eid, &start_prop, ctx).await?)
+                            } else if let Value::Edge(Edge { eid, .. }) = &*node_val {
+                                Some(prop_manager.get_edge_prop(*eid, &start_prop, ctx).await?)
                             } else if let Value::Map(map) = &*node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
+                                // Inline object - property embedded directly.
                                 map.get(&start_prop).cloned()
                             } else {
                                 return Ok(Value::Bool(false));
@@ -1284,24 +1189,16 @@ impl Executor {
                         };
 
                         let valid_to_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
+                            if let Value::Node(Node { vid, .. }) = &*node_val {
                                 Some(
                                     prop_manager
-                                        .get_vertex_prop_with_ctx(vid, &end_prop, ctx)
+                                        .get_vertex_prop_with_ctx(*vid, &end_prop, ctx)
                                         .await?,
                                 )
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                Some(prop_manager.get_edge_prop(eid, &end_prop, ctx).await?)
+                            } else if let Value::Edge(Edge { eid, .. }) = &*node_val {
+                                Some(prop_manager.get_edge_prop(*eid, &end_prop, ctx).await?)
                             } else if let Value::Map(map) = &*node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
+                                // Inline object - property embedded directly.
                                 map.get(&end_prop).cloned()
                             } else {
                                 return Ok(Value::Bool(false));
@@ -1331,14 +1228,9 @@ impl Executor {
                     for arg in args {
                         let mut val = this.eval(arg, scope, prop_manager, params, ctx).await?;
 
-                        // Eagerly hydrate edge/vertex maps if pushdown hydration didn't load properties.
-                        // Functions like validAt() need access to properties like valid_from/valid_to.
-                        // A map that is not an entity has nothing to load and is not copied.
-                        let is_entity = matches!(&*val, Value::Map(map)
-                            if uni_common::value::entity_ref_from_map(map).is_some());
-                        if is_entity && let Value::Map(map) = val.to_mut() {
-                            hydrate_entity_if_needed(map, prop_manager, ctx).await?;
-                        }
+                        // A pushdown may have bound only the identity, and a
+                        // function reads the argument's properties.
+                        hydrate_entity_if_needed(&mut val, prop_manager, ctx).await?;
 
                         evaluated_args.push(val);
                     }

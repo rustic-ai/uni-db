@@ -244,8 +244,7 @@ fn arrow_to_value_at(col: &dyn Array, row: usize) -> DFResult<Value> {
         // Same boundary as the other query-side decoders: an entity struct
         // decodes to its native form rather than a second encoding of it.
         _ => uni_store::storage::arrow_convert::arrow_to_value(col, row, None)
-            .map_err(|e| undecodable(&e))?
-            .canonical_entity(),
+            .map_err(|e| undecodable(&e))?,
     })
 }
 

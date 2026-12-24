@@ -4,13 +4,14 @@
 //! `SET` / `REMOVE` on a relationship cannot move it or change its type.
 //!
 //! The write path rewrites an edge through `Writer::update_edge`, which takes
-//! the edge's `(src, dst, type)` from the row binding. A map that carries
-//! `_eid`, `_src`, `_dst` and `_type` is treated as a relationship by `SET`,
-//! so a map built in the query names any endpoints and any type for an
-//! existing edge id. Before the fix the rewrite stored them: the edge moved to
-//! the new endpoints (or type) without the declared-endpoint check a create
-//! runs, which also broke the `enforced` conformance record the planner
-//! narrows on.
+//! the edge's `(src, dst, type)` from the row binding. `SET` took a map that
+//! carries `_eid`, `_src`, `_dst` and `_type` for a relationship, so a map
+//! built in the query named any endpoints and any type for an existing edge
+//! id. The rewrite stored them: the edge moved to the new endpoints (or type)
+//! without the declared-endpoint check a create runs, which also broke the
+//! `enforced` conformance record the planner narrows on. Only a relationship
+//! the statement matched is one, so every such map is refused, one that spells
+//! the edge as it is included. `Writer::update_edge` keeps its own check.
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(update_edge_identity)'
@@ -80,8 +81,8 @@ async fn edges(db: &Uni) -> Result<Vec<String>> {
         .collect())
 }
 
-fn is_identity_refusal(err: &UniError) -> bool {
-    matches!(err, UniError::EdgeIdentityChange { .. })
+fn is_no_relationship(err: &UniError) -> bool {
+    matches!(err, UniError::Type { actual, .. } if actual == "Map")
 }
 
 /// The refusals and the permitted write of one phase.
@@ -92,24 +93,31 @@ async fn check_phase(db: &Uni, phase: &str, eid: i64, a: i64, f: i64, s: i64) ->
     let err = forged_set(db, eid, s, f, "R")
         .await
         .expect_err(&format!("{phase}: moving the source is refused"));
-    assert!(is_identity_refusal(&err), "{phase}: {err:?}");
+    assert!(is_no_relationship(&err), "{phase}: {err:?}");
     // Same endpoints, another declared type.
     let err = forged_set(db, eid, a, f, "Q")
         .await
         .expect_err(&format!("{phase}: changing the type is refused"));
-    assert!(is_identity_refusal(&err), "{phase}: {err:?}");
+    assert!(is_no_relationship(&err), "{phase}: {err:?}");
     // Reversing the edge is a change of endpoints too.
     let err = forged_set(db, eid, f, a, "R")
         .await
         .expect_err(&format!("{phase}: reversing is refused"));
-    assert!(is_identity_refusal(&err), "{phase}: {err:?}");
+    assert!(is_no_relationship(&err), "{phase}: {err:?}");
     assert_eq!(edges(db).await?, before, "{phase}: nothing changed");
-    // The edge's own identity still updates.
-    forged_set(db, eid, a, f, "R").await?;
+    // The edge as it is, spelled as a map, is a map as well.
+    let err = forged_set(db, eid, a, f, "R")
+        .await
+        .expect_err(&format!("{phase}: a map is no relationship"));
+    assert!(is_no_relationship(&err), "{phase}: {err:?}");
+    assert_eq!(edges(db).await?, before, "{phase}: nothing changed");
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (:A)-[r:R]->(:F) SET r.w = 7").await?;
+    tx.commit().await?;
     assert_eq!(
         edges(db).await?,
         vec!["[Int(1), String(\"R\"), Int(2), Int(7)]".to_string()],
-        "{phase}: a SET through the edge's own identity lands"
+        "{phase}: a SET of the matched relationship lands"
     );
     Ok(())
 }
@@ -131,21 +139,17 @@ async fn update_edge_identity_forged_map_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// A forged map naming an edge id that does not exist is held to the
-/// declaration like a create.
+/// A forged map naming an edge id that does not exist creates none.
 #[tokio::test]
-async fn update_edge_identity_unknown_eid_checks_declared_endpoints() -> Result<()> {
+async fn update_edge_identity_unknown_eid_is_refused() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().to_str().context("utf-8")?.to_string();
     let (db, eid, _a, f, s) = store(&path).await?;
     let before = edges(&db).await?;
     let err = forged_set(&db, eid + 1_000_000, s, f, "R")
         .await
-        .expect_err("an `S` source for `R` is refused");
-    assert!(
-        matches!(err, UniError::EdgeEndpointViolation { ref endpoint, .. } if endpoint == "source"),
-        "{err:?}"
-    );
+        .expect_err("a map is no relationship");
+    assert!(is_no_relationship(&err), "{err:?}");
     assert_eq!(edges(&db).await?, before, "nothing written");
     Ok(())
 }

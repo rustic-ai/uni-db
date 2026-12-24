@@ -200,3 +200,41 @@ async fn periodic_principal_iterate_driver_runs_as_the_caller() -> Result<()> {
     assert_eq!(copies, 0);
     Ok(())
 }
+
+/// The nodes of a driver column are judged by the labels they have in common,
+/// as a match of them by those labels is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_principal_iterate_judges_driver_nodes_by_label() -> Result<()> {
+    let (db, _) = setup().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Secret {n: 0})").await?;
+    tx.commit().await?;
+    let iterate = |driver: &str, mutating: &str| {
+        format!(
+            "CALL uni.periodic.iterate('{driver}', '{mutating}', '{{}}') YIELD batches, total \
+             RETURN batches, total"
+        )
+    };
+    let mallory = as_user(&db, "mallory");
+    let rows = mallory
+        .run(iterate("MATCH (i:Item) RETURN i", "SET i.seen = true").as_str())
+        .await?;
+    assert_eq!(rows.rows()[0].get::<i64>("total")?, 3);
+    let seen = db
+        .session()
+        .query("MATCH (i:Item) WHERE i.seen RETURN count(i) AS c")
+        .await?;
+    assert_eq!(seen.rows()[0].get::<i64>("c")?, 3);
+    assert_denied(
+        mallory
+            .run(iterate("MATCH (s:Secret) RETURN s", "SET s.n = 1").as_str())
+            .await,
+        "nodes of `Secret`",
+    );
+    let changed = db
+        .session()
+        .query("MATCH (s:Secret) WHERE s.n = 1 RETURN count(s) AS c")
+        .await?;
+    assert_eq!(changed.rows()[0].get::<i64>("c")?, 0);
+    Ok(())
+}

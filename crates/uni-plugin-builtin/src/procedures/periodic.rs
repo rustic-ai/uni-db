@@ -455,6 +455,10 @@ pub const ITERATE_DEFAULT_BATCH_SIZE: u64 = 1000;
 /// The parameter a batch's rows are bound to.
 const BATCH_PARAM: &str = "_batch";
 
+/// The parameter that holds a batch's rows as [`BatchPlan`] reads them, when
+/// a driver column holds graph elements.
+const BATCH_ROWS_PARAM: &str = "_batch_rows";
+
 /// The options of `uni.periodic.iterate`.
 #[derive(Debug, Clone, PartialEq)]
 struct IterateOptions {
@@ -465,7 +469,7 @@ struct IterateOptions {
 /// Reads the `options_json` argument of `uni.periodic.iterate`.
 ///
 /// Every key is consumed or refused: `batchSize` (a positive integer),
-/// `params` (a map, none named `_batch`), `parallel` (only `false`: batches
+/// `params` (a map, none named `_batch` or `_batch_rows`), `parallel` (only `false`: batches
 /// run one after another, each in its own transaction, and concurrent
 /// batches over one driver result are not implemented).
 fn parse_iterate_options(options_json: &str) -> Result<IterateOptions, OptionError> {
@@ -490,11 +494,16 @@ fn parse_iterate_options(options_json: &str) -> Result<IterateOptions, OptionErr
     let params = opts
         .take::<HashMap<String, Value>>("params")?
         .unwrap_or_default();
-    if params.contains_key(BATCH_PARAM) {
-        return Err(opts.invalid(
-            "params",
-            "may not name the parameter `_batch`, which holds each batch's rows; rename it",
-        ));
+    for reserved in [BATCH_PARAM, BATCH_ROWS_PARAM] {
+        if params.contains_key(reserved) {
+            return Err(opts.invalid(
+                "params",
+                format!(
+                    "may not name the parameter `{reserved}`, which holds each batch's rows; \
+                     rename it"
+                ),
+            ));
+        }
     }
     if opts.take::<bool>("parallel")? == Some(true) {
         return Err(opts.invalid(
@@ -507,8 +516,117 @@ fn parse_iterate_options(options_json: &str) -> Result<IterateOptions, OptionErr
     Ok(IterateOptions { batch_size, params })
 }
 
-/// The statement one batch runs: `mutating_query` behind a prefix that
-/// unwinds `$_batch` and binds every driver column by its name.
+/// What the driver's rows hold in one column.
+#[derive(Debug, Clone, PartialEq)]
+enum DriverColumn {
+    /// Anything but the two below, passed to the batch as it is.
+    Value,
+    /// Nodes or nulls, with the labels all of the nodes have.
+    Nodes(Vec<String>),
+    /// Relationships or nulls, with the types they have.
+    Relationships(Vec<String>),
+}
+
+impl DriverColumn {
+    /// Classifies the column `index` of `rows`.
+    ///
+    /// Elements that are in no storage (`uni.create.vNode`) are values.
+    fn of(rows: &[Vec<Value>], index: usize) -> Self {
+        let mut found: Option<DriverColumn> = None;
+        for row in rows {
+            found = match (row.get(index), found) {
+                (None | Some(Value::Null), found) => found,
+                (Some(Value::Node(node)), None) if !node.vid.is_ephemeral() => {
+                    Some(DriverColumn::Nodes(node.labels.clone()))
+                }
+                (Some(Value::Node(node)), Some(DriverColumn::Nodes(mut labels)))
+                    if !node.vid.is_ephemeral() =>
+                {
+                    labels.retain(|label| node.labels.contains(label));
+                    Some(DriverColumn::Nodes(labels))
+                }
+                (Some(Value::Edge(edge)), None) if !edge.eid.is_ephemeral() => {
+                    Some(DriverColumn::Relationships(vec![edge.edge_type.clone()]))
+                }
+                (Some(Value::Edge(edge)), Some(DriverColumn::Relationships(mut types)))
+                    if !edge.eid.is_ephemeral() =>
+                {
+                    if !types.contains(&edge.edge_type) {
+                        types.push(edge.edge_type.clone());
+                    }
+                    Some(DriverColumn::Relationships(types))
+                }
+                _ => return DriverColumn::Value,
+            };
+        }
+        found.unwrap_or(DriverColumn::Value)
+    }
+}
+
+/// How a batch binds the driver's columns.
+///
+/// A parameter holds values, never elements of the graph, so a batch matches
+/// the nodes and relationships of its rows again by id. What it then writes
+/// to is what is stored, and an authorization policy judges the match by the
+/// labels and types it names, like any other.
+#[derive(Debug)]
+struct BatchPlan {
+    columns: Vec<DriverColumn>,
+    statement: String,
+}
+
+impl BatchPlan {
+    /// Plans the batches of `rows`, whose columns are `names`.
+    ///
+    /// `judged` says whether a policy judges the statement. Only then are the
+    /// nodes matched by label: an id alone is looked up in an index, and a
+    /// label's table has none for it, so each batch scans the label.
+    fn new(names: &[String], rows: &[Vec<Value>], mutating_query: &str, judged: bool) -> Self {
+        let columns: Vec<DriverColumn> = (0..names.len())
+            .map(|index| match DriverColumn::of(rows, index) {
+                DriverColumn::Nodes(_) if !judged => DriverColumn::Nodes(Vec::new()),
+                column => column,
+            })
+            .collect();
+        let statement = if columns.iter().all(|c| *c == DriverColumn::Value) {
+            batch_statement(names, mutating_query)
+        } else {
+            matching_batch_statement(names, &columns, mutating_query)
+        };
+        Self { columns, statement }
+    }
+
+    /// Whether the statement reads [`BATCH_ROWS_PARAM`].
+    fn matches_elements(&self) -> bool {
+        self.columns.iter().any(|c| *c != DriverColumn::Value)
+    }
+
+    /// The rows of `chunk` as [`matching_batch_statement`] reads them.
+    fn rows(&self, chunk: &[Vec<Value>]) -> Value {
+        // The bits of an id, as `id()` gives them.
+        let id = |bits: u64| Value::Int(bits as i64);
+        let row = |values: &Vec<Value>| {
+            let mut fields = HashMap::new();
+            for (index, value) in values.iter().enumerate() {
+                let held = match (&self.columns[index], value) {
+                    (DriverColumn::Nodes(_), Value::Node(node)) => id(node.vid.as_u64()),
+                    (DriverColumn::Relationships(_), Value::Edge(edge)) => {
+                        fields.insert(format!("s{index}"), id(edge.src.as_u64()));
+                        id(edge.eid.as_u64())
+                    }
+                    _ => value.clone(),
+                };
+                fields.insert(format!("c{index}"), held);
+            }
+            Value::Map(fields)
+        };
+        Value::List(chunk.iter().map(row).collect())
+    }
+}
+
+/// The statement one batch runs when no driver column holds elements:
+/// `mutating_query` behind a prefix that unwinds `$_batch` and binds every
+/// driver column by its name.
 fn batch_statement(columns: &[String], mutating_query: &str) -> String {
     let bindings: Vec<String> = columns
         .iter()
@@ -523,6 +641,57 @@ fn batch_statement(columns: &[String], mutating_query: &str) -> String {
     )
 }
 
+/// As [`batch_statement`], with the elements of `$_batch_rows` matched by id.
+///
+/// The match is optional, so a row is run for every driver row; an element
+/// that an earlier batch or another writer deleted is null.
+fn matching_batch_statement(
+    names: &[String],
+    columns: &[DriverColumn],
+    mutating_query: &str,
+) -> String {
+    let mut matches = String::new();
+    let mut bindings = Vec::with_capacity(names.len());
+    for (index, (name, column)) in names.iter().zip(columns).enumerate() {
+        let alias = quote_identifier(name);
+        let joined = |names: &[String], separator: &str| {
+            let quoted: Vec<String> = names.iter().map(|n| quote_identifier(n)).collect();
+            quoted.join(separator)
+        };
+        match column {
+            DriverColumn::Value => {
+                bindings.push(format!("{BATCH_PARAM}.c{index} AS {alias}"));
+                continue;
+            }
+            DriverColumn::Nodes(labels) => {
+                let labels = match labels.as_slice() {
+                    [] => String::new(),
+                    labels => format!(":{}", joined(labels, ":")),
+                };
+                matches.push_str(&format!(
+                    "OPTIONAL MATCH (_m{index}{labels}) WHERE id(_m{index}) = \
+                     {BATCH_PARAM}.c{index} "
+                ));
+            }
+            // From its source, matched first, so that only the relationships
+            // of the batch's sources are read.
+            DriverColumn::Relationships(types) => {
+                let types = joined(types, "|");
+                matches.push_str(&format!(
+                    "OPTIONAL MATCH (_s{index}) WHERE id(_s{index}) = {BATCH_PARAM}.s{index} \
+                     OPTIONAL MATCH (_s{index})-[_m{index}:{types}]->() \
+                     WHERE id(_m{index}) = {BATCH_PARAM}.c{index} "
+                ));
+            }
+        }
+        bindings.push(format!("_m{index} AS {alias}"));
+    }
+    format!(
+        "UNWIND ${BATCH_ROWS_PARAM} AS {BATCH_PARAM} {matches}WITH {} {mutating_query}",
+        bindings.join(", ")
+    )
+}
+
 /// `uni.periodic.iterate(query, mutating_query, options_json)`.
 ///
 /// Runs the read-only driver `query` once (with `params`), reading its whole
@@ -533,8 +702,14 @@ fn batch_statement(columns: &[String], mutating_query: &str) -> String {
 /// of the same name, one row per driver row (the statement is prefixed with
 /// `UNWIND $_batch AS _batch WITH _batch.col AS col, ...`), and the batch
 /// itself is the parameter `$_batch`, a list of maps from column name to
-/// value; `params` are passed too. The batches run outside the calling
-/// statement's transaction: a caller's rollback does not undo them.
+/// value; `params` are passed too. A column of nodes or relationships is
+/// matched again by id in the batch's transaction: it has the properties
+/// stored by then, and is null when it is gone. Under an authorization
+/// policy the match names the labels all nodes of the column have, so it is
+/// judged by them (and finds no node that has lost one).
+/// Elements inside a list or map stay values, which nothing can write to.
+/// The batches run outside the calling statement's transaction: a caller's
+/// rollback does not undo them.
 ///
 /// Yields one row: `batches` (committed batches) and `total` (driver rows).
 ///
@@ -568,7 +743,12 @@ fn iterate_invoke(
             .with_cause(e)
         })?;
     let total = driver.rows.len();
-    let statement = batch_statement(&driver.columns, &mutating_query);
+    let plan = BatchPlan::new(
+        &driver.columns,
+        &driver.rows,
+        &mutating_query,
+        scheduler.has_authz_policy(),
+    );
     let batch_count = total.div_ceil(options.batch_size);
     let mut committed = 0usize;
     for (index, chunk) in driver.rows.chunks(options.batch_size).enumerate() {
@@ -587,8 +767,11 @@ fn iterate_invoke(
             .collect();
         let mut params = options.params.clone();
         params.insert(BATCH_PARAM.to_owned(), Value::List(batch));
+        if plan.matches_elements() {
+            params.insert(BATCH_ROWS_PARAM.to_owned(), plan.rows(chunk));
+        }
         scheduler
-            .submit_cypher_with_params(caller, &statement, &params)
+            .submit_cypher_with_params(caller, &plan.statement, &params)
             .map_err(|e| {
                 // A typed error reaches the caller as its own variant, which
                 // cannot say how far the run got; the log does.
@@ -995,6 +1178,10 @@ mod tests {
             (r#"{"batchSize": 1.5}"#, OptionErrorKind::WrongType),
             (r#"{"params": [1]}"#, OptionErrorKind::WrongType),
             (r#"{"params": {"_batch": 1}}"#, OptionErrorKind::Invalid),
+            (
+                r#"{"params": {"_batch_rows": 1}}"#,
+                OptionErrorKind::Invalid,
+            ),
             (r#"{"parallel": true}"#, OptionErrorKind::Invalid),
             (r#"{"parallel": "yes"}"#, OptionErrorKind::WrongType),
             ("[1]", OptionErrorKind::NotAMap),
@@ -1011,6 +1198,65 @@ mod tests {
             batch_statement(&["n.id".to_owned(), "a`b".to_owned()], "RETURN 1"),
             "UNWIND $_batch AS _batch WITH _batch.`n.id` AS `n.id`, _batch.`a``b` AS `a``b` RETURN 1"
         );
+    }
+
+    #[test]
+    fn a_batch_matches_the_elements_of_its_rows() {
+        use uni_common::core::id::{Eid, Vid};
+        let node = |vid: Vid, labels: &[&str]| {
+            Value::Node(uni_common::Node {
+                vid,
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                properties: HashMap::new(),
+            })
+        };
+        let edge = Value::Edge(uni_common::Edge {
+            eid: Eid::new(9),
+            edge_type: "a`b".to_owned(),
+            src: Vid::new(1),
+            dst: Vid::new(2),
+            properties: HashMap::new(),
+        });
+        let names = ["n".to_owned(), "r".to_owned(), "x".to_owned()];
+        let rows = vec![
+            vec![node(Vid::new(1), &["A", "B"]), edge, Value::Int(5)],
+            vec![node(Vid::new(2), &["B"]), Value::Null, Value::Null],
+        ];
+        let plan = BatchPlan::new(&names, &rows, "RETURN 1", true);
+        assert_eq!(
+            plan.statement,
+            "UNWIND $_batch_rows AS _batch \
+             OPTIONAL MATCH (_m0:`B`) WHERE id(_m0) = _batch.c0 \
+             OPTIONAL MATCH (_s1) WHERE id(_s1) = _batch.s1 \
+             OPTIONAL MATCH (_s1)-[_m1:`a``b`]->() WHERE id(_m1) = _batch.c1 \
+             WITH _m0 AS `n`, _m1 AS `r`, _batch.c2 AS `x` RETURN 1"
+        );
+        let fields = |entries: &[(&str, i64)]| -> HashMap<String, Value> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Value::Int(*v)))
+                .collect()
+        };
+        let mut second = fields(&[("c0", 2)]);
+        second.insert("c1".to_owned(), Value::Null);
+        second.insert("c2".to_owned(), Value::Null);
+        assert_eq!(
+            plan.rows(&rows),
+            Value::List(vec![
+                Value::Map(fields(&[("c0", 1), ("c1", 9), ("s1", 1), ("c2", 5)])),
+                Value::Map(second),
+            ])
+        );
+        let unjudged = BatchPlan::new(&names, &rows, "RETURN 1", false);
+        assert!(unjudged.statement.contains("OPTIONAL MATCH (_m0) WHERE"));
+
+        // A column that is not elements throughout, or holds virtual ones, is
+        // passed as it is.
+        for odd in [Value::Int(3), node(Vid::ephemeral(1), &["B"])] {
+            let rows = vec![vec![node(Vid::new(1), &["B"])], vec![odd]];
+            let plan = BatchPlan::new(&names[..1], &rows, "RETURN 1", true);
+            assert!(!plan.matches_elements());
+        }
     }
 
     #[tokio::test]

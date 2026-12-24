@@ -846,6 +846,84 @@ impl Value {
         }
     }
 
+    /// This value with every node, relationship and path in it, at any depth,
+    /// replaced by the map of its fields.
+    ///
+    /// A map stands for no element of the graph, so a pattern cannot match it
+    /// and a write clause refuses it. Its properties still read as before
+    /// (`$n.name`), beside `_vid` and `_labels`, or `_eid`, `_type`, `_src`
+    /// and `_dst`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use uni_common::{Node, Value, core::id::Vid};
+    ///
+    /// let node = Value::Node(Node {
+    ///     vid: Vid::new(7),
+    ///     labels: vec!["Doc".into()],
+    ///     properties: HashMap::from([("t".into(), Value::from("x"))]),
+    /// });
+    /// let Value::Map(fields) = node.detached() else { panic!() };
+    /// assert_eq!(fields["t"], Value::from("x"));
+    /// assert_eq!(fields["_vid"], Value::Int(7));
+    /// ```
+    #[must_use]
+    pub fn detached(self) -> Value {
+        fn holds_element(value: &Value) -> bool {
+            match value {
+                Value::Node(_) | Value::Edge(_) | Value::Path(_) => true,
+                Value::List(items) => items.iter().any(holds_element),
+                Value::Map(fields) => fields.values().any(holds_element),
+                _ => false,
+            }
+        }
+        // Most values hold none, and rebuilding a large list costs a copy.
+        if !holds_element(&self) {
+            return self;
+        }
+        let id = |bits: u64| Value::Int(bits as i64);
+        match self {
+            Value::Node(node) => {
+                let mut fields = node.properties;
+                fields.insert("_vid".to_owned(), id(node.vid.as_u64()));
+                fields.insert(
+                    "_labels".to_owned(),
+                    Value::List(node.labels.into_iter().map(Value::String).collect()),
+                );
+                Value::Map(fields).detached()
+            }
+            Value::Edge(edge) => {
+                let mut fields = edge.properties;
+                fields.insert("_eid".to_owned(), id(edge.eid.as_u64()));
+                fields.insert("_type".to_owned(), Value::String(edge.edge_type));
+                fields.insert("_src".to_owned(), id(edge.src.as_u64()));
+                fields.insert("_dst".to_owned(), id(edge.dst.as_u64()));
+                Value::Map(fields).detached()
+            }
+            Value::Path(path) => Value::Map(HashMap::from([
+                (
+                    "nodes".to_owned(),
+                    Value::List(path.nodes.into_iter().map(Value::Node).collect()),
+                ),
+                (
+                    "relationships".to_owned(),
+                    Value::List(path.edges.into_iter().map(Value::Edge).collect()),
+                ),
+            ]))
+            .detached(),
+            Value::List(items) => Value::List(items.into_iter().map(Value::detached).collect()),
+            Value::Map(fields) => Value::Map(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key, value.detached()))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
     /// This value with an entity map rewritten into its native form.
     ///
     /// The two encodings of one entity carry the same information but different
@@ -888,7 +966,23 @@ impl Value {
                 .collect()
         };
         let properties: HashMap<String, Value> = match entity_property_container(map) {
-            Some(props) => keep(props),
+            // The declared properties of an entity may stand beside
+            // `_all_props`, which then holds the others.
+            Some(props) => {
+                let mut kept = keep(props);
+                if map.contains_key("_all_props") {
+                    kept.extend(
+                        map.iter()
+                            .filter(|(k, v)| {
+                                !is_reserved_property_name(k)
+                                    && !v.is_null()
+                                    && !props.contains_key(*k)
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                }
+                kept
+            }
             // Flattened projection: the user properties are the plain keys.
             // No name beyond the reserved ones is excluded: a `properties`
             // here (any value, see `is_serialised_entity_map`) is a user

@@ -35,9 +35,11 @@ use uni_common::{Result, UniError};
 use uni_cypher::ast::{Expr, Query, Statement};
 use uni_cypher::locy_ast::{DeriveClause, LocyExpr, RuleCondition, RuleOutput};
 use uni_locy::CompiledProgram;
+use uni_locy::binding_plan::ColumnKind;
 use uni_locy::types::{CompiledClause, CompiledCommand, Stratum};
 use uni_query::PluginContext;
-use uni_query::authz::{AuthzVerb, Judge, NamedInText};
+use uni_query::authz::{AuthzVerb, Judge, NamedInText, bind_pattern};
+use uni_query::{VariableInfo, VariableType};
 
 use crate::api::UniInner;
 use crate::api::statement_stack::stack_for_locy;
@@ -236,8 +238,11 @@ impl Requests<'_> {
         let conditions: Vec<&Expr> = condition.into_iter().collect();
         self.judge
             .add_match(&mut self.reads, pattern, &conditions, &[]);
-        self.judge
-            .add_expr(&mut self.reads, target, &variables_of(pattern));
+        self.judge.add_expr(&mut self.reads, target, &{
+            let mut bound = Vec::new();
+            bind_pattern(&mut bound, pattern);
+            bound
+        });
     }
 }
 
@@ -302,18 +307,15 @@ fn add_derived(
 /// Adds what one rule clause reads: its pattern, and what the subqueries in
 /// its conditions and outputs match.
 ///
-/// A variable a positive `IS` reference binds takes the rows of a rule, which
-/// is judged for itself, so an unlabelled pattern for it reads no label of
-/// its own.
+/// A variable a positive `IS` reference binds to a node takes the rows of a
+/// rule, which is judged for itself, so an unlabelled pattern for it reads no
+/// label of its own. Whether it is a node is what the compiler found the
+/// rule's column to hold; a column of anything else is no such evidence.
 fn add_clause(judge: &Judge, named: &mut NamedInText, clause: &CompiledClause) {
-    let mut bound: Vec<String> = Vec::new();
+    let bound = referenced_elements(clause);
     let mut conditions: Vec<&Expr> = Vec::new();
     for condition in &clause.where_conditions {
         match condition {
-            RuleCondition::IsReference(r) if !r.negated => {
-                bound.extend(r.subjects.iter().cloned());
-                bound.extend(r.target.clone());
-            }
             RuleCondition::IsReference(_) => {}
             RuleCondition::Expression(expr) => conditions.push(expr),
             RuleCondition::Generator(g) => conditions.extend(&g.args),
@@ -321,7 +323,8 @@ fn add_clause(judge: &Judge, named: &mut NamedInText, clause: &CompiledClause) {
     }
     judge.add_match(named, &clause.match_pattern, &conditions, &bound);
 
-    bound.extend(variables_of(&clause.match_pattern));
+    let mut bound = bound;
+    bind_pattern(&mut bound, &clause.match_pattern);
     let mut outputs: Vec<&Expr> = Vec::new();
     for along in &clause.along {
         along_exprs(&along.expr, &mut outputs);
@@ -362,22 +365,22 @@ fn along_exprs<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// The variables a pattern binds.
-fn variables_of(pattern: &uni_cypher::ast::Pattern) -> Vec<String> {
-    use uni_cypher::ast::{PathPattern, PatternElement};
-    fn add(path: &PathPattern, out: &mut Vec<String>) {
-        out.extend(path.variable.clone());
-        for element in &path.elements {
-            match element {
-                PatternElement::Node(n) => out.extend(n.variable.clone()),
-                PatternElement::Relationship(r) => out.extend(r.variable.clone()),
-                PatternElement::Parenthesized { pattern, .. } => add(pattern, out),
-            }
+/// The variables the positive `IS` references of `clause` bind to nodes and
+/// relationships.
+fn referenced_elements(clause: &CompiledClause) -> Vec<VariableInfo> {
+    let mut bound = Vec::new();
+    for reference in clause.binding.plan().iter().flat_map(|plan| &plan.refs) {
+        if reference.negated {
+            continue;
+        }
+        for position in &reference.positions {
+            let var_type = match position.kind {
+                ColumnKind::Node => VariableType::Node,
+                ColumnKind::Edge => VariableType::Edge,
+                ColumnKind::Scalar => continue,
+            };
+            bound.push(VariableInfo::new(position.variable.clone(), var_type));
         }
     }
-    let mut out = Vec::new();
-    for path in &pattern.paths {
-        add(path, &mut out);
-    }
-    out
+    bound
 }

@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use super::core::*;
+use super::read::not_an_entity;
 use crate::query::df_graph::mutation_common::{
     Prefetch, WriteMark, set_item_variable, sync_flat_properties,
 };
@@ -103,14 +104,6 @@ fn removal_effects(
 /// for the index fast path (issue #69).
 type MergeKey = Vec<(String, Value)>;
 
-/// Identity fields extracted from a map-encoded edge.
-struct EdgeIdentity {
-    eid: Eid,
-    src: Vid,
-    dst: Vid,
-    edge_type_id: u32,
-}
-
 /// Per-variable accumulator for SetItem::Property items targeting a vertex.
 ///
 /// Built lazily on the first SetItem touching each variable, then mutated
@@ -160,7 +153,7 @@ fn reject_if_ephemeral_vid(vid: Vid) -> Result<()> {
 }
 
 /// Returns a short variant name for a `Value`, used in type-mismatch error messages.
-fn value_type_name(val: &Value) -> &'static str {
+pub(crate) fn value_type_name(val: &Value) -> &'static str {
     match val {
         Value::Null => "Null",
         Value::Bool(_) => "Bool",
@@ -176,6 +169,22 @@ fn value_type_name(val: &Value) -> &'static str {
         Value::Vector(_) => "Vector",
         Value::Temporal(_) => "Temporal",
         _ => "value",
+    }
+}
+
+/// The error of a `DELETE` whose value is no node, relationship or path.
+pub(crate) fn not_deletable(val: &Value) -> anyhow::Error {
+    anyhow::Error::from(uni_common::UniError::Type {
+        expected: "a node, relationship or path to DELETE".to_owned(),
+        actual: value_type_name(val).to_owned(),
+    })
+}
+
+/// The id of a node value.
+fn node_vid(val: &Value) -> Option<Vid> {
+    match val {
+        Value::Node(node) => Some(node.vid),
+        _ => None,
     }
 }
 
@@ -493,40 +502,6 @@ impl Executor {
                     n.properties = enriched.into_iter().filter(|(_, v)| !v.is_null()).collect();
                 }
             }
-            Some(ref node_val) if Self::vid_from_value(node_val).is_ok() => {
-                let vid = Self::vid_from_value(node_val)?;
-                let labels = self.current_vertex_labels(vid, node_val, ctx);
-                let enriched = self
-                    .write_vertex_props(
-                        vid,
-                        &labels,
-                        new_props,
-                        replace,
-                        &schema,
-                        writer,
-                        prop_manager,
-                        params,
-                        ctx,
-                        tx_l0,
-                        prefetched,
-                    )
-                    .await?;
-                // Update the in-memory map-encoded node binding
-                if let Some(Value::Map(node_map)) = row.get_mut(variable) {
-                    // Remove old user property keys, keep internal fields
-                    node_map.retain(|k, _| {
-                        uni_common::core::schema::is_reserved_property_name(k) || k == "ext_id"
-                    });
-                    // Build effective (non-null) properties
-                    let effective: HashMap<String, Value> =
-                        enriched.into_iter().filter(|(_, v)| !v.is_null()).collect();
-                    for (k, v) in &effective {
-                        node_map.insert(k.clone(), v.clone());
-                    }
-                    // Replace _all_props to reflect the complete property set
-                    node_map.insert("_all_props".to_string(), Value::Map(effective));
-                }
-            }
             Some(Value::Edge(ref edge)) => {
                 let eid = edge.eid;
                 let src = edge.src;
@@ -562,61 +537,9 @@ impl Executor {
                         .collect();
                 }
             }
-            Some(Value::Map(ref map))
-                if map.contains_key("_eid")
-                    && map.contains_key("_src")
-                    && map.contains_key("_dst") =>
-            {
-                let ei = self.extract_edge_identity(map)?;
-                let current =
-                    read_edge_props_with_prefetch(ei.eid, prefetched, prop_manager, ctx).await?;
-                let before = current.clone();
-                let write_props = Self::merge_props(current, new_props, replace);
-                let edge_type_name = Value::Map(map.clone())
-                    .edge_type_ref()
-                    .and_then(|t| t.name().map(str::to_string))
-                    .or_else(|| {
-                        self.storage
-                            .schema_manager()
-                            .edge_type_name_by_id_unified(ei.edge_type_id)
-                    });
-                let write_props = match &edge_type_name {
-                    Some(name) => Self::coerce_and_validate_props(
-                        write_props,
-                        &schema,
-                        std::slice::from_ref(name),
-                    )?,
-                    None => write_props,
-                };
-                let effects = row_property_effects(&before, &write_props);
-                writer
-                    .update_edge(
-                        ei.src,
-                        ei.dst,
-                        ei.edge_type_id,
-                        ei.eid,
-                        write_props.clone(),
-                        edge_type_name,
-                        tx_l0,
-                    )
-                    .await?;
-                writer.record_property_effects(StatEntity::Edge(ei.eid), &effects, tx_l0);
-                // Update the in-memory map-encoded edge binding
-                if let Some(Value::Map(edge_map)) = row.get_mut(variable) {
-                    edge_map.retain(|k, _| uni_common::core::schema::is_reserved_property_name(k));
-                    let effective: HashMap<String, Value> = write_props
-                        .into_iter()
-                        .filter(|(_, v)| !v.is_null())
-                        .collect();
-                    for (k, v) in &effective {
-                        edge_map.insert(k.clone(), v.clone());
-                    }
-                    // Replace _all_props to reflect the complete property set
-                    edge_map.insert("_all_props".to_string(), Value::Map(effective));
-                }
-            }
-            _ => {
-                // No matching entity — nothing to do (caller already guarded against Null)
+            None | Some(Value::Null) => {}
+            Some(ref other) => {
+                return Err(not_an_entity(variable, "a node or relationship", other));
             }
         }
         Ok(())
@@ -658,44 +581,6 @@ impl Executor {
             result.extend(incoming);
             result
         }
-    }
-
-    /// Extract edge identity fields (`_eid`, `_src`, `_dst`, `_type`) from a map.
-    fn extract_edge_identity(&self, map: &HashMap<String, Value>) -> Result<EdgeIdentity> {
-        // `_eid` read as an integer rejected the serde string forms `"Eid(7)"`
-        // and `"7"`, which a map that round-tripped through JSON carries — the
-        // edge then failed identity extraction outright (#234).
-        //
-        // Precondition, relied on by every caller and worth keeping that way:
-        // callers reach here only after proving `_eid` is present and non-null.
-        // The accessor would otherwise also accept an `_id` on an edge-shaped
-        // map, and this is a mutation path where that widening is not wanted.
-        let Some(uni_common::value::EntityRef::Edge(eid)) =
-            uni_common::value::entity_ref_from_map(map)
-        else {
-            return Err(anyhow!("Invalid _eid"));
-        };
-        let src = Vid::from(
-            map.get("_src")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("Invalid _src"))?,
-        );
-        let dst = Vid::from(
-            map.get("_dst")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("Invalid _dst"))?,
-        );
-        let edge_type_id = self.resolve_edge_type_id(
-            map.get("_type")
-                .or_else(|| map.get("_type_name"))
-                .ok_or_else(|| anyhow!("Missing _type/_type_name on edge map"))?,
-        )?;
-        Ok(EdgeIdentity {
-            eid,
-            src,
-            dst,
-            edge_type_id,
-        })
     }
 
     /// Resolve edge type ID from a Value, supporting both Int and String representations.
@@ -2890,8 +2775,8 @@ impl Executor {
             // fresh vid has nothing in storage, so ON CREATE SET's lazy read
             // resolves from the L0 row the create just wrote instead of
             // issuing a per-row storage scan that finds nothing.
-            if let Some(val) = row.get(&created_var)
-                && let Ok(vid) = Self::vid_from_value(val)
+            if let Some(Value::Node(uni_common::Node { vid, .. })) = row.get(&created_var)
+                && let vid = *vid
             {
                 existing.entry(key_tuple.clone()).or_default().push(vid);
                 if let Some(p) = prefetched.as_deref_mut() {
@@ -3335,9 +3220,7 @@ impl Executor {
             if let (true, Some(shape), Some(graph_ctx)) =
                 (rel_keyed_active, rel_keyed.as_ref(), rel_graph_ctx.as_ref())
                 && let Some(Some((key_props, key_tuple))) = row_fast.get(idx)
-                && let Some(bound_vid) = row
-                    .get(&shape.bound_var)
-                    .and_then(|v| Self::vid_from_value(v).ok())
+                && let Some(bound_vid) = row.get(&shape.bound_var).and_then(node_vid)
             {
                 // Live candidates for this key, re-verified: the persisted map
                 // is a snapshot, and an earlier row of this batch may have
@@ -3460,7 +3343,7 @@ impl Executor {
                             // counts as a match if it is among the candidates.
                             if let Some(new_vid) = row
                                 .get(shape.keyed.variable.as_deref().unwrap_or(""))
-                                .and_then(|v| Self::vid_from_value(v).ok())
+                                .and_then(node_vid)
                             {
                                 fast_existing
                                     .entry(key_tuple.clone())
@@ -3481,8 +3364,8 @@ impl Executor {
             if let (Some((src_var, dst_var, type_id, dir, rel_var)), Some(graph_ctx)) =
                 (rel_fast.as_ref(), rel_graph_ctx.as_ref())
             {
-                let src_vid = row.get(src_var).and_then(|v| Self::vid_from_value(v).ok());
-                let dst_vid = row.get(dst_var).and_then(|v| Self::vid_from_value(v).ok());
+                let src_vid = row.get(src_var).and_then(node_vid);
+                let dst_vid = row.get(dst_var).and_then(node_vid);
                 if let (Some(src_vid), Some(dst_vid)) = (src_vid, dst_vid) {
                     // Every edge of this type between the two endpoints, not
                     // just the first: the eid lets a named relationship be
@@ -3723,9 +3606,8 @@ impl Executor {
                         // Check if node variable already bound in row
                         if let Some(var) = &n.variable
                             && let Some(val) = row.get(var)
-                            && let Ok(existing_vid) = Self::vid_from_value(val)
                         {
-                            vid = Some(existing_vid);
+                            vid = Self::bound_node(var, val)?;
                         }
 
                         // If not bound, create it
@@ -4320,7 +4202,8 @@ impl Executor {
                         && let Expr::Variable(var_name) = &**var_expr
                         && let Some(node_val) = row.get(var_name)
                     {
-                        if let Ok(vid) = Self::vid_from_value(node_val) {
+                        if let Value::Node(node) = node_val {
+                            let vid = node.vid;
                             reject_if_ephemeral_vid(vid)?;
                             let labels = self.current_vertex_labels(vid, node_val, ctx);
                             let schema = self.storage.schema_manager().schema().clone();
@@ -4374,73 +4257,6 @@ impl Executor {
                             // Assigning null *removes* the property on a native
                             // entity — inserting `Null` there would leave it
                             // visible to `properties()` and `keys()` (#234).
-                            if let Some(binding) = row.get_mut(var_name) {
-                                binding.set_entity_property(prop_name, val);
-                            }
-                        } else if let Value::Map(map) = node_val
-                            && map.get("_eid").is_some_and(|v| !v.is_null())
-                            && map.get("_src").is_some_and(|v| !v.is_null())
-                            && map.get("_dst").is_some_and(|v| !v.is_null())
-                            && (map.get("_type").is_some_and(|v| !v.is_null())
-                                || map.get("_type_name").is_some_and(|v| !v.is_null()))
-                        {
-                            let ei = self.extract_edge_identity(map)?;
-                            reject_if_ephemeral_eid(ei.eid)?;
-                            let schema = self.storage.schema_manager().schema().clone();
-                            // Handle _type as either String or Int (Int from CREATE, String
-                            // from queries). UNWIND on VLP edge lists emits `_type_name`
-                            // instead of `_type`; accept either.
-                            let type_val = map.get("_type").or_else(|| map.get("_type_name"));
-                            let edge_type_name = match type_val {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(Value::Int(id)) => schema
-                                    .edge_type_name_by_id_unified(*id as u32)
-                                    .unwrap_or_else(|| format!("EdgeType{}", id)),
-                                _ => String::new(),
-                            };
-
-                            if !pending_e.contains_key(var_name) {
-                                let initial = read_edge_props_with_prefetch(
-                                    ei.eid,
-                                    prefetched,
-                                    prop_manager,
-                                    ctx,
-                                )
-                                .await?;
-                                pending_e.insert(
-                                    var_name.clone(),
-                                    PendingEdgeSet {
-                                        src: ei.src,
-                                        dst: ei.dst,
-                                        edge_type_id: ei.edge_type_id,
-                                        eid: ei.eid,
-                                        edge_type_name: edge_type_name.clone(),
-                                        props: initial,
-                                        before: HashMap::new(),
-                                    },
-                                );
-                            }
-
-                            let val = self
-                                .evaluate_expr(value, row, prop_manager, params, ctx)
-                                .await?;
-                            let val = Self::coerce_and_validate_property_value(
-                                prop_name,
-                                val,
-                                &schema,
-                                std::slice::from_ref(&edge_type_name),
-                            )?;
-
-                            let pe = pending_e
-                                .get_mut(var_name)
-                                .expect("inserted above when absent");
-                            if !pe.before.contains_key(prop_name) {
-                                let old = pe.props.get(prop_name).cloned();
-                                pe.before.insert(prop_name.clone(), old);
-                            }
-                            pe.props.insert(prop_name.clone(), val.clone());
-
-                            // Update the row object so subsequent RHS sees the new value.
                             if let Some(binding) = row.get_mut(var_name) {
                                 binding.set_entity_property(prop_name, val);
                             }
@@ -4500,6 +4316,12 @@ impl Executor {
                             if let Some(binding) = row.get_mut(var_name) {
                                 binding.set_entity_property(prop_name, val);
                             }
+                        } else if !node_val.is_null() {
+                            return Err(not_an_entity(
+                                var_name,
+                                "a node or relationship",
+                                node_val,
+                            ));
                         }
                     }
                 }
@@ -4521,7 +4343,7 @@ impl Executor {
                     .await?;
 
                     if let Some(node_val) = row.get(variable)
-                        && let Ok(vid) = Self::vid_from_value(node_val)
+                        && let Some(vid) = Self::bound_node(variable, node_val)?
                     {
                         reject_if_ephemeral_vid(vid)?;
                         let registry = self
@@ -4795,7 +4617,8 @@ impl Executor {
                 continue;
             };
 
-            if let Ok(vid) = Self::vid_from_value(node_val) {
+            if let Value::Node(node) = node_val {
+                let vid = node.vid;
                 // Vertex property removal
                 let mut props =
                     read_vertex_props_with_prefetch(vid, prefetched, prop_manager, ctx).await?;
@@ -4828,63 +4651,6 @@ impl Executor {
                 // the removal reached storage but not the row (#234).
                 if let Some(binding) = row.get_mut(var_name) {
                     binding.set_entity_properties(effective, prop_names);
-                }
-            } else if let Value::Map(map) = node_val {
-                // Edge property removal (map-encoded)
-                // Check for non-null _eid to skip OPTIONAL MATCH null edges
-                let mut edge_effective: Option<HashMap<String, Value>> = None;
-                if map.get("_eid").is_some_and(|v| !v.is_null()) {
-                    let ei = self.extract_edge_identity(map)?;
-                    let mut props =
-                        read_edge_props_with_prefetch(ei.eid, prefetched, prop_manager, ctx)
-                            .await?;
-
-                    let effects = removal_effects(&props, prop_names);
-                    let any_exist = !effects.is_empty();
-                    if any_exist {
-                        writer.record_property_effects(StatEntity::Edge(ei.eid), &effects, tx_l0);
-                        for prop_name in prop_names {
-                            props.insert(prop_name.to_string(), Value::Null);
-                        }
-                    }
-                    // Compute effective properties (post-removal) for _all_props
-                    edge_effective = Some(
-                        props
-                            .iter()
-                            .filter(|(_, v)| !v.is_null())
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                    );
-                    if any_exist {
-                        let edge_type_name = Value::Map(map.clone())
-                            .edge_type_ref()
-                            .and_then(|t| t.name().map(str::to_string))
-                            .or_else(|| {
-                                self.storage
-                                    .schema_manager()
-                                    .edge_type_name_by_id_unified(ei.edge_type_id)
-                            });
-                        writer
-                            .update_edge(
-                                ei.src,
-                                ei.dst,
-                                ei.edge_type_id,
-                                ei.eid,
-                                props,
-                                edge_type_name,
-                                tx_l0,
-                            )
-                            .await?;
-                    }
-                }
-
-                if let Some(Value::Map(edge_map)) = row.get_mut(var_name) {
-                    for prop_name in prop_names {
-                        edge_map.insert(prop_name.clone(), Value::Null);
-                    }
-                    if let Some(effective) = edge_effective {
-                        edge_map.insert("_all_props".to_string(), Value::Map(effective));
-                    }
                 }
             } else if let Value::Edge(edge) = node_val {
                 // Edge property removal (Value::Edge)
@@ -4920,6 +4686,8 @@ impl Executor {
                         edge.properties.insert(prop_name.to_string(), Value::Null);
                     }
                 }
+            } else if !node_val.is_null() {
+                return Err(not_an_entity(var_name, "a node or relationship", node_val));
             }
         }
 
@@ -4946,7 +4714,7 @@ impl Executor {
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         if let Some(node_val) = row.get(variable)
-            && let Ok(vid) = Self::vid_from_value(node_val)
+            && let Some(vid) = Self::bound_node(variable, node_val)?
         {
             reject_if_ephemeral_vid(vid)?;
             let registry = self
@@ -5141,31 +4909,29 @@ impl Executor {
                 self.execute_delete_path(path, detach, writer, tx_l0)
                     .await?;
             }
-            _ => {
-                // Try Path reconstruction from Map first (Arrow loses Path type)
-                if let Ok(path) = Path::try_from(val) {
-                    self.execute_delete_path(&path, detach, writer, tx_l0)
-                        .await?;
-                } else if let Ok(vid) = Self::vid_from_value(val) {
-                    let labels = Self::extract_labels_from_node(val);
-                    self.execute_delete_vertex(vid, detach, labels, writer, tx_l0)
-                        .await?;
-                } else if let Value::Map(map) = val {
-                    self.execute_delete_edge_from_map(map, writer, tx_l0)
-                        .await?;
-                } else if let Value::Edge(edge) = val {
-                    reject_if_ephemeral_eid(edge.eid)?;
-                    let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
-                    let registry = self
-                        .procedure_registry
-                        .as_ref()
-                        .and_then(|pr| pr.plugin_registry());
-                    reject_virtual_edge_type_write(registry.as_ref(), etype, "DELETE")?;
-                    writer
-                        .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
-                        .await?;
-                }
+            Value::Node(node) => {
+                self.execute_delete_vertex(
+                    node.vid,
+                    detach,
+                    Some(node.labels.clone()),
+                    writer,
+                    tx_l0,
+                )
+                .await?;
             }
+            Value::Edge(edge) => {
+                reject_if_ephemeral_eid(edge.eid)?;
+                let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
+                let registry = self
+                    .procedure_registry
+                    .as_ref()
+                    .and_then(|pr| pr.plugin_registry());
+                reject_virtual_edge_type_write(registry.as_ref(), etype, "DELETE")?;
+                writer
+                    .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
+                    .await?;
+            }
+            other => return Err(not_deletable(other)),
         }
         Ok(())
     }
@@ -5211,29 +4977,6 @@ impl Executor {
         // what counts as "still has relationships" cannot reach only one.
         self.batch_check_vertices_have_no_edges(&[vid], writer, tx_l0)
             .await
-    }
-
-    /// Execute edge deletion from a map representation.
-    pub(crate) async fn execute_delete_edge_from_map(
-        &self,
-        map: &HashMap<String, Value>,
-        writer: &Writer,
-        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-    ) -> Result<()> {
-        // Check for non-null _eid to skip OPTIONAL MATCH null edges
-        if map.get("_eid").is_some_and(|v| !v.is_null()) {
-            let ei = self.extract_edge_identity(map)?;
-            reject_if_ephemeral_eid(ei.eid)?;
-            let registry = self
-                .procedure_registry
-                .as_ref()
-                .and_then(|pr| pr.plugin_registry());
-            reject_virtual_edge_type_write(registry.as_ref(), ei.edge_type_id, "DELETE")?;
-            writer
-                .delete_edge(ei.eid, ei.src, ei.dst, ei.edge_type_id, tx_l0)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Build a scan plan node.
@@ -5446,7 +5189,8 @@ impl Executor {
                             // If bound, we must Scan this specific VID to start the chain
                             // Extract VID from row
                             let val = row.get(&variable).unwrap();
-                            let vid = Self::vid_from_value(val)?;
+                            let vid = Self::bound_node(&variable, val)?
+                                .ok_or_else(|| not_an_entity(&variable, "a node", &Value::Null))?;
 
                             // In the new storage model, VIDs don't embed label info.
                             // We get label from the node value if available, otherwise use 0 to scan all.
@@ -5626,28 +5370,16 @@ impl Executor {
                                             .unwrap_or(0)
                                     } else if let Some(var) = &n_target.variable {
                                         if let Some(val) = row.get(var) {
-                                            // In the new storage model, get labels from node value
-                                            if let Some(labels) =
-                                                Self::extract_labels_from_node(val)
-                                            {
-                                                if let Some(first_label) = labels.first() {
-                                                    schema
-                                                        .get_label_case_insensitive(first_label)
-                                                        .map(|m| m.id)
-                                                        .unwrap_or(0)
-                                                } else {
-                                                    // Bound node with no labels — schemaless, any
-                                                    0
-                                                }
-                                            } else if Self::vid_from_value(val).is_ok() {
-                                                // VID without label info — schemaless, any
-                                                0
-                                            } else {
-                                                return Err(anyhow!(
-                                                    "Variable {} is not a node",
-                                                    var
-                                                ));
-                                            }
+                                            let Value::Node(node) = val else {
+                                                return Err(not_an_entity(var, "a node", val));
+                                            };
+                                            // No label, or one no schema declares: any.
+                                            node.labels
+                                                .first()
+                                                .and_then(|label| {
+                                                    schema.get_label_case_insensitive(label)
+                                                })
+                                                .map_or(0, |meta| meta.id)
                                         } else {
                                             return Err(anyhow!(
                                                 "MERGE pattern node must have a label or be a bound variable"
@@ -5874,10 +5606,7 @@ impl Executor {
                         return true;
                     }
                     // Values differ -- treat as consistent if they represent the same VID
-                    matches!(
-                        (Self::vid_from_value(val), Self::vid_from_value(db_val)),
-                        (Ok(v1), Ok(v2)) if v1 == v2
-                    )
+                    node_vid(val).is_some() && node_vid(val) == node_vid(db_val)
                 })
             })
             .map(|db_match| {
@@ -5988,7 +5717,7 @@ impl Executor {
                             .variable
                             .as_ref()
                             .and_then(|var| row.get(var))
-                            .and_then(|val| Self::value_to_edge_for_path(val, &r.types))
+                            .and_then(Self::value_to_edge_for_path)
                             .ok_or_else(|| {
                                 anyhow!(
                                     "cannot bind path '{path_var}': relationship {:?} is not \
@@ -6050,70 +5779,18 @@ impl Executor {
         Self::bind_path_variables(prepared, row, temp_vars)
     }
 
-    /// Convert a Value (Map or Node) to a Node for path construction.
+    /// The node a path element is bound to.
     fn value_to_node_for_path(val: &Value) -> Option<uni_common::value::Node> {
         match val {
             Value::Node(n) => Some(n.clone()),
-            Value::Map(map) => {
-                // A node map keyed `_id`, or carrying `"Vid(7)"`, resolved to
-                // `None` here — and `None` drops the node from the constructed
-                // path silently, so `RETURN p` came back short rather than
-                // erroring (#234).
-                let uni_common::value::EntityRef::Vertex(vid) =
-                    uni_common::value::entity_ref_from_map(map)?
-                else {
-                    return None;
-                };
-                let labels = val.entity_labels().unwrap_or_default();
-                let properties: HashMap<String, Value> = map
-                    .iter()
-                    .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                Some(uni_common::value::Node {
-                    vid,
-                    labels,
-                    properties,
-                })
-            }
             _ => None,
         }
     }
 
-    /// Convert a Value (Map or Edge) to an Edge for path construction.
-    fn value_to_edge_for_path(
-        val: &Value,
-        type_names: &[String],
-    ) -> Option<uni_common::value::Edge> {
+    /// The relationship a path element is bound to.
+    fn value_to_edge_for_path(val: &Value) -> Option<uni_common::value::Edge> {
         match val {
             Value::Edge(e) => Some(e.clone()),
-            Value::Map(map) => {
-                // Twin of the node case above: a silent drop from the path.
-                let uni_common::value::EntityRef::Edge(eid) =
-                    uni_common::value::entity_ref_from_map(map)?
-                else {
-                    return None;
-                };
-                let edge_type = val
-                    .edge_type_ref()
-                    .and_then(|t| t.name().map(str::to_string))
-                    .or_else(|| type_names.first().cloned())
-                    .unwrap_or_default();
-                let (src, dst) = val.edge_endpoints()?;
-                let (src, dst) = (src?, dst?);
-                let properties: HashMap<String, Value> = map
-                    .iter()
-                    .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                Some(uni_common::value::Edge {
-                    eid,
-                    edge_type,
-                    src,
-                    dst,
-                    properties,
-                })
-            }
             _ => None,
         }
     }

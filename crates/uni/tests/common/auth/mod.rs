@@ -1,7 +1,9 @@
 pub mod auth_session;
 pub mod authz_declared_owner;
 pub mod authz_deep_stack;
+pub mod authz_generated;
 pub mod authz_labels;
+pub mod authz_name_scopes;
 pub mod authz_not_known;
 pub mod authz_once_per_statement;
 pub mod authz_plan_rewrites;

@@ -241,8 +241,7 @@ impl EndpointHydrateStream {
         for row in 0..batch.num_rows() {
             let value =
                 uni_store::storage::arrow_convert::arrow_to_value(column.as_ref(), row, hint)
-                    .map_err(crate::typed_error::df_error)?
-                    .canonical_entity();
+                    .map_err(crate::typed_error::df_error)?;
             out.push(match &value {
                 Value::List(items) => items
                     .iter()
@@ -328,22 +327,24 @@ impl EndpointHydrateStream {
     }
 }
 
-/// The path `value` denotes, in either encoding (native or map-encoded).
+/// The path `value` is.
 fn path_of(value: &Value) -> Option<uni_common::Path> {
     match value {
         Value::Path(p) => Some(p.clone()),
-        Value::Map(_) => uni_common::Path::try_from(value).ok(),
         _ => None,
     }
 }
 
-/// Read one endpoint VID out of a relationship value.
+/// One endpoint of a relationship value.
 ///
-/// Mirrors `extract_endpoint_vid` in the UDF layer: the struct form uses
-/// `_src` / `_dst`, and the traversal's flat columns use `_src_vid` / `_dst_vid`.
+/// Only of a relationship: a map spelling `_src` and `_dst` names no stored
+/// node, and reading one for it answered with a node the statement never
+/// matched.
 fn endpoint_vid(value: &Value, is_start: bool) -> Option<Vid> {
-    let (src, dst) = value.edge_endpoints()?;
-    if is_start { src } else { dst }
+    match value {
+        Value::Edge(edge) => Some(if is_start { edge.src } else { edge.dst }),
+        _ => None,
+    }
 }
 
 /// Build the node value for `vid`, with its labels and properties.

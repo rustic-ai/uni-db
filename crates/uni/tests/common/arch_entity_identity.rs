@@ -31,12 +31,6 @@ use std::path::{Path, PathBuf};
 /// accessor, and is excluded by the walk below rather than budgeted here.
 fn budget() -> BTreeMap<&'static str, usize> {
     BTreeMap::from([
-        // `_eid`-presence guards on the SET / REMOVE / DELETE arms, plus the
-        // node-vs-edge map discriminator. These decide *whether to mutate*, and
-        // the accessor is deliberately wider: it also answers "edge" for a map
-        // carrying only endpoints or a type name. Widening a delete guard
-        // changes what gets deleted.
-        ("crates/uni-query/src/query/executor/write.rs", 3),
         // `is_node_map` / `is_edge_map` dispatch discriminators. Their leniency
         // is deliberate and paired with `normalize_property_value`, so that user
         // data merely *containing* `_vid` is not converted into a node.
@@ -70,15 +64,8 @@ fn shape_budget() -> BTreeMap<&'static str, usize> {
             "crates/uni-query/src/query/executor/result_normalizer.rs",
             4,
         ),
-        // `extract_edge_identity` and the SET/REMOVE edge-map dispatch guard:
-        // they decide whether a value is an edge *map* specifically, and the
-        // accessor is deliberately wider. Plus `resolve_edge_type_id`, which
-        // takes the raw value so it can accept either an id or a name.
-        ("crates/uni-query/src/query/executor/write.rs", 10),
         // Locy's row decoder converting its own map vocabulary to native.
         ("crates/uni-query/src/query/df_graph/locy_eval.rs", 3),
-        // `edge_eid_and_type`'s vertex twin, decoding a map to native.
-        ("crates/uni-query/src/query/df_graph/mutation_common.rs", 1),
         // Sort-key payload encoders that are map-shaped by construction; the
         // native forms have their own encoders alongside.
         ("crates/uni-query-functions/src/df_udfs/sort_key.rs", 3),

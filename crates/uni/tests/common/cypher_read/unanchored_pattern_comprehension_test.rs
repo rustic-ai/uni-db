@@ -190,26 +190,37 @@ async fn unanchored_pattern_predicate_control() {
     assert_eq!(r.rows().len(), 3);
 }
 
-/// A pattern variable must shadow an outer column of the same name.
+/// A pattern variable is the outer variable of its name, which must be a node.
 ///
-/// The fallback declares the outer row's bare columns in the subquery's scope so
-/// the comprehension can correlate through any value, not only through a property
-/// access. Without excluding the pattern's own bindings, `a` here would resolve to
-/// the outer `a` and the pattern would stop being a fresh match.
+/// The pattern was matched afresh over an outer string, against openCypher
+/// (`VariableTypeConflict`), so a check that took `a` for bound judged a scan
+/// of every label as none. Under a name of its own the pattern is a fresh one.
 #[tokio::test]
-async fn a_pattern_variable_shadows_an_outer_column_of_the_same_name() {
+async fn a_pattern_variable_is_not_an_outer_string() {
     let db = fixture().await;
-    let r = db
+    let refused = db
         .session()
         .query(
             "MATCH (p:P {name:'c'}) WITH p.name AS a \
              RETURN a, [(a:P)-[:KNOWS]->(b:P) | a.name] AS l",
         )
         .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("VariableTypeConflict"),
+        "{refused}"
+    );
+    let r = db
+        .session()
+        .query(
+            "MATCH (p:P {name:'c'}) WITH p.name AS a \
+             RETURN a, [(x:P)-[:KNOWS]->(b:P) | x.name] AS l",
+        )
+        .await
         .unwrap();
     assert_eq!(r.rows().len(), 1);
     assert_eq!(r.rows()[0].values()[0], Value::String("c".to_string()));
-    // The pattern's own `a` is the KNOWS source, not the outer string 'c'.
+    // `x` is the KNOWS source, not the outer string 'c'.
     assert_eq!(
         as_list(&r.rows()[1 - 1].values()[1]),
         vec![Value::String("a".to_string())]

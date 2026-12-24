@@ -1022,6 +1022,11 @@ impl<'a> LocyEngine<'a> {
         crate::api::locy_authz::authorize_locy_program(self.db, &self.plugins, program, &compiled)?;
         self.db.storage.refresh_read_cut().await;
         self.cancel.begin_execution()?;
+        // A caller's node is the caller's claim about one: a map from here on.
+        let config = &LocyConfig {
+            params: crate::api::session::detached_params(config.params.clone()),
+            ..config.clone()
+        };
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(UniError::Cancelled),

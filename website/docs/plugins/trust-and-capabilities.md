@@ -391,6 +391,12 @@ are not affected.
   declared label (edge type). A principal barred from a label must name the labels
   it reads. A policy that bars a label the schema does not declare must refuse
   `"*"` itself.
+- **A variable narrows a pattern only while it holds a vertex or relationship of the
+  graph.** `MATCH (n:Doc) … EXISTS { (n)-[:LIKES]->(:Doc) }` reads `Doc`. A name a
+  `WITH` has dropped, a loop variable, a parameter, a value returned by a procedure
+  and a variable that may hold something else than an element do not narrow: the
+  pattern counts as every label or type. Repeat the label in the pattern, as in
+  `EXISTS { (n:Doc)-[:LIKES]->(:Doc) }`.
 - **`session.watch()` shows what the principal may read.** Names a policy refuses
   are left out of a commit (`redacted` is then true, and `mutation_count` 0), and
   a commit with nothing left is not delivered. CDC outputs and native triggers are
@@ -404,6 +410,12 @@ are not affected.
   sessions, not the handle.
 
 A policy should deny verbs it does not know.
+
+`Resource::properties` lists only the keys of property maps written in a pattern
+(`MATCH (n:Doc {t: 1})`). It does not list `n.t`, so do not build a rule on it.
+
+An error can still tell a principal that something exists: `DELETE n` (without
+`DETACH`) fails when `n` has a relationship of any type.
 
 ### Declared procedures, functions and triggers
 

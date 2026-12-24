@@ -36,7 +36,7 @@ use uni_store::storage::direction::Direction;
 
 use super::GraphExecutionContext;
 use crate::query::df_graph::common::{
-    block_on_scoped, build_path_struct_field, column_as_vid_array, exec_err,
+    block_on_scoped, bound_node_vids, build_path_struct_field, exec_err,
 };
 use crate::query::df_graph::scan::{BlobEncoding, build_property_column_static};
 
@@ -218,23 +218,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
         let num_rows = batch.num_rows();
 
         // Step 1: Extract anchor VIDs
-        let anchor_col = if let Some(col) = batch.column_by_name(&self.anchor_column) {
-            col
-        } else if let Some(var_name) = self.anchor_column.strip_suffix("._vid") {
-            batch.column_by_name(var_name).ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "Anchor column '{}' not found in batch schema: {:?}",
-                    self.anchor_column,
-                    batch
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().as_str())
-                        .collect::<Vec<_>>()
-                ))
-            })?
-        } else {
-            return Err(DataFusionError::Execution(format!(
+        let anchor_vid_cow = bound_node_vids(batch, &self.anchor_column)?.ok_or_else(|| {
+            DataFusionError::Execution(format!(
                 "Anchor column '{}' not found in batch schema: {:?}",
                 self.anchor_column,
                 batch
@@ -243,9 +228,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                     .iter()
                     .map(|f| f.name().as_str())
                     .collect::<Vec<_>>()
-            )));
-        };
-        let anchor_vid_cow = column_as_vid_array(anchor_col.as_ref())?;
+            ))
+        })?;
         let anchor_vids: &UInt64Array = &anchor_vid_cow;
 
         // Step 2: CSR expansion

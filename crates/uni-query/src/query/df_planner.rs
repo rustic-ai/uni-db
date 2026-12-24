@@ -386,6 +386,19 @@ const EDGE_IDENTITY: &str = "_eid";
 /// matched.
 const NODE_IDENTITY: &str = "_vid";
 
+/// Whether what a statement needs of a relationship is a property to read.
+///
+/// The step emits the relationship's identity itself. Asked for as a property
+/// too, by the check that a reused `r` is the same one, it made a second and
+/// NULL `r._eid` column, and a write clause reading its rows by column name
+/// failed on it.
+fn is_edge_property(needed: &str) -> bool {
+    !matches!(
+        needed,
+        "*" | STRUCT_ONLY_SENTINEL | EDGE_IDENTITY | NODE_IDENTITY
+    )
+}
+
 /// Whether a traversal must publish [`COL_FWD`] so the edge struct can carry
 /// stored orientation.
 ///
@@ -4837,7 +4850,7 @@ impl HybridPhysicalPlanner {
                         .map(|props| {
                             props
                                 .iter()
-                                .filter(|p| *p != "*" && *p != NODE_IDENTITY)
+                                .filter(|p| is_edge_property(p))
                                 .cloned()
                                 .collect()
                         })
@@ -5411,7 +5424,7 @@ impl HybridPhysicalPlanner {
                 .map(|props| {
                     props
                         .iter()
-                        .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL && *p != NODE_IDENTITY)
+                        .filter(|p| is_edge_property(p))
                         .cloned()
                         .collect()
                 })
@@ -7422,6 +7435,8 @@ impl HybridPhysicalPlanner {
         let mut first_seen_keys: Vec<(usize, Arc<AggregateFunctionExpr>)> = Vec::new();
         for expr in group_by {
             let name = expr.to_string_repr();
+            let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &schema);
+            let expr = expr.as_ref();
 
             // Entity variables (Node/Edge) from traversals may not have a direct
             // column — only expanded property columns like "other._vid",
@@ -7622,6 +7637,13 @@ impl HybridPhysicalPlanner {
             };
 
             let name_lower = name.to_lowercase();
+            let args: Vec<Expr> = args
+                .iter()
+                .map(|arg| {
+                    crate::query::df_graph::raw_bytes_marker::encoded_input(arg, schema)
+                        .into_owned()
+                })
+                .collect();
 
             // Helper to get required first argument
             let get_arg = || -> Result<DfExpr> {
@@ -8600,7 +8622,12 @@ impl HybridPhysicalPlanner {
                 } else {
                     args.iter()
                         .map(|arg| {
-                            let mut df_expr = cypher_expr_to_df(arg, tx_ctx.as_ref())?;
+                            let arg = crate::query::df_graph::raw_bytes_marker::encoded_input(
+                                arg,
+                                &input_schema,
+                            );
+                            let df_expr = cypher_expr_to_df(&arg, tx_ctx.as_ref())?;
+                            let mut df_expr = Self::resolve_udfs(&df_expr, &state)?;
 
                             // Cast numeric types only for SUM/AVG aggregate functions:
                             // only a float SUM and a numeric AVG reach DataFusion's
@@ -8648,7 +8675,12 @@ impl HybridPhysicalPlanner {
                     .partition_by
                     .iter()
                     .map(|e| {
-                        let df_expr = cypher_expr_to_df(e, tx_ctx.as_ref())?;
+                        let e = crate::query::df_graph::raw_bytes_marker::encoded_input(
+                            e,
+                            &input_schema,
+                        );
+                        let df_expr = cypher_expr_to_df(&e, tx_ctx.as_ref())?;
+                        let df_expr = Self::resolve_udfs(&df_expr, &state)?;
                         let expr =
                             create_physical_expr(&df_expr, &df_schema, state.execution_props())
                                 .map_err(|e| {
@@ -8671,6 +8703,7 @@ impl HybridPhysicalPlanner {
                     .iter()
                     .map(|sort_item| {
                         let df_expr = cypher_expr_to_df(&sort_item.expr, tx_ctx.as_ref())?;
+                        let df_expr = Self::resolve_udfs(&df_expr, &state)?;
                         let physical_expr =
                             create_physical_expr(&df_expr, &df_schema, state.execution_props())
                                 .map_err(|e| {
@@ -9283,8 +9316,22 @@ impl HybridPhysicalPlanner {
         };
         let src_col_name = resolve_vid_col(source_variable);
         let dst_col_name = resolve_vid_col(target_variable);
-        let src_col = DfExpr::Column(datafusion::common::Column::from_name(src_col_name));
-        let dst_col = DfExpr::Column(datafusion::common::Column::from_name(dst_col_name));
+        // The column of a variable that is null in every row (`WITH null AS a`)
+        // has the type `Null`. As one branch of the `CASE` below it made a
+        // field of another type than the struct declares, which panicked.
+        let vid_column = |name: String| {
+            let untyped = input_schema
+                .column_with_name(&name)
+                .is_some_and(|(_, field)| *field.data_type() == DataType::Null);
+            let column = DfExpr::Column(datafusion::common::Column::from_name(name));
+            if untyped {
+                datafusion::logical_expr::cast(column, DataType::UInt64)
+            } else {
+                column
+            }
+        };
+        let src_col = vid_column(src_col_name);
+        let dst_col = vid_column(dst_col_name);
 
         // For an undirected hop the traversal's source is whichever end this row
         // matched from, so using it directly reports the edge reversed on every
@@ -9431,6 +9478,17 @@ impl HybridPhysicalPlanner {
         {
             let enriched = Self::extract_struct_identity_columns(input_plan, source_variable)?;
             return Ok((enriched, format!("{}._vid", source_variable)));
+        }
+        // A column of numbers holds a value of the user's: only an id column
+        // the engine made (`UInt64`) stands for the nodes themselves.
+        if let Ok(field) = input_plan.schema().field_with_name(source_variable)
+            && field.data_type().is_numeric()
+            && *field.data_type() != datafusion::arrow::datatypes::DataType::UInt64
+        {
+            return Err(anyhow!(
+                "SyntaxError: VariableTypeConflict - Variable '{source_variable}' holds a \
+                 number, cannot use as Node"
+            ));
         }
         Ok((input_plan, source_variable.to_string()))
     }

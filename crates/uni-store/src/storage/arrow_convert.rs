@@ -238,6 +238,28 @@ fn list_child_bytes_hint(dt: &ArrowDataType) -> Option<&'static DataType> {
     }
 }
 
+/// The node, relationship or path the fields of a struct column describe, or
+/// the map of them.
+///
+/// Only for the fields of an Arrow struct: the query layer builds no other
+/// struct with an element's identity fields, and encodes a user's map that
+/// spells them as a CypherValue.
+#[must_use]
+pub fn element_of_struct(map: HashMap<String, Value>) -> Value {
+    // An element an `OPTIONAL MATCH` did not bind: its fields are all null.
+    if ["_vid", "_eid"]
+        .iter()
+        .any(|id| map.get(*id).is_some_and(Value::is_null))
+    {
+        return Value::Null;
+    }
+    let value = Value::Map(map).canonical_entity();
+    match uni_common::Path::try_from(&value) {
+        Ok(path) => Value::Path(path),
+        Err(_) => value,
+    }
+}
+
 /// Convert an Arrow array value at a given row index to a Uni Value.
 ///
 /// Handles all common Arrow types and recursively processes nested structures
@@ -711,7 +733,10 @@ pub fn arrow_to_value(
                 arrow_to_value(child.as_ref(), row, raw_bytes_hint(field.metadata()))?,
             );
         }
-        return Ok(Value::Map(map));
+        // The query layer's struct column for a node, relationship or path
+        // decodes to that element. It is the one place a value becomes one: a
+        // map stored or passed as a CypherValue stays a map, whatever its keys.
+        return Ok(element_of_struct(map));
     }
 
     // Date32 type (days since epoch) - return as Value::Temporal

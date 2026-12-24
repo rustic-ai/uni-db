@@ -407,7 +407,6 @@ pub fn column_as_vid_array(
 
     // Support CypherValue-encoded Node values in LargeBinary columns
     // (e.g., from list comprehension loop variables over node collections)
-    // Also handles JSON round-tripped nodes (Value::Map with _id field)
     if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
         let vids = vids_from_large_binary(arr)?;
         return Ok(std::borrow::Cow::Owned(vids));
@@ -615,6 +614,25 @@ pub fn outer_column_refs(
         .collect()
 }
 
+/// Renames the columns that belong to a variable `name` of the outer row.
+///
+/// A node or relationship is spread over `n._vid`, `n.t` and the like. Where a
+/// loop variable takes over the name, those columns must go with it: they
+/// stayed, so `MATCH (n:Doc) RETURN [n IN [{t: 1}] | n.t]` read the outer
+/// `n.t`. The columns keep their place, which the executors rely on.
+pub(crate) fn hide_columns_of(fields: &mut [arrow_schema::FieldRef], name: &str) {
+    for field in fields {
+        if let Some(rest) = field
+            .name()
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            let hidden = format!("__hidden_{name}:{rest}");
+            *field = std::sync::Arc::new(field.as_ref().clone().with_name(hidden));
+        }
+    }
+}
+
 /// The columns of `batch` with row `indices[i]` at position `i`, for the rows a
 /// list's elements or a pattern's matches are evaluated against.
 ///
@@ -702,23 +720,14 @@ pub fn realign_by_name(
     .map_err(arrow_err)
 }
 
-/// Extract a VID from a CypherValue that is a vertex.
-///
-/// Delegates to [`uni_common::Value::entity_vid`], the one definition of vertex
-/// identity. Kept as a named wrapper because this module's callers work in
-/// `u64` rather than `Vid`.
-fn extract_vid_from_value(val: &Value) -> Option<u64> {
-    val.entity_vid().map(|vid| vid.as_u64())
-}
-
-/// Extract VIDs from a `LargeBinaryArray` of CypherValue-encoded values.
-///
-/// Decodes each element and delegates to [`extract_vid_from_value`].
-/// Null elements and values that are no vertex produce null VID entries.
+/// The ids of the nodes in a column of CypherValue-encoded values, null for a
+/// null.
 ///
 /// # Errors
 ///
-/// An element that does not decode: a null VID means "no entity here".
+/// An element that does not decode, or that is not a node: a null id means
+/// "no entity here", and a map or number standing where a pattern needs a
+/// node is not the vertex it spells.
 fn vids_from_large_binary(
     arr: &arrow_array::LargeBinaryArray,
 ) -> DFResult<arrow_array::UInt64Array> {
@@ -734,16 +743,60 @@ fn vids_from_large_binary(
                     "an entity column's value failed to decode: {e}"
                 ))
             })?;
-            Ok(extract_vid_from_value(&value))
+            match value {
+                Value::Node(node) => Ok(Some(node.vid.as_u64())),
+                Value::Null => Ok(None),
+                _ => Err(not_a_node()),
+            }
         })
         .collect()
+}
+
+/// The error of a pattern whose variable holds something other than a node.
+pub(crate) fn not_a_node() -> datafusion::error::DataFusionError {
+    crate::typed_error::df_error(uni_common::UniError::Type {
+        expected: "a node bound to the variable of a pattern".to_owned(),
+        actual: "another value".to_owned(),
+    })
+}
+
+/// The ids of the nodes `name` is bound to: its identity column
+/// `{name}._vid`, or the bare column holding the nodes themselves.
+///
+/// `column` is the identity column's name. `None` when the batch has neither.
+///
+/// # Errors
+///
+/// When the bare column holds anything but nodes. A number is not a node's id
+/// there: `UNWIND [1, 2] AS n` with a pattern for `n` matched vertices 1 and 2.
+pub(crate) fn bound_node_vids<'b>(
+    batch: &'b RecordBatch,
+    column: &str,
+) -> DFResult<Option<std::borrow::Cow<'b, arrow_array::UInt64Array>>> {
+    if let Some(ids) = batch.column_by_name(column) {
+        return column_as_vid_array(ids.as_ref()).map(Some);
+    }
+    let Some(nodes) = column
+        .strip_suffix("._vid")
+        .and_then(|name| batch.column_by_name(name))
+    else {
+        return Ok(None);
+    };
+    match nodes.data_type() {
+        DataType::Struct(_) | DataType::LargeBinary => {
+            column_as_vid_array(nodes.as_ref()).map(Some)
+        }
+        _ if nodes.null_count() == nodes.len() => Ok(Some(std::borrow::Cow::Owned(
+            arrow_array::UInt64Array::new_null(nodes.len()),
+        ))),
+        _ => Err(not_a_node()),
+    }
 }
 
 /// Extract VIDs from a column of CypherValue-encoded Node values.
 ///
 /// Takes a `LargeBinary` array where each element is a CypherValue-encoded
-/// value and extracts VIDs from Node values. Non-Node values produce nulls.
-/// Also handles JSON round-tripped node Maps from `cv_array_to_large_list`.
+/// value and extracts VIDs from Node values.
 pub fn extract_vids_from_cypher_value_column(col: &dyn Array) -> DFResult<arrow_array::ArrayRef> {
     let binary_col = col
         .as_any()

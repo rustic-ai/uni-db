@@ -856,8 +856,7 @@ pub fn record_batches_to_locy_rows(batches: &[RecordBatch]) -> Result<Vec<FactRo
                         format!("fact column `{}` failed to decode: {e}", field.name()),
                         e,
                     )
-                })?
-                .canonical_entity();
+                })?;
                 row.insert(field.name().clone(), value);
             }
             normalize_graph_row(&mut row);
@@ -881,11 +880,13 @@ pub(crate) fn normalize_graph_row(row: &mut FactRow) {
     let entity_vars: Vec<String> = row
         .keys()
         .filter(|k| {
+            // Beside its helper columns, which only the engine writes: a
+            // user's map with an `_vid` key has none and stays a map.
             !k.contains('.')
-                && match row.get(*k) {
-                    Some(Value::Map(m)) => m.contains_key("_vid") || m.contains_key("_eid"),
-                    _ => false,
-                }
+                && matches!(row.get(*k), Some(Value::Map(_)))
+                && ["_vid", "_eid"]
+                    .iter()
+                    .any(|id| row.contains_key(&format!("{k}.{id}")))
         })
         .cloned()
         .collect();

@@ -190,6 +190,20 @@ fn infer_common_scalar_type(scalars: &[ScalarValue]) -> datafusion::arrow::datat
     }
 }
 
+/// Whether a map with these keys has a field only the engine's own node,
+/// relationship and path structs have.
+fn spells_an_entity<'a>(keys: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let is_path = ["nodes", "relationships"]
+        .iter()
+        .all(|part| keys.clone().any(|key| key == *part));
+    if is_path {
+        return true;
+    }
+    let map = keys.map(|key| (key.to_owned(), Value::Int(0))).collect();
+    uni_common::value::entity_ref_from_map(&map).is_some()
+        || map.keys().any(|key| key == "_vid" || key == "_eid")
+}
+
 /// CypherValue list UDF names (LargeBinary-encoded lists).
 const CYPHER_LIST_FUNCS: &[&str] = &[
     "_make_cypher_list",
@@ -372,13 +386,11 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
         Expr::Property(base, prop) => translate_property_access(base, prop, context),
 
         Expr::ArrayIndex { array, index } => {
-            // If array is a variable and index is a string literal, convert to column access
-            // e.g., n['name'] -> n.name column
-            if let Ok(var_name) = extract_variable_name(array)
+            // `n['name']` is `n.name`, a column of its own only for an element.
+            if matches!(array.as_ref(), Expr::Variable(_))
                 && let Expr::Literal(CypherLiteral::String(prop_name)) = index.as_ref()
             {
-                let col_name = format!("{}.{}", var_name, prop_name);
-                return Ok(DfExpr::Column(Column::from_name(col_name)));
+                return translate_property_access(array, prop_name, context);
             }
 
             let array_expr = cypher_expr_to_df(array, context)?;
@@ -445,6 +457,13 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             for (key, val_expr) in entries {
                 args.push(lit(key.clone()));
                 args.push(cypher_expr_to_df(val_expr, context)?);
+            }
+            // A struct column with an entity's fields is how the engine holds
+            // a node or relationship it read, and every reader takes it for
+            // one. A map that merely spells those keys is a value of its
+            // writer's, so it is encoded as the map it is.
+            if spells_an_entity(entries.iter().map(|(key, _)| key.as_str())) {
+                return Ok(dummy_udf_expr("_make_cypher_map", args));
             }
             Ok(datafusion::functions::expr_fn::named_struct(args))
         }
@@ -1293,6 +1312,11 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
                 )))
             }
         }
+        // As for a map literal: a struct with these fields is an element of the
+        // graph to every reader, and this is a value a caller made.
+        Value::Map(map) if spells_an_entity(map.keys().map(String::as_str)) => Ok(
+            ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(value))),
+        ),
         Value::Map(map) => {
             // Convert Map to ScalarValue::Struct
             // Sort keys to ensure deterministic field order
@@ -2947,6 +2971,7 @@ fn dummy_udf_return_type(name: &str) -> datafusion::arrow::datatypes::DataType {
         | "_cypher_list_concat"
         | "_cypher_list_append"
         | "_make_cypher_list"
+        | "_make_cypher_map"
         | "_map_project"
         | "_cypher_list_to_cv"
         | "_cypher_tail"
@@ -5440,6 +5465,29 @@ mod tests {
             matches!(scalar, ScalarValue::Struct(_)),
             "expected Struct scalar for map input"
         );
+    }
+
+    /// A struct with these fields is how the engine holds an element.
+    #[test]
+    fn a_map_spelled_like_an_element_is_no_struct() {
+        for keys in [
+            vec!["_vid"],
+            vec!["_eid", "w"],
+            vec!["nodes", "relationships"],
+        ] {
+            let map = keys
+                .iter()
+                .map(|k| ((*k).to_owned(), Value::Int(1)))
+                .collect();
+            let value = Value::Map(map);
+            let Ok(ScalarValue::LargeBinary(Some(bytes))) = value_to_scalar(&value) else {
+                panic!("{keys:?} became a struct");
+            };
+            assert_eq!(
+                uni_common::cypher_value_codec::decode(&bytes).unwrap(),
+                value
+            );
+        }
     }
 
     #[test]

@@ -141,9 +141,19 @@ impl FromIterator<(String, Value)> for Params {
     }
 }
 
+/// The parameters a caller of the API binds.
+///
+/// A node, relationship or path among them becomes the map of its fields
+/// ([`Value::detached`]): the caller made the value, or kept it from an
+/// earlier result, so it says nothing about what the graph holds now or what
+/// the caller may touch. Values the engine passes on itself go through
+/// [`Extend`] and [`FromIterator`], which keep them as they are.
 impl From<HashMap<String, Value>> for Params {
     fn from(bindings: HashMap<String, Value>) -> Self {
-        bindings.into_iter().collect()
+        bindings
+            .into_iter()
+            .map(|(name, value)| (name, value.detached()))
+            .collect()
     }
 }
 

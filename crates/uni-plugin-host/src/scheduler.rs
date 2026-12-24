@@ -217,6 +217,11 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
             .map_err(|e| uni_plugin::FnError::new(0xD25, e.to_string()).with_cause(e))
     }
 
+    fn has_authz_policy(&self) -> bool {
+        self.wired_executor(0xD25)
+            .map_or(true, |executor| executor.has_authz_policy())
+    }
+
     fn submit_cypher_with_params(
         &self,
         caller: &uni_plugin::scheduler::CallerContext,

@@ -49,7 +49,7 @@ use uni_cypher::ast::{
 };
 use uni_cypher::visit::{
     Visitor, walk_clause, walk_expr, walk_node_pattern, walk_query, walk_relationship_pattern,
-    walk_remove_item, walk_schema_command, walk_set_item,
+    walk_remove_item, walk_return_items, walk_schema_command, walk_set_item, walk_sort_items,
 };
 use uni_plugin::PluginRegistry;
 use uni_plugin::traits::algorithm::GraphProjectionSpec;
@@ -61,6 +61,7 @@ use crate::query::df_udfs_plugin::{
     PluginContext, resolve_plugin, user_algorithm_in, user_procedure_in,
 };
 use crate::query::executor::procedure::{builtin_procedure_args, builtin_procedure_mode};
+use crate::query::scope::{self, VariableInfo, VariableType};
 
 /// An action an `AuthzPolicy` is asked to allow, weakest first.
 ///
@@ -730,16 +731,18 @@ impl Judge {
 
     /// Adds what a pattern matched outside a `MATCH` clause reads (a Locy
     /// rule body, a `CALIBRATE`), with the conditions over it. `bound` are the
-    /// variables something already judged binds.
+    /// variables something already judged binds, and to what: one that is no
+    /// node (relationship) of the graph does not tell what a pattern for it
+    /// matches.
     pub fn add_match(
         &self,
         named: &mut NamedInText,
         pattern: &Pattern,
         conditions: &[&Expr],
-        bound: &[String],
+        bound: &[VariableInfo],
     ) {
         let mut walk = self.walk(named);
-        walk.bound.extend(bound.iter().cloned());
+        walk.scope.extend(bound.iter().cloned());
         walk.matched(pattern, conditions);
         for condition in conditions {
             walk.visit_expr(condition);
@@ -748,9 +751,9 @@ impl Judge {
 
     /// Adds what the subqueries and patterns inside `expr` read, with `bound`
     /// already bound.
-    pub fn add_expr(&self, named: &mut NamedInText, expr: &Expr, bound: &[String]) {
+    pub fn add_expr(&self, named: &mut NamedInText, expr: &Expr, bound: &[VariableInfo]) {
         let mut walk = self.walk(named);
-        walk.bound.extend(bound.iter().cloned());
+        walk.scope.extend(bound.iter().cloned());
         walk.visit_expr(expr);
     }
 
@@ -905,7 +908,9 @@ impl Judge {
             judge: self,
             fields: &mut named.fields,
             incomplete: &mut named.incomplete,
-            bound: HashSet::new(),
+            scope: Vec::new(),
+            misused: None,
+            given: HashSet::new(),
         }
     }
 }
@@ -1197,27 +1202,85 @@ fn add_target(fields: &mut AuthzFields, target: &schema::ConstraintTarget) {
     }
 }
 
+/// Binds the variables of `pattern` in `scope`, the names
+/// [`Judge::add_match`] and [`Judge::add_expr`] take as bound.
+pub fn bind_pattern(scope: &mut Vec<VariableInfo>, pattern: &Pattern) {
+    scope::bind_pattern(scope, pattern);
+}
+
 /// Accumulates [`AuthzFields`] over the AST.
 ///
 /// A node or relationship pattern that names no label (type) reads any,
-/// unless its variable is bound already: what bound it was judged. So the
-/// walk follows variable scope: `WITH` keeps what it projects, a `CALL { }`
-/// body starts with nothing, and a subquery expression sees what surrounds
-/// it.
+/// unless its variable is bound already to a node (relationship) of the
+/// graph: what bound it was judged. A name bound to anything else, or to a
+/// value of unknown type, is no such evidence, and neither is a write to it:
+/// both count as any label and type.
+///
+/// So the walk follows variable scope, as the planner resolves it: `WITH`
+/// binds what it projects, before its `WHERE` and `ORDER BY`; a `CALL { }`
+/// body sees what its leading `WITH` imports; a subquery expression sees what
+/// surrounds it; a comprehension's variable hides an outer one.
 struct FieldWalk<'a> {
     judge: &'a Judge,
     fields: &'a mut AuthzFields,
     /// [`NamedInText::incomplete`].
     incomplete: &'a mut bool,
-    bound: HashSet<String>,
+    /// What each name in scope is bound to, by the planner's own rules
+    /// ([`crate::query::scope`]).
+    scope: Vec<VariableInfo>,
+    /// The first pattern variable bound already to a value no pattern for it
+    /// can stand for (see [`misused_binding`]).
+    misused: Option<Misused>,
+    /// The names in scope the statement did not bind itself.
+    given: HashSet<String>,
+}
+
+/// A variable a statement cannot use as it does.
+#[derive(Debug)]
+pub(crate) enum Misused {
+    /// A pattern variable that names a value of the wrong kind.
+    Kind {
+        /// The variable.
+        name: String,
+        /// What it is bound to.
+        bound: VariableType,
+        /// What the pattern uses it as.
+        used_as: VariableType,
+    },
+    /// A relationship variable that names two relationships of one pattern,
+    /// which are never the same.
+    Repeated(String),
+    /// A name spelled like a column that holds an element's identity
+    /// (`` `n._vid` ``), which would stand for that of `n`.
+    Reserved(String),
+}
+
+/// The first variable of `query`, at any depth, that a pattern uses as a node
+/// or relationship although it is known to hold something else, that names
+/// two relationships of one pattern, or that is named like an element's
+/// identity.
+///
+/// The clauses of a statement are checked as they are planned. The body of a
+/// subquery expression is planned when it runs, over the rows it runs for, so
+/// without this such a body was not refused when no row reached it. `scope`
+/// is what surrounds the query. A name whose type is not known is not
+/// reported; its value is checked when the pattern is matched.
+pub(crate) fn misused_binding(query: &Query, scope: &[VariableInfo]) -> Option<Misused> {
+    let judge = Judge::new(PluginContext::default(), None);
+    let mut named = NamedInText::default();
+    let mut walk = judge.walk(&mut named);
+    walk.scope.extend(scope.iter().cloned());
+    walk.given = scope.iter().map(|info| info.name.clone()).collect();
+    walk.visit_query(query);
+    walk.misused
 }
 
 impl FieldWalk<'_> {
     /// Runs `f` and forgets the variables it bound.
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
-        let saved = self.bound.clone();
+        let saved = self.scope.clone();
         f(self);
-        self.bound = saved;
+        self.scope = saved;
     }
 
     /// Adds what matching `pattern` reads, then binds its variables.
@@ -1233,10 +1296,45 @@ impl FieldWalk<'_> {
         }
         for path in &pattern.paths {
             self.matched_path(path, &labelled);
-            self.bound.extend(path.variable.clone());
         }
-        for path in &pattern.paths {
-            self.bind_path(path);
+        let mut relationships = HashSet::new();
+        for element in pattern.paths.iter().flat_map(|path| &path.elements) {
+            if let PatternElement::Relationship(rel) = element
+                && let Some(name) = &rel.variable
+                && !relationships.insert(name)
+                && self.misused.is_none()
+            {
+                self.misused = Some(Misused::Repeated(name.clone()));
+            }
+        }
+        scope::bind_pattern(&mut self.scope, pattern);
+    }
+
+    /// Notes a variable of a pattern element that is bound to a value the
+    /// pattern can never match (see [`misused_binding`]).
+    fn check_binding(&mut self, name: Option<&str>, used_as: VariableType) {
+        let Some(bound) = name.and_then(|name| scope::find_var_in_scope(&self.scope, name)) else {
+            return;
+        };
+        if self.misused.is_none() && bound.var_type.never_matches(used_as) {
+            self.misused = Some(Misused::Kind {
+                name: bound.name.clone(),
+                bound: bound.var_type,
+                used_as,
+            });
+        }
+    }
+
+    /// Notes a name in scope the statement gave that is spelled like an
+    /// identity column (see [`Misused::Reserved`]).
+    fn check_names(&mut self) {
+        if self.misused.is_none()
+            && let Some(info) = self
+                .scope
+                .iter()
+                .find(|info| info.name.contains("._") && !self.given.contains(&info.name))
+        {
+            self.misused = Some(Misused::Reserved(info.name.clone()));
         }
     }
 
@@ -1249,18 +1347,18 @@ impl FieldWalk<'_> {
             match element {
                 PatternElement::Node(node) => {
                     self.named_node(node);
-                    let known = node
-                        .variable
-                        .as_ref()
-                        .is_some_and(|v| self.bound.contains(v) || labelled.contains(v));
+                    let name = node.variable.as_deref();
+                    self.check_binding(name, VariableType::Node);
+                    let known = name.is_some_and(|v| labelled.contains(v))
+                        || scope::is_bound_to(&self.scope, name, VariableType::Node);
                     self.fields.any_label |= node.labels.is_empty() && !known;
                 }
                 PatternElement::Relationship(rel) => {
                     self.named_relationship(rel);
-                    let known = rel
-                        .variable
-                        .as_ref()
-                        .is_some_and(|v| self.bound.contains(v));
+                    let name = rel.variable.as_deref();
+                    let used_as = scope::edge_binding_type(rel.range.is_some());
+                    self.check_binding(name, used_as);
+                    let known = scope::is_bound_to(&self.scope, name, used_as);
                     self.fields.any_rel_type |= rel.types.is_empty() && !known;
                     // A variable-length step passes through vertices the
                     // pattern says nothing about.
@@ -1272,16 +1370,6 @@ impl FieldWalk<'_> {
                 PatternElement::Parenthesized { pattern, .. } => {
                     self.matched_path(pattern, labelled);
                 }
-            }
-        }
-    }
-
-    fn bind_path(&mut self, path: &PathPattern) {
-        for element in &path.elements {
-            match element {
-                PatternElement::Node(node) => self.bound.extend(node.variable.clone()),
-                PatternElement::Relationship(rel) => self.bound.extend(rel.variable.clone()),
-                PatternElement::Parenthesized { pattern, .. } => self.bind_path(pattern),
             }
         }
     }
@@ -1303,22 +1391,111 @@ impl FieldWalk<'_> {
         walk_relationship_pattern(self, rel);
     }
 
-    /// Replaces the scope by what `items` project from it.
-    fn project(&mut self, items: &[ReturnItem]) {
-        let mut kept = HashSet::new();
-        for item in items {
-            match item {
-                ReturnItem::All => kept.extend(self.bound.iter().cloned()),
-                ReturnItem::Expr { expr, alias, .. } => {
-                    if let Some(alias) = alias {
-                        kept.insert(alias.clone());
-                    } else if let Expr::Variable(name) = expr {
-                        kept.insert(name.clone());
-                    }
-                }
+    /// Walks a projection: `items` in the scope that enters it, then `after`
+    /// (what sorts and filters its rows) in the one it leaves.
+    ///
+    /// `after` may also read a name the projection drops. A pattern there
+    /// that names one is counted as unbound, as the planner may match it so.
+    fn project(&mut self, items: &[ReturnItem], after: impl FnOnce(&mut Self)) {
+        walk_return_items(self, items);
+        self.scope = scope::projected_scope(items, &self.scope);
+        after(self);
+    }
+
+    /// Counts a write to what `target` evaluates to.
+    ///
+    /// A node or relationship the statement matched or created was judged
+    /// then. Anything else is refused where it runs unless it is one, and
+    /// that one can have any label or type.
+    fn written(&mut self, target: &Expr) {
+        let known = matches!(
+            scope::infer_with_output_type(target, &self.scope),
+            VariableType::Node
+                | VariableType::Edge
+                | VariableType::Path
+                | VariableType::NodeList
+                | VariableType::EdgeList
+                | VariableType::Null
+        );
+        if !known {
+            self.fields.add_any_label();
+            self.fields.add_any_rel_type();
+        }
+    }
+
+    fn written_variable(&mut self, name: &str) {
+        self.written(&Expr::Variable(name.to_owned()));
+    }
+
+    /// Counts the property `target` (`n.x`) as written.
+    fn written_property(&mut self, target: &Expr) {
+        match target {
+            Expr::Property(base, _) => self.written(base),
+            Expr::ArrayIndex { array, .. } => self.written(array),
+            other => self.written(other),
+        }
+    }
+
+    /// Runs `f` with the variable of a loop over `list` bound.
+    fn each_of(&mut self, list: &Expr, variable: &str, f: impl FnOnce(&mut Self)) {
+        self.scoped(|walk| {
+            let element = scope::infer_unwind_output_type(list, &walk.scope);
+            scope::rebind(&mut walk.scope, variable, element);
+            walk.check_names();
+            f(walk);
+        });
+    }
+
+    /// Walks the body of a `CALL { }` in a scope of its own and binds what
+    /// it returns.
+    ///
+    /// Each arm of the body sees the names its leading `WITH` imports, and
+    /// nothing else of what surrounds it.
+    fn call_body(&mut self, body: &Query) {
+        let outer = self.scope.clone();
+        let returned = self.body_arm(body, &outer);
+        self.scope = outer;
+        for info in returned {
+            if !scope::is_var_in_scope(&self.scope, &info.name) {
+                self.scope.push(info);
             }
         }
-        self.bound = kept;
+    }
+
+    /// Walks one arm of a `CALL { }` body: the names it returns, and what
+    /// each is bound to.
+    fn body_arm(&mut self, query: &Query, outer: &[VariableInfo]) -> Vec<VariableInfo> {
+        match query {
+            Query::Single(statement) => {
+                self.scope = match statement.clauses.first() {
+                    Some(Clause::With(_)) => outer.to_vec(),
+                    _ => Vec::new(),
+                };
+                self.visit_query(query);
+                match statement.clauses.last() {
+                    // `RETURN` left the projected names in scope.
+                    Some(Clause::Return(_)) => std::mem::take(&mut self.scope),
+                    _ => Vec::new(),
+                }
+            }
+            Query::Union { left, right, .. } => {
+                let mut returned = self.body_arm(left, outer);
+                let other = self.body_arm(right, outer);
+                // The arms return the same names, which hold a value of either.
+                for info in &mut returned {
+                    info.var_type = scope::find_var_in_scope(&other, &info.name)
+                        .map_or(VariableType::Imported, |o| info.var_type.joined(o.var_type));
+                }
+                returned
+            }
+            Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => {
+                self.body_arm(inner, outer)
+            }
+            Query::Schema(_) => {
+                self.visit_query(query);
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -1411,48 +1588,65 @@ impl Visitor for FieldWalk<'_> {
                     self.visit_set_item(item);
                 }
             }
-            // Creates what it names; an unlabelled vertex reads none.
+            // Creates what it names; an unlabelled vertex reads none. One
+            // that is bound already is attached to, not created.
             Clause::Create(c) => {
                 walk_clause(self, clause);
                 for path in &c.pattern.paths {
-                    self.bound.extend(path.variable.clone());
-                    self.bind_path(path);
-                }
-            }
-            Clause::With(w) => {
-                // `WHERE` and `ORDER BY` see the projected names; what they
-                // match was bound before or is judged either way.
-                walk_clause(self, clause);
-                self.project(&w.items);
-            }
-            Clause::WithRecursive(w) => {
-                self.scoped(|walk| walk.visit_query(&w.query));
-                self.bound.insert(w.name.clone());
-                for item in &w.items {
-                    if let ReturnItem::Expr { expr, .. } = item {
-                        self.visit_expr(expr);
+                    for element in &path.elements {
+                        if let PatternElement::Node(NodePattern {
+                            variable: Some(name),
+                            ..
+                        }) = element
+                            && scope::is_var_in_scope(&self.scope, name)
+                        {
+                            self.written_variable(name);
+                        }
                     }
                 }
-                self.project(&w.items);
-                self.bound.insert(w.name.clone());
+                scope::bind_pattern(&mut self.scope, &c.pattern);
+            }
+            Clause::With(w) => self.project(&w.items, |walk| {
+                walk_sort_items(walk, w.order_by.as_deref());
+                for expr in w.skip.iter().chain(&w.limit).chain(&w.where_clause) {
+                    walk.visit_expr(expr);
+                }
+            }),
+            Clause::Return(r) => self.project(&r.items, |walk| {
+                walk_sort_items(walk, r.order_by.as_deref());
+                for expr in r.skip.iter().chain(&r.limit) {
+                    walk.visit_expr(expr);
+                }
+            }),
+            Clause::WithRecursive(w) => {
+                self.scoped(|walk| walk.visit_query(&w.query));
+                // The rows of the recursion, whatever they hold.
+                scope::rebind(&mut self.scope, &w.name, VariableType::Imported);
+                self.project(&w.items, |_| {});
+                scope::rebind(&mut self.scope, &w.name, VariableType::Imported);
             }
             Clause::Unwind(u) => {
                 self.visit_expr(&u.expr);
-                self.bound.insert(u.variable.clone());
+                let element = scope::infer_unwind_output_type(&u.expr, &self.scope);
+                scope::rebind(&mut self.scope, &u.variable, element);
             }
-            Clause::Return(_) | Clause::Set(_) | Clause::Remove(_) => walk_clause(self, clause),
+            Clause::Set(_) | Clause::Remove(_) => walk_clause(self, clause),
             Clause::Delete(d) => {
                 // The relationships of the vertex go with it, of any type.
                 self.fields.any_rel_type |= d.detach;
                 walk_clause(self, clause);
-            }
-            Clause::Foreach(f) => self.scoped(|walk| {
-                walk.visit_expr(&f.expr);
-                walk.bound.insert(f.variable.clone());
-                for inner in &f.body {
-                    walk.visit_clause(inner);
+                for item in &d.items {
+                    self.written(item);
                 }
-            }),
+            }
+            Clause::Foreach(f) => {
+                self.visit_expr(&f.expr);
+                self.each_of(&f.expr, &f.variable, |walk| {
+                    for inner in &f.body {
+                        walk.visit_clause(inner);
+                    }
+                });
+            }
             Clause::Call(call) => {
                 match &call.kind {
                     CallKind::Procedure {
@@ -1467,22 +1661,21 @@ impl Visitor for FieldWalk<'_> {
                             self.visit_expr(argument);
                         }
                         for item in &call.yield_items {
-                            self.bound
-                                .insert(item.alias.clone().unwrap_or_else(|| item.name.clone()));
+                            scope::rebind(
+                                &mut self.scope,
+                                item.alias.as_ref().unwrap_or(&item.name),
+                                scope::yield_type(procedure, &item.name),
+                            );
                         }
                     }
-                    CallKind::Subquery(body) => {
-                        let outer = std::mem::take(&mut self.bound);
-                        self.visit_query(body);
-                        self.bound = outer;
-                        returned_names(body, &mut self.bound);
-                    }
+                    CallKind::Subquery(body) => self.call_body(body),
                 }
                 if let Some(condition) = &call.where_clause {
                     self.visit_expr(condition);
                 }
             }
         }
+        self.check_names();
     }
 
     fn visit_node_pattern(&mut self, node: &NodePattern) {
@@ -1494,15 +1687,26 @@ impl Visitor for FieldWalk<'_> {
     }
 
     fn visit_set_item(&mut self, item: &SetItem) {
-        if let SetItem::Labels { labels, .. } = item {
-            self.fields.labels.extend(labels.iter().cloned());
+        match item {
+            SetItem::Property { expr, .. } => self.written_property(expr),
+            SetItem::Labels { variable, labels } => {
+                self.fields.labels.extend(labels.iter().cloned());
+                self.written_variable(variable);
+            }
+            SetItem::Variable { variable, .. } | SetItem::VariablePlus { variable, .. } => {
+                self.written_variable(variable);
+            }
         }
         walk_set_item(self, item);
     }
 
     fn visit_remove_item(&mut self, item: &RemoveItem) {
-        if let RemoveItem::Labels { labels, .. } = item {
-            self.fields.labels.extend(labels.iter().cloned());
+        match item {
+            RemoveItem::Property(expr) => self.written_property(expr),
+            RemoveItem::Labels { variable, labels } => {
+                self.fields.labels.extend(labels.iter().cloned());
+                self.written_variable(variable);
+            }
         }
         walk_remove_item(self, item);
     }
@@ -1529,6 +1733,43 @@ impl Visitor for FieldWalk<'_> {
                 }
                 walk.visit_expr(map_expr);
             }),
+            Expr::ListComprehension {
+                variable,
+                list,
+                where_clause,
+                map_expr,
+            } => {
+                self.visit_expr(list);
+                self.each_of(list, variable, |walk| {
+                    for e in where_clause.iter().chain([map_expr]) {
+                        walk.visit_expr(e);
+                    }
+                });
+            }
+            Expr::Quantifier {
+                variable,
+                list,
+                predicate,
+                ..
+            } => {
+                self.visit_expr(list);
+                self.each_of(list, variable, |walk| walk.visit_expr(predicate));
+            }
+            Expr::Reduce {
+                accumulator,
+                init,
+                variable,
+                list,
+                expr,
+            } => {
+                self.visit_expr(init);
+                self.visit_expr(list);
+                self.each_of(list, variable, |walk| {
+                    // Holds what the expression made of it before.
+                    scope::rebind(&mut walk.scope, accumulator, VariableType::Imported);
+                    walk.visit_expr(expr);
+                });
+            }
             _ => walk_expr(self, expr),
         }
     }
@@ -1596,35 +1837,6 @@ impl Visitor for FieldWalk<'_> {
             | SchemaCommand::Checkpoint => {}
         }
         walk_schema_command(self, command);
-    }
-}
-
-/// Adds the names a subquery returns to the clause that calls it.
-fn returned_names(query: &Query, names: &mut HashSet<String>) {
-    match query {
-        Query::Single(statement) => {
-            if let Some(Clause::Return(r)) = statement.clauses.last() {
-                for item in &r.items {
-                    if let ReturnItem::Expr { expr, alias, .. } = item {
-                        match (alias, expr) {
-                            (Some(alias), _) => {
-                                names.insert(alias.clone());
-                            }
-                            (None, Expr::Variable(name)) => {
-                                names.insert(name.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        // Both arms return the same names.
-        Query::Union { left, .. } => returned_names(left, names),
-        Query::Schema(_) => {}
-        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => {
-            returned_names(inner, names);
-        }
     }
 }
 

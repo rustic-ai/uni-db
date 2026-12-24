@@ -472,18 +472,27 @@ enum ListRest {
     /// column, so the list is already resident in the batch, which is charged.
     /// Decoding it whole as well would hold it twice — `range(0, 24999)` is
     /// 200 KB as Arrow and over a megabyte as `Value`s.
-    Arrow { values: ArrayRef, next: usize },
+    Arrow {
+        values: ArrayRef,
+        /// The list's child field, which tells raw bytes from encoded values.
+        child: arrow_schema::FieldRef,
+        next: usize,
+    },
 }
 
 impl ListRest {
     fn next_value(&mut self) -> DFResult<Option<Value>> {
         match self {
             Self::Decoded(items) => Ok(items.next()),
-            Self::Arrow { values, next } => {
+            Self::Arrow {
+                values,
+                child,
+                next,
+            } => {
                 if *next >= values.len() {
                     return Ok(None);
                 }
-                let value = arrow_to_json_value(values.as_ref(), *next)?;
+                let value = field_cell_value(child, values.as_ref(), *next)?;
                 *next += 1;
                 Ok(Some(value))
             }
@@ -545,8 +554,13 @@ impl GraphUnwindStream {
 
             let row_idx = pending.row;
             pending.row += 1;
-            if let Some(values) = self.arrow_list_row(&pending.batch, row_idx) {
-                pending.rest = Some((row_idx, ListRest::Arrow { values, next: 0 }));
+            if let Some((values, child)) = self.arrow_list_row(&pending.batch, row_idx) {
+                let rest = ListRest::Arrow {
+                    values,
+                    child,
+                    next: 0,
+                };
+                pending.rest = Some((row_idx, rest));
                 continue;
             }
             match self.evaluate_expr_for_row(&pending.batch, row_idx)? {
@@ -569,7 +583,11 @@ impl GraphUnwindStream {
 
     /// The elements of `row`, when the expression is a column of Arrow
     /// `List`s and the row is not null.
-    fn arrow_list_row(&self, batch: &RecordBatch, row: usize) -> Option<ArrayRef> {
+    fn arrow_list_row(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Option<(ArrayRef, arrow_schema::FieldRef)> {
         let Expr::Variable(name) = &self.expr else {
             return None;
         };
@@ -577,7 +595,10 @@ impl GraphUnwindStream {
             .column_by_name(name)?
             .as_any()
             .downcast_ref::<arrow_array::ListArray>()?;
-        (!list.is_null(row)).then(|| list.value(row))
+        let DataType::List(child) = list.data_type() else {
+            return None;
+        };
+        (!list.is_null(row)).then(|| (list.value(row), Arc::clone(child)))
     }
 
     /// Evaluate the expression for a specific row.
@@ -913,15 +934,7 @@ impl GraphUnwindStream {
                     if value.is_null() {
                         builder.append_null();
                     } else {
-                        // A list can hold the same entity under both encodings —
-                        // `collect()` over a scan projection yields the `_vid`
-                        // map, a pattern comprehension yields a native `Node` —
-                        // and encoding them as they arrive puts two different
-                        // byte strings in this column for one vertex. Every
-                        // operator above compares the bytes, so `DISTINCT` and
-                        // `count(DISTINCT)` reported two (#234, #235).
-                        let canonical = value.clone().canonical_entity();
-                        let encoded = uni_common::cypher_value_codec::encode(&canonical);
+                        let encoded = uni_common::cypher_value_codec::encode(value);
                         builder.append_value(&encoded);
                     }
                 }
@@ -1046,10 +1059,18 @@ impl RecordBatchStream for GraphUnwindStream {
 ///
 /// As [`arrow_to_json_value`].
 pub(crate) fn batch_cell_value(batch: &RecordBatch, col_idx: usize, row: usize) -> DFResult<Value> {
+    field_cell_value(
+        batch.schema().field(col_idx),
+        batch.column(col_idx).as_ref(),
+        row,
+    )
+}
+
+/// The value at `row` of `array`, a column, list or struct child of `field`.
+fn field_cell_value(field: &Field, array: &dyn Array, row: usize) -> DFResult<Value> {
     use uni_store::runtime::columnar_scan::BlobEncoding;
 
-    let array = batch.column(col_idx).as_ref();
-    if BlobEncoding::of_field(batch.schema().field(col_idx)) == BlobEncoding::Raw {
+    if BlobEncoding::of_field(field) == BlobEncoding::Raw {
         return uni_store::storage::arrow_convert::arrow_to_value(
             array,
             row,
@@ -1129,10 +1150,11 @@ pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Val
     }
 
     // List (recursive)
-    if let Some(arr) = any.downcast_ref::<ListArray>() {
+    if let (Some(arr), DataType::List(child)) = (any.downcast_ref::<ListArray>(), array.data_type())
+    {
         let values = arr.value(row);
         let result = (0..values.len())
-            .map(|i| arrow_to_json_value(values.as_ref(), i))
+            .map(|i| field_cell_value(child, values.as_ref(), i))
             .collect::<DFResult<Vec<Value>>>()?;
         return Ok(Value::List(result));
     }
@@ -1171,10 +1193,10 @@ pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Val
         for (field, child) in s.fields().iter().zip(s.columns()) {
             map.insert(
                 field.name().clone(),
-                arrow_to_json_value(child.as_ref(), row)?,
+                field_cell_value(field, child.as_ref(), row)?,
             );
         }
-        return Ok(Value::Map(map).canonical_entity());
+        return Ok(uni_store::storage::arrow_convert::element_of_struct(map));
     }
 
     // Every other type — a fixed-size list (a stored dense vector), a large

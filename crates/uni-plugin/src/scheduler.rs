@@ -697,6 +697,15 @@ pub trait SchedulerControl: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Whether an authorization policy judges the statements run here.
+    ///
+    /// `uni.periodic.iterate(...)` then names the labels of the nodes a batch
+    /// is about, which costs a scan of the label. The default is the answer
+    /// that is always right.
+    fn has_authz_policy(&self) -> bool {
+        true
+    }
+
     /// Run a write-mode Cypher statement with `params` in its own
     /// transaction and commit it.
     ///

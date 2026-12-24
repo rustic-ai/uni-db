@@ -64,6 +64,7 @@ fn reduce_inner_schema(
 ) -> Schema {
     let mut fields = input_schema.fields().to_vec();
     for (name, data_type) in [(accumulator, acc_type), (variable, element_type)] {
+        super::common::hide_columns_of(&mut fields, name);
         let field = Arc::new(Field::new(name, data_type, true));
         match fields.iter().position(|f| f.name() == name) {
             Some(pos) => fields[pos] = field,
@@ -573,6 +574,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     /// Compile a Cypher expression into a DataFusion PhysicalExpr.
     pub fn compile(&self, expr: &Expr, input_schema: &Schema) -> Result<Arc<dyn PhysicalExpr>> {
         uni_common::statement_limits::check()?;
+        let encoded = raw_bytes_marker::encode_unmarked(expr, input_schema);
+        let expr = encoded.as_ref().unwrap_or(expr);
         match expr {
             Expr::ListComprehension {
                 variable,
@@ -763,35 +766,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             }
 
             // FunctionCall wrapping a custom expression (e.g. size(comprehension))
-            // A coalesce that mixes a raw-`Bytes` arg with a non-raw, non-null one:
-            // rewrite to an explicit CASE whose THEN/ELSE values are CypherValue-
-            // encoded (while WHEN tests the original args for null), so the output
-            // column is uniformly codec-decodable and raw bytes round-trip to
-            // `Value::Bytes`. A uniformly raw-or-null coalesce is left alone and marked
-            // at the projection (see `raw_bytes_marker::is_raw_scalar`).
-            Expr::FunctionCall { name, args, .. }
-                if name.eq_ignore_ascii_case("coalesce")
-                    && args.len() > 1
-                    && raw_bytes_marker::coalesce_needs_cv_unify(args, input_schema) =>
-            {
-                let cv_wrap = |a: &Expr| Expr::FunctionCall {
-                    name: "_cypher_scalar_to_cv".to_string(),
-                    args: vec![a.clone()],
-                    distinct: false,
-                    window_spec: None,
-                };
-                let (last, init) = args.split_last().unwrap();
-                let when_then = init
-                    .iter()
-                    .map(|a| (Expr::IsNotNull(Box::new(a.clone())), cv_wrap(a)))
-                    .collect();
-                let case = Expr::Case {
-                    expr: None,
-                    when_then,
-                    else_expr: Some(Box::new(cv_wrap(last))),
-                };
-                self.compile_standard(&case, input_schema)
-            }
             Expr::FunctionCall {
                 name,
                 args,
@@ -1182,7 +1156,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         Ok(Arc::new(PatternComprehensionSubqueryExpr {
             query,
             uncorrelated,
-            pattern_vars,
             graph_ctx: self
                 .graph_ctx
                 .clone()
@@ -1300,7 +1273,12 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let pattern = extract_pattern_from_exists_query(query)?;
-        if let Some(reason) = fast_path_unsupported(&pattern, input_schema, FastPath::Exists) {
+        if let Some(reason) = fast_path_unsupported(
+            &pattern,
+            input_schema,
+            &self.outer_entity_vars,
+            FastPath::Exists,
+        ) {
             anyhow::bail!("pattern predicate not vectorizable: {reason}");
         }
 
@@ -1917,6 +1895,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
         // Create inner schema with loop variable (shadow outer variable if same name)
         let mut fields = input_schema.fields().to_vec();
+        super::common::hide_columns_of(&mut fields, variable);
         let loop_var_field = Arc::new(Field::new(variable, inner_data_type.clone(), true));
 
         if let Some(pos) = fields.iter().position(|f| f.name() == variable) {
@@ -2005,7 +1984,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             None
         };
 
-        let map_phy = inner_compiler.compile(map_expr, &inner_schema)?;
+        let map_expr = raw_bytes_marker::encoded_if_raw(map_expr, &inner_schema);
+        let map_phy = inner_compiler.compile(&map_expr, &inner_schema)?;
         let output_item_type = map_phy.data_type(&inner_schema)?;
 
         Ok(Arc::new(ListComprehensionExecExpr::new(
@@ -2116,7 +2096,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             reduce_inner_schema(input_schema, accumulator, acc_type, variable, element_type);
         let mut scoped_ctx = None;
         let reduce_compiler = self.scoped_compiler(&[accumulator, variable], &mut scoped_ctx);
-        reduce_compiler.compile(reduce_expr, &inner_schema)
+        let reduce_expr = raw_bytes_marker::encoded_if_raw(reduce_expr, &inner_schema);
+        reduce_compiler.compile(&reduce_expr, &inner_schema)
     }
 
     fn compile_quantifier(
@@ -2138,6 +2119,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         // If a field with the same name exists in the outer schema, replace it (shadow it)
         // to ensure the loop variable takes precedence.
         let mut fields = input_schema.fields().to_vec();
+        super::common::hide_columns_of(&mut fields, variable);
         let loop_var_field = Arc::new(Field::new(variable, inner_data_type, true));
 
         // Find and replace existing field with same name, or append if not found
@@ -2221,8 +2203,12 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
         let (anchor_col, steps) = match analyze_pattern(pattern, input_schema, uni_schema) {
             Ok(_)
-                if let Some(reason) =
-                    fast_path_unsupported(pattern, input_schema, FastPath::Comprehension) =>
+                if let Some(reason) = fast_path_unsupported(
+                    pattern,
+                    input_schema,
+                    &self.outer_entity_vars,
+                    FastPath::Comprehension,
+                ) =>
             {
                 // A bound node is in scope, but the pattern uses something the
                 // vectorized operator would ignore. The correlated subquery
@@ -2296,7 +2282,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let pred_phy = where_clause
             .map(|p| inner_compiler.compile(p, &inner_schema))
             .transpose()?;
-        let map_phy = inner_compiler.compile(map_expr, &inner_schema)?;
+        let map_expr = raw_bytes_marker::encoded_if_raw(map_expr, &inner_schema);
+        let map_phy = inner_compiler.compile(&map_expr, &inner_schema)?;
         let output_type = map_phy.data_type(&inner_schema)?;
 
         // 5. Return expression
@@ -3370,38 +3357,20 @@ enum SubqueryResult {
     Collect,
 }
 
-/// Names the subquery body binds for itself: pattern variables and `UNWIND`
-/// aliases, across every clause of the query and both sides of a `UNION`.
+/// Names the subquery body binds anew: `UNWIND` aliases and path variables,
+/// across every clause of the query and both sides of a `UNION`.
 ///
 /// An outer column of the same name must not be put in scope for the body, or
-/// the body's own binding and the imported one collide. `PatternComprehensionSubqueryExpr`
-/// carries the equivalent set as `pattern_vars`; a general subquery has to walk
-/// its clauses for it.
+/// the body's own binding and the imported one collide. A node or relationship
+/// variable is not such a name: one the outer row binds refers to what it
+/// holds, inside the body as at top level. Taken for a fresh one, an outer
+/// `n` holding a string made `MATCH (n)` match every node of the graph.
 fn body_bound_vars(query: &Query) -> HashSet<String> {
     fn walk_clauses(clauses: &[Clause], out: &mut HashSet<String>) {
         for clause in clauses {
             match clause {
                 Clause::Match(m) => {
-                    for path in &m.pattern.paths {
-                        if let Some(v) = &path.variable {
-                            out.insert(v.clone());
-                        }
-                        for elem in &path.elements {
-                            match elem {
-                                uni_cypher::ast::PatternElement::Node(n) => {
-                                    if let Some(v) = &n.variable {
-                                        out.insert(v.clone());
-                                    }
-                                }
-                                uni_cypher::ast::PatternElement::Relationship(r) => {
-                                    if let Some(v) = &r.variable {
-                                        out.insert(v.clone());
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    out.extend(m.pattern.paths.iter().filter_map(|p| p.variable.clone()));
                 }
                 Clause::Unwind(u) => {
                     out.insert(u.variable.clone());
@@ -3429,42 +3398,84 @@ fn body_bound_vars(query: &Query) -> HashSet<String> {
     out
 }
 
-/// Bare-named outer columns holding a node or relationship as one
-/// CypherValue — an entity bound by `UNWIND`, which has no `{name}._vid` /
-/// `{name}._eid` column. Decided by value: the column's type alone does not
-/// say what it holds.
-///
-/// A column holding nothing but nulls counts as one. It may be an entity that
-/// is absent in every row of this batch (`endNode(e)` of an unmatched `e`), and
-/// a pattern naming it refers to that absent entity. Taken for a shadowed value
-/// instead, the name was free in the body and matched every node of the graph.
-fn cypher_value_entity_columns(
-    batch: &arrow_array::RecordBatch,
-) -> datafusion::error::Result<HashSet<String>> {
-    let schema = batch.schema();
-    let mut out = HashSet::new();
-    for (i, f) in schema.fields().iter().enumerate() {
-        let name = f.name();
-        if name.contains('.') || name.starts_with('_') || *f.data_type() != DataType::LargeBinary {
-            continue;
-        }
-        let mut only_nulls = true;
-        let mut entity = false;
-        for row in 0..batch.num_rows() {
-            match batch_cell_value(batch, i, row)? {
-                Value::Null => {}
-                Value::Node(_) | Value::Edge(_) => {
-                    entity = true;
-                    break;
-                }
-                _ => only_nulls = false,
+/// The outer names a subquery body run over the rows of `batch` has in scope,
+/// and those of them that are nodes or relationships.
+#[derive(Debug)]
+struct OuterNames {
+    in_scope: Vec<String>,
+    entities: HashSet<String>,
+}
+
+impl OuterNames {
+    /// Reads the names from the columns of `batch`; `query` is the body and
+    /// `rebound` the names it binds anew.
+    ///
+    /// A bare column says by its type only that it is a struct; whether a
+    /// CypherValue is a node is known by value. So the values of every name a
+    /// pattern of the body uses are looked at, and one that is not the element
+    /// it is used as is refused, as the planner refuses it where it can tell.
+    /// A null is passed on: it is an element that is absent, and a pattern for
+    /// it matches nothing.
+    ///
+    /// A dotted or underscore-prefixed column is the engine's own (`n._vid`,
+    /// `_anon_0`) and would collide with a traversal's output columns, unless
+    /// the body names it: `_n` and `` `a.b` `` are names like any other, and
+    /// one left out was matched as a free variable. A name the planner made up
+    /// ([`crate::query::scope::is_made_up`]) is not in scope either as an
+    /// element.
+    fn of_batch(
+        batch: &arrow_array::RecordBatch,
+        query: &Query,
+        rebound: &HashSet<String>,
+    ) -> datafusion::error::Result<Self> {
+        let schema = batch.schema();
+        let mentions = uni_cypher::visit::Mentions::of_query(query);
+        let named = |name: &str| mentions.names().contains(name);
+        let mut entities: HashSet<String> = HashSet::new();
+        for field in schema.fields() {
+            let name = field.name();
+            // A node's identity column, or a relationship's: an outer
+            // relationship is as much an entity as an outer node (W5 #4).
+            if let Some(base) = name
+                .strip_suffix("._vid")
+                .or_else(|| name.strip_suffix("._eid"))
+                && (!crate::query::scope::is_made_up(base) || named(base))
+            {
+                entities.insert(base.to_string());
             }
         }
-        if entity || only_nulls {
-            out.insert(name.clone());
+        let used = crate::query::scope::pattern_variables(query);
+        let mut in_scope: Vec<String> = entities.iter().cloned().collect();
+        for (i, field) in schema.fields().iter().enumerate() {
+            let name = field.name();
+            let internal = (name.contains('.') || name.starts_with('_')) && !named(name);
+            if internal || entities.contains(name) {
+                continue;
+            }
+            if rebound.contains(name) {
+                continue;
+            }
+            in_scope.push(name.clone());
+            // An element, or a null where one would be: a pattern in a nested
+            // body must not take the name for a free one either.
+            let stands_for_entity = used.contains(name);
+            if stands_for_entity {
+                for row in 0..batch.num_rows() {
+                    let value = batch_cell_value(batch, i, row)?;
+                    crate::query::scope::check_outer_value(query, name, &value).map_err(|e| {
+                        crate::typed_error::df_error_with(
+                            format!("subquery planning failed: {e}"),
+                            e,
+                        )
+                    })?;
+                }
+            }
+            if stands_for_entity || matches!(field.data_type(), DataType::Struct(_)) {
+                entities.insert(name.clone());
+            }
         }
+        Ok(Self { in_scope, entities })
     }
-    Ok(out)
 }
 
 struct ExistsExecExpr {
@@ -3530,72 +3541,14 @@ impl ExistsExecExpr {
         &self,
         batch: &arrow_array::RecordBatch,
     ) -> datafusion::error::Result<(crate::query::planner::LogicalPlan, HashSet<String>)> {
-        // 7.2: Extract entity variable names from batch schema.
-        // Entity columns follow the pattern "varname._vid" (flattened) or are struct columns.
-        // We pass ONLY entity base names (e.g., "p", "n", "m") as vars_in_scope so the
-        // subquery planner treats them as bound (Imported) variables. The initial Project
-        // then creates Parameter("n") AS "n" etc. — the traverse reads the VID from this
-        // column via resolve_source_vid_col's bare-name fallback.
-        //
-        // We intentionally do NOT include raw column names (n._vid, n._labels, etc.) in
-        // vars_in_scope to avoid duplicate column conflicts with traverse output columns.
-        // Parameter expressions read directly from sub_params, not from plan columns.
+        // 7.2: The outer names the body can read. Raw column names (`n._vid`)
+        // are not among them; the values arrive through `extract_row_params`,
+        // which copies every batch column into the body's parameters.
         let schema = batch.schema();
-        let mut entity_vars: HashSet<String> = HashSet::new();
-        for field in schema.fields() {
-            let name = field.name();
-            // A node's identity column, or a relationship's: an outer
-            // relationship is as much an entity as an outer node (W5 #4).
-            if let Some(base) = name
-                .strip_suffix("._vid")
-                .or_else(|| name.strip_suffix("._eid"))
-            {
-                entity_vars.insert(base.to_string());
-            }
-            if matches!(field.data_type(), DataType::Struct(_)) {
-                entity_vars.insert(name.to_string());
-            }
-            // Also detect bare VID columns from parent EXISTS parameter projections.
-            // In nested EXISTS, a parent level projects "n" as a bare Int64/UInt64 VID.
-            // Simple identifier (no dots, no leading underscore) + integer type = VID.
-            if !name.contains('.')
-                && !name.starts_with('_')
-                && matches!(field.data_type(), DataType::Int64 | DataType::UInt64)
-            {
-                entity_vars.insert(name.to_string());
-            }
-        }
-        // Outer *non-entity* variables — a scalar or a list bound by the enclosing
-        // query, e.g. `WITH collect(...) AS names UNWIND names AS n`. These must be
-        // in scope for the body too: without them `UNWIND names AS y` fails at
-        // execution with "Column 'names' not found", and a body that reads `n`
-        // fails earlier still with `UndefinedVariable` (#199).
-        //
-        // They are added to `vars_in_scope` only, never to `entity_vars`, which
-        // name the imports bound to the outer row's entity columns; the value itself
-        // arrives through `extract_row_params`, which already copies every batch
-        // column into `sub_params`, so the projection `plan_single_typed` emits for
-        // an in-scope variable resolves without any further plumbing.
-        //
-        // Dotted and underscore-prefixed columns stay excluded for the reason the
-        // comment above gives: they collide with traverse output columns.
-        let bound_in_body = body_bound_vars(&self.query);
-        // A node or relationship held as one CypherValue (bound by `UNWIND`)
-        // is an outer entity too: a body pattern naming it refers to it, as
-        // at top level. Shadowed, `MATCH (a)` re-bound `a` to every node.
-        let value_entities = cypher_value_entity_columns(batch)?;
-        let mut vars_in_scope: Vec<String> = entity_vars.iter().cloned().collect();
-        for field in schema.fields() {
-            let name = field.name();
-            if name.contains('.')
-                || name.starts_with('_')
-                || entity_vars.contains(name)
-                || (bound_in_body.contains(name) && !value_entities.contains(name))
-            {
-                continue;
-            }
-            vars_in_scope.push(name.clone());
-        }
+        let OuterNames {
+            in_scope: vars_in_scope,
+            entities: entity_vars,
+        } = OuterNames::of_batch(batch, &self.query, &body_bound_vars(&self.query))?;
 
         // 7.3: The body is planned as written. Its outer node and relationship
         // imports are bound to the outer row's own columns (`bind_outer_row`
@@ -3969,10 +3922,6 @@ struct PatternComprehensionSubqueryExpr {
     /// is treated as correlated, which costs the old per-row behaviour rather
     /// than risking one row's answer being broadcast over the others.
     uncorrelated: bool,
-    /// Names the pattern itself binds. An outer column of the same name must not
-    /// be declared in scope, or the planner would treat the pattern's fresh
-    /// binding as a reference to the outer one and silently change the query.
-    pattern_vars: HashSet<String>,
     graph_ctx: Arc<GraphExecutionContext>,
     session_ctx: Arc<RwLock<SessionContext>>,
     storage: Arc<StorageManager>,
@@ -4074,60 +4023,14 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
     ) -> datafusion::error::Result<datafusion::physical_plan::ColumnarValue> {
         let num_rows = batch.num_rows();
 
-        // Identify the outer scope's entity variables from the batch schema, the
-        // same way `ExistsExecExpr` does, so correlated references inside the
-        // comprehension resolve against the current row.
+        // Everything the outer row carries under a bare name is in scope for
+        // the subquery: a comprehension may correlate through any value, and
+        // `startNode(r).id` reaches `r` inside a function call.
         let schema = batch.schema();
-        let mut entity_vars: HashSet<String> = HashSet::new();
-        for field in schema.fields() {
-            let name = field.name();
-            // A node's identity column, or a relationship's: an outer
-            // relationship is as much an entity as an outer node (W5 #4).
-            if let Some(base) = name
-                .strip_suffix("._vid")
-                .or_else(|| name.strip_suffix("._eid"))
-            {
-                entity_vars.insert(base.to_string());
-            }
-            if matches!(field.data_type(), DataType::Struct(_)) {
-                entity_vars.insert(name.to_string());
-            }
-            if !name.contains('.')
-                && !name.starts_with('_')
-                && matches!(field.data_type(), DataType::Int64 | DataType::UInt64)
-            {
-                entity_vars.insert(name.to_string());
-            }
-        }
-        // Everything the outer row carries under a bare name is in scope for the
-        // subquery, not just entity variables: a comprehension may correlate
-        // through any value, and `startNode(r).id` — how LDBC IC14 correlates —
-        // reaches `r` inside a function call rather than as a property access, so
-        // the property-access rewrite below never sees it. `extract_row_params`
-        // already supplies these by column name, and `arrow_to_json_value`
-        // decodes a CypherValue column, so an edge arrives as an edge.
-        let mut vars_in_scope: HashSet<String> = entity_vars.clone();
-        for field in schema.fields() {
-            let name = field.name();
-            if !name.contains('.') && !name.starts_with('_') {
-                vars_in_scope.insert(name.clone());
-            }
-        }
-        // A pattern variable shadows an outer *value* of the same name. An
-        // outer node or relationship of that name is not shadowed: in openCypher
-        // a variable already bound in scope refers to the same entity inside the
-        // pattern, so it stays correlated.
-        let value_entities = cypher_value_entity_columns(batch)?;
-        for v in &self.pattern_vars {
-            if !entity_vars.contains(v) && !value_entities.contains(v) {
-                vars_in_scope.remove(v);
-            }
-        }
-        let vars_in_scope: Vec<String> = vars_in_scope.into_iter().collect();
-
-        // Only genuine entity variables are correlated imports; a shadowed name
-        // is not.
-        let correlated_vars: HashSet<String> = entity_vars.clone();
+        let OuterNames {
+            in_scope: vars_in_scope,
+            entities: correlated_vars,
+        } = OuterNames::of_batch(batch, &self.query, &body_bound_vars(&self.query))?;
 
         // Planned once; each row's execution binds the imports to that row.
         let planner = self.graph_ctx.subquery_planner(&self.uni_schema);
@@ -4368,6 +4271,21 @@ enum FastPath {
     Comprehension,
 }
 
+/// Whether `schema` has the column of a variable, or one of those an element
+/// is spread over (`r._eid`, `r.w`).
+///
+/// Which of them a row carries depends on what the query reads. A test for
+/// `r` and `r._vid` took a relationship of which only `r.w` was read for a
+/// free name, and `[(a)-[r]->(b) | b.t]` listed every neighbor.
+fn has_columns_of(schema: &Schema, variable: &str) -> bool {
+    schema.fields().iter().any(|field| {
+        field
+            .name()
+            .strip_prefix(variable)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
 /// Renames every node after a pattern's first element whose variable is bound
 /// in `input_schema`, returning the rewritten pattern and one
 /// `id(<new>) = id(<bound>)` predicate per rename.
@@ -4376,11 +4294,12 @@ fn rebind_bound_later_nodes(
     input_schema: &Schema,
 ) -> (uni_cypher::ast::Pattern, Vec<Expr>) {
     use uni_cypher::ast::PatternElement;
+    // A value that is not known to be a node is left to the subquery path,
+    // which refuses one that is none; `id(..)` would only not equal it.
     let bound = |v: &str| {
         input_schema
             .column_with_name(&format!("{v}._vid"))
             .is_some()
-            || input_schema.column_with_name(v).is_some()
     };
     let id_of = |v: &str| Expr::FunctionCall {
         name: "id".to_string(),
@@ -4419,15 +4338,13 @@ fn rebind_bound_later_nodes(
 fn fast_path_unsupported(
     pattern: &uni_cypher::ast::Pattern,
     input_schema: &Schema,
+    outer: &HashSet<String>,
     path: FastPath,
 ) -> Option<&'static str> {
     use uni_cypher::ast::{LabelExpr, PatternElement};
-    let bound = |v: &str| {
-        input_schema
-            .column_with_name(&format!("{v}._vid"))
-            .is_some()
-            || input_schema.column_with_name(v).is_some()
-    };
+    // An outer name the row does not carry is bound all the same: its value
+    // is a parameter, which the operators do not consult.
+    let bound = |v: &str| has_columns_of(input_schema, v) || outer.contains(v);
     let [only] = pattern.paths.as_slice() else {
         return Some("more than one path");
     };

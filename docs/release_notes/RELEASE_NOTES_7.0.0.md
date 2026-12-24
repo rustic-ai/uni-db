@@ -26,6 +26,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`uni.periodic.iterate` runs its driver query.** The mutating query now runs once per batch of driver rows, with the driver's columns bound as variables; it used to run once. Use `uni.periodic.submit` for a single write.
 - **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
 - **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
+- **Pass ids, not node objects.** A statement that took a node, or a map with `_vid`, as a parameter and wrote to it is refused. See [Cypher](#cypher).
 - **Review your `AuthzPolicy`.** Schema statements other than plain index, label and constraint ones, `BACKUP`, `COPY` and `VACUUM` used to be authorized as `write`. They now need `schema` or `dbms`, so a principal that only has `write` is refused. Grant the verb to principals that need it. See [Security](#security).
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
 - **Rewrite plugin grants and manifests.** `Network` and `Filesystem` patterns have a new, stricter syntax, an empty list no longer means everything, and quotas the host grants bind every plugin; see [Plugins](#plugins).
@@ -72,6 +73,11 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`point()` refuses** unknown keys, `height`, mixed coordinate forms, and a `crs` or `srid` that does not name the system the coordinates build.
 - **`exists()` takes a property only.** `exists(n.prop)` now works and means `n.prop IS NOT NULL`; any other argument is a parse error. Write `EXISTS { (a)-->(b) }` for a pattern.
 - **`YIELD` of a name the procedure does not declare is a syntax error**; it returned a NULL column. The search procedures still accept any name for the node.
+- **Only a vertex or relationship of the graph can be written to.** `SET`, `REMOVE`, `DELETE` and the endpoints of `CREATE` and `MERGE` refuse a map, an id and a parameter with a type error, also a map with `_vid` and `_labels` and a node object passed back as a parameter. Match the element first: `MATCH (n:Doc) WHERE id(n) = $id SET n.t = 'x'`.
+- **A node, relationship or path passed as a parameter is a map of its fields.** `$n.name` and `$n._vid` read as before; `labels($n)`, `id($n)` and a pattern do not take it.
+- **A pattern variable already bound to something else is an error** where the type is known (`UNWIND ['x'] AS n MATCH (n)`: `VariableTypeConflict`), and one bound to `null` matches nothing. Both matched as if the variable were free.
+- **A relationship variable used twice in one `MATCH` is an error**, also when an earlier clause bound it.
+- **Column names that contain `._` are reserved**, as in ``RETURN 1 AS `n._vid` ``. Choose another name.
 - **`f(DISTINCT x)` on a scalar function, `REMOVE n:A|B`, and `WHERE` inside a `CREATE` or `MERGE` pattern are refused**; each was ignored or misread.
 - **`RETURN` or `WITH DISTINCT ... ORDER BY` a value that is not projected is refused** with `UndefinedVariable`. Project the value you sort by.
 - **`Session::query` refuses a write inside `FOREACH`**, as it refuses any other write. Use a transaction.
@@ -81,7 +87,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`COPY ... WITH` refuses** unknown keys, CSV options on Parquet, `src_col` / `dst_col` where they mean nothing, a string `header`, and a delimiter of more than one character. Nothing is read or written.
 - **`BACKUP TO <local path> WITH {..}` is refused**; the options were dropped. Remove them.
 - **Session template timeouts apply on every path.** `query_timeout` and `transaction_timeout` were read by `query_with` and `tx_with` only. A short template timeout can now raise `UniError::Timeout` elsewhere.
-- **`uni.periodic.iterate`** yields integer `batches` and `total`, and refuses unknown options, a non-positive `batchSize`, `parallel: true`, options that are not a JSON object, and a driver query that writes. A failing batch stops the run and earlier batches stay committed. A typed error is returned as the statement's own; the batch number and committed count are then in the log.
+- **`uni.periodic.iterate`** yields integer `batches` and `total`, and refuses unknown options, a non-positive `batchSize`, `parallel: true`, options that are not a JSON object, and a driver query that writes. A failing batch stops the run and earlier batches stay committed. A driver column of nodes or relationships is matched again by id in each batch, so it has what is stored by then and is null when the element is gone; return elements as columns, since nothing can write to one inside a list or map. A typed error is returned as the statement's own; the batch number and committed count are then in the log.
 - **`uni.math.round(x, precision)` refuses a fractional `precision`**; it was truncated.
 - **`VALID_AT` binds before `AND`, `OR` and `XOR`.** `e VALID_AT t AND x` is `(e VALID_AT t) AND x`; it was read as `e VALID_AT (t AND x)`. To pass a boolean expression as the time, put it in parentheses.
 - **A variable-length pattern over a declared type with a lower bound above 65,534 hops is refused.** An upper bound above it is lowered to 65,534, with a warning if that cut off paths; such bounds used to wrap around and give wrong rows.
@@ -314,6 +320,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
     - a call inside `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or a `UNION` is judged for the session's principal and by its policies, like any other;
     - a trigger whose action does not show all it reads needs every label, because it runs for no principal;
     - `DROP INDEX`, `DROP CONSTRAINT` and their procedures send the label they are on; `BACKUP`, `SHOW STATISTICS` and `uni.schema.labels()` send every label; `DETACH DELETE` sends every edge type.
+- **A variable could hide an unlabelled pattern from a label rule.** `UNWIND ['x'] AS n … MATCH (n)`, a name a `WITH` had dropped (`WITH 1 AS c WHERE EXISTS { MATCH (n) }`) and a null or a loop variable named like a pattern's counted as already matched, so a principal barred from a label could read it. A pattern now counts as every label unless its variable is known to hold an element that was matched before. Some statements of restricted principals are refused that were not; repeat the label in the pattern.
+- **A map or parameter spelled like a vertex could be written through** (`UNWIND [{_vid: 2, _labels: ['Doc']}] AS n SET n.t = 'x'`), which changed, relabelled or deleted any vertex without naming its label, and told its labels in the error. So could stored bytes that spell one. They are refused.
 - **Anyone who could write could replace another principal's declared procedure**, and so run a body of their own with the rights of whoever called it next. See [Plugins](#plugins) for the new rule, and "Declared procedures, functions and triggers" in the trust and capabilities guide for what a caller still trusts.
 - **`session.watch()` ignored policies.** It now shows only labels and edge types the principal may read. A commit with hidden parts has `redacted` set and `mutation_count` 0. Loading a Python plugin into a session needs `dbms`.
 - **A dropped declaration kept running.** `uni.plugin.dropDeclared` left procedures callable and triggers firing until the database was reopened, and declaring a procedure again kept the old body. Both now take effect at once.
@@ -432,7 +440,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A `time` or `datetime` with a zone that crosses `CALL { }` or `COLLECT { }` stays one; it became a map.
 - `datetime()`, `date()` and the other constructors without an argument give one instant for the whole statement, inside `EXISTS`, `COUNT`, `COLLECT` and `CALL { }` too; a subquery read a later clock.
 - `crdt_decode_mode: Lenient` holds inside `EXISTS`, `COUNT`, `COLLECT`, pattern comprehensions and `UNION`; a stored CRDT that does not validate was refused there.
-- `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`.
+- `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`. Two stored `Bytes` that open like the same encoded value no longer compare as equal.
 - A binary vector passed as a parameter stays one; it became a list.
 - `DERIVE` stores bytes, durations and binary vectors as such, not as their text.
 - `CASE`, `coalesce` and `nullIf` keep each value's type; mixed branches were turned into text.
@@ -476,6 +484,14 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 - A write that reads one element of a long list or map parameter per row (`UNWIND $rows AS i CREATE (:N {v: $l[i]})`, and the same in `MERGE`, `SET`, `FOREACH` and `CALL {}`) no longer copies the whole parameter for every row. Time was proportional to rows times length. `WITH $l AS l` in front no longer changes that (#370).
 - A value that nothing reads after it is no longer copied into every row an `UNWIND`, `MATCH`, `CALL` or list comprehension makes. One unread 256 KiB value cost about 280 MiB at 1,024 rows. A value that is read after an `UNWIND` or a reading `CALL {}` is still copied per row, but in batches of about 16 MiB (#373).
 - A database that is shut down frees its memory. Every open and shutdown kept about 0.8 MiB (#371).
+- `RETURN m.a, m` for a map `m` returned null for `m.a`, and `m['a']` failed. `SET n.t = 'x'` on a variable that is null in every row (`WITH null AS n`) failed when the statement also returned it; it does nothing.
+- **A pattern in a subquery could match the wrong elements**, in `EXISTS`, `COUNT`, `COLLECT` and pattern comprehensions:
+  - After an unnamed node or relationship outside, one inside counted as the same: `MATCH (a)-->() RETURN COUNT { MATCH () }` returned 1.
+  - After a second clause that reused a relationship variable (`MATCH (a)-[r]->(b) MATCH (a)-[r]->()`), `r` inside matched the other relationships instead of `r`.
+  - An outer variable from `UNWIND` whose name starts with `_` or contains a dot was free inside, and matched every node. A restricted principal could read barred labels that way.
+- A write clause after a second `MATCH` that reuses a relationship variable failed with "declared as non-nullable but contains null values". A subquery in a write clause that names an outer relationship failed too. Both work.
+- `WITH null AS n MATCH (n)-[r]-(m) RETURN r` panicked; it returns no rows.
+- **In a statement that calls an administrative or schema procedure, the other clauses did not see the matched elements.** After `MATCH (n)-[r]->(m) CALL uni.admin.compactionStatus() YIELD l1_runs`, `RETURN n` was a number, everything about `r` was null, `COUNT { MATCH (n) }` counted every node (barred ones too, for a restricted principal), and a named path panicked. They answer as in any other statement.
 - `CALL { RETURN rand() AS r }` runs once per row. Rows with equal values shared one result.
 - A write clause or a shortest-path pattern in one statement with a built-in schema or administrative procedure (`CREATE (:A) WITH 1 AS x CALL uni.schema.createLabel(...)`) panicked. It is refused before anything runs; use two statements.
 - `FOR UPDATE` takes its row lock however the two words are written. With a line break, more than one space or a comment between them, the lock was silently not taken.

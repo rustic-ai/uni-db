@@ -507,18 +507,16 @@ fn decode_to_declared(
             out.push(typed_null.clone());
             continue;
         }
-        let value = uni_common::cypher_value_codec::decode(lb.value(row))
-            .map_err(|e| {
-                refusal_error(format!(
-                    "TypeError: {} - {callee}: {slot} row {row} could not be decoded: {e}",
-                    if slot.is_result() {
-                        "InvalidReturnValue"
-                    } else {
-                        "InvalidArgumentValue"
-                    }
-                ))
-            })?
-            .canonical_entity();
+        let value = uni_common::cypher_value_codec::decode(lb.value(row)).map_err(|e| {
+            refusal_error(format!(
+                "TypeError: {} - {callee}: {slot} row {row} could not be decoded: {e}",
+                if slot.is_result() {
+                    "InvalidReturnValue"
+                } else {
+                    "InvalidArgumentValue"
+                }
+            ))
+        })?;
         out.push(value_to_declared(&value, target, callee, slot)?);
     }
     if out.is_empty() {

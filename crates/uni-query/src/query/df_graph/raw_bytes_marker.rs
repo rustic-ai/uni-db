@@ -20,8 +20,12 @@
 //! child of a `List` field (e.g. a `make_array` of raw bytes, so the element-decode
 //! path reads each element verbatim). `bytes_shape` decides, conservatively, when a
 //! given Cypher expression's output is uniformly raw bytes and which mode applies.
+//!
+//! Where no marker can say it (a map field, a loop variable, branches of several
+//! types), `encode_unmarked` has the raw bytes encoded before they get there.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
@@ -388,17 +392,224 @@ pub(crate) fn is_markable_list(expr: &Expr, schema: &Schema) -> bool {
     bytes_shape(expr, schema) == Shape::RawList
 }
 
-/// Whether a coalesce mixes a raw-`Bytes` arg with a non-raw, non-null arg.
+/// Whether branches mix a raw-`Bytes` value with one that is neither raw nor null.
+fn is_mixed<'a>(branches: impl Iterator<Item = &'a Expr> + Clone, schema: &Schema) -> bool {
+    let mut shapes = branches.clone().map(|b| bytes_shape(b, schema));
+    shapes.any(|shape| shape == Shape::RawScalar)
+        && merge_shapes(branches.map(|b| bytes_shape(b, schema))) != Shape::RawScalar
+}
+
+/// `expr` with every raw-`Bytes` value encoded where its marker would be lost.
 ///
-/// Such a coalesce would otherwise produce a column with both raw and CypherValue-
-/// encoded rows (un-markable). Its `THEN`/`ELSE` values must be CypherValue-encoded so
-/// every row decodes through the codec (a raw `Bytes` value round-trips to
-/// `Value::Bytes`). A coalesce that is uniformly raw-or-null is NOT included here —
-/// it keeps its raw output and is marked by [`is_raw_scalar`] at the projection. The
-/// two predicates are complementary, so a coalesce is never both CV-unified and marked.
-pub(crate) fn coalesce_needs_cv_unify(args: &[Expr], schema: &Schema) -> bool {
-    let any_raw = args
-        .iter()
-        .any(|a| bytes_shape(a, schema) == Shape::RawScalar);
-    any_raw && merge_shapes(args.iter().map(|a| bytes_shape(a, schema))) != Shape::RawScalar
+/// A map field, a loop variable and the result of a `coalesce` or `CASE` with
+/// branches of several types have no marker of their own. Raw bytes put there
+/// were read back as an encoded value, so bytes that spell the encoding of a
+/// node came out as that node. Encoded, they come out as bytes.
+///
+/// A `coalesce`, `CASE` or list whose members are all raw or null keeps its raw
+/// output when it is the whole of `expr`: it is marked at the projection
+/// ([`is_raw_scalar`], [`is_markable_list`]). Returns
+/// `None` when there is nothing to encode. The bodies of loops are left alone:
+/// they are compiled on their own, against the schema they see.
+pub(crate) fn encode_unmarked(expr: &Expr, schema: &Schema) -> Option<Expr> {
+    if !schema.fields().iter().any(|f| holds_raw(f)) {
+        return None;
+    }
+    let encoded = encode_below(expr.clone(), schema);
+    (encoded != *expr).then_some(encoded)
+}
+
+/// Whether a column, or a field or element in it, is marked as raw.
+fn holds_raw(field: &Field) -> bool {
+    shape_of_field(field) != Shape::None && *field.data_type() != DataType::Null
+        || match field.data_type() {
+            DataType::Struct(fields) => fields.iter().any(|f| holds_raw(f)),
+            _ => false,
+        }
+}
+
+/// `expr` as a value that is encoded, whatever its type.
+///
+/// Only a column has the marker which tells the encoder raw bytes from encoded
+/// ones, so what is built from columns is encoded at its members.
+fn encode(expr: Expr, schema: &Schema) -> Expr {
+    let is_raw = matches!(
+        bytes_shape(&expr, schema),
+        Shape::RawScalar | Shape::RawList
+    );
+    match expr {
+        Expr::List(items) if is_raw => {
+            Expr::List(items.into_iter().map(|i| encode(i, schema)).collect())
+        }
+        Expr::FunctionCall { name, args, .. }
+            if is_raw && name.eq_ignore_ascii_case("coalesce") =>
+        {
+            encoded_coalesce(args, schema)
+        }
+        Expr::Case {
+            expr,
+            when_then,
+            else_expr,
+        } if is_raw => encoded_case(expr, when_then, else_expr, schema),
+        other => Expr::FunctionCall {
+            name: "_cypher_scalar_to_cv".to_owned(),
+            args: vec![other],
+            distinct: false,
+            window_spec: None,
+        },
+    }
+}
+
+/// A `coalesce` of `args`, each of them encoded.
+///
+/// The tests for null read the values as they are.
+fn encoded_coalesce(mut args: Vec<Expr>, schema: &Schema) -> Expr {
+    let last = args.pop().map(|last| Box::new(encode(last, schema)));
+    if args.is_empty() {
+        return last.map_or(Expr::Literal(CypherLiteral::Null), |last| *last);
+    }
+    Expr::Case {
+        expr: None,
+        when_then: args
+            .into_iter()
+            .map(|a| (Expr::IsNotNull(Box::new(a.clone())), encode(a, schema)))
+            .collect(),
+        else_expr: last,
+    }
+}
+
+/// A `CASE` with every result encoded.
+fn encoded_case(
+    expr: Option<Box<Expr>>,
+    when_then: Vec<(Expr, Expr)>,
+    else_expr: Option<Box<Expr>>,
+    schema: &Schema,
+) -> Expr {
+    Expr::Case {
+        expr,
+        when_then: when_then
+            .into_iter()
+            .map(|(when, then)| (when, encode(then, schema)))
+            .collect(),
+        else_expr: else_expr.map(|e| Box::new(encode(*e, schema))),
+    }
+}
+
+/// `expr`, encoded if it is raw bytes or a list of them.
+///
+/// For the element a loop produces: the list of them has no marker.
+pub(crate) fn encoded_if_raw<'a>(expr: &'a Expr, schema: &Schema) -> Cow<'a, Expr> {
+    match bytes_shape(expr, schema) {
+        Shape::None | Shape::Null => Cow::Borrowed(expr),
+        Shape::RawScalar | Shape::RawList => Cow::Owned(encode(expr.clone(), schema)),
+    }
+}
+
+/// `expr` as the input of an aggregate or a grouping, which only see the marker
+/// of a column.
+pub(crate) fn encoded_input<'a>(expr: &'a Expr, schema: &Schema) -> Cow<'a, Expr> {
+    match encode_unmarked(expr, schema) {
+        Some(encoded) => Cow::Owned(encoded_if_raw(&encoded, schema).into_owned()),
+        None if matches!(expr, Expr::Variable(_) | Expr::Property(..)) => Cow::Borrowed(expr),
+        None => encoded_if_raw(expr, schema),
+    }
+}
+
+fn encode_below(expr: Expr, schema: &Schema) -> Expr {
+    // The answer of `IN` holds no element of its list, which stays as it is to
+    // be compared as raw bytes.
+    let keeps_lists = matches!(expr, Expr::In { .. });
+    let expr = expr.map_children_in_scope(&mut |child| {
+        let child = encode_below(child, schema);
+        let is_marked = match &child {
+            Expr::Variable(_) | Expr::Property(..) => true,
+            Expr::List(_) => keeps_lists,
+            _ => false,
+        };
+        match encoded_if_raw(&child, schema) {
+            Cow::Owned(encoded) if !is_marked => encoded,
+            _ => child,
+        }
+    });
+    let encode_raw = |e: Expr| match encoded_if_raw(&e, schema) {
+        Cow::Owned(encoded) => encoded,
+        Cow::Borrowed(_) => e,
+    };
+    match expr {
+        Expr::Map(entries) => Expr::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, encode_raw(value)))
+                .collect(),
+        ),
+        // `nullIf` becomes a `CASE`.
+        Expr::FunctionCall {
+            name,
+            args,
+            distinct,
+            window_spec,
+        } if name.eq_ignore_ascii_case("nullif") => Expr::FunctionCall {
+            name,
+            args: args.into_iter().map(encode_raw).collect(),
+            distinct,
+            window_spec,
+        },
+        Expr::FunctionCall { name, args, .. }
+            if name.eq_ignore_ascii_case("coalesce")
+                && args.len() > 1
+                && is_mixed(args.iter(), schema) =>
+        {
+            encoded_coalesce(args, schema)
+        }
+        Expr::Case {
+            expr,
+            when_then,
+            else_expr,
+        } if is_mixed(
+            when_then
+                .iter()
+                .map(|(_, then)| then)
+                .chain(else_expr.as_deref()),
+            schema,
+        ) =>
+        {
+            encoded_case(expr, when_then, else_expr, schema)
+        }
+        Expr::ListComprehension {
+            variable,
+            list,
+            where_clause,
+            map_expr,
+        } => Expr::ListComprehension {
+            variable,
+            list: Box::new(encode_raw(*list)),
+            where_clause,
+            map_expr,
+        },
+        Expr::Quantifier {
+            quantifier,
+            variable,
+            list,
+            predicate,
+        } => Expr::Quantifier {
+            quantifier,
+            variable,
+            list: Box::new(encode_raw(*list)),
+            predicate,
+        },
+        Expr::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            expr,
+        } => Expr::Reduce {
+            accumulator,
+            init: Box::new(encode_raw(*init)),
+            variable,
+            list: Box::new(encode_raw(*list)),
+            expr,
+        },
+        other => other,
+    }
 }

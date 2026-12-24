@@ -6,6 +6,10 @@ use crate::query::df_graph::common::is_simple_evaluable;
 use crate::query::pushdown::{
     PredicateAnalyzer, orient_property_comparisons, try_label_or_to_union, try_type_or_to_union,
 };
+use crate::query::scope::{
+    add_var_to_scope, edge_binding_type, find_var_in_scope, infer_unwind_output_type,
+    is_var_in_scope, projected_name,
+};
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
@@ -27,6 +31,9 @@ use uni_cypher::ast::{
     ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
     WithRecursiveClause,
 };
+
+#[doc(inline)]
+pub use crate::query::scope::{VariableInfo, VariableType};
 
 mod pushdown;
 mod renamed_parameters;
@@ -95,76 +102,6 @@ pub(crate) const SUBQUERY_WILDCARD_KEY: &str = "__subquery_wildcard__";
 
 /// reaches scan planning.
 pub(crate) const ALIAS_OF_PREFIX: &str = "__alias_of__";
-
-/// Type of variable in scope for semantic validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VariableType {
-    /// Node variable (from MATCH (n), CREATE (n), etc.)
-    Node,
-    /// Edge/relationship variable (from `MATCH ()-[r]->()`, etc.)
-    Edge,
-    /// Path variable (from `MATCH p = (a)-[*]->(b)`, etc.)
-    Path,
-    /// A list of nodes: a GQL group variable bound by a quantified path
-    /// pattern, or the result of `nodes(p)`.
-    ///
-    /// Deliberately a distinct variant rather than a `List(Box<VariableType>)`
-    /// payload: `VariableType` is `Copy` and is compared by equality at ~90
-    /// sites, so every one of those comparisons excludes a list *by
-    /// construction* — using a group variable where a node is expected fails
-    /// without a bespoke check at each site.
-    NodeList,
-    /// A list of relationships: a group variable bound by a quantified path
-    /// pattern, a variable-length pattern's step variable, `shortestPath`'s
-    /// bound relationship, or the result of `relationships(p)`.
-    EdgeList,
-    /// Scalar variable (from WITH expr AS x, UNWIND list AS item, etc.)
-    /// Could hold a map or dynamic value — property access is allowed.
-    Scalar,
-    /// Scalar from a known non-graph literal (int, float, bool, string, list).
-    /// Property access is NOT allowed on these at compile time.
-    ScalarLiteral,
-    /// Imported from outer scope with unknown type (from plan_with_scope string vars).
-    /// Compatible with any concrete type — allows subqueries to re-bind the variable.
-    Imported,
-}
-
-impl VariableType {
-    /// Returns true if this type is compatible with the expected type.
-    ///
-    /// `Imported` is always compatible because the actual type is unknown at plan time.
-    fn is_compatible_with(self, expected: VariableType) -> bool {
-        self == expected
-            || self == VariableType::Imported
-            // ScalarLiteral behaves like Scalar for compatibility checks
-            || (self == VariableType::ScalarLiteral && expected == VariableType::Scalar)
-    }
-}
-
-/// Information about a variable in scope during planning.
-#[derive(Debug, Clone)]
-pub struct VariableInfo {
-    /// Variable name as written in the query.
-    pub name: String,
-    /// Semantic type of the variable.
-    pub var_type: VariableType,
-}
-
-impl VariableInfo {
-    pub fn new(name: String, var_type: VariableType) -> Self {
-        Self { name, var_type }
-    }
-}
-
-/// Find a variable in scope by name.
-fn find_var_in_scope<'a>(vars: &'a [VariableInfo], name: &str) -> Option<&'a VariableInfo> {
-    vars.iter().find(|v| v.name == name)
-}
-
-/// Check if a variable is in scope.
-pub(crate) fn is_var_in_scope(vars: &[VariableInfo], name: &str) -> bool {
-    find_var_in_scope(vars, name).is_some()
-}
 
 /// Check if an expression contains a pattern predicate.
 fn contains_pattern_predicate(expr: &Expr) -> bool {
@@ -256,45 +193,6 @@ fn pattern_predicate_in_non_boolean_position(expr: &Expr) -> bool {
     walk(expr, false)
 }
 
-/// Add a variable to scope with type conflict validation.
-/// Returns an error if the variable already exists with a different type.
-fn add_var_to_scope(
-    vars: &mut Vec<VariableInfo>,
-    name: &str,
-    var_type: VariableType,
-) -> Result<()> {
-    if name.is_empty() {
-        return Ok(());
-    }
-
-    if let Some(existing) = vars.iter_mut().find(|v| v.name == name) {
-        if existing.var_type == VariableType::Imported {
-            // Imported vars upgrade to the concrete type
-            existing.var_type = var_type;
-        } else if var_type == VariableType::Imported || existing.var_type == var_type {
-            // New type is Imported (keep existing) or same type — no conflict
-        } else if matches!(
-            existing.var_type,
-            VariableType::Scalar | VariableType::ScalarLiteral
-        ) && matches!(var_type, VariableType::Node | VariableType::Edge)
-        {
-            // Scalar can be used as Node/Edge in CREATE context — a scalar
-            // holding a node/edge reference is valid for pattern use
-            existing.var_type = var_type;
-        } else {
-            return Err(anyhow!(
-                "SyntaxError: VariableTypeConflict - Variable '{}' already defined as {:?}, cannot use as {:?}",
-                name,
-                existing.var_type,
-                var_type
-            ));
-        }
-    } else {
-        vars.push(VariableInfo::new(name.to_string(), var_type));
-    }
-    Ok(())
-}
-
 /// The element noun for a list-typed binding, or `None` if not a list.
 ///
 /// Used by diagnostics to name what the variable actually holds.
@@ -303,163 +201,6 @@ fn list_element_noun(t: VariableType) -> Option<&'static str> {
         VariableType::NodeList => Some("node"),
         VariableType::EdgeList => Some("relationship"),
         _ => None,
-    }
-}
-
-/// The binding type for a relationship variable: a single edge for a
-/// fixed-length pattern, a list of edges for a variable-length one.
-fn edge_binding_type(is_variable_length: bool) -> VariableType {
-    if is_variable_length {
-        VariableType::EdgeList
-    } else {
-        VariableType::Edge
-    }
-}
-
-fn infer_with_output_type(expr: &Expr, vars_in_scope: &[VariableInfo]) -> VariableType {
-    match expr {
-        Expr::Variable(v) => find_var_in_scope(vars_in_scope, v)
-            .map(|info| info.var_type)
-            .unwrap_or(VariableType::Scalar),
-        Expr::Literal(CypherLiteral::Null) => VariableType::Imported,
-        // Known non-graph literals: property access is NOT valid on these.
-        Expr::Literal(CypherLiteral::Integer(_))
-        | Expr::Literal(CypherLiteral::Float(_))
-        | Expr::Literal(CypherLiteral::String(_))
-        | Expr::Literal(CypherLiteral::Bool(_))
-        | Expr::Literal(CypherLiteral::Bytes(_)) => VariableType::ScalarLiteral,
-        Expr::FunctionCall { name, args, .. } => {
-            let lower = name.to_lowercase();
-            if lower == "coalesce" {
-                infer_coalesce_type(args, vars_in_scope)
-            } else if lower == "nodes" {
-                VariableType::NodeList
-            } else if lower == "relationships" {
-                VariableType::EdgeList
-            } else if lower == "collect" && !args.is_empty() {
-                let collected = infer_with_output_type(&args[0], vars_in_scope);
-                match collected {
-                    // `collect` aggregates *into a list*, so collecting nodes
-                    // yields a node list, exactly as `nodes()` does above.
-                    // Returning the element type unchanged made
-                    // `WITH collect(n) AS ns` look like a single node, which
-                    // rejected `size(ns)` as "size() requires a string, list, or
-                    // path argument" and would equally have let `MATCH (ns)-->()`
-                    // through. `unwrap_list_type` maps these back for `UNWIND`,
-                    // so consuming the list one element at a time is unaffected.
-                    VariableType::Node => VariableType::NodeList,
-                    VariableType::Edge => VariableType::EdgeList,
-                    // `Path` has no list counterpart to map to, and `Imported`
-                    // is deliberately opaque; both are carried through as before
-                    // rather than collapsed to `Scalar`.
-                    VariableType::Path | VariableType::Imported => collected,
-                    _ => VariableType::Scalar,
-                }
-            } else {
-                VariableType::Scalar
-            }
-        }
-        // WITH list literals/expressions produce scalar list values. Preserving
-        // entity typing here causes invalid node/edge reuse in later MATCH clauses
-        // (e.g. WITH [n] AS users; MATCH (users)-->() should fail at compile time).
-        // Lists are ScalarLiteral since property access is not valid on them.
-        Expr::List(_) => VariableType::ScalarLiteral,
-        _ => VariableType::Scalar,
-    }
-}
-
-fn infer_coalesce_type(args: &[Expr], vars_in_scope: &[VariableInfo]) -> VariableType {
-    let mut resolved: Option<VariableType> = None;
-    let mut saw_imported = false;
-    for arg in args {
-        let t = infer_with_output_type(arg, vars_in_scope);
-        match t {
-            VariableType::Node
-            | VariableType::Edge
-            | VariableType::Path
-            | VariableType::NodeList
-            | VariableType::EdgeList => {
-                if let Some(existing) = resolved {
-                    if existing != t {
-                        return VariableType::Scalar;
-                    }
-                } else {
-                    resolved = Some(t);
-                }
-            }
-            VariableType::Imported => saw_imported = true,
-            VariableType::Scalar | VariableType::ScalarLiteral => {}
-        }
-    }
-    if let Some(t) = resolved {
-        t
-    } else if saw_imported {
-        VariableType::Imported
-    } else {
-        VariableType::Scalar
-    }
-}
-
-/// The element type produced by unwrapping one level of list-ness.
-///
-/// `UNWIND` over a list of graph elements yields the elements themselves — this
-/// is the inverse of the list binding and the supported way to consume a group
-/// variable as individual nodes or relationships.
-fn unwrap_list_type(t: VariableType) -> VariableType {
-    match t {
-        VariableType::NodeList => VariableType::Node,
-        VariableType::EdgeList => VariableType::Edge,
-        other => other,
-    }
-}
-
-fn infer_unwind_output_type(expr: &Expr, vars_in_scope: &[VariableInfo]) -> VariableType {
-    match expr {
-        Expr::Variable(v) => find_var_in_scope(vars_in_scope, v)
-            .map(|info| unwrap_list_type(info.var_type))
-            .unwrap_or(VariableType::Scalar),
-        Expr::FunctionCall { name, args, .. }
-            if name.eq_ignore_ascii_case("collect") && !args.is_empty() =>
-        {
-            infer_with_output_type(&args[0], vars_in_scope)
-        }
-        // `nodes(p)` / `relationships(p)` yield nodes / relationships one at a
-        // time. Typing the element `Scalar` rejected `UNWIND nodes(p) AS m
-        // RETURN labels(m)` as "labels() requires a node argument".
-        Expr::FunctionCall { .. } => match infer_with_output_type(expr, vars_in_scope) {
-            t @ (VariableType::NodeList | VariableType::EdgeList) => unwrap_list_type(t),
-            _ => VariableType::Scalar,
-        },
-        Expr::List(items) => {
-            let mut inferred: Option<VariableType> = None;
-            for item in items {
-                let t = infer_with_output_type(item, vars_in_scope);
-                if !matches!(
-                    t,
-                    VariableType::Node
-                        | VariableType::Edge
-                        | VariableType::Path
-                        | VariableType::Imported
-                ) {
-                    return VariableType::Scalar;
-                }
-                if let Some(existing) = inferred {
-                    if existing != t
-                        && t != VariableType::Imported
-                        && existing != VariableType::Imported
-                    {
-                        return VariableType::Scalar;
-                    }
-                    if existing == VariableType::Imported && t != VariableType::Imported {
-                        inferred = Some(t);
-                    }
-                } else {
-                    inferred = Some(t);
-                }
-            }
-            inferred.unwrap_or(VariableType::Scalar)
-        }
-        _ => VariableType::Scalar,
     }
 }
 
@@ -4064,6 +3805,7 @@ impl QueryPlanner {
         query: Query,
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
+        crate::query::scope::refuse_misused(&query, &vars)?;
         crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
             self.plan_with_typed_scope_in_scope(query, vars)
         })
@@ -7588,9 +7330,22 @@ impl QueryPlanner {
                         let node_filter = self
                             .node_filter_expr(&variable, &n.labels, &n.properties)
                             .or_else(|| {
-                                (elements.len() == 1 && !optional).then(|| {
-                                    Expr::IsNotNull(Box::new(Expr::Variable(variable.clone())))
-                                })
+                                let bound = Box::new(Expr::Variable(variable.clone()));
+                                // Of a value whose type is not known, asking
+                                // for its labels refuses all but a node.
+                                let bound = if find_var_in_scope(vars_in_scope, &variable)
+                                    .is_some_and(|info| info.var_type.is_open())
+                                {
+                                    Box::new(Expr::FunctionCall {
+                                        name: "labels".to_owned(),
+                                        args: vec![*bound],
+                                        distinct: false,
+                                        window_spec: None,
+                                    })
+                                } else {
+                                    bound
+                                };
+                                (elements.len() == 1 && !optional).then_some(Expr::IsNotNull(bound))
                             });
                         if let Some(node_filter) = node_filter {
                             plan = LogicalPlan::Filter {
@@ -8510,7 +8265,12 @@ impl QueryPlanner {
                 .iter()
                 .any(|v| v.name == *rel_var);
 
-            if info.var_type == VariableType::Edge {
+            // A name whose type is not known, or that is null, is bound all the
+            // same: the pattern matches what it holds, and nothing for a null.
+            // Taken for a fresh variable, `WITH null AS r MATCH ()-[r]->()`
+            // matched every relationship.
+            let is_open = info.var_type.is_open() && is_from_previous_clause;
+            if info.var_type == VariableType::Edge || (is_open && params.rel.range.is_none()) {
                 // Check if this edge variable comes from a previous clause (before this MATCH)
                 if is_from_previous_clause {
                     // Edge variable bound from previous clause - this is allowed
@@ -8525,10 +8285,11 @@ impl QueryPlanner {
                 }
             } else if params.rel.range.is_some()
                 && is_from_previous_clause
-                && matches!(
-                    info.var_type,
-                    VariableType::Scalar | VariableType::ScalarLiteral
-                )
+                && (is_open
+                    || matches!(
+                        info.var_type,
+                        VariableType::Scalar | VariableType::ScalarLiteral
+                    ))
             {
                 // Allow VLP rebound against a previously bound relationship list
                 // (e.g. WITH [r1, r2] AS rs ... MATCH ()-[rs*]->()).
@@ -8554,6 +8315,13 @@ impl QueryPlanner {
                 info.var_type
             ));
         }
+
+        // A bound target whose type is not known, as one a subquery imports by
+        // value: it has no identity column of its own to compare with, so it
+        // is walked under a temporary name and tied to its binding below.
+        let target_is_open = target_is_bound
+            && find_var_in_scope(vars_in_scope, &target_variable)
+                .is_some_and(|info| info.var_type.is_open());
 
         // If all requested types are unknown (schemaless), use TraverseMainByType
         // This allows queries like MATCH (a)-[:UnknownType]->(b) to work
@@ -8653,18 +8421,23 @@ impl QueryPlanner {
                     .cloned(),
             );
 
+            let walk_target = if target_is_open {
+                format!("__rebound_{target_variable}")
+            } else {
+                target_variable.clone()
+            };
             let mut plan = LogicalPlan::TraverseMainByType {
                 type_names,
                 input: Box::new(plan),
                 direction: params.rel.direction.clone(),
                 source_variable: source_variable.to_string(),
-                target_variable: target_variable.clone(),
+                target_variable: walk_target.clone(),
                 step_variable: walk_step_var.clone(),
                 min_hops,
                 max_hops,
                 optional: params.optional,
                 target_filter: self.traverse_target_filter(
-                    &target_variable,
+                    &walk_target,
                     &params.target_node.labels,
                     &params.target_node.properties,
                 ),
@@ -8686,7 +8459,7 @@ impl QueryPlanner {
             };
             plan = self.apply_traverse_target_residual(
                 plan,
-                &target_variable,
+                &walk_target,
                 &params.target_node.properties,
                 if params.optional {
                     optional_pattern_vars.clone()
@@ -8717,14 +8490,13 @@ impl QueryPlanner {
                 };
             }
 
-            // Only apply bound target filter for Imported variables (from outer scope/subquery).
-            // For regular cycle patterns like (a)-[:T]->(b)-[:T]->(a), the bound check
-            // uses Parameter which requires the value to be in params (subquery context).
-            if target_is_bound
-                && let Some(info) = find_var_in_scope(vars_in_scope, &target_variable)
-                && info.var_type == VariableType::Imported
-            {
-                plan = Self::wrap_with_bound_target_filter(plan, &target_variable);
+            if target_is_open {
+                plan = Self::tie_to_bound_target(
+                    plan,
+                    &target_variable,
+                    &walk_target,
+                    params.optional.then(|| optional_pattern_vars.clone()),
+                );
             }
 
             // Apply relationship property predicates for fixed-length schemaless
@@ -8783,7 +8555,7 @@ impl QueryPlanner {
                 add_var_to_scope(vars_in_scope, &target_variable, VariableType::Node)?;
             }
 
-            return Ok((plan, target_variable.clone(), target_variable));
+            return Ok((plan, target_variable, walk_target));
         }
 
         // Only a plugin-virtual type mixed with an undeclared one reaches here.
@@ -8909,18 +8681,7 @@ impl QueryPlanner {
         // If we have a bound target variable from a previous clause (e.g. WITH),
         // use a temp variable for the Traverse step, then filter to match the bound
         // target — mirroring the bound edge pattern above.
-        let rebound_target_var = if target_is_bound && !target_variable.is_empty() {
-            let is_imported = find_var_in_scope(vars_in_scope, &target_variable)
-                .map(|info| info.var_type == VariableType::Imported)
-                .unwrap_or(false);
-            if !is_imported {
-                Some(target_variable.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let rebound_target_var = target_is_bound.then(|| target_variable.clone());
 
         let effective_target_var = if let Some(ref bv) = rebound_target_var {
             format!("__rebound_{}", bv)
@@ -9060,16 +8821,6 @@ impl QueryPlanner {
             };
         }
 
-        // Only apply bound target filter for Imported variables (from outer scope/subquery).
-        // For regular cycle patterns like (a)-[:T]->(b)-[:T]->(a), the bound check
-        // uses Parameter which requires the value to be in params (subquery context).
-        if target_is_bound
-            && let Some(info) = find_var_in_scope(vars_in_scope, &target_variable)
-            && info.var_type == VariableType::Imported
-        {
-            plan = Self::wrap_with_bound_target_filter(plan, &target_variable);
-        }
-
         // A relationship (or relationship list) bound by an earlier clause:
         // the walk binds `__rebound_{name}`, and this keeps the rows where it
         // is the bound one.
@@ -9089,36 +8840,14 @@ impl QueryPlanner {
             };
         }
 
-        // If we have a bound target variable (non-imported), add a filter to constrain
-        // the traversal output to match the previously bound target node.
+        // Keep the rows whose walked target is the one bound earlier.
         if let Some(ref bv) = rebound_target_var {
-            let temp_var = format!("__rebound_{}", bv);
-            let bound_check = Expr::BinaryOp {
-                left: Box::new(Expr::Property(
-                    Box::new(Expr::Variable(temp_var.clone())),
-                    "_vid".to_string(),
-                )),
-                op: BinaryOp::Eq,
-                right: Box::new(Expr::Property(
-                    Box::new(Expr::Variable(bv.clone())),
-                    "_vid".to_string(),
-                )),
-            };
-            // For OPTIONAL MATCH, include the rebound variable in optional_variables
-            // so that OptionalFilterExec excludes it from the grouping key and
-            // properly nullifies it in recovery rows when all matches are filtered out.
-            // Without this, each traverse result creates its own group (keyed by
-            // __rebound_c._vid), and null-row recovery emits a spurious null row
-            // for every non-matching target instead of one per source group.
-            let mut rebound_filter_vars = filter_optional_vars;
-            if params.optional {
-                rebound_filter_vars.insert(temp_var);
-            }
-            plan = LogicalPlan::Filter {
-                input: Box::new(plan),
-                predicate: bound_check,
-                optional_variables: rebound_filter_vars,
-            };
+            plan = Self::tie_to_bound_target(
+                plan,
+                bv,
+                &effective_target_var,
+                params.optional.then_some(filter_optional_vars),
+            );
         }
 
         // Add the bound variables to scope
@@ -9984,8 +9713,6 @@ impl QueryPlanner {
                                     a
                                 ));
                             }
-                            let inferred = infer_with_output_type(expr, vars_in_scope);
-                            new_vars.push(VariableInfo::new(a.clone(), inferred));
                             projected_aliases.insert(a.clone());
                         } else if let Expr::Variable(v) = expr {
                             if projected_aliases.contains(v) {
@@ -9994,16 +9721,11 @@ impl QueryPlanner {
                                     v
                                 ));
                             }
-                            // Preserve the original type if the variable is just passed through
-                            if let Some(existing) = find_var_in_scope(vars_in_scope, v) {
-                                new_vars.push(existing.clone());
-                            } else {
-                                new_vars.push(VariableInfo::new(v.clone(), VariableType::Scalar));
-                            }
                             projected_aliases.insert(v.clone());
                         } else {
                             has_unaliased_non_variable_expr = true;
                         }
+                        new_vars.extend(projected_name(expr, alias.as_deref(), vars_in_scope));
                     }
                 }
             }
@@ -10626,28 +10348,37 @@ impl QueryPlanner {
         final_expr
     }
 
-    /// Create a filter plan that ensures traversed target matches a bound variable.
+    /// Keeps the rows of `plan` whose walked target, bound to `walked`, is the
+    /// node `bound` holds; none when that is null.
     ///
-    /// Used in EXISTS subquery patterns where the target is already bound.
-    /// Compares the target's VID against the bound variable's VID.
-    fn wrap_with_bound_target_filter(plan: LogicalPlan, target_variable: &str) -> LogicalPlan {
-        // Compare the traverse-discovered target's VID against the bound variable's VID.
-        // Left side: the VID column the traversal emitted under the variable's name.
-        // Right side: the enclosing row's, which arrives as a parameter of the
-        // dotted name. Spelled as a parameter: as a column of that name it is the
-        // traversal's own.
-        let bound_check = Expr::BinaryOp {
-            left: Box::new(Expr::Property(
-                Box::new(Expr::Variable(target_variable.to_string())),
-                "_vid".to_string(),
-            )),
-            op: BinaryOp::Eq,
-            right: Box::new(Expr::Parameter(format!("{target_variable}._vid"))),
+    /// `optional` holds the variables an `OPTIONAL MATCH` nulls. The walked
+    /// name joins them, so that the filter's null row recovery excludes it
+    /// from the grouping key: each walked target made a group of its own
+    /// otherwise, and a spurious null row.
+    fn tie_to_bound_target(
+        plan: LogicalPlan,
+        bound: &str,
+        walked: &str,
+        optional: Option<HashSet<String>>,
+    ) -> LogicalPlan {
+        let vid = |name: &str| {
+            Box::new(Expr::Property(
+                Box::new(Expr::Variable(name.to_owned())),
+                "_vid".to_owned(),
+            ))
         };
+        let optional_variables = optional.map_or_else(HashSet::new, |mut names| {
+            names.insert(walked.to_owned());
+            names
+        });
         LogicalPlan::Filter {
             input: Box::new(plan),
-            predicate: bound_check,
-            optional_variables: HashSet::new(),
+            predicate: Expr::BinaryOp {
+                left: vid(walked),
+                op: BinaryOp::Eq,
+                right: vid(bound),
+            },
+            optional_variables,
         }
     }
 
@@ -12579,12 +12310,74 @@ fn blank_unwind_sources(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
+/// Marks what the subqueries of the write clause `plan` match by name.
+///
+/// A write clause evaluates its expressions row by row, and a subquery gets
+/// the outer row as values: `SET a.x = COUNT { MATCH ()-[r]->() }` needs `r` to
+/// be a relationship, with its type and ends, and not the loose columns a plan
+/// keeps when nothing else reads it.
+fn mark_subquery_elements(plan: &LogicalPlan, properties: &mut HashMap<String, HashSet<String>>) {
+    use uni_cypher::visit::{Visitor, walk_expr};
+
+    #[derive(Default)]
+    struct Matched(HashSet<String>);
+    impl Visitor for Matched {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Exists { query, .. }
+                | Expr::CountSubquery(query)
+                | Expr::CollectSubquery(query) => {
+                    self.0.extend(crate::query::scope::pattern_variables(query));
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut matched = Matched::default();
+    match plan {
+        LogicalPlan::Create { pattern, .. } => matched.visit_pattern(pattern),
+        LogicalPlan::CreateBatch { patterns, .. } => {
+            patterns.iter().for_each(|p| matched.visit_pattern(p));
+        }
+        LogicalPlan::Merge {
+            pattern,
+            on_match,
+            on_create,
+            ..
+        } => {
+            matched.visit_pattern(pattern);
+            for item in [on_match, on_create]
+                .into_iter()
+                .flatten()
+                .flat_map(|set| &set.items)
+            {
+                matched.visit_set_item(item);
+            }
+        }
+        LogicalPlan::Set { items, .. } => items.iter().for_each(|i| matched.visit_set_item(i)),
+        LogicalPlan::Remove { items, .. } => {
+            items.iter().for_each(|i| matched.visit_remove_item(i));
+        }
+        LogicalPlan::Delete { items, .. } => items.iter().for_each(|e| matched.visit_expr(e)),
+        LogicalPlan::Foreach { list, .. } => matched.visit_expr(list),
+        _ => {}
+    }
+    for name in matched.0 {
+        properties
+            .entry(name)
+            .or_default()
+            .insert(STRUCT_ONLY_SENTINEL.to_string());
+    }
+}
+
 /// Recursively walk the LogicalPlan tree and collect all property references.
 fn collect_properties_recursive(
     plan: &LogicalPlan,
     properties: &mut HashMap<String, HashSet<String>>,
     kinds: &HashMap<String, VariableKind>,
 ) {
+    mark_subquery_elements(plan, properties);
     match plan {
         LogicalPlan::Window {
             input,

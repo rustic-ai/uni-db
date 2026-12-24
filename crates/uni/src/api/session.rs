@@ -1853,8 +1853,14 @@ impl Session {
                 query_params.insert("session".to_string(), Value::Map(session_map));
             }
         }
-        query_params
+        detached_params(query_params)
     }
+}
+
+/// `params` as a caller may bind them: a node, relationship or path among
+/// them is the map of its fields ([`Value::detached`]).
+pub(crate) fn detached_params(params: HashMap<String, Value>) -> HashMap<String, Value> {
+    params.into_iter().map(|(k, v)| (k, v.detached())).collect()
 }
 
 /// Facade for session-scoped parameters.

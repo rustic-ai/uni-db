@@ -63,6 +63,13 @@ pub trait HostCypherExecutor: Send + Sync + std::fmt::Debug {
         record: &uni_plugin::host::SystemRecord,
     ) -> Result<(), uni_common::UniError>;
 
+    /// Whether an authorization policy judges the statements run here.
+    ///
+    /// Defaults to `true`, which costs time but is always right.
+    fn has_authz_policy(&self) -> bool {
+        true
+    }
+
     /// Run a read-only Cypher query with `params` as `caller` in a fresh
     /// session and return its rows. A statement that writes is refused.
     ///
