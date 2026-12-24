@@ -3362,6 +3362,17 @@ impl UniBuilder {
             .await
             .map_err(UniError::Internal)?,
         );
+        if !read_only && allocator.is_past_assigned_ids().await {
+            // An earlier release resumed above an id no allocator had given.
+            let scanned = storage.scan_id_floor().await.map_err(UniError::Internal)?;
+            tracing::warn!(
+                vid = scanned.0,
+                eid = scanned.1,
+                "the ID allocator's marks are past every id it assigns; allocation resumes \
+                 above the ids in the tables"
+            );
+            allocator.restart_at(scanned.0, scanned.1).await;
+        }
         storage
             .snapshot_manager()
             .set_id_allocator(allocator.clone());

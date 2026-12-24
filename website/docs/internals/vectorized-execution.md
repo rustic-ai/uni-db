@@ -347,15 +347,17 @@ pub struct AdjacencyManager {
 }
 
 pub struct MainCsr {
-    /// entries for vertex i: offsets[i]..offsets[i+1]
-    offsets: Vec<u32>,
+    /// where the entries of each vertex are
+    offsets: VertexOffsets,
     /// neighbor VID, EID and version metadata per edge
     entries: Vec<CsrEdgeEntry>,
 }
 ```
 
 A VID is a plain `u64` that indexes the offset array directly; there is no
-label or offset bit-packing to decode.
+label or offset bit-packing to decode. The few ids far above the number of
+edges, if a store has any, are found by binary search instead, so the array
+never grows with the value of an id.
 
 The Main CSRs draw on one byte budget per database, `UniConfig::cache_size`
 (`AdjacencyBudget`, shared by forks and pinned views). A reader holds a lease

@@ -1736,14 +1736,14 @@ impl Writer {
     ///
     /// WAL replay restores mutations with the ids they were committed with,
     /// which can lie above the allocator's floor when its file was lost after
-    /// a batch was reserved but before the next flush recorded it.
+    /// a batch was reserved but before the next flush recorded it. An id no
+    /// allocator assigns ([`Vid::ASSIGNED_END`]) raises nothing.
     pub async fn raise_id_floor_from_l0(&self) {
-        const EPHEMERAL: u64 = 1 << 63;
         let mut vid_floor = 0u64;
         let mut eid_floor = 0u64;
         let mut see_vid = |v: Vid| {
             let v = v.as_u64();
-            if v & EPHEMERAL == 0 {
+            if v < Vid::ASSIGNED_END {
                 vid_floor = vid_floor.max(v.saturating_add(1));
             }
         };
@@ -1763,7 +1763,7 @@ impl Writer {
             eids.extend(l0.tombstones.keys().map(|e| e.as_u64()));
         }
         for e in eids {
-            if e & EPHEMERAL == 0 {
+            if e < Eid::ASSIGNED_END {
                 eid_floor = eid_floor.max(e.saturating_add(1));
             }
         }

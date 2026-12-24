@@ -3636,7 +3636,10 @@ pub(super) async fn build_vertex_property_filter(
             passing.push(raw);
         }
     }
-    Ok(VidFilter::from_vids(passing, max_vid as usize + 1))
+    Ok(VidFilter::from_vids(
+        passing,
+        (max_vid as usize).saturating_add(1),
+    ))
 }
 
 /// Whether `props` satisfies every condition of an inline property map.
@@ -3771,7 +3774,10 @@ pub(super) async fn build_accepting_vid_filter(
     if passing.len() == candidates.len() {
         return Ok(VidFilter::AllAllowed);
     }
-    Ok(VidFilter::from_vids(passing, max_vid as usize + 1))
+    Ok(VidFilter::from_vids(
+        passing,
+        (max_vid as usize).saturating_add(1),
+    ))
 }
 
 /// Build the [`EidFilter`] for a variable-length pattern's inline edge
@@ -3822,7 +3828,10 @@ pub(super) async fn build_edge_property_filter(
         }
     }
 
-    Ok(EidFilter::from_eids(passing, max_eid as usize + 1))
+    Ok(EidFilter::from_eids(
+        passing,
+        (max_eid as usize).saturating_add(1),
+    ))
 }
 
 /// Property-read rounds the reachable filter may always spend before it

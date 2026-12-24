@@ -1753,8 +1753,7 @@ impl StorageManager {
     pub async fn scan_id_floor(&self) -> Result<(u64, u64)> {
         use arrow_array::UInt64Array;
         use futures::TryStreamExt;
-        const EPHEMERAL: u64 = 1 << 63;
-        /// One above the largest real id in `column` of `table`, streamed.
+        /// One above the largest id an allocator assigned in `column` of `table`, streamed.
         async fn floor_of(
             backend: &dyn StorageBackend,
             table: &str,
@@ -1776,7 +1775,7 @@ impl StorageManager {
                         continue;
                     };
                     for v in array.iter().flatten() {
-                        if v & EPHEMERAL == 0 {
+                        if v < Vid::ASSIGNED_END {
                             floors[i] = floors[i].max(v.saturating_add(1));
                         }
                     }

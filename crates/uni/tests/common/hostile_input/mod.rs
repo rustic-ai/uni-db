@@ -5,6 +5,7 @@
 
 mod declared_plugin_mirror;
 mod earlier_encodings;
+mod huge_ids;
 mod nested_values;
 mod planning_deadline;
 mod query_text;

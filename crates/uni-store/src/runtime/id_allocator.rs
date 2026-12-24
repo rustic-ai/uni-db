@@ -129,6 +129,28 @@ impl IdAllocator {
         self.reserved_eid.fetch_max(eid, Ordering::AcqRel);
     }
 
+    /// Whether the marks this allocator started from are past the ids an
+    /// allocator assigns ([`Vid::ASSIGNED_END`]).
+    ///
+    /// An earlier release resumed above whatever id a row in the log carried,
+    /// and saved that. [`Self::restart_at`] is the way out.
+    pub async fn is_past_assigned_ids(&self) -> bool {
+        let (vid, eid) = self.current_hwm().await;
+        vid.max(eid) >= Vid::ASSIGNED_END
+    }
+
+    /// Resumes at `(vid, eid)`, forgetting the marks it started from.
+    ///
+    /// Only for [`Self::is_past_assigned_ids`], with a floor read from the
+    /// stored rows, before anything is allocated.
+    pub async fn restart_at(&self, vid: u64, eid: u64) {
+        let mut state = self.state.lock().await;
+        (state.current_vid, state.current_eid) = (vid, eid);
+        (state.manifest.next_vid_batch, state.manifest.next_eid_batch) = (vid, eid);
+        self.reserved_vid.store(vid, Ordering::Release);
+        self.reserved_eid.store(eid, Ordering::Release);
+    }
+
     /// End of the reserved VID and EID batches: every id this allocator has
     /// handed out, or can hand out without another reservation, is below it.
     #[must_use]
@@ -147,14 +169,8 @@ impl IdAllocator {
 
         // Check if we've exhausted our current batch
         if state.current_vid >= state.manifest.next_vid_batch {
-            // Reserve a new batch. `checked_add` guards against u64
-            // exhaustion (defense-in-depth; ~1.8e19 ids — physically
-            // unreachable, but wrapping silently would be a correctness
-            // disaster). L13.
-            let reserved = state
-                .current_vid
-                .checked_add(self.batch_size)
-                .ok_or_else(|| anyhow::anyhow!("VID space exhausted"))?;
+            // Reserve a new batch.
+            let reserved = end_of_batch(state.current_vid, self.batch_size, "VID")?;
             let prev = state.manifest.next_vid_batch;
             state.manifest.next_vid_batch = reserved;
             if let Err(e) = self.persist_manifest(&mut state).await {
@@ -184,9 +200,7 @@ impl IdAllocator {
             .ok_or_else(|| anyhow::anyhow!("VID space exhausted"))?;
         if want > state.manifest.next_vid_batch {
             // Reserve enough for the request plus a full batch
-            let reserved = want
-                .checked_add(self.batch_size)
-                .ok_or_else(|| anyhow::anyhow!("VID space exhausted"))?;
+            let reserved = end_of_batch(want, self.batch_size, "VID")?;
             let prev = state.manifest.next_vid_batch;
             state.manifest.next_vid_batch = reserved;
             if let Err(e) = self.persist_manifest(&mut state).await {
@@ -212,10 +226,7 @@ impl IdAllocator {
         // Check if we've exhausted our current batch (L13: checked).
         if state.current_eid >= state.manifest.next_eid_batch {
             // Reserve a new batch
-            let reserved = state
-                .current_eid
-                .checked_add(self.batch_size)
-                .ok_or_else(|| anyhow::anyhow!("EID space exhausted"))?;
+            let reserved = end_of_batch(state.current_eid, self.batch_size, "EID")?;
             let prev = state.manifest.next_eid_batch;
             state.manifest.next_eid_batch = reserved;
             if let Err(e) = self.persist_manifest(&mut state).await {
@@ -242,9 +253,7 @@ impl IdAllocator {
             .ok_or_else(|| anyhow::anyhow!("EID space exhausted"))?;
         if want > state.manifest.next_eid_batch {
             // Reserve enough for the request plus a full batch
-            let reserved = want
-                .checked_add(self.batch_size)
-                .ok_or_else(|| anyhow::anyhow!("EID space exhausted"))?;
+            let reserved = end_of_batch(want, self.batch_size, "EID")?;
             let prev = state.manifest.next_eid_batch;
             state.manifest.next_eid_batch = reserved;
             if let Err(e) = self.persist_manifest(&mut state).await {
@@ -461,6 +470,18 @@ fn shift_above(cursor: &mut u64, reserved: &mut u64, floor: u64) {
 }
 
 /// Reads the counter file: its manifest and the version to update it from.
+/// The end of a batch reserved from `from`.
+///
+/// # Errors
+///
+/// When it is past the ids an allocator assigns: the next ones are those of
+/// entities that are in no store.
+fn end_of_batch(from: u64, batch_size: u64, kind: &str) -> Result<u64> {
+    from.checked_add(batch_size)
+        .filter(|&end| end <= Vid::ASSIGNED_END)
+        .ok_or_else(|| anyhow::anyhow!("{kind} space exhausted"))
+}
+
 async fn load_manifest(
     store: &Arc<dyn ObjectStore>,
     path: &Path,
@@ -488,7 +509,33 @@ async fn load_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn marks_no_allocator_reaches_are_refused_and_reset() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("ids.json");
+        store
+            .put(
+                &path,
+                r#"{"next_vid_batch": 9223372036854776808, "next_eid_batch": 5}"#.into(),
+            )
+            .await
+            .unwrap();
+        let allocator = IdAllocator::new(Arc::clone(&store), path.clone(), 10)
+            .await
+            .unwrap();
+        assert!(allocator.is_past_assigned_ids().await);
+        assert!(allocator.allocate_vid().await.is_err());
+        assert!(allocator.allocate_vids(3).await.is_err());
+
+        allocator.restart_at(7, 5).await;
+        assert_eq!(allocator.allocate_vid().await.unwrap(), Vid::new(7));
+        assert_eq!(allocator.reserved_hwm(), (17, 5));
+        let reopened = IdAllocator::new(store, path, 10).await.unwrap();
+        assert_eq!(reopened.allocate_vid().await.unwrap(), Vid::new(17));
+    }
 
     #[tokio::test]
     async fn test_allocate_vid() {

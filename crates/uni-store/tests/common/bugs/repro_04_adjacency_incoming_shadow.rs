@@ -27,7 +27,7 @@ fn repro_incoming_shadow_miskeyed_after_compaction() {
     // Both directions have a Main CSR (as after a warm), so compaction folds
     // the edge into them; with no CSR it would stay in the overlay.
     for dir in [Direction::Outgoing, Direction::Incoming] {
-        drop(am.set_main_csr(etype, dir, MainCsr::from_edge_entries(0, Vec::new())));
+        drop(am.set_main_csr(etype, dir, MainCsr::from_edge_entries(Vec::new())));
     }
 
     // v1: insert edge src -> dst, then compact so it lands in the main CSR.

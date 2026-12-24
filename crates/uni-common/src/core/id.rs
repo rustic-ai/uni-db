@@ -45,6 +45,13 @@ macro_rules! define_id_newtype {
             /// Storage write paths must reject any id with this bit set.
             pub const EPHEMERAL_BIT: u64 = 1u64 << 63;
 
+            /// The end of the ids an allocator assigns.
+            ///
+            /// Half the ids a store can hold: counting up from zero does not
+            /// get here. A stored row at or above it carries an id no
+            /// allocator gave it, so allocation does not resume above it.
+            pub const ASSIGNED_END: u64 = 1u64 << 62;
+
             /// Construct an ephemeral id from a `transient_id` (bottom 63 bits).
             /// Returns `INVALID` if `transient_id` overflows the 63-bit range.
             pub fn ephemeral(transient_id: u64) -> Self {

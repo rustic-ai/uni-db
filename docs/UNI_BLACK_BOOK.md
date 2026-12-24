@@ -1767,7 +1767,7 @@ R/storage/            *.lance, indexes/, catalog/{manifests,latest,forks/,…}, 
 
 `R/catalog/layout.json` records `standard`, or `flat` for a remote store written before 6.0 at its bucket root with its tables directly under `R`. Flat stores are recognized and never moved, because Lance writes full table URIs into fork `BasePath`s. Before 6.0, a remote store under a prefix kept its metadata at the bucket root. Such a store is refused at open (`LayoutProbe::LegacyPrefixed`) until its catalog is copied under the prefix, since several prefixes may share those root files. Layout detection runs before anything writes, and a read-only open writes no marker.
 
-**ID floor.** Every saved manifest records the end of the ID allocator's reserved ranges (`next_vid` / `next_eid`, stamped centrally in `SnapshotManager::save_snapshot`). At open, the allocator starts at `max(id_allocator.json, manifest marks)`. When `id_allocator.json` is missing and a manifest exists, it starts above the higher of the marks and `max(_vid, src_vid, dst_vid)` / `max(_eid)` streamed from the main `vertices`/`edges` tables: a manifest from before the marks has none, and one published by bulk-load recovery is saved before the allocator exists, so it carries the marks from before the load. A read-only open skips the scan. After WAL replay, it starts above any id in L0. Losing a hybrid store's local directory therefore cannot reuse an id. The allocator's conditional writes create the file only if it is absent, and adopt another creator's batches on `AlreadyExists`. On a store without conditional writes they fall back to a plain put only for a local directory.
+**ID floor.** Every saved manifest records the end of the ID allocator's reserved ranges (`next_vid` / `next_eid`, stamped centrally in `SnapshotManager::save_snapshot`). At open, the allocator starts at `max(id_allocator.json, manifest marks)`. When `id_allocator.json` is missing and a manifest exists, it starts above the higher of the marks and `max(_vid, src_vid, dst_vid)` / `max(_eid)` streamed from the main `vertices`/`edges` tables: a manifest from before the marks has none, and one published by bulk-load recovery is saved before the allocator exists, so it carries the marks from before the load. A read-only open skips the scan. After WAL replay, it starts above any id in L0. An id at or above `Vid::ASSIGNED_END` (2^62) counts in neither case: no allocator gave it out, and counting on from it reached the ephemeral ids. Marks an earlier release saved that high are replaced by a scan of the tables. Losing a hybrid store's local directory therefore cannot reuse an id. The allocator's conditional writes create the file only if it is absent, and adopt another creator's batches on `AlreadyExists`. On a store without conditional writes they fall back to a plain put only for a local directory.
 
 **WAL lineage** (`uni_store::runtime::wal_lineage`, hybrid stores only). A hybrid store's WAL is local while its manifests are remote, so successive hosts each bring their own WAL, and a manifest's `wal_high_water_mark` is a number from whichever WAL flushed last. The local WAL carries an id in `wal_id.json` beside `wal/`; the store records the id of the WAL it follows in `catalog/wal_claim.json` under its metadata root. At open, after the latest manifest is read and before the writer exists: if a claim exists and names another id, and the local WAL has segments carrying mutations (`segments_with_commits`: a seal segment, which a clean close writes, has none and does not count; an unreadable one does), a writable open fails with `UniError::StaleWal { store, wal, segments }`, unless the builder's `set_aside_stale_wal()` is set, which moves the segments to `wal_set_aside/{wal_id}-{time}/` (copy, then delete). A mismatch with only mutation-free segments moves them aside without asking, since replay would otherwise read their announcement marks as the claiming WAL's. A writable open then records its own WAL's id in the claim (fence checked first), before its first commit and whether or not the store was ever flushed. A read-only open writes nothing and skips replay of a mismatched WAL. A store without a claim (opened only by older binaries) proves nothing: the WAL is replayed as before and the store claimed for it. A lost `wal_id.json` beside a WAL with commits reads as a stale WAL; that WAL can only be set aside. The claim also names the claiming WAL's home (`WalHome`: host, canonical directory, device and inode, of which only the inode is compared, or the directory where the platform has no inodes, since a restart may change a container's host name, the mount point or the device number), and a WAL whose id matches but whose inode does not (a file-level copy of the directory: an rsync or `cp` to a standby) is treated as another writer's; a block-level copy (a cloned VM disk, a volume snapshot) keeps the inode and is not detected, nor is a copy of a directory that is a filesystem's root onto another volume (every root has the same inode number; the open warns when the WAL directory is a mount root); moving a hybrid directory to another host therefore needs a clean shutdown first, after which only seal segments remain and are set aside quietly. The claim is written with a compare-and-swap from the version read (`Create` when there was none; a plain put on a local filesystem, under its OS lock); a lost swap (`ClaimLost`) trips the fence. Local and remote-only stores keep the WAL beside the store, shared by every writer, and are not checked, but a writable open of one that finds a claim (a hybrid writer had the store) re-claims it for the shared WAL (`wal_id.json` at the root, created on demand), so a hybrid host returning with unflushed commits is refused. Fork WALs live under the table root. BACKUP copies `wal_id.json` with the WAL and writes a fresh claim naming it (`claim_new`), and leaves `wal_set_aside/` out.
 
@@ -2178,7 +2178,7 @@ graph LR
 
 ```rust
 CompressedSparseRow {
-    offsets: Vec<u32>,        // O(1) neighbor range lookup
+    offsets: VertexOffsets,   // Neighbor range of a vertex
     neighbors: Vec<DenseIdx>, // Dense indices for algorithms
     neighbor_vids: Vec<Vid>,  // Actual VID values
     edge_ids: Vec<Eid>,       // Edge IDs parallel to neighbors
@@ -2186,7 +2186,7 @@ CompressedSparseRow {
 ```
 
 - **Lookup**: `offsets[vid]..offsets[vid+1]` gives the range into `neighbors[]` and `edge_ids[]`
-- **Memory**: `offsets.len() × 4 + neighbors.len() × 4 + neighbor_vids.len() × 8 + edge_ids.len() × 8`
+- **Memory**: `offsets + neighbors.len() × 4 + neighbor_vids.len() × 8 + edge_ids.len() × 8`
 
 ### MainCsr (Versioned CSR)
 
@@ -2194,12 +2194,14 @@ For MVCC support, `MainCsr` stores per-edge version metadata:
 
 ```rust
 MainCsr {
-    offsets: Vec<u32>,
+    offsets: VertexOffsets,
     entries: Vec<CsrEdgeEntry>,  // neighbor_vid, eid, created_version
 }
 ```
 
 Each `CsrEdgeEntry` carries a `created_version` field, enabling snapshot queries without rebuilding the CSR.
+
+`VertexOffsets` is an array indexed by raw VID for the ids below a bound, and a sorted list for those above it. The bound is 64 ids per entry and at least 2^20. Allocated ids are sequential, so nearly always the array covers them all and a lookup is one step. An id read from a store is data: an array as long as the highest one let a single row with VID 2^40 ask for 4 TB at every traversal, also after a reopen. Do not size an allocation by an id.
 
 ### ShadowCsr (Deleted-Edge Overlay)
 

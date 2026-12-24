@@ -1205,18 +1205,15 @@ impl AdjacencyManager {
         for (key, old_csr) in warm {
             let (edge_type, direction) = key;
             let mut entries: Vec<(u64, Vid, Eid, u64)> = Vec::new();
-            let mut max_offset: u64 = 0;
-            for vid_offset in 0..old_csr.num_vertices() {
-                let vid = Vid::new(vid_offset as u64);
+            for vid in old_csr.vids_with_entries() {
                 for entry in old_csr.get_entries(vid) {
                     if !tombstones.contains_key(&entry.eid) {
                         entries.push((
-                            vid_offset as u64,
+                            vid.as_u64(),
                             entry.neighbor_vid,
                             entry.eid,
                             entry.created_version,
                         ));
-                        max_offset = max_offset.max(vid_offset as u64);
                     }
                 }
             }
@@ -1225,16 +1222,14 @@ impl AdjacencyManager {
                     for (vid, neighbors) in adj {
                         for &(neighbor, eid, version) in neighbors {
                             if !tombstones.contains_key(&eid) && covered(version) {
-                                let offset = vid.as_u64();
-                                entries.push((offset, neighbor, eid, version));
-                                max_offset = max_offset.max(offset);
+                                entries.push((vid.as_u64(), neighbor, eid, version));
                             }
                         }
                     }
                 }
             }
             dedup_entries_by_eid(&mut entries);
-            let new_csr = Arc::new(MainCsr::from_edge_entries(max_offset as usize, entries));
+            let new_csr = Arc::new(MainCsr::from_edge_entries(entries));
 
             // Install only over the CSR this merge started from. If a warm (or
             // an eviction) changed the slot meanwhile, the merge is not built
@@ -1558,8 +1553,7 @@ impl AdjacencyManager {
         dedup_entries_by_eid(&mut entries);
 
         // Build MainCsr
-        let max_offset = entries.iter().map(|(o, _, _, _)| *o).max().unwrap_or(0);
-        let csr = Arc::new(MainCsr::from_edge_entries(max_offset as usize, entries));
+        let csr = Arc::new(MainCsr::from_edge_entries(entries));
         let installed = storage.bulk_gate().install_if_current(epoch, || {
             let lease = self.slots.install((edge_type_id, direction), csr);
             self.slots.budget().record_warm();
@@ -1784,13 +1778,10 @@ mod tests {
     fn test_main_csr_lookup() {
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(
-            1,
-            vec![
-                (0, Vid::new(10), Eid::new(100), 1),
-                (1, Vid::new(20), Eid::new(101), 2),
-            ],
-        );
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(10), Eid::new(100), 1),
+            (1, Vid::new(20), Eid::new(101), 2),
+        ]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
@@ -1803,7 +1794,7 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Main CSR has one edge
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Overlay adds another
@@ -1833,13 +1824,10 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Main CSR with two edges at different versions
-        let csr = MainCsr::from_edge_entries(
-            0,
-            vec![
-                (0, Vid::new(10), Eid::new(100), 1),
-                (0, Vid::new(20), Eid::new(101), 5),
-            ],
-        );
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(10), Eid::new(100), 1),
+            (0, Vid::new(20), Eid::new(101), 5),
+        ]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // At version 3: only first edge visible
@@ -1936,12 +1924,12 @@ mod tests {
         let _ = am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, Vec::new()),
+            MainCsr::from_edge_entries(Vec::new()),
         );
         let _ = am.set_main_csr(
             1,
             Direction::Incoming,
-            MainCsr::from_edge_entries(0, Vec::new()),
+            MainCsr::from_edge_entries(Vec::new()),
         );
         // Edges `1..=inserted` run from `HUB` to a vertex of their own.
         let inserted = AtomicU64::new(0);
@@ -2019,7 +2007,7 @@ mod tests {
         let _ = am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, Vec::new()),
+            MainCsr::from_edge_entries(Vec::new()),
         );
 
         // Insert edges into overlay
@@ -2053,7 +2041,7 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Set up Main CSR with one edge
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Add new edge + tombstone for old edge in overlay
@@ -2102,7 +2090,7 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Edge already compacted into Main CSR
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Verify edge is visible before deletion
@@ -2126,7 +2114,7 @@ mod tests {
         // Same scenario but via get_neighbors_at_version
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 5);
@@ -2148,7 +2136,7 @@ mod tests {
         // Edge in Main CSR, tombstone in a frozen segment
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Add tombstone to active overlay, then compact to freeze it
@@ -2235,7 +2223,7 @@ mod tests {
         let etype = 1;
 
         // Set up Main CSR with edge at version 1
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
         let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
         // Insert same Eid into overlay at version 3 (update scenario)
@@ -2270,7 +2258,7 @@ mod tests {
         let etype = 1;
 
         // Set up Main CSR with edge at version 1
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
         let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
         // The same Eid re-recorded in the overlay at version 5.
@@ -2445,7 +2433,7 @@ mod tests {
         let etype: u32 = 1;
 
         // Edge exists in Main CSR.
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
         let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
         // Add a tombstone in the active overlay deleting the Main CSR edge.
@@ -2498,7 +2486,7 @@ mod tests {
         let _ = am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, csr_entries),
+            MainCsr::from_edge_entries(csr_entries),
         );
         let frozen = {
             let mut active = am.active_overlay.write();
@@ -2542,13 +2530,10 @@ mod tests {
     #[test]
     fn get_neighbors_sorted_output_keeps_dedup_and_tombstones() {
         let am = AdjacencyManager::new(1024 * 1024);
-        let csr = MainCsr::from_edge_entries(
-            0,
-            vec![
-                (0, Vid::new(9), Eid::new(5), 1),
-                (0, Vid::new(3), Eid::new(7), 1),
-            ],
-        );
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(9), Eid::new(5), 1),
+            (0, Vid::new(3), Eid::new(7), 1),
+        ]);
         let _ = am.set_main_csr(1, Direction::Outgoing, csr);
         // Same edge again in the overlay (dual-write), a new one, a deleted one.
         am.insert_edge(Vid::new(0), Vid::new(9), Eid::new(5), 1, 2);
@@ -2582,7 +2567,7 @@ mod tests {
     }
 
     fn one_edge_csr(eid: u64) -> MainCsr {
-        MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(eid), 1)])
+        MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(eid), 1)])
     }
 
     /// C1: installing a CSR over another must charge the difference, not the
@@ -2625,7 +2610,7 @@ mod tests {
                     let _ = installer.set_main_csr(
                         1,
                         Direction::Outgoing,
-                        MainCsr::from_edge_entries(0, entries),
+                        MainCsr::from_edge_entries(entries),
                     );
                 }
             });
@@ -2678,7 +2663,7 @@ mod tests {
         let lease = am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, Vec::new()),
+            MainCsr::from_edge_entries(Vec::new()),
         );
         // Version 2 is flushed and published; version 10 is not.
         am.insert_edge(Vid::new(0), Vid::new(1), Eid::new(1), 1, 2);
@@ -2693,7 +2678,7 @@ mod tests {
         drop(am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, vec![(0, Vid::new(1), Eid::new(1), 2)]),
+            MainCsr::from_edge_entries(vec![(0, Vid::new(1), Eid::new(1), 2)]),
         ));
         assert_eq!(
             am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease),
@@ -2750,7 +2735,6 @@ mod tests {
 
     fn csr_of(edges: u64, first_eid: u64) -> MainCsr {
         MainCsr::from_edge_entries(
-            0,
             (0..edges)
                 .map(|j| (0u64, Vid::new(10 + j), Eid::new(first_eid + j), 1))
                 .collect(),
@@ -2964,7 +2948,6 @@ mod tests {
                 1,
                 Direction::Outgoing,
                 MainCsr::from_edge_entries(
-                    0,
                     expected.iter().map(|&(v, e)| (0u64, v, e, 1u64)).collect(),
                 ),
             );
