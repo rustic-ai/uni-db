@@ -144,7 +144,7 @@ impl BranchedBackend {
             return Ok(b);
         }
         let branching = self.branching()?;
-        let branch_name = format!("fork_{}_{}", self.scope.fork_id(), table_name);
+        let branch_name = crate::fork::branch_name(&self.scope.fork_id(), table_name);
         if branching.table_exists(table_name).await? {
             // No mapping means absent in this fork's snapshot. Create a
             // private empty tip before publishing the mapping, even if main

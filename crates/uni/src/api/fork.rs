@@ -706,7 +706,7 @@ async fn build_datasets_for_fork(
                 continue;
             }
 
-            let branch_name = format!("fork_{fork_id}_{dataset_name}");
+            let branch_name = uni_store::fork::branch_name(&fork_id, &dataset_name);
             attempted.push((dataset_name.clone(), branch_name.clone()));
             match parent_scope
                 .as_ref()

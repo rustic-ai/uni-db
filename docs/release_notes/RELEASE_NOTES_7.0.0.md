@@ -478,6 +478,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 
 #### Forks, search, Locy and algorithms
 
+- A database with a label or relationship type such as `` `a:b` `` or `` `a,b` `` can be forked. Fork creation failed with "Branch segment ... contains invalid characters", and tagging a fork failed for a name with a letter beyond ASCII. A name with `?` still cannot be used through a fork of a store given as a URL.
 - Fork promote recognises a primary vertex by its `ext_id` before primary has flushed it.
 - Fork promote removes from a primary vertex every property the fork no longer has, also while primary's row is unflushed, and replaces a CRDT that was removed and written again on the fork instead of merging it with primary's.
 - Fork promote no longer duplicates vertices that were bulk-loaded, unflushed on primary or carry a map property. The first writable open after upgrading scans each label table once to register vertices bulk-loaded by earlier releases.

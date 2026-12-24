@@ -27,6 +27,39 @@ use uni_common::core::fork::ForkId;
 
 use crate::store_utils::{DEFAULT_TIMEOUT, delete_with_timeout, list_with_timeout};
 
+/// The name of `fork_id`'s branch of the table `table`.
+#[must_use]
+pub fn branch_name(fork_id: &ForkId, table: &str) -> String {
+    format!("fork_{fork_id}_{}", ref_part(table))
+}
+
+/// `table` as part of the name of a branch or tag.
+///
+/// Such a name takes letters, digits, `.`, `-` and `_` only, while a label may
+/// hold more: with a label `a:b`, no fork could be created. A tag with a letter
+/// beyond ASCII is written and then not found again. Another character is
+/// written as `-{code}-`, behind an `x-` that no table name starts with.
+#[must_use]
+pub fn ref_part(table: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    if table.chars().all(plain)
+        && !table.contains("..")
+        && !table.ends_with('.')
+        && !table.ends_with(".lock")
+    {
+        return table.into();
+    }
+    let mut out = String::from("x-");
+    for c in table.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push_str(&format!("-{:x}-", u32::from(c)));
+        }
+    }
+    out.into()
+}
+
 /// Best-effort, idempotent removal of every storage-side artifact a fork wrote.
 ///
 /// Covers the fork's catalog namespace `catalog/forks/{id}/` (id allocator +
@@ -55,5 +88,39 @@ pub async fn delete_fork_artifacts(store: &Arc<dyn ObjectStore>, fork_id: &ForkI
                 tracing::warn!(fork_id = %fork_id, prefix = %prefix, "list fork artifacts returned {e}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_name_is_one_part_of_a_ref() {
+        for plain in ["vertices", "vertices_A.B", "deltas_a-b_fwd"] {
+            assert_eq!(ref_part(plain), plain);
+        }
+        let odd = [
+            "vertices_a:b",
+            "vertices_Caf\u{e9}",
+            "vertices_a|b",
+            "vertices_a..b",
+            "vertices_a-3a-b:",
+            "vertices_a.",
+            "vertices_a.lock",
+            "vertices_a,b",
+            "vertices_a`b",
+        ];
+        let written: std::collections::HashSet<_> = odd.iter().map(|t| ref_part(t)).collect();
+        assert_eq!(written.len(), odd.len());
+        for name in &written {
+            assert!(name.starts_with("x-"));
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                "{name}"
+            );
+        }
+        assert_eq!(ref_part("vertices_a:b"), "x-vertices_a-3a-b");
     }
 }

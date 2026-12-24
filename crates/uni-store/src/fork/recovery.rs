@@ -203,7 +203,7 @@ async fn rollback_branches(
         return;
     };
     for dataset in candidate_datasets {
-        let branch = format!("fork_{}_{}", info.id, dataset);
+        let branch = super::branch_name(&info.id, dataset);
         if let Err(e) = branching.delete_branch(dataset, &branch).await {
             warn!(
                 dataset = %dataset,

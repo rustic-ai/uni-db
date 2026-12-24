@@ -1019,6 +1019,7 @@ struct ForkBranchTag {
 /// Lance tags are table-wide, so the fork id is part of the name: two forks
 /// tagging the same name on one dataset must not collide.
 fn fork_lance_tag_name(fork_id: ForkId, tag: &str, dataset: &str) -> String {
+    let dataset = uni_store::fork::ref_part(dataset);
     format!("fork_{fork_id}_{tag}_{dataset}")
 }
 
@@ -1030,7 +1031,7 @@ fn fork_lance_tag_name(fork_id: ForkId, tag: &str, dataset: &str) -> String {
 /// branch all the same.
 fn fork_tag_from_lance_name(lance_tag: &str, fork_id: ForkId, dataset: &str) -> String {
     let scoped = format!("fork_{fork_id}_");
-    let suffix = format!("_{dataset}");
+    let suffix = format!("_{}", uni_store::fork::ref_part(dataset));
     if let Some(tag) = lance_tag
         .strip_prefix(&scoped)
         .and_then(|rest| rest.strip_suffix(&suffix))
