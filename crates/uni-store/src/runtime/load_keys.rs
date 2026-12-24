@@ -22,7 +22,7 @@
 //! that deletes it: the delete sees no edge, and the load's edge would be left
 //! without its vertex.
 //!
-//! Between two transactions [`Ends`] does this. Conflict detection does not: an
+//! Between two transactions `Ends` does this. Conflict detection does not: an
 //! edge does not write its vertices, and that a deleted vertex had no edge is
 //! not part of what a transaction is recorded to have read. `DELETE` must fail
 //! for a vertex with relationships, and `DETACH DELETE` removes those it finds,

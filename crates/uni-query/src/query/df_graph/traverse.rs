@@ -1803,7 +1803,7 @@ fn source_group_key_columns(
         }
         let name = field.name();
         if *field.data_type() == DataType::LargeBinary
-            && !is_flat_column(&schema, name)
+            && !is_flat_column(schema, name)
             && !name.starts_with("__")
             && !covered.contains(name)
         {

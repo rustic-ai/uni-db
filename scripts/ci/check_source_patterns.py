@@ -340,9 +340,10 @@ STATEMENT_TEXT_ALLOWLIST: dict[str, tuple[int, str]] = {
     "crates/uni-query/src/query/executor/copy.rs": (2, "a name through quote_identifier"),
     "crates/uni-query/src/query/executor/write.rs": (5, "names through quote_identifier"),
     "crates/uni-plugin-builtin/src/procedures/periodic.rs": (
-        1,
-        "periodic.iterate: column names quoted; the action is a statement the caller "
-        "wrote, run as the caller",
+        4,
+        "periodic.iterate: column names, labels and types through quote_identifier, "
+        "aliases made of integer indexes, ids bound in $_batch_rows; the action is a "
+        "statement the caller wrote, run as the caller",
     ),
     "crates/uni-fork/src/diff.rs": (
         99,

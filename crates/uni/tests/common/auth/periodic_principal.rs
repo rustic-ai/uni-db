@@ -238,3 +238,67 @@ async fn periodic_principal_iterate_judges_driver_nodes_by_label() -> Result<()>
     assert_eq!(changed.rows()[0].get::<i64>("c")?, 0);
     Ok(())
 }
+
+/// A batch names the driver's columns, and the types and labels of its
+/// elements. A backquote in one of them stays part of the name.
+///
+/// Labels are named only where a policy judges the batch, hence the policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_principal_iterate_quotes_names_that_hold_a_backquote() -> Result<()> {
+    let (db, _policy) = setup().await?;
+    // Each name would end its quoting early and add a write of its own.
+    let label = "`L``) CREATE (:Injected) //`";
+    let edge_type = "`T``]->() CREATE (:Injected) //`";
+    let column = "`c`` CREATE (:Injected) //`";
+    let tx = db.session().tx().await?;
+    tx.execute(&format!(
+        "CREATE (:{label} {{id: 1}})-[:{edge_type} {{id: 2}}]->(:{label} {{id: 3}})"
+    ))
+    .await?;
+    tx.commit().await?;
+
+    let count = async |cypher: String| -> Result<i64> {
+        Ok(db.session().query(&cypher).await?.rows()[0].get::<i64>("c")?)
+    };
+    let nodes = count("MATCH (n) RETURN count(n) AS c".to_owned()).await?;
+    let alice = as_user(&db, "alice");
+    for (driver, rows) in [
+        (format!("MATCH (n:{label}) RETURN n AS {column}"), 2),
+        (
+            format!("MATCH ()-[r:{edge_type}]->() RETURN r AS {column}"),
+            1,
+        ),
+        // A batch without elements binds its columns in another statement.
+        (
+            format!("MATCH (n:{label}) RETURN {{x: n.id}} AS {column}"),
+            2,
+        ),
+    ] {
+        let is_value = driver.contains("{x:");
+        let action = if is_value {
+            format!("MATCH (n:{label}) WHERE n.id = {column}.x SET n.seen = 7")
+        } else {
+            format!("SET {column}.seen = 1")
+        };
+        let result = alice
+            .run(format!(
+                "CALL uni.periodic.iterate('{driver}', '{action}', '{{}}') YIELD total \
+                 RETURN total"
+            ))
+            .await?;
+        assert_eq!(result.rows()[0].get::<i64>("total")?, rows, "{driver}");
+        let seen = if is_value { 7 } else { 1 };
+        let written = if driver.contains("[r:") {
+            format!("MATCH ()-[r:{edge_type}]->() WHERE r.seen = {seen} RETURN count(r) AS c")
+        } else {
+            format!("MATCH (n:{label}) WHERE n.seen = {seen} RETURN count(n) AS c")
+        };
+        assert_eq!(count(written).await?, rows, "{driver}");
+    }
+    assert_eq!(
+        count("MATCH (n) RETURN count(n) AS c".to_owned()).await?,
+        nodes,
+        "a name added a statement of its own"
+    );
+    Ok(())
+}
