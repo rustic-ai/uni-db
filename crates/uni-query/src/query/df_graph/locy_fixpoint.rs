@@ -937,16 +937,7 @@ impl FixpointState {
         };
 
         self.facts_bytes = batch_byte_size(&retained);
-        if self.facts_bytes > self.max_derived_bytes {
-            return Err(datafusion::error::DataFusionError::Execution(
-                LocyRuntimeError::MemoryLimitExceeded {
-                    rule: self.rule_name.clone(),
-                    bytes: self.facts_bytes,
-                    limit: self.max_derived_bytes,
-                }
-                .to_string(),
-            ));
-        }
+        self.check_derived_bytes(self.facts_bytes)?;
         self.facts = vec![retained];
         // The delta rows sit among the retained ones.
         self.old_len = None;
@@ -1330,16 +1321,7 @@ impl FixpointState {
 
         // Check memory limit
         let delta_bytes: usize = delta.iter().map(batch_byte_size).sum();
-        if self.facts_bytes + delta_bytes > self.max_derived_bytes {
-            return Err(datafusion::error::DataFusionError::Execution(
-                LocyRuntimeError::MemoryLimitExceeded {
-                    rule: self.rule_name.clone(),
-                    bytes: self.facts_bytes + delta_bytes,
-                    limit: self.max_derived_bytes,
-                }
-                .to_string(),
-            ));
-        }
+        self.check_derived_bytes(self.facts_bytes + delta_bytes)?;
 
         // Update monotonic aggs
         if let Some(ref mut agg) = self.monotonic_agg {
@@ -1685,7 +1667,23 @@ impl FixpointState {
         self.index_best_batch(self.facts.len() - 1, &criteria);
         self.delta = vec![improved];
         self.facts_bytes = self.facts.iter().map(batch_byte_size).sum();
+        self.check_derived_bytes(self.facts_bytes)?;
         Ok(true)
+    }
+
+    /// Refuses a relation of `bytes` over `max_derived_bytes`.
+    fn check_derived_bytes(&self, bytes: usize) -> DFResult<()> {
+        if bytes <= self.max_derived_bytes {
+            return Ok(());
+        }
+        Err(datafusion::error::DataFusionError::Execution(
+            LocyRuntimeError::MemoryLimitExceeded {
+                rule: self.rule_name.clone(),
+                bytes,
+                limit: self.max_derived_bytes,
+            }
+            .to_string(),
+        ))
     }
 
     /// Makes [`Self::best_index`] describe the facts, rebuilding it when it

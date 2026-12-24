@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Recursive rules with a plugin's aggregate.
+//! Recursive rules under a memory limit, and with a plugin's aggregate.
 
 // Rust guideline compliant
 
 use std::sync::Arc;
 
 use anyhow::Result;
+use uni_db::locy::LocyConfig;
 use uni_db::{Uni, Value};
 use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar, QName};
 
@@ -75,5 +76,48 @@ async fn an_instance_aggregate_in_a_recursive_rule() -> Result<()> {
         .map_err(|e| e.to_string())
         .map(|r| sorted(r.rows().map_or(&[][..], |r| &r[..]), "cost"));
     assert_eq!(in_tx, Ok(want), "transaction");
+    Ok(())
+}
+
+/// `max_derived_bytes` bounds a BEST BY relation as it does others.
+#[tokio::test]
+async fn best_by_honors_max_derived_bytes() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    write(
+        &db,
+        &[
+            "UNWIND range(0, 1500) AS i CREATE (:N {k: i})",
+            "MATCH (a:N), (b:N) WHERE b.k = a.k + 1 CREATE (a)-[:E {w: 1.0}]->(b)",
+        ],
+    )
+    .await?;
+    let run = async |best: &str| {
+        let program = format!(
+            "CREATE RULE c AS MATCH (a:N {{k: 0}})-[e:E]->(b:N) ALONG d = e.w {best} YIELD KEY b, d\n\
+             CREATE RULE c AS MATCH (a:N)-[e:E]->(b:N) WHERE a IS c ALONG d = prev.d + e.w {best} YIELD KEY b, d\n\
+             QUERY c RETURN count(*) AS n"
+        );
+        let config = LocyConfig {
+            max_derived_bytes: 2_000,
+            max_iterations: 3_000,
+            ..LocyConfig::default()
+        };
+        db.session()
+            .locy_with(&program)
+            .with_config(config)
+            .run()
+            .await
+            .map(|r| r.rows().map(|r| format!("{r:?}")))
+            .map_err(|e| e.to_string())
+    };
+    let control = run("").await;
+    assert!(
+        control
+            .as_ref()
+            .is_err_and(|e| e.to_lowercase().contains("memory") || e.contains("bytes")),
+        "control without BEST BY must hit the limit: {control:?}"
+    );
+    let best = run("BEST BY d ASC").await;
+    assert!(best.is_err(), "the limit was ignored: {best:?}");
     Ok(())
 }

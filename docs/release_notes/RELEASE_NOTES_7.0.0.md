@@ -148,6 +148,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Errors from commands and rules keep their type**, for example `UniError::Constraint`. They were `UniError::Query` with a `LocyRuntimeError:` prefix.
 - **External-I/O procedures are refused in `ASSUME` bodies and in `session.locy(...)`.** Run them in a transaction or a plain query.
 - **Generator values that do not fit the declared type fail**; `2.5` became `2` and an overflow NULL.
+- **`max_derived_bytes` bounds `BEST BY` rules too.** The limit was not checked for them. Raise it if a program that ran now fails with a memory-limit error.
 - **`LocyBuilder` setters win over `with_config`** whichever is called first.
 - **`rules().remove(name)` is refused while other rules depend on it.** Remove those first.
 - **`LocyConfig::top_k_proofs_training` is removed.** It was never read; delete it.
