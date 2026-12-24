@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! Keys shared by a bulk load and the commits beside it.
+//! Keys and vertices shared by a bulk load and the commits beside it.
 //!
 //! A load checks each batch against what is committed at that moment and is
 //! seen by nobody until its own commit, so neither a transaction's check nor
@@ -14,8 +14,13 @@
 //! - a transaction that began before the load became visible commits one after:
 //!   that commit is refused, since its own check could not see the load.
 //!
-//! Every refusal is `UniError::ConstraintConflict`: on a retry the other side
-//! is visible, and the ordinary check names the holder.
+//! A vertex that an edge of the load joins is held the same way against a commit
+//! that deletes it: the delete sees no edge, and the load's edge would be left
+//! without its vertex.
+//!
+//! A refusal is `UniError::ConstraintConflict` for a key and
+//! `UniError::SerializationConflict` for a vertex: on a retry the other side is
+//! visible, and the ordinary check answers.
 //!
 //! Transactions check and record under the writer's `flush_lock`, and so does a
 //! claim; the registry's own lock only guards its lists.
@@ -27,42 +32,45 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use uni_common::UniError;
+use uni_common::core::id::Vid;
 
 use crate::runtime::constraints::{Owner, SeenKeys};
 use crate::runtime::l0::L0Buffer;
-use crate::runtime::occ::WriteSet;
-
-/// The keys a commit adds, borrowed from its write set or its buffer.
+/// The keys a commit adds and the vertices it deletes, borrowed from its
+/// buffer.
 #[derive(Debug)]
 struct CommitKeys<'a> {
     vertices: Vec<&'a Vec<u8>>,
     edges: Vec<&'a Vec<u8>>,
     ext_ids: Vec<&'a String>,
+    deleted: &'a HashSet<Vid>,
 }
 
 impl<'a> CommitKeys<'a> {
-    fn of_buffer(l0: &'a L0Buffer) -> Self {
+    fn of(l0: &'a L0Buffer) -> Self {
         Self {
             vertices: l0.constraint_index.keys().collect(),
             edges: l0.edge_constraint_index.keys().collect(),
             ext_ids: l0.extid_index.keys().collect(),
-        }
-    }
-
-    fn of_write_set(ws: &'a WriteSet) -> Self {
-        Self {
-            vertices: ws.vertex_keys.iter().collect(),
-            edges: ws.edge_keys.iter().collect(),
-            ext_ids: ws.ext_ids.iter().collect(),
+            deleted: &l0.vertex_tombstones,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.vertices.is_empty() && self.edges.is_empty() && self.ext_ids.is_empty()
+        self.vertices.is_empty()
+            && self.edges.is_empty()
+            && self.ext_ids.is_empty()
+            && self.deleted.is_empty()
     }
 
     /// What of these `held` holds too.
-    fn shared_with(&self, held: &SeenKeys) -> Option<&'static str> {
+    fn shared_with(&self, held: &SeenKeys) -> Option<Shared> {
+        self.shared_key(held)
+            .map(Shared::Key)
+            .or_else(|| shared(self.deleted, &held.endpoints).then_some(Shared::Vertex))
+    }
+
+    fn shared_key(&self, held: &SeenKeys) -> Option<&'static str> {
         if self.vertices.iter().any(|k| held.vertices.contains(*k)) {
             Some("unique key")
         } else if self.edges.iter().any(|k| held.edges.contains(*k)) {
@@ -79,6 +87,15 @@ impl<'a> CommitKeys<'a> {
         keys.edges.extend(self.edges.iter().copied().cloned());
         keys.ext_ids.extend(self.ext_ids.iter().copied().cloned());
     }
+}
+
+/// What a commit and a load cannot both have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    /// A key of this kind.
+    Key(&'static str),
+    /// A vertex the one deletes and an edge of the other joins.
+    Vertex,
 }
 
 fn shared<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> bool {
@@ -98,10 +115,41 @@ fn shared_keys(a: &SeenKeys, b: &SeenKeys) -> Option<&'static str> {
     }
 }
 
-fn conflict(what: &str, by: &str) -> UniError {
+/// The refusal of a load for what a commit of kind `by` took.
+fn refuse_load(what: Shared, by: &str) -> UniError {
+    match what {
+        Shared::Key(what) => key_conflict(what, by),
+        Shared::Vertex => vertex_conflict(&format!(
+            "a vertex that an edge of this bulk load joins was deleted by a concurrent {by}"
+        )),
+    }
+}
+
+/// The refusal of a transaction for what a bulk load holds.
+fn refuse_transaction(what: Shared) -> UniError {
+    match what {
+        Shared::Key(what) => key_conflict(what, "bulk load"),
+        Shared::Vertex => vertex_conflict(
+            "a vertex this transaction deletes was given a relationship by a concurrent bulk load",
+        ),
+    }
+}
+
+fn key_conflict(what: &str, by: &str) -> UniError {
     metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
     UniError::ConstraintConflict {
         message: format!("{what} already committed by a concurrent {by}"),
+    }
+}
+
+fn vertex_conflict(message: &str) -> UniError {
+    metrics::counter!(
+        "uni_ssi_serialization_conflicts_total",
+        "kind" => "deleted_endpoint",
+    )
+    .increment(1);
+    UniError::SerializationConflict {
+        message: message.to_string(),
     }
 }
 
@@ -112,8 +160,10 @@ struct LoadState {
     /// Keys committed since the batch now being checked was begun, which its
     /// probe may have missed. `None` while no batch is.
     since_batch: Option<SeenKeys>,
+    /// Vertices deleted since then.
+    deleted_since_batch: HashSet<Vid>,
     /// What another commit took of `accepted`, and which kind of commit.
-    taken: Option<(&'static str, &'static str)>,
+    taken: Option<(Shared, &'static str)>,
 }
 
 impl LoadState {
@@ -123,23 +173,26 @@ impl LoadState {
         }
         if let Some(since) = &mut self.since_batch {
             keys.add_to(since);
+            self.deleted_since_batch.extend(keys.deleted);
         }
     }
 }
 
 /// The keys of one bulk load, known to the writer while the load is open.
 ///
-/// Only validated rows are entered: a load that opted out of validation is
-/// compared with nothing.
+/// Only validated rows enter their keys: a load that opted out of validation is
+/// compared by the vertices its edges join alone.
 #[derive(Debug, Default)]
 pub struct LoadKeys {
     state: Mutex<LoadState>,
 }
 
 impl LoadKeys {
-    /// Starts checking a batch. Call before the probe that checks it is made.
+    /// Starts checking a batch. Call before the first probe that checks it.
     pub fn begin_batch(&self) {
-        self.state.lock().since_batch = Some(SeenKeys::default());
+        let mut state = self.state.lock();
+        state.since_batch = Some(SeenKeys::default());
+        state.deleted_since_batch.clear();
     }
 
     /// Adds the keys of a batch whose rows the load has taken.
@@ -150,7 +203,11 @@ impl LoadKeys {
             .take()
             .and_then(|since| shared_keys(&batch, &since))
         {
-            state.taken.get_or_insert((what, "commit"));
+            state.taken.get_or_insert((Shared::Key(what), "commit"));
+        }
+        let deleted = std::mem::take(&mut state.deleted_since_batch);
+        if shared(&deleted, &batch.endpoints) {
+            state.taken.get_or_insert((Shared::Vertex, "transaction"));
         }
         state.accepted.extend(batch);
     }
@@ -271,18 +328,19 @@ impl LoadRegistry {
     /// # Errors
     ///
     /// `UniError::ConstraintConflict` when a commit took one of its keys after
-    /// the load checked them.
+    /// the load checked them, `UniError::SerializationConflict` when one deleted
+    /// a vertex that its edges join.
     pub(crate) fn claim(&self, load: &LoadEntry) -> Result<(), UniError> {
         let mut lists = self.lists.lock();
         let state = load.keys.state.lock();
         if let Some((what, by)) = state.taken {
-            return Err(conflict(what, by));
+            return Err(refuse_load(what, by));
         }
         let seen = load.seen.loads.lock();
         for other in lists.claimed.iter().chain(seen.iter()) {
             // Never the load itself: it is claimed once, and shown after.
             if let Some(what) = shared_keys(&state.accepted, &other.state.lock().accepted) {
-                return Err(conflict(what, "bulk load"));
+                return Err(key_conflict(what, "bulk load"));
             }
         }
         drop((state, seen));
@@ -293,14 +351,15 @@ impl LoadRegistry {
         Ok(())
     }
 
-    /// Refuses the commit of `tx_l0` when a load holds one of its keys that its
-    /// own checks could not see. The caller holds the writer's `flush_lock`.
+    /// Refuses the commit of `tx_l0` when a load that its own checks could not
+    /// see holds one of its keys, or joins a vertex it deletes. The caller
+    /// holds the writer's `flush_lock`.
     ///
     /// # Errors
     ///
-    /// `UniError::ConstraintConflict`.
+    /// `UniError::ConstraintConflict`, `UniError::SerializationConflict`.
     pub(crate) fn check_commit(&self, tx_l0: &L0Buffer) -> Result<(), UniError> {
-        let keys = CommitKeys::of_buffer(tx_l0);
+        let keys = CommitKeys::of(tx_l0);
         if keys.is_empty() {
             return Ok(());
         }
@@ -312,16 +371,17 @@ impl LoadRegistry {
             .chain(seen.iter().flat_map(|s| s.iter()))
         {
             if let Some(what) = keys.shared_with(&load.state.lock().accepted) {
-                return Err(conflict(what, "bulk load"));
+                return Err(refuse_transaction(what));
             }
         }
         Ok(())
     }
 
-    /// Tells every open load which keys a commit took. The caller holds the
-    /// writer's `flush_lock`, and the commit is visible to a probe made now.
-    pub(crate) fn committed(&self, write_set: &WriteSet) {
-        let keys = CommitKeys::of_write_set(write_set);
+    /// Tells every open load what the commit of `tx_l0` took. The caller holds
+    /// the writer's `flush_lock` and the lock of the buffer `tx_l0` was merged
+    /// into, so a probe made now waits and sees the commit.
+    pub(crate) fn committed(&self, tx_l0: &L0Buffer) {
+        let keys = CommitKeys::of(tx_l0);
         if keys.is_empty() {
             return;
         }
@@ -353,13 +413,6 @@ mod tests {
         }
     }
 
-    fn write_set(key: u8) -> WriteSet {
-        WriteSet {
-            vertex_keys: HashSet::from([vec![key]]),
-            ..WriteSet::default()
-        }
-    }
-
     fn transaction(registry: &LoadRegistry, key: u8) -> L0Buffer {
         let mut l0 = L0Buffer::new(0, None);
         l0.loads_seen = Some(registry.watch());
@@ -373,7 +426,7 @@ mod tests {
         let registry = Arc::new(LoadRegistry::default());
         let load = registry.open();
         load.keys().begin_batch();
-        registry.committed(&write_set(1));
+        registry.committed(&transaction(&registry, 1));
         load.keys().accept(seen(&[1, 2]));
         assert!(registry.claim(&load).is_err());
     }
@@ -383,7 +436,7 @@ mod tests {
         let registry = Arc::new(LoadRegistry::default());
         let load = registry.open();
         load.keys().begin_batch();
-        registry.committed(&write_set(1));
+        registry.committed(&transaction(&registry, 1));
         // The batch is refused: nothing is accepted, and the next one starts.
         load.keys().begin_batch();
         load.keys().accept(seen(&[1, 2]));
@@ -424,6 +477,58 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(before);
         assert!(weak.upgrade().is_none(), "keys kept after the last reader");
+    }
+
+    fn joining(vid: u64) -> SeenKeys {
+        SeenKeys::default().with_endpoints(HashSet::from([Vid::from(vid)]))
+    }
+
+    fn deleting(registry: &LoadRegistry, vid: u64) -> L0Buffer {
+        let mut l0 = L0Buffer::new(0, None);
+        l0.loads_seen = Some(registry.watch());
+        l0.vertex_tombstones.insert(Vid::from(vid));
+        l0
+    }
+
+    #[test]
+    fn a_vertex_deleted_before_or_during_a_batch_check_refuses_the_load() {
+        let registry = Arc::new(LoadRegistry::default());
+        for during in [false, true] {
+            let load = registry.open();
+            load.keys().begin_batch();
+            if during {
+                registry.committed(&deleting(&registry, 1));
+            }
+            load.keys().accept(joining(1));
+            if !during {
+                registry.committed(&deleting(&registry, 1));
+            }
+            assert!(matches!(
+                registry.claim(&load),
+                Err(UniError::SerializationConflict { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_joined_vertex_is_held_against_deletion_until_the_load_is_seen() {
+        let registry = Arc::new(LoadRegistry::default());
+        let (load, other) = (registry.open(), registry.open());
+        load.keys().accept(joining(1));
+        other.keys().accept(joining(1));
+        let before = deleting(&registry, 1);
+        assert!(registry.check_commit(&before).is_ok());
+        registry.claim(&load).expect("the vertex is there");
+        registry
+            .claim(&other)
+            .expect("two loads may join one vertex");
+        assert!(registry.check_commit(&before).is_err());
+        assert!(registry.check_commit(&deleting(&registry, 1)).is_err());
+        assert!(registry.check_commit(&deleting(&registry, 2)).is_ok());
+        other.withdraw();
+        load.shown();
+        assert!(registry.check_commit(&before).is_err());
+        assert!(registry.check_commit(&deleting(&registry, 1)).is_ok());
     }
 
     #[test]

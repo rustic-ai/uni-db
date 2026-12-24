@@ -362,12 +362,19 @@ nothing; retry it.
 
 **Declared edge endpoints.** `insert_edges` refuses an edge whose endpoint
 lacks its type's declared label. An endpoint that existed before the load can
-still lose that label (or be deleted) before the load is published, since the
-load's edges are invisible until then. The load is applied regardless; the
+still lose that label before the load is published, since the load's edges
+are invisible until then. The load is applied regardless; the
 edge type is then recorded unverified, so queries stop assuming its endpoints'
 labels, and `stats.warnings` (or the log, for a load completed in the
 background or at the next open) names it. Fix the endpoints and run
 `CALL uni.admin.verifyEdgeEndpoints()` to restore it.
+
+**Deleted edge endpoints.** A vertex that existed before the load can be
+deleted while the load is open. If an edge of the load joins it, `commit`
+applies nothing and fails with `UniError::SerializationConflict`
+(`UniSerializationConflictError`); load again without the edge. A transaction
+that deletes such a vertex and commits once the load has begun to commit fails
+with the same error; retried, it sees the load's edges.
 
 Bulk loading needs a storage backend that stages rows invisibly until
 `commit()`, as the built-in Lance storage does; any other backend is refused

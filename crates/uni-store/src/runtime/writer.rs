@@ -2065,6 +2065,9 @@ impl Writer {
         // The schema its statements validate against; see
         // `revalidate_declared_properties`.
         buf.validated_schema_version = Some(self.schema_manager.schema().schema_version);
+        // Whether SSI is on or not: a constraint holds either way, and an edge
+        // needs its vertices.
+        buf.loads_seen = Some(self.load_keys.watch());
         // SSI: stamp the OCC read sequence at begin so commit can detect any
         // transaction that committed since. Gated on the runtime `ssi_enabled`
         // toggle — when off, `occ_read_set` stays `None` and every downstream
@@ -2074,7 +2077,6 @@ impl Writer {
             buf.occ_read_seq = self
                 .commit_sequence
                 .load(crate::runtime::sync::Ordering::Relaxed);
-            buf.loads_seen = Some(self.load_keys.watch());
             // The read path records observed ids here for SSI antidependency
             // detection; commit consults it.
             buf.occ_read_set = Some(Arc::new(parking_lot::Mutex::new(
@@ -2364,6 +2366,12 @@ impl Writer {
         // unless built with `--features failpoints`. (See ssi_resilience tests.)
         fail::fail_point!("commit::after-flush-lock");
 
+        // The keys and edges of a bulk load that is being published, or became
+        // visible since this transaction began, are in no buffer. Checked with
+        // SSI off too: a load's edge must not lose its vertex. Like the checks
+        // below, before any WAL write.
+        self.load_keys.check_commit(&tx_l0_arc.read())?;
+
         // SSI: optimistic conflict detection. This MUST run before any WAL
         // write — `flush_wal()` below is the durable commit point and the WAL
         // has no abort marker, so aborting after it would resurrect this
@@ -2426,10 +2434,6 @@ impl Writer {
             // Lance write completes (the Bug #9A window, here at the
             // commit-time layer) — so every check walks [current, pending…].
             {
-                // The keys of a bulk load that is being published, or became
-                // visible since this transaction began, are in no buffer.
-                self.load_keys.check_commit(&tx_l0)?;
-
                 let overlay = self.l0_manager.chain(None);
 
                 // SSI / serializable MERGE: abort if a concurrent transaction has
@@ -2798,6 +2802,8 @@ impl Writer {
             // lacks, so the merge below merges instead of replaces.
             self.seed_crdt_state_from_chain(&tx_l0, &mut main_l0);
             let cascaded = main_l0.merge_take(&mut tx_l0)?;
+            // The merge leaves the keys and the deletions in place.
+            self.load_keys.committed(&tx_l0);
             // Edges cascaded off a deleted vertex that live in MAIN L0 — the
             // transaction never touched them, so the tx-scoped mirror below
             // cannot see them.
@@ -2837,7 +2843,6 @@ impl Writer {
         if let Some(write_set) = occ_write_set
             && !write_set.is_empty()
         {
-            self.load_keys.committed(&write_set);
             // Bump-then-record via the shared OCC seam (see `CommitRegistry::commit`)
             // so production and the loom/shuttle models exercise identical logic.
             self.committed_writes
@@ -3018,7 +3023,8 @@ impl Writer {
     }
 
     /// Enters a bulk load, so that it and the commits beside it cannot both
-    /// store one key; see [`load_keys`](crate::runtime::load_keys).
+    /// store one key, or join a vertex and delete it; see
+    /// [`load_keys`](crate::runtime::load_keys).
     #[must_use]
     pub fn open_load(&self) -> crate::runtime::load_keys::LoadEntry {
         self.load_keys.open()
@@ -3027,12 +3033,14 @@ impl Writer {
     /// Reserves a load's keys just before its commit point. Until
     /// [`LoadEntry::shown`](crate::runtime::load_keys::LoadEntry::shown) or
     /// [`LoadEntry::withdraw`](crate::runtime::load_keys::LoadEntry::withdraw),
-    /// a transaction or a load that holds one of them cannot commit.
+    /// a transaction or a load that holds one of them cannot commit, nor a
+    /// transaction that deletes a vertex the load's edges join.
     ///
     /// # Errors
     ///
     /// `UniError::ConstraintConflict` when another commit took one of the keys
-    /// after the load checked them.
+    /// after the load checked them, `UniError::SerializationConflict` when one
+    /// deleted such a vertex.
     pub async fn claim_load(&self, load: &crate::runtime::load_keys::LoadEntry) -> Result<()> {
         // A transaction checks the claims, merges and records its keys under
         // this lock, so none is between two of the three.

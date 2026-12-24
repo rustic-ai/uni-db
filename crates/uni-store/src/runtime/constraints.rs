@@ -727,21 +727,31 @@ fn violation(message: String) -> anyhow::Error {
 // Batches
 // ---------------------------------------------------------------------------
 
-/// Keys and `ext_id`s of rows accepted but not visible to a probe yet: a bulk
-/// load's, which reach storage only when it is published.
+/// Keys and `ext_id`s of rows accepted but not visible to a probe yet, and the
+/// stored vertices its edges join: a bulk load's, which reach storage only when
+/// it is published.
 #[derive(Debug, Default)]
 pub struct SeenKeys {
     pub(crate) vertices: HashSet<Vec<u8>>,
     pub(crate) edges: HashSet<Vec<u8>>,
     pub(crate) ext_ids: HashSet<String>,
+    pub(crate) endpoints: HashSet<Vid>,
 }
 
 impl SeenKeys {
+    /// Adds the vertices outside the load that the batch's edges join.
+    #[must_use]
+    pub fn with_endpoints(mut self, endpoints: HashSet<Vid>) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
     /// Adds the keys of a batch once its rows are accepted.
     pub fn extend(&mut self, batch: SeenKeys) {
         self.vertices.extend(batch.vertices);
         self.edges.extend(batch.edges);
         self.ext_ids.extend(batch.ext_ids);
+        self.endpoints.extend(batch.endpoints);
     }
 
     pub(crate) fn of(&self, owner: Owner<'_>) -> &HashSet<Vec<u8>> {

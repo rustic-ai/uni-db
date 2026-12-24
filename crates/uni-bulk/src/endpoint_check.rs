@@ -8,8 +8,9 @@
 //! until the load is published, which may be much later: at the end of
 //! `commit`, in the background re-drive of a load `commit` could not finish,
 //! or at the next open. Meanwhile an endpoint that existed before the load can
-//! lose its label or be deleted -- the label-removal guard and `DELETE` see no
-//! edge on it, because the load's edges are not visible yet -- and a marker
+//! lose its label -- the label-removal guard sees no edge on it, because the
+//! load's edges are not visible yet (a delete is refused instead; see
+//! `uni_store::runtime::load_keys`) -- and a marker
 //! written by a release that did not check endpoints at all can be completed
 //! by this one.
 //!

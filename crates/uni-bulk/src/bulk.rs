@@ -918,6 +918,7 @@ impl BulkWriter {
         Self::check_vector_dims(&schema, label, vertices.iter())?;
 
         // Validate constraints before buffering (if enabled)
+        self.begin_batch();
         let unique_keys = if self.config.validate_constraints {
             let rows: Vec<&Properties> = vertices.iter().collect();
             self.validate_batch_constraints(Owner::Label(label), &rows)
@@ -1096,8 +1097,6 @@ impl BulkWriter {
             .entry
             .as_ref()
             .expect("an open load has an entry: a load that ended takes no rows");
-        // Before the probe: a commit it misses is one the entry hears of.
-        entry.keys().begin_batch();
         let probe = writer.horizon_probe(None);
         // The rows have no ids yet, so there is nothing to exclude.
         let exclude = HashSet::new();
@@ -1111,6 +1110,14 @@ impl BulkWriter {
                 .await?;
         }
         Ok(check.into_seen())
+    }
+
+    /// Starts checking a batch. Called before its first probe: a commit a probe
+    /// misses is one the entry hears of.
+    fn begin_batch(&self) {
+        if let Some(entry) = &self.entry {
+            entry.keys().begin_batch();
+        }
     }
 
     /// Adds the keys of a batch the load has taken.
@@ -1366,7 +1373,8 @@ impl BulkWriter {
         // Declared endpoints are enforced here as on every other write path:
         // these rows go straight to storage, so nothing downstream checks
         // them, and the planner narrows on a type whose edges all conform.
-        let external = self
+        self.begin_batch();
+        let (external, joined) = self
             .check_edge_endpoints(edge_type, &meta.src_labels, &meta.dst_labels, &edges)
             .await?;
 
@@ -1396,7 +1404,8 @@ impl BulkWriter {
                 .await?
         } else {
             SeenKeys::default()
-        };
+        }
+        .with_endpoints(joined);
 
         fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
             "bulk::insert::allocate-ids injected failure"
@@ -1548,7 +1557,9 @@ impl BulkWriter {
     ///
     /// Returns the checked endpoints that are not this load's own vertices:
     /// they existed before the load, so their labels can change before the
-    /// load is published, and [`Self::finalize`] checks them again.
+    /// load is published, and [`Self::finalize`] checks them again. With them,
+    /// the same vertices of an undeclared type too: none may be deleted before
+    /// then (`load_keys`).
     ///
     /// # Errors
     /// `UniError::EdgeEndpointViolation` for the first endpoint without a
@@ -1560,7 +1571,7 @@ impl BulkWriter {
         src_allowed: &[String],
         dst_allowed: &[String],
         edges: &[EdgeData],
-    ) -> Result<crate::endpoint_check::TypeEndpoints> {
+    ) -> Result<(crate::endpoint_check::TypeEndpoints, HashSet<Vid>)> {
         let mut external = crate::endpoint_check::TypeEndpoints::default();
         let outside: HashSet<Vid> = edges
             .iter()
@@ -1611,7 +1622,7 @@ impl BulkWriter {
                 }
             }
         }
-        Ok(external)
+        Ok((external, outside))
     }
 
     /// Check and flush edge buffer if full.
@@ -2716,7 +2727,9 @@ impl BulkWriter {
     ///
     /// As listed above, `UniError::BulkLoadBlockedByTrigger`,
     /// `UniError::ConstraintConflict` when a transaction or another load
-    /// committed a key or `ext_id` of this one after its rows were checked, and
+    /// committed a key or `ext_id` of this one after its rows were checked,
+    /// `UniError::SerializationConflict` when a transaction deleted a vertex
+    /// that one of its edges joins, and
     /// `UniError::BulkLoadFailed` when an earlier call ended the load: nothing
     /// of it is stored.
     pub async fn commit(mut self) -> Result<BulkStats> {
