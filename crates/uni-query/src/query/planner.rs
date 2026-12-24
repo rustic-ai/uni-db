@@ -13275,16 +13275,31 @@ fn collect_properties_from_path_pattern(
     for element in &path.elements {
         match element {
             PatternElement::Node(NodePattern {
+                variable,
                 properties: props,
                 where_clause,
                 ..
             })
             | PatternElement::Relationship(RelationshipPattern {
+                variable,
                 properties: props,
                 where_clause,
                 ..
             }) => {
                 if let Some(props) = props {
+                    // `(a {k: 1})` compares `a.k`, a read of the element when
+                    // `a` is bound outside.
+                    if let Some(variable) = variable {
+                        let read = properties.entry(variable.clone()).or_default();
+                        match props {
+                            Expr::Map(entries) => {
+                                read.extend(entries.iter().map(|(key, _)| key.clone()));
+                            }
+                            _ => {
+                                read.insert("*".to_string());
+                            }
+                        }
+                    }
                     collect_properties_from_expr_into(props, properties, kinds);
                 }
                 if let Some(where_clause) = where_clause {

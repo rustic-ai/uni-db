@@ -21,6 +21,7 @@ pub mod cypher_union;
 pub mod datetime_epoch_map_test;
 pub mod ddl_numeric_width_test;
 pub mod dynamic_access_test;
+pub mod element_maps_in_subqueries;
 pub mod entity_after_unwind_test;
 mod entity_comparison_test;
 pub mod entity_function_binding_shapes_test;

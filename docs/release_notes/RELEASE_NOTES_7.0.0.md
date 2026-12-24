@@ -411,6 +411,7 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
 
 - **A subquery that fails inside a write clause is an error.** `CREATE (:A {v: EXISTS { ... }})` stored `false` when the subquery could not be planned or run; it fails with the subquery's error now.
 - A pattern comprehension has each row's own answer when what ties it to the row is a relationship, a value in one of its property maps or an inline `WHERE`. `MATCH ()-[x]->() RETURN [()-[x]->(t) | t.n]` gave the first row's list to every row.
+- A property map on an outer element works in every subquery. `MATCH (a) RETURN COLLECT { MATCH (a {k: 1})-->(b) RETURN b }` failed with "No field named a.k" unless the statement read `a.k` elsewhere.
 - A variable whose name holds a dot, such as `` `d.e` ``, is that variable everywhere. `DELETE` of such a relationship deleted nothing, `SET` returned the old value, `MERGE` from such a node created a duplicate, and a relationship matched twice was any relationship inside a subquery.
 - `n['_vid']`, `n['_labels']` and the other system fields, selected by key, are the same in a write clause as in a read; they were `null`.
 - `map[null]`, `node[null]` and `relationship[null]` are `null` in a write clause, as they are in a read. `CREATE` and `SET` refused them with a type error.
