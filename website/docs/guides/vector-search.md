@@ -404,7 +404,7 @@ LIMIT 10
 
 `similar_to()` is a unified similarity scoring function that works as an expression — in `WHERE`, `RETURN`, `WITH`, `ORDER BY`, and Locy rule bodies. Unlike `CALL` procedures, it scores one already-bound node against a query (point computation, not top-K scan).
 
-Scoring is **metric-aware**: `similar_to()` automatically uses the distance metric configured on the vector index (Cosine, L2, or Dot Product). You don't need to specify the metric — it's resolved from the schema at compile time. If no index is found, it defaults to cosine similarity.
+Scoring is **metric-aware**: `similar_to()` automatically uses the distance metric configured on the vector index (Cosine, L2, or Dot Product). You don't need to specify the metric — it's that of the vector index on the property, for the label the row's node has. If the property has no index, it's cosine similarity.
 
 ```
 similar_to(sources, queries [, options]) → FLOAT  // range depends on the metric: see Score Conversion
@@ -449,7 +449,19 @@ RETURN d.title, similar_to(d.content, 'graph database optimization') AS relevanc
 ORDER BY relevance DESC
 ```
 
-BM25 scores are normalized to `[0, 1]` using a saturation function: `score / (score + fts_k)` where `fts_k` defaults to `1.0`.
+BM25 scores are normalized to `[0, 1]` using a saturation function: `score / (score + fts_k)` where `fts_k` defaults to `1.0`. A document that shares no term with the query scores `0.0`.
+
+The source must be a property of a node, covered by a full-text index of one of the node's labels. Text with no such index is an error, not a score.
+
+### A Query per Row
+
+The query may differ from row to row. Each row is scored with its own query, and each distinct text is embedded or searched for once per batch of rows:
+
+```cypher
+MATCH (d:Document), (q:Question)
+RETURN q.text, d.title, similar_to(d.content, q.text) AS relevance
+ORDER BY relevance DESC
+```
 
 ### Multi-Source Hybrid
 

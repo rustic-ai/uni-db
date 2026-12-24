@@ -7,6 +7,8 @@ pub mod inverted_index_test;
 pub mod json_fts_derived;
 pub mod knn_limit_semantics;
 pub mod option_refusal;
+// Query arguments that differ between rows are read per row.
+pub mod per_row_arguments;
 pub mod similar_to_integration;
 pub mod similarity_fast_path;
 pub mod vector_doc_examples;

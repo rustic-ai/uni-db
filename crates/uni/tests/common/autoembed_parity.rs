@@ -1058,3 +1058,78 @@ async fn promote_matches_auto_embedded_vertices_on_primary() -> anyhow::Result<(
     }
     Ok(())
 }
+
+/// Each row's text is embedded for that row, and an embedding index of one
+/// label does not embed for another.
+#[tokio::test]
+async fn similar_to_embeds_each_rows_text() -> anyhow::Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let db = Uni::temporary()
+        .xervo_runtime(dense_runtime(Arc::clone(&calls)).await)
+        .build()
+        .await?;
+    db.schema()
+        .label("Doc")
+        .property("content", DataType::String)
+        .property_nullable("emb", DataType::Vector { dimensions: DIM })
+        .index(
+            "emb",
+            IndexType::Vector(VectorIndexCfg {
+                algorithm: VectorAlgo::Flat,
+                metric: VectorMetric::L2,
+                embedding: Some(emb_cfg("d/mock", &["content"], None)),
+            }),
+        )
+        .label("Plain")
+        .property_nullable("emb", DataType::Vector { dimensions: DIM })
+        .apply()
+        .await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Doc {content: 'one two'})").await?;
+    tx.execute("CREATE (:Plain {emb: [1.0, 1.0, 1.0, 1.0]})")
+        .await?;
+    tx.commit().await?;
+    db.flush().await?;
+
+    let score = async |cypher: &str| -> anyhow::Result<Vec<f64>> {
+        let rows = db.session().query(cypher).await?;
+        Ok(rows
+            .rows()
+            .iter()
+            .map(|r| r.values()[0].as_f64().unwrap_or(f64::NAN))
+            .collect())
+    };
+    let mut want = Vec::new();
+    for q in ["a", "a b", "a b c d"] {
+        want.extend(
+            score(&format!(
+                "MATCH (d:Doc) RETURN similar_to(d.emb, '{q}') AS s"
+            ))
+            .await?,
+        );
+    }
+    assert!(want[1] > want[0] && want[0] > want[2], "control: {want:?}");
+    calls.store(0, Ordering::SeqCst);
+    let got = score(
+        "MATCH (d:Doc) UNWIND ['a', 'a b', 'a b c d', 'a b'] AS q \
+         RETURN similar_to(d.emb, q) AS s",
+    )
+    .await?;
+    want.push(want[1]);
+    let sorted = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    assert_eq!(sorted(got), sorted(want));
+    assert!(
+        calls.load(Ordering::SeqCst) <= 3,
+        "a repeated text is embedded once"
+    );
+
+    let plain = score("MATCH (p:Plain) RETURN similar_to(p.emb, 'a') AS s").await;
+    assert!(
+        plain.is_err(),
+        "Plain.emb declares no embedding model, yet scored {plain:?}"
+    );
+    Ok(())
+}

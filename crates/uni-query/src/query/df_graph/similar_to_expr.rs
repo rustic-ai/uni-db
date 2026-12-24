@@ -23,15 +23,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
 use uni_common::core::id::Vid;
-use uni_common::core::schema::DistanceMetric;
+use uni_common::core::schema::{DistanceMetric, IndexDefinition, Schema as UniSchema};
 
 /// Physical expression that evaluates `similar_to(sources, queries [, options])`.
 ///
 /// Handles all scoring modes within DataFusion's columnar execution:
-/// - Vector + Vector → cosine similarity per-row
-/// - Vector + String → auto-embed query once per-batch, then cosine per-row
-/// - String + String → FTS search once per-batch, lookup VID per-row
-/// - Multi-source → score each pair, fuse with RRF or weighted sum
+/// - Vector + Vector → similarity by the index's metric
+/// - Vector + String → the text embedded, then as above
+/// - String + String → full-text search, then the row's own score
+/// - Multi-source → score each pair, fuse by mean or weighted sum
+///
+/// Everything is decided per row: its operands choose the mode, its node's
+/// labels the index, and its query the text searched for. A text that repeats
+/// within a batch is embedded, or searched for, once.
 pub(crate) struct SimilarToExecExpr {
     /// Compiled child expressions for each source (1 for single, N for multi-source).
     source_children: Vec<Arc<dyn PhysicalExpr>>,
@@ -41,12 +45,23 @@ pub(crate) struct SimilarToExecExpr {
     options_child: Option<Arc<dyn PhysicalExpr>>,
     /// Graph execution context (storage + xervo runtime).
     graph_ctx: Arc<GraphExecutionContext>,
-    /// Variable name from source property access (e.g., "d" from `d.content`).
-    source_variable: Option<String>,
-    /// Property names per source (e.g., ["embedding", "content"] for multi-source).
-    source_property_names: Vec<Option<String>>,
-    /// Per-source distance metrics resolved at compile time. `None` for FTS sources.
-    source_metrics: Vec<Option<DistanceMetric>>,
+    /// What each source reads, one per entry of `source_children`.
+    sources: Vec<SourceProperty>,
+}
+
+/// The property a source of `similar_to` reads, when it reads one.
+///
+/// Both names are `None` for any other expression, a property of a property
+/// included: no index covers those.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceProperty {
+    /// The variable, `d` in `d.content`.
+    pub(crate) variable: Option<String>,
+    /// The property, `content` in `d.content`.
+    pub(crate) property: Option<String>,
+    /// A label the pattern gives the variable. Some rows may carry another
+    /// one instead (`d:A|B`), so it is a preference among the row's labels.
+    pub(crate) label: Option<String>,
 }
 
 impl SimilarToExecExpr {
@@ -55,18 +70,15 @@ impl SimilarToExecExpr {
         query_children: Vec<Arc<dyn PhysicalExpr>>,
         options_child: Option<Arc<dyn PhysicalExpr>>,
         graph_ctx: Arc<GraphExecutionContext>,
-        source_variable: Option<String>,
-        source_property_names: Vec<Option<String>>,
-        source_metrics: Vec<Option<DistanceMetric>>,
+        sources: Vec<SourceProperty>,
     ) -> Self {
+        debug_assert_eq!(source_children.len(), sources.len(), "one per source");
         Self {
             source_children,
             query_children,
             options_child,
             graph_ctx,
-            source_variable,
-            source_property_names,
-            source_metrics,
+            sources,
         }
     }
 }
@@ -74,8 +86,7 @@ impl SimilarToExecExpr {
 impl std::fmt::Debug for SimilarToExecExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimilarToExecExpr")
-            .field("num_sources", &self.source_children.len())
-            .field("source_variable", &self.source_variable)
+            .field("sources", &self.sources)
             .finish_non_exhaustive()
     }
 }
@@ -248,25 +259,46 @@ fn arrow_to_value_at(col: &dyn Array, row: usize) -> DFResult<Value> {
     })
 }
 
-/// Pre-computed async resources for batch-level FTS/auto-embed operations.
-struct PrecomputedResources {
-    embed_vectors: Vec<Option<Vec<f32>>>,
-    fts_results: Vec<Option<HashMap<Vid, f32>>>,
+/// One source's score for one row, before fusion.
+#[derive(Clone, Copy, Debug)]
+enum RowScore {
+    /// The source or the query is NULL, and so is the row's result.
+    Null,
+    /// Scored.
+    Done(f32),
+}
+
+/// A text to embed, and the rows waiting for its vector.
+struct EmbedRequest {
+    /// The model alias, and the prefix its queries take.
+    model: (String, Option<String>),
+    text: String,
+    /// `(row, source, metric)`.
+    rows: Vec<(usize, usize, DistanceMetric)>,
+}
+
+/// A full-text search, and the rows whose score it holds.
+struct SearchRequest {
+    label: String,
+    property: String,
+    text: String,
+    /// `(row, source, vertex)`.
+    rows: Vec<(usize, usize, Vid)>,
 }
 
 /// Scoring mode for a single (source, query) pair.
 enum ScoringMode {
     /// Both are vectors → metric-aware similarity per-row.
-    Vector(DistanceMetric),
-    /// Source is a vector, query is a string → auto-embed once, then metric-aware per-row.
-    AutoEmbed(DistanceMetric),
-    /// Both are strings → FTS search once, VID lookup per-row.
-    Fts,
+    Vector,
+    /// Source is a vector, query is a string → embed it, then metric-aware per-row.
+    AutoEmbed(String),
+    /// Both are strings → full-text search, then the row's vertex looked up.
+    Fts(String),
     /// Both are sparse vectors → dot product per-row.
     Sparse,
     /// Both are multi-vectors (lists of vectors) → MaxSim per-row: each query
     /// token's best match in the document, summed.
-    MultiVector(DistanceMetric),
+    MultiVector,
     /// Source or query is NULL → the row's result is NULL (no scoring/fusion).
     Null,
 }
@@ -331,15 +363,18 @@ impl PhysicalExpr for SimilarToExecExpr {
             .map(|c| c.evaluate(batch))
             .collect::<datafusion::error::Result<Vec<_>>>()?;
 
+        let labels = RowLabels::new(batch, &self.sources);
+        let schema = self.graph_ctx.storage().schema_manager().schema();
+
         // Two stored vectors and no options: score from the Arrow buffers.
         if num_sources == 1
             && self.options_child.is_none()
-            && let Some(scores) = score_fixed_size_lists(
-                &source_cvs[0],
-                &query_cvs[0],
-                self.source_metrics.first().and_then(|m| m.as_ref()),
-                num_rows,
-            )
+            && let Some(scores) = {
+                let metrics = MetricRule::new(&schema, &self.sources[0]);
+                score_fixed_size_lists(&source_cvs[0], &query_cvs[0], num_rows, |row| {
+                    metrics.of_row(|| labels.of(0, row))
+                })
+            }
         {
             return scores.map(ColumnarValue::Array);
         }
@@ -376,251 +411,159 @@ impl PhysicalExpr for SimilarToExecExpr {
         validate_options(&opts, num_sources)
             .map_err(|e| crate::typed_error::df_error_with(format!("similar_to: {}", e), e))?;
 
-        // 3. Determine scoring mode per source.
-        if num_rows == 0 {
-            let mut builder = Float64Builder::with_capacity(0);
-            return Ok(ColumnarValue::Array(Arc::new(builder.finish())));
+        // 3. Score every pair that needs nothing but its operands, and collect
+        // what the others need: texts to embed and full-text searches.
+        let err = |context: &'static str| {
+            move |e: String| crate::typed_error::df_error_with(format!("{context}: {e}"), e)
+        };
+        let mut scores = vec![vec![RowScore::Null; num_sources]; num_rows];
+        let mut embeds: Vec<EmbedRequest> = Vec::new();
+        let mut searches: Vec<SearchRequest> = Vec::new();
+        let mut embed_index: HashMap<((String, Option<String>), String), usize> = HashMap::new();
+        let mut search_index: HashMap<(usize, String, String), usize> = HashMap::new();
+        // Whether some pair of the source was compared at all, and by text.
+        let mut compared = vec![false; num_sources];
+        let mut full_text = false;
+
+        for (i, source) in self.sources.iter().enumerate() {
+            let metrics = MetricRule::new(&schema, source);
+            let vids = source
+                .variable
+                .as_ref()
+                .and_then(|var| batch.column_by_name(&format!("{var}._vid")))
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>());
+            for row in 0..num_rows {
+                let source_value = columnar_value_to_value(&source_cvs[i], batch, row)?;
+                let query = columnar_value_to_value(&query_cvs[i], batch, row)?;
+                let mode =
+                    determine_scoring_mode(&source_value, &query).map_err(err("similar_to"))?;
+                compared[i] |= !matches!(mode, ScoringMode::Null);
+                let metric = || metrics.of_row(|| labels.of(i, row));
+                let score = match mode {
+                    ScoringMode::Null => continue,
+                    ScoringMode::Vector => {
+                        score_vectors_from_values(&source_value, &query, &metric()?)
+                            .map_err(err("similar_to vector"))?
+                    }
+                    ScoringMode::Sparse => score_sparse_from_values(&source_value, &query)
+                        .map_err(err("similar_to sparse"))?,
+                    ScoringMode::MultiVector => {
+                        score_multivector_from_values(&source_value, &query, &metric()?)
+                            .map_err(err("similar_to multi-vector"))?
+                    }
+                    ScoringMode::AutoEmbed(text) => {
+                        let model = embedding_model(&schema, source, labels.of(i, row)?)?;
+                        let key = (model, text);
+                        let at = *embed_index.entry(key).or_insert_with_key(|(model, text)| {
+                            embeds.push(EmbedRequest {
+                                model: model.clone(),
+                                text: text.clone(),
+                                rows: Vec::new(),
+                            });
+                            embeds.len() - 1
+                        });
+                        embeds[at].rows.push((row, i, metric()?));
+                        continue;
+                    }
+                    ScoringMode::Fts(text) => {
+                        full_text = true;
+                        let (label, property) =
+                            full_text_index(&schema, source, labels.of(i, row)?)?;
+                        let vid = vids.filter(|v| !v.is_null(row)).ok_or_else(|| {
+                            datafusion::error::DataFusionError::Execution(format!(
+                                "similar_to: the vertex '{property}' is read from is not \
+                                 known here, so its full-text score cannot be looked up; \
+                                 call similar_to where the node itself is in scope"
+                            ))
+                        })?;
+                        // One source reads one property.
+                        let key = (i, label.clone(), text.clone());
+                        let at = *search_index.entry(key).or_insert_with(|| {
+                            searches.push(SearchRequest {
+                                label,
+                                property,
+                                text,
+                                rows: Vec::new(),
+                            });
+                            searches.len() - 1
+                        });
+                        searches[at].rows.push((row, i, Vid::from(vid.value(row))));
+                        continue;
+                    }
+                };
+                scores[row][i] = RowScore::Done(score);
+            }
         }
 
-        // Pick, per source column, the first row whose source AND query are both
-        // non-NULL — that representative row decides the mode and supplies any
-        // FTS/auto-embed query string. NULL rows never decide the mode (they are
-        // scored as NULL per-row below), so a leading NULL no longer aborts the
-        // batch nor forces a real-valued column to NULL.
-        let representative_rows: Vec<Option<usize>> = (0..num_sources)
-            .map(|i| {
-                for r in 0..num_rows {
-                    let s = columnar_value_to_value(&source_cvs[i], batch, r)?;
-                    let q = columnar_value_to_value(&query_cvs[i], batch, r)?;
-                    if !matches!(s, Value::Null) && !matches!(q, Value::Null) {
-                        return Ok(Some(r));
-                    }
-                }
-                Ok(None)
-            })
-            .collect::<DFResult<_>>()?;
-
-        let repr_source_vals: Vec<Value> = (0..num_sources)
-            .map(|i| match representative_rows[i] {
-                Some(r) => columnar_value_to_value(&source_cvs[i], batch, r),
-                None => Ok(Value::Null),
-            })
-            .collect::<DFResult<_>>()?;
-        let repr_query_vals: Vec<Value> = (0..num_sources)
-            .map(|i| match representative_rows[i] {
-                Some(r) => columnar_value_to_value(&query_cvs[i], batch, r),
-                None => Ok(Value::Null),
-            })
-            .collect::<DFResult<_>>()?;
-
-        let scoring_modes: Vec<ScoringMode> = repr_source_vals
-            .iter()
-            .zip(repr_query_vals.iter())
-            .enumerate()
-            .map(|(i, (s, q))| {
-                determine_scoring_mode(s, q, self.source_metrics.get(i).and_then(|m| m.as_ref()))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| crate::typed_error::df_error_with(format!("similar_to: {}", e), e))?;
-
-        // `fts_k` tunes BM25 only. Refuse it when every source's mode is known
-        // and none is full-text (an all-NULL source leaves its mode unknown).
-        if !scoring_modes.iter().any(|m| matches!(m, ScoringMode::Null)) {
-            let has_fts = scoring_modes.iter().any(|m| matches!(m, ScoringMode::Fts));
-            check_fts_k_applies(&opts, has_fts).map_err(|e| {
+        // `fts_k` tunes BM25 only. Refuse it when every source was compared
+        // and none by text (an all-NULL source leaves that unknown).
+        if compared.iter().all(|c| *c) {
+            check_fts_k_applies(&opts, full_text).map_err(|e| {
                 crate::typed_error::df_error_with(format!("similar_to options: {e}"), e)
             })?;
         }
 
-        // 4. Resolve VID column for FTS scoring
-        let vid_col_idx = self.source_variable.as_ref().and_then(|var| {
-            let vid_col_name = format!("{}._vid", var);
-            batch.schema().index_of(&vid_col_name).ok()
-        });
-
-        // 5. Resolve label for FTS scoring
-        let mut label = None;
-        if let Some(var) = &self.source_variable
-            && let Some((idx, _)) = batch.schema().fields().find(&format!("{var}._labels"))
-        {
-            label = match arrow_to_value_at(batch.column(idx).as_ref(), 0)? {
-                Value::String(s) => Some(s),
-                Value::List(list) => list.first().and_then(|v| v.as_str()).map(String::from),
-                _ => None,
-            };
+        // 4. Embed and search on a dedicated thread, following the
+        // `ExistsExecExpr` pattern.
+        if !embeds.is_empty() || !searches.is_empty() {
+            let vectors = StatementScope::of(&self.graph_ctx)
+                .on_thread(|| {
+                    // The process-wide runtime, not one built per call: state this
+                    // work first creates (Lance index readers and their I/O loop)
+                    // is cached beyond the call and bound to its runtime (#290).
+                    let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
+                        crate::typed_error::df_error_with(
+                            format!("Failed to get runtime for similar_to: {e}"),
+                            e,
+                        )
+                    })?;
+                    rt.block_on(async {
+                        // One search's hits are read and dropped before the
+                        // next runs: each may list the whole label.
+                        for search in &searches {
+                            let hits = fts_search_batch(&self.graph_ctx, search, opts.fts_k());
+                            let hits = hits.await?;
+                            for &(row, i, vid) in &search.rows {
+                                // A document that shares no term with the query.
+                                let score = hits.get(&vid).copied().unwrap_or(0.0);
+                                scores[row][i] = RowScore::Done(score);
+                            }
+                        }
+                        embed_texts(&self.graph_ctx, &embeds).await
+                    })
+                })
+                .unwrap_or_else(|_| {
+                    Err(datafusion::error::DataFusionError::Execution(
+                        "similar_to precomputation thread panicked".to_string(),
+                    ))
+                })?;
+            for (request, vector) in embeds.iter().zip(&vectors) {
+                for (row, i, metric) in &request.rows {
+                    let source = columnar_value_to_value(&source_cvs[*i], batch, *row)?;
+                    let score = score_vectors_precomputed(&source, vector, metric)
+                        .map_err(err("similar_to auto-embed"))?;
+                    scores[*row][*i] = RowScore::Done(score);
+                }
+            }
         }
 
-        // 6. Pre-compute async resources (FTS results, auto-embed vectors)
-        //    using a dedicated thread with its own tokio runtime,
-        //    following the ExistsExecExpr pattern.
-        let graph_ctx = self.graph_ctx.clone();
-        let source_property_names = self.source_property_names.clone();
-
-        // Collect query strings for FTS/auto-embed (from the representative row
-        // chosen above — typically constant across rows).
-        let query_strings: Vec<Option<String>> = repr_query_vals
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-
-        let pre_label = label.clone();
-        let opts_fts_k = opts.fts_k();
-
-        let precomputed = StatementScope::of(&graph_ctx)
-            .on_thread(|| {
-                // The process-wide runtime, not one built per call: state this
-                // work first creates (Lance index readers and their I/O loop)
-                // is cached beyond the call and bound to its runtime (#290).
-                let rt = uni_store::runtime::io_runtime::io_runtime().map_err(|e| {
-                    crate::typed_error::df_error_with(
-                        format!("Failed to get runtime for similar_to: {e}"),
-                        e,
-                    )
-                })?;
-
-                let mut embed_vectors = vec![None; num_sources];
-                let mut fts_results = vec![None; num_sources];
-
-                for (i, mode) in scoring_modes.iter().enumerate() {
-                    match mode {
-                        ScoringMode::AutoEmbed(_) => {
-                            let query_text = query_strings[i].as_deref().unwrap_or("");
-                            let vec = rt.block_on(auto_embed_query(
-                                &graph_ctx,
-                                pre_label.as_deref(),
-                                source_property_names.get(i).and_then(|p| p.as_deref()),
-                                query_text,
-                            ))?;
-                            embed_vectors[i] = Some(vec);
-                        }
-                        ScoringMode::Fts => {
-                            let query_text = query_strings[i].as_deref().unwrap_or("");
-                            let (lbl, prop) = resolve_fts_label_property(
-                                &graph_ctx,
-                                pre_label.as_deref(),
-                                source_property_names.get(i).and_then(|p| p.as_deref()),
-                            )?;
-                            let results = rt.block_on(fts_search_batch(
-                                &graph_ctx, &lbl, &prop, query_text, opts_fts_k,
-                            ))?;
-                            fts_results[i] = Some(results);
-                        }
-                        // No pre-computation needed for direct vector scoring
-                        // or NULL-propagating sources.
-                        ScoringMode::Vector(_)
-                        | ScoringMode::Sparse
-                        | ScoringMode::MultiVector(_)
-                        | ScoringMode::Null => {}
-                    }
-                }
-
-                Ok::<_, datafusion::error::DataFusionError>(PrecomputedResources {
-                    embed_vectors,
-                    fts_results,
-                })
-            })
-            .unwrap_or_else(|_| {
-                Err(datafusion::error::DataFusionError::Execution(
-                    "similar_to precomputation thread panicked".to_string(),
-                ))
-            })?;
-
-        // 7. Score each row
+        // 5. Fuse. NULL propagates: a NULL source or query makes the whole
+        // row's similarity NULL.
         let mut builder = Float64Builder::with_capacity(num_rows);
-
-        for row_idx in 0..num_rows {
-            let mut scores = Vec::with_capacity(num_sources);
-            // NULL propagates: if any source/query for this row is NULL, the
-            // whole row's similarity is NULL — no scoring or fusion.
-            let mut row_is_null = false;
-
-            for (src_idx, mode) in scoring_modes.iter().enumerate() {
-                // NULL propagates per-row: the column-level mode is decided from a
-                // representative non-NULL row, but any individual row whose source
-                // or query is NULL scores as NULL regardless of that mode.
-                let row_source = columnar_value_to_value(&source_cvs[src_idx], batch, row_idx)?;
-                let row_query = columnar_value_to_value(&query_cvs[src_idx], batch, row_idx)?;
-                if matches!(mode, ScoringMode::Null)
-                    || matches!(row_source, Value::Null)
-                    || matches!(row_query, Value::Null)
-                {
-                    row_is_null = true;
-                    break;
-                }
-
-                let score = match mode {
-                    // Unreachable: a NULL column mode is handled by the per-row
-                    // NULL check above, which breaks before this match.
-                    ScoringMode::Null => {
-                        row_is_null = true;
-                        break;
-                    }
-                    ScoringMode::Vector(metric) => {
-                        let sv = row_source;
-                        let qv = row_query;
-                        score_vectors_from_values(&sv, &qv, metric).map_err(|e| {
-                            crate::typed_error::df_error_with(
-                                format!("similar_to vector: {}", e),
-                                e,
-                            )
-                        })?
-                    }
-                    ScoringMode::Sparse => score_sparse_from_values(&row_source, &row_query)
-                        .map_err(|e| {
-                            crate::typed_error::df_error_with(format!("similar_to sparse: {e}"), e)
-                        })?,
-                    ScoringMode::MultiVector(metric) => {
-                        score_multivector_from_values(&row_source, &row_query, metric).map_err(
-                            |e| {
-                                crate::typed_error::df_error_with(
-                                    format!("similar_to multi-vector: {e}"),
-                                    e,
-                                )
-                            },
-                        )?
-                    }
-                    ScoringMode::AutoEmbed(metric) => {
-                        let sv = row_source;
-                        let embed_vec = precomputed.embed_vectors[src_idx]
-                            .as_ref()
-                            .expect("auto-embed should have been precomputed");
-                        score_vectors_precomputed(&sv, embed_vec, metric).map_err(|e| {
-                            crate::typed_error::df_error_with(
-                                format!("similar_to auto-embed: {}", e),
-                                e,
-                            )
-                        })?
-                    }
-                    ScoringMode::Fts => {
-                        let fts_map = precomputed.fts_results[src_idx]
-                            .as_ref()
-                            .expect("FTS should have been precomputed");
-                        // Look up this row's VID in the FTS results
-                        let vid = vid_col_idx.and_then(|idx| {
-                            let col = batch.column(idx);
-                            col.as_any()
-                                .downcast_ref::<UInt64Array>()
-                                .map(|u| Vid::from(u.value(row_idx)))
-                        });
-                        match vid {
-                            Some(v) => fts_map.get(&v).copied().unwrap_or(0.0),
-                            None => 0.0,
-                        }
-                    }
-                };
-                scores.push(score);
-            }
-
-            if row_is_null {
+        for row in scores {
+            let known: Option<Vec<f32>> = row
+                .into_iter()
+                .map(|score| match score {
+                    RowScore::Done(score) => Some(score),
+                    RowScore::Null => None,
+                })
+                .collect();
+            let Some(known) = known else {
                 builder.append_null();
                 continue;
-            }
-
-            let fused = fuse_scores(&scores, &opts).map_err(|e| {
-                crate::typed_error::df_error_with(format!("similar_to fusion: {}", e), e)
+            };
+            let fused = fuse_scores(&known, &opts).map_err(|e| {
+                crate::typed_error::df_error_with(format!("similar_to fusion: {e}"), e)
             })?;
             builder.append_value(fused as f64);
         }
@@ -663,9 +606,7 @@ impl PhysicalExpr for SimilarToExecExpr {
             query_children,
             options_child,
             self.graph_ctx.clone(),
-            self.source_variable.clone(),
-            self.source_property_names.clone(),
-            self.source_metrics.clone(),
+            self.sources.clone(),
         )))
     }
 
@@ -678,30 +619,27 @@ impl PhysicalExpr for SimilarToExecExpr {
 // Scoring helpers
 // ---------------------------------------------------------------------------
 
-fn determine_scoring_mode(
-    source: &Value,
-    query: &Value,
-    metric: Option<&DistanceMetric>,
-) -> Result<ScoringMode, String> {
+/// How one row's source and query compare.
+fn determine_scoring_mode(source: &Value, query: &Value) -> Result<ScoringMode, String> {
     // NULL propagates: a NULL source or query yields a NULL score, never an
-    // error. Checked first so a NULL in the (mode-determining) first row does
-    // not fall through to the `_ => Err(...)` arm and abort the whole batch.
+    // error.
     if matches!(source, Value::Null) || matches!(query, Value::Null) {
         return Ok(ScoringMode::Null);
     }
-    let m = metric.cloned().unwrap_or(DistanceMetric::Cosine);
     if is_sparse_operand(source) && is_sparse_operand(query) {
         return Ok(ScoringMode::Sparse);
     }
     if as_multivector(source).is_some() && as_multivector(query).is_some() {
-        return Ok(ScoringMode::MultiVector(m));
+        return Ok(ScoringMode::MultiVector);
     }
     match (source, query) {
         (Value::Vector(_) | Value::List(_), Value::Vector(_) | Value::List(_)) => {
-            Ok(ScoringMode::Vector(m))
+            Ok(ScoringMode::Vector)
         }
-        (Value::Vector(_) | Value::List(_), Value::String(_)) => Ok(ScoringMode::AutoEmbed(m)),
-        (Value::String(_), Value::String(_)) => Ok(ScoringMode::Fts),
+        (Value::Vector(_) | Value::List(_), Value::String(text)) => {
+            Ok(ScoringMode::AutoEmbed(text.clone()))
+        }
+        (Value::String(_), Value::String(text)) => Ok(ScoringMode::Fts(text.clone())),
         (Value::String(_), Value::Vector(_) | Value::List(_)) => {
             Err("FTS source cannot be scored against a vector query".to_string())
         }
@@ -755,27 +693,27 @@ fn score_multivector_from_values(
 fn score_fixed_size_lists(
     source: &ColumnarValue,
     query: &ColumnarValue,
-    metric: Option<&DistanceMetric>,
     num_rows: usize,
-) -> Option<datafusion::error::Result<arrow_array::ArrayRef>> {
+    metric: impl Fn(usize) -> DFResult<DistanceMetric>,
+) -> Option<DFResult<arrow_array::ArrayRef>> {
     let (source, query) = (F32Rows::try_new(source)?, F32Rows::try_new(query)?);
     if source.width() != query.width() {
         return None;
     }
-    // The default `determine_scoring_mode` applies.
-    let metric = metric.cloned().unwrap_or(DistanceMetric::Cosine);
     let mut builder = Float64Builder::with_capacity(num_rows);
     for row in 0..num_rows {
         match (source.row(row), query.row(row)) {
-            (Some(a), Some(b)) => match score_vectors(a, b, &metric) {
-                Ok(score) => builder.append_value(score as f64),
-                Err(e) => {
-                    return Some(Err(crate::typed_error::df_error_with(
-                        format!("similar_to vector: {e}"),
-                        e,
-                    )));
+            (Some(a), Some(b)) => {
+                let score = metric(row).and_then(|metric| {
+                    score_vectors(a, b, &metric).map_err(|e| {
+                        crate::typed_error::df_error_with(format!("similar_to vector: {e}"), e)
+                    })
+                });
+                match score {
+                    Ok(score) => builder.append_value(score as f64),
+                    Err(e) => return Some(Err(e)),
                 }
-            },
+            }
             _ => builder.append_null(),
         }
     }
@@ -802,51 +740,217 @@ fn score_vectors_precomputed(
 }
 
 // ---------------------------------------------------------------------------
-// Async helpers (run inside std::thread::scope tokio runtime)
+// Which index a row is scored by
 // ---------------------------------------------------------------------------
 
-async fn auto_embed_query(
-    graph_ctx: &GraphExecutionContext,
-    label: Option<&str>,
-    property: Option<&str>,
-    query_text: &str,
-) -> datafusion::error::Result<Vec<f32>> {
-    let storage = graph_ctx.storage();
-    let schema = storage.schema_manager().schema();
+/// The labels of the node each source of a batch reads its property from.
+struct RowLabels<'a> {
+    /// Per source: the `{variable}._labels` column, when the batch has one.
+    columns: Vec<Option<&'a dyn Array>>,
+    sources: &'a [SourceProperty],
+}
 
-    // Try to find embedding config for the specific label.property
-    let embedding_info = if let (Some(lbl), Some(prop)) = (label, property) {
-        schema.vector_index_for_property(lbl, prop).and_then(|cfg| {
-            cfg.embedding_config
+impl<'a> RowLabels<'a> {
+    fn new(batch: &'a arrow_array::RecordBatch, sources: &'a [SourceProperty]) -> Self {
+        let columns = sources
+            .iter()
+            .map(|source| {
+                let var = source.variable.as_ref()?;
+                batch
+                    .column_by_name(&format!("{var}._labels"))
+                    .map(|column| column.as_ref())
+            })
+            .collect();
+        Self { columns, sources }
+    }
+
+    /// The labels of `source`'s node in `row`, the pattern's label first when
+    /// the node has it. Without a column to read, the pattern's label is all
+    /// that is known; `None` when there is none either.
+    fn of(&self, source: usize, row: usize) -> DFResult<Option<Vec<String>>> {
+        let planned = self.sources[source].label.as_ref();
+        let Some(column) = self.columns[source].filter(|c| !c.is_null(row)) else {
+            return Ok(planned.map(|label| vec![label.clone()]));
+        };
+        let mut labels = match arrow_to_value_at(column, row)? {
+            Value::String(label) => vec![label],
+            Value::List(items) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(at) = labels.iter().position(|label| Some(label) == planned) {
+            labels[..=at].rotate_right(1);
+        }
+        Ok(Some(labels))
+    }
+}
+
+/// The metric a source's vectors are compared by.
+///
+/// It is the metric of the vector index on the property, of the label the
+/// row's node has, and cosine where there is no such index.
+struct MetricRule {
+    /// `(label, metric)` of every vector index on the property.
+    declared: Vec<(String, DistanceMetric)>,
+}
+
+impl MetricRule {
+    fn new(schema: &UniSchema, source: &SourceProperty) -> Self {
+        let declared = schema
+            .indexes
+            .iter()
+            .filter_map(|index| match index {
+                IndexDefinition::Vector(config)
+                    if Some(&config.property) == source.property.as_ref() =>
+                {
+                    Some((config.label.clone(), config.metric.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        Self { declared }
+    }
+
+    /// The metric for a node with the labels `labels` reads.
+    ///
+    /// # Errors
+    ///
+    /// The labels fail to decode, or are not known and the property's indexes
+    /// disagree.
+    fn of_row(
+        &self,
+        labels: impl Fn() -> DFResult<Option<Vec<String>>>,
+    ) -> DFResult<DistanceMetric> {
+        // Cosine everywhere, indexed or not: no need to read the labels.
+        if self
+            .declared
+            .iter()
+            .all(|(_, m)| *m == DistanceMetric::Cosine)
+        {
+            return Ok(DistanceMetric::Cosine);
+        }
+        if let Some(labels) = labels()? {
+            let declared = labels.iter().find_map(|label| {
+                self.declared
+                    .iter()
+                    .find(|(declared, _)| declared == label)
+                    .map(|(_, metric)| metric.clone())
+            });
+            return Ok(declared.unwrap_or(DistanceMetric::Cosine));
+        }
+        let (first, metric) = &self.declared[0];
+        match self.declared.iter().find(|(_, m)| m != metric) {
+            None => Ok(metric.clone()),
+            Some((other, _)) => Err(datafusion::error::DataFusionError::Execution(format!(
+                "similar_to: the vector indexes of '{first}' and '{other}' on this property \
+                 use different metrics, and the node's label is not known here; give its \
+                 variable a label in the pattern"
+            ))),
+        }
+    }
+}
+
+/// The embedding model, with its query prefix, for text compared with `source`.
+///
+/// It is the model of the vector index on the property and one of `labels`.
+/// Where the property or the labels are not known, it is the one model every
+/// index that could be meant names.
+fn embedding_model(
+    schema: &UniSchema,
+    source: &SourceProperty,
+    labels: Option<Vec<String>>,
+) -> DFResult<(String, Option<String>)> {
+    let mut candidates: Vec<(&str, (String, Option<String>))> = Vec::new();
+    for index in &schema.indexes {
+        if let IndexDefinition::Vector(config) = index
+            && let Some(embedding) = &config.embedding_config
+            && source
+                .property
                 .as_ref()
-                .map(|ec| (ec.alias.clone(), ec.query_prefix.clone()))
-        })
-    } else {
-        None
+                .is_none_or(|property| *property == config.property)
+        {
+            let model = (embedding.alias.clone(), embedding.query_prefix.clone());
+            candidates.push((&config.label, model));
+        }
+    }
+    if source.property.is_some()
+        && let Some(labels) = &labels
+    {
+        let of_label = |label: &String| candidates.iter().find(|(l, _)| l == label);
+        candidates = labels
+            .iter()
+            .find_map(of_label)
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    let Some((_, model)) = candidates.first() else {
+        let place = match (&source.property, labels.as_ref().and_then(|l| l.first())) {
+            (Some(property), Some(label)) => format!(" for '{label}.{property}'"),
+            _ => String::new(),
+        };
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "similar_to: no vector index with embedding config found{place}. \
+             Cannot auto-embed text query."
+        )));
     };
+    if candidates.iter().any(|(_, other)| other != model) {
+        return Err(datafusion::error::DataFusionError::Execution(
+            "similar_to: several vector indexes name an embedding model, and which one the \
+             text is for is not known here; compare a node's own property, or pass a \
+             vector instead of text"
+                .to_string(),
+        ));
+    }
+    Ok(model.clone())
+}
 
-    // Fallback: find first vector index with embedding config
-    let embedding_info = embedding_info.or_else(|| {
-        schema.indexes.iter().find_map(|idx| {
-            if let uni_common::core::schema::IndexDefinition::Vector(config) = idx {
-                config
-                    .embedding_config
-                    .as_ref()
-                    .map(|ec| (ec.alias.clone(), ec.query_prefix.clone()))
-            } else {
-                None
-            }
+/// The `(label, property)` of the full-text index that scores `source` for a
+/// node with `labels`.
+fn full_text_index(
+    schema: &UniSchema,
+    source: &SourceProperty,
+    labels: Option<Vec<String>>,
+) -> DFResult<(String, String)> {
+    let Some(property) = &source.property else {
+        return Err(datafusion::error::DataFusionError::Execution(
+            "similar_to: text is scored by the full-text index of a node's property, and \
+             the source is not one. Cannot compute text similarity without an appropriate \
+             index."
+                .to_string(),
+        ));
+    };
+    let labels = labels.unwrap_or_default();
+    let indexed = labels.iter().find(|label| {
+        schema.indexes.iter().any(|index| {
+            matches!(index, IndexDefinition::FullText(config)
+                if config.label == **label && config.properties.contains(property))
         })
     });
+    match indexed {
+        Some(label) => Ok((label.clone(), property.clone())),
+        None => Err(datafusion::error::DataFusionError::Execution(format!(
+            "similar_to: no vector or full-text index found for property '{}.{property}'. \
+             Cannot compute text similarity without an appropriate index.",
+            labels.join(":")
+        ))),
+    }
+}
 
-    let (alias, query_prefix) = embedding_info.ok_or_else(|| {
-        datafusion::error::DataFusionError::Execution(
-            "similar_to: no vector index with embedding config found. \
-             Cannot auto-embed text query."
-                .to_string(),
-        )
-    })?;
+// ---------------------------------------------------------------------------
+// Async helpers (run on the process-wide runtime)
+// ---------------------------------------------------------------------------
 
+/// The vector of every request's text, in order: one call per model.
+async fn embed_texts(
+    graph_ctx: &GraphExecutionContext,
+    requests: &[EmbedRequest],
+) -> DFResult<Vec<Vec<f32>>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
     let runtime = graph_ctx.xervo_runtime().ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "similar_to: cannot auto-embed text — Uni-Xervo runtime not configured. \
@@ -854,101 +958,66 @@ async fn auto_embed_query(
                 .to_string(),
         )
     })?;
-
-    let embedder = runtime.embedding(&alias).await.map_err(|e| {
-        crate::typed_error::df_error_with(format!("similar_to: failed to get embedder: {}", e), e)
-    })?;
-
-    let prefixed_query = match &query_prefix {
-        Some(prefix) => format!("{prefix}{query_text}"),
-        None => query_text.to_string(),
-    };
-
-    let embeddings = embedder
-        .embed(&[prefixed_query.as_str()])
-        .await
-        .map_err(|e| {
-            crate::typed_error::df_error_with(format!("similar_to: embedding failed: {}", e), e)
-        })?
-        .vectors;
-
-    embeddings.into_iter().next().ok_or_else(|| {
-        datafusion::error::DataFusionError::Execution(
-            "similar_to: embedding service returned no results".to_string(),
-        )
-    })
+    let mut by_model: HashMap<&(String, Option<String>), Vec<usize>> = HashMap::new();
+    for (at, request) in requests.iter().enumerate() {
+        by_model.entry(&request.model).or_default().push(at);
+    }
+    let mut vectors = vec![Vec::new(); requests.len()];
+    for ((alias, prefix), at) in by_model {
+        let embedder = runtime.embedding(alias).await.map_err(|e| {
+            crate::typed_error::df_error_with(format!("similar_to: failed to get embedder: {e}"), e)
+        })?;
+        let texts: Vec<String> = at
+            .iter()
+            .map(|&i| match prefix {
+                Some(prefix) => format!("{prefix}{}", requests[i].text),
+                None => requests[i].text.clone(),
+            })
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let embedded = embedder.embed(&texts).await.map_err(|e| {
+            crate::typed_error::df_error_with(format!("similar_to: embedding failed: {e}"), e)
+        })?;
+        if embedded.vectors.len() != at.len() {
+            return Err(datafusion::error::DataFusionError::Execution(format!(
+                "similar_to: embedding service returned {} vectors for {} texts",
+                embedded.vectors.len(),
+                at.len()
+            )));
+        }
+        for (i, vector) in at.into_iter().zip(embedded.vectors) {
+            vectors[i] = vector;
+        }
+    }
+    Ok(vectors)
 }
 
+/// The normalized score of every document `search` matches.
+///
+/// All of them: the caller asks about rows it already has, wherever they rank.
 async fn fts_search_batch(
     graph_ctx: &GraphExecutionContext,
-    label: &str,
-    property: &str,
-    query_text: &str,
+    search: &SearchRequest,
     fts_k: f32,
-) -> datafusion::error::Result<HashMap<Vid, f32>> {
-    let storage = graph_ctx.storage();
-    let query_ctx = graph_ctx.query_context();
-    let results = storage
-        .fts_search(label, property, query_text, 1000, None, Some(&query_ctx))
+) -> DFResult<HashMap<Vid, f32>> {
+    let hits = graph_ctx
+        .storage()
+        .fts_search(
+            &search.label,
+            &search.property,
+            &search.text,
+            usize::MAX,
+            None,
+            Some(&graph_ctx.query_context()),
+        )
         .await
         .map_err(|e| {
-            crate::typed_error::df_error_with(format!("similar_to: FTS search failed: {}", e), e)
+            crate::typed_error::df_error_with(format!("similar_to: FTS search failed: {e}"), e)
         })?;
-
-    // Normalize BM25 scores and build VID lookup map
-    Ok(results
+    Ok(hits
         .into_iter()
         .map(|(vid, score)| (vid, normalize_bm25(score, fts_k)))
         .collect())
-}
-
-fn resolve_fts_label_property(
-    graph_ctx: &GraphExecutionContext,
-    label: Option<&str>,
-    property: Option<&str>,
-) -> datafusion::error::Result<(String, String)> {
-    let lbl = label.unwrap_or("");
-    let schema = graph_ctx.storage().schema_manager().schema();
-
-    // If both label and property are provided, validate the FTS index exists
-    if let (Some(l), Some(p)) = (label, property) {
-        let has_fts = schema.indexes.iter().any(|idx| {
-            matches!(idx, uni_common::core::schema::IndexDefinition::FullText(config)
-                if config.label == l && config.properties.contains(&p.to_string()))
-        });
-        if has_fts {
-            return Ok((l.to_string(), p.to_string()));
-        }
-        return Err(datafusion::error::DataFusionError::Execution(format!(
-            "similar_to: no vector or full-text index found for property '{}.{}'. \
-             Cannot compute text similarity without an appropriate index.",
-            l, p
-        )));
-    }
-
-    // Fallback: find any FTS property for the label
-    find_fts_property_from_ctx(graph_ctx, lbl)
-        .map(|prop| (lbl.to_string(), prop))
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "similar_to: no full-text index found for label '{}'. \
-                 Cannot compute text similarity without an FTS index.",
-                lbl
-            ))
-        })
-}
-
-fn find_fts_property_from_ctx(graph_ctx: &GraphExecutionContext, label: &str) -> Option<String> {
-    let schema = graph_ctx.storage().schema_manager().schema();
-    for idx in &schema.indexes {
-        if let uni_common::core::schema::IndexDefinition::FullText(config) = idx
-            && config.label == label
-            && let Some(prop) = config.properties.first()
-        {
-            return Some(prop.clone());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1037,7 +1106,7 @@ mod tests {
             DistanceMetric::L2,
             DistanceMetric::L1,
         ] {
-            let fast = score_fixed_size_lists(source, query, Some(&metric), len)
+            let fast = score_fixed_size_lists(source, query, len, |_| Ok(metric.clone()))
                 .expect("two FixedSizeList<Float32> values take the fast path")
                 .unwrap();
             let fast = fast.as_any().downcast_ref::<Float64Array>().unwrap();
@@ -1096,10 +1165,16 @@ mod tests {
     fn no_metric_means_cosine() {
         let a = ColumnarValue::Array(column(&rows(6, 16)));
         let b = ColumnarValue::Array(column(&rows(7, 16)));
-        let unset = score_fixed_size_lists(&a, &b, None, 16).unwrap().unwrap();
-        let cosine = score_fixed_size_lists(&a, &b, Some(&DistanceMetric::Cosine), 16)
-            .unwrap()
-            .unwrap();
+        let source = SourceProperty {
+            property: Some("emb".to_string()),
+            ..SourceProperty::default()
+        };
+        let rule = MetricRule::new(&UniSchema::default(), &source);
+        let score = |metric: &dyn Fn(usize) -> DFResult<DistanceMetric>| {
+            score_fixed_size_lists(&a, &b, 16, metric).unwrap().unwrap()
+        };
+        let unset = score(&|_| rule.of_row(|| Ok(None)));
+        let cosine = score(&|_| Ok(DistanceMetric::Cosine));
         assert_eq!(unset.to_data(), cosine.to_data());
     }
 
@@ -1112,7 +1187,8 @@ mod tests {
             &DataType::Float64,
             true,
         )));
-        assert!(score_fixed_size_lists(&vectors, &list, None, 4).is_none());
+        let cosine = |_| Ok(DistanceMetric::Cosine);
+        assert!(score_fixed_size_lists(&vectors, &list, 4, cosine).is_none());
         // Another width: the `Value` path reports the mismatch.
         let narrow: ArrayRef = Arc::new(
             FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
@@ -1120,6 +1196,7 @@ mod tests {
                 2,
             ),
         );
-        assert!(score_fixed_size_lists(&vectors, &ColumnarValue::Array(narrow), None, 4).is_none());
+        let narrow = ColumnarValue::Array(narrow);
+        assert!(score_fixed_size_lists(&vectors, &narrow, 4, cosine).is_none());
     }
 }

@@ -15,7 +15,7 @@ use crate::query::df_graph::pattern_exists::{
 use crate::query::df_graph::quantifier::{QuantifierExecExpr, QuantifierType};
 use crate::query::df_graph::raw_bytes_marker;
 use crate::query::df_graph::reduce::ReduceExecExpr;
-use crate::query::df_graph::similar_to_expr::SimilarToExecExpr;
+use crate::query::df_graph::similar_to_expr::{SimilarToExecExpr, SourceProperty};
 use crate::query::df_graph::unwind::batch_cell_value;
 use crate::query::similar_to::SimilarToError;
 use crate::query::statement_scope::StatementScope;
@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
-use uni_common::core::schema::{DistanceMetric, IndexDefinition, Schema as UniSchema};
+use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::{BinaryOp, Clause, CypherLiteral, Expr, Query, UnaryOp};
 use uni_store::storage::manager::StorageManager;
 
@@ -1338,10 +1338,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             .clone()
             .ok_or(SimilarToError::NoGraphContext)?;
 
-        // Extract variable name and property names from the source expression.
-        let source_variable = extract_source_variable(&args[0]);
-        let source_property_names = extract_property_names(&args[0]);
-
         // Normalize sources and queries: if args[0] is a List, split into
         // individual source/query pairs for multi-source scoring.
         let (source_exprs, query_exprs) = normalize_similar_to_args(&args[0], &args[1]);
@@ -1370,24 +1366,23 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             None
         };
 
-        // Resolve the source variable's label so metrics are looked up per
-        // `(label, property)` rather than by property name alone (which would
-        // let the first-declared index win across labels sharing a property).
-        let source_label = source_variable.as_ref().and_then(|var| {
-            self.translation_ctx
-                .and_then(|ctx| ctx.variable_labels.get(var))
-                .map(String::as_str)
-        });
-
-        // Resolve per-source distance metrics from schema at compile time.
-        let source_metrics: Vec<Option<DistanceMetric>> = source_property_names
+        // What each source reads: its row's index decides the metric, the
+        // embedding model and the full-text scores.
+        let sources: Vec<SourceProperty> = source_exprs
             .iter()
-            .map(|prop_name| {
-                prop_name.as_ref().and_then(|prop| {
-                    self.uni_schema
-                        .as_ref()
-                        .and_then(|schema| resolve_metric_for_property(schema, source_label, prop))
-                })
+            .map(|source| match source {
+                Expr::Property(inner, property) => match inner.as_ref() {
+                    Expr::Variable(variable) => SourceProperty {
+                        variable: Some(variable.clone()),
+                        property: Some(property.clone()),
+                        label: self
+                            .translation_ctx
+                            .and_then(|ctx| ctx.variable_labels.get(variable))
+                            .cloned(),
+                    },
+                    _ => SourceProperty::default(),
+                },
+                _ => SourceProperty::default(),
             })
             .collect();
 
@@ -1396,9 +1391,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             query_children,
             options_child,
             graph_ctx,
-            source_variable,
-            source_property_names,
-            source_metrics,
+            sources,
         )))
     }
 
@@ -2995,38 +2988,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 // similar_to() AST helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the base variable name from a source expression.
-///
-/// For `d.embedding` → `"d"`, for `[d.embedding, d.content]` → `"d"`.
-fn extract_source_variable(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Property(inner, _) => extract_source_variable(inner),
-        Expr::Variable(name) => Some(name.clone()),
-        Expr::List(items) => items.first().and_then(extract_source_variable),
-        _ => None,
-    }
-}
-
-/// Extract property names from source expressions.
-///
-/// For `d.embedding` → `["embedding"]`, for `[d.embedding, d.content]` → `["embedding", "content"]`.
-fn extract_property_names(expr: &Expr) -> Vec<Option<String>> {
-    match expr {
-        Expr::Property(_, prop) => vec![Some(prop.clone())],
-        Expr::List(items) => items
-            .iter()
-            .map(|item| {
-                if let Expr::Property(_, prop) = item {
-                    Some(prop.clone())
-                } else {
-                    None
-                }
-            })
-            .collect(),
-        _ => vec![None],
-    }
-}
-
 /// Whether `expr` holds no row data: literals, parameters, and lists or maps
 /// of them.
 fn is_plan_constant(expr: &Expr) -> bool {
@@ -4426,40 +4387,6 @@ fn fast_path_unsupported(
             if a.is_empty() || b.is_empty() || a.iter().any(|t| b.contains(t)) {
                 return Some("two hops could match the same relationship");
             }
-        }
-    }
-    None
-}
-
-/// Look up the `DistanceMetric` for a vector-indexed property on a label.
-///
-/// When `label` is known, an index matching both `(label, property)` is
-/// preferred so distinct labels that reuse a property name (e.g. `emb`) resolve
-/// to their own metric instead of the first-declared index winning. When the
-/// label is unknown the search falls back to the first property-name match.
-///
-/// Returns `None` if no vector index exists for the property.
-fn resolve_metric_for_property(
-    schema: &UniSchema,
-    label: Option<&str>,
-    property: &str,
-) -> Option<DistanceMetric> {
-    if let Some(label) = label {
-        for idx in &schema.indexes {
-            if let IndexDefinition::Vector(config) = idx
-                && config.label == label
-                && config.property == property
-            {
-                return Some(config.metric.clone());
-            }
-        }
-    }
-    // Fall back to a property-only match when the source label is unknown.
-    for idx in &schema.indexes {
-        if let IndexDefinition::Vector(config) = idx
-            && config.property == property
-        {
-            return Some(config.metric.clone());
         }
     }
     None
