@@ -59,7 +59,9 @@ async fn a_statement_has_one_clock() -> Result<()> {
         ask_after(&session, writes, read, &none).await,
         Ok(Value::Bool(true))
     );
-    let program = "CREATE RULE one AS MATCH (n) YIELD KEY n, datetime() AS t\n\
+    // The declaration above has a node of its own, without an `i`.
+    let program = "CREATE RULE one AS MATCH (n) WHERE n.i IS NOT NULL \
+                   YIELD KEY n, datetime() AS t\n\
                    QUERY one RETURN t = datetime() AS v";
     let rows = locy(&session, program, &none)
         .await

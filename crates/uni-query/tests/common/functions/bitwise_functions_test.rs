@@ -102,7 +102,7 @@ fn test_bitwise_or_wrong_arg_count() {
     assert!(result.is_err());
     let message = result.unwrap_err().to_string();
     assert!(
-        message.contains("uni_bitwise_or") && message.contains("takes 2 arguments, got 1;"),
+        message.contains("uni.bitwise.or") && message.contains("takes 2 arguments, got 1;"),
         "{message}"
     );
 }
@@ -132,7 +132,7 @@ fn test_bitwise_not_wrong_arg_count() {
     assert!(result.is_err());
     let message = result.unwrap_err().to_string();
     assert!(
-        message.contains("uni_bitwise_not") && message.contains("takes 1 argument, got 2;"),
+        message.contains("uni.bitwise.not") && message.contains("takes 1 argument, got 2;"),
         "{message}"
     );
 }
