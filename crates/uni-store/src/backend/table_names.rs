@@ -289,7 +289,7 @@ pub(crate) fn cut(name: &str, readable: &str) -> String {
 
 /// The name of a file that is kept for `name` and says inside whose it is.
 ///
-/// For what is no table and no index: a marker, a record. It is a [`cut`] name
+/// For what is no table and no index: a marker, a record. It is a `cut` name
 /// at any length, in letters, digits, `_` and `-` of ASCII, so every store
 /// takes it as it is, and no other name has it, in any case. It does not lead
 /// back to `name`: write `name` into the file.

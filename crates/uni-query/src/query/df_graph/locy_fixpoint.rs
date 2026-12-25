@@ -389,7 +389,7 @@ fn extract_f64(col: &dyn arrow_array::Array, row_idx: usize) -> Option<f64> {
 /// reference §6.2). The fixpoint gets this from its delta computation; a
 /// non-recursive rule, evaluated in one pass, has none, so three parallel edges
 /// derived `(a, b)` three times. Rows compare exactly: only a fixpoint rounds
-/// (see [`super::locy_keys`]).
+/// (see [`locy_keys`]).
 pub(crate) fn dedup_fact_rows(facts: Vec<RecordBatch>) -> DFResult<Vec<RecordBatch>> {
     let Some(schema) = facts.first().map(RecordBatch::schema) else {
         return Ok(facts);
@@ -442,7 +442,7 @@ pub(crate) fn debug_assert_facts_are_rows(rule: &str, facts: &[RecordBatch]) {
 /// Per-rule state for fixpoint iteration.
 ///
 /// Tracks accumulated facts and the delta (new facts from the latest iteration).
-/// Deduplication keeps the keys of all facts ([`SeenFacts`]), so an iteration
+/// Deduplication keeps the keys of all facts (`SeenFacts`), so an iteration
 /// costs its candidates.
 pub struct FixpointState {
     rule_name: String,
@@ -1825,7 +1825,7 @@ pub struct FixpointRulePlan {
     /// Rule name.
     pub name: String,
     /// Whether a fixpoint derives the rule, whose facts then compare settled
-    /// (see [`super::locy_keys`]).
+    /// (see `locy_keys`).
     pub recursive: bool,
     /// Clause bodies (each evaluates to candidate rows).
     pub clauses: Vec<FixpointClausePlan>,

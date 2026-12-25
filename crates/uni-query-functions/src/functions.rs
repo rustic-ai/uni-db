@@ -3,21 +3,21 @@
 
 //! The built-in functions: one table of names, arguments, results and kernels.
 //!
-//! Every list of functions comes from [`FUNCTIONS`]: the planner's check of a
+//! Every list of functions comes from `FUNCTIONS`: the planner's check of a
 //! call, the compiler's translation, the row evaluators' dispatch, the type a
 //! rule or a subquery declares for a column. A function that is not here is an
-//! aggregate ([`AGGREGATES`]), a plugin's or a user's, or unknown.
+//! aggregate (`AGGREGATES`), a plugin's or a user's, or unknown.
 //!
-//! A [`Function`] is evaluated for one row ([`Function::eval`]) and for a batch,
-//! and [`Batch`] says how. A function of numbers or texts runs one kernel in
+//! A `Function` is evaluated for one row (`Function::eval`) and for a batch,
+//! and `Batch` says how. A function of numbers or texts runs one kernel in
 //! both forms. The batch form reads text and numbers only; an argument of any
-//! other type goes row by row through [`Function::eval`], so that both answer
+//! other type goes row by row through `Function::eval`, so that both answer
 //! and refuse alike.
 //!
 //! [`check_arity`] is the one place that says how many arguments a built-in
 //! function takes; `uni_plugin::call` refuses a wrong count, as it does for a
 //! plugin's. A null argument gives null, unless the kernel says
-//! otherwise; the [`Row`] functions decide for themselves.
+//! otherwise; the `Row` functions decide for themselves.
 
 // Rust guideline compliant
 

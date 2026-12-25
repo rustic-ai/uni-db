@@ -333,7 +333,7 @@ impl ScalarUDFImpl for CypherFloatCompareUdf {
 /// Build the `_cypher_float_key` UDF: a float's equivalence-class key.
 ///
 /// `Float64 -> Float64` and `Float32 -> Float32`, through
-/// [`canonical_float`]. Grouping, `DISTINCT` and `UNION` key a float column
+/// `canonical_float`. Grouping, `DISTINCT` and `UNION` key a float column
 /// on it so `-0.0` and `0.0` form one group, and every NaN one. The type is
 /// preserved so wrapping a group key does not change the output schema.
 pub fn create_cypher_float_key_udf() -> ScalarUDF {

@@ -7,9 +7,9 @@
 //! `Arc<RhaiPluginRuntime>` clones so the underlying state isn't
 //! duplicated per registered function.
 //!
-//! Every script function runs through [`RhaiPluginRuntime::call`]. While it
+//! Every script function runs through `RhaiPluginRuntime::call`. While it
 //! runs, its [`StopCheck`] is on a stack of this thread, and the engine's
-//! progress callback ([`watch_progress`]) asks it whether to go on.
+//! progress callback (`watch_progress`) asks it whether to go on.
 
 #![cfg(feature = "rhai-runtime")]
 
