@@ -123,15 +123,20 @@ pub fn equals(a: &Value, b: &Value) -> Option<bool> {
             if a.len() != b.len() {
                 return Some(false);
             }
-            all_equal(a.iter().zip(b))
+            all_true(a.iter().zip(b).map(|(a, b)| equals(a, b)))
         }
         (Value::Map(a), Value::Map(b)) => {
+            // Looked up, not sorted: a large map may be compared for every row.
             let points = is_point(a) && is_point(b);
-            let (a, b) = (entries(a, points), entries(b, points));
-            if a.len() != b.len() || a.iter().zip(&b).any(|((k, _), (l, _))| k != l) {
+            let counts = |v: &Value| !points || !v.is_null();
+            if a.values().filter(|v| counts(v)).count() != b.values().filter(|v| counts(v)).count()
+            {
                 return Some(false);
             }
-            all_equal(a.into_iter().zip(b).map(|((_, v), (_, w))| (v, w)))
+            all_true(a.iter().filter(|(_, v)| counts(v)).map(|(k, v)| {
+                let other = b.get(k).filter(|w| counts(w));
+                other.map_or(Some(false), |w| equals(v, w))
+            }))
         }
         (Value::Bool(a), Value::Bool(b)) => Some(a == b),
         (Value::String(a), Value::String(b)) => Some(a == b),
@@ -146,11 +151,11 @@ pub fn equals(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// `AND` over the equality of each pair.
-fn all_equal<'a>(pairs: impl Iterator<Item = (&'a Value, &'a Value)>) -> Option<bool> {
+/// `AND` over `answers`, whatever their order.
+fn all_true(answers: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     let mut answer = Some(true);
-    for (a, b) in pairs {
-        match equals(a, b) {
+    for one in answers {
+        match one {
             Some(false) => return Some(false),
             None => answer = None,
             Some(true) => {}
