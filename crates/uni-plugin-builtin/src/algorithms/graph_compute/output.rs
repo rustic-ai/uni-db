@@ -10,8 +10,8 @@
 //!   vertex, with the host's `nodeId` column if it is declared.
 //! - **Record**: every column is `string`. The guest returns the values, and
 //!   there is exactly one row per call, whatever the size of the projection.
-//!   One column is returned as a string; several, as a map keyed by their
-//!   names.
+//!   One column is returned as a string or as a map; several, as a map keyed
+//!   by their names.
 //!
 //! The two do not mix: a declaration of both is refused when the plugin is
 //! loaded ([`declared_fields`]), and a record algorithm that emits is refused
