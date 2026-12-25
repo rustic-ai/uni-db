@@ -795,7 +795,8 @@ async fn update_pre_image_matches_between_l0_and_flushed_vertex() -> Result<()> 
 /// value, and deleted with none.
 #[tokio::test]
 async fn a_flushed_vertex_outside_a_label_table_has_a_pre_image() -> Result<()> {
-    const NODE_DELETE_DISC: u8 = TriggerEventMask::NODE_DELETE.0 as u8;
+    // The event column counts the kinds; `TriggerEventMask` gives each a bit.
+    const NODE_DELETE_DISC: u8 = 3;
     let mut wrong = Vec::new();
     for flush in [false, true] {
         for (create, write, kind) in [
