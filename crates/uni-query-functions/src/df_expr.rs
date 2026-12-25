@@ -38,7 +38,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::ExprFunctionExt;
 use std::hash::{Hash, Hasher};
-use std::ops::Not;
+use std::ops::{ControlFlow, Not};
 use std::sync::Arc;
 use uni_common::{Value, statement_limits};
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, MapProjectionItem, UnaryOp};
@@ -3050,22 +3050,22 @@ fn as_condition(expr: DfExpr, schema: &datafusion::common::DFSchema) -> DfExpr {
 
 /// `AND` and `OR` over operands that are not both known to be booleans.
 ///
-/// The operands come back, as `Err`, when there is nothing to coerce. They are
-/// moved and not cloned: each holds everything below it, and a chain of `n`
+/// Breaks with the coerced expression, or continues with the operands when
+/// there is nothing to coerce. They are moved and not cloned: each holds everything below it, and a chain of `n`
 /// terms has `n` levels.
 fn coerce_logical_operands(
     left: DfExpr,
     right: DfExpr,
     op: datafusion::logical_expr::Operator,
     schema: &datafusion::common::DFSchema,
-) -> std::result::Result<DfExpr, (DfExpr, DfExpr)> {
+) -> ControlFlow<DfExpr, (DfExpr, DfExpr)> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::logical_expr::Operator;
 
     let name = match op {
         Operator::And => "_cypher_and",
         Operator::Or => "_cypher_or",
-        _ => return Err((left, right)),
+        _ => return ControlFlow::Continue((left, right)),
     };
     // An `AND` or `OR` below was coerced already: its operands are booleans or
     // of no known type, which counts for nothing here. Typing it again at each
@@ -3078,7 +3078,7 @@ fn coerce_logical_operands(
     };
     let types = [type_of_operand(&left), type_of_operand(&right)];
     if types.iter().flatten().all(|t| *t == DataType::Boolean) {
-        return Err((left, right));
+        return ControlFlow::Continue((left, right));
     }
     if types
         .iter()
@@ -3092,9 +3092,9 @@ fn coerce_logical_operands(
         // right operand when the left one decided the whole batch, so
         // `true OR n.i` answered true or a type error depending on which
         // rows shared a batch.
-        return Ok(dummy_udf_expr(name, vec![left, right]));
+        return ControlFlow::Break(dummy_udf_expr(name, vec![left, right]));
     }
-    Ok(binary_expr(
+    ControlFlow::Break(binary_expr(
         as_condition(left, schema),
         op,
         as_condition(right, schema),
@@ -3645,8 +3645,8 @@ fn coerce_binary_expr(
 
     // AND/OR with Null, Utf8, or LargeBinary operands: coerce to Boolean.
     let (left, right) = match coerce_logical_operands(left, right, binary.op, schema) {
-        Ok(coerced) => return Ok(coerced),
-        Err(operands) => operands,
+        ControlFlow::Break(coerced) => return Ok(coerced),
+        ControlFlow::Continue(operands) => operands,
     };
 
     if is_comparison || is_arithmetic {
