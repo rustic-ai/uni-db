@@ -308,6 +308,104 @@ async fn bulk_writer_fills_auto_embedding_from_record_batch() -> Result<()> {
     Ok(())
 }
 
+/// The embedding follows its text in every form of an update, as it does in
+/// `SET d.content = ..`: a map kept that of the text before. A vector the caller
+/// names in the same map is kept.
+#[tokio::test]
+async fn an_auto_embedding_follows_its_text_in_every_update() -> Result<()> {
+    for flush in [false, true] {
+        for defer_embeddings in [false, true] {
+            let counters = Counters::default();
+            let config = UniConfig {
+                defer_embeddings,
+                ..UniConfig::default()
+            };
+            let db = open_db(&counters, true, None, false, config).await?;
+            let tx = db.session().tx().await?;
+            tx.execute("CREATE (:Doc {title: 't', content: 'a b c'})")
+                .await?;
+            tx.commit().await?;
+            db.flush().await?;
+            for (statement, want) in [
+                ("MATCH (d:Doc) SET d += {content: 'a'}", 1.0),
+                ("MATCH (d:Doc) SET d.content = 'a b'", 2.0),
+                (
+                    "MATCH (d:Doc) SET d = {title: 't', content: 'a b c d'}",
+                    4.0,
+                ),
+                (
+                    "MATCH (d:Doc) SET d += {content: 'a', emb: [9.0, 9.0, 9.0, 9.0]}",
+                    9.0,
+                ),
+                // Nothing the embedding depends on.
+                ("MATCH (d:Doc) SET d += {score: 1.0}", 9.0),
+                ("MATCH (d:Doc) SET d += properties(d)", 9.0),
+            ] {
+                let tx = db.session().tx().await?;
+                tx.execute(statement).await?;
+                tx.commit().await?;
+                // A deferred embedding is there once it is flushed.
+                if flush || defer_embeddings {
+                    db.flush().await?;
+                }
+                assert_eq!(
+                    read_emb(&db, "t").await?,
+                    vec![want; DIM],
+                    "{statement} (flush: {flush}, deferred: {defer_embeddings})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `REMOVE` of the text takes the embedding with it, as setting it to null does.
+#[tokio::test]
+async fn an_auto_embedding_goes_with_its_text() -> Result<()> {
+    let counters = Counters::default();
+    let db = open_db(&counters, true, None, false, UniConfig::default()).await?;
+    db.schema()
+        .label("Memo")
+        .property_nullable("content", DataType::String)
+        .property_nullable("emb", DataType::Vector { dimensions: DIM })
+        .index(
+            "emb",
+            IndexType::Vector(VectorIndexCfg {
+                algorithm: VectorAlgo::Flat,
+                metric: VectorMetric::Cosine,
+                embedding: Some(emb_cfg()),
+            }),
+        )
+        .apply()
+        .await?;
+    let empty = "MATCH (m:Memo) RETURN m.emb IS NULL AS e";
+    for removal in ["REMOVE m.content", "SET m.content = null"] {
+        for flush in [false, true] {
+            let tx = db.session().tx().await?;
+            tx.execute("MATCH (m:Memo) DELETE m").await?;
+            tx.execute("CREATE (:Memo {content: 'a b'})").await?;
+            tx.commit().await?;
+            for (statement, want) in [(None, false), (Some(removal), true)] {
+                if let Some(statement) = statement {
+                    let tx = db.session().tx().await?;
+                    tx.execute(&format!("MATCH (m:Memo) {statement}")).await?;
+                    tx.commit().await?;
+                }
+                if flush {
+                    db.flush().await?;
+                }
+                let result = db.session().query(empty).await?;
+                assert_eq!(
+                    result.rows()[0].get::<bool>("e")?,
+                    want,
+                    "{statement:?} (flush: {flush})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A target given as `null` (a Python `None`, an OGM model's unset optional
 /// field) is absent, as in Cypher: it is embedded, not stored as NULL.
 #[tokio::test]

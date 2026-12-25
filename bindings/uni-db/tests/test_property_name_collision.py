@@ -110,3 +110,27 @@ def test_a_property_named_like_an_identity_is_a_property(held):
         assert [(row["id"], row["p"]) for row in rows] == [(1, 7), (2, 7), (3, 7)]
         assert [row["n"].properties[name] for row in rows] == [7, 7, 7]
         db.flush()
+
+
+def test_a_column_the_engine_computes_cannot_be_written():
+    db = uni_db.Uni.temporary()
+    tx = db.session().tx()
+    tx.execute("CREATE LABEL User (id INT, email STRING)")
+    tx.execute("CREATE INDEX lower_email FOR (u:User) ON (lower(u.email))")
+    tx.commit()
+    for name in ["_gen_LOWER_email", "__fde_i"]:
+        row = {"id": 1, name: "forged"}
+        tx = db.session().tx()
+        with pytest.raises(uni_db.UniInvalidIdentifierError):
+            tx.query("CREATE (n:User) SET n = $row", {"row": row})
+        tx.rollback()
+        tx = db.session().tx()
+        with pytest.raises(uni_db.UniInvalidIdentifierError):
+            tx.bulk_insert_vertices("User", [row])
+        tx.rollback()
+    tx = db.session().tx()
+    tx.bulk_insert_vertices("User", [{"id": 1, "email": "A@X"}])
+    tx.execute("MATCH (u:User) SET u += properties(u)")
+    tx.commit()
+    [row] = db.session().query("MATCH (u:User) RETURN keys(u) AS k")
+    assert sorted(row["k"]) == ["email", "id"]

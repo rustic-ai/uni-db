@@ -284,10 +284,13 @@ fn collect_embed_groups(
 }
 
 /// On a `SET` write, when the write touches a *source* property of an
-/// auto-embed group, drop that group's target columns from `props` so the
+/// auto-embed group, null that group's target columns in `props` so the
 /// missing-target check in `Writer::fill_auto_embeddings` re-embeds them (otherwise
 /// the re-read old embedding is preserved → stale), and add the targets to
-/// `touched_keys`. A target the caller set explicitly in the SAME write (already
+/// `touched_keys`. Nulled rather than left out: a buffer merges rows key by key,
+/// so an absent target would keep the value an unflushed row of the vertex has
+/// when nothing is embedded anew (the source was removed, or embedding is
+/// deferred). A target the caller set explicitly in the SAME write (already
 /// in `touched_keys`) is left intact.
 fn refresh_touched_embed_targets(
     schema: &uni_common::core::schema::Schema,
@@ -316,7 +319,9 @@ fn refresh_touched_embed_targets(
             if user_touched.contains(target) {
                 continue;
             }
-            props.remove(target);
+            if let Some(value) = props.get_mut(target) {
+                *value = Value::Null;
+            }
             touched_keys.insert(target.clone());
         }
     }
@@ -483,17 +488,28 @@ struct RotateOutput {
     stream_turn: crate::storage::read_cut::StreamTicket,
 }
 
-/// Reject a write whose property map is keyed by a storage column name
-/// (`uni_common::core::schema::RESERVED_PROPERTY_NAMES`). Every vertex
-/// and edge insert path runs this, so CREATE, SET, MERGE and the batch
-/// inserts share one rule. The error stays a typed `UniError` inside the
-/// `anyhow` chain.
-fn check_property_names(
-    props: &Properties,
-    schema: &uni_common::core::schema::Schema,
-) -> Result<()> {
-    uni_common::core::schema::check_written_property_names(props.keys(), schema)
-        .map_err(anyhow::Error::new)
+/// Reject a write whose property map uses a name the engine reserves
+/// (`uni_common::core::schema::is_reserved_property_name`). Every vertex
+/// and edge insert path runs this on the caller's properties, before the
+/// engine adds the columns it fills itself, so CREATE, SET, MERGE and the
+/// batch inserts share one rule. The error stays a typed `UniError` inside
+/// the `anyhow` chain.
+fn check_property_names(props: &Properties) -> Result<()> {
+    uni_common::core::schema::check_written_property_names(props.keys()).map_err(anyhow::Error::new)
+}
+
+/// Computes the generated columns of a row (the column of an expression index).
+///
+/// The writer owns when they are computed and stored; the expression language
+/// belongs to the query layer, which installs its evaluator with
+/// [`Writer::set_generated_columns`].
+pub trait GeneratedColumns: Send + Sync {
+    /// The value of `expression` for a vertex with the properties `row`.
+    ///
+    /// # Errors
+    ///
+    /// The expression does not parse, or fails for this row.
+    fn compute(&self, expression: &str, row: &Properties) -> Result<Value>;
 }
 
 /// A declared constraint refusing a write, as the typed
@@ -694,6 +710,8 @@ pub struct Writer {
     /// [`Writer::xervo_runtime`] — the field itself is private to keep
     /// callers oblivious to the OnceLock representation.
     xervo_runtime: OnceLock<Arc<ModelRuntime>>,
+    /// Evaluator of generated columns; see [`Writer::set_generated_columns`].
+    generated_columns: OnceLock<Arc<dyn GeneratedColumns>>,
     /// Property manager for cache invalidation after flush
     pub property_manager: Option<Arc<PropertyManager>>,
     /// Adjacency manager for dual-write (edges survive flush).
@@ -1091,6 +1109,7 @@ impl Writer {
             allocator,
             config,
             xervo_runtime: OnceLock::new(),
+            generated_columns: OnceLock::new(),
             property_manager,
             adjacency_manager,
             last_flush_time,
@@ -2103,6 +2122,73 @@ impl Writer {
 
     pub fn xervo_runtime(&self) -> Option<Arc<ModelRuntime>> {
         self.xervo_runtime.get().cloned()
+    }
+
+    /// Installs the evaluator of generated columns, exactly once.
+    ///
+    /// Without one, a write to a label that has such a column fails.
+    ///
+    /// # Errors
+    ///
+    /// An evaluator is installed already.
+    pub fn set_generated_columns(&self, evaluator: Arc<dyn GeneratedColumns>) -> Result<()> {
+        self.generated_columns
+            .set(evaluator)
+            .map_err(|_| anyhow!("the generated column evaluator is already set"))
+    }
+
+    /// Sets every generated column that `labels` declare in each of `rows`.
+    ///
+    /// Computed from the row's other properties and stored in the declared
+    /// form, a null included, so no older value is left. Every vertex write
+    /// path of this writer calls it, and the bulk writer.
+    ///
+    /// # Errors
+    ///
+    /// An expression fails for a row, its value does not fit the column, or no
+    /// evaluator is installed.
+    pub fn fill_generated_columns(&self, labels: &[String], rows: &mut [Properties]) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        for label in labels {
+            // In name order, so that a row with two failures always reports
+            // the same one.
+            let columns: BTreeMap<&str, &str> = schema
+                .properties
+                .get(label)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, meta)| {
+                    Some((name.as_str(), meta.generation_expression.as_deref()?))
+                })
+                .collect();
+            if columns.is_empty() {
+                continue;
+            }
+            let evaluator = self.generated_columns.get().ok_or_else(|| {
+                anyhow!("label '{label}' has generated columns, and nothing computes them here")
+            })?;
+            for row in rows.iter_mut() {
+                let mut computed = Properties::with_capacity(columns.len());
+                for (name, expression) in &columns {
+                    let value = evaluator
+                        .compute(expression, row)
+                        .with_context(|| format!("generated column of ({expression})"))?;
+                    computed.insert((*name).to_owned(), value);
+                }
+                Self::put_in_declared_form(&schema, [label.as_str()], &mut computed)?;
+                row.extend(computed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a vertex of `label` has columns computed when it is written.
+    fn fills_columns_of(schema: &uni_common::core::schema::Schema, label: &str) -> bool {
+        schema
+            .properties
+            .get(label)
+            .is_some_and(|props| props.values().any(|m| m.generation_expression.is_some()))
+            || !crate::storage::muvera_index::fde_specs_for_label(schema, label).is_empty()
     }
 
     /// Create a new empty L0 buffer for transaction-scoped mutations.
@@ -3130,7 +3216,6 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
-        check_property_names(properties, &schema)?;
         let exclude = HashSet::from([vid.as_u64()]);
         // Built for the first key met, since most rows have none.
         let mut probe = None;
@@ -3178,9 +3263,6 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
-        for properties in properties_batch {
-            check_property_names(properties, &schema)?;
-        }
         let exclude: HashSet<u64> = vids.iter().map(|v| v.as_u64()).collect();
         let mut batch = BatchCheck::new("at index");
         for label in labels {
@@ -3427,6 +3509,10 @@ impl Writer {
     /// Hold `vid`, as it is now, to the declared types and the constraints of
     /// the labels it gained, and record the keys it holds under them.
     ///
+    /// When a gained label has columns the engine fills from the others (a
+    /// generated property, a MUVERA encoding), the vertex's row is written
+    /// again, whole, so that it has them.
+    ///
     /// # Errors
     ///
     /// The write path's type error when a label declares a property with a type
@@ -3457,6 +3543,16 @@ impl Writer {
                     crate::storage::declared_values::coerce(name, &meta.r#type, value.clone())?;
                 }
             }
+        }
+        if gained.iter().any(|l| Self::fills_columns_of(&schema, l))
+            && let Some(labels) = self.get_vertex_labels(vid, tx_l0).await?
+        {
+            let mut row = props;
+            uni_common::core::schema::drop_engine_columns(&mut row);
+            // Checks the constraints and records the keys as well.
+            self.update_vertex_with_labels(vid, row, &labels, tx_l0)
+                .await?;
+            return Ok(());
         }
         self.validate_vertex_constraints(vid, &props, gained, tx_l0)
             .await?;
@@ -4021,6 +4117,8 @@ impl Writer {
         create: bool,
     ) -> Result<Properties> {
         let start = std::time::Instant::now();
+        // The caller's properties, before anything the engine adds.
+        check_property_names(&properties)?;
         self.refuse_plugin_storage_write(labels)?;
         self.check_strict_labels(labels)?;
         self.check_write_pressure(tx_l0).await?;
@@ -4051,6 +4149,7 @@ impl Writer {
             self.fill_auto_embeddings(labels, std::slice::from_mut(&mut properties))
                 .await?;
         }
+        self.fill_generated_columns(labels, std::slice::from_mut(&mut properties))?;
         self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
             .await?;
         self.prepare_vertex_upsert(vid, &mut properties, labels, tx_l0)
@@ -4134,7 +4233,8 @@ impl Writer {
     /// `props` lacks is removed.
     ///
     /// Buffers merge rows key by key, so a row that merely leaves a property out
-    /// keeps the value an unflushed row of the vertex has.
+    /// keeps the value an unflushed row of the vertex has. The columns the
+    /// engine fills are left to it.
     ///
     /// # Errors
     ///
@@ -4148,7 +4248,7 @@ impl Writer {
     ) -> Result<Properties> {
         let current = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
         for (key, value) in current {
-            if !value.is_null() {
+            if !value.is_null() && !uni_common::core::schema::is_engine_column_name(&key) {
                 props.entry(key).or_insert(Value::Null);
             }
         }
@@ -4233,7 +4333,7 @@ impl Writer {
     }
 
     /// Refresh auto-embed targets for a `SET` write whose `touched_keys`
-    /// include an embed *source* column: drop stale target embeddings from `props`
+    /// include an embed *source* column: null stale target embeddings in `props`
     /// (so they re-embed) and add them to `touched_keys`. Public so the query
     /// executor can apply it on the coalesced write before storing it. No-op for
     /// non-SET writes / non-embed labels.
@@ -4296,7 +4396,10 @@ impl Writer {
         }
         .unwrap_or_default();
         let mut merged = existing;
+        uni_common::core::schema::drop_engine_columns(&mut merged);
+        let mut touched_keys: HashSet<String> = touched.keys().cloned().collect();
         merged.extend(touched);
+        self.refresh_embed_targets(&mut merged, &mut touched_keys, labels);
         self.update_vertex_with_labels(vid, merged, labels, tx_l0)
             .await
             .map(|_| ())
@@ -4350,6 +4453,10 @@ impl Writer {
             return Ok(Vec::new());
         }
 
+        // The callers' properties, before anything the engine adds.
+        for properties in &properties_batch {
+            check_property_names(properties)?;
+        }
         self.check_strict_labels(&labels)?;
 
         // Batch operations — writes go directly to the resolved L0.
@@ -4385,6 +4492,7 @@ impl Writer {
             // for every label.
             self.fill_auto_embeddings(&labels, &mut properties_batch)
                 .await?;
+            self.fill_generated_columns(&labels, &mut properties_batch)?;
 
             // Batch constraint validation (O(N) instead of O(N²)), for every
             // label; the CRDT merge below also reads every label, so neither
@@ -5056,7 +5164,7 @@ impl Writer {
         create: bool,
     ) -> Result<()> {
         let start = std::time::Instant::now();
-        check_property_names(&properties, &self.schema_manager.schema())?;
+        check_property_names(&properties)?;
         if create && self.config.strict_schema {
             let schema = self.schema_manager.schema();
             let declared = match edge_type_name.as_deref() {
@@ -5429,7 +5537,8 @@ impl Writer {
     /// Fixed-Dimensional Encoding from each row's source multi-vector and inject it into
     /// that row's `vertex_properties` (so the normal column builder writes the
     /// `__fde_*` column with no hot-path change). Every row flushes whole, so a `SET` of the
-    /// source column carries the recomputed FDE.
+    /// source column carries the recomputed FDE. A row whose source is gone, or cannot be
+    /// encoded, loses the FDE it may have carried: the column never outlives its source.
     ///
     /// No-op when the schema has no MUVERA index. Unlike auto-embed, the FDE is a pure,
     /// deterministic, in-process transform — no runtime/embedding service needed.
@@ -5458,8 +5567,14 @@ impl Writer {
                     .get(&vid)
                     .and_then(|p| p.get(&spec.source_prop))
                 {
-                    Some(v) => crate::storage::muvera_index::value_to_multivec(v),
-                    None => continue, // source absent → leave the FDE column NULL
+                    Some(v) if !v.is_null() => crate::storage::muvera_index::value_to_multivec(v),
+                    // Source absent: the FDE column is NULL.
+                    _ => {
+                        if let Some(props) = guard.vertex_properties.get_mut(&vid) {
+                            props.remove(&spec.derived_col);
+                        }
+                        continue;
+                    }
                 };
                 // A source token with the wrong dimension makes `encode_doc` error.
                 // Skipping the row (leaving the FDE column NULL → ranks last under the
@@ -5491,6 +5606,9 @@ impl Writer {
                             "muvera.fde.skip_malformed: leaving FDE NULL for a source \
                              multi-vector that failed encoding"
                         );
+                        if let Some(props) = guard.vertex_properties.get_mut(&vid) {
+                            props.remove(&spec.derived_col);
+                        }
                         continue;
                     }
                 };

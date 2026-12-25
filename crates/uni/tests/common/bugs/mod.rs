@@ -341,3 +341,7 @@ pub mod one_expression_one_meaning;
 
 // A property is never taken for the identity of an element, whatever its name.
 pub mod properties_named_like_identities;
+
+// The columns the engine derives (`_gen_..`, `__fde_..`) are written by it
+// alone, and follow the properties they are computed from.
+pub mod engine_columns_are_the_engines;

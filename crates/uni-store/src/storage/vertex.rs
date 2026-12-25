@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Properties;
 use uni_common::core::id::{UniId, Vid};
-use uni_common::core::schema::{Schema, is_derived_property_name};
+use uni_common::core::schema::{Schema, is_engine_column_name};
 
 /// The rendering of a property value that content UIDs hash.
 ///
@@ -93,10 +93,12 @@ impl VertexDataset {
     /// Compute UniId from vertex content.
     /// Canonical form: sorted JSON of (label, ext_id, properties).
     ///
-    /// A derived column (a JSON full-text index's text, a keyed index's key;
-    /// see [`is_derived_property_name`]) is not part of the content: it is
-    /// skipped, so a row rebuilt from its stored columns hashes as the write
-    /// that produced it did.
+    /// A column the engine fills (a generated property, a MUVERA encoding, a
+    /// JSON full-text index's text, a keyed index's key; see
+    /// [`is_engine_column_name`]) is not part of the content, and a null is a
+    /// property the row does not have. Both are skipped, so a row read back
+    /// from its columns, or through a query, hashes as the write that produced
+    /// it did.
     pub fn compute_vertex_uid(label: &str, ext_id: Option<&str>, properties: &Properties) -> UniId {
         let mut hasher = Sha3_256::new();
 
@@ -113,7 +115,7 @@ impl VertexDataset {
         // Include sorted properties for determinism
         let mut sorted_props: Vec<_> = properties
             .iter()
-            .filter(|(k, _)| !is_derived_property_name(k))
+            .filter(|(k, v)| !v.is_null() && !is_engine_column_name(k))
             .collect();
         sorted_props.sort_by_key(|(k, _)| *k);
         for (key, value) in sorted_props {

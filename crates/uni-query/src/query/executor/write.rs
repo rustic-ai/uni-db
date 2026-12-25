@@ -451,14 +451,23 @@ impl Executor {
 
     /// Extracts user-visible properties from a value that represents a node or edge.
     ///
-    /// Strips internal bookkeeping keys (those prefixed with `_` or named
-    /// `ext_id`) from map-encoded entities and returns only the user-facing
-    /// property key-value pairs.
+    /// Strips the engine's own fields and columns
+    /// ([`is_reserved_property_name`](uni_common::core::schema::is_reserved_property_name))
+    /// from an entity, and `ext_id` from a map-encoded one, so that `SET m = n`
+    /// copies what `properties(n)` shows. A plain map comes back as it is: a
+    /// reserved name in one is the caller's, and the write refuses it.
     ///
     /// Returns `None` when `val` is not a map, node, or edge.
     pub(crate) fn extract_user_properties_from_value(
         val: &Value,
     ) -> Option<HashMap<String, Value>> {
+        fn of_user(props: &HashMap<String, Value>) -> HashMap<String, Value> {
+            props
+                .iter()
+                .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
         match val {
             Value::Map(map) => {
                 // Distinguish entity-encoded maps from plain map literals.
@@ -485,7 +494,7 @@ impl Executor {
                     if user_props.is_empty()
                         && let Some(Value::Map(all_props)) = map.get("_all_props")
                     {
-                        return Some(all_props.clone());
+                        return Some(of_user(all_props));
                     }
                     Some(user_props)
                 } else {
@@ -493,21 +502,20 @@ impl Executor {
                     Some(map.clone())
                 }
             }
-            Value::Node(node) => Some(node.properties.clone()),
-            Value::Edge(edge) => Some(edge.properties.clone()),
+            Value::Node(node) => Some(of_user(&node.properties)),
+            Value::Edge(edge) => Some(of_user(&edge.properties)),
             _ => None,
         }
     }
 
-    /// Merge, enrich, validate and persist a vertex's properties for the
+    /// Merge, validate and persist a vertex's properties for the
     /// whole-entity `SET n = map` / `SET n += map` forms.
     ///
-    /// Returns the enriched property map so the caller can refresh its
-    /// in-memory row binding (which differs between the typed `Value::Node`
-    /// and the map-encoded node shapes).
+    /// Returns the row as written (a CRDT merged, an embedding filled in),
+    /// without the columns only the engine reads, so the caller can refresh
+    /// its in-memory row binding.
     #[expect(clippy::too_many_arguments)]
     async fn write_vertex_props(
-        &self,
         vid: Vid,
         labels: &[String],
         new_props: HashMap<String, Value>,
@@ -515,32 +523,25 @@ impl Executor {
         schema: &uni_common::core::schema::Schema,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
     ) -> Result<HashMap<String, Value>> {
         let current = read_vertex_props_with_prefetch(vid, prefetched, prop_manager, ctx).await?;
         let before = current.clone();
+        let mut touched: HashSet<String> = new_props.keys().cloned().collect();
         let write_props = Self::merge_props(current, new_props, replace);
-        let mut enriched = write_props.clone();
-        for label_name in labels {
-            self.enrich_properties_with_generated_columns(
-                label_name,
-                &mut enriched,
-                prop_manager,
-                params,
-                ctx,
-            )
+        let mut write_props = Self::coerce_and_validate_props(write_props, schema, labels)?;
+        let effects = row_property_effects(&before, &write_props);
+        // As a SET of single properties does: a map that names an auto-embed
+        // source must not leave the embedding of the text before.
+        writer.refresh_embed_targets(&mut write_props, &mut touched, labels);
+        let mut written = writer
+            .update_vertex_with_labels(vid, write_props, labels, tx_l0)
             .await?;
-        }
-        let enriched = Self::coerce_and_validate_props(enriched, schema, labels)?;
-        let effects = row_property_effects(&before, &enriched);
-        let _ = writer
-            .update_vertex_with_labels(vid, enriched.clone(), labels, tx_l0)
-            .await?;
+        uni_common::core::schema::drop_engine_columns(&mut written);
         writer.record_property_effects(StatEntity::Vertex(vid), &effects, tx_l0);
-        Ok(enriched)
+        Ok(written)
     }
 
     /// Applies a property map to a vertex or edge entity bound to `variable` in `row`.
@@ -568,7 +569,6 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -589,24 +589,22 @@ impl Executor {
                 // earlier write removed.
                 let labels =
                     self.current_vertex_labels(vid, row.get(variable).unwrap_or(&Value::Null), ctx);
-                let enriched = self
-                    .write_vertex_props(
-                        vid,
-                        &labels,
-                        new_props,
-                        replace,
-                        &schema,
-                        writer,
-                        prop_manager,
-                        params,
-                        ctx,
-                        tx_l0,
-                        prefetched,
-                    )
-                    .await?;
+                let written = Self::write_vertex_props(
+                    vid,
+                    &labels,
+                    new_props,
+                    replace,
+                    &schema,
+                    writer,
+                    prop_manager,
+                    ctx,
+                    tx_l0,
+                    prefetched,
+                )
+                .await?;
                 // Update the in-memory row binding
                 if let Some(Value::Node(n)) = row.get_mut(variable) {
-                    n.properties = enriched.into_iter().filter(|(_, v)| !v.is_null()).collect();
+                    n.properties = written.into_iter().filter(|(_, v)| !v.is_null()).collect();
                 }
             }
             Some(Value::Edge(ref edge)) => {
@@ -1231,68 +1229,6 @@ impl Executor {
             },
         )
         .await
-    }
-
-    pub(crate) async fn enrich_properties_with_generated_columns(
-        &self,
-        label_name: &str,
-        properties: &mut HashMap<String, Value>,
-        prop_manager: &PropertyManager,
-        params: &uni_common::Params,
-        ctx: Option<&QueryContext>,
-    ) -> Result<()> {
-        let schema = self.storage.schema_manager().schema();
-
-        if let Some(props_meta) = schema.properties.get(label_name) {
-            let mut generators = Vec::new();
-            for (prop_name, meta) in props_meta {
-                if let Some(expr_str) = &meta.generation_expression {
-                    generators.push((prop_name.clone(), expr_str.clone()));
-                }
-            }
-
-            for (prop_name, expr_str) in generators {
-                let cache_key = (label_name.to_string(), prop_name.clone());
-                let expr = {
-                    let cache = self.gen_expr_cache.read().await;
-                    cache.get(&cache_key).cloned()
-                };
-
-                let expr = match expr {
-                    Some(e) => e,
-                    None => {
-                        let parsed = uni_cypher::parse_expression(&expr_str).map_err(|e| {
-                            crate::typed_error::anyhow_with(
-                                format!("Failed to parse generation expression: {}", e),
-                                e,
-                            )
-                        })?;
-                        let mut cache = self.gen_expr_cache.write().await;
-                        cache.insert(cache_key, parsed.clone());
-                        parsed
-                    }
-                };
-
-                let mut scope = HashMap::new();
-
-                // If expression has an explicit variable, use it as an object
-                if let Some(var) = expr.extract_variable() {
-                    scope.insert(var, Value::Map(properties.clone()));
-                } else {
-                    // No explicit variable - add properties directly to scope for bare references
-                    // e.g., "lower(email)" can reference "email" directly
-                    for (k, v) in properties.iter() {
-                        scope.insert(k.clone(), v.clone());
-                    }
-                }
-
-                let val = self
-                    .evaluate_expr(&expr, &scope, prop_manager, params, ctx)
-                    .await?;
-                properties.insert(prop_name, val);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) async fn execute_create_edge_type(&self, clause: CreateEdgeType) -> Result<()> {
@@ -2842,7 +2778,11 @@ impl Executor {
     }
 
     /// The one node binding: MERGE and CREATE built the same shape twice.
-    fn bind_node(vid: Vid, labels: &[String], props: uni_common::Properties) -> Value {
+    ///
+    /// The columns the engine fills are no properties of the node, so
+    /// `CREATE (n ..) RETURN n` does not show them.
+    fn bind_node(vid: Vid, labels: &[String], mut props: uni_common::Properties) -> Value {
+        uni_common::core::schema::drop_engine_columns(&mut props);
         Value::Node(uni_common::Node {
             vid,
             labels: labels.to_vec(),
@@ -3849,27 +3789,13 @@ impl Executor {
                             };
 
                             // DDL `DEFAULT`s for properties the pattern does not
-                            // name, before generated columns so those can read them.
+                            // name. The writer fills the generated columns.
                             schema.apply_property_defaults(
                                 n.labels.iter().map(String::as_str),
                                 &mut props,
                             );
 
-                            // Enrich with generated columns only for known labels
-                            for label_name in &n.labels {
-                                if schema.resolve_label(label_name).is_some() {
-                                    self.enrich_properties_with_generated_columns(
-                                        label_name,
-                                        &mut props,
-                                        prop_manager,
-                                        params,
-                                        ctx,
-                                    )
-                                    .await?;
-                                }
-                            }
-
-                            // Validate/coerce against declared types AFTER enrichment, so
+                            // Validate/coerce against declared types, so
                             // a type mismatch is rejected here rather than silently nulled
                             // (and the row dropped) at flush — issue #68.
                             let props = Self::coerce_and_validate_props(props, &schema, &n.labels)?;
@@ -4502,16 +4428,12 @@ impl Executor {
                     // Flush any pending writes for this var so the Labels op
                     // sees latest L0 state. Other variables' pending writes
                     // can keep waiting (they're independent).
-                    self.flush_pending_var(
+                    Self::flush_pending_var(
                         variable,
                         &mut pending_v,
                         &mut pending_e,
                         writer,
-                        prop_manager,
-                        params,
-                        ctx,
                         tx_l0,
-                        prefetched,
                     )
                     .await?;
 
@@ -4563,16 +4485,12 @@ impl Executor {
                 | SetItem::VariablePlus { variable, value } => {
                     // Flush this var's pending writes first so the
                     // replace/merge op sees them as latest L0 state.
-                    self.flush_pending_var(
+                    Self::flush_pending_var(
                         variable,
                         &mut pending_v,
                         &mut pending_e,
                         writer,
-                        prop_manager,
-                        params,
-                        ctx,
                         tx_l0,
-                        prefetched,
                     )
                     .await?;
 
@@ -4605,7 +4523,6 @@ impl Executor {
                         row,
                         writer,
                         prop_manager,
-                        params,
                         ctx,
                         tx_l0,
                         prefetched,
@@ -4624,8 +4541,7 @@ impl Executor {
         // Flush all remaining coalesced writes — one writer call per target,
         // each a full-row update.
         for (_var_name, pv) in pending_v {
-            self.write_pending_vertex(pv, writer, prop_manager, params, ctx, tx_l0)
-                .await?;
+            Self::write_pending_vertex(pv, writer, tx_l0).await?;
         }
         for (_var_name, pe) in pending_e {
             Self::write_pending_edge(pe, writer, tx_l0).await?;
@@ -4638,31 +4554,17 @@ impl Executor {
         Ok(())
     }
 
-    /// Write one coalesced vertex SET: refresh auto-embed targets, regenerate
-    /// generated columns, store the full row, and record the property side
-    /// effects of the keys the SET assigned.
+    /// Write one coalesced vertex SET: refresh auto-embed targets, store the
+    /// full row, and record the property side effects of the keys the SET
+    /// assigned.
     async fn write_pending_vertex(
-        &self,
         mut pv: PendingVertexSet,
         writer: &Writer,
-        prop_manager: &PropertyManager,
-        params: &uni_common::Params,
-        ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         // A SET that touches an auto-embed source column must refresh the
         // target embedding, or the write re-stores the stale vector.
         writer.refresh_embed_targets(&mut pv.props, &mut pv.touched, &pv.labels);
-        for label_name in &pv.labels {
-            self.enrich_properties_with_generated_columns(
-                label_name,
-                &mut pv.props,
-                prop_manager,
-                params,
-                ctx,
-            )
-            .await?;
-        }
         let effects: Vec<(Option<Value>, Option<Value>)> = pv
             .before
             .iter()
@@ -4707,22 +4609,15 @@ impl Executor {
     /// Called from the SET loop when about to process a Labels /
     /// Variable / VariablePlus item on `var`, so the subsequent op
     /// sees latest L0 state and ordering is preserved.
-    #[expect(clippy::too_many_arguments)]
     async fn flush_pending_var(
-        &self,
         var: &str,
         pending_v: &mut HashMap<String, PendingVertexSet>,
         pending_e: &mut HashMap<String, PendingEdgeSet>,
         writer: &Writer,
-        prop_manager: &PropertyManager,
-        _params: &uni_common::Params,
-        ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-        _prefetched: &Prefetch,
     ) -> Result<()> {
         if let Some(pv) = pending_v.remove(var) {
-            self.write_pending_vertex(pv, writer, prop_manager, _params, ctx, tx_l0)
-                .await?;
+            Self::write_pending_vertex(pv, writer, tx_l0).await?;
         }
         if let Some(pe) = pending_e.remove(var) {
             Self::write_pending_edge(pe, writer, tx_l0).await?;
@@ -4801,19 +4696,19 @@ impl Executor {
                     for prop_name in prop_names {
                         props.insert(prop_name.clone(), Value::Null);
                     }
-                }
-                // Compute effective properties (post-removal) for _all_props
-                let effective: HashMap<String, Value> = props
-                    .iter()
-                    .filter(|(_, v)| !v.is_null())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                if any_exist {
                     let labels = self.current_vertex_labels(vid, node_val, ctx);
-                    let _ = writer
+                    // `SET n.text = null` by another name: what was derived
+                    // from the property goes with it.
+                    let mut touched: HashSet<String> = prop_names.iter().cloned().collect();
+                    writer.refresh_embed_targets(&mut props, &mut touched, &labels);
+                    props = writer
                         .update_vertex_with_labels(vid, props, &labels, tx_l0)
                         .await?;
+                    uni_common::core::schema::drop_engine_columns(&mut props);
                 }
+                // Compute effective properties (post-removal) for _all_props
+                let effective: HashMap<String, Value> =
+                    props.into_iter().filter(|(_, v)| !v.is_null()).collect();
 
                 // Update the row's binding so the rest of the statement sees the
                 // post-REMOVE value. This reached into a `Value::Map` only, so a
@@ -5975,26 +5870,31 @@ impl Executor {
 /// per-row path; this preserves correctness for newly created VIDs,
 /// schemaless rows, multi-label corner cases, and non-Mutation callers
 /// that pass `&Prefetch::default()`.
+///
+/// The columns the engine fills are left out: the row is read to be written
+/// again, and the writer computes them from what is written.
 pub(crate) async fn read_vertex_props_with_prefetch(
     vid: Vid,
     prefetched: &Prefetch,
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
 ) -> Result<uni_common::Properties> {
-    match prefetched.vertex.get(&vid).cloned() {
+    let mut row = match prefetched.vertex.get(&vid).cloned() {
         Some(mut base) => {
             if let Some(l0) = uni_store::runtime::l0_visibility::accumulate_vertex_props(vid, ctx) {
                 for (k, v) in l0 {
                     base.insert(k, v);
                 }
             }
-            Ok(base)
+            base
         }
-        None => Ok(prop_manager
+        None => prop_manager
             .get_all_vertex_props_with_ctx(vid, ctx)
             .await?
-            .unwrap_or_default()),
-    }
+            .unwrap_or_default(),
+    };
+    uni_common::core::schema::drop_engine_columns(&mut row);
+    Ok(row)
 }
 
 /// Edge equivalent of [`read_vertex_props_with_prefetch`]. On a hit, layer
@@ -6007,20 +5907,22 @@ pub(crate) async fn read_edge_props_with_prefetch(
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
 ) -> Result<uni_common::Properties> {
-    match prefetched.edge.get(&eid).cloned() {
+    let mut row = match prefetched.edge.get(&eid).cloned() {
         Some(mut base) => {
             if let Some(l0) = uni_store::runtime::l0_visibility::accumulate_edge_props(eid, ctx) {
                 for (k, v) in l0 {
                     base.insert(k, v);
                 }
             }
-            Ok(base)
+            base
         }
-        None => Ok(prop_manager
+        None => prop_manager
             .get_all_edge_props_with_ctx(eid, ctx)
             .await?
-            .unwrap_or_default()),
-    }
+            .unwrap_or_default(),
+    };
+    uni_common::core::schema::drop_engine_columns(&mut row);
+    Ok(row)
 }
 
 /// The write path's rule for a value of a declared property: `val` in the

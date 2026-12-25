@@ -4663,36 +4663,60 @@ pub fn is_reserved_property_name(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+/// Whether `name` is a column the engine fills from a row's other properties
+/// (see [`RESERVED_PROPERTY_PREFIXES`]).
+///
+/// Its value belongs to the engine: a caller's write of one is refused
+/// ([`check_written_property_names`]), a row read back to be written again
+/// loses it ([`drop_engine_columns`]) and gets a new one, and it is not part
+/// of a row's content UID.
+#[must_use]
+pub fn is_engine_column_name(name: &str) -> bool {
+    RESERVED_PROPERTY_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Drops the columns the engine fills from a row read back from storage.
+///
+/// For a path that reads a row to write it again: the write computes them
+/// anew, and refuses a row that carries them.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::{Properties, Value};
+/// use uni_common::core::schema::drop_engine_columns;
+///
+/// let mut row = Properties::from([
+///     ("email".to_owned(), Value::String("A@x".into())),
+///     ("_gen_LOWER_email_1".to_owned(), Value::String("a@x".into())),
+/// ]);
+/// drop_engine_columns(&mut row);
+/// assert_eq!(row.len(), 1);
+/// ```
+pub fn drop_engine_columns(row: &mut crate::Properties) {
+    row.retain(|name, _| !is_engine_column_name(name));
+}
+
 /// Reject a write whose property map uses a reserved key (see
 /// [`is_reserved_property_name`]).
 ///
-/// A [`RESERVED_PROPERTY_PREFIXES`] name the schema declares is the engine's
-/// own column (a generated property's `_gen_*`, a MUVERA index's `__fde_*`)
-/// and is allowed: the engine writes it, and a write that stages an entity's
-/// current properties back carries it. An undeclared name of those families,
-/// a derived one ([`is_derived_property_name`]), which no row carries, and
-/// every [`RESERVED_PROPERTY_NAMES`] entry are refused.
+/// Every reserved name is refused, whether or not the schema declares it. The
+/// engine's own columns (a generated property's `_gen_*`, a MUVERA index's
+/// `__fde_*`) are declared, and a caller's value for one would stand in for
+/// the one the engine computes; the engine adds them after this check.
 ///
 /// A name that only ends like an engine's column is none: `` `a._vid` `` is a
-/// property like any other, and undeclared, since a declared name has no dot.
+/// property like any other.
 ///
 /// # Errors
 ///
 /// Returns [`crate::UniError::InvalidIdentifier`] naming the first reserved key.
 pub fn check_written_property_names<'a>(
     keys: impl IntoIterator<Item = &'a String>,
-    schema: &Schema,
 ) -> std::result::Result<(), crate::UniError> {
-    let refused = |k: &str| {
-        RESERVED_PROPERTY_NAMES.contains(&k)
-            || is_derived_property_name(k)
-            || (is_reserved_property_name(k)
-                && !schema
-                    .properties
-                    .values()
-                    .any(|props| props.contains_key(k)))
-    };
-    match keys.into_iter().find(|k| refused(k)) {
+    match keys.into_iter().find(|k| is_reserved_property_name(k)) {
         Some(name) => Err(crate::UniError::reserved_property_name(name)),
         None => Ok(()),
     }
@@ -5362,6 +5386,20 @@ mod tests {
         assert_eq!(meta.r#type, vec4);
         assert!(meta.nullable);
         Ok(())
+    }
+
+    #[test]
+    fn a_written_name_the_engine_reserves_is_refused() {
+        let check = |name: &str| check_written_property_names([&name.to_owned()]);
+        for name in ["_vid", "_gen_LOWER_a_1", "__fde_i", "__jfts_a", "__key_a"] {
+            assert!(
+                matches!(check(name), Err(crate::UniError::InvalidIdentifier { name: n, .. }) if n == name),
+                "{name}"
+            );
+        }
+        for name in ["name", "_id", "ext_id", "a._gen_b", "_genre", "__fd"] {
+            assert!(check(name).is_ok(), "{name}");
+        }
     }
 
     #[tokio::test]

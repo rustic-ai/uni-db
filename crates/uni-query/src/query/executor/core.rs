@@ -5,11 +5,9 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::RwLock;
 use uni_algo::algo::AlgorithmRegistry;
 use uni_common::Value;
 use uni_common::semantics::{equivalence_key, order_key};
-use uni_cypher::ast::Expr;
 use uni_store::PropertyManager;
 use uni_store::QueryContext;
 use uni_store::runtime::l0_manager::L0Manager;
@@ -264,9 +262,6 @@ impl Accumulator {
     }
 }
 
-/// Cache key for parsed generation expressions: (label_name, property_name)
-pub(crate) type GenExprCacheKey = (String, String);
-
 /// Query executor: runs logical plans against a Uni storage backend.
 ///
 /// `Executor` bridges the logical query plan produced by [`crate::query::planner::QueryPlanner`]
@@ -292,8 +287,6 @@ pub struct Executor {
     pub(crate) algo_registry: Arc<AlgorithmRegistry>,
     pub(crate) use_transaction: bool,
     pub(crate) config: uni_common::config::UniConfig,
-    /// Cache for parsed generation expressions to avoid re-parsing on every row
-    pub(crate) gen_expr_cache: Arc<RwLock<HashMap<GenExprCacheKey, Expr>>>,
     /// External procedure registry for test/user-defined procedures.
     pub(crate) procedure_registry: Option<Arc<ProcedureRegistry>>,
     /// Uni-Xervo runtime used by vector auto-embedding paths.
@@ -423,7 +416,6 @@ impl Clone for Executor {
             algo_registry: self.algo_registry.clone(),
             use_transaction: self.use_transaction,
             config: self.config.clone(),
-            gen_expr_cache: self.gen_expr_cache.clone(),
             procedure_registry: self.procedure_registry.clone(),
             xervo_runtime: self.xervo_runtime.clone(),
             // Fresh warnings per clone — see struct doc.
@@ -489,7 +481,6 @@ impl Executor {
             algo_registry: Arc::new(AlgorithmRegistry::new()),
             use_transaction: false,
             config: uni_common::config::UniConfig::default(),
-            gen_expr_cache: Arc::new(RwLock::new(HashMap::new())),
             procedure_registry: Some(proc_registry),
             xervo_runtime: None,
             warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -560,7 +551,6 @@ impl Executor {
             algo_registry: Arc::clone(&self.algo_registry),
             use_transaction: self.use_transaction,
             config: self.config.clone(),
-            gen_expr_cache: Arc::clone(&self.gen_expr_cache),
             procedure_registry: self.procedure_registry.clone(),
             xervo_runtime: self.xervo_runtime.clone(),
             warnings: Arc::new(std::sync::Mutex::new(Vec::new())),

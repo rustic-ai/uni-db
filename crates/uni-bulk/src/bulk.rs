@@ -918,7 +918,7 @@ impl BulkWriter {
         // constraint validation is on: it is a storage collision, not a
         // constraint (see `RESERVED_PROPERTY_NAMES`).
         for props in &vertices {
-            uni_common::core::schema::check_written_property_names(props.keys(), &schema)?;
+            uni_common::core::schema::check_written_property_names(props.keys())?;
         }
 
         // Every declared value in the form a Cypher write stores (a float
@@ -941,6 +941,9 @@ impl BulkWriter {
         writer
             .fill_auto_embeddings(std::slice::from_ref(&label.to_string()), &mut vertices)
             .await?;
+        // The columns the engine computes from the others, after the name check
+        // above refused a caller's.
+        writer.fill_generated_columns(std::slice::from_ref(&label.to_string()), &mut vertices)?;
 
         // Vector dimensions are a type check, not a constraint: a
         // wrong-length vector would be nulled by the Arrow converters at
@@ -1418,10 +1421,7 @@ impl BulkWriter {
         // Unconditional, as for vertices: reserved names, the declared form
         // and vector dimensions.
         for edge in edges.iter_mut() {
-            uni_common::core::schema::check_written_property_names(
-                edge.properties.keys(),
-                &schema,
-            )?;
+            uni_common::core::schema::check_written_property_names(edge.properties.keys())?;
             Writer::put_in_declared_form(&schema, [edge_type], &mut edge.properties)?;
         }
         // Dimensions are checked on every load; the constraint check that

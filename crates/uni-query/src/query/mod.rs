@@ -22,6 +22,7 @@ pub mod df_udwf_plugin;
 pub mod diagnostics;
 pub mod eval_cx;
 pub mod executor;
+pub mod generated_columns;
 pub mod locy_planner;
 pub mod planner;
 pub mod planner_locy_types;

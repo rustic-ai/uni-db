@@ -964,6 +964,14 @@ impl UniInner {
                 .set_xervo_runtime(runtime.clone())
                 .map_err(UniError::Internal)?;
         }
+        forked_writer
+            .set_generated_columns(Arc::new(
+                uni_query::query::generated_columns::GeneratedColumnEvaluator::new(
+                    Arc::clone(&self.plugin_registry),
+                    Arc::clone(&self.custom_functions),
+                ),
+            ))
+            .map_err(UniError::Internal)?;
 
         // Phase 2 Day 6: replay any persisted WAL entries for this
         // fork into the freshly-built L0. Without this, a process
@@ -3536,6 +3544,16 @@ impl UniBuilder {
                 .set_xervo_runtime(runtime.clone())
                 .map_err(UniError::Internal)?;
         }
+        // The writer computes the columns of expression indexes on every write
+        // route, with this database's functions.
+        writer
+            .set_generated_columns(Arc::new(
+                uni_query::query::generated_columns::GeneratedColumnEvaluator::new(
+                    Arc::clone(&plugin_registry),
+                    Arc::clone(&custom_functions),
+                ),
+            ))
+            .map_err(UniError::Internal)?;
 
         // Replay the WAL to restore *committed* mutations that had not yet been
         // flushed to L1. The WAL is appended at commit time, and only entries
