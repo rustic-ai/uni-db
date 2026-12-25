@@ -200,6 +200,153 @@ async fn a_window_stands_in_every_kind_of_expression() -> Result<()> {
     Ok(())
 }
 
+/// The integer a window or an aggregate counts, ranks or picks is an integer
+/// like any other, below zero too, in whatever reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integer_a_window_or_an_aggregate_hands_out_is_signed() -> Result<()> {
+    // Each function, and what it answers for each of the three nodes.
+    let functions = [
+        ("row_number() OVER (ORDER BY n.i)", "n.i"),
+        ("rank() OVER (ORDER BY n.i)", "n.i"),
+        ("dense_rank() OVER (ORDER BY n.i)", "n.i"),
+        ("ntile(3) OVER (ORDER BY n.i)", "n.i"),
+        ("lag(n.i + 1, 1, 1) OVER (ORDER BY n.i)", "n.i"),
+        ("lead(n.i - 1, 1, 3) OVER (ORDER BY n.i)", "n.i"),
+        ("first_value(n.i) OVER (PARTITION BY n.i)", "n.i"),
+        ("last_value(n.i) OVER (PARTITION BY n.i)", "n.i"),
+        ("nth_value(n.i, 1) OVER (PARTITION BY n.i)", "n.i"),
+        ("count(*) OVER (ORDER BY n.i)", "n.i"),
+        ("count(n) OVER (ORDER BY n.i)", "n.i"),
+        ("count(DISTINCT n.i) OVER (PARTITION BY n.i)", "1"),
+        ("sum(n.i) OVER (PARTITION BY n.i)", "n.i"),
+        ("min(n.i) OVER (PARTITION BY n.i)", "n.i"),
+        ("max(n.i) OVER (ORDER BY n.i)", "n.i"),
+        ("max(id(n)) OVER (PARTITION BY n.i)", "id(n)"),
+        ("count(*)", "1"),
+        ("count(n)", "1"),
+        ("count(DISTINCT n.s)", "1"),
+        ("sum(n.i)", "n.i"),
+        ("min(n.i)", "n.i"),
+        ("max(n.i)", "n.i"),
+        ("percentileDisc(n.i, 0.5)", "n.i"),
+        ("size(collect(n.i))", "1"),
+    ];
+    let around = [
+        "<f>",
+        "-<f>",
+        "<f> * -1",
+        "-1 * <f>",
+        "<f> + -5",
+        "<f> - 5",
+        "<f> / -1",
+        "<f> % 2",
+        "abs(<f> * -1)",
+        "<f> = -1",
+        "-1 = <f>",
+        "<f> <> -1",
+        "<f> > -1",
+        "-1 >= <f>",
+        "<f> < 1.5",
+        "CASE WHEN n.i > 1 THEN <f> ELSE -1 END",
+        "CASE WHEN n.i > 1 THEN -1 ELSE <f> END",
+        "CASE <f> WHEN -1 THEN 0 ELSE <f> END",
+        "<f> IN [-1, 1]",
+        "-1 IN [<f>, 1]",
+        "[<f>, -1]",
+        "coalesce(<f>, -1)",
+    ]
+    .join(", ");
+    let mut wrong = Vec::new();
+    for (declared, flushed) in [(false, false), (true, true)] {
+        let db = stored(declared, flushed).await?;
+        let session = db.session();
+        for (function, answer) in functions {
+            for clauses in [
+                "RETURN [<e>] AS v ORDER BY n.i",
+                "RETURN [<e>] AS v, n.i AS i ORDER BY i",
+                "WITH n.i AS i, <f> AS x WITH {i: i} AS n, x RETURN [<x>] AS v ORDER BY n.i",
+                "RETURN n.i AS v, <f> AS x ORDER BY <e>, n.i DESC",
+                "RETURN DISTINCT n.i AS v, <f> AS x ORDER BY x * -1, v",
+            ] {
+                // Without `n.i` beside it an aggregate has but one group.
+                if !function.contains("OVER") && clauses.ends_with("AS v ORDER BY n.i") {
+                    continue;
+                }
+                let of = |f: &str| {
+                    let clauses = clauses
+                        .replace("<e>", &around)
+                        .replace("<x>", &around.replace("<f>", "x"))
+                        .replace("<f>", f);
+                    format!("MATCH (n:W) {clauses}")
+                };
+                let want = values(&session, &of(answer)).await?;
+                let query = of(function);
+                match values(&session, &query).await {
+                    Ok(got) if got == want => {}
+                    got => wrong.push(format!("{query}: {got:?}, not {want:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// What a `DISTINCT` projects can be sorted on as it is written, whole or as a
+/// part, whether it is computed for a row, a group or a window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_by_after_distinct_repeats_any_projected_expression() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let mut wrong = Vec::new();
+    for expr in [
+        "n.i * 2",
+        "size([x IN n.l WHERE x > n.i]) + n.i * 10",
+        "reduce(t = n.i, x IN [1, 2] | t + x)",
+        "CASE WHEN n.i > 2 THEN 9 ELSE n.i END",
+        "sum(n.i)",
+        "sum(n.i) + count(*)",
+        "size([x IN collect(n.i) WHERE x > 0]) + sum(n.i)",
+        "rank() OVER (ORDER BY n.i)",
+        "row_number() OVER (ORDER BY n.i) * 3",
+        "max(n.i) OVER (PARTITION BY n.i)",
+        "n.i + max(n.i) OVER ()",
+        "sum(count(*)) OVER (ORDER BY n.i)",
+    ] {
+        for (order, whole, want) in [
+            ("<e>", true, [1, 2, 3]),
+            ("<e> DESC", true, [3, 2, 1]),
+            ("v DESC", true, [3, 2, 1]),
+            ("-(<e>)", false, [3, 2, 1]),
+            ("(<e>) * -1 + 0 * v", false, [3, 2, 1]),
+        ] {
+            let order = order.replace("<e>", expr);
+            let mut queries = vec![
+                format!(
+                    "MATCH (n:W) WITH DISTINCT n.i AS i, {expr} AS v ORDER BY {order} RETURN i"
+                ),
+                format!("MATCH (n:W) RETURN n.i AS i, {expr} AS v ORDER BY {order}"),
+                format!("MATCH (n:W) WITH n.i AS i, {expr} AS v ORDER BY {order} RETURN i"),
+            ];
+            // `RETURN DISTINCT` leaves `n` out of scope, so only a whole
+            // projected expression can name it.
+            if whole {
+                queries.push(format!(
+                    "MATCH (n:W) RETURN DISTINCT n.i AS i, {expr} AS v ORDER BY {order}"
+                ));
+            }
+            for query in queries {
+                match values(&session, &query).await {
+                    Ok(got) if got == want.map(Value::Int) => {}
+                    got => wrong.push(format!("{query}: {got:?}, not {want:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A window beside an aggregate runs over the groups; `g` is 0 for one node
 /// and 1 for two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

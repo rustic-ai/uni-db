@@ -331,6 +331,32 @@ fn sum_of_nothing_is_zero(
     ))
 }
 
+/// The constant `expr` in the encoding of any value.
+///
+/// It stands in for a value of an encoded column. DataFusion casts the default
+/// of `lag` and `lead` to the column's type, which made the bytes of the integer
+/// the encoding. Null and what is no literal are returned as they are.
+///
+/// # Errors
+///
+/// For a literal that is no Cypher value.
+fn encoded_constant(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Literal, lit};
+    match expr.downcast_ref::<Literal>().map(Literal::value) {
+        None | Some(ScalarValue::LargeBinary(_)) => Ok(Arc::clone(expr)),
+        Some(value) if value.is_null() => Ok(Arc::clone(expr)),
+        Some(value) => {
+            let value = uni_query_functions::df_udfs::scalar_to_value(value)?;
+            Ok(lit(ScalarValue::LargeBinary(Some(
+                uni_common::cypher_value_codec::encode(&value),
+            ))))
+        }
+    }
+}
+
 /// Tags each row entering an `OPTIONAL MATCH` with a unique id, when this
 /// traversal is the clause's first hop.
 ///
@@ -8531,6 +8557,8 @@ impl HybridPhysicalPlanner {
         )> = Vec::new();
         // Output names of the `sum` windows, whose NULL becomes 0 below.
         let mut sum_columns: HashSet<String> = HashSet::new();
+        // Those of the windows that number rows, whose `UInt64` becomes `Int64`.
+        let mut number_columns: HashSet<String> = HashSet::new();
 
         for expr in window_exprs {
             let Expr::FunctionCall {
@@ -8646,7 +8674,7 @@ impl HybridPhysicalPlanner {
                 window_fn_def = WindowFunctionDefinition::AggregateUDF(Arc::new(udaf));
             }
 
-            let physical_args = if compiled_args.is_empty() && is_aggregate {
+            let mut physical_args = if compiled_args.is_empty() && is_aggregate {
                 // `count(*)` counts rows.
                 vec![datafusion::physical_expr::expressions::lit(1_i64)]
             } else {
@@ -8670,6 +8698,13 @@ impl HybridPhysicalPlanner {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
+
+            if let ("lag" | "lead", [column, _, default]) =
+                (name_lower.as_str(), physical_args.as_mut_slice())
+                && column.data_type(&input_schema)? == DataType::LargeBinary
+            {
+                *default = encoded_constant(default)?;
+            }
 
             // Over a column of any value, `min` and `max` order the values, where
             // DataFusion's own order their encodings.
@@ -8795,8 +8830,14 @@ impl HybridPhysicalPlanner {
                 }
             }
 
-            if name_lower == "sum" {
-                sum_columns.insert(window_expr.name().to_string());
+            match name_lower.as_str() {
+                "sum" => {
+                    sum_columns.insert(window_expr.name().to_string());
+                }
+                "row_number" | "rank" | "dense_rank" | "ntile" => {
+                    number_columns.insert(window_expr.name().to_string());
+                }
+                _ => {}
             }
             window_specs.push((window_expr, required_ordering));
         }
@@ -8825,8 +8866,10 @@ impl HybridPhysicalPlanner {
         }
 
         // A `sum` window over a frame with no non-null value is 0, as the grouped
-        // `sum` is (see `sum_of_nothing_is_zero`), not SQL's NULL.
-        if sum_columns.is_empty() {
+        // `sum` is (see `sum_of_nothing_is_zero`), not SQL's NULL. And Cypher has
+        // one integer type: beside a `UInt64`, the engine's type of ids, `-1` was
+        // cast to it and failed.
+        if sum_columns.is_empty() && number_columns.is_empty() {
             return Ok(plan);
         }
         let schema = plan.schema();
@@ -8838,6 +8881,9 @@ impl HybridPhysicalPlanner {
             );
             if sum_columns.contains(field.name()) {
                 column = sum_of_nothing_is_zero(column, field.data_type())?;
+            } else if number_columns.contains(field.name()) {
+                column =
+                    datafusion::physical_expr::expressions::cast(column, &schema, DataType::Int64)?;
             }
             proj_exprs.push((column, field.name().clone()));
         }
