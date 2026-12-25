@@ -59,6 +59,7 @@ pub use query::df_udfs_plugin::{
     find_plugin_aggregate, is_callable_name, is_plugin_aggregate, resolve_plugin,
     resolve_plugin_in_scope, scoped_with_locy_context, user_algorithm_in, user_procedure_in,
 };
+pub use query::eval_cx::EvalCx;
 pub use query::planner::{
     CostEstimates, CountExpr, ExplainOutput, ForkIndexLookup, FusionKind, IndexUsage, LogicalPlan,
     ParamBinding, PlannerEnv, QueryPlanner, VariableInfo, VariableType, fuse_create_set,

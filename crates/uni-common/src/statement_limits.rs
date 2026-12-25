@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! What the running statement may still use: memory, and time.
+//! What the running statement may still use: memory, and time. And its clock.
 //!
 //! An operator reserves in the statement's memory pool and checks its deadline
 //! between batches. The code that evaluates an expression has neither at hand:
@@ -14,9 +14,15 @@
 //! - [`OutputSize`] for a result that grows in a loop;
 //! - [`check`] in a loop that may run long.
 //!
+//! The instant the statement started at travels with them, since it is needed
+//! in the same places: `datetime()` has one value for a statement however it is
+//! evaluated ([`statement_time`]). A statement that another one runs (a trigger's
+//! action, a procedure's query, a Locy rule's body) takes the clock of the outer
+//! one.
+//!
 //! With no statement installed (a plugin's own thread, a unit test) an
-//! allocation is held to the default of `UniConfig::max_query_memory`, and no
-//! deadline applies.
+//! allocation is held to the default of `UniConfig::max_query_memory`, no
+//! deadline applies, and the clock is the wall clock.
 
 // Rust guideline compliant
 
@@ -27,6 +33,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use crate::api::error::UniError;
 use crate::open_calls::StartedIn;
@@ -55,6 +63,7 @@ pub struct StatementLimits {
     used: Option<Arc<Used>>,
     /// The guest calls the statement was started in: see [`crate::open_calls`].
     started_in: Option<Arc<StartedIn>>,
+    started: DateTime<Utc>,
 }
 
 impl fmt::Debug for StatementLimits {
@@ -62,6 +71,7 @@ impl fmt::Debug for StatementLimits {
         f.debug_struct("StatementLimits")
             .field("max_bytes", &self.max_bytes)
             .field("timeout", &self.timeout)
+            .field("started", &self.started)
             .finish_non_exhaustive()
     }
 }
@@ -72,6 +82,7 @@ impl StatementLimits {
     ///
     /// Made where the statement starts: they note the guest calls the running
     /// code is inside of ([`crate::open_calls`]).
+    /// The clock is that of the statement running on this thread, or now.
     #[must_use]
     pub fn new(max_bytes: usize, timeout: Duration) -> Self {
         Self {
@@ -80,7 +91,21 @@ impl StatementLimits {
             interrupted: None,
             used: None,
             started_in: StartedIn::here().map(Arc::new),
+            started: statement_time(),
         }
+    }
+
+    /// Sets the statement's clock to `started`.
+    #[must_use]
+    pub fn with_statement_time(mut self, started: DateTime<Utc>) -> Self {
+        self.started = started;
+        self
+    }
+
+    /// The statement's clock: see [`statement_time`].
+    #[must_use]
+    pub fn statement_time(&self) -> DateTime<Utc> {
+        self.started
     }
 
     /// Asks `interrupted` whether the statement must stop.
@@ -216,6 +241,29 @@ pub fn current() -> Option<Arc<StatementLimits>> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// The instant the statement on this thread started at.
+///
+/// What every constructor of the current time answers from (`datetime()`,
+/// `date()`, ...), so that they agree throughout a statement. The wall clock
+/// when no statement is installed.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::time::Duration;
+/// use uni_common::statement_limits::{StatementLimits, statement_time};
+///
+/// let limits = Arc::new(StatementLimits::new(0, Duration::ZERO));
+/// limits.enter(|| assert_eq!(statement_time(), limits.statement_time()));
+/// ```
+#[must_use]
+pub fn statement_time() -> DateTime<Utc> {
+    CURRENT
+        .with(|c| c.borrow().as_ref().map(|limits| limits.started))
+        .unwrap_or_else(Utc::now)
+}
+
 /// Refuses an allocation of `bytes` that the statement has no room for.
 ///
 /// Nothing is held: this asks before allocating, it does not account.
@@ -345,6 +393,18 @@ mod tests {
             assert!(reserve(101).is_err());
         });
         assert!(reserve(101).is_ok());
+    }
+
+    #[test]
+    fn a_statement_within_another_has_its_clock() {
+        let long_ago = DateTime::UNIX_EPOCH;
+        let outer = StatementLimits::new(0, Duration::ZERO).with_statement_time(long_ago);
+        Arc::new(outer).enter(|| {
+            let inner = Arc::new(StatementLimits::new(0, Duration::ZERO));
+            assert_eq!(inner.statement_time(), long_ago);
+            inner.enter(|| assert_eq!(statement_time(), long_ago));
+        });
+        assert!(statement_time() > long_ago);
     }
 
     #[test]
