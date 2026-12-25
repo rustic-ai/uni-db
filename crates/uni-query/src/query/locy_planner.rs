@@ -390,7 +390,7 @@ fn infer_yield_type(
     schema: &Schema,
     var_labels: &EntityScopes,
 ) -> DataType {
-    let mut visited = HashSet::new();
+    let mut visited = VisitedColumns::new();
     infer_yield_type_rec(
         name,
         first_clause,
@@ -419,7 +419,7 @@ fn infer_yield_type_rec(
     is_key: bool,
     schema: &Schema,
     var_labels: &EntityScopes,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> DataType {
     // FOLD outputs — type depends on the aggregate function.
     // COUNT/MCOUNT produce Int64; SUM/MSUM/AVG produce Float64, but SUM/MSUM
@@ -640,7 +640,7 @@ fn arithmetic_yield_type(
     rule_catalog: &HashMap<String, CompiledRule>,
     schema: &Schema,
     var_labels: &EntityScopes,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> Option<DataType> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Kind {
@@ -657,7 +657,7 @@ fn arithmetic_yield_type(
         rule_catalog: &HashMap<String, CompiledRule>,
         schema: &Schema,
         var_labels: &EntityScopes,
-        visited: &mut HashSet<String>,
+        visited: &mut VisitedColumns,
     ) -> Option<Kind> {
         let of_type = |dt: DataType| match dt {
             DataType::Int64 | DataType::Int32 | DataType::UInt64 => Some(Kind::Int),
@@ -791,14 +791,20 @@ fn infer_is_ref_value_col_type(
     clause: &CompiledClause,
     rule_catalog: &HashMap<String, CompiledRule>,
     schema: &Schema,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> Option<DataType> {
     let (rule_name, col) = plan_sourced_column(clause, var)?;
     let rule = rule_catalog.get(rule_name)?;
-    if !visited.insert(format!("{rule_name}::{col}")) {
-        return Some(DataType::LargeUtf8); // cycle guard
-    }
-    let Some(src_clause) = rule.clauses.first() else {
+    let id = format!("{rule_name}::{col}");
+    // The type the rule declares, over all its clauses; while that is being
+    // worked out, a reference back to the column takes its first clause's.
+    let clauses = match visited.get(&id) {
+        Some(ColumnVisit::Done(dt)) => return Some(dt.clone()),
+        Some(ColumnVisit::FirstClause) => return Some(DataType::LargeUtf8), // cycle guard
+        Some(ColumnVisit::AllClauses) => 1,
+        None => rule.clauses.len(),
+    };
+    let Some(first_clause) = rule.clauses.first() else {
         return Some(DataType::LargeUtf8);
     };
     let is_key = rule
@@ -806,21 +812,94 @@ fn infer_is_ref_value_col_type(
         .iter()
         .any(|yc| yc.is_key && yc.name == col);
     let src_node_vars = collect_node_vars(&rule.clauses);
-    let src_fold: HashSet<&str> = src_clause.fold.iter().map(|fb| fb.name.as_str()).collect();
     let src_along = along_column_types(&rule.clauses, schema);
-    let src_var_labels = clause_var_labels(src_clause);
-    Some(infer_yield_type_rec(
-        col,
-        src_clause,
-        &src_node_vars,
-        &src_fold,
-        &src_along,
-        rule_catalog,
-        is_key,
-        schema,
-        &src_var_labels,
-        visited,
-    ))
+    let clauses = if clauses < 2
+        || src_along.contains_key(col)
+        || rule_fold_layout(rule).iter().any(|(_, name)| name == col)
+        || clause_folds_into(first_clause, col)
+    {
+        std::slice::from_ref(first_clause)
+    } else {
+        &rule.clauses[..]
+    };
+    visited.insert(
+        id.clone(),
+        if clauses.len() > 1 {
+            ColumnVisit::AllClauses
+        } else {
+            ColumnVisit::FirstClause
+        },
+    );
+    let types: Vec<DataType> = clauses
+        .iter()
+        .map(|src_clause| {
+            let src_fold: HashSet<&str> =
+                src_clause.fold.iter().map(|fb| fb.name.as_str()).collect();
+            infer_yield_type_rec(
+                col,
+                src_clause,
+                &src_node_vars,
+                &src_fold,
+                &src_along,
+                rule_catalog,
+                is_key,
+                schema,
+                &clause_var_labels(src_clause),
+                visited,
+            )
+        })
+        .collect();
+    let is_prob = rule
+        .yield_schema
+        .iter()
+        .any(|yc| yc.is_prob && yc.name == col);
+    let dt = unify_column_types(&types, is_prob);
+    visited.insert(id, ColumnVisit::Done(dt.clone()));
+    Some(dt)
+}
+
+/// Whether a YIELD item of `clause` fills `column` from one of its FOLDs.
+fn clause_folds_into(clause: &CompiledClause, column: &str) -> bool {
+    let RuleOutput::Yield(yc) = &clause.output else {
+        return false;
+    };
+    let fold_names: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
+    resolve_yield_column_names(&yc.items)
+        .iter()
+        .zip(&yc.items)
+        .any(|(name, item)| name == column && expr_references_fold_output(&item.expr, &fold_names))
+}
+
+/// The one type of a column whose clauses compute `types`.
+///
+/// Integers beside floats keep their own spelling and their exact value in a
+/// Cypher value, as in Cypher's `UNION`; `numeric`, for a probability or an
+/// aggregate's input, makes them floats instead.
+fn unify_column_types(types: &[DataType], numeric: bool) -> DataType {
+    match types {
+        [first, rest @ ..] if rest.iter().all(|t| t == first) => first.clone(),
+        _ if numeric
+            && types
+                .iter()
+                .all(|t| matches!(t, DataType::Int64 | DataType::Float64)) =>
+        {
+            DataType::Float64
+        }
+        _ => DataType::LargeBinary,
+    }
+}
+
+/// How far the type of a rule's column has been worked out, by `rule::column`.
+type VisitedColumns = HashMap<String, ColumnVisit>;
+
+/// See [`VisitedColumns`].
+#[derive(Debug, Clone)]
+enum ColumnVisit {
+    /// Its clauses are being typed.
+    AllClauses,
+    /// Its first clause is being typed, for a reference back to it.
+    FirstClause,
+    Done(DataType),
 }
 
 /// The Arrow type a YIELD expression computes, as the expression compiler
@@ -1853,9 +1932,9 @@ fn rule_fold_layout(rule: &CompiledRule) -> Vec<(String, String)> {
 /// Each clause infers its column types from its own expressions, and the
 /// clauses' batches are then unioned, so two clauses typing one column
 /// differently fail ("concatenate arrays of different data types"): `r.w` of
-/// a property no schema declares is a Cypher value, `e.w + 1` a float. Mixed
-/// integers and floats unify to a float, anything else to a Cypher value,
-/// which carries any value. A column every clause types the same is absent,
+/// a property no schema declares is a Cypher value, `e.w + 1` a float. They
+/// unify to a Cypher value, which carries any value; only the integers and
+/// floats of a PROB column or a FOLD input unify to a float. A column every clause types the same is absent,
 /// so a rule whose clauses agree plans as before. Seeded FOLD columns and
 /// ALONG columns are unified separately (`fold_input_column_types`,
 /// `along_column_types`); `COLLECT` keeps its elements' type.
@@ -1878,6 +1957,12 @@ fn clause_column_types(
     // MATCH `p`, and unify a node column into a Cypher value.
     let node_vars = collect_node_vars(&rule.clauses);
     let mut types: HashMap<String, Vec<DataType>> = HashMap::new();
+    let mut numeric: HashSet<String> = rule
+        .yield_schema
+        .iter()
+        .filter(|yc| yc.is_prob)
+        .map(|yc| yc.name.clone())
+        .collect();
     for clause in &rule.clauses {
         let RuleOutput::Yield(yc) = &clause.output else {
             continue;
@@ -1915,6 +2000,7 @@ fn clause_column_types(
             if !has_argument || fold_function_name(&fb.aggregate).as_deref() == Some("COLLECT") {
                 continue;
             }
+            numeric.insert(fb.name.clone());
             types
                 .entry(fb.name.clone())
                 .or_default()
@@ -1925,14 +2011,7 @@ fn clause_column_types(
         .into_iter()
         .filter(|(_, tys)| tys.iter().any(|t| *t != tys[0]))
         .map(|(name, tys)| {
-            let numeric = tys
-                .iter()
-                .all(|t| matches!(t, DataType::Int64 | DataType::Float64));
-            let ty = if numeric {
-                DataType::Float64
-            } else {
-                DataType::LargeBinary
-            };
+            let ty = unify_column_types(&tys, numeric.contains(&name));
             (name, ty)
         })
         .collect()
@@ -4679,12 +4758,20 @@ fn yield_schema_to_arrow_from_rule(
     // A column some clause folds into is typed by that fold, even when the
     // first clause only seeds it; see `fold_input_column_types`.
     let fold_types = fold_input_column_types(target_rule, rule_catalog, schema);
+    // As `build_rule` declares a column its clauses type differently.
+    let unified = clause_column_types(target_rule, rule_catalog, schema);
 
     let fields: Vec<Field> = target_rule
         .yield_schema
         .iter()
         .map(|yc| {
             if let Some(dt) = fold_types.get(&yc.name).filter(|_| !yc.is_key) {
+                return Field::new(&yc.name, dt.clone(), true);
+            }
+            if let Some(dt) = unified
+                .get(&yc.name)
+                .filter(|_| !fold_names.contains(yc.name.as_str()))
+            {
                 return Field::new(&yc.name, dt.clone(), true);
             }
             let dt = match first_clause {
