@@ -37,7 +37,7 @@ use crate::traits::locy::{
 use crate::traits::operator::OptimizerRuleProvider;
 use crate::traits::procedure::{ProcedurePlugin, ProcedureSignature};
 use crate::traits::scalar::{FnSignature, ScalarPluginFn};
-use crate::traits::trigger::TriggerPlugin;
+use crate::traits::trigger::{TriggerEventMask, TriggerPlugin};
 use crate::traits::types::LogicalTypeProvider;
 use crate::traits::window::{WindowPluginFn, WindowSignature};
 
@@ -605,9 +605,25 @@ impl<'a> PluginRegistrar<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Trigger`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Trigger`] is absent,
+    /// and [`PluginError::SurfaceUnsupported`] for a subscription to
+    /// `PROPERTY_CHANGE` without `NODE_UPDATE` or `EDGE_UPDATE`: no event has that
+    /// kind, so the trigger would never fire for it.
     pub fn trigger(&mut self, t: Arc<dyn TriggerPlugin>) -> Result<&mut Self, PluginError> {
         self.require(&Capability::Trigger)?;
+        let sub = t.subscription();
+        let updates = TriggerEventMask::NODE_UPDATE.union(TriggerEventMask::EDGE_UPDATE);
+        if sub.events.contains(TriggerEventMask::PROPERTY_CHANGE) && sub.events.0 & updates.0 == 0 {
+            let name = sub.docs.lines().next().unwrap_or_default().to_owned();
+            return Err(self.unsupported(
+                "trigger",
+                format!(
+                    "trigger `{name}`: a property change is reported as NODE_UPDATE or \
+                     EDGE_UPDATE; subscribe to one of them and list the properties in \
+                     `properties`"
+                ),
+            ));
+        }
         self.staged.triggers = true;
         self.triggers.push(Arc::clone(&t));
         self.pending

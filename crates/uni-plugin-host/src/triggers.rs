@@ -51,8 +51,8 @@
 //!   ([`MutationEvents::from_l0`]) fall back to emitting `NODE_UPDATE`
 //!   / `EDGE_UPDATE` for every non-tombstoned write.
 //! - `old_value` is populated from the L0-chain probe for vertices
-//!   and edges visible there, and from the L1 probe (which now
-//!   projects every property column on the candidate label) for
+//!   and edges visible there, and from the L1 probe (the newest stored
+//!   version, read as a query reads it) for
 //!   vertices that were drained out of L0 by a previous flush. Edge
 //!   pre-images are each edge's committed state (L0 chain over L1), read
 //!   in one batched lookup by
@@ -452,6 +452,19 @@ impl RouteEntry {
         }
         true
     }
+
+    /// True when `row` is one this route's subscription selects.
+    ///
+    /// A route with a property list takes an update only when one of the
+    /// listed properties changed. The list says nothing about creates, deletes
+    /// and relabels, which it lets through.
+    fn selects(&self, row: &MutationRow) -> bool {
+        self.matches(row.event_kind, &row.label_or_type)
+            && match (&self.property_filter, &row.changed) {
+                (Some(listed), Some(changed)) => listed.iter().any(|p| changed.contains(p)),
+                _ => true,
+            }
+    }
 }
 
 /// Label or edge-type selectors as the bare names event rows carry.
@@ -768,6 +781,21 @@ impl TriggerRouter {
             .iter()
             .flatten()
             .flat_map(|entry| entry.properties_referenced.iter().cloned())
+            .collect()
+    }
+
+    /// The properties some trigger's property list names, across all phases.
+    ///
+    /// [`MutationEvents::from_l0_with_probe`] compares these with the
+    /// pre-image of each update, for the property lists to select by.
+    #[must_use]
+    pub fn properties_watched(&self) -> HashSet<String> {
+        self.by_phase
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.property_filter.as_ref())
+            .flatten()
+            .cloned()
             .collect()
     }
 
@@ -1207,6 +1235,69 @@ struct MutationRow {
     /// `None` when no trigger references any property or the entity
     /// did not pre-exist.
     old_properties: Option<Properties>,
+    /// For an update whose pre-image is known: which of the properties some
+    /// trigger's list names have another value than before. `None` for every
+    /// other row.
+    changed: Option<Arc<HashSet<String>>>,
+}
+
+/// Which of `watched` differ between the pre-image `old` and the row `new`.
+///
+/// A null and an absent property are the same. Every write stores the whole
+/// row, so `new` also holds the properties the statement did not touch: the
+/// values are compared, not the keys, and setting a property to the value it
+/// has is no change.
+fn changed_properties(
+    watched: &HashSet<String>,
+    old: Option<&Properties>,
+    new: Option<&Properties>,
+) -> Arc<HashSet<String>> {
+    let value = |props: Option<&Properties>, key: &str| {
+        props
+            .and_then(|p| p.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    Arc::new(
+        watched
+            .iter()
+            .filter(|key| !same_value(&value(old, key), &value(new, key)))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// True when `a` and `b` are the same property value.
+///
+/// Two states of a CRDT are compared as states: what one writes as a list or a
+/// map need not come back in the same order, and a state a statement gave as
+/// JSON text is a map once stored.
+fn same_value(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let state = |v: &Value| {
+        let json = match v {
+            Value::Map(_) => serde_json::Value::from(v.clone()),
+            Value::String(text) => serde_json::from_str(text).ok()?,
+            _ => return None,
+        };
+        uni_crdt::decode(&json)
+            .ok()
+            .map(uni_crdt::Validated::into_inner)
+    };
+    // Two texts are two strings, whatever they spell.
+    let a_state_is_stored = matches!(a, Value::Map(_)) || matches!(b, Value::Map(_));
+    a_state_is_stored && state(a).is_some_and(|a| state(b).is_some_and(|b| a == b))
+}
+
+/// `props` without its nulls: a removed property is absent from a pre-image.
+fn without_nulls(props: &Properties) -> Properties {
+    props
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Snapshot of the committed graph state used to (a) distinguish
@@ -1287,7 +1378,7 @@ impl PreExistingProbe {
                     continue;
                 }
                 if let Some(props) = buf.vertex_properties.get(vid) {
-                    vertices.insert(*vid, props.clone());
+                    vertices.insert(*vid, without_nulls(props));
                 }
             }
             for eid in &candidate_eids {
@@ -1299,8 +1390,8 @@ impl PreExistingProbe {
                     continue;
                 }
                 if buf.edge_endpoints.contains_key(eid) {
-                    let props = buf.edge_properties.get(eid).cloned().unwrap_or_default();
-                    edges.insert(*eid, props);
+                    let props = buf.edge_properties.get(eid).map(without_nulls);
+                    edges.insert(*eid, props.unwrap_or_default());
                 }
             }
         };
@@ -1351,30 +1442,15 @@ impl PreExistingProbe {
             if tx_l0.created_vertices.contains(vid) {
                 continue;
             }
+            // Without a label the vertex has no label table; the empty one
+            // sends the read to the main table.
             let label = tx_l0
                 .vertex_labels
                 .get(vid)
                 .and_then(|labels| labels.first())
-                .cloned();
-            match label {
-                Some(label) => out.push((*vid, label)),
-                None => {
-                    // #233 Tier 1, PARTIAL. Skipping the candidate means the
-                    // L1 probe never runs for this vid, so a vertex that DOES
-                    // pre-exist in L1 is reported as NODE_CREATE with no
-                    // pre-image instead of NODE_UPDATE. Resolving it needs a
-                    // label source this layer does not have: the per-label L1
-                    // table cannot be scanned without a label, and the main
-                    // vertices table's `labels` column lives behind
-                    // `uni-store`'s writer. Made visible rather than left
-                    // silent; the fix needs a label lookup threaded in.
-                    warn!(
-                        vid = ?vid,
-                        "no label for a pending vertex; skipping its L1 pre-existence probe, \
-                         so it may be reported as CREATE rather than UPDATE",
-                    );
-                }
-            }
+                .cloned()
+                .unwrap_or_default();
+            out.push((*vid, label));
         }
         out
     }
@@ -1384,16 +1460,17 @@ impl PreExistingProbe {
     /// [`Self::pending_l1_candidates`]). Async — runs outside the
     /// tx_l0 read lock.
     ///
-    /// Groups candidates by label, chunks each group into 1024-VID
-    /// batches, and issues one `scan_vertex_table` per chunk with a
-    /// `_vid IN (…)` filter — bounded I/O proportional to the
-    /// commit's mutation count, not the graph size. For every
-    /// returned VID, every non-vid column is converted via
-    /// [`uni_store::storage::arrow_convert::arrow_to_value`] and
-    /// stashed as the pre-image `Properties` map; this populates the
-    /// `old_value` column on `NODE_UPDATE` / `NODE_DELETE` events
-    /// emitted by [`MutationEvents::from_l0_with_probe`] for vertices
-    /// that were only visible after the last L0 flush.
+    /// Reads each label's candidates in 1024-VID batches through
+    /// [`PropertyManager::get_batch_vertex_props_for_label`], one `_vid IN (..)`
+    /// scan each: bounded I/O proportional to the commit's mutation count, not
+    /// the graph size. What it returns is what a read of the vertex returned
+    /// before this transaction: the newest stored version, a deleted vertex
+    /// left out, each property decoded as its declared type, and a vertex whose
+    /// label is not declared read from the main table. It becomes the
+    /// `old_value` of the `NODE_UPDATE` / `NODE_DELETE` rows that
+    /// [`MutationEvents::from_l0_with_probe`] emits.
+    ///
+    /// [`PropertyManager::get_batch_vertex_props_for_label`]: uni_store::runtime::property_manager::PropertyManager::get_batch_vertex_props_for_label
     ///
     /// # Errors
     ///
@@ -1405,143 +1482,25 @@ impl PreExistingProbe {
     pub async fn extend_with_l1(
         &mut self,
         candidates: Vec<(uni_common::Vid, String)>,
-        storage: &uni_store::storage::manager::StorageManager,
+        properties: &uni_store::runtime::property_manager::PropertyManager,
     ) -> Result<(), UniError> {
-        use arrow_array::Array;
-        use std::collections::HashMap as StdHashMap;
-        use uni_store::storage::arrow_convert::arrow_to_value;
         const CHUNK_SIZE: usize = 1024;
-        const OVERFLOW_COLUMN: &str = "overflow_json";
 
-        let mut by_label: StdHashMap<String, Vec<uni_common::Vid>> = StdHashMap::new();
+        let mut by_label: BTreeMap<String, Vec<uni_common::Vid>> = BTreeMap::new();
         for (vid, label) in candidates {
             by_label.entry(label).or_default().push(vid);
         }
-
         for (label, vids) in by_label {
-            // Discover the table's full column set once per label so
-            // we can request every property (not just `_vid`).
-            let table_name = uni_store::backend::table_names::vertex_table_name(&label);
-            let Some(schema) = storage
-                .backend()
-                .get_table_schema(&table_name)
-                .await
-                .map_err(UniError::Internal)?
-            else {
-                // Table absent: nothing to probe.
-                continue;
-            };
-            let column_names: Vec<String> =
-                schema.fields().iter().map(|f| f.name().clone()).collect();
-            // Always include `_vid`; the column-filter inside
-            // `scan_vertex_table` is permissive about missing columns,
-            // so passing every name from the schema is safe.
-            let col_refs: Vec<&str> = column_names.iter().map(|s| s.as_str()).collect();
-
             for chunk in vids.chunks(CHUNK_SIZE) {
-                let filter = uni_store::backend::types::FilterExpr::one_of(
-                    "_vid",
-                    chunk
-                        .iter()
-                        .map(|v| uni_store::backend::types::Scalar::UInt(v.as_u64())),
-                );
-                let Some(batch) = storage
-                    .scan_vertex_table(&label, &col_refs, Some(&filter))
+                let stored = properties
+                    .get_batch_vertex_props_for_label(chunk, &label, None)
                     .await
-                    .map_err(UniError::Internal)?
-                else {
-                    continue;
-                };
-                let Some(vid_col) = batch
-                    .column_by_name("_vid")
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
-                else {
-                    return Err(UniError::Internal(anyhow::anyhow!(
-                        "the stored vertices of `{label}` came back without a _vid column"
-                    )));
-                };
-                // Cache (column_index, column_name) pairs for the
-                // per-row property assembly. The pre-image is the vertex's
-                // user property set, the same map the L0-chain probe
-                // captures: declared columns plus `ext_id`, with the
-                // undeclared properties unpacked from `overflow_json`.
-                // Every other storage column (`_vid`, `_uid`, `_deleted`,
-                // `_version`, `_labels`, `_created_at`, `_updated_at`) is a
-                // reserved name and skipped, and the blob is never surfaced
-                // as a property of its own.
-                let schema = batch.schema();
-                let property_cols: Vec<(usize, String)> = schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, f)| {
-                        let name = f.name();
-                        if uni_common::core::schema::is_reserved_property_name(name)
-                            || name == OVERFLOW_COLUMN
-                        {
-                            None
-                        } else {
-                            Some((idx, name.clone()))
-                        }
-                    })
-                    .collect();
-                let overflow_col = batch
-                    .column_by_name(OVERFLOW_COLUMN)
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
-
-                for row in 0..vid_col.len() {
-                    if vid_col.is_null(row) {
-                        continue;
-                    }
-                    let raw = vid_col.value(row);
-                    let vid = uni_common::Vid::from(raw);
-                    let mut props = Properties::new();
-                    for (col_idx, col_name) in &property_cols {
-                        let col = batch.column(*col_idx);
-                        // The field carries the `uni_raw_bytes` marker that
-                        // says whether this LargeBinary is a CypherValue or
-                        // opaque bytes; passing `None` would discard it.
-                        let hint = uni_store::storage::arrow_convert::type_hint_for_field(
-                            batch.schema().field(*col_idx),
-                        );
-                        let value = arrow_to_value(col.as_ref(), row, hint).map_err(|e| {
-                            UniError::Internal(
-                                e.context(format!("reading `{col_name}` of vertex {raw}")),
-                            )
-                        })?;
-                        if !matches!(value, uni_common::Value::Null) {
-                            props.insert(col_name.clone(), value);
-                        }
-                    }
-                    if let Some(blob) = overflow_col.filter(|c| !c.is_null(row)) {
-                        // A declared column wins a shared key, as on the read
-                        // path.
-                        let overflow = uni_common::cypher_value_codec::decode(blob.value(row))
-                            .map_err(|e| {
-                                UniError::Internal(anyhow::anyhow!(
-                                    "reading the undeclared properties of vertex {raw}: {e}"
-                                ))
-                            })?;
-                        match overflow {
-                            uni_common::Value::Map(overflow) => {
-                                for (k, v) in overflow {
-                                    if !v.is_null() {
-                                        props.entry(k).or_insert(v);
-                                    }
-                                }
-                            }
-                            uni_common::Value::Null => {}
-                            other => {
-                                return Err(UniError::Internal(anyhow::anyhow!(
-                                    "the undeclared properties of vertex {raw} are no map: \
-                                     {other:?}"
-                                )));
-                            }
-                        }
-                    }
-                    // First insert wins: L0-chain entries always come
-                    // first and may already hold richer pre-image data.
-                    self.vertices.entry(vid).or_insert(props);
+                    .map_err(UniError::Internal)?;
+                for (vid, props) in stored {
+                    // What the L0 chain holds is newer than what is stored.
+                    self.vertices
+                        .entry(vid)
+                        .or_insert_with(|| without_nulls(&props));
                 }
             }
         }
@@ -1730,7 +1689,7 @@ impl MutationEvents {
     /// [`Self::from_l0_with_probe`] with `probe = None`.
     #[must_use]
     pub fn from_l0(l0: &L0Buffer) -> Self {
-        Self::from_l0_with_probe(l0, None, &HashSet::new(), &|_| None)
+        Self::from_l0_with_probe(l0, None, &HashSet::new(), &HashSet::new(), &|_| None)
     }
 
     /// Drain the tx-private L0 buffer into a typed event log.
@@ -1746,13 +1705,27 @@ impl MutationEvents {
     /// trigger fires exactly once per (vid, matching-label) pair.
     /// Vertices with no labels emit a single row with an empty label
     /// so unfiltered triggers still observe them.
+    ///
+    /// Rows come in a fixed order: vertex writes, vertex deletes, label
+    /// changes, edge writes, edge deletes, each by id.
+    ///
+    /// `properties_watched` are the properties triggers list
+    /// ([`TriggerRouter::properties_watched`]); each update is compared with
+    /// its pre-image on them.
     #[must_use]
     pub fn from_l0_with_probe(
         l0: &L0Buffer,
         probe: Option<&PreExistingProbe>,
         properties_referenced: &HashSet<String>,
+        properties_watched: &HashSet<String>,
         resolve_edge_type: &dyn Fn(u32) -> Option<String>,
     ) -> Self {
+        /// The entries of `map`, by id.
+        fn by_id<K: Ord + Copy, V>(map: &HashMap<K, V>) -> Vec<(&K, &V)> {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by_key(|(id, _)| **id);
+            entries
+        }
         let mut rows: Vec<MutationRow> = Vec::with_capacity(l0.mutation_count);
         let track_props = !properties_referenced.is_empty();
 
@@ -1780,7 +1753,7 @@ impl MutationEvents {
         // Vertex writes — CREATE if the probe says the vid didn't
         // pre-exist, UPDATE otherwise. Legacy callers with no probe
         // get UPDATE for every write.
-        for (vid, props) in &l0.vertex_properties {
+        for (vid, props) in by_id(&l0.vertex_properties) {
             if l0.vertex_tombstones.contains(vid) {
                 continue;
             }
@@ -1796,6 +1769,9 @@ impl MutationEvents {
                 None => (TriggerEventMask::NODE_UPDATE, None, None),
             };
             let new_props_map = filtered(props);
+            let changed = probe.filter(|p| p.vertex_pre_existed(*vid)).map(|p| {
+                changed_properties(properties_watched, p.vertex_properties(*vid), Some(props))
+            });
             match labels {
                 Some(ls) if !ls.is_empty() => {
                     for l in ls {
@@ -1806,6 +1782,7 @@ impl MutationEvents {
                             old_value: old.clone(),
                             new_properties: new_props_map.clone(),
                             old_properties: old_props_map.clone(),
+                            changed: changed.clone(),
                         });
                     }
                 }
@@ -1817,6 +1794,7 @@ impl MutationEvents {
                         old_value: old,
                         new_properties: new_props_map,
                         old_properties: old_props_map,
+                        changed,
                     });
                 }
             }
@@ -1824,7 +1802,9 @@ impl MutationEvents {
 
         // Vertex deletes. `old_value` is the pre-tx property image when
         // the probe captured it (the row is about to disappear).
-        for vid in &l0.vertex_tombstones {
+        let mut deleted: Vec<_> = l0.vertex_tombstones.iter().collect();
+        deleted.sort_unstable();
+        for vid in deleted {
             let id = vid_to_i64(*vid);
             let labels = l0.vertex_labels.get(vid);
             let old = probe.and_then(|p| p.vertex_old_bytes(*vid));
@@ -1841,6 +1821,7 @@ impl MutationEvents {
                             old_value: old.clone(),
                             new_properties: None,
                             old_properties: old_props_map.clone(),
+                            changed: None,
                         });
                     }
                 }
@@ -1852,6 +1833,7 @@ impl MutationEvents {
                         old_value: old,
                         new_properties: None,
                         old_properties: old_props_map,
+                        changed: None,
                     });
                 }
             }
@@ -1897,6 +1879,7 @@ impl MutationEvents {
                     old_value: None,
                     new_properties: None,
                     old_properties: None,
+                    changed: None,
                 });
             }
         }
@@ -1904,7 +1887,7 @@ impl MutationEvents {
         // Edge writes — CREATE if not pre-existing, else UPDATE.
         // `old_value` carries the pre-image edge properties for UPDATE
         // and is `None` for CREATE.
-        for (eid, (_, _, type_id)) in &l0.edge_endpoints {
+        for (eid, (_, _, type_id)) in by_id(&l0.edge_endpoints) {
             if l0.tombstones.contains_key(eid) {
                 continue;
             }
@@ -1946,12 +1929,19 @@ impl MutationEvents {
                 old_value: old,
                 new_properties: new_props_map,
                 old_properties: old_props_map,
+                changed: probe.filter(|p| p.edge_pre_existed(*eid)).map(|p| {
+                    changed_properties(
+                        properties_watched,
+                        p.edge_properties(*eid),
+                        l0.edge_properties.get(eid),
+                    )
+                }),
             });
         }
 
         // Edge deletes. `old_value` is the pre-tx property image when
         // the probe captured it.
-        for (eid, ts) in &l0.tombstones {
+        for (eid, ts) in by_id(&l0.tombstones) {
             // Same recovery as the write loop above: a delete records the type
             // id but often not the name, and a `type:<id>` placeholder never
             // matches a trigger's declared edge type, so `ON -[:R]` delete
@@ -1980,6 +1970,7 @@ impl MutationEvents {
                 old_value: old,
                 new_properties: None,
                 old_properties: old_props_map,
+                changed: None,
             });
         }
 
@@ -2033,6 +2024,7 @@ impl MutationEvents {
                     old_value: None,
                     new_properties: new_properties.clone(),
                     old_properties: None,
+                    changed: None,
                 });
             }
         }
@@ -2044,6 +2036,7 @@ impl MutationEvents {
                 label_or_type: e.edge_type,
                 old_value: None,
                 old_properties: None,
+                changed: None,
             });
         }
         Self { rows }
@@ -2099,15 +2092,9 @@ impl MutationEvents {
     /// `None`, i.e. "no rows match", so a trigger silently failed to fire on
     /// rows that did match.
     fn filter_for(&self, entry: &RouteEntry) -> anyhow::Result<Option<RecordBatch>> {
-        // property_filter is satisfied vacuously here — per-property
-        // event-row population (one row per (vid, property) write) is
-        // not the chosen surface; predicate authors instead reference
-        // `n.<prop>` directly and the property-bag column resolves it
-        // through `index`.
-        let _ = &entry.property_filter;
         let mut cols = EventRowColumns::default();
         for row in &self.rows {
-            if entry.matches(row.event_kind, &row.label_or_type) {
+            if entry.selects(row) {
                 cols.push_row(row);
             }
         }
@@ -3370,6 +3357,48 @@ mod tests {
         let router = TriggerRouter::from_registry(&registry).expect("router");
         assert!(router.wants_node_events_for(&["_AuditMe".to_owned()]));
         assert!(!router.wants_node_events_for(&["Other".to_owned()]));
+    }
+
+    /// The comparison a property list selects by.
+    #[test]
+    fn changed_properties_compares_values() {
+        let props = |entries: &[(&str, Value)]| -> Properties {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect()
+        };
+        let watched = HashSet::from(["x".to_owned(), "c".to_owned()]);
+        let changed = |old: &Properties, new: &Properties| {
+            let mut names: Vec<_> = changed_properties(&watched, Some(old), Some(new))
+                .iter()
+                .cloned()
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let state = |json: &str| {
+            let json: serde_json::Value = serde_json::from_str(json).unwrap();
+            Value::from(json)
+        };
+        let ab = r#"{"t": "gs", "d": {"elements": ["a", "b"]}}"#;
+        let ba = r#"{"t": "gs", "d": {"elements": ["b", "a"]}}"#;
+        let old = props(&[("x", Value::Int(1)), ("c", state(ab))]);
+
+        assert!(changed(&old, &old).is_empty());
+        assert!(
+            changed(&old, &props(&[("x", Value::Int(1)), ("c", state(ba))])).is_empty(),
+            "one state in two orders"
+        );
+        let text = props(&[("x", Value::Int(1)), ("c", Value::String(ab.to_owned()))]);
+        assert!(changed(&old, &text).is_empty(), "one state as text");
+        let other = props(&[("x", Value::Null), ("c", state(ab)), ("y", Value::Int(3))]);
+        assert_eq!(changed(&old, &other), ["x"], "`y` is not watched");
+        assert!(
+            changed(&other, &props(&[("c", state(ab))])).is_empty(),
+            "a null and an absent property are the same"
+        );
+        assert_eq!(changed(&old, &Properties::new()), ["c", "x"]);
     }
 
     /// A vertex the transaction created has no committed state to read.

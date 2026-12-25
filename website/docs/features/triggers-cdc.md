@@ -31,7 +31,7 @@ one fixed schema:
 
 | Column | Type | Contents |
 |---|---|---|
-| `event_kind` | `UInt8` | `1` node create, `2` node update, `3` node delete, `4` edge create, `5` edge update, `6` edge delete |
+| `event_kind` | `UInt8` | `1` node create, `2` node update, `3` node delete, `4` edge create, `5` edge update, `6` edge delete, `8` label added, `9` label removed |
 | `vid_or_eid` | `Int64` | Vertex id for node events, edge id for edge events |
 | `label` | `Utf8` | The label for node events, the edge type for edge events |
 | `property` | `Utf8` | Always the empty string |
@@ -43,11 +43,15 @@ one fixed schema:
 Each written or deleted entity produces one row; there is no row per
 property. A vertex with several labels produces one row per label.
 
+The rows of a commit come in a fixed order: vertex writes, vertex deletes,
+label changes, edge writes, edge deletes, each by id.
+
 The event-kind masks are `NODE_CREATE`, `NODE_UPDATE`, `NODE_DELETE`,
-`EDGE_CREATE`, `EDGE_UPDATE` and `EDGE_DELETE`. The `TriggerEventMask` type
-also defines `PROPERTY_CHANGE`, `LABEL_ADDED` and `LABEL_REMOVED`, but
-event extraction never produces those kinds, so a trigger subscribed only to
-them never fires.
+`EDGE_CREATE`, `EDGE_UPDATE`, `EDGE_DELETE`, `LABEL_ADDED` and
+`LABEL_REMOVED`. No event has the kind `PROPERTY_CHANGE`: a property change is
+a node or edge update. A trigger that subscribes to `PROPERTY_CHANGE` without
+`NODE_UPDATE` or `EDGE_UPDATE` is refused when it is registered. See
+[Property lists](#property-lists).
 
 ### Create, update or delete
 
@@ -80,13 +84,10 @@ value in its own type. It is read from the newest place it lives:
 A pre-image read is never served from the transaction's own uncommitted
 buffer.
 
-Known gaps:
+The commit fails when a pre-image cannot be read.
 
-- A vertex that has no label in the transaction's buffer skips the storage
-  lookup. If its committed state was already flushed, it can be reported as a
-  create with no pre-image.
-- If the storage lookup for vertices fails, the affected vertices are
-  reported as creates and the commit still succeeds.
+Known gap:
+
 - An edge whose type id cannot be resolved to a name is skipped for writes.
   On delete it is reported with the placeholder label `type:<id>`, which no
   edge-type filter matches.
@@ -172,10 +173,20 @@ A `TriggerSubscription` selects events with:
   - If evaluation fails, a `Before*` phase aborts the commit; an `After*`
     phase logs the error and skips the trigger.
 
-The `properties` field of `TriggerSubscription` is not enforced: every
-matching event is delivered regardless of which properties changed. To react
-to a specific property, reference it in the predicate, for example
-`old.balance <> n.balance`.
+### Property lists
+
+The `properties` field of `TriggerSubscription` restricts updates to those that
+change one of the listed properties:
+
+- A property changed when its value differs from the value before the
+  transaction. Setting it to the value it has, or changing it and back within
+  one transaction, is no change.
+- A missing property and a null one are the same.
+- Creates, deletes and label changes are delivered whatever the list says.
+- A list and a predicate both have to let a row through.
+
+A declared trigger has no property list. Compare the two sides in its
+predicate instead, for example `old.balance <> n.balance`.
 
 ### Rust: a `TriggerPlugin`
 

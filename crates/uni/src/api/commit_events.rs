@@ -108,7 +108,7 @@ pub(crate) async fn extract(
         if !candidates.is_empty() {
             let started = std::time::Instant::now();
             let vertices = candidates.len();
-            probe.extend_with_l1(candidates, storage).await?;
+            probe.extend_with_l1(candidates, properties).await?;
             tracing::debug!(
                 target: "uni::trigger_probe",
                 vertices,
@@ -139,6 +139,7 @@ pub(crate) async fn extract(
     // trigger predicate gate is the only consumer of `properties_referenced`).
     let l0 = tx_l0.read();
     let props_referenced = router.properties_referenced();
+    let props_watched = router.properties_watched();
     // #233: the edge type NAME may be missing from `edge_types`, but
     // the type id is always carried in `edge_endpoints`. Give the
     // event builder a schema-backed resolver so it never falls back to
@@ -151,6 +152,7 @@ pub(crate) async fn extract(
         &l0,
         probe_opt.as_ref(),
         &props_referenced,
+        &props_watched,
         &resolve_edge_type,
     ))
 }

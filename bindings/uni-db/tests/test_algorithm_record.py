@@ -109,7 +109,7 @@ def test_strings_do_not_mix_with_vertex_columns(db):
 
 def test_a_python_algorithm_returns_a_dict(db):
     session = db.session()
-    session.load_python_plugin(PYTHON, "t.pyrecord", grants=GRANTS)
+    db.load_python_plugin(PYTHON, "t.pyrecord", grants=GRANTS)
     rows = session.query(
         f"CALL t.pyrecord.echo($s, {GRAPH}) YIELD packet, size RETURN packet, size",
         {"s": PACKET},

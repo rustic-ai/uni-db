@@ -10927,6 +10927,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uni-common",
+ "uni-crdt",
  "uni-cypher",
  "uni-plugin",
  "uni-plugin-custom",
