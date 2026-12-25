@@ -149,36 +149,40 @@ pub fn datafusion_session_config(
     }
 }
 
-/// Refuses a schema or administrative statement holding a part only the
-/// DataFusion engine runs, before any of it runs.
+/// The first part of `plan` that only the DataFusion engine runs.
 ///
-/// Such a statement goes to the row executor as a whole, whose arms for these
-/// nodes are unreachable: `CREATE (…) WITH … CALL uni.schema.createLabel(…)`
-/// panicked. `EXPLAIN` runs nothing, so what it plans is not looked at.
-fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
-    let part = match plan {
-        LogicalPlan::Explain { .. } => return Ok(()),
+/// The row executor's arms for these nodes are unreachable. `EXPLAIN` runs
+/// nothing, so what it plans is not looked at.
+fn datafusion_only_part(plan: &LogicalPlan) -> Option<&'static str> {
+    match plan {
+        LogicalPlan::Explain { .. } => None,
         LogicalPlan::Set { .. }
         | LogicalPlan::Remove { .. }
         | LogicalPlan::Merge { .. }
         | LogicalPlan::Create { .. }
         | LogicalPlan::CreateBatch { .. }
         | LogicalPlan::Delete { .. }
-        | LogicalPlan::Foreach { .. } => "a write clause",
+        | LogicalPlan::Foreach { .. } => Some("a write clause"),
         LogicalPlan::ShortestPath { .. } | LogicalPlan::AllShortestPaths { .. } => {
-            "a shortest-path pattern"
+            Some("a shortest-path pattern")
         }
-        other => {
-            return other
-                .children()
-                .into_iter()
-                .try_for_each(check_fallback_support);
-        }
-    };
-    Err(anyhow!(
-        "a statement cannot combine {part} with a schema or administrative procedure; run them \
-         as separate statements"
-    ))
+        other => other.children().into_iter().find_map(datafusion_only_part),
+    }
+}
+
+/// Refuses a schema or administrative statement holding a part only the
+/// DataFusion engine runs, before any of it runs.
+///
+/// Such a statement goes to the row executor as a whole:
+/// `CREATE (…) WITH … CALL uni.schema.createLabel(…)` panicked.
+pub(super) fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
+    match datafusion_only_part(plan) {
+        None => Ok(()),
+        Some(part) => Err(anyhow!(
+            "a statement cannot combine {part} with a schema or administrative procedure; run \
+             them as separate statements"
+        )),
+    }
 }
 
 /// The type error of a value standing where a node or relationship belongs.
@@ -1225,7 +1229,16 @@ impl Executor {
     /// DataFusion planner. Recurses through wrapper nodes (`Project`, `Sort`,
     /// `Limit`, etc.) to detect DDL/admin operations nested inside read
     /// wrappers (e.g. `CALL procedure(...) YIELD x RETURN x`).
+    ///
+    /// `plan` is a whole statement: whether a plugin's procedure at its start
+    /// may stay on the row executor depends on what follows it.
     pub(crate) fn is_ddl_or_admin(&self, plan: &LogicalPlan) -> bool {
+        self.needs_row_executor(plan, datafusion_only_part(plan).is_some())
+    }
+
+    /// [`Self::is_ddl_or_admin`] for a part of a statement, of which
+    /// `datafusion_only` says that another part runs on DataFusion only.
+    fn needs_row_executor(&self, plan: &LogicalPlan, datafusion_only: bool) -> bool {
         match plan {
             // DDL / schema operations
             LogicalPlan::CreateLabel(_)
@@ -1260,9 +1273,13 @@ impl Executor {
             | LogicalPlan::Explain { .. } => true,
 
             // Procedure calls: DF-eligible procedures go through DataFusion,
-            // everything else (DDL, admin, unknown) stays on fallback.
+            // everything else (DDL, admin, unknown) stays on fallback. A
+            // plugin's procedure or algorithm runs on either engine, and goes
+            // where the rest of the statement must: `CALL p.a() YIELD x
+            // CREATE (…)` was refused as an administrative procedure.
             LogicalPlan::ProcedureCall { procedure_name, .. } => {
                 !self.is_df_eligible_procedure(procedure_name)
+                    && !(datafusion_only && self.is_df_dispatchable_procedure(procedure_name))
             }
 
             // A procedure called with an input row (`MATCH … CALL p(…) YIELD …`).
@@ -1273,13 +1290,13 @@ impl Executor {
             LogicalPlan::Apply {
                 input, subquery, ..
             } => {
-                self.is_ddl_or_admin(input)
+                self.needs_row_executor(input, datafusion_only)
                     || match subquery.as_ref() {
                         LogicalPlan::ProcedureCall { procedure_name, .. } => {
                             !self.is_df_eligible_procedure(procedure_name)
                                 && !self.is_df_dispatchable_procedure(procedure_name)
                         }
-                        other => self.is_ddl_or_admin(other),
+                        other => self.needs_row_executor(other, datafusion_only),
                     }
             }
 
@@ -1292,7 +1309,7 @@ impl Executor {
             other => other
                 .children()
                 .into_iter()
-                .any(|child| self.is_ddl_or_admin(child)),
+                .any(|child| self.needs_row_executor(child, datafusion_only)),
         }
     }
 
@@ -1421,6 +1438,9 @@ impl Executor {
                 }
 
                 if this.is_ddl_or_admin(&plan) {
+                    if let Err(e) = check_fallback_support(&plan) {
+                        return stream::once(async move { Err(e) }).boxed();
+                    }
                     let fut = async move {
                         this.execute_subplan(plan, &prop_manager, &params, ctx.as_ref())
                             .await

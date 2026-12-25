@@ -1082,6 +1082,12 @@ async fn authz_verbs_write_with_ddl_procedure_is_an_error() -> Result<()> {
     ] {
         let err = s.run(c).await.expect_err(c).to_string();
         assert!(err.contains("cannot combine"), "{c}: {err}");
+        // A profile and a cursor took other ways to the same engine.
+        let tx = s.tx().await?;
+        let err = tx.execute_with(c).profile().await;
+        let err = err.expect_err(c).to_string();
+        assert!(err.contains("cannot combine"), "profile of {c}: {err}");
+        tx.rollback();
     }
     assert_eq!(db.schema().current().schema_version, before);
     let docs: i64 = s.query("MATCH (d:Doc) RETURN count(d) AS n").await?.rows()[0].get("n")?;

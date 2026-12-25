@@ -545,3 +545,33 @@ async fn an_aggregate_that_cannot_spill_is_named_when_memory_runs_out() -> Resul
     }
     Ok(())
 }
+
+/// A plugin's procedure may start a statement that writes. It was taken for an
+/// administrative procedure, which may not.
+#[tokio::test]
+async fn a_statement_that_begins_with_a_call_may_write() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let session = db.session();
+    session
+        .run(
+            "CALL uni.plugin.declareProcedure('d.three', 'UNWIND [1, 2, 3] AS i RETURN i', \
+             'READ', '[]')",
+        )
+        .await?;
+    for (write, rows) in [
+        ("CREATE (:Row {text: row_json})", 3),
+        ("MERGE (:Row {text: row_json})", 3),
+        ("MATCH (r:Row {text: row_json}) SET r.seen = true", 3),
+        ("MATCH (r:Row {text: row_json}) DELETE r", 0),
+    ] {
+        session
+            .run(format!("CALL d.three() YIELD row_json {write}"))
+            .await?;
+        let query = "MATCH (r:Row) RETURN r.text AS v";
+        assert_eq!(column(&db, query).await?.len(), rows, "{write}");
+    }
+    // It reads the same on its own.
+    let read = "CALL d.three() YIELD row_json RETURN row_json AS v";
+    assert_eq!(column(&db, read).await?.len(), 3);
+    Ok(())
+}
