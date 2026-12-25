@@ -26,8 +26,10 @@ mod tests {
             provider_id: "local/onnx".to_string(),
             model_id: "NomicEmbedTextV15".to_string(),
             revision: None,
-            warmup: WarmupPolicy::Lazy,
-            required: false,
+            // Loaded while the database opens: processes that share a model cache
+            // load one after another, and the wait counts against a statement.
+            warmup: WarmupPolicy::Eager,
+            required: true,
             timeout: None,
             load_timeout: None,
             retry: None,

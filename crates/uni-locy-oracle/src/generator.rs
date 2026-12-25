@@ -455,7 +455,7 @@ pub struct RandomShape {
     pub recursion: RecursionShape,
     /// Which numbers the graph spells as floats: bit `i` for the weight of
     /// edge `i`, bit `63 - k` for a node's `k`. `Some` also adds the rules of
-    /// [`mixed_numbers`]; `None` spells every number as an integer.
+    /// `mixed_numbers`; `None` spells every number as an integer.
     pub floats: Option<u64>,
 }
 
