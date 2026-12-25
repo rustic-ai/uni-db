@@ -1569,6 +1569,49 @@ mod arrow_scalar_to_value_tests {
         assert_eq!(got, Value::Int(7));
     }
 
+    /// The ids of an element a procedure makes up are past `i64::MAX`. They
+    /// are no numbers, alone or in a list; the same number elsewhere is one.
+    #[test]
+    fn an_elements_ids_are_no_numbers() {
+        use crate::query::df_graph::common::{edge_struct_fields, node_struct_fields};
+        use uni_common::arrow_value::{CrdtCodec, encode_column};
+        use uni_common::core::id::{Eid, Vid};
+
+        let edge = Value::Edge(uni_common::Edge {
+            eid: Eid::ephemeral(1),
+            edge_type: "T".into(),
+            src: Vid::ephemeral(2),
+            dst: Vid::new(3),
+            properties: StdHashMap::from([("x".to_owned(), Value::Int(4))]),
+        });
+        let node = Value::Node(uni_common::Node {
+            vid: Vid::ephemeral(2),
+            labels: vec!["L".into()],
+            properties: StdHashMap::new(),
+        });
+        let list = |t: Dt| Dt::List(std::sync::Arc::new(Field::new("item", t, true)));
+        let edges = Dt::Struct(edge_struct_fields());
+        for (data_type, value) in [
+            (edges.clone(), edge.clone()),
+            (Dt::Struct(node_struct_fields()), node),
+            (list(edges), Value::List(vec![edge])),
+        ] {
+            let field = plain_field(data_type);
+            let cells = encode_column(&[Some(&value)], &field, CrdtCodec::NONE).expect("column");
+            let got = arrow_scalar_to_value("p.q", cells.as_ref(), 0, &field).expect("element");
+            assert_eq!(format!("{got:?}"), format!("{value:?}"));
+        }
+
+        let number = std::sync::Arc::new(arrow_array::UInt64Array::from(vec![1u64 << 63]));
+        let record = arrow_array::StructArray::from(vec![(
+            std::sync::Arc::new(Field::new("_vid", Dt::UInt64, true)),
+            number as ArrayRef,
+        )]);
+        let field = plain_field(arrow_array::Array::data_type(&record).clone());
+        let refused = arrow_scalar_to_value("p.q", &record, 0, &field);
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
     /// Nulls stay null regardless of the field's metadata.
     #[test]
     fn nulls_are_preserved() {

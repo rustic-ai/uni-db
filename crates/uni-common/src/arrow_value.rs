@@ -830,6 +830,51 @@ pub fn is_path_layout(fields: &Fields) -> bool {
         if holds(nodes, "nodes", "_vid") && holds(relationships, "relationships", "_eid"))
 }
 
+/// Whether a column of `t` holds nodes, relationships or paths, or lists of
+/// them, each as the struct the engine lays it out in.
+///
+/// Such a column has no number of a user's: every `UInt64` in it is an id,
+/// and the properties of an element are an encoded value. A struct with any
+/// other field, or without one of these, is a record.
+///
+/// # Examples
+///
+/// ```
+/// use arrow_schema::{DataType, Field};
+/// use uni_common::arrow_value::is_element_type;
+///
+/// let id = Field::new("_vid", DataType::UInt64, false);
+/// let labels = Field::new_list("_labels", Field::new_list_field(DataType::Utf8, true), true);
+/// let properties = Field::new("properties", DataType::LargeBinary, true);
+/// let node = vec![id.clone(), labels, properties];
+/// assert!(is_element_type(&DataType::Struct(node.into())));
+/// assert!(!is_element_type(&DataType::Struct(vec![id].into())));
+/// assert!(!is_element_type(&DataType::UInt64));
+/// ```
+#[must_use]
+pub fn is_element_type(t: &ArrowType) -> bool {
+    const NODE: [&str; 3] = ["_vid", "_labels", "properties"];
+    const RELATIONSHIP: [&str; 5] = ["_eid", "_type_name", "_src", "_dst", "properties"];
+    let fields = match t {
+        ArrowType::List(item) | ArrowType::LargeList(item) => {
+            return is_element_type(item.data_type());
+        }
+        ArrowType::Struct(fields) => fields,
+        _ => return false,
+    };
+    if is_path_layout(fields) {
+        return fields.iter().all(|part| is_element_type(part.data_type()));
+    }
+    let named = |names: &[&str]| fields.iter().map(|f| f.name()).eq(names);
+    (named(&NODE) || named(&RELATIONSHIP))
+        && fields.iter().all(|field| match field.name().as_str() {
+            "_labels" => matches!(field.data_type(), ArrowType::List(_)),
+            "_type_name" => *field.data_type() == ArrowType::Utf8,
+            "properties" => *field.data_type() == ArrowType::LargeBinary,
+            _ => *field.data_type() == ArrowType::UInt64,
+        })
+}
+
 /// The path of a struct cell whose fields are those [`is_path_layout`] tells.
 fn path_value(
     cells: &StructArray,

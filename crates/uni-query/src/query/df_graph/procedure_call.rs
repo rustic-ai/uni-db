@@ -155,14 +155,16 @@ fn expand_node_yield_fields(
     }
 }
 
-/// Build an output `Field` for a yield based on a signature field, using
-/// the user's output name (alias or yield name) and preserving the
-/// signature field's data type, nullability, and metadata.
-/// Whether a procedure output field carries an entity's identity (a vid or an
-/// eid) rather than a value: node-shaped yield metadata, or an id column name.
+/// Whether the `UInt64`s of a procedure output field are ids, not numbers.
+///
+/// They are in a field with node-shaped yield metadata, in one named as an id
+/// column, and in one whose type is that of a node, a relationship or a path
+/// ([`uni_common::arrow_value::is_element_type`]). The ids of elements a
+/// procedure makes up are past `i64::MAX`, which a number must not be.
 pub(crate) fn is_identity_field(field: &Field) -> bool {
     let name = field.name();
-    field.metadata().contains_key("_yield_kind")
+    uni_common::arrow_value::is_element_type(field.data_type())
+        || field.metadata().contains_key("_yield_kind")
         || matches!(name.as_str(), "_vid" | "_eid")
         || name.ends_with("._vid")
         || name.ends_with("._eid")
