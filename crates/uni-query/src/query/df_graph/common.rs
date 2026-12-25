@@ -2109,6 +2109,25 @@ fn infer_procedure_call_schema(
     Arc::new(Schema::new(fields))
 }
 
+/// Whether running `plan` can change the labels of a node, as far as its
+/// clauses and the declarations of the procedures it calls say.
+///
+/// A property its rows carry can then be of any type, whatever the labels of
+/// its `MATCH` declare.
+pub(crate) fn may_change_labels(
+    plan: &LogicalPlan,
+    procedures: Option<&ProcedureRegistry>,
+) -> bool {
+    let registries = crate::query::df_udfs_plugin::PluginContext::current_or(
+        procedures.and_then(ProcedureRegistry::plugin_registry),
+    );
+    plan.may_change_labels(&|name| {
+        registries
+            .procedure_mode(name)
+            .is_some_and(|mode| mode != uni_plugin::traits::procedure::ProcedureMode::Read)
+    })
+}
+
 /// Infer the output schema of a logical plan using UniSchema property metadata.
 ///
 /// This is needed because correlated subqueries reference outer variables that
@@ -2118,6 +2137,8 @@ fn infer_procedure_call_schema(
 ///
 /// `procedures` types the yields of a `ProcedureCall` from the procedures'
 /// declarations; without it they fall back to a built-in table and `Utf8`.
+///
+/// The properties of a plan that can change labels are typed as stored values.
 pub fn infer_logical_plan_schema(
     plan: &LogicalPlan,
     schema_info: &UniSchema,
@@ -2125,7 +2146,11 @@ pub fn infer_logical_plan_schema(
 ) -> SchemaRef {
     // Walk to outermost Project
     if let LogicalPlan::Project { projections, .. } = plan {
-        let scopes = entity_scopes(plan, schema_info);
+        let scopes = if may_change_labels(plan, procedures) {
+            HashMap::new()
+        } else {
+            entity_scopes(plan, schema_info)
+        };
         let fields: Vec<Field> = projections
             .iter()
             .map(|(expr, alias)| {

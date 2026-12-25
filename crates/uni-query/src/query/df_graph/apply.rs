@@ -25,7 +25,9 @@ use crate::query::df_graph::common::{
     execute_subplan_with_outer_row, execute_subplan_with_properties, extract_row_params,
     operator_reservation, slice_bytes,
 };
-use crate::query::df_graph::mutation_common::WriteMark;
+use crate::query::df_graph::mutation_common::{
+    WriteMark, any_property_schema, in_any_property_schema,
+};
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
 use crate::query::planner::{LogicalPlan, UnreadColumns};
 use arrow_array::{ArrayRef, RecordBatch};
@@ -105,6 +107,13 @@ pub struct GraphApplyExec {
     /// same transaction's L0 buffer. `None` for read-only outer plans.
     mutation_ctx: Option<Arc<MutationContext>>,
 
+    /// Whether the sub-plan can change the labels of a node.
+    relabels: bool,
+
+    /// Whether the input's properties are encoded before the sub-plan runs,
+    /// so that they and the output hold a property of any type.
+    encodes_properties: bool,
+
     /// Execution metrics.
     metrics: ExecutionPlanMetricsSet,
 
@@ -151,14 +160,28 @@ impl GraphApplyExec {
             kept_input_overrides: kept_input_overrides.into(),
             properties,
             mutation_ctx,
+            relabels: false,
+            encodes_properties: false,
             metrics: ExecutionPlanMetricsSet::new(),
             subplan_properties: None,
         }
     }
 
-    /// Whether the sub-plan writes to the graph.
-    pub(crate) fn subquery_writes(&self) -> bool {
-        self.subquery_plan.contains_writes()
+    /// Says whether the sub-plan can change labels, and whether it is given
+    /// the input's properties encoded.
+    ///
+    /// In the second case the input's columns in the output schema are those
+    /// of [`any_property_schema`].
+    #[must_use]
+    pub(crate) fn with_label_changes(mut self, relabels: bool, encodes_properties: bool) -> Self {
+        self.relabels = relabels;
+        self.encodes_properties = encodes_properties;
+        self
+    }
+
+    /// Whether the sub-plan can change the labels of a node.
+    pub(crate) fn relabels(&self) -> bool {
+        self.relabels
     }
 
     /// This operator without the input columns `unread` covers in its output.
@@ -193,7 +216,8 @@ impl GraphApplyExec {
                 .map(|&i| self.kept_input_overrides[i].clone())
                 .collect(),
             self.mutation_ctx.clone(),
-        );
+        )
+        .with_label_changes(self.relabels, self.encodes_properties);
         narrowed
             .subplan_properties
             .clone_from(&self.subplan_properties);
@@ -264,7 +288,8 @@ impl ExecutionPlan for GraphApplyExec {
             self.kept_input_indices.to_vec(),
             self.kept_input_overrides.to_vec(),
             self.mutation_ctx.clone(),
-        );
+        )
+        .with_label_changes(self.relabels, self.encodes_properties);
         new.subplan_properties = self.subplan_properties.clone();
         Ok(Arc::new(new))
     }
@@ -289,6 +314,7 @@ impl ExecutionPlan for GraphApplyExec {
         let kept_input_overrides = self.kept_input_overrides.clone();
         let mutation_ctx = self.mutation_ctx.clone();
         let subplan_properties = self.subplan_properties.clone();
+        let encodes_properties = self.encodes_properties;
 
         let fut = async move {
             run_apply(
@@ -304,6 +330,7 @@ impl ExecutionPlan for GraphApplyExec {
                 &kept_input_overrides,
                 mutation_ctx.as_ref(),
                 subplan_properties.as_deref(),
+                encodes_properties,
                 &input_meter,
             )
             .await
@@ -460,6 +487,7 @@ async fn run_apply(
     kept_input_overrides: &[Option<(String, String)>],
     mutation_ctx: Option<&Arc<MutationContext>>,
     subplan_properties: Option<&HashMap<String, std::collections::HashSet<String>>>,
+    encodes_properties: bool,
     meter: &OperatorMeter,
 ) -> DFResult<AppliedRows> {
     let apply_start = std::time::Instant::now();
@@ -472,8 +500,16 @@ async fn run_apply(
     // indexes into it per row while every sub-plan runs -- so the reservation
     // lives here rather than inside the collect.
     let mut reservation = operator_reservation("GraphApplyExec", 0, &task_ctx);
-    let input_batches =
+    let mut input_batches =
         collect_input_partitions(&input_exec, task_ctx, &mut reservation, meter).await?;
+    if encodes_properties {
+        // The body reads each row, and the refreshes below write to it, in
+        // columns that hold a property of any type.
+        let schema = any_property_schema(&input_exec.schema());
+        for batch in &mut input_batches {
+            *batch = in_any_property_schema(batch, &schema)?;
+        }
+    }
 
     // 2. Collect (batch_ref, row_idx) for every input row, along with its Value-based params for subquery injection.
     let mut entries: Vec<(&RecordBatch, usize, HashMap<String, Value>)> = Vec::new();

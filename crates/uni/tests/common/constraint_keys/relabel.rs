@@ -162,6 +162,7 @@ async fn a_label_that_cannot_store_a_value_is_refused() -> Result<()> {
 
 /// A property written once its node has other labels is any value, whatever
 /// the label of the `MATCH` declared, for the clauses after the write too.
+/// It does not matter which of them are in a `CALL` or `FOREACH` body.
 #[tokio::test]
 async fn a_property_written_after_a_relabel_is_returned() -> Result<()> {
     for flushed in [false, true] {
@@ -173,6 +174,32 @@ async fn a_property_written_after_a_relabel_is_returned() -> Result<()> {
             "MATCH (n:A), (m:A) REMOVE n:A SET n.v = 'five' RETURN m.v",
             "MATCH (n:A) REMOVE n:A SET n.v = 'five' WITH n WHERE n.v = 'five' RETURN n.v",
             "MATCH (n:A) REMOVE n:A MERGE (m:M {k: 1}) ON CREATE SET n.v = 'five' RETURN n.v",
+            // In a `CALL` body: both writes, the second alone, the first
+            // alone, and nested ones.
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' } RETURN n.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n = {v: 'five'} } RETURN n.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' } RETURN n.v ORDER BY n.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' } WITH n WHERE n.v = 'five' \
+             RETURN n.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' RETURN n.v AS x } RETURN x",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' RETURN n AS m } RETURN m.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A SET n.v = 'five' RETURN 1 AS one } RETURN n.v",
+            "MATCH (n:A), (m:A) CALL { WITH n REMOVE n:A SET n.v = 'five' } RETURN m.v",
+            "MATCH (n:A) REMOVE n:A WITH n CALL { WITH n SET n.v = 'five' } RETURN n.v",
+            "MATCH (n:A) CALL { WITH n REMOVE n:A } SET n.v = 'five' RETURN n.v",
+            "MATCH (n:A) CALL { WITH n CALL { WITH n REMOVE n:A SET n.v = 'five' } } RETURN n.v",
+            "MATCH (n:A) CALL { WITH n FOREACH (i IN [1] | REMOVE n:A SET n.v = 'five') } \
+             RETURN n.v",
+            "CALL { MATCH (n:A) REMOVE n:A SET n.v = 'five' RETURN n.v AS x } RETURN x",
+            // In a `FOREACH` body, likewise.
+            "MATCH (n:A) FOREACH (i IN [1, 2] | REMOVE n:A SET n.v = 'five') RETURN n.v",
+            "MATCH (n:A), (m:A) FOREACH (i IN [1] | REMOVE n:A SET n.v = 'five') RETURN m.v",
+            "MATCH (n:A) REMOVE n:A FOREACH (i IN [1] | SET n.v = 'five') RETURN n.v",
+            "MATCH (n:A) FOREACH (i IN [1] | REMOVE n:A) SET n.v = 'five' RETURN n.v",
+            "MATCH (n:A) FOREACH (i IN [1] | FOREACH (j IN [1] | REMOVE n:A SET n.v = 'five')) \
+             RETURN n.v",
+            "MATCH (n:A) FOREACH (i IN [1] | REMOVE n:A MERGE (m:M {k: 1}) \
+             ON CREATE SET n.v = 'five') RETURN n.v",
         ] {
             let db = Uni::in_memory().build().await?;
             write(
@@ -200,6 +227,54 @@ async fn a_property_written_after_a_relabel_is_returned() -> Result<()> {
                 [[Value::from("five")]],
                 "{query}, flushed {flushed}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Every row that binds a node sees the value a body wrote for another row,
+/// and the columns the body leaves alone keep theirs.
+#[tokio::test]
+async fn rows_after_a_body_that_relabels_agree() -> Result<()> {
+    for flushed in [false, true] {
+        for body in [
+            "CALL { WITH n, i REMOVE n:A SET n.v = 'x' + toString(i) }",
+            "FOREACH (j IN [i] | REMOVE n:A SET n.v = 'x' + toString(j))",
+        ] {
+            let db = Uni::in_memory().build().await?;
+            write(
+                &db,
+                &[
+                    "CREATE LABEL A (v INT, w INT, at DATE)",
+                    "CREATE (:A {v: 5, w: 7, at: date('2024-01-02')})",
+                ],
+            )
+            .await?;
+            if flushed {
+                db.flush().await?;
+            }
+            let query = format!(
+                "MATCH (n:A) UNWIND [1, 2] AS i {body} \
+                 RETURN i, n.v, n.w, n.w + 1, n.at = date('2024-01-02'), labels(n) ORDER BY i"
+            );
+            let tx = db.session().tx().await?;
+            let got = tx
+                .query(&query)
+                .await
+                .map_err(|e| anyhow::anyhow!("{query}, flushed {flushed}: {e}"))?;
+            tx.commit().await?;
+            let got: Vec<_> = got.rows().iter().map(|r| r.values().to_vec()).collect();
+            let row = |i: i64| {
+                vec![
+                    Value::Int(i),
+                    Value::from("x2"),
+                    Value::Int(7),
+                    Value::Int(8),
+                    Value::Bool(true),
+                    Value::List(vec![]),
+                ]
+            };
+            assert_eq!(got, [row(1), row(2)], "{query}, flushed {flushed}");
         }
     }
     Ok(())

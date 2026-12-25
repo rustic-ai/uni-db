@@ -12,6 +12,7 @@
 
 use crate::query::df_expr::split_column;
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
+use crate::query::planner;
 use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
@@ -26,7 +27,7 @@ use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use uni_common::arrow_value::encode_column;
+use uni_common::arrow_value::{encode_column, is_raw_bytes};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::{Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
@@ -1398,10 +1399,10 @@ fn normalize_mutation_schema(schema: &SchemaRef) -> SchemaRef {
 
 /// Whether `kind` can change the labels of a matched node.
 fn relabels(kind: &MutationKind) -> bool {
-    let sets = |items: &[SetItem]| items.iter().any(|i| matches!(i, SetItem::Labels { .. }));
-    let clause_sets = |c: &Option<SetClause>| c.as_ref().is_some_and(|c| sets(&c.items));
+    let clause_sets =
+        |c: &Option<SetClause>| c.as_ref().is_some_and(|c| planner::sets_labels(&c.items));
     match kind {
-        MutationKind::Set { items } => sets(items),
+        MutationKind::Set { items } => planner::sets_labels(items),
         MutationKind::Remove { items } => {
             items.iter().any(|i| matches!(i, RemoveItem::Labels { .. }))
         }
@@ -1417,46 +1418,48 @@ fn relabels(kind: &MutationKind) -> bool {
 }
 
 /// Whether an operator of `plan` can have changed the labels of a node.
-///
-/// The body of a `FOREACH` or a `CALL` that writes counts as one that does.
-fn relabeled_by(plan: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn relabeled_by(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<MutationExec>()
         .is_some_and(|m| relabels(&m.kind))
         || plan
             .downcast_ref::<super::mutation_foreach::ForeachExec>()
-            .is_some()
+            .is_some_and(super::mutation_foreach::ForeachExec::relabels)
         || plan
             .downcast_ref::<super::apply::GraphApplyExec>()
-            .is_some_and(super::apply::GraphApplyExec::subquery_writes)
+            .is_some_and(super::apply::GraphApplyExec::relabels)
         || plan.children().into_iter().any(relabeled_by)
 }
 
 /// The columns of `schema` in types that hold what `kind` may write.
-///
-/// A property column has the type the labels of the `MATCH` declare. Once the
-/// statement has changed the labels, a property can be of any type, so its
-/// column becomes one of encoded values.
 fn schema_for_writes(
     schema: SchemaRef,
     input: &Arc<dyn ExecutionPlan>,
     kind: &MutationKind,
 ) -> SchemaRef {
+    let writes = matches!(kind, MutationKind::Set { .. } | MutationKind::Merge { .. });
+    if writes && (relabels(kind) || relabeled_by(input)) {
+        any_property_schema(&schema)
+    } else {
+        schema
+    }
+}
+
+/// The columns of `schema`, with the entities and properties encoded.
+///
+/// A property column has the type the labels of the `MATCH` declare. Once the
+/// statement has changed the labels, a property can be of any type, so its
+/// column becomes one of encoded values, and so does the entity's own.
+pub(crate) fn any_property_schema(schema: &SchemaRef) -> SchemaRef {
     use arrow_schema::{Field, Schema};
 
-    if !matches!(kind, MutationKind::Set { .. } | MutationKind::Merge { .. })
-        || !(relabels(kind) || relabeled_by(input))
-    {
-        return schema;
-    }
     let is_typed_property = |field: &Field| {
         field
             .name()
             .rsplit_once('.')
             .is_some_and(|(_, property)| !property.starts_with('_'))
-            && (field.data_type() != &DataType::LargeBinary
-                || uni_common::arrow_value::is_raw_bytes(field))
+            && (field.data_type() != &DataType::LargeBinary || is_raw_bytes(field))
     };
-    let fields: Vec<Arc<Field>> = schema
+    let fields: Vec<Arc<Field>> = normalize_mutation_schema(schema)
         .fields()
         .iter()
         .map(|field| {
@@ -1471,6 +1474,44 @@ fn schema_for_writes(
         })
         .collect();
     Arc::new(Schema::new(fields))
+}
+
+/// The rows of `batch` in the columns of `schema`.
+///
+/// `schema` is [`any_property_schema`] of the batch's own. A column it leaves
+/// alone is not copied.
+///
+/// # Errors
+///
+/// Fails if a cell cannot be read, or its column cannot hold it.
+pub(crate) fn in_any_property_schema(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+) -> DFResult<RecordBatch> {
+    let from = batch.schema();
+    let kept = |i: usize| {
+        let (old, new) = (from.field(i), schema.field(i));
+        old.data_type() == new.data_type() && is_raw_bytes(old) == is_raw_bytes(new)
+    };
+    if (0..batch.num_columns()).all(kept) {
+        return Ok(batch.clone());
+    }
+    let columns = (0..batch.num_columns())
+        .map(|i| {
+            let column = batch.column(i);
+            if kept(i) {
+                return Ok(Arc::clone(column));
+            }
+            let cells = (0..batch.num_rows())
+                .map(|row| arrow_convert::column_value(column.as_ref(), row, from.field(i)))
+                .collect::<Result<Vec<Value>, _>>()
+                .map_err(crate::typed_error::df_error)?;
+            let cells: Vec<Option<&Value>> = cells.iter().map(Some).collect();
+            encode_column(&cells, schema.field(i), arrow_convert::CRDT)
+                .map_err(crate::typed_error::df_error)
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Compute an extended output schema that includes columns for newly created variables.

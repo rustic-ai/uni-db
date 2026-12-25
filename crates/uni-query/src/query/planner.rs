@@ -2731,6 +2731,42 @@ impl LogicalPlan {
                 .any(LogicalPlan::contains_writes),
         }
     }
+
+    /// Whether this plan can change the labels of a node, at any depth.
+    ///
+    /// Like [`Self::contains_writes`], but for the clauses that set or remove
+    /// labels, and with the procedures it calls: `writes` says which of them
+    /// may write, since any that does may relabel.
+    #[must_use]
+    pub(crate) fn may_change_labels(&self, writes: &dyn Fn(&str) -> bool) -> bool {
+        let own = match self {
+            LogicalPlan::Set { items, .. } => sets_labels(items),
+            LogicalPlan::Remove { items, .. } => items
+                .iter()
+                .any(|item| matches!(item, RemoveItem::Labels { .. })),
+            LogicalPlan::Merge {
+                on_match,
+                on_create,
+                ..
+            } => [on_match, on_create]
+                .into_iter()
+                .flatten()
+                .any(|clause| sets_labels(&clause.items)),
+            LogicalPlan::ProcedureCall { procedure_name, .. } => writes(procedure_name),
+            _ => false,
+        };
+        own || self
+            .children()
+            .into_iter()
+            .any(|child| child.may_change_labels(writes))
+    }
+}
+
+/// Whether one of `items` gives a node a label.
+pub(crate) fn sets_labels(items: &[SetItem]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, SetItem::Labels { .. }))
 }
 
 /// The inline `WHERE` predicates of a pattern's nodes and relationships.

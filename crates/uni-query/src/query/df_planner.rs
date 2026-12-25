@@ -3172,11 +3172,26 @@ impl HybridPhysicalPlanner {
         subquery: &LogicalPlan,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        use crate::query::df_graph::common::infer_logical_plan_schema;
+        use crate::query::df_graph::common::{infer_logical_plan_schema, may_change_labels};
+        use crate::query::df_graph::mutation_common::{any_property_schema, relabeled_by};
 
         // 1. Plan input physically
         let input_exec = self.plan_internal(input, all_properties)?;
-        let input_schema = input_exec.schema();
+
+        // Once labels have changed, a body can write a property of another
+        // type than the `MATCH` typed its column with. It then runs on rows
+        // whose properties are encoded, and hands those on.
+        let relabels = may_change_labels(
+            subquery,
+            self.graph_ctx.procedure_registry().map(Arc::as_ref),
+        );
+        let encodes_properties =
+            relabels || (subquery.contains_writes() && relabeled_by(&input_exec));
+        let input_schema = if encodes_properties {
+            any_property_schema(&input_exec.schema())
+        } else {
+            input_exec.schema()
+        };
 
         // 1a. Unit-subquery unwrap: write-only `CALL { ... }` (no inner
         // RETURN) is wrapped in `Limit { fetch: Some(0), input: Set/... }` by
@@ -3287,7 +3302,8 @@ impl HybridPhysicalPlanner {
             kept_input_indices,
             kept_input_overrides,
             self.mutation_ctx.clone(),
-        );
+        )
+        .with_label_changes(relabels, encodes_properties);
         Ok(Arc::new(match node_yield_properties {
             Some(extra) => apply.with_subplan_properties(extra),
             None => apply,

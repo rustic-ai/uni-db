@@ -8,7 +8,10 @@
 //! passed through unchanged (FOREACH does not modify the caller-visible result).
 
 use super::common::compute_plan_properties;
-use super::mutation_common::{MutationContext, WriteMark, batches_to_rows};
+use super::mutation_common::{
+    MutationContext, WriteMark, any_property_schema, batches_to_rows, in_any_property_schema,
+    relabeled_by,
+};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
@@ -53,7 +56,11 @@ pub struct ForeachExec {
     /// Shared mutation context with executor and writer.
     mutation_ctx: Arc<MutationContext>,
 
-    /// Output schema (same as input — FOREACH is pass-through).
+    /// Whether the body can change the labels of a node.
+    relabels: bool,
+
+    /// Output schema: the input's, as FOREACH is pass-through, with its
+    /// properties encoded where the body can write one of any type.
     schema: SchemaRef,
 
     /// Plan properties for DataFusion optimizer.
@@ -72,7 +79,13 @@ impl ForeachExec {
         body: Vec<LogicalPlan>,
         mutation_ctx: Arc<MutationContext>,
     ) -> Self {
-        let schema = input.schema();
+        // A body holds no procedure call.
+        let relabels = body.iter().any(|plan| plan.may_change_labels(&|_| false));
+        let schema = if relabels || relabeled_by(&input) {
+            any_property_schema(&input.schema())
+        } else {
+            input.schema()
+        };
         let properties = compute_plan_properties(schema.clone());
         Self {
             input,
@@ -80,10 +93,16 @@ impl ForeachExec {
             list_expr,
             body,
             mutation_ctx,
+            relabels,
             schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Whether the body can change the labels of a node.
+    pub(crate) fn relabels(&self) -> bool {
+        self.relabels
     }
 }
 
@@ -147,6 +166,7 @@ impl ExecutionPlan for ForeachExec {
             list_expr,
             body,
             mutation_ctx,
+            Arc::clone(&schema),
             partition,
             context,
             meter.clone(),
@@ -169,6 +189,7 @@ async fn execute_foreach_inner(
     list_expr: Expr,
     body: Vec<LogicalPlan>,
     mutation_ctx: Arc<MutationContext>,
+    output_schema: SchemaRef,
     partition: usize,
     task_ctx: Arc<TaskContext>,
     meter: OperatorMeter,
@@ -287,10 +308,10 @@ async fn execute_foreach_inner(
     //   expected Struct("_vid": UInt64, "_labels": List(Utf8), ...)
     //   but found LargeBinary at column index 4
     //
-    // — on the first query that ever reached this operator. There was nothing
-    // to normalize in any case: `ForeachExec`'s output schema *is* its input
-    // schema, and the input batches already satisfy it. `rows` stays as the
-    // body's evaluation scope and is no longer the source of the output.
+    // — on the first query that ever reached this operator. `rows` stays as the
+    // body's evaluation scope and is no longer the source of the output. The
+    // output schema is the input's, unless labels have changed: then its
+    // properties are encoded here, for a write of any type to fit in.
     //
     // Only reachable since #176 gave `FOREACH` a front end; see
     // `cypher_write::foreach_test`.
@@ -299,7 +320,8 @@ async fn execute_foreach_inner(
     // after this one see the writes of every row.
     let mut result_batches = Vec::with_capacity(input_batches.len());
     for batch in &input_batches {
-        result_batches.push(mark.refresh_batch(batch, writer, pm, ctx).await?);
+        let batch = in_any_property_schema(batch, &output_schema)?;
+        result_batches.push(mark.refresh_batch(&batch, writer, pm, ctx).await?);
     }
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
