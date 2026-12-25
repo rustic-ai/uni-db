@@ -2827,12 +2827,25 @@ impl SchemaManager {
 
     /// Normalize function names in an expression to uppercase for case-insensitive matching.
     /// Examples: "lower(email)" -> "LOWER(email)", "trim(name)" -> "TRIM(name)"
+    ///
+    /// Quoted text is kept: `'a('` and `'A('` are two strings.
     fn normalize_function_names(expr: &str) -> String {
         let mut result = String::with_capacity(expr.len());
         let mut chars = expr.chars().peekable();
 
         while let Some(ch) = chars.next() {
-            if ch.is_alphabetic() {
+            if matches!(ch, '\'' | '"' | '`') {
+                result.push(ch);
+                while let Some(quoted) = chars.next() {
+                    result.push(quoted);
+                    if quoted == ch {
+                        break;
+                    }
+                    if quoted == '\\' && ch != '`' {
+                        result.extend(chars.next());
+                    }
+                }
+            } else if ch.is_alphabetic() {
                 // Collect identifier
                 let mut ident = String::new();
                 ident.push(ch);
@@ -5483,6 +5496,22 @@ mod tests {
         assert_eq!(col1, col2);
         assert_eq!(col2, col3);
         assert!(col1.starts_with("_gen_LOWER_email_"));
+    }
+
+    #[test]
+    fn quoted_text_of_an_index_expression_keeps_its_case() {
+        let column = SchemaManager::generated_column_name;
+        for (one, other) in [
+            ("replace(s, 'a(', '')", "replace(s, 'A(', '')"),
+            ("replace(s, '\\'a(', '')", "replace(s, '\\'A(', '')"),
+            ("lower(`a(b`)", "lower(`A(b`)"),
+        ] {
+            assert_ne!(column(one), column(other));
+        }
+        assert_eq!(
+            column("replace(s, 'x', lower(t))"),
+            column("REPLACE(s, 'x', LOWER(t))")
+        );
     }
 
     #[test]
