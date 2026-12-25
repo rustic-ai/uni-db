@@ -202,10 +202,14 @@ async fn check(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_booleans_and_null_are_conditions() -> Result<()> {
+    unflushed_and_flushed(run).await
+}
+
+async fn run() -> Result<Sheet> {
     let mut sheet = Sheet::new("truth");
     let none = Params::new();
-    let db = Uni::in_memory().build().await?;
-    let typed = Uni::in_memory().build().await?;
+    let db = database().await?;
+    let typed = database().await?;
     let mut label = typed.schema().label("One");
     for (i, (_, _, data_type)) in OPERANDS.iter().enumerate() {
         label = label.property_nullable(&format!("p{i}"), data_type.clone());
@@ -230,11 +234,11 @@ async fn only_booleans_and_null_are_conditions() -> Result<()> {
             ("schemaless", db.session(), property.as_str(), &none),
             ("declared", typed.session(), property.as_str(), &none),
         ] {
-            if carrier == "schemaless" && needs_declaration(&given["x"]) {
+            if skips(carrier) || carrier == "schemaless" && needs_declaration(&given["x"]) {
                 continue;
             }
             check(&mut sheet, &session, operand, text, carrier, *truth, params).await;
         }
     }
-    sheet.finish()
+    Ok(sheet)
 }

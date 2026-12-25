@@ -1752,8 +1752,11 @@ pub fn cv_array_to_large_list(
             let mut builder = datafusion::arrow::array::builder::LargeBinaryBuilder::new();
             for elems in &all_elements {
                 for elem in elems {
-                    let bytes = uni_common::cypher_value_codec::encode(elem);
-                    builder.append_value(&bytes);
+                    if elem.is_null() {
+                        builder.append_null();
+                    } else {
+                        builder.append_value(uni_common::cypher_value_codec::encode(elem));
+                    }
                 }
                 offsets.push(offsets.last().unwrap() + elems.len() as i64);
             }

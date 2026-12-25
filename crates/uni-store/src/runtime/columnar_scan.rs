@@ -2618,11 +2618,45 @@ pub fn build_labels_column_for_known_label(
     Ok(Arc::new(labels_builder.finish()))
 }
 
+/// `blobs` with every encoded null as a null cell, or `None` if none is one.
+///
+/// An empty cell is one too: it is what fills a tombstone's row. Only the
+/// validity changes, so no bytes are copied.
+fn nulls_as_null_cells(blobs: &arrow_array::LargeBinaryArray) -> Option<ArrayRef> {
+    // Only a cell of at most one byte can be one, so most columns are passed
+    // over by their offsets alone.
+    let mut offsets = blobs.value_offsets().windows(2).enumerate();
+    if !offsets.any(|(row, w)| w[1] - w[0] <= 1 && blobs.is_valid(row)) {
+        return None;
+    }
+    let valid: Vec<bool> = blobs
+        .iter()
+        .map(|b| {
+            b.is_some_and(|b| !b.is_empty() && b != [uni_common::cypher_value_codec::TAG_NULL])
+        })
+        .collect();
+    let nulls = arrow::buffer::NullBuffer::from(valid);
+    if nulls.null_count() == blobs.null_count() {
+        return None;
+    }
+    let (offsets, values, _) = blobs.clone().into_parts();
+    Some(Arc::new(arrow_array::LargeBinaryArray::new(
+        offsets,
+        values,
+        Some(nulls),
+    )))
+}
+
 /// Rewrites stored values whose encoding is an earlier release's.
 ///
 /// Before 7.0.0 a value nested four levels or more was encoded differently, and
-/// statements compare, group and join on encoded bytes. Raw `Bytes` columns
+/// statements compare, group and join on encoded bytes. A null, or a property
+/// the row did not have, was stored as an encoded null in a cell that is not
+/// null, so `IS NULL` was false of it. Raw `Bytes` columns
 /// ([`property_field`]) hold no encoding and stay as they are.
+///
+/// An undeclared property is read out of the row's map, which keeps the nulls
+/// it was written with: those become null cells here as well.
 ///
 /// # Errors
 ///
@@ -2649,9 +2683,11 @@ pub fn with_current_encodings(batch: RecordBatch) -> anyhow::Result<RecordBatch>
             DataType::List(_) => list::<i32>(column),
             DataType::LargeList(_) => list::<i64>(column),
             DataType::LargeBinary => {
-                let blobs = column.as_any().downcast_ref::<LargeBinaryArray>()?;
+                let with_nulls = nulls_as_null_cells(column.as_any().downcast_ref()?);
+                let blobs = with_nulls.as_ref().unwrap_or(column);
+                let blobs = blobs.as_any().downcast_ref::<LargeBinaryArray>()?;
                 if !may_be_old_nesting(blobs.value_data()) {
-                    return None;
+                    return with_nulls;
                 }
                 let rewritten: LargeBinaryArray = blobs
                     .iter()

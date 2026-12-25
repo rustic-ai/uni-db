@@ -2,38 +2,46 @@
 # package | design row | table | case | route | carrier
 # Whoever repairs a cell removes its line. `mod.rs` says how the list is checked.
 B2 | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | RETURN CASE | schemaless
+B2 | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | RETURN CASE | schemaless flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | declared flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | declared unflushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | literal
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | parameter
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | schemaless
+B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN <= and >= | schemaless flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | declared flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | declared unflushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | literal
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | parameter
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | schemaless
+B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | RETURN CASE | schemaless flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | declared flushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | declared unflushed
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | literal
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | parameter
 B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | schemaless
+B2 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET <= and >= | schemaless flushed
 B2 | R1 a node against a string id | functions | node IN strings | SET | node
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | declared flushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | declared unflushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | literal
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | parameter
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | schemaless
+B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | SET <= and >= | schemaless flushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | declared flushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | declared unflushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | literal
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | parameter
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | schemaless
+B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan DISTINCT | schemaless flushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | declared flushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | declared unflushed
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | literal
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | parameter
 B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | schemaless
+B2 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | row plan GROUP BY | schemaless flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | RETURN <= and >= | schemaless
+B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | RETURN <= and >= | schemaless flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | RETURN <> | declared flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | RETURN <> | declared unflushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | RETURN = | declared flushed
@@ -43,34 +51,41 @@ B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | SET <= a
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | SET <= and >= | literal
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | SET <= and >= | parameter
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | SET <= and >= | schemaless
+B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | SET <= and >= | schemaless flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | declared flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | declared unflushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | literal
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | parameter
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | schemaless
+B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan DISTINCT | schemaless flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | declared flushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | declared unflushed
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | literal
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | parameter
 B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | schemaless
+B2 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | row plan GROUP BY | schemaless flushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | declared flushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | declared unflushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | literal
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | parameter
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | schemaless
+B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | RETURN <= and >= | schemaless flushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | declared flushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | declared unflushed
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | literal
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | parameter
 B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | schemaless
+B2 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | SET <= and >= | schemaless flushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | RETURN CASE | declared flushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | RETURN CASE | declared unflushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | RETURN CASE | schemaless
+B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | RETURN CASE | schemaless flushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | declared flushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | declared unflushed
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | literal
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | parameter
 B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | schemaless
+B2 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | window peers | schemaless flushed
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN <= and >= | literal
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN <= and >= | parameter
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | declared flushed
@@ -78,6 +93,7 @@ B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | declare
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | literal
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | parameter
 B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | schemaless
+B2 | R1 nested values | equality | [1, null] ~ [1, null] | RETURN CASE | schemaless flushed
 B2 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | RETURN <= and >= | declared flushed
 B2 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | RETURN <= and >= | declared unflushed
 B2 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | RETURN <= and >= | literal
@@ -121,23 +137,29 @@ B2 | R1 nested values | equality | {k: null} ~ {k: null} | RETURN CASE | declare
 B2 | R1 nested values | equality | {k: null} ~ {k: null} | RETURN CASE | literal
 B2 | R1 nested values | equality | {k: null} ~ {k: null} | RETURN CASE | parameter
 B2 | R1 numbers | equality | 0 ~ -0.0 | RETURN CASE | schemaless
+B2 | R1 numbers | equality | 0 ~ -0.0 | RETURN CASE | schemaless flushed
 B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | declared flushed
 B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | declared unflushed
 B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | literal
 B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | parameter
 B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | schemaless
+B2 | R1 numbers | equality | 0 ~ -0.0 | window peers | schemaless flushed
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | RETURN CASE | schemaless
+B2 | R1 numbers | equality | 0.0 ~ -0.0 | RETURN CASE | schemaless flushed
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | declared flushed
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | declared unflushed
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | literal
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | parameter
 B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | schemaless
+B2 | R1 numbers | equality | 0.0 ~ -0.0 | window peers | schemaless flushed
 B2 | R1 numbers | equality | 1 ~ 1.0 | RETURN CASE | schemaless
+B2 | R1 numbers | equality | 1 ~ 1.0 | RETURN CASE | schemaless flushed
 B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | declared flushed
 B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | declared unflushed
 B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | literal
 B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | parameter
 B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | schemaless
+B2 | R1 numbers | equality | 1 ~ 1.0 | window peers | schemaless flushed
 B2 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | MERGE on the other | declared flushed
 B2 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | MERGE on the other | declared unflushed
 B2 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | MERGE | declared flushed
@@ -203,337 +225,417 @@ B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime(
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | DISTINCT | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | DISTINCT | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | DISTINCT | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | DISTINCT | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | GROUP BY | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | MERGE on the other | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | MERGE on the other | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | MERGE on the other | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | MERGE on the other | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN <> | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN CASE | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN IN | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN list = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | RETURN map = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET <> | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET IN | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET list = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET map = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | UNION | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | WHERE = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | join on = | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | join on = | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | join on = | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | join on = | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | row plan count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | declared flushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | declared unflushed
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | literal
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | parameter
 B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | schemaless
+B2 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | window peers | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | DISTINCT | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | GROUP BY | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | GROUP BY | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | GROUP BY | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | GROUP BY | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | MERGE on the other | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | MERGE on the other | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | MERGE on the other | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | MERGE on the other | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN <> | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN <> | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN CASE | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN IN | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN list = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | RETURN map = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET <> | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET IN | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET list = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET map = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | UNION | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | WHERE = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | WHERE = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | join on = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | join on = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | row plan count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | window peers | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | DISTINCT | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | GROUP BY | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | GROUP BY | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | GROUP BY | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | GROUP BY | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | MERGE on the other | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | MERGE on the other | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | MERGE on the other | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | MERGE on the other | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN <> | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN <> | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN CASE | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN IN | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN list = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | RETURN map = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET <> | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET IN | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET list = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET map = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | UNION | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | WHERE = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | WHERE = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | join on = | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | join on = | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | row plan count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | declared flushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | declared unflushed
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | literal
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | parameter
 B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | schemaless
+B2 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | window peers | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | DISTINCT | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | GROUP BY | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | GROUP BY | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | GROUP BY | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | GROUP BY | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | MERGE on the other | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | MERGE on the other | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | MERGE on the other | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | MERGE on the other | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN <> | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN <> | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN CASE | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN IN | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN list = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | RETURN map = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET <> | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET IN | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET list = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET map = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | UNION | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | WHERE = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | WHERE = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | join on = | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | join on = | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | row plan count(DISTINCT) | schemaless flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | declared flushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | declared unflushed
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | literal
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | parameter
 B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | schemaless
+B2 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | window peers | schemaless flushed
 B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | DISTINCT | declared flushed
 B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | DISTINCT | declared unflushed
 B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | DISTINCT | literal
@@ -619,12 +721,15 @@ B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00'
 B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | window peers | literal
 B2 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | window peers | parameter
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan max | declared
+B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan max | declared flushed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan max | literal
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan max | literal reversed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan min | declared
+B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan min | declared flushed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan min | literal
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | row plan min | literal reversed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | window | declared
+B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | window | declared flushed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | window | literal
 B2 | R2 maps with a marker key | order | {_type: 'x'} before [] | window | literal reversed
 B2 | R2 maps with a marker key | order | {_type: 'x'} before n | ORDER BY DESC | literal
@@ -636,21 +741,29 @@ B2 | R2 maps with a marker key | order | {_type: 'x'} before n | max | literal r
 B2 | R2 maps with a marker key | order | {_type: 'x'} before n | min | literal
 B2 | R2 maps with a marker key | order | {_type: 'x'} before n | min | literal reversed
 B2 | R2 order | order | 'text' before false | window | declared
+B2 | R2 order | order | 'text' before false | window | declared flushed
 B2 | R2 order | order | 'text' before false | window | literal
 B2 | R2 order | order | 'text' before false | window | literal reversed
 B2 | R2 order | order | 'text' before false | window | schemaless
+B2 | R2 order | order | 'text' before false | window | schemaless flushed
 B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan max | literal
 B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan min | declared
+B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan min | declared flushed
 B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan min | literal reversed
 B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan min | schemaless
+B2 | R2 order | order | 1.0 / 0.0 before 0.0 / 0.0 | row plan min | schemaless flushed
 B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan max | literal
 B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan min | declared
+B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan min | declared flushed
 B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan min | literal reversed
 B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan min | schemaless
+B2 | R2 order | order | 1.5 before 0.0 / 0.0 | row plan min | schemaless flushed
 B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | declared
+B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | declared flushed
 B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | literal
 B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | literal reversed
 B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | schemaless
+B2 | R2 order | order | 9007199254740992.0 before 9007199254740993 | window | schemaless flushed
 B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | RETURN < | literal
 B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | RETURN < | parameter
 B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | RETURN > | literal
@@ -660,76 +773,236 @@ B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | WHERE < | para
 B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | WHERE > | literal
 B2 | R2 order | order | ["Null", "Int(1)"] < ["Null", "Int(2)"] | WHERE > | parameter
 B2 | R2 order | order | ['a'] before 'a' | window | declared
+B2 | R2 order | order | ['a'] before 'a' | window | declared flushed
 B2 | R2 order | order | ['a'] before 'a' | window | literal
 B2 | R2 order | order | ['a'] before 'a' | window | literal reversed
 B2 | R2 order | order | ['a'] before 'a' | window | schemaless
+B2 | R2 order | order | ['a'] before 'a' | window | schemaless flushed
 B2 | R2 order | order | ['a'] before [1] | row plan max | literal
 B2 | R2 order | order | ['a'] before [1] | row plan min | declared
+B2 | R2 order | order | ['a'] before [1] | row plan min | declared flushed
 B2 | R2 order | order | ['a'] before [1] | row plan min | literal reversed
 B2 | R2 order | order | ['a'] before [1] | row plan min | schemaless
+B2 | R2 order | order | ['a'] before [1] | row plan min | schemaless flushed
 B2 | R2 order | order | ['a'] before [1] | window | declared
+B2 | R2 order | order | ['a'] before [1] | window | declared flushed
 B2 | R2 order | order | ['a'] before [1] | window | literal
 B2 | R2 order | order | ['a'] before [1] | window | literal reversed
 B2 | R2 order | order | ['a'] before [1] | window | schemaless
+B2 | R2 order | order | ['a'] before [1] | window | schemaless flushed
 B2 | R2 order | order | [1, 'a'] before [1, null] | row plan max | literal
 B2 | R2 order | order | [1, 'a'] before [1, null] | row plan min | declared
+B2 | R2 order | order | [1, 'a'] before [1, null] | row plan min | declared flushed
 B2 | R2 order | order | [1, 'a'] before [1, null] | row plan min | literal reversed
 B2 | R2 order | order | [1, 'a'] before [1, null] | row plan min | schemaless
+B2 | R2 order | order | [1, 'a'] before [1, null] | row plan min | schemaless flushed
 B2 | R2 order | order | [1, 'a'] before [1, null] | window | declared
+B2 | R2 order | order | [1, 'a'] before [1, null] | window | declared flushed
 B2 | R2 order | order | [1, 'a'] before [1, null] | window | literal
 B2 | R2 order | order | [1, 'a'] before [1, null] | window | literal reversed
 B2 | R2 order | order | [1, 'a'] before [1, null] | window | schemaless
+B2 | R2 order | order | [1, 'a'] before [1, null] | window | schemaless flushed
 B2 | R2 order | order | [1] before [1, null] | row plan max | literal
 B2 | R2 order | order | [1] before [1, null] | row plan min | declared
+B2 | R2 order | order | [1] before [1, null] | row plan min | declared flushed
 B2 | R2 order | order | [1] before [1, null] | row plan min | literal reversed
 B2 | R2 order | order | [1] before [1, null] | row plan min | schemaless
+B2 | R2 order | order | [1] before [1, null] | row plan min | schemaless flushed
 B2 | R2 order | order | [1] before [2] | row plan max | literal
 B2 | R2 order | order | [1] before [2] | row plan min | declared
+B2 | R2 order | order | [1] before [2] | row plan min | declared flushed
 B2 | R2 order | order | [1] before [2] | row plan min | literal reversed
 B2 | R2 order | order | [1] before [2] | row plan min | schemaless
+B2 | R2 order | order | [1] before [2] | row plan min | schemaless flushed
 B2 | R2 order | order | [] before [1] | row plan max | literal
 B2 | R2 order | order | [] before [1] | row plan min | declared
+B2 | R2 order | order | [] before [1] | row plan min | declared flushed
 B2 | R2 order | order | [] before [1] | row plan min | literal reversed
 B2 | R2 order | order | [] before [1] | row plan min | schemaless
+B2 | R2 order | order | [] before [1] | row plan min | schemaless flushed
 B2 | R2 order | order | [null, 1] before [null, 2] | row plan max | literal
 B2 | R2 order | order | [null, 1] before [null, 2] | row plan min | declared
+B2 | R2 order | order | [null, 1] before [null, 2] | row plan min | declared flushed
 B2 | R2 order | order | [null, 1] before [null, 2] | row plan min | literal reversed
 B2 | R2 order | order | [null, 1] before [null, 2] | row plan min | schemaless
+B2 | R2 order | order | [null, 1] before [null, 2] | row plan min | schemaless flushed
 B2 | R2 order | order | r before [1] | window | literal
 B2 | R2 order | order | r before [1] | window | literal reversed
 B2 | R2 order | order | {a: 'map'} before [] | row plan max | declared
+B2 | R2 order | order | {a: 'map'} before [] | row plan max | declared flushed
 B2 | R2 order | order | {a: 'map'} before [] | row plan max | literal
 B2 | R2 order | order | {a: 'map'} before [] | row plan max | literal reversed
 B2 | R2 order | order | {a: 'map'} before [] | row plan min | declared
+B2 | R2 order | order | {a: 'map'} before [] | row plan min | declared flushed
 B2 | R2 order | order | {a: 'map'} before [] | row plan min | literal
 B2 | R2 order | order | {a: 'map'} before [] | row plan min | literal reversed
 B2 | R2 order | order | {a: 'map'} before [] | window | declared
+B2 | R2 order | order | {a: 'map'} before [] | window | declared flushed
 B2 | R2 order | order | {a: 'map'} before [] | window | literal
 B2 | R2 order | order | {a: 'map'} before [] | window | literal reversed
+B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | schemaless flushed
+B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | schemaless flushed
+B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | schemaless flushed
+B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | schemaless flushed
+B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy FOLD | schemaless flushed
+B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy IS NOT | schemaless flushed
+B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy KEY | schemaless flushed
+B3 | R1 numbers | equality | 0 ~ -0.0 | Locy FOLD | schemaless flushed
+B3 | R1 numbers | equality | 0 ~ -0.0 | Locy IS NOT | schemaless flushed
+B3 | R1 numbers | equality | 0 ~ -0.0 | Locy KEY | schemaless flushed
+B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy FOLD | schemaless flushed
+B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy IS NOT | schemaless flushed
+B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy KEY | schemaless flushed
+B3 | R1 numbers | equality | 1 ~ 1.0 | Locy FOLD | schemaless flushed
+B3 | R1 numbers | equality | 1 ~ 1.0 | Locy IS NOT | schemaless flushed
+B3 | R1 numbers | equality | 1 ~ 1.0 | Locy KEY | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy FOLD | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IS NOT | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy KEY | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy QUERY DISTINCT | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | schemaless flushed
+B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy FOLD | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IS NOT | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy KEY | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy QUERY DISTINCT | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy FOLD | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IS NOT | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy KEY | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy QUERY DISTINCT | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | schemaless flushed
+B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy FOLD | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IS NOT | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy KEY | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy QUERY DISTINCT | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | schemaless flushed
+B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | schemaless flushed
+B4a | R4 kernel | functions | -(@) of duration('P1D') | FOREACH | property flushed
+B4a | R4 kernel | functions | -(@) of duration('P1D') | SET | property flushed
+B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | FOREACH | property flushed
+B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | Locy body | property flushed
+B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | RETURN | property flushed
+B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | SET | property flushed
+B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | WHERE | property flushed
+B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | FOREACH | property flushed
+B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | Locy body | property flushed
+B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | RETURN | property flushed
+B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | SET | property flushed
+B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | WHERE | property flushed
+B4a | R4 kernel | functions | abs(@) of -1 | Locy body | property flushed
+B4a | R4 kernel | functions | abs(@) of -9223372036854775808 | FOREACH | property flushed
+B4a | R4 kernel | functions | abs(@) of -9223372036854775808 | SET | property flushed
+B4a | R4 kernel | functions | acos(@) of -2 | FOREACH | property flushed
+B4a | R4 kernel | functions | acos(@) of -2 | Locy body | property flushed
+B4a | R4 kernel | functions | acos(@) of -2 | RETURN | property flushed
+B4a | R4 kernel | functions | acos(@) of -2 | SET | property flushed
+B4a | R4 kernel | functions | acos(@) of -2 | WHERE | property flushed
+B4a | R4 kernel | functions | asin(@) of 2 | FOREACH | property flushed
+B4a | R4 kernel | functions | asin(@) of 2 | Locy body | property flushed
+B4a | R4 kernel | functions | asin(@) of 2 | RETURN | property flushed
+B4a | R4 kernel | functions | asin(@) of 2 | SET | property flushed
+B4a | R4 kernel | functions | asin(@) of 2 | WHERE | property flushed
+B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | Locy body | property flushed
+B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | RETURN | property flushed
+B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | WHERE | property flushed
+B4a | R4 kernel | functions | left(@, -1) of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | left(@, -1) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | left(@, 1) of null | Locy body | property flushed
+B4a | R4 kernel | functions | left(@, 2) of 'abc' | Locy body | property flushed
+B4a | R4 kernel | functions | left(@, 2) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | left(@, 5) of 'abc' | Locy body | property flushed
+B4a | R4 kernel | functions | left(@, 5) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | left(@, null) of 'abc' | FOREACH | property flushed
+B4a | R4 kernel | functions | left(@, null) of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | left(@, null) of 'abc' | SET | property flushed
+B4a | R4 kernel | functions | left(@, null) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | ln(@) of 1 | FOREACH | property flushed
+B4a | R4 kernel | functions | ln(@) of 1 | SET | property flushed
+B4a | R4 kernel | functions | log(@) of 0 | FOREACH | property flushed
+B4a | R4 kernel | functions | log(@) of 0 | Locy body | property flushed
+B4a | R4 kernel | functions | log(@) of 0 | RETURN | property flushed
+B4a | R4 kernel | functions | log(@) of 0 | SET | property flushed
+B4a | R4 kernel | functions | log(@) of 0 | WHERE | property flushed
+B4a | R4 kernel | functions | log10(@) of 0 | FOREACH | property flushed
+B4a | R4 kernel | functions | log10(@) of 0 | Locy body | property flushed
+B4a | R4 kernel | functions | log10(@) of 0 | RETURN | property flushed
+B4a | R4 kernel | functions | log10(@) of 0 | SET | property flushed
+B4a | R4 kernel | functions | log10(@) of 0 | WHERE | property flushed
+B4a | R4 kernel | functions | nullIf(@, 1.0) of 1 | FOREACH | property flushed
+B4a | R4 kernel | functions | nullIf(@, 1.0) of 1 | SET | property flushed
+B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | Locy body | property flushed
+B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | RETURN | property flushed
+B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | WHERE | property flushed
+B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | FOREACH | property flushed
+B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | Locy body | property flushed
+B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | SET | property flushed
+B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | FOREACH | property flushed
+B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | Locy body | property flushed
+B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | SET | property flushed
+B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | right(@, -1) of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | right(@, -1) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | right(@, 1) of null | Locy body | property flushed
+B4a | R4 kernel | functions | right(@, 2) of 'abc' | Locy body | property flushed
+B4a | R4 kernel | functions | right(@, 2) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | right(@, null) of 'abc' | FOREACH | property flushed
+B4a | R4 kernel | functions | right(@, null) of 'abc' | RETURN | property flushed
+B4a | R4 kernel | functions | right(@, null) of 'abc' | SET | property flushed
+B4a | R4 kernel | functions | right(@, null) of 'abc' | WHERE | property flushed
+B4a | R4 kernel | functions | sqrt(@) of -1 | Locy body | property flushed
+B4a | R4 kernel | functions | sqrt(@) of -1 | RETURN | property flushed
+B4a | R4 kernel | functions | sqrt(@) of -1 | WHERE | property flushed
+B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | Locy body | property flushed
+B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | RETURN | property flushed
+B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | WHERE | property flushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared flushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared unflushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | literal
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | parameter
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | schemaless
+B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | schemaless flushed
 B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | declared flushed
 B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | declared unflushed
 B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | literal
 B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | parameter
 B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | schemaless
+B4b | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | SET CASE | schemaless flushed
+B4b | R1 NaN and null | equality | null ~ null | SET CASE | declared flushed
 B4b | R1 NaN and null | equality | null ~ null | SET CASE | declared unflushed
 B4b | R1 NaN and null | equality | null ~ null | SET CASE | literal
 B4b | R1 NaN and null | equality | null ~ null | SET CASE | parameter
 B4b | R1 NaN and null | equality | null ~ null | SET CASE | schemaless
+B4b | R1 NaN and null | equality | null ~ null | SET CASE | schemaless flushed
 B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | declared flushed
 B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | declared unflushed
 B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | literal
 B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | parameter
 B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | schemaless
+B4b | R1 nested values | equality | [1, 2] ~ [1.0, 2] | SET CASE | schemaless flushed
 B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | declared flushed
 B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | declared unflushed
 B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | literal
 B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | parameter
 B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | schemaless
+B4b | R1 nested values | equality | [1, null] ~ [1, null] | SET CASE | schemaless flushed
 B4b | R1 nested values | equality | {k: 1} ~ {k: 1.0} | SET CASE | declared flushed
 B4b | R1 nested values | equality | {k: 1} ~ {k: 1.0} | SET CASE | declared unflushed
 B4b | R1 nested values | equality | {k: 1} ~ {k: 1.0} | SET CASE | literal
@@ -747,340 +1020,499 @@ B4b | R1 numbers | equality | 0 ~ -0.0 | SET CASE | declared unflushed
 B4b | R1 numbers | equality | 0 ~ -0.0 | SET CASE | literal
 B4b | R1 numbers | equality | 0 ~ -0.0 | SET CASE | parameter
 B4b | R1 numbers | equality | 0 ~ -0.0 | SET CASE | schemaless
+B4b | R1 numbers | equality | 0 ~ -0.0 | SET CASE | schemaless flushed
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | declared flushed
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | declared unflushed
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | literal
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | parameter
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | schemaless
+B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | schemaless flushed
+B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | literal
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | parameter
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | schemaless
+B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | schemaless flushed
+B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | schemaless
+B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | schemaless flushed
+B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | schemaless
+B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | schemaless flushed
+B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | literal
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | parameter
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | schemaless
+B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | schemaless flushed
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | literal
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | parameter
 B4b | R3 conditions | truth | '' | CASE in Locy | declared
+B4b | R3 conditions | truth | '' | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | '' | CASE in Locy | literal
 B4b | R3 conditions | truth | '' | CASE in Locy | parameter
 B4b | R3 conditions | truth | '' | CASE in Locy | schemaless
+B4b | R3 conditions | truth | '' | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | '' | CASE in RETURN | declared
+B4b | R3 conditions | truth | '' | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | '' | CASE in RETURN | literal
 B4b | R3 conditions | truth | '' | CASE in RETURN | parameter
 B4b | R3 conditions | truth | '' | CASE in SET | declared
+B4b | R3 conditions | truth | '' | CASE in SET | declared flushed
 B4b | R3 conditions | truth | '' | CASE in SET | literal
 B4b | R3 conditions | truth | '' | CASE in SET | parameter
 B4b | R3 conditions | truth | '' | CASE in SET | schemaless
+B4b | R3 conditions | truth | '' | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | '' | RETURN NOT @ | declared
+B4b | R3 conditions | truth | '' | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | '' | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | '' | list comprehension WHERE | declared
+B4b | R3 conditions | truth | '' | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | '' | list comprehension WHERE | literal
 B4b | R3 conditions | truth | '' | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | '' | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | '' | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | '' | row plan WHERE | declared
+B4b | R3 conditions | truth | '' | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | '' | row plan WHERE | literal
 B4b | R3 conditions | truth | '' | row plan WHERE | parameter
 B4b | R3 conditions | truth | '' | row plan WHERE | schemaless
+B4b | R3 conditions | truth | '' | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | '' | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | '' | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | '' | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | '' | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | '' | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | '' | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'true' | CASE in Locy | declared
+B4b | R3 conditions | truth | 'true' | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 'true' | CASE in Locy | literal
 B4b | R3 conditions | truth | 'true' | CASE in Locy | parameter
 B4b | R3 conditions | truth | 'true' | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 'true' | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 'true' | CASE in RETURN | declared
+B4b | R3 conditions | truth | 'true' | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 'true' | CASE in RETURN | literal
 B4b | R3 conditions | truth | 'true' | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 'true' | CASE in SET | declared
+B4b | R3 conditions | truth | 'true' | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 'true' | CASE in SET | literal
 B4b | R3 conditions | truth | 'true' | CASE in SET | parameter
 B4b | R3 conditions | truth | 'true' | CASE in SET | schemaless
+B4b | R3 conditions | truth | 'true' | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ AND null | declared
+B4b | R3 conditions | truth | 'true' | RETURN @ AND null | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ AND null | parameter
 B4b | R3 conditions | truth | 'true' | RETURN @ AND null | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN @ AND null | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ AND true | declared
+B4b | R3 conditions | truth | 'true' | RETURN @ AND true | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ AND true | parameter
 B4b | R3 conditions | truth | 'true' | RETURN @ AND true | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN @ AND true | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ OR false | declared
+B4b | R3 conditions | truth | 'true' | RETURN @ OR false | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ OR false | parameter
 B4b | R3 conditions | truth | 'true' | RETURN @ OR false | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN @ OR false | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ XOR true | declared
+B4b | R3 conditions | truth | 'true' | RETURN @ XOR true | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN @ XOR true | parameter
 B4b | R3 conditions | truth | 'true' | RETURN @ XOR true | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN @ XOR true | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 'true' | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 'true' | RETURN false OR @ | declared
+B4b | R3 conditions | truth | 'true' | RETURN false OR @ | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN false OR @ | parameter
 B4b | R3 conditions | truth | 'true' | RETURN false OR @ | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN false OR @ | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN null OR @ | declared
+B4b | R3 conditions | truth | 'true' | RETURN null OR @ | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN null OR @ | parameter
 B4b | R3 conditions | truth | 'true' | RETURN null OR @ | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN null OR @ | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN null XOR @ | declared
+B4b | R3 conditions | truth | 'true' | RETURN null XOR @ | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN null XOR @ | parameter
 B4b | R3 conditions | truth | 'true' | RETURN null XOR @ | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN null XOR @ | schemaless flushed
 B4b | R3 conditions | truth | 'true' | RETURN true AND @ | declared
+B4b | R3 conditions | truth | 'true' | RETURN true AND @ | declared flushed
 B4b | R3 conditions | truth | 'true' | RETURN true AND @ | parameter
 B4b | R3 conditions | truth | 'true' | RETURN true AND @ | schemaless
+B4b | R3 conditions | truth | 'true' | RETURN true AND @ | schemaless flushed
 B4b | R3 conditions | truth | 'true' | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 'true' | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 'true' | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 'true' | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 'true' | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 'true' | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'true' | row plan WHERE | declared
+B4b | R3 conditions | truth | 'true' | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 'true' | row plan WHERE | literal
 B4b | R3 conditions | truth | 'true' | row plan WHERE | parameter
 B4b | R3 conditions | truth | 'true' | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 'true' | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 'true' | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'yes' | CASE in Locy | declared
+B4b | R3 conditions | truth | 'yes' | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 'yes' | CASE in Locy | literal
 B4b | R3 conditions | truth | 'yes' | CASE in Locy | parameter
 B4b | R3 conditions | truth | 'yes' | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 'yes' | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 'yes' | CASE in RETURN | declared
+B4b | R3 conditions | truth | 'yes' | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 'yes' | CASE in RETURN | literal
 B4b | R3 conditions | truth | 'yes' | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 'yes' | CASE in SET | declared
+B4b | R3 conditions | truth | 'yes' | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 'yes' | CASE in SET | literal
 B4b | R3 conditions | truth | 'yes' | CASE in SET | parameter
 B4b | R3 conditions | truth | 'yes' | CASE in SET | schemaless
+B4b | R3 conditions | truth | 'yes' | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 'yes' | RETURN @ AND null | declared
+B4b | R3 conditions | truth | 'yes' | RETURN @ AND null | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN @ AND null | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN @ AND true | declared
+B4b | R3 conditions | truth | 'yes' | RETURN @ AND true | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN @ AND true | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN @ OR false | declared
+B4b | R3 conditions | truth | 'yes' | RETURN @ OR false | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN @ OR false | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 'yes' | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN false OR @ | declared
+B4b | R3 conditions | truth | 'yes' | RETURN false OR @ | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN false OR @ | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN null OR @ | declared
+B4b | R3 conditions | truth | 'yes' | RETURN null OR @ | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN null OR @ | parameter
 B4b | R3 conditions | truth | 'yes' | RETURN true AND @ | declared
+B4b | R3 conditions | truth | 'yes' | RETURN true AND @ | declared flushed
 B4b | R3 conditions | truth | 'yes' | RETURN true AND @ | parameter
 B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 'yes' | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'yes' | row plan WHERE | declared
+B4b | R3 conditions | truth | 'yes' | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 'yes' | row plan WHERE | literal
 B4b | R3 conditions | truth | 'yes' | row plan WHERE | parameter
 B4b | R3 conditions | truth | 'yes' | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 'yes' | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 'yes' | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0 | CASE in Locy | declared
+B4b | R3 conditions | truth | 0 | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 0 | CASE in Locy | literal
 B4b | R3 conditions | truth | 0 | CASE in Locy | parameter
 B4b | R3 conditions | truth | 0 | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 0 | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 0 | CASE in RETURN | declared
+B4b | R3 conditions | truth | 0 | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 0 | CASE in RETURN | literal
 B4b | R3 conditions | truth | 0 | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 0 | CASE in SET | declared
+B4b | R3 conditions | truth | 0 | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 0 | CASE in SET | literal
 B4b | R3 conditions | truth | 0 | CASE in SET | parameter
 B4b | R3 conditions | truth | 0 | CASE in SET | schemaless
+B4b | R3 conditions | truth | 0 | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 0 | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 0 | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 0 | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 0 | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 0 | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 0 | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 0 | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 0 | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 0 | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0 | row plan WHERE | declared
+B4b | R3 conditions | truth | 0 | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 0 | row plan WHERE | literal
 B4b | R3 conditions | truth | 0 | row plan WHERE | parameter
 B4b | R3 conditions | truth | 0 | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 0 | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0 | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 0 | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 0 | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 0 | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 0 | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 0 | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in RETURN | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in RETURN | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | schemaless
+B4b | R3 conditions | truth | 0.0 / 0.0 | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | RETURN NOT @ | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 0.0 / 0.0 | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 0.0 / 0.0 | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1 | CASE in Locy | declared
+B4b | R3 conditions | truth | 1 | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 1 | CASE in Locy | literal
 B4b | R3 conditions | truth | 1 | CASE in Locy | parameter
 B4b | R3 conditions | truth | 1 | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 1 | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 1 | CASE in RETURN | declared
+B4b | R3 conditions | truth | 1 | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 1 | CASE in RETURN | literal
 B4b | R3 conditions | truth | 1 | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 1 | CASE in SET | declared
+B4b | R3 conditions | truth | 1 | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 1 | CASE in SET | literal
 B4b | R3 conditions | truth | 1 | CASE in SET | parameter
 B4b | R3 conditions | truth | 1 | CASE in SET | schemaless
+B4b | R3 conditions | truth | 1 | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 1 | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 1 | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 1 | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 1 | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 1 | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 1 | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 1 | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 1 | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 1 | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1 | row plan WHERE | declared
+B4b | R3 conditions | truth | 1 | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 1 | row plan WHERE | literal
 B4b | R3 conditions | truth | 1 | row plan WHERE | parameter
 B4b | R3 conditions | truth | 1 | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 1 | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1 | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 1 | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 1 | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 1 | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 1 | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 1 | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1.5 | CASE in Locy | declared
+B4b | R3 conditions | truth | 1.5 | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | 1.5 | CASE in Locy | literal
 B4b | R3 conditions | truth | 1.5 | CASE in Locy | parameter
 B4b | R3 conditions | truth | 1.5 | CASE in Locy | schemaless
+B4b | R3 conditions | truth | 1.5 | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | 1.5 | CASE in RETURN | declared
+B4b | R3 conditions | truth | 1.5 | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | 1.5 | CASE in RETURN | literal
 B4b | R3 conditions | truth | 1.5 | CASE in RETURN | parameter
 B4b | R3 conditions | truth | 1.5 | CASE in SET | declared
+B4b | R3 conditions | truth | 1.5 | CASE in SET | declared flushed
 B4b | R3 conditions | truth | 1.5 | CASE in SET | literal
 B4b | R3 conditions | truth | 1.5 | CASE in SET | parameter
 B4b | R3 conditions | truth | 1.5 | CASE in SET | schemaless
+B4b | R3 conditions | truth | 1.5 | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | 1.5 | RETURN NOT @ | declared
+B4b | R3 conditions | truth | 1.5 | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | 1.5 | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | declared
+B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | literal
 B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | 1.5 | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1.5 | row plan WHERE | declared
+B4b | R3 conditions | truth | 1.5 | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | 1.5 | row plan WHERE | literal
 B4b | R3 conditions | truth | 1.5 | row plan WHERE | parameter
 B4b | R3 conditions | truth | 1.5 | row plan WHERE | schemaless
+B4b | R3 conditions | truth | 1.5 | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | 1.5 | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | [] | CASE in Locy | declared
+B4b | R3 conditions | truth | [] | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | [] | CASE in Locy | literal
 B4b | R3 conditions | truth | [] | CASE in Locy | parameter
 B4b | R3 conditions | truth | [] | CASE in Locy | schemaless
+B4b | R3 conditions | truth | [] | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | [] | CASE in RETURN | literal
 B4b | R3 conditions | truth | [] | CASE in RETURN | parameter
 B4b | R3 conditions | truth | [] | CASE in SET | declared
+B4b | R3 conditions | truth | [] | CASE in SET | declared flushed
 B4b | R3 conditions | truth | [] | CASE in SET | literal
 B4b | R3 conditions | truth | [] | CASE in SET | parameter
 B4b | R3 conditions | truth | [] | CASE in SET | schemaless
+B4b | R3 conditions | truth | [] | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | [] | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | [] | list comprehension WHERE | declared
+B4b | R3 conditions | truth | [] | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | [] | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | [] | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | [] | row plan WHERE | declared
+B4b | R3 conditions | truth | [] | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | [] | row plan WHERE | literal
 B4b | R3 conditions | truth | [] | row plan WHERE | parameter
 B4b | R3 conditions | truth | [] | row plan WHERE | schemaless
+B4b | R3 conditions | truth | [] | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | [] | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | [] | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | [] | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | [] | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | [] | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | [] | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | [true] | CASE in Locy | declared
+B4b | R3 conditions | truth | [true] | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | [true] | CASE in Locy | literal
 B4b | R3 conditions | truth | [true] | CASE in Locy | parameter
 B4b | R3 conditions | truth | [true] | CASE in Locy | schemaless
+B4b | R3 conditions | truth | [true] | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | [true] | CASE in RETURN | literal
 B4b | R3 conditions | truth | [true] | CASE in RETURN | parameter
 B4b | R3 conditions | truth | [true] | CASE in SET | declared
+B4b | R3 conditions | truth | [true] | CASE in SET | declared flushed
 B4b | R3 conditions | truth | [true] | CASE in SET | literal
 B4b | R3 conditions | truth | [true] | CASE in SET | parameter
 B4b | R3 conditions | truth | [true] | CASE in SET | schemaless
+B4b | R3 conditions | truth | [true] | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | [true] | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | [true] | list comprehension WHERE | declared
+B4b | R3 conditions | truth | [true] | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | [true] | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | [true] | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | [true] | row plan WHERE | declared
+B4b | R3 conditions | truth | [true] | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | [true] | row plan WHERE | literal
 B4b | R3 conditions | truth | [true] | row plan WHERE | parameter
 B4b | R3 conditions | truth | [true] | row plan WHERE | schemaless
+B4b | R3 conditions | truth | [true] | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | [true] | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | [true] | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | [true] | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | [true] | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | [true] | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | [true] | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | declared
+B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | literal
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | schemaless
+B4b | R3 conditions | truth | date('2020-01-01') | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in RETURN | declared
+B4b | R3 conditions | truth | date('2020-01-01') | CASE in RETURN | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in RETURN | literal
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in RETURN | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | declared
+B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | literal
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | schemaless
+B4b | R3 conditions | truth | date('2020-01-01') | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | date('2020-01-01') | RETURN NOT @ | declared
+B4b | R3 conditions | truth | date('2020-01-01') | RETURN NOT @ | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | RETURN NOT @ | literal
 B4b | R3 conditions | truth | date('2020-01-01') | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | declared
+B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | literal
 B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | date('2020-01-01') | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | declared
+B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | literal
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | schemaless
+B4b | R3 conditions | truth | date('2020-01-01') | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | date('2020-01-01') | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | declared
+B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | literal
 B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | parameter
 B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | schemaless
+B4b | R3 conditions | truth | duration('P1D') | CASE in Locy | schemaless flushed
 B4b | R3 conditions | truth | duration('P1D') | CASE in RETURN | literal
 B4b | R3 conditions | truth | duration('P1D') | CASE in RETURN | parameter
 B4b | R3 conditions | truth | duration('P1D') | CASE in SET | declared
+B4b | R3 conditions | truth | duration('P1D') | CASE in SET | declared flushed
 B4b | R3 conditions | truth | duration('P1D') | CASE in SET | literal
 B4b | R3 conditions | truth | duration('P1D') | CASE in SET | parameter
 B4b | R3 conditions | truth | duration('P1D') | CASE in SET | schemaless
+B4b | R3 conditions | truth | duration('P1D') | CASE in SET | schemaless flushed
 B4b | R3 conditions | truth | duration('P1D') | RETURN NOT @ | literal
 B4b | R3 conditions | truth | duration('P1D') | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | declared
+B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | literal
 B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | duration('P1D') | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | declared
+B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | literal
 B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | parameter
 B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | schemaless
+B4b | R3 conditions | truth | duration('P1D') | row plan WHERE | schemaless flushed
 B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | schemaless
+B4b | R3 conditions | truth | duration('P1D') | row plan WITH WHERE | schemaless flushed
 B4b | R3 conditions | truth | false | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | false | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | null | CASE in RETURN | literal
 B4b | R3 conditions | truth | null | CASE in RETURN | parameter
 B4b | R3 conditions | truth | null | Locy rule WHERE | literal
@@ -1090,118 +1522,199 @@ B4b | R3 conditions | truth | null | WHERE | parameter
 B4b | R3 conditions | truth | null | WITH WHERE | literal
 B4b | R3 conditions | truth | null | WITH WHERE | parameter
 B4b | R3 conditions | truth | null | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | null | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | true | list comprehension WHERE | schemaless
+B4b | R3 conditions | truth | true | list comprehension WHERE | schemaless flushed
 B4b | R3 conditions | truth | {x: 1} | CASE in Locy | declared
+B4b | R3 conditions | truth | {x: 1} | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | {x: 1} | CASE in Locy | literal
 B4b | R3 conditions | truth | {x: 1} | CASE in Locy | parameter
 B4b | R3 conditions | truth | {x: 1} | CASE in RETURN | literal
 B4b | R3 conditions | truth | {x: 1} | CASE in RETURN | parameter
 B4b | R3 conditions | truth | {x: 1} | CASE in SET | declared
+B4b | R3 conditions | truth | {x: 1} | CASE in SET | declared flushed
 B4b | R3 conditions | truth | {x: 1} | CASE in SET | literal
 B4b | R3 conditions | truth | {x: 1} | CASE in SET | parameter
 B4b | R3 conditions | truth | {x: 1} | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | {x: 1} | list comprehension WHERE | declared
+B4b | R3 conditions | truth | {x: 1} | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | {x: 1} | list comprehension WHERE | literal
 B4b | R3 conditions | truth | {x: 1} | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | {x: 1} | row plan WHERE | declared
+B4b | R3 conditions | truth | {x: 1} | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | {x: 1} | row plan WHERE | literal
 B4b | R3 conditions | truth | {x: 1} | row plan WHERE | parameter
 B4b | R3 conditions | truth | {x: 1} | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | {x: 1} | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | {x: 1} | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | {x: 1} | row plan WITH WHERE | parameter
 B4b | R3 conditions | truth | {} | CASE in Locy | declared
+B4b | R3 conditions | truth | {} | CASE in Locy | declared flushed
 B4b | R3 conditions | truth | {} | CASE in Locy | literal
 B4b | R3 conditions | truth | {} | CASE in Locy | parameter
 B4b | R3 conditions | truth | {} | CASE in RETURN | parameter
 B4b | R3 conditions | truth | {} | CASE in SET | declared
+B4b | R3 conditions | truth | {} | CASE in SET | declared flushed
 B4b | R3 conditions | truth | {} | CASE in SET | literal
 B4b | R3 conditions | truth | {} | CASE in SET | parameter
 B4b | R3 conditions | truth | {} | RETURN NOT @ | parameter
 B4b | R3 conditions | truth | {} | list comprehension WHERE | declared
+B4b | R3 conditions | truth | {} | list comprehension WHERE | declared flushed
 B4b | R3 conditions | truth | {} | list comprehension WHERE | literal
 B4b | R3 conditions | truth | {} | list comprehension WHERE | parameter
 B4b | R3 conditions | truth | {} | row plan WHERE | declared
+B4b | R3 conditions | truth | {} | row plan WHERE | declared flushed
 B4b | R3 conditions | truth | {} | row plan WHERE | literal
 B4b | R3 conditions | truth | {} | row plan WHERE | parameter
 B4b | R3 conditions | truth | {} | row plan WITH WHERE | declared
+B4b | R3 conditions | truth | {} | row plan WITH WHERE | declared flushed
 B4b | R3 conditions | truth | {} | row plan WITH WHERE | literal
 B4b | R3 conditions | truth | {} | row plan WITH WHERE | parameter
 B4b | R4 evaluators | functions | -(@) of -9223372036854775808 | declared function | parameter
 B4b | R4 evaluators | functions | -(@) of duration('P1D') | window | property
+B4b | R4 evaluators | functions | -(@) of duration('P1D') | window | property flushed
 B4b | R4 evaluators | functions | -(@) of null | declared function | parameter
 B4b | R4 evaluators | functions | -(@) of null | window | property
+B4b | R4 evaluators | functions | -(@) of null | window | property flushed
+B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | CALL argument | property flushed
+B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | declared function | parameter
 B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | window | property
+B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | window | property flushed
 B4b | R4 evaluators | functions | @ * 2 of 9223372036854775807 | window | literal
 B4b | R4 evaluators | functions | @ + 1 of 9223372036854775807 | window | literal
+B4b | R4 evaluators | functions | @ / -1 of -9223372036854775808 | CALL argument | property flushed
+B4b | R4 evaluators | functions | @ / -1 of -9223372036854775808 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | @ / 2 of 7 | window | property
+B4b | R4 evaluators | functions | @ / 2 of 7 | window | property flushed
 B4b | R4 evaluators | functions | @ < 'a' of 1 | declared function | parameter
 B4b | R4 evaluators | functions | @ < 'a' of 1 | window | literal
 B4b | R4 evaluators | functions | @ < 'a' of 1 | window | property
+B4b | R4 evaluators | functions | @ < 'a' of 1 | window | property flushed
 B4b | R4 evaluators | functions | @ = 'a' of 1 | declared function | parameter
 B4b | R4 evaluators | functions | @ = 'a' of 1 | window | literal
 B4b | R4 evaluators | functions | @ = 'a' of 1 | window | property
+B4b | R4 evaluators | functions | @ = 'a' of 1 | window | property flushed
 B4b | R4 evaluators | functions | @ = 0.0 / 0.0 of 1 | declared function | parameter
 B4b | R4 evaluators | functions | @ = 0.0 / 0.0 of 1 | window | literal
 B4b | R4 evaluators | functions | @ = 0.0 / 0.0 of 1 | window | property
+B4b | R4 evaluators | functions | @ = 0.0 / 0.0 of 1 | window | property flushed
 B4b | R4 evaluators | functions | @ = 9007199254740992.0 of 9007199254740993 | declared function | parameter
 B4b | R4 evaluators | functions | @ = 9007199254740992.0 of 9007199254740993 | window | literal
 B4b | R4 evaluators | functions | @ = 9007199254740992.0 of 9007199254740993 | window | property
+B4b | R4 evaluators | functions | @ = 9007199254740992.0 of 9007199254740993 | window | property flushed
 B4b | R4 evaluators | functions | @ STARTS WITH 'a' of 1 | declared function | parameter
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | FOREACH | literal
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | FOREACH | property
+B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | FOREACH | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | SET | literal
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | SET | property
+B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | SET | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | window | literal
 B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | window | property
+B4b | R4 evaluators | functions | CASE @ WHEN 1.0 THEN 'y' ELSE 'n' END of 1 | window | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | FOREACH | literal
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | FOREACH | property
+B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | FOREACH | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | SET | literal
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | SET | property
+B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | SET | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | declared function | parameter
+B4b | R4 evaluators | functions | abs(@) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | abs(@) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | abs(@) of -9223372036854775808 | Locy QUERY | property flushed
+B4b | R4 evaluators | functions | acos(@) of -2 | CALL argument | property flushed
+B4b | R4 evaluators | functions | acos(@) of -2 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | acos(@) of -2 | declared function | parameter
+B4b | R4 evaluators | functions | acos(@) of -2 | window | property flushed
 B4b | R4 evaluators | functions | asin(@) of 0 | declared function | parameter
+B4b | R4 evaluators | functions | asin(@) of 2 | CALL argument | property flushed
+B4b | R4 evaluators | functions | asin(@) of 2 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | asin(@) of 2 | declared function | parameter
+B4b | R4 evaluators | functions | asin(@) of 2 | window | property flushed
+B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | CALL argument | property flushed
 B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | declared function | parameter
+B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | window | property flushed
+B4b | R4 evaluators | functions | left(@, -1) of 'abc' | CALL argument | property flushed
 B4b | R4 evaluators | functions | left(@, -1) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | left(@, -1) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | left(@, 1) of null | declared function | parameter
+B4b | R4 evaluators | functions | left(@, 1) of null | window | property flushed
 B4b | R4 evaluators | functions | left(@, 2) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | left(@, 2) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | left(@, 5) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | left(@, 5) of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | left(@, null) of 'abc' | CALL argument | property flushed
+B4b | R4 evaluators | functions | left(@, null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | left(@, null) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | left(@, null) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | length(@) of {a: 1} | declared function | parameter
+B4b | R4 evaluators | functions | ln(@) of 1 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | ln(@) of 1 | declared function | parameter
+B4b | R4 evaluators | functions | log(@) of 0 | CALL argument | property flushed
+B4b | R4 evaluators | functions | log(@) of 0 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | log(@) of 0 | declared function | parameter
+B4b | R4 evaluators | functions | log(@) of 0 | window | property flushed
 B4b | R4 evaluators | functions | log(@) of 1 | declared function | parameter
+B4b | R4 evaluators | functions | log10(@) of 0 | CALL argument | property flushed
+B4b | R4 evaluators | functions | log10(@) of 0 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | log10(@) of 0 | declared function | parameter
+B4b | R4 evaluators | functions | log10(@) of 0 | window | property flushed
 B4b | R4 evaluators | functions | log10(@) of 100 | declared function | parameter
 B4b | R4 evaluators | functions | md5(@) of 'a' | CALL argument | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | CALL argument | property
+B4b | R4 evaluators | functions | md5(@) of 'a' | CALL argument | property flushed
 B4b | R4 evaluators | functions | md5(@) of 'a' | Locy body | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | Locy body | property
+B4b | R4 evaluators | functions | md5(@) of 'a' | Locy body | property flushed
 B4b | R4 evaluators | functions | md5(@) of 'a' | RETURN | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | RETURN | property
+B4b | R4 evaluators | functions | md5(@) of 'a' | RETURN | property flushed
 B4b | R4 evaluators | functions | md5(@) of 'a' | WHERE | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | WHERE | property
+B4b | R4 evaluators | functions | md5(@) of 'a' | WHERE | property flushed
 B4b | R4 evaluators | functions | md5(@) of 'a' | declared function | parameter
 B4b | R4 evaluators | functions | md5(@) of 'a' | window | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | window | property
+B4b | R4 evaluators | functions | md5(@) of 'a' | window | property flushed
+B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | declared function | parameter
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | window | literal
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | window | property
+B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | window | property flushed
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | declared function | parameter
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | literal
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | property
+B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | property flushed
+B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | CALL argument | property flushed
 B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | declared function | parameter
+B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | window | property flushed
 B4b | R4 evaluators | functions | replace(@, 'b', 'x') of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | replace(@, 'b', 'x') of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | CALL argument | property flushed
+B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | CALL argument | property flushed
+B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | reverse(@) of 'abc' | Locy body | property flushed
 B4b | R4 evaluators | functions | reverse(@) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | right(@, -1) of 'abc' | CALL argument | property flushed
 B4b | R4 evaluators | functions | right(@, -1) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | right(@, -1) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | right(@, 1) of null | declared function | parameter
+B4b | R4 evaluators | functions | right(@, 1) of null | window | property flushed
 B4b | R4 evaluators | functions | right(@, 2) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | right(@, 2) of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | right(@, null) of 'abc' | CALL argument | property flushed
+B4b | R4 evaluators | functions | right(@, null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | right(@, null) of 'abc' | declared function | parameter
+B4b | R4 evaluators | functions | right(@, null) of 'abc' | window | property flushed
+B4b | R4 evaluators | functions | sqrt(@) of -1 | CALL argument | property flushed
 B4b | R4 evaluators | functions | sqrt(@) of -1 | declared function | parameter
+B4b | R4 evaluators | functions | sqrt(@) of -1 | window | property flushed
 B4b | R4 evaluators | functions | sqrt(@) of 256 | declared function | parameter
 B4b | R4 evaluators | functions | substring(@, -1) of 'abc' | declared function | parameter
 B4b | R4 evaluators | functions | substring(@, 0, -1) of 'abc' | declared function | parameter
@@ -1210,145 +1723,245 @@ B4b | R4 evaluators | functions | toBoolean(@) of 't' | declared function | para
 B4b | R4 evaluators | functions | toBoolean(@) of 1.5 | declared function | parameter
 B4b | R4 evaluators | functions | toFloat(@) of ' 1.5 ' | Locy QUERY | literal
 B4b | R4 evaluators | functions | toFloat(@) of ' 1.5 ' | Locy QUERY | property
+B4b | R4 evaluators | functions | toFloat(@) of ' 1.5 ' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toFloat(@) of ' 1.5 ' | declared function | parameter
 B4b | R4 evaluators | functions | toFloat(@) of [1] | Locy QUERY | literal
 B4b | R4 evaluators | functions | toFloat(@) of [1] | Locy QUERY | property
+B4b | R4 evaluators | functions | toFloat(@) of [1] | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toFloat(@) of [1] | declared function | parameter
 B4b | R4 evaluators | functions | toInteger(@) of ' 12 ' | Locy QUERY | literal
 B4b | R4 evaluators | functions | toInteger(@) of ' 12 ' | Locy QUERY | property
+B4b | R4 evaluators | functions | toInteger(@) of ' 12 ' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toInteger(@) of ' 12 ' | declared function | parameter
 B4b | R4 evaluators | functions | toInteger(@) of 'foo' | declared function | parameter
 B4b | R4 evaluators | functions | toInteger(@) of 1.9 | declared function | parameter
 B4b | R4 evaluators | functions | toInteger(@) of [1] | Locy QUERY | literal
 B4b | R4 evaluators | functions | toInteger(@) of [1] | Locy QUERY | property
+B4b | R4 evaluators | functions | toInteger(@) of [1] | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toInteger(@) of [1] | declared function | parameter
 B4b | R4 evaluators | functions | toString(@) of 1.0 | Locy QUERY | literal
 B4b | R4 evaluators | functions | toString(@) of 1.0 | Locy QUERY | property
+B4b | R4 evaluators | functions | toString(@) of 1.0 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toString(@) of 1.0 | declared function | parameter
 B4b | R4 evaluators | functions | toString(@) of [1] | Locy QUERY | literal
 B4b | R4 evaluators | functions | toString(@) of [1] | Locy QUERY | property
+B4b | R4 evaluators | functions | toString(@) of [1] | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | toString(@) of [1] | declared function | parameter
 B4b | R4 evaluators | functions | toString(@) of null | declared function | parameter
 B4b | R4 evaluators | functions | toString(@) of {a: 1} | Locy QUERY | literal
 B4b | R4 evaluators | functions | toString(@) of {a: 1} | declared function | parameter
+B4b | R4 evaluators | functions | toUpper(@) of 'a' | window | property flushed
+B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | CALL argument | property flushed
+B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | Locy body | property flushed
+B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | RETURN | property flushed
+B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | WHERE | property flushed
 B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | declared function | parameter
+B4b | R4 evaluators | functions | trim(@) of '\u{2003}a\u{9}' | CALL argument | property flushed
+B4b | R4 evaluators | functions | trim(@) of '\u{2003}a\u{9}' | window | property flushed
 B4b | R4 statement clock | functions | one instant | CREATE | literal
 B4b | R4 window arguments | functions | sum over arithmetic | window | property
+B4b | R4 window arguments | functions | sum over arithmetic | window | property flushed
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | declared
+issue 378 | R2 text shaped like a date | order | '10' before '9' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | schemaless
+issue 378 | R2 text shaped like a date | order | '10' before '9' | window | schemaless flushed
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MAX | declared flushed
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MIN | declared flushed
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | max | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | max | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | max | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | max | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | min | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | min | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | min | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | min | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | schemaless flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | declared
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | schemaless
+issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | schemaless flushed
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MAX | declared flushed
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MIN | declared flushed
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | max | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | max | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | max | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | max | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | min | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | min | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | min | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | min | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | schemaless flushed
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MAX | declared flushed
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MIN | declared flushed
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | max | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | max | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | max | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | max | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | min | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | min | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | min | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | min | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY DESC | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | schemaless flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | declared
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | schemaless
+issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | schemaless flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN > | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | parameter
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | schemaless
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | parameter
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | schemaless
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE > | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN > | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | parameter
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | schemaless
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | parameter
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | schemaless
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | schemaless against literal flushed
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | WHERE < | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | WHERE < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | WHERE > | schemaless against literal
+issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | WHERE > | schemaless against literal flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | CALL argument | literal
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | CALL argument | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | CALL argument | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | FOREACH | literal
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | FOREACH | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | FOREACH | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | Locy QUERY | literal
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | Locy QUERY | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | Locy QUERY | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | Locy body | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | Locy body | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | RETURN | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | RETURN | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | SET | literal
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | SET | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | SET | property flushed
 issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | WHERE | property
+issue 378 | R6 text shaped like a date | functions | @ * 2 of 'P1D' | WHERE | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | CALL argument | literal
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | CALL argument | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | CALL argument | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | FOREACH | literal
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | FOREACH | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | FOREACH | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | Locy QUERY | literal
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | Locy QUERY | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | Locy QUERY | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | Locy body | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | Locy body | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | RETURN | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | RETURN | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | SET | literal
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | SET | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | SET | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | WHERE | property
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | WHERE | property flushed
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | window | literal
 issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | window | property
-unplanned | a flushed null in a column of any value | equality | null ~ 1 | count(DISTINCT) | declared flushed
-unplanned | a flushed null in a column of any value | equality | null ~ null | RETURN CASE | declared flushed
-unplanned | a flushed null in a column of any value | equality | null ~ null | SET CASE | declared flushed
-unplanned | a flushed null in a column of any value | equality | null ~ null | count(DISTINCT) | declared flushed
+issue 378 | R6 text shaped like a date | functions | @ + 'P1D' of '2020-01-01' | window | property flushed

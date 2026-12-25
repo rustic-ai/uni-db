@@ -156,6 +156,9 @@ async fn check_order(sheet: &mut Sheet, db: &Uni, a: &str, b: &str, owner: Owner
         }
     }
     for (carrier, source) in sources {
+        if skips(carrier) {
+            continue;
+        }
         let owner = if (carrier, a, b) == ("literal reversed", "0.0 / 0.0", "null") {
             NULL_FIRST
         } else {
@@ -270,6 +273,9 @@ async fn check_less(
         ("schemaless", "n.a", "n.b", &none),
         ("schemaless against literal", "n.a", b, &none),
     ] {
+        if skips(carrier) {
+            continue;
+        }
         // Each row under an operator and under its mirror image.
         for (op, expr, t) in [
             ("<", format!("{a} < {b}"), answer),
@@ -332,7 +338,11 @@ fn given_text(params: &Params, name: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_engine_orders_values_alike() -> Result<()> {
-    let db = Uni::in_memory().build().await?;
+    unflushed_and_flushed(run).await
+}
+
+async fn run() -> Result<Sheet> {
+    let db = database().await?;
     db.schema()
         .label("V")
         .property_nullable("k", DataType::Int64)
@@ -348,5 +358,5 @@ async fn every_engine_orders_values_alike() -> Result<()> {
     for (a, b, answer, owner) in LESS {
         check_less(&mut sheet, &db, a, b, *answer, *owner).await?;
     }
-    sheet.finish()
+    Ok(sheet)
 }

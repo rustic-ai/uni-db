@@ -1690,7 +1690,7 @@ impl<'a> PropertyExtractor<'a> {
             DataType::BinaryVector { dimensions } => {
                 self.build_binary_vector_column(len, deleted, get_props, *dimensions)
             }
-            DataType::CypherValue => self.build_json_column(len, deleted, get_props),
+            DataType::CypherValue => self.build_json_column(len, get_props),
             DataType::Bytes => self.build_bytes_column(len, deleted, get_props),
             DataType::List(inner) => self.build_list_column(len, deleted, get_props, inner),
             DataType::Map(key, value) => self.build_map_column(len, deleted, get_props, key, value),
@@ -2137,22 +2137,20 @@ impl<'a> PropertyExtractor<'a> {
         Ok(Arc::new(struct_arr))
     }
 
-    fn build_json_column<F>(&self, len: usize, deleted: &[bool], get_props: F) -> Result<ArrayRef>
+    /// A column of any value. A null, or a property the row does not have, is a
+    /// null cell: an encoded null would be a value to `IS NULL` and `count`.
+    fn build_json_column<F>(&self, len: usize, get_props: F) -> Result<ArrayRef>
     where
         F: Fn(usize) -> Option<&'a Value>,
     {
-        let null_val = Value::Null;
         let mut builder = arrow_array::builder::LargeBinaryBuilder::with_capacity(len, len * 64);
-        for (i, &is_deleted) in deleted.iter().enumerate().take(len) {
-            let val = get_props(i);
-            let uni_val = if val.is_none() && is_deleted {
-                &null_val
-            } else {
-                val.unwrap_or(&null_val)
-            };
-            // Encode to CypherValue (MessagePack-tagged)
-            let cv_bytes = uni_common::cypher_value_codec::encode(uni_val);
-            builder.append_value(&cv_bytes);
+        for i in 0..len {
+            match get_props(i) {
+                None | Some(Value::Null) => builder.append_null(),
+                Some(value) => {
+                    builder.append_value(uni_common::cypher_value_codec::encode(value));
+                }
+            }
         }
         Ok(Arc::new(builder.finish()))
     }

@@ -33,7 +33,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::FutureExt;
 use uni_db::locy::{CommandResult, LocyConfig};
-use uni_db::{Session, Uni, Value};
+use uni_db::{Session, Uni, UniConfig, Value};
 
 const KNOWN: &str = include_str!("known_failures.txt");
 
@@ -96,6 +96,54 @@ fn canon(value: &Value) -> String {
     }
 }
 
+tokio::task_local! {
+    /// Set while a table runs over flushed values: [`commit`] then flushes.
+    static FLUSHED: ();
+}
+
+fn is_flushed() -> bool {
+    FLUSHED.try_with(|()| ()).is_ok()
+}
+
+/// The carriers of a value that is a property of a stored row.
+const STORED: [&str; 4] = [
+    "declared",
+    "property",
+    "schemaless",
+    "schemaless against literal",
+];
+
+/// Whether this run has no cells for `carrier`: a flush changes stored values
+/// only.
+fn skips(carrier: &str) -> bool {
+    is_flushed() && !STORED.contains(&carrier)
+}
+
+/// Runs a table over unflushed values, then over the same ones flushed.
+///
+/// The second run holds only the cells of stored values, whose carriers it
+/// calls `.. flushed`.
+async fn unflushed_and_flushed(run: impl AsyncFn() -> Result<Sheet>) -> Result<()> {
+    let mut sheet = run().await?;
+    let flushed = FLUSHED.scope((), run()).await?;
+    anyhow::ensure!(!flushed.seen.is_empty(), "no cell of a flushed value");
+    sheet.seen.extend(flushed.seen);
+    sheet.failed.extend(flushed.failed);
+    sheet.finish()
+}
+
+/// A database that flushes only when told to.
+///
+/// One that also flushes on a timer has flushed a slow test's values half way
+/// through, and a carrier of unflushed values is then none.
+async fn database() -> Result<Uni> {
+    let config = UniConfig {
+        auto_flush_interval: None,
+        ..UniConfig::default()
+    };
+    Ok(Uni::in_memory().config(config).build().await?)
+}
+
 /// The cells of one table, and which of them failed.
 struct Sheet {
     table: &'static str,
@@ -127,6 +175,10 @@ impl Sheet {
         expect: &Expect,
         answer: &Answer,
     ) {
+        if skips(carrier) {
+            return;
+        }
+        let stage = if is_flushed() { " flushed" } else { "" };
         // A test's output does not keep tabs.
         let case: String = case
             .chars()
@@ -135,7 +187,7 @@ impl Sheet {
                 _ => c.escape_unicode().to_string(),
             })
             .collect();
-        let id = format!("{} | {case} | {route} | {carrier}", self.table);
+        let id = format!("{} | {case} | {route} | {carrier}{stage}", self.table);
         assert!(self.seen.insert(id.clone()), "two cells named {id}");
         if !expect.met_by(answer) {
             let got = match answer {
@@ -339,5 +391,8 @@ async fn commit(db: &Uni, cypher: &str, params: &Params) -> Result<()> {
     use anyhow::Context as _;
     statement.run().await.with_context(|| cypher.to_string())?;
     tx.commit().await?;
+    if is_flushed() {
+        db.flush().await?;
+    }
     Ok(())
 }

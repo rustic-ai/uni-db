@@ -70,9 +70,6 @@ const POINT: &str = "R1 points";
 const NAN: &str = "R1 NaN and null";
 const DUR: &str = "R1 durations";
 
-/// A null written to a column of any value is not null once it is flushed.
-const STORED_NULL: Owner = Owner("unplanned", "a flushed null in a column of any value");
-
 const PAIRS: &[Pair] = &[
     // Numbers compare by exact value: OC9 p. 26, Comparison1 [8], [10]-[13].
     pair("1", "1.0", T, true, Equal, NUM),
@@ -274,7 +271,8 @@ enum Carrier {
     Parameter,
     DeclaredFlushed,
     DeclaredUnflushed,
-    Schemaless,
+    SchemalessFlushed,
+    SchemalessUnflushed,
 }
 
 impl Carrier {
@@ -284,8 +282,16 @@ impl Carrier {
             Carrier::Parameter => "parameter",
             Carrier::DeclaredFlushed => "declared flushed",
             Carrier::DeclaredUnflushed => "declared unflushed",
-            Carrier::Schemaless => "schemaless",
+            Carrier::SchemalessFlushed => "schemaless flushed",
+            Carrier::SchemalessUnflushed => "schemaless",
         }
+    }
+
+    fn schemaless(self) -> bool {
+        matches!(
+            self,
+            Carrier::SchemalessFlushed | Carrier::SchemalessUnflushed
+        )
     }
 
     fn stored(self) -> bool {
@@ -296,15 +302,7 @@ impl Carrier {
 /// A database with one label `P{i}` for each pair: a node `k: 'pair'` with both
 /// values as `a` and `b`, and a node for each value as `v`, `k: 'a'` and `'b'`.
 async fn store(carrier: Carrier, values: &[(Value, Value)]) -> Result<Uni> {
-    // A timed flush would turn the unflushed carriers into flushed ones on a
-    // slow machine, and a flushed null is answered differently.
-    let db = Uni::in_memory()
-        .config(uni_db::UniConfig {
-            auto_flush_interval: None,
-            ..Default::default()
-        })
-        .build()
-        .await?;
+    let db = database().await?;
     if matches!(
         carrier,
         Carrier::DeclaredFlushed | Carrier::DeclaredUnflushed
@@ -325,7 +323,7 @@ async fn store(carrier: Carrier, values: &[(Value, Value)]) -> Result<Uni> {
     commit(&db, "CREATE (:One {i: 1})", &Params::new()).await?;
     for (i, (a, b)) in values.iter().enumerate() {
         if !carrier.stored()
-            || carrier == Carrier::Schemaless && (needs_declaration(a) || needs_declaration(b))
+            || carrier.schemaless() && (needs_declaration(a) || needs_declaration(b))
         {
             continue;
         }
@@ -340,7 +338,10 @@ async fn store(carrier: Carrier, values: &[(Value, Value)]) -> Result<Uni> {
         )
         .await?;
     }
-    if carrier == Carrier::DeclaredFlushed {
+    if matches!(
+        carrier,
+        Carrier::DeclaredFlushed | Carrier::SchemalessFlushed
+    ) {
         db.flush().await?;
     }
     Ok(db)
@@ -387,14 +388,9 @@ async fn check(
     // executor as a whole.
     let row_plan = "CALL uni.admin.compactionStatus() YIELD l1_runs ";
     let case = format!("{} ~ {}", p.a, p.b);
-    let stored_null = carrier == Carrier::DeclaredFlushed && (p.a == "null" || p.b == "null");
     let mut put = |package: &'static str, route: &str, expect: Expect, answer: Answer| {
         sheet.cell(
-            if stored_null {
-                STORED_NULL
-            } else {
-                Owner(package, p.row)
-            },
+            Owner(package, p.row),
             &case,
             route,
             carrier.name(),
@@ -620,7 +616,7 @@ async fn run(carrier: Carrier) -> Result<Sheet> {
     let mut sheet = Sheet::new("equality");
     for (i, p) in PAIRS.iter().enumerate() {
         let (a, b) = &values[i];
-        if carrier == Carrier::Schemaless && (needs_declaration(a) || needs_declaration(b)) {
+        if carrier.schemaless() && (needs_declaration(a) || needs_declaration(b)) {
             continue;
         }
         check(&mut sheet, &db, i, p, carrier, &values[i]).await;
@@ -628,8 +624,8 @@ async fn run(carrier: Carrier) -> Result<Sheet> {
     Ok(sheet)
 }
 
-/// Five carriers side by side, each with a database of its own.
-#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+/// Six carriers side by side, each with a database of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_engine_agrees_on_which_values_are_the_same() -> Result<()> {
     let mut runs = tokio::task::JoinSet::new();
     for carrier in [
@@ -637,7 +633,8 @@ async fn every_engine_agrees_on_which_values_are_the_same() -> Result<()> {
         Carrier::Parameter,
         Carrier::DeclaredFlushed,
         Carrier::DeclaredUnflushed,
-        Carrier::Schemaless,
+        Carrier::SchemalessFlushed,
+        Carrier::SchemalessUnflushed,
     ] {
         runs.spawn(run(carrier));
     }

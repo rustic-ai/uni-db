@@ -288,6 +288,9 @@ async fn check(
     }
     let read = "MATCH (n:One) RETURN n.r AS v";
     for (carrier, operand) in carriers {
+        if skips(carrier) {
+            continue;
+        }
         let e = template.replace('@', &operand);
         let mut put = |owner: Owner, route: &str, got: Answer| {
             let owner = if (carrier, *argument) == ("literal", MIN) {
@@ -561,7 +564,11 @@ async fn check_statements(sheet: &mut Sheet, db: &Uni) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_evaluator_gives_the_specified_answer() -> Result<()> {
-    let db = Uni::in_memory().build().await?;
+    unflushed_and_flushed(run).await
+}
+
+async fn run() -> Result<Sheet> {
+    let db = database().await?;
     register_echoes(&db)?;
     commit(
         &db,
@@ -574,5 +581,5 @@ async fn every_evaluator_gives_the_specified_answer() -> Result<()> {
         check(&mut sheet, &db, i, case).await?;
     }
     check_statements(&mut sheet, &db).await;
-    sheet.finish()
+    Ok(sheet)
 }
