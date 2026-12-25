@@ -656,7 +656,8 @@ impl GraphExecutionContext {
                         },
                     }
                 })
-                .with_used(move || pool.as_ref().map_or(0, |p| p.reserved())),
+                .with_used(move || pool.as_ref().map_or(0, |p| p.reserved()))
+                .with_statement_time(self.statement_time),
         ));
         self
     }

@@ -190,8 +190,7 @@ fn compile_predicate(
     // below decides whether `LargeBinary > Int64` needs to be rewritten
     // to `_cypher_gt`. Without this, `apply_type_coercion` sees Null and
     // routes through the bogus cast-to-Int64 path.
-    let df_expr_resolved = resolve_dummy_udfs(df_expr_raw, &state)
-        .map_err(|e| format!("resolve-udfs (pre-coerce): {e}"))?;
+    let df_expr_resolved = resolve_functions(df_expr_raw, &state)?;
 
     // Apply Cypher-aware type coercion: rewrites `LargeBinary <op>
     // <native>` (e.g. `index(properties_new, "balance") > 100`) into
@@ -219,14 +218,8 @@ fn compile_predicate(
         _ => df_expr,
     };
 
-    // Resolve placeholder `DummyUdf` scalar-function nodes (produced by
-    // `cypher_expr_to_df` / `apply_type_coercion`) into the real UDF
-    // impls registered on the SessionContext. Mirrors
-    // `QueryExecutor::resolve_udfs` (`df_planner.rs:5168`) — without
-    // this pass, `index` and `_cypher_gt` evaluation fails at runtime
-    // with "UDF '<name>' is not registered".
-    let resolved_expr =
-        resolve_dummy_udfs(coerced_expr, &state).map_err(|e| format!("resolve-udfs: {e}"))?;
+    // The coercion pass puts placeholders of its own in.
+    let resolved_expr = resolve_functions(coerced_expr, &state)?;
 
     let physical = create_physical_expr(&resolved_expr, &df_schema, props)
         .map_err(|e| format!("physical-expr: {e}"))?;
@@ -254,53 +247,19 @@ pub fn check_predicate(
     compile_predicate(source, plugins, custom).map(|_| ())
 }
 
-/// Walk `expr` and replace every `ScalarFunction` whose name matches a
-/// UDF registered on `state.scalar_functions()` with the registered
-/// implementation. The Cypher translator (`cypher_expr_to_df`) emits
-/// placeholder `DummyUdf` wrappers carrying only the name; the real
-/// `IndexUdf` / `_cypher_gt` / ... impls live on the SessionContext.
-///
-/// A placeholder no registered UDF claims names an unknown function and is
-/// refused, as the query planner's `resolve_udfs` refuses it; left in place
-/// it failed only when an event reached it.
-fn resolve_dummy_udfs(
+/// `expr` with the functions registered on `state`: see
+/// [`resolve_placeholders`](uni_query::query::df_expr::resolve_placeholders).
+fn resolve_functions(
     expr: datafusion::logical_expr::Expr,
     state: &datafusion::execution::SessionState,
 ) -> Result<datafusion::logical_expr::Expr, String> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
-    use datafusion::logical_expr::Expr as DfExpr;
-
-    let result = expr
-        .transform_up(|node| {
-            if let DfExpr::ScalarFunction(ref func) = node {
-                let udf_name = func.func.name();
-                if let Some(registered_udf) = state.scalar_functions().get(udf_name) {
-                    return Ok(Transformed::yes(DfExpr::ScalarFunction(
-                        datafusion::logical_expr::expr::ScalarFunction {
-                            func: registered_udf.clone(),
-                            args: func.args.clone(),
-                        },
-                    )));
-                }
-                if let Some(name) =
-                    uni_query::query::df_expr::unregistered_function_name(&func.func)
-                {
-                    return Err(datafusion::error::DataFusionError::Plan(
-                        uni_query::query::df_expr::unknown_function_error(name),
-                    ));
-                }
-            }
-            Ok(Transformed::no(node))
-        })
-        .map_err(|e| match e {
-            datafusion::error::DataFusionError::Plan(message)
-                if message.starts_with("SyntaxError: UnknownFunction") =>
-            {
-                message
-            }
-            other => format!("udf-resolve walk: {other}"),
-        })?;
-    Ok(result.data)
+    uni_query::query::df_expr::resolve_placeholders(expr, state.scalar_functions()).map_err(|e| {
+        match e.downcast_ref::<UniError>() {
+            // The message alone: the caller says where the predicate is from.
+            Some(UniError::Parse { message, .. }) => message.clone(),
+            _ => format!("resolve-udfs: {e}"),
+        }
+    })
 }
 
 /// Walk a parsed Cypher expression and rewrite property references on
@@ -1222,6 +1181,9 @@ fn subscription_name(sub: &TriggerSubscription) -> String {
 /// across the commit boundary and filtered per-route on dispatch.
 pub struct MutationEvents {
     rows: Vec<MutationRow>,
+    /// The clock of the commit: `datetime()` has this one value in every
+    /// predicate, for every event and in every phase.
+    at: chrono::DateTime<chrono::Utc>,
 }
 
 /// A vertex for [`MutationEvents::creates`].
@@ -2022,7 +1984,10 @@ impl MutationEvents {
             });
         }
 
-        Self { rows }
+        Self {
+            rows,
+            at: uni_common::statement_limits::statement_time(),
+        }
     }
 
     /// Create events for entities written without a transaction buffer (a
@@ -2080,7 +2045,10 @@ impl MutationEvents {
                 )
             });
         }
-        Self { rows }
+        Self {
+            rows,
+            at: uni_common::statement_limits::statement_time(),
+        }
     }
 
     /// Number of event rows.
@@ -2147,7 +2115,7 @@ impl MutationEvents {
         // evaluation failure is an error, not "no rows match": the latter
         // silently suppresses a trigger that should have fired (#233).
         let batch = match &entry.compiled_predicate {
-            Some(predicate) => match apply_predicate(predicate, batch)? {
+            Some(predicate) => match apply_predicate(predicate, batch, self.at)? {
                 Some(b) => b,
                 None => return Ok(None),
             },
@@ -2258,7 +2226,8 @@ impl EventRowColumns {
 
 /// Run a compiled trigger predicate against the candidate batch.
 ///
-/// Returns `Ok(None)` when the predicate eliminates every row.
+/// `at` is the clock its functions read. Returns `Ok(None)` when the predicate
+/// eliminates every row.
 ///
 /// # Errors
 ///
@@ -2269,11 +2238,20 @@ impl EventRowColumns {
 fn apply_predicate(
     predicate: &Arc<dyn PhysicalExpr>,
     batch: RecordBatch,
+    at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Option<RecordBatch>> {
     use datafusion::arrow::compute::filter_record_batch;
     use datafusion::logical_expr::ColumnarValue;
+    use uni_common::statement_limits::{DEFAULT_MAX_QUERY_MEMORY, StatementLimits, current};
 
-    let value = predicate.evaluate(&batch)?;
+    // No statement runs while a commit asks its triggers: only the clock is set.
+    let limits = current()
+        .map_or_else(
+            || StatementLimits::new(DEFAULT_MAX_QUERY_MEMORY, std::time::Duration::ZERO),
+            |limits| (*limits).clone(),
+        )
+        .with_statement_time(at);
+    let value = Arc::new(limits).enter(|| predicate.evaluate(&batch))?;
     let array = match value {
         ColumnarValue::Array(a) => a,
         ColumnarValue::Scalar(s) => s.to_array_of_size(batch.num_rows())?,

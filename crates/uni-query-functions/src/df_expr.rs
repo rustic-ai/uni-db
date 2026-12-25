@@ -723,7 +723,7 @@ impl Default for TranslationContext {
             node_variable_hints: Vec::new(),
             mutation_edge_hints: Vec::new(),
             available_columns: None,
-            statement_time: chrono::Utc::now(),
+            statement_time: uni_common::statement_limits::statement_time(),
         }
     }
 }
@@ -2168,8 +2168,12 @@ fn translate_temporal_function(
             // Try constant-folding first: if all args are literals, evaluate at planning time.
             // For zero-arg temporal constructors (statement clock), use the frozen
             // statement_time from the translation context.
+            // Without one the expression outlives the statement it is translated
+            // in (a trigger's predicate is compiled once), so the call stays and
+            // reads the clock of the statement that evaluates it.
             let stmt_time = context.map(|c| c.statement_time);
-            if can_constant_fold(name_upper, df_args)
+            if (stmt_time.is_some() || !df_args.is_empty())
+                && can_constant_fold(name_upper, df_args)
                 && let Ok(folded) = try_constant_fold_temporal(name_upper, df_args, stmt_time)
             {
                 return Some(Ok(folded));
@@ -2657,8 +2661,8 @@ fn translate_function_call(
 /// Placeholder for a function the translator does not implement inline.
 ///
 /// The planner replaces it with the UDF registered under its name
-/// (`resolve_udfs`), and refuses a placeholder no registered UDF claims as an
-/// unknown function ([`unregistered_function_name`]). It accepts any number
+/// ([`resolve_placeholders`]), and refuses one no registered UDF claims as an
+/// unknown function. It accepts any number
 /// of arguments, zero included, so that refusal is what a call to an unknown
 /// function meets: with `VariadicAny` alone a zero-argument call failed type
 /// coercion first, as "does not support zero arguments".
@@ -2702,6 +2706,42 @@ pub fn unregistered_function_name(udf: &datafusion::logical_expr::ScalarUDF) -> 
         .as_ref()
         .downcast_ref::<DummyUdf>()
         .map(|d| d.display.as_str())
+}
+
+/// Replaces each placeholder in `expr` by the function `registered` under its
+/// name.
+///
+/// Only placeholders are looked up: a function the planner put there itself
+/// stays, whatever a plugin of the same name does.
+///
+/// # Errors
+///
+/// [`unknown_function`] for a placeholder nothing is registered for, so that a
+/// call is refused while planning and not by the first row that reaches it.
+pub fn resolve_placeholders(
+    expr: DfExpr,
+    registered: &std::collections::HashMap<String, Arc<datafusion::logical_expr::ScalarUDF>>,
+) -> Result<DfExpr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    let mut unknown = None;
+    let resolved = expr.transform_up(|node| {
+        let DfExpr::ScalarFunction(call) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(name) = unregistered_function_name(&call.func) else {
+            return Ok(Transformed::no(DfExpr::ScalarFunction(call)));
+        };
+        let Some(function) = registered.get(call.func.name()) else {
+            unknown.get_or_insert_with(|| name.to_owned());
+            return Ok(Transformed::no(DfExpr::ScalarFunction(call)));
+        };
+        Ok(Transformed::yes(function.call(call.args)))
+    })?;
+    match unknown {
+        Some(name) => Err(anyhow::Error::new(unknown_function(&name))),
+        None => Ok(resolved.data),
+    }
 }
 
 /// The error for a call to `name`, a function no translator arm and no

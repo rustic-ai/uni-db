@@ -9157,58 +9157,10 @@ impl HybridPhysicalPlanner {
         Ok(physical)
     }
 
-    /// Resolve DummyUdf placeholders to actual registered UDFs from SessionState.
-    ///
-    /// Uses DataFusion's TreeNode API to traverse the entire expression tree,
-    /// replacing any ScalarFunction nodes whose UDF name matches a registered UDF.
+    /// `expr` with the functions of the statement's session: see
+    /// [`resolve_placeholders`](crate::query::df_expr::resolve_placeholders).
     fn resolve_udfs(expr: &DfExpr, state: &datafusion::execution::SessionState) -> Result<DfExpr> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
-        use datafusion::logical_expr::Expr as DfExpr;
-
-        let result = expr
-            .clone()
-            .transform_up(|node| {
-                if let DfExpr::ScalarFunction(ref func) = node {
-                    let udf_name = func.func.name();
-                    if let Some(registered_udf) = state.scalar_functions().get(udf_name) {
-                        return Ok(Transformed::yes(DfExpr::ScalarFunction(
-                            datafusion::logical_expr::expr::ScalarFunction {
-                                func: registered_udf.clone(),
-                                args: func.args.clone(),
-                            },
-                        )));
-                    }
-                    // A placeholder no registered UDF claims names an unknown
-                    // function: refused here, at planning, rather than when
-                    // the first row reaches it (never, on an empty input).
-                    if let Some(name) =
-                        crate::query::df_expr::unregistered_function_name(&func.func)
-                    {
-                        return Err(datafusion::error::DataFusionError::External(Box::new(
-                            crate::query::df_expr::unknown_function(name),
-                        )));
-                    }
-                }
-                Ok(Transformed::no(node))
-            })
-            .map_err(|e| match e {
-                // An unknown function is reported as itself: the typed
-                // `Parse` raised above, unwrapped from its carrier.
-                datafusion::error::DataFusionError::External(inner)
-                    if inner.is::<uni_common::UniError>() =>
-                {
-                    match inner.downcast::<uni_common::UniError>() {
-                        Ok(typed) => anyhow::Error::new(*typed),
-                        Err(inner) => anyhow::anyhow!(inner),
-                    }
-                }
-                other => crate::typed_error::anyhow_with(
-                    format!("Failed to resolve UDFs: {other}"),
-                    other,
-                ),
-            })?;
-
-        Ok(result.data)
+        crate::query::df_expr::resolve_placeholders(expr.clone(), state.scalar_functions())
     }
 
     /// Add a structural projection on top of an execution plan to create a Struct column

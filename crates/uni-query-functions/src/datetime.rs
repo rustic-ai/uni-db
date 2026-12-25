@@ -99,7 +99,7 @@ fn offset_of(parts: &TemporalParts) -> Result<Option<i32>> {
     };
     match parts.local() {
         Some(local) => zone.offset_for_local(&local).map(|o| o.local_minus_utc()),
-        None => zone.offset_seconds_on(Utc::now().date_naive()),
+        None => zone.offset_seconds_on(now().date_naive()),
     }
     .map(Some)
 }
@@ -116,7 +116,7 @@ fn offset_of(parts: &TemporalParts) -> Result<Option<i32>> {
 /// - Dotted namespace functions: DATETIME.FROMEPOCH, DATE.TRUNCATE, etc.
 ///
 /// For zero-arg temporal constructors (e.g. `time()`, `datetime()`), uses the
-/// provided `frozen_now` instead of calling `Utc::now()`.  This ensures that
+/// provided `frozen_now` instead of the clock in scope.  This ensures that
 /// all occurrences within the same statement return an identical value, as
 /// required by the OpenCypher specification.
 ///
@@ -161,16 +161,30 @@ fn now_value(function: &str, now: DateTime<Utc>) -> Result<Value> {
     })
 }
 
+/// The clock a function reads: the statement's, for every function but
+/// `realtime`.
+fn now() -> DateTime<Utc> {
+    uni_common::statement_limits::statement_time()
+}
+
 /// Evaluates a temporal function by its upper-case name.
+///
+/// Whatever needs the current time, from `datetime()` to the date a named time
+/// zone's offset is read at, takes it from the clock of the running statement
+/// ([`uni_common::statement_limits::statement_time`]). Only the `realtime`
+/// functions read the wall clock.
 ///
 /// # Errors
 ///
 /// Fails for a name there is not, for arguments the function does not take,
 /// for text it cannot read, and for a result out of range.
 pub fn eval_datetime_function(name: &str, args: &[Value]) -> Result<Value> {
-    if let Some((function, _)) = clock_of(name) {
+    if let Some((function, clock)) = clock_of(name) {
         return match (function, args) {
-            (_, []) => now_value(function, Utc::now()),
+            (_, []) => {
+                let now = if clock == "REALTIME" { Utc::now() } else { now() };
+                now_value(function, now)
+            }
             ("DATE", _) => eval_date(args),
             ("TIME", _) => eval_time(args),
             ("LOCALTIME", _) => eval_localtime(args),
@@ -1198,7 +1212,7 @@ fn eval_time_from_map(map: &HashMap<String, Value>, with_timezone: bool) -> Resu
     };
     let date = source
         .and_then(|parts| parts.date)
-        .unwrap_or_else(|| Utc::now().date_naive());
+        .unwrap_or_else(|| now().date_naive());
     let offset_seconds = zone.offset_seconds_on(date)?;
     let nanos = nanos_of_day(time);
     Ok(Value::Temporal(TemporalValue::Time {
@@ -1453,7 +1467,7 @@ fn truncated_parts(
 ) -> Result<TemporalParts> {
     match temporal {
         None | Some(Value::Null) => {
-            let now = Utc::now();
+            let now = now();
             Ok(TemporalParts {
                 date: Some(now.date_naive()),
                 time: Some(now.time()),
@@ -1537,7 +1551,7 @@ fn truncate_time(
         // On the date of the value if it has one: today may lie on the other
         // side of a change to summer time.
         Some(zone) => {
-            let date = parts.date.unwrap_or_else(|| Utc::now().date_naive());
+            let date = parts.date.unwrap_or_else(|| now().date_naive());
             zone.offset_seconds_on(date)?
         }
         None => offset_of(&parts)?.unwrap_or(0),
