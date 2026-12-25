@@ -213,7 +213,9 @@ Two more carry restrictions:
   `UniError::InvalidArgument` naming the label, because a row written to native storage would
   never be read back once flushed. Write through the plugin's own store.
 
-Session hooks: `on_execute_start` runs once per statement, after parse and logical planning and
+Session hooks: `on_parse` sees the query text and the parameters (`ctx.params`; read each with
+`uni_plugin::convert::argument_value`). Return `false` from `reads_params` if the hook does not read
+them, so that they are not converted for it. `on_execute_start` runs once per statement, after parse and logical planning and
 right before execution (also for plan-cache hits, cursors and PROFILE; once per Locy program; not
 for EXPLAIN, and not when parse or planning fails); `HookOutcome::Reject` stops the statement with
 `UniError::HookRejected`. `on_abort` runs once when a transaction ends without committing, with

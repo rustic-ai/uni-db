@@ -40,6 +40,9 @@ impl SessionHook for LoggingHook {
         );
         HookOutcome::Continue
     }
+    fn reads_params(&self) -> bool {
+        false
+    }
     fn on_execute_start(&self, ctx: &ExecuteContext<'_>) -> HookOutcome {
         tracing::debug!(session_id = ctx.session_id, "uni.hook.on_execute_start");
         HookOutcome::Continue

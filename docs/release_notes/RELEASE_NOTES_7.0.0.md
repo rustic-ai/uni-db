@@ -265,6 +265,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Surfaces the engine never used are refused at registration**: logical optimizer rules, index kinds, collations and logical types. Register a physical optimizer rule or an index handle instead.
 - **Physical optimizer rules run**, on every physical plan, including the one `EXPLAIN` builds and discards. A rule that changes the plan's column names or types fails the statement.
 - **Writes to a label served by plugin storage are refused**; they went to native storage and could not be read back. Write through the plugin's store.
+- **A hook installed with `add_plugin` sees the query's parameters**, in `on_parse` and in `before_query`; the map was always empty. A hook that does not read them can return `false` from the new `SessionHook::reads_params`.
 - **`on_execute_start` and `on_abort` hooks run**; they were never called. A hook that rejects now stops the statement with `UniError::HookRejected`.
 - **Values must fit the declared type exactly**, for arguments and results of every plugin and user function, and for every loader. `2.5` for an integer is a `TypeError`; a type that never converts is refused at planning where it is known. Values used to be truncated, rounded, stringified or nulled. Convert explicitly, or declare `CypherValue`.
 - **Functions and aggregates declared from Cypher return their declared type exactly.** An `int` function whose body yields `2.5` fails. Use `toInteger(...)`, `round(...)` or `toString(...)` in the body.

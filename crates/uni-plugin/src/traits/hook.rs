@@ -66,6 +66,14 @@ pub trait SessionHook: Send + Sync {
         HookOutcome::Continue
     }
 
+    /// Whether [`Self::on_parse`] reads [`ParseContext::params`].
+    ///
+    /// The parameters are converted for a statement only if one of its hooks
+    /// reads them. A hook that returns `false` can be shown none.
+    fn reads_params(&self) -> bool {
+        true
+    }
+
     /// Never called.
     ///
     /// Deprecated: the engine has no analysis phase this hook could run in,

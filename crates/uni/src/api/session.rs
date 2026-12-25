@@ -2458,8 +2458,24 @@ pub(crate) fn run_before_query_hooks_raw(
 
     let registry_hooks = db.plugin_registry.hooks();
     if !registry_hooks.is_empty() {
+        // Encoding a large parameter costs, so only for a hook that reads it.
+        let shown: Vec<(smol_str::SmolStr, datafusion::scalar::ScalarValue)> =
+            if registry_hooks.iter().any(|hook| hook.reads_params()) {
+                params
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            smol_str::SmolStr::new(name),
+                            uni_plugin::convert::dynamic_scalar(value),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let parse_ctx = uni_plugin::traits::hook::ParseContext::new(query_text, session_id)
-            .with_query_type(query_type_to_plugin(query_type));
+            .with_query_type(query_type_to_plugin(query_type))
+            .with_params(&shown);
         for hook in registry_hooks.iter() {
             use uni_plugin::errors::HookOutcome;
             match hook.on_parse(&parse_ctx) {
