@@ -113,8 +113,9 @@ pub struct AggSignature {
     pub volatility: Volatility,
     /// `true` if [`PluginAccumulator::state`] and
     /// [`PluginAccumulator::merge_batch`] work (the common case). A `false`
-    /// aggregate runs in a single physical pass, and a query that would have
-    /// to split it, to spill a group to disk, fails.
+    /// aggregate cannot be spilled to disk: a query whose groups pass its
+    /// memory limit fails with the memory limit error, which names the
+    /// aggregate.
     pub supports_partial: bool,
     /// What a `NULL` argument does: under [`NullHandling::PropagateNulls`] the
     /// accumulator is not shown the row, as Cypher's own aggregates ignore

@@ -149,6 +149,10 @@ What an entry declares is what the engine does, in every loader:
 - **Null arguments.** Under `"propagate"` a function answers null for the row, an
   aggregate skips it and a procedure yields no rows; none of them is called. This
   is the default for functions and aggregates, `"user_handled"` for procedures.
+- **Partial state of an aggregate.** One declared with `supports_partial = false`,
+  as every `uni.plugin.declareAggregate` is, cannot be spilled to disk. A query
+  whose groups pass `max_query_memory` fails with `MemoryLimitExceeded`
+  (`UniMemoryLimitExceededError` in Python), which names the aggregate.
 - **Outputs.** A yield the query reads must come back under its declared name and
   in its declared type. A result without that column is an error, never null. A Rhai
   or Python procedure returns rows instead: a row that only leaves a yield out has null

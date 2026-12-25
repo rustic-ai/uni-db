@@ -223,13 +223,17 @@ impl PluginAccumulatorAdapter {
 
     /// Refuses to split an aggregate that declares no partial state: its
     /// `state()` holds nothing, so what one part folded would be lost.
+    ///
+    /// The planner aggregates in one phase, so only a spill asks for a state:
+    /// the refusal is one of the memory limit, which the API reports as
+    /// `UniError::MemoryLimitExceeded`.
     fn require_partial(&self) -> DFResult<()> {
         if self.supports_partial {
             return Ok(());
         }
         Err(DataFusionError::ResourcesExhausted(format!(
             "{} keeps no partial state (`supports_partial` is false), so its groups cannot be \
-             split or spilled to disk; raise the query memory limit or group fewer rows",
+             spilled to disk; raise `max_query_memory` or make fewer groups",
             self.callee()
         )))
     }
@@ -302,5 +306,70 @@ fn result_type_to_arrow(a: &ArgType) -> Option<DataType> {
             i32::try_from(*len).ok()?,
         )),
         ArgType::Variadic(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Holds one value, as its state too.
+    struct Held(i64);
+
+    impl PluginAccumulator for Held {
+        fn update_batch(&mut self, _values: &[ArrayRef]) -> Result<(), uni_plugin::FnError> {
+            Ok(())
+        }
+
+        fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<(), uni_plugin::FnError> {
+            self.0 += 1;
+            Ok(())
+        }
+
+        fn state(&self) -> Result<Vec<ScalarValue>, uni_plugin::FnError> {
+            Ok(vec![ScalarValue::Int64(Some(self.0))])
+        }
+
+        fn evaluate(&self) -> Result<ScalarValue, uni_plugin::FnError> {
+            Ok(ScalarValue::Int64(Some(self.0)))
+        }
+
+        fn size(&self) -> usize {
+            std::mem::size_of::<Self>()
+        }
+    }
+
+    fn adapter(supports_partial: bool) -> PluginAccumulatorAdapter {
+        PluginAccumulatorAdapter {
+            inner: Mutex::new(Box::new(Held(7))),
+            row_marker: false,
+            name: "acme.held".to_owned(),
+            args: vec![ArgType::Primitive(DataType::Int64)],
+            returns: ArgType::Primitive(DataType::Int64),
+            null_handling: NullHandling::PropagateNulls,
+            supports_partial,
+        }
+    }
+
+    #[test]
+    fn an_aggregate_without_partial_state_is_never_split() {
+        let mut whole = adapter(false);
+        for refusal in [
+            whole.state().expect_err("no state to give"),
+            whole.merge_batch(&[]).expect_err("no state to merge"),
+        ] {
+            assert!(
+                matches!(refusal, DataFusionError::ResourcesExhausted(_)),
+                "{refusal:?}"
+            );
+            let message = refusal.to_string();
+            assert!(message.contains("`acme.held`"), "{message}");
+            assert!(message.contains("`max_query_memory`"), "{message}");
+        }
+        assert_eq!(whole.evaluate().unwrap(), ScalarValue::Int64(Some(7)));
+
+        let mut parts = adapter(true);
+        parts.merge_batch(&[]).unwrap();
+        assert_eq!(parts.state().unwrap(), [ScalarValue::Int64(Some(8))]);
     }
 }

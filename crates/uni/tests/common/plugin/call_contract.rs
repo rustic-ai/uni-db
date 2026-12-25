@@ -13,7 +13,7 @@
 // Rust guideline compliant
 
 use anyhow::Result;
-use uni_db::{Uni, Value};
+use uni_db::{Uni, UniError, Value};
 
 /// The error running `query` gives, once explaining it was refused alike.
 async fn refused(db: &Uni, query: &str) -> String {
@@ -499,4 +499,49 @@ mod native {
         }
         Ok(())
     }
+}
+
+/// A declared aggregate has no partial state, so its groups cannot be spilled.
+/// A query whose groups pass the memory limit is refused by name; the same rows
+/// in few groups are answered under the same limit.
+#[tokio::test]
+async fn an_aggregate_that_cannot_spill_is_named_when_memory_runs_out() -> Result<()> {
+    const LIMIT: usize = 8 << 20;
+    let db = Uni::in_memory().build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        "CALL uni.plugin.declareAggregate('d.total', '0', '$state + $x', '$state', 'int', '[\"x\"]')",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let session = db.session();
+    let run = |groups: i64| {
+        session
+            .query_with(
+                "UNWIND range(1, 250) AS a UNWIND range(1, 400) AS b \
+                 WITH (a * 1000 + b) % $groups AS k, d.total(b) AS s \
+                 RETURN sum(s) AS total",
+            )
+            .param("groups", groups)
+            .max_memory(LIMIT)
+            .fetch_all()
+    };
+
+    let few = run(10).await?;
+    assert_eq!(few.rows()[0].get::<i64>("total")?, 250 * (400 * 401 / 2));
+
+    // Every row is a group of its own.
+    match run(1_000_000).await {
+        Err(UniError::MemoryLimitExceeded {
+            limit_bytes,
+            message,
+        }) => {
+            assert_eq!(limit_bytes, LIMIT);
+            assert!(message.contains("`d.total`"), "{message}");
+            assert!(message.contains("no partial state"), "{message}");
+        }
+        other => panic!("expected MemoryLimitExceeded, got {other:?}"),
+    }
+    Ok(())
 }
