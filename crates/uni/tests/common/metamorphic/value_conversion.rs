@@ -13,6 +13,7 @@
 // Rust guideline compliant
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
@@ -152,47 +153,157 @@ async fn a_procedure_argument_keeps_the_value() -> Result<()> {
     Ok(())
 }
 
-/// The types a declared function can return, but for text.
-const RETURNED: [&str; 3] = ["int", "float", "bool"];
+/// What `$at`, a list of indices and keys, leads to in `$x`.
+const PART: &str = "reduce(v = $x, step IN $at | v[step])";
 
-/// Declares `vc.<type>`, which returns its argument, for each type of
-/// [`RETURNED`], and `vc.shown`, which returns the text of any argument.
-async fn declare_showing(tx: &uni_db::Transaction) -> Result<()> {
-    for returned in RETURNED {
+/// Declares the functions with which [`Argument`] reads what a body was given.
+///
+/// Each returns something of [`PART`]. The first four return it as it is, and
+/// so refuse one of any other type.
+async fn declare_readers(tx: &uni_db::Transaction) -> Result<()> {
+    for (name, body, returned) in [
+        ("text", PART.to_owned(), "string"),
+        ("int", PART.to_owned(), "int"),
+        ("float", PART.to_owned(), "float"),
+        ("bool", PART.to_owned(), "bool"),
+        ("written", format!("toString({PART})"), "string"),
+        ("size", format!("size({PART})"), "int"),
+        (
+            "keys",
+            format!("reduce(s = \"\", k IN keys({PART}) | s + k + \"|\")"),
+            "string",
+        ),
+        ("same", format!("{PART} = $want"), "bool"),
+    ] {
         tx.execute(&format!(
-            "CALL uni.plugin.declareFunction('vc.{returned}', '$x', '{returned}', '[\"x\"]')"
+            "CALL uni.plugin.declareFunction('vc.{name}', '{body}', '{returned}', \
+             '[\"x\", \"at\", \"want\"]')"
         ))
         .await?;
     }
-    tx.execute("CALL uni.plugin.declareFunction('vc.shown', 'toString($x)', 'string', '[\"x\"]')")
-        .await?;
     Ok(())
 }
 
-/// The function of [`declare_showing`] that shows `v`, and what it returns.
-///
-/// The text of a string is the string, and of a list, map or other value its
-/// `Debug` form, which names the type of every part.
-fn shown(v: &Value) -> (&'static str, Value) {
-    match v {
-        Value::Int(_) => ("vc.int", v.clone()),
-        Value::Float(_) => ("vc.float", v.clone()),
-        Value::Bool(_) => ("vc.bool", v.clone()),
-        Value::String(_) => ("vc.shown", v.clone()),
-        other => ("vc.shown", text(&format!("{other:?}"))),
+/// The argument `v` as the bodies of [`declare_readers`] see it.
+struct Argument<'a> {
+    db: &'a Uni,
+    v: &'a Value,
+    /// Whether it comes from a row, and not from a parameter.
+    from_row: bool,
+}
+
+impl Argument<'_> {
+    /// The answer of `vc.<function>` about the part `at`.
+    async fn ask(&self, function: &str, at: &[Value], want: &Value) -> Result<Value> {
+        let q = if self.from_row {
+            format!("UNWIND $vs AS v RETURN vc.{function}(v, $at, $want) AS r")
+        } else {
+            format!("RETURN vc.{function}($v, $at, $want) AS r")
+        };
+        let rows = self
+            .db
+            .session()
+            .query_with(&q)
+            .param("v", self.v.clone())
+            .param("vs", Value::List(vec![self.v.clone()]))
+            .param("at", Value::List(at.to_vec()))
+            .param("want", want.clone())
+            .fetch_all()
+            .await
+            .with_context(|| format!("{q}, at {at:?}"))?;
+        let row = rows.rows().first().context("no row")?;
+        row.value("r").cloned().context("no `r`")
+    }
+
+    /// The part `at`, put together from what the bodies tell of it.
+    ///
+    /// Its type is the one `vc.text` names when it refuses to return it as a
+    /// text. `want` is what it should be: a temporal value is compared with it
+    /// as text, and bytes, which have no parts, by `=`. If they differ, the
+    /// result is a text that says so.
+    fn read<'f>(
+        &'f self,
+        mut at: Vec<Value>,
+        want: &'f Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + 'f>> {
+        const RETURNED: &str = "but the callee returned ";
+        Box::pin(async move {
+            let null = Value::Null;
+            let refusal = match self.ask("text", &at, &null).await {
+                Ok(text) => return Ok(text),
+                Err(e) => format!("{e:#}"),
+            };
+            let (_, kind) = refusal.split_once(RETURNED).context(refusal.clone())?;
+            let is = |name: &str| kind.starts_with(name);
+            if is("Int64") {
+                self.ask("int", &at, &null).await
+            } else if is("Float64") {
+                self.ask("float", &at, &null).await
+            } else if is("Boolean") {
+                self.ask("bool", &at, &null).await
+            } else if is("a list (") || is("a vector (") {
+                let size = self.ask("size", &at, &null).await?;
+                let size = size.as_i64().context("no size")?;
+                let mut items = Vec::new();
+                for i in 0..size {
+                    at.push(Value::Int(i));
+                    let wanted = want.as_array().and_then(|w| w.get(items.len()));
+                    items.push(self.read(at.clone(), wanted.unwrap_or(&null)).await?);
+                    at.pop();
+                }
+                if is("a list (") {
+                    return Ok(Value::List(items));
+                }
+                #[expect(clippy::cast_possible_truncation, reason = "each was an f32")]
+                let lanes = items.iter().map(|x| x.as_f64().map(|x| x as f32));
+                Ok(Value::Vector(
+                    lanes.collect::<Option<_>>().context("a lane of a vector")?,
+                ))
+            } else if is("a map (") {
+                let keys = self.ask("keys", &at, &null).await?;
+                let keys = keys.as_str().context("no keys")?;
+                let mut entries = HashMap::new();
+                for key in keys.split_terminator('|') {
+                    at.push(text(key));
+                    let wanted = want.as_object().and_then(|w| w.get(key));
+                    let entry = self.read(at.clone(), wanted.unwrap_or(&null)).await?;
+                    entries.insert(key.to_owned(), entry);
+                    at.pop();
+                }
+                Ok(Value::Map(entries))
+            } else if is("a temporal value (") {
+                let written = self.ask("written", &at, &null).await?;
+                let as_wanted =
+                    matches!(want, Value::Temporal(t) if written == text(&t.to_string()));
+                Ok(if as_wanted { want.clone() } else { written })
+            } else {
+                // It is what is wanted, and nothing that differs in a byte is.
+                let (expected, others): (&str, Vec<Value>) = match want {
+                    Value::Bytes(b) => ("Binary", one_byte_off(b).map(Value::Bytes).collect()),
+                    Value::BinaryVector(b) => (
+                        "a value (<binary vector",
+                        one_byte_off(b).map(Value::BinaryVector).collect(),
+                    ),
+                    _ => ("no bytes", Vec::new()),
+                };
+                let mut as_wanted =
+                    is(expected) && self.ask("same", &at, want).await? == Value::Bool(true);
+                for other in &others {
+                    as_wanted &= self.ask("same", &at, other).await? == Value::Bool(false);
+                }
+                Ok(if as_wanted { want.clone() } else { text(kind) })
+            }
+        })
     }
 }
 
-/// `v` with the characters of a text sorted: a map's entries have no order.
-fn unordered(v: &Value) -> Value {
-    match v {
-        Value::String(s) => {
-            let mut chars: Vec<char> = s.chars().collect();
-            chars.sort_unstable();
-            Value::String(chars.into_iter().collect())
-        }
-        other => other.clone(),
-    }
+/// `bytes` with one of them changed, for each of them.
+fn one_byte_off(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    (0..bytes.len()).map(move |i| {
+        let mut other = bytes.to_vec();
+        other[i] ^= 1;
+        other
+    })
 }
 
 /// A function and a procedure declared from Cypher get the value itself.
@@ -200,7 +311,7 @@ fn unordered(v: &Value) -> Value {
 async fn a_declared_functions_argument_keeps_the_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     let tx = db.session().tx().await?;
-    declare_showing(&tx).await?;
+    declare_readers(&tx).await?;
     tx.execute(
         "CALL uni.plugin.declareProcedure('vc.year', 'RETURN $x.year AS y, $x AS d', 'READ', \
          '[]', '[]', '[\"x\"]')",
@@ -209,16 +320,16 @@ async fn a_declared_functions_argument_keeps_the_value() -> Result<()> {
     tx.commit().await?;
     let mut changed = Changed::default();
     for v in awkward() {
-        let (function, want) = shown(&v);
-        for q in [
-            format!("RETURN {function}($v) AS r"),
-            format!("UNWIND $vs AS v RETURN {function}(v) AS r"),
-        ] {
-            let got = one(&db, &q, &v).await?;
-            if matches!(&v, Value::Map(entries) if entries.len() > 1) {
-                changed.check(&q, &unordered(&want), Some(&unordered(&got)));
-            } else {
-                changed.check(&q, &want, Some(&got));
+        for from_row in [false, true] {
+            let argument = Argument {
+                db: &db,
+                v: &v,
+                from_row,
+            };
+            let route = format!("a declared function, from a row: {from_row}");
+            match argument.read(Vec::new(), &v).await {
+                Ok(got) => changed.check(&route, &v, Some(&got)),
+                Err(e) => changed.0.push(format!("{route}: {v:?} failed: {e:#}")),
             }
         }
     }
@@ -245,6 +356,10 @@ async fn a_declared_functions_argument_keeps_the_value() -> Result<()> {
 /// everywhere as the list.
 #[tokio::test]
 async fn a_large_list_leaves_a_statement_as_itself() -> Result<()> {
+    // A float among the numbers would be listed with its point, and a text
+    // would make the sum a text, which an `int` function refuses to return.
+    const LISTED: &str = "reduce(s = \"\", i IN $list | s + toString(i) + \",\")";
+    const ADDED: &str = "reduce(t = 0, i IN $list | t + i)";
     let db = Uni::in_memory().build().await?;
     add_echo(&db)?;
     db.schema()
@@ -254,22 +369,37 @@ async fn a_large_list_leaves_a_statement_as_itself() -> Result<()> {
         .apply()
         .await?;
     let tx = db.session().tx().await?;
-    declare_showing(&tx).await?;
+    // The numbers in order and as text, their sum, and how many keys there are.
+    for (name, body, returned) in [
+        ("items", LISTED.replace("$list", "$x"), "string"),
+        ("items_of_l", LISTED.replace("$list", "$x.l"), "string"),
+        ("sum", ADDED.replace("$list", "$x"), "int"),
+        ("sum_of_l", ADDED.replace("$list", "$x.l"), "int"),
+        ("key_count", "size(keys($x))".to_owned(), "int"),
+    ] {
+        tx.execute(&format!(
+            "CALL uni.plugin.declareFunction('vc.{name}', '{body}', '{returned}', '[\"x\"]')"
+        ))
+        .await?;
+    }
     tx.commit().await?;
 
     let list = ints(&(0..1000).collect::<Vec<_>>());
     let nested = map([("l", list.clone())]);
     let collect = "UNWIND range(0, 999) AS i WITH collect(i) AS big ";
-    let (_, list_shown) = shown(&list);
-    let (_, nested_shown) = shown(&nested);
+    let listed = text(&(0..1000).map(|i| format!("{i},")).collect::<String>());
+    let sum = Value::Int((0..1000).sum());
     let mut changed = Changed::default();
     for (rest, want) in [
         ("RETURN big AS r", &list),
         ("RETURN {l: big} AS r", &nested),
         ("CALL vc.echo(big) YIELD r RETURN r", &list),
         ("CALL vc.echo({l: big}) YIELD r RETURN r", &nested),
-        ("RETURN vc.shown(big) AS r", &list_shown),
-        ("RETURN vc.shown({l: big}) AS r", &nested_shown),
+        ("RETURN vc.items(big) AS r", &listed),
+        ("RETURN vc.sum(big) AS r", &sum),
+        ("RETURN vc.items_of_l({l: big}) AS r", &listed),
+        ("RETURN vc.sum_of_l({l: big}) AS r", &sum),
+        ("RETURN vc.key_count({l: big}) AS r", &Value::Int(1)),
         ("CALL { WITH big RETURN {l: big} AS r } RETURN r", &nested),
         (
             "RETURN COLLECT { UNWIND [1] AS x RETURN big }[0] AS r",
