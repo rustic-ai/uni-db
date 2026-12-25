@@ -83,6 +83,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uni_algo::algo::AlgorithmRegistry;
 use uni_common::core::schema::{PropertyMeta, Schema as UniSchema};
+use uni_common::semantics::{KeyDomain, key_domain};
 use uni_cypher::ast::{
     CypherLiteral, Direction as AstDirection, Expr, Pattern, PatternElement, SortItem,
 };
@@ -3047,7 +3048,7 @@ impl HybridPhysicalPlanner {
     ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::decorrelate::SubqueryForm;
         use crate::query::df_graph::deep_stack_exec::DeepStackExec;
-        use crate::query::df_graph::subquery_join::{JoinOutput, SubqueryJoinExec, exact_key_type};
+        use crate::query::df_graph::subquery_join::{JoinOutput, SubqueryJoinExec};
         use crate::query::diagnostics::{Decline, Rewrite};
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
@@ -3113,7 +3114,7 @@ impl HybridPhysicalPlanner {
                 };
                 let outer_type = outer.data_type(&outer_schema)?;
                 let body_type = body_schema.field(b).data_type();
-                if &outer_type != body_type || !exact_key_type(body_type) {
+                if &outer_type != body_type || key_domain(body_type).is_none() {
                     return Ok(Rewrite::Declined(Decline::with_detail(
                         "decorrelate.key_type",
                         format!("{outer_type} = {body_type}"),
@@ -6181,8 +6182,8 @@ impl HybridPhysicalPlanner {
         // through to HashJoinExec for RIGHT outer, non-Scan probes, or
         // computed (non-Column) join keys.
         // `VidLookupJoinExec` compares non-anchor pairs by exact `ScalarValue`
-        // equality, which is only Cypher equality on a same-dtype exact key —
-        // a pair that needs re-checking needs `HashJoinExec`'s join filter.
+        // equality, which is only Cypher equality on a type that has a key
+        // domain — a pair that needs re-checking needs `HashJoinExec`'s join filter.
         if matches!(join_type, JoinType::Inner | JoinType::Left)
             && cls.residual.is_none()
             && rechecks.is_empty()
@@ -7537,24 +7538,12 @@ impl HybridPhysicalPlanner {
                 let compiler = self.expr_compiler(&state, Some(&ctx));
                 compiler.compile(expr, &schema)?
             } else {
-                // DateTime/Time struct grouping: group by UTC-normalized values
-                // Two DateTimes with same UTC instant but different offsets should group together
                 let df_schema_ref =
                     datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
                 let df_expr = cypher_expr_to_df(expr, Some(&ctx))?;
                 let df_expr = Self::resolve_udfs(&df_expr, &state)?;
                 let df_expr = crate::query::df_expr::apply_type_coercion(&df_expr, &df_schema_ref)?;
-                let mut df_expr = Self::resolve_udfs(&df_expr, &state)?;
-                if let Ok(expr_type) = df_expr.get_type(&df_schema_ref) {
-                    if uni_common::core::schema::is_datetime_struct(&expr_type) {
-                        // Group by UTC instant (nanos_since_epoch)
-                        df_expr = crate::query::df_expr::extract_datetime_nanos(df_expr);
-                    } else if uni_common::core::schema::is_time_struct(&expr_type) {
-                        // Group by UTC-normalized time
-                        // extract_time_nanos does: nanos_since_midnight - (offset_seconds * 1e9)
-                        df_expr = crate::query::df_expr::extract_time_nanos(df_expr);
-                    }
-                }
+                let df_expr = Self::resolve_udfs(&df_expr, &state)?;
 
                 // Convert logical expression to physical
                 create_physical_expr(&df_expr, &df_schema_ref, state.execution_props())?
@@ -7668,23 +7657,6 @@ impl HybridPhysicalPlanner {
         }
 
         Ok(Arc::new(ProjectionExec::try_new(proj_exprs, agg_exec)?))
-    }
-
-    /// Whether `arg` is a DateTime or Time struct, which `min` / `max` must
-    /// read as a whole: reduced to its nanoseconds, the aggregate lost the
-    /// offset and zone, and failed outright ("expected Timestamp(ns) but found
-    /// LargeBinary").
-    fn is_temporal_struct(
-        arg: &datafusion::logical_expr::Expr,
-        schema: &SchemaRef,
-    ) -> Result<bool> {
-        let arg_type = arg.get_type(&datafusion::common::DFSchema::try_from(
-            schema.as_ref().clone(),
-        )?);
-        Ok(arg_type.is_ok_and(|t| {
-            uni_common::core::schema::is_datetime_struct(&t)
-                || uni_common::core::schema::is_time_struct(&t)
-        }))
     }
 
     /// Translate Cypher aggregate expressions to DataFusion.
@@ -7820,14 +7792,8 @@ impl HybridPhysicalPlanner {
                     var_pop(Self::coerce_numeric_for_stat(arg, schema))
                 }
                 "min" => {
-                    // Cypher-aware min for LargeBinary columns (mixed types) and
-                    // for a DateTime / Time struct, which it orders by instant
-                    // and returns whole, offset and zone included.
                     let arg = get_arg()?;
-
-                    if self.is_large_binary_col(&arg, schema)
-                        || Self::is_temporal_struct(&arg, schema)?
-                    {
+                    if Self::extreme_needs_values(&arg, schema) {
                         let udaf = Arc::new(crate::query::df_udfs::create_cypher_min_udaf());
                         udaf.call(vec![arg])
                     } else {
@@ -7835,14 +7801,8 @@ impl HybridPhysicalPlanner {
                     }
                 }
                 "max" => {
-                    // Cypher-aware max for LargeBinary columns (mixed types) and
-                    // for a DateTime / Time struct, which it orders by instant
-                    // and returns whole, offset and zone included.
                     let arg = get_arg()?;
-
-                    if self.is_large_binary_col(&arg, schema)
-                        || Self::is_temporal_struct(&arg, schema)?
-                    {
+                    if Self::extreme_needs_values(&arg, schema) {
                         let udaf = Arc::new(crate::query::df_udfs::create_cypher_max_udaf());
                         udaf.call(vec![arg])
                     } else {
@@ -8745,6 +8705,21 @@ impl HybridPhysicalPlanner {
                         .collect::<Result<Vec<_>>>()?
                 };
 
+            // Over a column of any value, `min` and `max` order the values, where
+            // DataFusion's own order their encodings.
+            if let ("min" | "max", [arg]) = (name_lower.as_str(), physical_args.as_slice())
+                && !orders_natively(&arg.data_type(&input_schema)?)
+            {
+                let udaf = if name_lower == "min" {
+                    crate::query::df_udfs::create_cypher_min_udaf()
+                } else {
+                    crate::query::df_udfs::create_cypher_max_udaf()
+                };
+                // The extreme of the distinct values is that of all of them.
+                window_distinct = false;
+                window_fn_def = WindowFunctionDefinition::AggregateUDF(Arc::new(udaf));
+            }
+
             // Translate PARTITION BY expressions to physical expressions
             let partition_by_physical: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
                 window_spec
@@ -8778,7 +8753,11 @@ impl HybridPhysicalPlanner {
                     .order_by
                     .iter()
                     .map(|sort_item| {
-                        let df_expr = cypher_expr_to_df(&sort_item.expr, tx_ctx.as_ref())?;
+                        let e = crate::query::df_graph::raw_bytes_marker::encoded_input(
+                            &sort_item.expr,
+                            &input_schema,
+                        );
+                        let df_expr = cypher_expr_to_df(&e, tx_ctx.as_ref())?;
                         let df_expr = Self::resolve_udfs(&df_expr, &state)?;
                         let physical_expr =
                             create_physical_expr(&df_expr, &df_schema, state.execution_props())
@@ -8789,7 +8768,8 @@ impl HybridPhysicalPlanner {
                                     )
                                 })?;
                         Ok(datafusion::physical_expr::PhysicalSortExpr {
-                            expr: physical_expr,
+                            // Peers are the rows whose keys are the same.
+                            expr: window_order_key(physical_expr, df_schema.as_arrow())?,
                             options: datafusion::arrow::compute::SortOptions {
                                 descending: !sort_item.ascending,
                                 nulls_first: !sort_item.ascending, // SQL standard: nulls last for ASC
@@ -9745,18 +9725,18 @@ impl HybridPhysicalPlanner {
         }
     }
 
-    fn is_large_binary_col(&self, expr: &DfExpr, schema: &SchemaRef) -> bool {
-        if let DfExpr::Column(col) = expr
-            && let Ok(field) = schema.field_with_name(&col.name)
-        {
-            return matches!(
-                field.data_type(),
-                datafusion::arrow::datatypes::DataType::LargeBinary
-            );
+    /// Whether `min` / `max` over `arg` must order the values themselves, as
+    /// a column of any value, a list or a zoned instant is ordered.
+    ///
+    /// An expression that is not a column is assumed to: a schemaless property
+    /// may be any value.
+    fn extreme_needs_values(arg: &DfExpr, schema: &SchemaRef) -> bool {
+        match arg {
+            DfExpr::Column(col) => schema
+                .field_with_name(&col.name)
+                .map_or(true, |field| !orders_natively(field.data_type())),
+            _ => true,
         }
-        // For any other expression type, conservatively return true
-        // since schemaless properties are stored as LargeBinary
-        true
     }
 
     /// Coerce an aggregate argument to `Float64` for numeric statistical
@@ -12074,74 +12054,59 @@ fn merge_unwind_in_filters(plan: LogicalPlan, params: &uni_common::Params) -> Lo
     }
 }
 
-/// Returns `true` if Arrow's native equality on `dt` is exactly Cypher equality.
+/// Whether an `=` between a `left` and a `right` column can be keyed through
+/// `_cypher_join_key`.
 ///
-/// When both join keys share such a dtype the hash join can compare them as
-/// they are. Floats are excluded (Arrow's total order says `NaN = NaN` and
-/// `-0.0 <> 0.0`), and so are binary columns: a `LargeBinary` column holds
-/// `CypherValue` bytes, where `1` and `1.0` encode differently but are equal.
-fn is_exact_native_key_dtype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Date32
-            | DataType::Date64
-    )
-}
-
-/// Returns `true` for the Arrow integer types.
-fn is_integer_dtype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-    )
-}
-
-/// The dtype classes a mixed-type equi-join may key through `_cypher_join_key`.
-///
-/// Every pair the key admits is compared, in the residual it re-checks, by
-/// Cypher equality or by Arrow numeric equality — the two semantics the key is
-/// complete for. Mixed pairs outside this set (a temporal column against a
-/// string, say) can be compared by an Arrow coercion the key does not model,
-/// so they keep the cross-join fallback.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JoinKeyDomain {
-    /// `LargeBinary`: a `CypherValue`, any kind at run time.
-    Dynamic,
-    /// Integer or float.
-    Numeric,
-    /// `Utf8` / `LargeUtf8`.
-    String,
-    /// `Boolean`.
-    Bool,
-}
-
-fn join_key_domain(dt: &DataType) -> Option<JoinKeyDomain> {
-    match dt {
-        DataType::LargeBinary => Some(JoinKeyDomain::Dynamic),
-        DataType::Float32 | DataType::Float64 => Some(JoinKeyDomain::Numeric),
-        dt if is_integer_dtype(dt) => Some(JoinKeyDomain::Numeric),
-        DataType::Utf8 | DataType::LargeUtf8 => Some(JoinKeyDomain::String),
-        DataType::Boolean => Some(JoinKeyDomain::Bool),
-        _ => None,
+/// Every pair the key admits is compared again by the original equality, so
+/// what matters is that the key is the same for all equal values, which it is
+/// for the values themselves, and that some values of the two types are equal:
+/// a string never equals a number, and such a pair keeps the cross-join
+/// fallback.
+fn bucketable(left: &DataType, right: &DataType) -> bool {
+    let number = |t: &DataType| {
+        matches!(t, DataType::Float32 | DataType::Float64)
+            || key_domain(t) == Some(KeyDomain::Integer)
+    };
+    let zoned = |t: &DataType| {
+        uni_common::core::schema::is_datetime_struct(t)
+            || uni_common::core::schema::is_time_struct(t)
+    };
+    let any_value = |t: &DataType| *t == DataType::LargeBinary;
+    let keyed = |t: &DataType| any_value(t) || number(t) || zoned(t) || key_domain(t).is_some();
+    if any_value(left) || any_value(right) {
+        return keyed(left) && keyed(right);
     }
+    (number(left) && number(right)) || (zoned(left) && left == right)
+}
+
+/// Whether Arrow orders a column of type `dt` as Cypher orders its values.
+fn orders_natively(dt: &DataType) -> bool {
+    key_domain(dt).is_some() || matches!(dt, DataType::Float32 | DataType::Float64 | DataType::Null)
+}
+
+/// The key a window orders `expr` by: rows are peers exactly when their keys
+/// are the same.
+///
+/// # Errors
+///
+/// Returns an error if the expression's type cannot be determined.
+fn window_order_key(
+    expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    let dt = expr.data_type(schema)?;
+    Ok(match dt {
+        // One bit pattern for each zero and for NaN, which Arrow puts last.
+        DataType::Float32 | DataType::Float64 => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_float_key_udf());
+            wrap_with_unary_udf(expr, udf, dt)
+        }
+        dt if orders_natively(&dt) => expr,
+        _ => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_order_key_udf());
+            wrap_with_unary_udf(expr, udf, DataType::LargeBinary)
+        }
+    })
 }
 
 /// Wrap `expr` with a 1-arg scalar UDF that returns `return_dt`.
@@ -12202,8 +12167,8 @@ fn compile_with_encoded_bytes(
 /// group of zeros. A `CypherValue` column has the same defect through its
 /// encoded bytes, among which a long `collect()` is a reference that differs
 /// between equal lists (#372), and is keyed by `_cypher_value_key`; so is a
-/// native list or map that holds floats or CypherValues
-/// (`nested_value_needs_key`). Those keys are a `LargeBinary` that is not the
+/// native list or map that holds floats or CypherValues, and a zoned datetime
+/// or time, which is grouped by its instant (`nested_value_needs_key`). Those keys are a `LargeBinary` that is not the
 /// value: emit the value itself, never the key ([`equivalence_group_key`]).
 /// Other expressions are returned as they are.
 ///
@@ -12247,8 +12212,8 @@ type EquivalenceGroupKey = (
 /// emits the group's value when the key is not that value.
 ///
 /// A float key is its canonical float ([`float_equivalence_key`]), which is
-/// the value up to the sign of a zero. A `CypherValue` key is its canonical
-/// encoding, in which `1.0` is `1`: grouping on it makes `1` and `1.0` one
+/// the value up to the sign of a zero. A `CypherValue` key is that of its
+/// equivalence class, in which `1.0` is `1`: grouping on it makes `1` and `1.0` one
 /// group, as openCypher equality requires, but emitting it would replace the
 /// value the query produced. Such a key is returned with a
 /// `_cypher_first_seen` aggregate over `expr`, named `name`, which emits the
@@ -12286,7 +12251,7 @@ fn equivalence_group_key(
 /// group of equivalent rows, every column kept in place under its name.
 ///
 /// Float columns group on their canonical float and are emitted as it.
-/// CypherValue columns group on their canonical encoding and are emitted as
+/// CypherValue columns group on their equivalence class and are emitted as
 /// the group's first-seen value ([`equivalence_group_key`]), so
 /// `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is one row, `1.0`.
 ///
@@ -12389,26 +12354,25 @@ struct JoinKeyPair {
 
 /// Bilateral type unification for a HashJoin equi-pair.
 ///
-/// 1. Same dtype, and Arrow equality on it is exactly Cypher equality
-///    (integers, strings, booleans, dates) → keys used as they are.
+/// 1. One dtype that has a [`key_domain`] → keys used as they are: its cells
+///    are the same exactly when the values are equal.
 /// 2. Two integer dtypes → both cast to `Int64`. Exact: a `UInt64` above
 ///    `i64::MAX` becomes a null key, and no `Int64` can equal it.
-/// 3. `Utf8` against `LargeUtf8` → both cast to `LargeUtf8`. Exact.
-/// 4. Any other pairing of `CypherValue`, numeric, string and boolean
-///    dtypes that can compare equal → both wrapped in `_cypher_join_key`, a
-///    bucket key under which equal values always collide, with
-///    `needs_recheck` set so the caller re-applies the original equality.
-///    This covers a `CypherValue` against a string (a correlated
-///    `MATCH (n {uid: row.uid})`), against a number, or against another
-///    `CypherValue`, and a float against a float or an integer.
+/// 3. Two string dtypes → both cast to `LargeUtf8`. Exact.
+/// 4. Any other pairing whose values can be equal ([`bucketable`]) → both
+///    wrapped in `_cypher_join_key`, a bucket key under which equal values
+///    always collide, with `needs_recheck` set so the caller re-applies the
+///    original equality. This covers a `CypherValue` against a string (a
+///    correlated `MATCH (n {uid: row.uid})`), a number, a date or another
+///    `CypherValue`, a float against a number, and two zoned instants.
 /// 5. Anything else → `None`, and the caller falls back to FilterExec over a
 ///    CrossJoin, which compares with Cypher-aware UDFs. A pairing whose values
 ///    can never compare equal (a string against a number) also lands here.
 ///
 /// The numeric bucket key is coarse above 2^53 (an integer is keyed through
-/// the float it rounds to), while `cypher_eq` compares an integer with a
-/// float exactly. Bucket-then-recheck is what makes the join answer identical
-/// to the filter answer.
+/// the float it rounds to), while `=` compares an integer with a float
+/// exactly. Bucket-then-recheck is what makes the join answer identical to
+/// the filter answer.
 fn unify_join_key_types(
     left: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
     right: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -12430,27 +12394,20 @@ fn unify_join_key_types(
         Arc::new(CastExpr::new(expr, dt, None))
     };
 
-    if l_dt == r_dt && is_exact_native_key_dtype(&l_dt) {
-        return exact(left, right);
+    match (key_domain(&l_dt), key_domain(&r_dt)) {
+        (Some(_), Some(_)) if l_dt == r_dt => return exact(left, right),
+        (Some(KeyDomain::Integer), Some(KeyDomain::Integer)) => {
+            return exact(cast(left, DataType::Int64), cast(right, DataType::Int64));
+        }
+        (Some(KeyDomain::Text), Some(KeyDomain::Text)) => {
+            return exact(
+                cast(left, DataType::LargeUtf8),
+                cast(right, DataType::LargeUtf8),
+            );
+        }
+        _ => {}
     }
-    if is_integer_dtype(&l_dt) && is_integer_dtype(&r_dt) {
-        return exact(cast(left, DataType::Int64), cast(right, DataType::Int64));
-    }
-    if matches!(
-        (&l_dt, &r_dt),
-        (DataType::Utf8, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8)
-    ) {
-        return exact(
-            cast(left, DataType::LargeUtf8),
-            cast(right, DataType::LargeUtf8),
-        );
-    }
-
-    let l_dom = join_key_domain(&l_dt)?;
-    let r_dom = join_key_domain(&r_dt)?;
-    let comparable =
-        l_dom == r_dom || l_dom == JoinKeyDomain::Dynamic || r_dom == JoinKeyDomain::Dynamic;
-    if !comparable {
+    if !bucketable(&l_dt, &r_dt) {
         return None;
     }
     let udf = Arc::new(crate::query::df_udfs::create_cypher_join_key_udf());

@@ -17,8 +17,8 @@
 //! outer rows keep their order and multiplicity either way.
 //!
 //! Keys compare as the planner guaranteed when it built the operator: both
-//! sides of every key have one Arrow type, among those whose byte encoding
-//! is Cypher equality (integers, strings, booleans). A NULL in any key part
+//! sides of every key have one Arrow type, whose cells are the same exactly
+//! when their values are equal ([`key_domain`]). A NULL in any key part
 //! matches nothing, as `=` with NULL is never true.
 
 use std::collections::HashMap;
@@ -39,6 +39,7 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, TryStreamExt};
 use uni_common::Value;
+use uni_common::semantics::key_domain;
 use uni_plugin::metered::OperatorMeter;
 
 use crate::query::decorrelate::SubqueryAggregate;
@@ -54,28 +55,6 @@ pub(crate) struct JoinOutput {
     pub(crate) aggregate: SubqueryAggregate,
     /// Index of the folded body column, for the aggregates that read one.
     pub(crate) value: Option<usize>,
-}
-
-/// Whether `dt` is a key type whose row encoding compares as Cypher `=`.
-///
-/// Floats are left out on purpose: the row encoding tells `-0.0` from `0.0`
-/// and matches `NaN` with itself, where Cypher equality does neither.
-pub(crate) fn exact_key_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Boolean
-    )
 }
 
 /// The item type of a `COLLECT {}` list: one CypherValue per element, as the
@@ -104,8 +83,8 @@ impl SubqueryJoinExec {
     ///
     /// # Errors
     ///
-    /// When a key's two sides differ in type or the type is not an exact key
-    /// type; the planner checks this first and declines instead.
+    /// When a key's two sides differ in type or the type has no [`key_domain`];
+    /// the planner checks this first and declines instead.
     pub(crate) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         body: Arc<dyn ExecutionPlan>,
@@ -120,7 +99,7 @@ impl SubqueryJoinExec {
         for (outer, &b) in outer_keys.iter().zip(&body_keys) {
             let ot = outer.data_type(&input_schema)?;
             let bt = body_schema.field(b).data_type().clone();
-            if ot != bt || !exact_key_type(&bt) {
+            if ot != bt || key_domain(&bt).is_none() {
                 return Err(DataFusionError::Plan(format!(
                     "SubqueryJoinExec: key types differ or are inexact ({ot} vs {bt})"
                 )));

@@ -275,8 +275,11 @@ impl BatchGrouping {
     }
 }
 
-/// Encodes `cols` of every row as comparable bytes, or `None` if a column's
-/// type has no row encoding.
+/// Encodes `cols` of every row as bytes, the same for two rows only when their
+/// cells are identical, or `None` if a column's type has no row encoding.
+///
+/// Rows whose values are equal but not identical keep a key each: the body may
+/// tell `1` from `1.0`, so an answer for one is not an answer for the other.
 fn encode_rows(batch: &RecordBatch, cols: &[usize]) -> DFResult<Option<Vec<Vec<u8>>>> {
     if cols.is_empty() {
         return Ok(Some(vec![Vec::new(); batch.num_rows()]));

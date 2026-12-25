@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
 use uni_algo::algo::AlgorithmRegistry;
-use uni_common::{TemporalValue, Value};
-use uni_cypher::ast::{BinaryOp, Expr};
+use uni_common::Value;
+use uni_common::semantics::{equivalence_key, order_key};
+use uni_cypher::ast::Expr;
 use uni_store::PropertyManager;
 use uni_store::QueryContext;
 use uni_store::runtime::l0_manager::L0Manager;
@@ -16,7 +17,6 @@ use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
 use uni_xervo::runtime::ModelRuntime;
 
-use crate::query::expr_eval::eval_binary_op;
 use crate::types::QueryWarning;
 
 use super::procedure::ProcedureRegistry;
@@ -28,19 +28,17 @@ pub(crate) enum Accumulator {
     /// Cypher's running sum, shared with the DataFusion aggregate: exact for
     /// integers, numbers or durations, anything else an error.
     Sum(uni_query_functions::cypher_sum::CypherSum),
-    Min(Option<Value>),
-    Max(Option<Value>),
+    Min(Extreme),
+    Max(Extreme),
     Avg {
         sum: uni_query_functions::cypher_sum::CypherSum,
         count: u64,
     },
     Collect(Vec<Value>),
     /// `AGG(DISTINCT x)`: `inner` folds the first value of each class of
-    /// equal values ([`distinct_key`]). Only `count` honored DISTINCT before;
-    /// `sum`, `avg`, `min`, `max`, `collect` and the percentiles folded
-    /// every row.
+    /// equivalent values, by its [`equivalence_key`].
     Distinct {
-        seen: HashSet<Value>,
+        seen: HashSet<Vec<u8>>,
         inner: Box<Accumulator>,
     },
     /// `percentileDisc` / `percentileCont`: the inputs as exact numbers,
@@ -56,73 +54,35 @@ pub(crate) enum Accumulator {
     },
 }
 
-/// Collapse an integral finite `Float` to the equivalent `Int`; leave every
-/// other value untouched.
+/// The least or the greatest value seen so far in Cypher's order, null aside.
 ///
-/// Shared *mechanism* only. The callers below each document their own
-/// specification for why they fold this way — they are governed by different
-/// rules (openCypher aggregation vs. the MERGE match-key coercion) and are
-/// deliberately kept as separate, individually-documented entry points.
-pub(crate) fn canonical_numeric_key(val: &Value) -> Value {
-    // Exact: `2^63` (float) is not `i64::MAX`, which an
-    // `f <= i64::MAX as f64` bound folded it into.
-    match val {
-        Value::Float(f) => uni_common::f64_to_exact_i64(*f).map_or(Value::Float(*f), Value::Int),
-        other => other.clone(),
-    }
+/// The key it is ordered by stays beside it, so that a row costs one key.
+#[derive(Debug, Default)]
+pub(crate) struct Extreme {
+    best: Option<(Vec<u8>, Value)>,
 }
 
-/// Canonical key for `AGG(DISTINCT …)`: equal values share it, at any depth
-/// of lists and maps, so `1` and `1.0` count once (matching `cypher_eq`'s
-/// numeric equality); every other value keeps its type. The accumulator
-/// previously stringified values, which also collapsed `1` with `'1'` — a
-/// wrong answer.
-fn distinct_key(val: &Value) -> Value {
-    uni_query_functions::df_udfs::canonical_cypher_value(val.clone())
-}
+impl Extreme {
+    /// Takes `val` when it is on the `wanted` side of the value held.
+    fn offer(&mut self, val: &Value, wanted: std::cmp::Ordering) {
+        if val.is_null() {
+            return;
+        }
+        let key = order_key(val);
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|(best, _)| key.cmp(best) == wanted)
+        {
+            self.best = Some((key, val.clone()));
+        }
+    }
 
-/// Cross-type ordering rank for Cypher min/max (lower rank = smaller).
-///
-/// NOTE: This is deliberately a *different* ordering from
-/// [`Executor::compare_values`] (used for `ORDER BY`). The two systems must
-/// not be merged: `min`/`max` follow the openCypher aggregation ordering
-/// (Null < List < String < Boolean < Number), whereas `ORDER BY` follows the
-/// openCypher comparability/ordering rules for sort, which rank the type
-/// families differently. Unifying them would silently break one or the other.
-fn cypher_type_rank(val: &Value) -> u8 {
-    match val {
-        Value::Null => 0,
-        Value::List(_) => 1,
-        Value::String(_) => 2,
-        Value::Bool(_) => 3,
-        Value::Int(_) | Value::Float(_) => 4,
-        _ => 5,
-    }
-}
-
-/// Compare two Cypher values for min/max with cross-type ordering.
-fn cypher_cross_type_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let ra = cypher_type_rank(a);
-    let rb = cypher_type_rank(b);
-    if ra != rb {
-        return ra.cmp(&rb);
-    }
-    // Numbers by exact value: widening the integer to `f64` tied `2^53 + 1`
-    // with `2^53.0`, and `i64::MAX` with `2^63`.
-    if let Some(ord) = uni_query_functions::expr_eval::cypher_numeric_cmp(a, b) {
-        return ord.unwrap_or(Ordering::Equal);
-    }
-    match (a, b) {
-        (Value::String(l), Value::String(r)) => l.cmp(r),
-        (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
-        // Temporal and Bytes share `cypher_type_rank` 5, so a same-rank pair
-        // reaches this match. Without these arms `min`/`max` over dates or byte
-        // strings collapsed to `Ordering::Equal` and returned the first-seen
-        // value. Order them by their natural comparison instead.
-        (Value::Temporal(l), Value::Temporal(r)) => Executor::compare_temporal(l, r),
-        (Value::Bytes(l), Value::Bytes(r)) => l.cmp(r),
-        _ => Ordering::Equal,
+    /// The value held, or null when there was none.
+    fn value(&self) -> Value {
+        self.best
+            .as_ref()
+            .map_or(Value::Null, |(_, value)| value.clone())
     }
 }
 
@@ -171,8 +131,8 @@ impl Accumulator {
             },
             "COUNT" => Accumulator::Count(0),
             "SUM" => Accumulator::Sum(Default::default()),
-            "MIN" => Accumulator::Min(None),
-            "MAX" => Accumulator::Max(None),
+            "MIN" => Accumulator::Min(Extreme::default()),
+            "MAX" => Accumulator::Max(Extreme::default()),
             "AVG" => Accumulator::Avg {
                 sum: Default::default(),
                 count: 0,
@@ -205,24 +165,8 @@ impl Accumulator {
                 }
             }
             Accumulator::Sum(total) => total.add(val)?,
-            Accumulator::Min(current) => {
-                if !val.is_null() {
-                    *current = Some(match current.take() {
-                        None => val.clone(),
-                        Some(cur) if cypher_cross_type_cmp(val, &cur).is_lt() => val.clone(),
-                        Some(cur) => cur,
-                    });
-                }
-            }
-            Accumulator::Max(current) => {
-                if !val.is_null() {
-                    *current = Some(match current.take() {
-                        None => val.clone(),
-                        Some(cur) if cypher_cross_type_cmp(val, &cur).is_gt() => val.clone(),
-                        Some(cur) => cur,
-                    });
-                }
-            }
+            Accumulator::Min(extreme) => extreme.offer(val, std::cmp::Ordering::Less),
+            Accumulator::Max(extreme) => extreme.offer(val, std::cmp::Ordering::Greater),
             Accumulator::Avg { sum, count } => {
                 sum.add(val)?;
                 if !val.is_null() {
@@ -236,7 +180,7 @@ impl Accumulator {
             }
             // Every aggregate skips NULL, so DISTINCT does not admit it.
             Accumulator::Distinct { seen, inner } => {
-                if !val.is_null() && seen.insert(distinct_key(val)) {
+                if !val.is_null() && seen.insert(equivalence_key(val)) {
                     inner.update(val, is_wildcard)?;
                 }
             }
@@ -300,8 +244,7 @@ impl Accumulator {
         match self {
             Accumulator::Count(c) => Value::Int(*c),
             Accumulator::Sum(total) => total.sum(),
-            Accumulator::Min(opt) => opt.as_ref().cloned().unwrap_or(Value::Null),
-            Accumulator::Max(opt) => opt.as_ref().cloned().unwrap_or(Value::Null),
+            Accumulator::Min(extreme) | Accumulator::Max(extreme) => extreme.value(),
             Accumulator::Avg { sum, count } => sum.avg(*count),
             Accumulator::Collect(v) => Value::List(v.clone()),
             Accumulator::Distinct { inner, .. } => inner.finish(),
@@ -985,305 +928,6 @@ impl Executor {
             })
         }
     }
-
-    /// Total ordering for Cypher ORDER BY, including cross-type comparisons.
-    ///
-    /// NOTE: This uses a different cross-type rank from
-    /// [`cypher_cross_type_cmp`]/[`cypher_type_rank`] (the `min`/`max`
-    /// aggregation ordering). The divergence is intentional — sort ordering
-    /// and aggregation ordering follow distinct openCypher rules — so the two
-    /// must stay separate.
-    pub(crate) fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-
-        let temporal_a = Self::extract_temporal_value(a);
-        let temporal_b = Self::extract_temporal_value(b);
-
-        if let (Some(ta), Some(tb)) = (&temporal_a, &temporal_b) {
-            return Self::compare_temporal(ta, tb);
-        }
-
-        // Temporal strings (e.g. "1984-10-11T...") and Value::Temporal should
-        // compare using Cypher temporal semantics when compatible.
-        if matches!(
-            (a, b),
-            (Value::String(_), Value::Temporal(_)) | (Value::Temporal(_), Value::String(_))
-        ) && let Some(ord) = Self::try_eval_ordering(a, b)
-        {
-            return ord;
-        }
-        if let (Value::String(_), Some(tb)) = (a, temporal_b)
-            && let Some(ord) = Self::try_eval_ordering(a, &Value::Temporal(tb))
-        {
-            return ord;
-        }
-        if let (Some(ta), Value::String(_)) = (temporal_a, b)
-            && let Some(ord) = Self::try_eval_ordering(&Value::Temporal(ta), b)
-        {
-            return ord;
-        }
-
-        let ra = Self::order_by_type_rank(a);
-        let rb = Self::order_by_type_rank(b);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
-
-        match (a, b) {
-            (Value::Map(l), Value::Map(r)) => Self::compare_maps(l, r),
-            (Value::Node(l), Value::Node(r)) => Self::compare_nodes(l, r),
-            (Value::Edge(l), Value::Edge(r)) => Self::compare_edges(l, r),
-            (Value::List(l), Value::List(r)) => Self::compare_lists(l, r),
-            (Value::Path(l), Value::Path(r)) => Self::compare_paths(l, r),
-            (Value::String(l), Value::String(r)) => {
-                // Use eval_binary_op on the original references to avoid cloning.
-                Self::try_eval_ordering(a, b).unwrap_or_else(|| l.cmp(r))
-            }
-            (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
-            (Value::Temporal(l), Value::Temporal(r)) => Self::compare_temporal(l, r),
-            (Value::Int(l), Value::Int(r)) => l.cmp(r),
-            (Value::Float(l), Value::Float(r)) => {
-                if l.is_nan() && r.is_nan() {
-                    Ordering::Equal
-                } else if l.is_nan() {
-                    Ordering::Greater
-                } else if r.is_nan() {
-                    Ordering::Less
-                } else {
-                    l.partial_cmp(r).unwrap_or(Ordering::Equal)
-                }
-            }
-            (Value::Int(l), Value::Float(r)) => {
-                if r.is_nan() {
-                    Ordering::Less
-                } else {
-                    // Exact i64-vs-f64 order (no lossy `as f64` cast above 2^53).
-                    uni_common::cmp_i64_f64(*l, *r)
-                }
-            }
-            (Value::Float(l), Value::Int(r)) => {
-                if l.is_nan() {
-                    Ordering::Greater
-                } else {
-                    uni_common::cmp_i64_f64(*r, *l).reverse()
-                }
-            }
-            (Value::Bytes(l), Value::Bytes(r)) => l.cmp(r),
-            (Value::Vector(l), Value::Vector(r)) => {
-                for (lv, rv) in l.iter().zip(r.iter()) {
-                    let ord = lv.total_cmp(rv);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                l.len().cmp(&r.len())
-            }
-            _ => Ordering::Equal,
-        }
-    }
-
-    fn try_eval_ordering(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-        use std::cmp::Ordering;
-        if matches!(eval_binary_op(a, &BinaryOp::Lt, b), Ok(Value::Bool(true))) {
-            Some(Ordering::Less)
-        } else if matches!(eval_binary_op(a, &BinaryOp::Gt, b), Ok(Value::Bool(true))) {
-            Some(Ordering::Greater)
-        } else if matches!(eval_binary_op(a, &BinaryOp::Eq, b), Ok(Value::Bool(true))) {
-            Some(Ordering::Equal)
-        } else {
-            None
-        }
-    }
-
-    /// Cypher ORDER BY total precedence:
-    /// MAP < NODE < RELATIONSHIP < LIST < PATH < STRING < BOOLEAN < TEMPORAL < NUMBER < NaN < NULL
-    fn order_by_type_rank(v: &Value) -> u8 {
-        match v {
-            Value::Map(map) => Self::map_order_rank(map),
-            Value::Node(_) => 1,
-            Value::Edge(_) => 2,
-            Value::List(_) => 3,
-            Value::Path(_) => 4,
-            Value::String(_) => 5,
-            Value::Bool(_) => 6,
-            Value::Temporal(_) => 7,
-            Value::Int(_) => 8,
-            Value::Float(f) if f.is_nan() => 9,
-            Value::Float(_) => 8,
-            Value::Null => 10,
-            Value::Bytes(_) | Value::Vector(_) => 11,
-            _ => 11,
-        }
-    }
-
-    fn map_order_rank(map: &HashMap<String, Value>) -> u8 {
-        if Self::map_as_temporal(map).is_some() {
-            7
-        } else if map.contains_key("_eid")
-            || map.contains_key("_src")
-            || map.contains_key("_dst")
-            || map.contains_key("_type")
-            || map.contains_key("_type_name")
-        {
-            2
-        } else if map.contains_key("_vid")
-            || map.contains_key("_labels")
-            || map.contains_key("_label")
-        {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn extract_temporal_value(value: &Value) -> Option<TemporalValue> {
-        crate::query::expr_eval::temporal_from_value(value)
-    }
-
-    fn map_as_temporal(map: &HashMap<String, Value>) -> Option<TemporalValue> {
-        crate::query::expr_eval::temporal_from_map_wrapper(map)
-    }
-
-    fn compare_lists(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
-        left.iter()
-            .zip(right.iter())
-            .map(|(l, r)| Self::compare_values(l, r))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| left.len().cmp(&right.len()))
-    }
-
-    fn compare_maps(
-        left: &HashMap<String, Value>,
-        right: &HashMap<String, Value>,
-    ) -> std::cmp::Ordering {
-        let mut l_pairs: Vec<_> = left.iter().collect();
-        let mut r_pairs: Vec<_> = right.iter().collect();
-        l_pairs.sort_by_key(|(k, _)| *k);
-        r_pairs.sort_by_key(|(k, _)| *k);
-
-        l_pairs
-            .iter()
-            .zip(r_pairs.iter())
-            .map(|((lk, lv), (rk, rv))| lk.cmp(rk).then_with(|| Self::compare_values(lv, rv)))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| l_pairs.len().cmp(&r_pairs.len()))
-    }
-
-    fn compare_nodes(left: &uni_common::Node, right: &uni_common::Node) -> std::cmp::Ordering {
-        let mut l_labels = left.labels.clone();
-        let mut r_labels = right.labels.clone();
-        l_labels.sort();
-        r_labels.sort();
-
-        l_labels
-            .cmp(&r_labels)
-            .then_with(|| left.vid.cmp(&right.vid))
-            .then_with(|| Self::compare_maps(&left.properties, &right.properties))
-    }
-
-    fn compare_edges(left: &uni_common::Edge, right: &uni_common::Edge) -> std::cmp::Ordering {
-        left.edge_type
-            .cmp(&right.edge_type)
-            .then_with(|| left.src.cmp(&right.src))
-            .then_with(|| left.dst.cmp(&right.dst))
-            .then_with(|| left.eid.cmp(&right.eid))
-            .then_with(|| Self::compare_maps(&left.properties, &right.properties))
-    }
-
-    fn compare_paths(left: &uni_common::Path, right: &uni_common::Path) -> std::cmp::Ordering {
-        left.nodes
-            .iter()
-            .zip(right.nodes.iter())
-            .map(|(l, r)| Self::compare_nodes(l, r))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| left.nodes.len().cmp(&right.nodes.len()))
-            .then_with(|| {
-                left.edges
-                    .iter()
-                    .zip(right.edges.iter())
-                    .map(|(l, r)| Self::compare_edges(l, r))
-                    .find(|o| o.is_ne())
-                    .unwrap_or_else(|| left.edges.len().cmp(&right.edges.len()))
-            })
-    }
-
-    fn compare_temporal(left: &TemporalValue, right: &TemporalValue) -> std::cmp::Ordering {
-        match (left, right) {
-            (
-                TemporalValue::Date {
-                    days_since_epoch: l,
-                },
-                TemporalValue::Date {
-                    days_since_epoch: r,
-                },
-            ) => l.cmp(r),
-            (
-                TemporalValue::LocalTime {
-                    nanos_since_midnight: l,
-                },
-                TemporalValue::LocalTime {
-                    nanos_since_midnight: r,
-                },
-            ) => l.cmp(r),
-            (
-                TemporalValue::Time {
-                    nanos_since_midnight: lm,
-                    offset_seconds: lo,
-                },
-                TemporalValue::Time {
-                    nanos_since_midnight: rm,
-                    offset_seconds: ro,
-                },
-            ) => {
-                let l_utc = *lm as i128 - (*lo as i128) * 1_000_000_000;
-                let r_utc = *rm as i128 - (*ro as i128) * 1_000_000_000;
-                l_utc.cmp(&r_utc)
-            }
-            (
-                TemporalValue::LocalDateTime {
-                    nanos_since_epoch: l,
-                },
-                TemporalValue::LocalDateTime {
-                    nanos_since_epoch: r,
-                },
-            ) => l.cmp(r),
-            (
-                TemporalValue::DateTime {
-                    nanos_since_epoch: l,
-                    ..
-                },
-                TemporalValue::DateTime {
-                    nanos_since_epoch: r,
-                    ..
-                },
-            ) => l.cmp(r),
-            (
-                TemporalValue::Duration {
-                    months: lm,
-                    days: ld,
-                    nanos: ln,
-                },
-                TemporalValue::Duration {
-                    months: rm,
-                    days: rd,
-                    nanos: rn,
-                },
-            ) => (*lm, *ld, *ln).cmp(&(*rm, *rd, *rn)),
-            _ => Self::temporal_variant_rank(left).cmp(&Self::temporal_variant_rank(right)),
-        }
-    }
-
-    fn temporal_variant_rank(v: &TemporalValue) -> u8 {
-        match v {
-            TemporalValue::Date { .. } => 0,
-            TemporalValue::LocalTime { .. } => 1,
-            TemporalValue::Time { .. } => 2,
-            TemporalValue::LocalDateTime { .. } => 3,
-            TemporalValue::DateTime { .. } => 4,
-            TemporalValue::Duration { .. } => 5,
-            TemporalValue::Btic { .. } => 6,
-        }
-    }
 }
 
 /// Combined output of a `PROFILE` query execution.
@@ -1564,6 +1208,9 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
+    use uni_common::TemporalValue;
+    use uni_query_functions::df_udfs::encode_cypher_sort_key;
 
     // ── Accumulator tests ────────────────────────────────────────────
 
@@ -1571,16 +1218,51 @@ mod tests {
     const TWO_63: f64 = 9_223_372_036_854_775_808.0;
 
     #[test]
-    fn canonical_numeric_key_does_not_fold_two_to_the_63() {
+    fn distinct_does_not_fold_two_to_the_63() {
+        let distinct = |a: Value, b: Value| {
+            let mut acc = Accumulator::new("COUNT", true);
+            acc.update(&a, false).unwrap();
+            acc.update(&b, false).unwrap();
+            acc.finish()
+        };
         assert_eq!(
-            canonical_numeric_key(&Value::Float(TWO_63)),
-            Value::Float(TWO_63)
+            distinct(Value::Float(TWO_63), Value::Int(i64::MAX)),
+            Value::Int(2)
         );
         assert_eq!(
-            canonical_numeric_key(&Value::Float(-TWO_63)),
-            Value::Int(i64::MIN)
+            distinct(Value::Float(-TWO_63), Value::Int(i64::MIN)),
+            Value::Int(1)
         );
-        assert_eq!(canonical_numeric_key(&Value::Float(1.0)), Value::Int(1));
+        assert_eq!(distinct(Value::Float(1.0), Value::Int(1)), Value::Int(1));
+    }
+
+    /// `min` and `max` order all values, lists, maps and NaN included, and
+    /// whatever the order they arrive in.
+    #[test]
+    fn min_max_order_every_value() {
+        let sorted = [
+            Value::Map(HashMap::from([("k".to_string(), Value::Int(1))])),
+            Value::List(vec![Value::Int(1)]),
+            Value::List(vec![Value::Int(1), Value::Int(2)]),
+            Value::String("a".into()),
+            Value::Bool(false),
+            Value::Int(7),
+            Value::Float(f64::NAN),
+        ];
+        for (i, low) in sorted.iter().enumerate() {
+            for high in &sorted[i + 1..] {
+                for pair in [[low, high], [high, low]] {
+                    for (op, want) in [("MIN", low), ("MAX", high)] {
+                        let mut acc = Accumulator::new(op, false);
+                        for v in pair {
+                            acc.update(v, false).unwrap();
+                        }
+                        acc.update(&Value::Null, false).unwrap();
+                        assert_eq!(acc.finish(), *want, "{op} of {pair:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1670,9 +1352,8 @@ mod tests {
 
     #[test]
     fn test_accumulator_minmax_temporal() {
-        // Regression for the `cypher_cross_type_cmp` finding: temporal values
-        // shared `cypher_type_rank` 5 and fell through to `Ordering::Equal`, so
-        // MIN/MAX kept the first-encountered value instead of the true extreme.
+        // Temporal values once tied, so MIN/MAX kept the first-encountered
+        // value instead of the true extreme.
         let dt = |secs: i64| {
             Value::Temporal(TemporalValue::DateTime {
                 nanos_since_epoch: secs * 1_000_000_000,
@@ -1758,52 +1439,55 @@ mod tests {
         assert_eq!(acc.finish(), Value::Null);
     }
 
-    // ── compare_values tests ─────────────────────────────────────────
+    // ── ORDER BY tests ───────────────────────────────────────────────
+
+    /// The order in which `ORDER BY` puts two values.
+    fn compare_values(a: &Value, b: &Value) -> Ordering {
+        encode_cypher_sort_key(a).cmp(&encode_cypher_sort_key(b))
+    }
 
     #[test]
     fn test_compare_values_int_ordering() {
-        assert!(Executor::compare_values(&Value::Int(1), &Value::Int(2)).is_lt());
-        assert!(Executor::compare_values(&Value::Int(5), &Value::Int(5)).is_eq());
-        assert!(Executor::compare_values(&Value::Int(9), &Value::Int(3)).is_gt());
+        assert!(compare_values(&Value::Int(1), &Value::Int(2)).is_lt());
+        assert!(compare_values(&Value::Int(5), &Value::Int(5)).is_eq());
+        assert!(compare_values(&Value::Int(9), &Value::Int(3)).is_gt());
     }
 
     #[test]
     fn test_compare_values_null_last() {
         // Null should sort after everything
-        assert!(Executor::compare_values(&Value::Int(1), &Value::Null).is_lt());
-        assert!(Executor::compare_values(&Value::Null, &Value::Int(1)).is_gt());
-        assert!(Executor::compare_values(&Value::Null, &Value::Null).is_eq());
+        assert!(compare_values(&Value::Int(1), &Value::Null).is_lt());
+        assert!(compare_values(&Value::Null, &Value::Int(1)).is_gt());
+        assert!(compare_values(&Value::Null, &Value::Null).is_eq());
     }
 
     #[test]
     fn test_compare_values_cross_type_rank() {
         // String should sort before Bool which sorts before Int
-        assert!(Executor::compare_values(&Value::String("z".into()), &Value::Bool(false)).is_lt());
-        assert!(Executor::compare_values(&Value::Bool(true), &Value::Int(1)).is_lt());
+        assert!(compare_values(&Value::String("z".into()), &Value::Bool(false)).is_lt());
+        assert!(compare_values(&Value::Bool(true), &Value::Int(1)).is_lt());
     }
 
     #[test]
     fn test_compare_values_lists() {
         let l1 = Value::List(vec![Value::Int(1), Value::Int(2)]);
         let l2 = Value::List(vec![Value::Int(1), Value::Int(3)]);
-        assert!(Executor::compare_values(&l1, &l2).is_lt());
+        assert!(compare_values(&l1, &l2).is_lt());
     }
 
-    /// Regression (D5 mirror, core.rs cross-type Int/Float arm) — FIXED. The
-    /// comparator used to cast `i64 as f64`, collapsing an integer just above
-    /// 2^53 onto the float. It now compares exactly via `cmp_i64_f64`, so
+    /// An integer just above 2^53 does not collapse onto the float below it:
     /// `compare_values(Int(2^53+1), Float(2^53.0))` is `Greater`
     /// (9007199254740993 > 9007199254740992), and the reverse is `Less`.
     #[test]
     fn repro_compare_values_int_float_precision_collapse() {
         let big_int = Value::Int(9_007_199_254_740_993);
         let float_2p53 = Value::Float(9_007_199_254_740_992.0);
-        assert!(Executor::compare_values(&big_int, &float_2p53).is_gt());
-        assert!(Executor::compare_values(&float_2p53, &big_int).is_lt());
+        assert!(compare_values(&big_int, &float_2p53).is_gt());
+        assert!(compare_values(&float_2p53, &big_int).is_lt());
     }
 
     /// COUNT(DISTINCT) must coerce numerically (1 vs 1.0 count once, matching
-    /// `cypher_eq`) while keeping cross-type identity (1 vs '1' vs true count
+    /// `=`) while keeping cross-type identity (1 vs '1' vs true count
     /// separately — the old stringifying accumulator collapsed 1 with '1').
     #[test]
     fn test_count_distinct_type_identity() {
@@ -1823,7 +1507,7 @@ mod tests {
         assert_eq!(acc.finish(), Value::Int(2), "1 and true are distinct");
 
         // Non-integral and non-finite floats keep float identity; NaN and
-        // signed zero follow Value's normalized Hash/Eq (one bucket each).
+        // signed zero are one bucket each.
         let mut acc = Accumulator::new("COUNT", true);
         acc.update(&Value::Float(1.5), false).unwrap();
         acc.update(&Value::Float(1.5), false).unwrap();

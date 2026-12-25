@@ -525,7 +525,7 @@ async fn repro_32_union_node_dedup() {
         max_rows = max_rows.max(rows.len());
     }
     println!("[32] UNION of single node, max rows over 64 runs = {max_rows} (correct=1)");
-    // Regression: UNION (non-ALL) dedup now keys on `canonical_row_key` (a
+    // Regression: UNION (non-ALL) dedup now keys on `row_key` (a
     // structural, order-stable encoding) instead of `format!("{:?}")` over a
     // `HashMap`-backed row, so a single node UNION itself must always collapse
     // to exactly one row regardless of per-instance HashMap iteration order.
@@ -663,8 +663,7 @@ async fn repro_14_minmax_temporal() {
     let lo = cell(&rows[0], "lo");
     let hi = cell(&rows[0], "hi");
     println!("[14] min(when)={lo:?} max(when)={hi:?} (correct: lo=2010, hi=2030)");
-    // The finding is `cypher_cross_type_cmp` (executor `Accumulator` MIN/MAX).
-    // That comparator is exercised only by the legacy `execute_subplan`
+    // The finding is the row executor's `Accumulator` MIN/MAX. Its order is exercised only by the legacy `execute_subplan`
     // aggregation path; a plain read `RETURN min(...)` routes through the
     // DataFusion engine instead (see `Executor::execute`), so this schemaless
     // query does not reach the fixed code. The comparator fix is pinned

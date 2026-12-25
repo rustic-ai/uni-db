@@ -65,8 +65,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value as UniValue;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::semantics::equals;
 use uni_plugin::metered::OperatorMeter;
-use uni_query_functions::expr_eval::cypher_eq;
 use uni_store::storage::direction::Direction;
 
 /// BFS result: (target_vid, hop_count, node_path, edge_path)
@@ -3653,7 +3653,7 @@ fn map_matches(props: &uni_common::Properties, conditions: &[(String, UniValue)]
     conditions.iter().all(|(name, expected)| {
         props
             .get(name)
-            .is_some_and(|actual| cypher_eq(actual, expected) == Some(true))
+            .is_some_and(|actual| equals(actual, expected) == Some(true))
     })
 }
 
@@ -3668,7 +3668,7 @@ fn map_admits(props: Option<&uni_common::Properties>, conditions: &[(String, Uni
         conditions.iter().all(|(name, expected)| {
             props
                 .get(name)
-                .is_none_or(|actual| cypher_eq(actual, expected) != Some(false))
+                .is_none_or(|actual| equals(actual, expected) != Some(false))
         })
     })
 }

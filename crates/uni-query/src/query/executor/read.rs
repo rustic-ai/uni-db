@@ -2,7 +2,6 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::query::WINDOW_FUNCTIONS;
-use crate::query::datetime::{classify_temporal, eval_datetime_function};
 use crate::query::planner::LogicalPlan;
 use crate::types::Value;
 use anyhow::{Result, anyhow};
@@ -18,7 +17,9 @@ use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
+use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
+use uni_query_functions::df_udfs::encode_cypher_sort_key;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -1668,9 +1669,11 @@ impl Executor {
                             .evaluate_expr(&predicate, row, prop_manager, params, ctx)
                             .await?;
 
-                        let passes = res.as_bool().unwrap_or(false);
+                        let passes = truth(&res).map_err(|e| {
+                            anyhow!("TypeError: expected a boolean, got {}", e.found())
+                        })?;
 
-                        if passes {
+                        if passes == Some(true) {
                             filtered.push(row.clone());
                         }
                     }
@@ -1787,8 +1790,7 @@ impl Executor {
                     let mut seen = std::collections::HashSet::new();
                     let mut result = Vec::new();
                     for row in rows {
-                        let key = Self::canonical_row_key(&row);
-                        if seen.insert(key) {
+                        if seen.insert(Self::row_key(&row)) {
                             result.push(row);
                         }
                     }
@@ -2155,161 +2157,27 @@ impl Executor {
         Ok(())
     }
 
-    fn canonical_row_key(row: &HashMap<String, Value>) -> String {
-        let mut pairs: Vec<_> = row.iter().collect();
-        pairs.sort_by_key(|(k, _)| *k);
-
-        pairs
-            .into_iter()
-            .map(|(k, v)| format!("{}={}", Self::sized(k), Self::canonical_value_key(v)))
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    /// `text` behind its length, so that what follows it in a key cannot be
-    /// taken for a part of it, nor a part of it for what follows: without,
-    /// `['a,s:b']` and `['a', 'b']` had one key.
-    fn sized(text: &str) -> String {
-        format!("{}:{text}", text.len())
-    }
-
-    fn canonical_value_key(v: &Value) -> String {
-        match v {
-            Value::Null => "null".to_string(),
-            Value::Bool(b) => format!("b:{b}"),
-            Value::Int(i) => format!("n:{i}"),
-            Value::Float(f) => {
-                if f.is_nan() {
-                    "nan".to_string()
-                } else if f.is_infinite() {
-                    if f.is_sign_positive() {
-                        "inf:+".to_string()
-                    } else {
-                        "inf:-".to_string()
-                    }
-                } else if let Some(i) = uni_common::f64_to_exact_i64(*f) {
-                    // Exact: the bound `f <= i64::MAX as f64` admitted `2^63`,
-                    // which the cast saturated into `i64::MAX`'s key.
-                    format!("n:{i}")
-                } else {
-                    format!("f:{f}")
-                }
-            }
-            Value::String(s) => {
-                if let Some(k) = Self::temporal_string_key(s) {
-                    format!("temporal:{k}")
-                } else {
-                    format!("s:{}", Self::sized(s))
-                }
-            }
-            Value::Bytes(b) => format!("bytes:{:?}", b),
-            Value::List(items) => format!(
-                "list:[{}]",
-                items
-                    .iter()
-                    .map(Self::canonical_value_key)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Value::Map(map) => {
-                let mut pairs: Vec<_> = map.iter().collect();
-                pairs.sort_by_key(|(k, _)| *k);
-                format!(
-                    "map:{{{}}}",
-                    pairs
-                        .into_iter()
-                        .map(|(k, v)| format!(
-                            "{}:{}",
-                            Self::sized(k),
-                            Self::canonical_value_key(v)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
-            Value::Node(n) => {
-                let mut labels = n.labels.clone();
-                labels.sort();
-                format!(
-                    "node:{}:{}:{}",
-                    n.vid.as_u64(),
-                    labels.iter().map(|l| Self::sized(l)).collect::<String>(),
-                    Self::canonical_value_key(&Value::Map(n.properties.clone()))
-                )
-            }
-            Value::Edge(e) => format!(
-                "edge:{}:{}:{}:{}:{}",
-                e.eid.as_u64(),
-                Self::sized(&e.edge_type),
-                e.src.as_u64(),
-                e.dst.as_u64(),
-                Self::canonical_value_key(&Value::Map(e.properties.clone()))
-            ),
-            Value::Path(p) => format!(
-                "path:nodes=[{}];edges=[{}]",
-                p.nodes
-                    .iter()
-                    .map(|n| Self::canonical_value_key(&Value::Node(n.clone())))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                p.edges
-                    .iter()
-                    .map(|e| Self::canonical_value_key(&Value::Edge(e.clone())))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Value::Vector(vs) => format!("vec:{:?}", vs),
-            Value::Temporal(t) => format!("temporal:{}", Self::canonical_temporal_key(t)),
-            _ => format!("{v:?}"),
+    /// The key two rows share exactly when they are one row to `DISTINCT`:
+    /// each column by its equivalence, in the order of the names.
+    fn row_key(row: &HashMap<String, Value>) -> Vec<u8> {
+        let mut columns: Vec<_> = row.iter().collect();
+        columns.sort_unstable_by_key(|(name, _)| *name);
+        let mut key = Vec::with_capacity(columns.len() * 16);
+        for (name, value) in columns {
+            push_text_key(name, &mut key);
+            push_key(value, &mut key);
         }
+        key
     }
 
-    fn canonical_temporal_key(t: &uni_common::TemporalValue) -> String {
-        match t {
-            uni_common::TemporalValue::Date { days_since_epoch } => {
-                format!("date:{days_since_epoch}")
-            }
-            uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight,
-            } => format!("localtime:{nanos_since_midnight}"),
-            uni_common::TemporalValue::Time {
-                nanos_since_midnight,
-                offset_seconds,
-            } => {
-                let utc_nanos = *nanos_since_midnight - (*offset_seconds as i64 * 1_000_000_000);
-                format!("time:{utc_nanos}")
-            }
-            uni_common::TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                format!("localdatetime:{nanos_since_epoch}")
-            }
-            uni_common::TemporalValue::DateTime {
-                nanos_since_epoch, ..
-            } => format!("datetime:{nanos_since_epoch}"),
-            uni_common::TemporalValue::Duration {
-                months,
-                days,
-                nanos,
-            } => format!("duration:{months}:{days}:{nanos}"),
-            uni_common::TemporalValue::Btic { lo, hi, meta } => {
-                format!("btic:{lo}:{hi}:{meta}")
-            }
+    /// The key two tuples of values share exactly when each pair is equivalent,
+    /// which puts them in one group.
+    fn tuple_key(values: &[Value]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(values.len() * 16);
+        for value in values {
+            push_key(value, &mut key);
         }
-    }
-
-    fn temporal_string_key(s: &str) -> Option<String> {
-        let fn_name = match classify_temporal(s)? {
-            uni_common::TemporalType::Date => "DATE",
-            uni_common::TemporalType::LocalTime => "LOCALTIME",
-            uni_common::TemporalType::Time => "TIME",
-            uni_common::TemporalType::LocalDateTime => "LOCALDATETIME",
-            uni_common::TemporalType::DateTime => "DATETIME",
-            uni_common::TemporalType::Duration => "DURATION",
-            uni_common::TemporalType::Btic => return None, // BTIC uses dedicated parsing
-        };
-        match eval_datetime_function(fn_name, &[Value::String(s.to_string())]).ok()? {
-            Value::Temporal(tv) => Some(Self::canonical_temporal_key(&tv)),
-            _ => None,
-        }
+        key
     }
 
     /// Execute aggregate operation: GROUP BY + aggregate functions.
@@ -2330,7 +2198,7 @@ impl Executor {
             ctx.check_timeout()?;
         }
 
-        let mut groups: HashMap<String, (Vec<Value>, Vec<Accumulator>)> = HashMap::new();
+        let mut groups: HashMap<Vec<u8>, (Vec<Value>, Vec<Accumulator>)> = HashMap::new();
 
         // Cypher semantics: aggregation without grouping keys returns one row even
         // on empty input (e.g. `RETURN count(*)`, `RETURN avg(x)`).
@@ -2354,19 +2222,8 @@ impl Executor {
             let key_vals = self
                 .evaluate_group_keys(group_by, &row, prop_manager, params, ctx)
                 .await?;
-            // Build a canonical key so grouping follows Cypher value semantics
-            // (e.g. temporal equality by instant, numeric normalization where applicable).
-            let key_str = format!(
-                "[{}]",
-                key_vals
-                    .iter()
-                    .map(Self::canonical_value_key)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-
             let entry = groups
-                .entry(key_str)
+                .entry(Self::tuple_key(&key_vals))
                 .or_insert_with(|| (key_vals, Self::create_accumulators(aggregates)));
 
             self.update_accumulators(&mut entry.1, aggregates, &row, prop_manager, params, ctx)
@@ -2427,7 +2284,7 @@ impl Executor {
             }
 
             // Build partition groups based on PARTITION BY clause
-            let mut partition_map: HashMap<Vec<Value>, Vec<usize>> = HashMap::new();
+            let mut partition_map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
 
             for (row_idx, row) in rows.iter().enumerate() {
                 // Evaluate partition key
@@ -2443,33 +2300,33 @@ impl Executor {
                 };
 
                 partition_map
-                    .entry(partition_key)
+                    .entry(Self::tuple_key(&partition_key))
                     .or_default()
                     .push(row_idx);
             }
+
+            // What each row is ordered by; rows with the same keys are peers.
+            let order_keys = rows
+                .iter()
+                .map(|row| {
+                    window_spec
+                        .order_by
+                        .iter()
+                        .map(|item| Ok(order_key(&self.evaluate_simple_expr(&item.expr, row)?)))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
 
             // Process each partition
             for row_indices in partition_map.values_mut() {
                 // Sort rows within partition by ORDER BY clause
                 if !window_spec.order_by.is_empty() {
                     row_indices.sort_by(|&a, &b| {
-                        for sort_item in &window_spec.order_by {
-                            let val_a = self.evaluate_simple_expr(&sort_item.expr, &rows[a]);
-                            let val_b = self.evaluate_simple_expr(&sort_item.expr, &rows[b]);
-
-                            if let (Ok(va), Ok(vb)) = (val_a, val_b) {
-                                let cmp = Executor::compare_values(&va, &vb);
-                                let cmp = if sort_item.ascending {
-                                    cmp
-                                } else {
-                                    cmp.reverse()
-                                };
-                                if cmp != std::cmp::Ordering::Equal {
-                                    return cmp;
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal
+                        Self::compare_sort_keys(
+                            &order_keys[a],
+                            &order_keys[b],
+                            &window_spec.order_by,
+                        )
                     });
                 }
 
@@ -2483,25 +2340,14 @@ impl Executor {
                                 1i64
                             } else {
                                 let prev_row_idx = row_indices[position - 1];
-                                let same_as_prev = self.rows_have_same_sort_keys(
-                                    &window_spec.order_by,
-                                    &rows,
-                                    row_idx,
-                                    prev_row_idx,
-                                );
 
-                                if same_as_prev {
+                                if order_keys[row_idx] == order_keys[prev_row_idx] {
                                     // Walk backwards to find where this group started
                                     let mut group_start = position - 1;
                                     while group_start > 0 {
                                         let curr_idx = row_indices[group_start];
                                         let prev_idx = row_indices[group_start - 1];
-                                        if !self.rows_have_same_sort_keys(
-                                            &window_spec.order_by,
-                                            &rows,
-                                            curr_idx,
-                                            prev_idx,
-                                        ) {
+                                        if order_keys[curr_idx] != order_keys[prev_idx] {
                                             break;
                                         }
                                         group_start -= 1;
@@ -2519,12 +2365,7 @@ impl Executor {
                             for i in 0..position {
                                 let curr_idx = row_indices[i + 1];
                                 let prev_idx = row_indices[i];
-                                if !self.rows_have_same_sort_keys(
-                                    &window_spec.order_by,
-                                    &rows,
-                                    curr_idx,
-                                    prev_idx,
-                                ) {
+                                if order_keys[curr_idx] != order_keys[prev_idx] {
                                     dense_rank += 1;
                                 }
                             }
@@ -2699,21 +2540,6 @@ impl Executor {
         }
     }
 
-    /// Check if two rows have matching sort keys for ranking functions.
-    fn rows_have_same_sort_keys(
-        &self,
-        order_by: &[uni_cypher::ast::SortItem],
-        rows: &[HashMap<String, Value>],
-        idx_a: usize,
-        idx_b: usize,
-    ) -> bool {
-        order_by.iter().all(|sort_item| {
-            let val_a = self.evaluate_simple_expr(&sort_item.expr, &rows[idx_a]);
-            let val_b = self.evaluate_simple_expr(&sort_item.expr, &rows[idx_b]);
-            matches!((val_a, val_b), (Ok(a), Ok(b)) if a == b)
-        })
-    }
-
     /// Extract offset and default value for LAG/LEAD window functions.
     fn extract_lag_lead_params<'a>(
         &self,
@@ -2815,14 +2641,6 @@ impl Executor {
     ) -> Result<Vec<HashMap<String, Value>>> {
         use std::collections::HashSet;
 
-        // Helper to create a stable key for cycle detection.
-        // Uses sorted keys to ensure consistent ordering.
-        pub(crate) fn row_key(row: &HashMap<String, Value>) -> String {
-            let mut pairs: Vec<_> = row.iter().collect();
-            pairs.sort_by(|a, b| a.0.cmp(b.0));
-            format!("{pairs:?}")
-        }
-
         // 1. Execute Anchor
         let mut working_table = self
             .execute_subplan(initial, prop_manager, params, ctx)
@@ -2830,7 +2648,7 @@ impl Executor {
         let mut result_table = working_table.clone();
 
         // Track seen rows for cycle detection
-        let mut seen: HashSet<String> = working_table.iter().map(row_key).collect();
+        let mut seen: HashSet<Vec<u8>> = working_table.iter().map(Self::row_key).collect();
 
         // 2. Loop
         // Safety: Max iterations to prevent infinite loop
@@ -2875,8 +2693,7 @@ impl Executor {
             let new_rows: Vec<_> = next_result
                 .into_iter()
                 .filter(|row| {
-                    let key = row_key(row);
-                    seen.insert(key) // Returns false if already present
+                    seen.insert(Self::row_key(row)) // Returns false if already present
                 })
                 .collect();
 
@@ -2956,7 +2773,7 @@ impl Executor {
                 } else {
                     val
                 };
-                keys.push(val);
+                keys.push(encode_cypher_sort_key(&val));
             }
             rows_with_keys.push((row, keys));
         }
@@ -3004,14 +2821,14 @@ impl Executor {
         res_row
     }
 
-    /// Compare and return ordering for sort operation.
-    pub(crate) fn compare_sort_keys(
-        a_keys: &[Value],
-        b_keys: &[Value],
+    /// Orders two rows by the keys of the values they are sorted by.
+    fn compare_sort_keys(
+        a_keys: &[Vec<u8>],
+        b_keys: &[Vec<u8>],
         order_by: &[uni_cypher::ast::SortItem],
     ) -> std::cmp::Ordering {
         for (i, item) in order_by.iter().enumerate() {
-            let order = Self::compare_values(&a_keys[i], &b_keys[i]);
+            let order = a_keys[i].cmp(&b_keys[i]);
             if order != std::cmp::Ordering::Equal {
                 return if item.ascending {
                     order
@@ -3386,13 +3203,8 @@ impl Executor {
         left_rows.append(&mut right_rows);
 
         if !all {
-            // Sorting keys fixes map order, but `format!("{:?}")` still renders
-            // each `Value` via `Debug`, and a `Value::Map`-valued cell nests a
-            // `HashMap` whose `Debug` order is instance-dependent — so equal
-            // rows could survive UNION dedup. `canonical_row_key` encodes both
-            // keys and values structurally and deterministically.
             let mut seen = HashSet::new();
-            left_rows.retain(|row| seen.insert(Self::canonical_row_key(row)));
+            left_rows.retain(|row| seen.insert(Self::row_key(row)));
         }
         Ok(left_rows)
     }

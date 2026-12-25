@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
+use uni_common::semantics::equivalence_key;
 use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
@@ -305,12 +306,8 @@ async fn run_cte_loop(
     let mut working_values = batches_to_values(&anchor_batches)?;
     let mut result_values = working_values.clone();
 
-    // Track seen values for cycle detection. Key on `Value` directly rather
-    // than `format!("{val:?}")`: multi-column rows are `Value::Map(HashMap)`,
-    // whose `Debug` order is instance-dependent, so the same visited row could
-    // hash to different strings and defeat cycle detection (non-termination).
-    // `Value` has a canonical `Hash`/`Eq`, so content-equal rows dedup.
-    let mut seen: HashSet<Value> = working_values.iter().cloned().collect();
+    // Track seen values for cycle detection, by the key equivalent rows share.
+    let mut seen: HashSet<Vec<u8>> = working_values.iter().map(equivalence_key).collect();
 
     let mut converged = working_values.is_empty();
 
@@ -355,7 +352,7 @@ async fn run_cte_loop(
         let new_values: Vec<Value> = next_values
             .into_iter()
             .filter(|val| {
-                seen.insert(val.clone()) // returns false if already present
+                seen.insert(equivalence_key(val)) // returns false if already present
             })
             .collect();
 

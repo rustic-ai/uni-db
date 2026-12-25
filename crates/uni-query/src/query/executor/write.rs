@@ -20,6 +20,7 @@ use uni_common::core::schema::{
     Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, SchemaDraft,
     dry_run_draft, no_widening,
 };
+use uni_common::semantics::{equals, push_key};
 use uni_common::{Path, Value};
 use uni_cypher::ast::{
     AlterAction, AlterEdgeType, AlterLabel, BinaryOp, ConstraintType as AstConstraintType,
@@ -101,10 +102,10 @@ fn removal_effects(
         .collect()
 }
 
-/// Canonical, hashable key for a single-node MERGE: the key properties as a
-/// `(name, value)` list sorted by name. Used to group existing vertices by key
-/// for the index fast path (issue #69).
-type MergeKey = Vec<(String, Value)>;
+/// Key of a single-node MERGE: the equality keys of its property values, in the
+/// order of their sorted names. Groups existing vertices for the index fast path
+/// (issue #69).
+type MergeKey = Vec<u8>;
 
 /// Per-variable accumulator for SetItem::Property items targeting a vertex.
 ///
@@ -2157,8 +2158,8 @@ impl Executor {
         !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
 
-    /// Build ONE scan filter matching every key tuple in `keys` (all tuples
-    /// sorted by `key_names` order, values canonicalized).
+    /// Build ONE scan filter matching every key tuple in `keys` (each tuple
+    /// in `key_names` order).
     ///
     /// Single-column keys render as one `k IN (…)` list, composite keys as an
     /// OR of per-tuple conjunctions. Both are wrapped with the same
@@ -2175,60 +2176,62 @@ impl Executor {
     /// time, and splitting changes nothing: `(k IN ('a')) OR (k IN (1))` fails
     /// exactly like `k IN ('a', 1)`. Such a batch errors either way, and a
     /// write-time type guard makes it unreachable for a schema'd label.
-    fn merge_batch_filter(key_names: &[String], keys: &[&MergeKey]) -> Option<FilterExpr> {
+    fn merge_batch_filter(key_names: &[String], keys: &[&[Scalar]]) -> Option<FilterExpr> {
         if keys.is_empty() || key_names.iter().any(|k| !Self::is_safe_key_ident(k)) {
             return None;
         }
         let disjunction = if let [key] = key_names {
             let values = keys
                 .iter()
-                .map(|tuple| Scalar::from_value(&tuple.first()?.1))
+                .map(|tuple| tuple.first().cloned())
                 .collect::<Option<Vec<_>>>()?;
             FilterExpr::one_of(key.as_str(), values)
         } else {
-            FilterExpr::any_of(
-                keys.iter()
-                    .map(|tuple| {
-                        Some(FilterExpr::all(
-                            tuple
-                                .iter()
-                                .map(|(k, v)| {
-                                    Some(FilterExpr::equals(k.as_str(), Scalar::from_value(v)?))
-                                })
-                                .collect::<Option<Vec<_>>>()?,
-                        ))
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            )
+            FilterExpr::any_of(keys.iter().map(|tuple| {
+                FilterExpr::all(
+                    key_names
+                        .iter()
+                        .zip(tuple.iter())
+                        .map(|(k, v)| FilterExpr::equals(k.as_str(), v.clone())),
+                )
+            }))
         };
         Some(FilterExpr::all([disjunction, FilterExpr::not_deleted()]))
     }
 
-    /// Canonicalize a numeric MERGE-key value for *matching only*.
+    /// The key of a MERGE pattern's `values`, in the order of its sorted names:
+    /// the bytes two tuples share exactly when `=` holds for every pair, so `1`
+    /// matches a node stored with `1.0`.
     ///
-    /// A finite `Float` with an integral value (e.g. `1.0`) is mapped to the
-    /// equivalent `Int`, so an `Int(1)` key matches a node stored with
-    /// `Float(1.0)` and vice versa — the coercion the general (DataFusion) MERGE
-    /// path already applies (review #3a). Non-numeric and non-integral values are
-    /// returned unchanged. Used only to build match keys / comparisons, never the
-    /// value written to a created node.
-    fn canonical_key_value(v: &Value) -> Value {
-        canonical_numeric_key(v)
+    /// `None` when a value equals nothing (null, NaN). The key only finds a
+    /// node; a created one gets the values as they were given.
+    fn merge_key<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<MergeKey> {
+        let mut key = MergeKey::new();
+        values
+            .into_iter()
+            .all(|value| push_key(value, &mut key))
+            .then_some(key)
     }
 
-    /// Canonical sorted `(name, value)` key tuple for a MERGE row's key map.
+    /// The literals the persisted scan filters a key tuple by; `None` when one
+    /// has no literal.
     ///
-    /// Numeric values are canonicalized ([`Self::canonical_key_value`]) so the
-    /// tuple compares equal regardless of `Int`/`Float` spelling. This tuple is
-    /// used purely as a match key (intra-batch dedup, L0 overlay lookup); the
-    /// created node's properties come from the original, un-canonicalized map.
-    fn merge_key_tuple(key_props: &HashMap<String, Value>) -> MergeKey {
-        let mut tuple: MergeKey = key_props
+    /// An integral float is written as an integer, which storage compares with
+    /// a column of either type. The filter only nominates rows:
+    /// [`Self::merge_key`] of what they hold decides.
+    fn merge_key_scalars(
+        key_names: &[String],
+        key_props: &HashMap<String, Value>,
+    ) -> Option<Vec<Scalar>> {
+        key_names
             .iter()
-            .map(|(k, v)| (k.clone(), Self::canonical_key_value(v)))
-            .collect();
-        tuple.sort_by(|a, b| a.0.cmp(&b.0));
-        tuple
+            .map(|name| match key_props.get(name)? {
+                Value::Float(f) => uni_common::f64_to_exact_i64(*f)
+                    .map(Scalar::Int)
+                    .or_else(|| Scalar::from_value(&Value::Float(*f))),
+                other => Scalar::from_value(other),
+            })
+            .collect()
     }
 
     /// Snapshot all live L0 vertices of `label`, grouped by their MERGE key.
@@ -2238,8 +2241,8 @@ impl Executor {
     /// re-enumerating L0 for every row. Captures committed-not-yet-persisted
     /// rows and rows created earlier in the same transaction; rows created by
     /// later rows of this same statement are folded in incrementally by
-    /// [`Self::execute_merge_row_indexed`]. `key_names` must be sorted to match
-    /// [`Self::merge_key_tuple`].
+    /// [`Self::execute_merge_row_indexed`]. `key_names` must be sorted, as
+    /// [`Self::merge_key`] expects.
     fn merge_l0_existing(
         &self,
         label: &str,
@@ -2261,14 +2264,13 @@ impl Executor {
                 continue;
             }
             // `lookup_vertex_prop` merges across L0 layers (newest wins).
-            let tuple: MergeKey = key_names
+            let values: Vec<Value> = key_names
                 .iter()
-                .map(|k| {
-                    let v = l0_visibility::lookup_vertex_prop(vid, k, ctx).unwrap_or(Value::Null);
-                    (k.clone(), Self::canonical_key_value(&v))
-                })
+                .map(|k| l0_visibility::lookup_vertex_prop(vid, k, ctx).unwrap_or(Value::Null))
                 .collect();
-            map.entry(tuple).or_default().push(vid);
+            if let Some(key) = Self::merge_key(&values) {
+                map.entry(key).or_default().push(vid);
+            }
         }
         map
     }
@@ -2289,12 +2291,10 @@ impl Executor {
     /// picks each candidate's max-`_version` row and requires it to be live
     /// and still keyed as requested (per-label tables are MVCC-append, so a
     /// superseded version's row would otherwise stale-match a rewritten key).
-    /// Matched rows are grouped by their CANONICAL key tuple (stored values
-    /// run through [`Self::canonical_key_value`], so a stored `Float(1.0)`
-    /// lands under a requested `Int(1)` — the coercion Lance's numeric filter
-    /// equality applies). Liveness against L0 overlays (deletes, key rewrites
-    /// by earlier rows of the same statement) is NOT checked here — the
-    /// per-row consumer re-checks at row time, exactly as the old per-row
+    /// Matched rows are grouped by the [`Self::merge_key`] of what they store, so
+    /// a stored `1.0` lands under a requested `1`. Liveness against L0 overlays
+    /// (deletes, key rewrites by earlier rows of the same statement) is NOT
+    /// checked here — the per-row consumer re-checks at row time, exactly as the old per-row
     /// scan did.
     ///
     /// The second returned map carries the FULL property maps the schemaless
@@ -2310,7 +2310,7 @@ impl Executor {
         &self,
         label: &str,
         key_names: &[String],
-        keys: &HashSet<MergeKey>,
+        keys: &HashMap<MergeKey, Vec<Scalar>>,
     ) -> Result<(
         HashMap<MergeKey, Vec<Vid>>,
         HashMap<Vid, uni_common::Properties>,
@@ -2347,7 +2347,7 @@ impl Executor {
         let mut columns: Vec<&str> = vec!["_vid"];
         columns.extend(key_names.iter().map(String::as_str));
 
-        let key_list: Vec<&MergeKey> = keys.iter().collect();
+        let key_list: Vec<&[Scalar]> = keys.values().map(Vec::as_slice).collect();
         let mut candidates: Vec<Vid> = Vec::new();
         let mut seen: HashSet<Vid> = HashSet::new();
         for chunk in key_list.chunks(Self::MERGE_SCAN_CHUNK) {
@@ -2442,20 +2442,16 @@ impl Executor {
                 if del_col.value(row) {
                     continue;
                 }
-                let tuple: MergeKey = key_names
+                let values = key_cols
                     .iter()
-                    .zip(&key_cols)
-                    .map(|(k, col)| {
-                        let v = uni_store::storage::arrow_convert::arrow_to_value(
-                            col.as_ref(),
-                            row,
-                            None,
-                        )?;
-                        Ok((k.clone(), Self::canonical_key_value(&v)))
+                    .map(|col| {
+                        uni_store::storage::arrow_convert::arrow_to_value(col.as_ref(), row, None)
                     })
-                    .collect::<Result<MergeKey>>()?;
-                if keys.contains(&tuple) {
-                    out.entry(tuple).or_default().push(vid);
+                    .collect::<Result<Vec<Value>, _>>()?;
+                if let Some(key) = Self::merge_key(&values)
+                    && keys.contains_key(&key)
+                {
+                    out.entry(key).or_default().push(vid);
                 }
             }
         }
@@ -2487,7 +2483,7 @@ impl Executor {
         &self,
         label: &str,
         key_names: &[String],
-        keys: &HashSet<MergeKey>,
+        keys: &HashMap<MergeKey, Vec<Scalar>>,
     ) -> Result<(
         HashMap<MergeKey, Vec<Vid>>,
         HashMap<Vid, uni_common::Properties>,
@@ -2540,7 +2536,7 @@ impl Executor {
             if del_col.value(row) {
                 continue;
             }
-            // A row without properties matches only an all-Null key tuple.
+            // A row without properties matches no key.
             let props = match props_col {
                 Some(arr) if !arrow_array::Array::is_null(arr, row) => {
                     match uni_common::cypher_value_codec::decode(arr.value(row)).map_err(|e| {
@@ -2555,17 +2551,13 @@ impl Executor {
                 }
                 _ => HashMap::new(),
             };
-            let tuple: MergeKey = key_names
+            let values = key_names
                 .iter()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        Self::canonical_key_value(props.get(k).unwrap_or(&Value::Null)),
-                    )
-                })
-                .collect();
-            if keys.contains(&tuple) {
-                out.entry(tuple).or_default().push(vid);
+                .map(|k| props.get(k).unwrap_or(&Value::Null));
+            if let Some(key) = Self::merge_key(values)
+                && keys.contains_key(&key)
+            {
+                out.entry(key).or_default().push(vid);
                 props_by_vid.insert(vid, props);
             }
         }
@@ -2598,7 +2590,7 @@ impl Executor {
         key_props.iter().any(|(k, want)| {
             matches!(
                 l0_visibility::lookup_vertex_prop(vid, k, ctx),
-                Some(got) if Self::canonical_key_value(&got) != Self::canonical_key_value(want)
+                Some(got) if equals(&got, want) != Some(true)
             )
         })
     }
@@ -2641,18 +2633,16 @@ impl Executor {
     }
 
     /// True if an L0-only vertex has every key column set to the requested
-    /// value. A missing column matches only a requested `Null`.
+    /// value. A missing column is null, which equals nothing.
     fn l0_vid_matches_key(
         vid: Vid,
         key_props: &HashMap<String, Value>,
         ctx: Option<&QueryContext>,
     ) -> bool {
-        key_props.iter().all(
-            |(k, want)| match l0_visibility::lookup_vertex_prop(vid, k, ctx) {
-                Some(got) => Self::canonical_key_value(&got) == Self::canonical_key_value(want),
-                None => *want == Value::Null,
-            },
-        )
+        key_props.iter().all(|(k, want)| {
+            l0_visibility::lookup_vertex_prop(vid, k, ctx)
+                .is_some_and(|got| equals(&got, want) == Some(true))
+        })
     }
 
     /// Index fast-path execution for one MERGE row of the shape detected by
@@ -2941,7 +2931,7 @@ impl Executor {
         // Build the per-batch L0 snapshot once (issue #69 Phase C): the per-row
         // fast path then resolves L0/intra-batch matches with an O(1) lookup
         // instead of re-walking L0 for every row. `key_names` is the sorted
-        // static key set, matching `merge_key_tuple`.
+        // static key set, matching `merge_key`.
         let mut fast_existing: HashMap<MergeKey, Vec<Vid>> = HashMap::new();
         // Per-row pre-evaluated fast-path keys (None = that row falls back to
         // the general path), and the per-statement persisted prefetch over the
@@ -2995,6 +2985,7 @@ impl Executor {
             fast_existing = self.merge_l0_existing(label, &key_names, ctx);
 
             row_fast.reserve(rows.len());
+            let mut unique_keys: HashMap<MergeKey, Vec<Scalar>> = HashMap::new();
             for row in &rows {
                 let mut key_props: HashMap<String, Value> = HashMap::new();
                 if let Some(props_expr) = &node.properties
@@ -3005,20 +2996,23 @@ impl Executor {
                     key_props = map;
                 }
                 // Only rows whose every key value is a scalar the persisted
-                // scan can express take the fast path (same gate as before,
-                // via the filter builder).
-                if Self::merge_key_is_fast_pathable(&key_props) {
-                    let tuple = Self::merge_key_tuple(&key_props);
-                    row_fast.push(Some((key_props, tuple)));
-                } else {
-                    row_fast.push(None);
-                }
+                // scan can express take the fast path.
+                let fast = Self::merge_key_is_fast_pathable(&key_props)
+                    .then(|| {
+                        let scalars = Self::merge_key_scalars(&key_names, &key_props)?;
+                        let key = Self::merge_key(
+                            key_names
+                                .iter()
+                                .map(|k| key_props.get(k).unwrap_or(&Value::Null)),
+                        )?;
+                        Some((key, scalars))
+                    })
+                    .flatten();
+                row_fast.push(fast.map(|(key, scalars)| {
+                    unique_keys.entry(key.clone()).or_insert(scalars);
+                    (key_props, key)
+                }));
             }
-            let unique_keys: HashSet<MergeKey> = row_fast
-                .iter()
-                .flatten()
-                .map(|(_, tuple)| tuple.clone())
-                .collect();
             let (persisted, schemaless_props) = self
                 .merge_lookup_persisted_batch(label, &key_names, &unique_keys)
                 .await?;

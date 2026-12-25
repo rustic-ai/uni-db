@@ -362,8 +362,7 @@ impl PhysicalExpr for PatternExistsExecExpr {
                                 .get(target_vid)
                                 .and_then(|props| props.get(name))
                                 .is_some_and(|actual| {
-                                    crate::query::expr_eval::cypher_eq(actual, expected)
-                                        == Some(true)
+                                    uni_common::semantics::equals(actual, expected) == Some(true)
                                 })
                         });
 

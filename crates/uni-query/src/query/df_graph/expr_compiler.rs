@@ -2712,86 +2712,19 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             }
         }
 
-        // A comparison with a float operand compares numerically, not by the
-        // IEEE total order of Arrow's kernels; the same lowering as the
-        // logical path's (`df_expr::float_comparison`).
-        if let (Some(l), Some(r)) = (&left_type, &right_type)
-            && let Some(cmp) = crate::query::df_expr::float_comparison_op(df_op, l, r)
-        {
-            // An integer operand is cast to `Int64`, not widened to `Float64`:
-            // the UDF compares it with the float exactly.
-            let widen =
-                |e: Arc<dyn PhysicalExpr>, dt: &DataType| -> Result<Arc<dyn PhysicalExpr>> {
-                    let target = crate::query::df_expr::float_comparison_operand_type(dt);
-                    Ok(if *dt == target {
-                        e
-                    } else {
-                        datafusion::physical_expr::expressions::cast(e, input_schema, target)?
-                    })
-                };
-            if let Some(result) = self.plan_binary_udf(
-                cmp.udf_name(),
-                widen(left.clone(), l)?,
-                widen(right.clone(), r)?,
-                crate::query::df_expr::float_comparison_operand_type(l),
-                crate::query::df_expr::float_comparison_operand_type(r),
-            )? {
-                return Ok(result);
-            }
-        }
-
-        // The physical `binary` does not coerce its operands; the logical path
-        // does, but an operand holding a comprehension, `reduce` or other custom
-        // expression is compiled here instead, so `size([x IN xs | x]) * 1.5`
-        // failed at run time ("Invalid arithmetic operation: Int64 * Float64"),
-        // as did the comparison `> 1.5`. Cast to the types DataFusion's own
-        // coercion picks.
-        if let (Some(l), Some(r)) = (&left_type, &right_type)
-            && crate::query::df_expr::is_map_vs_other(l, r)
-            && let Some(answer) =
-                incomparable_map_comparison(df_op, left.clone(), right.clone(), input_schema)?
-        {
-            return Ok(answer);
-        }
-
-        // Arithmetic is the standard translation's: Arrow's own operators have
-        // no text to concatenate and wrap an integer that overflows.
-        if matches!(
-            op,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
-        ) {
-            return self.compile_over_compiled(
-                &Expr::BinaryOp {
-                    left: Box::new(Self::stand_in(0)),
-                    op: *op,
-                    right: Box::new(Self::stand_in(1)),
-                },
-                vec![left, right],
-                input_schema,
-            );
-        }
-
-        let (left, right) = match (&left_type, &right_type) {
-            (Some(l), Some(r)) if l != r => {
-                match datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer::new(
-                    l, &df_op, r,
-                )
-                .get_input_types()
-                {
-                    Ok((lt, rt)) => (
-                        datafusion::physical_expr::expressions::cast(left, input_schema, lt)?,
-                        datafusion::physical_expr::expressions::cast(right, input_schema, rt)?,
-                    ),
-                    Err(_) => (left, right),
-                }
-            }
-            _ => (left, right),
-        };
-
-        // Use DataFusion's binary physical expression creator
-        binary(left, df_op, right, input_schema).map_err(|e| {
-            crate::typed_error::anyhow_with(format!("Failed to create binary expression: {}", e), e)
-        })
+        // Arithmetic and comparisons are the standard translation's. Arrow's own
+        // operators have no text to concatenate, wrap an integer that overflows,
+        // order floats and lists by their cells, and read text as a date to
+        // compare it with one.
+        self.compile_over_compiled(
+            &Expr::BinaryOp {
+                left: Box::new(Self::stand_in(0)),
+                op: *op,
+                right: Box::new(Self::stand_in(1)),
+            },
+            vec![left, right],
+            input_schema,
+        )
     }
 
     /// Compile CypherValue comparison using Cypher UDFs.
@@ -4416,42 +4349,6 @@ fn fast_path_unsupported(
         }
     }
     None
-}
-
-/// A comparison of a map against another concrete type, answered without
-/// comparing (see `df_expr::is_map_vs_other`): NULL for an ordering operator,
-/// and for `=` / `<>` false / true unless a side is NULL. `None` for any other
-/// operator.
-fn incomparable_map_comparison(
-    op: datafusion::logical_expr::Operator,
-    left: Arc<dyn PhysicalExpr>,
-    right: Arc<dyn PhysicalExpr>,
-    schema: &Schema,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{CaseExpr, IsNullExpr, Literal};
-    let null: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Boolean(None)));
-    match op {
-        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => Ok(Some(null)),
-        Operator::Eq | Operator::NotEq => {
-            let either_null = binary(
-                Arc::new(IsNullExpr::new(left)),
-                Operator::Or,
-                Arc::new(IsNullExpr::new(right)),
-                schema,
-            )?;
-            let answer: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Boolean(Some(
-                op == Operator::NotEq,
-            ))));
-            Ok(Some(Arc::new(CaseExpr::try_new(
-                None,
-                vec![(either_null, null)],
-                Some(answer),
-            )?)))
-        }
-        _ => Ok(None),
-    }
 }
 
 #[cfg(test)]

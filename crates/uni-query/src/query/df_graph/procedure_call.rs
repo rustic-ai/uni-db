@@ -1539,7 +1539,7 @@ async fn execute_registered_procedure(
         .filter(|row| {
             for (param, arg_val) in proc_def.params.iter().zip(args) {
                 if let Some(row_val) = row.get(&param.name)
-                    && !proc_values_match(row_val, arg_val)
+                    && !crate::query::executor::procedure::values_match(row_val, arg_val)
                 {
                     return false;
                 }
@@ -1592,18 +1592,6 @@ fn check_proc_type_compatible(
         ProcedureValueType::Float => val.is_f64() || val.is_i64(),
         ProcedureValueType::Number => val.is_number(),
     }
-}
-
-/// Checks whether two values match for input-column filtering (DF engine version).
-fn proc_values_match(row_val: &Value, arg_val: &Value) -> bool {
-    if arg_val.is_null() || row_val.is_null() {
-        return arg_val.is_null() && row_val.is_null();
-    }
-    // Compare numbers by f64 to handle int/float cross-comparison
-    if let (Some(a), Some(b)) = (row_val.as_f64(), arg_val.as_f64()) {
-        return (a - b).abs() < f64::EPSILON;
-    }
-    row_val == arg_val
 }
 
 // ---------------------------------------------------------------------------

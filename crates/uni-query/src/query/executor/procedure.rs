@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::semantics::equivalence_key;
 use uni_cypher::ast::Expr;
 use uni_plugin::traits::procedure::{ArgNames, ProcedureMode};
 
@@ -1436,16 +1437,10 @@ fn check_type_compatible(val: &Value, expected: &ProcedureValueType) -> bool {
     }
 }
 
-/// Checks whether two values match for input-column filtering.
-fn values_match(row_val: &Value, arg_val: &Value) -> bool {
-    if arg_val.is_null() || row_val.is_null() {
-        return arg_val.is_null() && row_val.is_null();
-    }
-    // Compare numbers by f64 to handle int/float cross-comparison
-    if let (Some(a), Some(b)) = (row_val.as_f64(), arg_val.as_f64()) {
-        return (a - b).abs() < f64::EPSILON;
-    }
-    row_val == arg_val
+/// Whether a table row's input column holds the argument given for it: the two
+/// are equivalent, so a null argument selects the rows without a value.
+pub(crate) fn values_match(row_val: &Value, arg_val: &Value) -> bool {
+    equivalence_key(row_val) == equivalence_key(arg_val)
 }
 
 #[cfg(test)]
