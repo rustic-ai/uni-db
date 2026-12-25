@@ -3,7 +3,7 @@
 
 //! Runs a statement with the stack its plan needs and the limits it is held to.
 //!
-//! Every entry point that plans or runs a statement goes through
+//! The statement runner plans and runs every statement in
 //! [`run_statement`] (a Locy program through [`run_program`]). It
 //!
 //! - refuses a parameter nested past [`uni_common::MAX_VALUE_DEPTH`], before
@@ -11,8 +11,8 @@
 //! - gives a deep statement the stack it needs: see [`uni_query::deep_stack`];
 //! - installs the statement's timeout, cancellation and memory limit for
 //!   planning and the expression evaluators: see
-//!   [`uni_common::statement_limits`]. Execution has a deadline of its own,
-//!   which starts when planning is done.
+//!   [`uni_common::statement_limits`]. The runner
+//!   ([`crate::api::statement`]) races the execution against the same deadline.
 
 // Rust guideline compliant
 
