@@ -23,3 +23,4 @@ crates/uni-query/src/authz.rs visit_clause -- the authorization verbs and operat
 crates/uni-query/src/authz.rs visit_schema_command -- names the label or edge type every command touches, for label-keyed policies
 crates/uni-common/src/arrow_value.rs cell_to_value -- reads every Arrow type or refuses it; an unlisted type would come out as a null or a text
 crates/uni-common/src/arrow_value.rs encode_column -- writes every Arrow type or refuses it; an unlisted type would lose the value
+crates/uni-query-functions/src/row_eval.rs walk -- evaluates every expression a row can answer or refuses it; an unlisted one would be null

@@ -45,6 +45,18 @@ allowlist entry carrying its reason. The rules:
                       decode sites, 6 of which bypassed the documented entry
                       point, accepted a CRDT a client could craft to defeat
                       later removes).
+  function-dispatch   what a function is called, takes and returns is in one
+                      table (`FUNCTIONS` in uni-query-functions/src/
+                      functions.rs). Outside of it, no `match` of the query
+                      crates or of the declared plugins has arms for
+                      DISPATCH_NAMES or more of the table's names, except
+                      those of DISPATCH_ALLOWLIST. Five evaluators had such a
+                      match, with other names, other aliases and other
+                      answers in each. Not seen: a chain of `if name == ..`.
+  silent-truth        in the same crates, no `.as_bool().unwrap_or(..)`,
+                      `.unwrap_or_default()` or `== Some(true)`: a condition
+                      that is no boolean is an error, never false. Read one
+                      with `uni_common::semantics::truth`.
   constraint-key      which key a row has under a UNIQUE or NODE KEY
                       constraint is decided only in
                       crates/uni-store/src/runtime/constraints.rs:
@@ -807,6 +819,110 @@ def check_constraint_keys(root: Path) -> list[str]:
             problems.append(
                 f"constraint-key: `{name}(` at {where} builds a constraint key outside "
                 f"runtime/constraints.rs ({allowed} allowed)"
+            )
+    return problems
+
+
+FUNCTION_TABLE = "crates/uni-query-functions/src/functions.rs"
+QUERY_CRATES = (
+    "crates/uni-query/",
+    "crates/uni-query-functions/",
+    "crates/uni-plugin-custom/",
+)
+DISPATCH_NAMES = 4
+# The names of an entry: `row!("abs", &["abs"], ..)`, `interval!("a", "b", ..)`.
+FUNCTION_NAMES = re.compile(
+    r"\w+!\(\s*(\"[^\"]+\",\s*(?:&\[[^\]]*\]|\"[^\"]+\"))"
+)
+MATCH = re.compile(r"\bmatch\b[^{};]*\{")
+ARM_NAMES = re.compile(r"((?:\"[^\"\n]*\"\s*\|\s*)*\"[^\"\n]*\")\s*(?:if\b[^=]*)?=>")
+FN_NAME = re.compile(r"\bfn\s+(\w+)")
+
+# (path, function) -> why its `match` over function names is not a second table.
+DISPATCH_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("crates/uni-query-functions/src/datetime.rs", "eval_datetime_function"): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/datetime.rs", "eval_datetime_function_with_clock"): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/datetime.rs", "eval_temporal_accessor"): "the components of a time, which some functions share a name with",
+    ("crates/uni-query-functions/src/datetime.rs", "eval_truncate"): "units of time",
+    ("crates/uni-query-functions/src/datetime.rs", "truncate_adjustment"): "units of time",
+    ("crates/uni-query-functions/src/datetime.rs", "truncate_datetime_to_unit"): "units of time",
+    ("crates/uni-query-functions/src/datetime.rs", "truncate_time_to_unit"): "units of time",
+    ("crates/uni-query-functions/src/df_expr.rs", "translate_planned_function"): "the batch forms the table marks `Batch::Planner`",
+    ("crates/uni-query-functions/src/expr_eval.rs", "eval_bitwise_function"): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/expr_eval.rs", "eval_entity_function"): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/expr_eval.rs", "eval_btic_function"): "a kernel of the table, by the function's name in it",
+    (
+        "crates/uni-query-functions/src/expr_eval.rs",
+        "eval_btic_binary_predicate",
+    ): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/key_bounds.rs", "from_name"): "the relations of intervals an index key bounds",
+    ("crates/uni-query/src/query/executor/write.rs", "parse_data_type"): "type names",
+}
+
+SILENT_TRUTH = re.compile(
+    r"(\.as_bool\(\)\s*(?:\.unwrap_or(?:_default|_else)?\b|==\s*Some\())"
+)
+
+
+def check_function_dispatch(root: Path) -> list[str]:
+    table = root / FUNCTION_TABLE
+    if not table.is_file():
+        return [f"function-dispatch: {FUNCTION_TABLE} does not exist"]
+    names = {
+        name.lower()
+        for entry in FUNCTION_NAMES.findall(table.read_text(encoding="utf-8"))
+        for name in re.findall(r'"([^"]+)"', entry)
+    }
+    if len(names) < DISPATCH_NAMES:
+        return [f"function-dispatch: no function names were found in {FUNCTION_TABLE}"]
+    found: dict[tuple[str, str], tuple[int, int]] = {}
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(QUERY_CRATES) or rel == FUNCTION_TABLE:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = blank_literals(text)
+        cut = TEST_MOD.search(text)
+        end = cut.start() if cut else len(text)
+        for m in MATCH.finditer(code, 0, end):
+            body = text[m.end() : block_end(code, m.end() - 1)]
+            arms = {
+                name.lower()
+                for arm in ARM_NAMES.findall(body)
+                for name in re.findall(r'"([^"]+)"', arm)
+            }
+            if len(arms & names) >= DISPATCH_NAMES:
+                owner = [f.group(1) for f in FN_NAME.finditer(code, 0, m.start())]
+                key = (rel, owner[-1] if owner else "")
+                line = text.count("\n", 0, m.start()) + 1
+                # An outer `match` holds the arms of those in it; name the innermost.
+                found[key] = (len(arms & names), line)
+    problems = []
+    for (rel, owner), (count, line) in sorted(found.items()):
+        if (rel, owner) not in DISPATCH_ALLOWLIST:
+            problems.append(
+                f"function-dispatch: `{owner}` at {rel}:{line} has arms for {count} "
+                f"functions of {FUNCTION_TABLE}"
+            )
+    for rel, owner in sorted(set(DISPATCH_ALLOWLIST) - set(found)):
+        if (root / rel).is_file():
+            problems.append(
+                f"function-dispatch: the allowlist entry for `{owner}` in {rel} matches "
+                "nothing; remove it"
+            )
+    return problems
+
+
+def check_silent_truth(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(QUERY_CRATES):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for _spelling, line in production_matches(text, SILENT_TRUTH):
+            problems.append(
+                f"silent-truth: {rel}:{line} takes a value that is no boolean for a truth value"
             )
     return problems
 
@@ -2267,6 +2383,8 @@ def main() -> int:
     discard_problems = check_discarded_fields(root)
     name_lookup_problems = check_name_lookups(root)
     constraint_problems = check_constraint_keys(root)
+    dispatch_problems = check_function_dispatch(root)
+    truth_problems = check_silent_truth(root)
     value_key_problems = check_value_keys(root, value_keys)
     value_decode_problems = check_value_decode(root, value_decode)
     binding_lock_problems = check_binding_locks(root)
@@ -2293,6 +2411,8 @@ def main() -> int:
         + discard_problems
         + name_lookup_problems
         + constraint_problems
+        + dispatch_problems
+        + truth_problems
         + value_key_problems
         + value_decode_problems
         + binding_lock_problems
@@ -2366,6 +2486,17 @@ def main() -> int:
                 "\nfix: keep the typed error as the source of the error that wraps it "
                 "(`uni_common::carry`, `uni_query::typed_error`, `FnError::with_cause`) and "
                 "read it with `UniError::recover` instead of parsing the message"
+            )
+        if dispatch_problems:
+            print(
+                "\nfix: put the function in the table of uni-query-functions/src/functions.rs "
+                "and ask `functions::find`, `result_type`, `compile` or `check_arity`; a match "
+                "that decides something else about a call goes in DISPATCH_ALLOWLIST with its "
+                "reason"
+            )
+        if truth_problems:
+            print(
+                "\nfix: read a condition with `uni_common::semantics::truth` and return its error"
             )
         if constraint_problems:
             print(

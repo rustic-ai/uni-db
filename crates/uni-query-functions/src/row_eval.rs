@@ -514,10 +514,14 @@ pub mod node {
             Value::Map(_) | Value::Node(_) | Value::Edge(_) => match index {
                 Value::Null => null,
                 Value::String(name) => property(container, name),
-                other => Err(anyhow!(
-                    "TypeError: InvalidArgumentValue - a key of a {} must be a string, got: {other:?}",
-                    container.type_name()
-                )),
+                other => {
+                    let kind = match &**container {
+                        Value::Node(_) => "Node",
+                        Value::Edge(_) => "Relationship",
+                        _ => "Map",
+                    };
+                    bail!("TypeError: {kind} index must be a string, got: {other:?}")
+                }
             },
             other => Err(anyhow!(
                 "TypeError: InvalidArgumentType - cannot index into {other:?}"

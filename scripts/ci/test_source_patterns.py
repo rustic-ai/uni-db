@@ -37,6 +37,9 @@ MUST_REPORT = [
     "crdt-decode: `rmp_serde::from_slice::<Crdt>` at crates/demo/src/crdt.rs:14",
     "crdt-decode: `Crdt::from_msgpack(` at crates/demo/src/crdt.rs:18",
     "crdt-decode: `: Crdt = serde_json::from_` at crates/demo/src/crdt.rs:22",
+    "function-dispatch: `second_table` at crates/uni-query-functions/src/dispatch.rs:2 has arms for 4",
+    "silent-truth: crates/uni-query-functions/src/dispatch.rs:22",
+    "silent-truth: crates/uni-query-functions/src/dispatch.rs:26",
     "constraint-key: `serialize_constraint_key(` at crates/uni-bulk/src/keys.rs:5",
     "constraint-key: `.unique_properties(` at crates/uni-bulk/src/keys.rs:9",
     # value-key.
@@ -252,6 +255,13 @@ MUST_NOT_REPORT = [
     "crates/demo/src/temporal.rs:20",
     "crates/demo/src/temporal.rs:23",
     "crates/demo/src/temporal.rs:28",
+    # function-dispatch: the table itself, and a match with few of its names.
+    # silent-truth: a value that is only read, prose and a unit test pass.
+    "function-dispatch: `find`",
+    "function-dispatch: `a_few`",
+    "crates/uni-query-functions/src/dispatch.rs:29",
+    "crates/uni-query-functions/src/dispatch.rs:31",
+    "crates/uni-query-functions/src/dispatch.rs:37",
     # raw-seconds: the validated conversion, prose and a unit test pass.
     "bindings/uni-db/src/convert.rs:4",
     "bindings/uni-db/src/builders.rs:12",

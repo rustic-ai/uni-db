@@ -36,6 +36,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
@@ -975,134 +976,17 @@ impl ScalarUDFImpl for IndexUdf {
 
             let container = &val_args[0];
             let index = &val_args[1];
-
-            // Strict integer-only index extraction — no coercion from string/float.
-            // Integers from UNWIND now arrive as Value::Int via native Int64 columns
-            // or CypherValue LargeBinary encoding.
-            let index_as_int = index.as_i64();
-
-            let result = match container {
-                Value::List(arr) => {
-                    if let Some(i) = index_as_int {
-                        let idx = if i < 0 {
-                            let pos = arr.len() as i64 + i;
-                            if pos < 0 { -1 } else { pos }
-                        } else {
-                            i
-                        };
-                        if idx >= 0 && (idx as usize) < arr.len() {
-                            arr[idx as usize].clone()
-                        } else {
-                            Value::Null
-                        }
-                    } else if index.is_null() {
-                        Value::Null
-                    } else {
-                        return Err(datafusion::error::DataFusionError::Execution(format!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            index
-                        )));
-                    }
-                }
-                // A declared `VECTOR` column reads back as `Value::Vector`;
-                // it indexes like the list it was written as.
-                Value::Vector(vec) => {
-                    if let Some(i) = index_as_int {
-                        let idx = if i < 0 { vec.len() as i64 + i } else { i };
-                        if idx >= 0 && (idx as usize) < vec.len() {
-                            Value::Float(f64::from(vec[idx as usize]))
-                        } else {
-                            Value::Null
-                        }
-                    } else if index.is_null() {
-                        Value::Null
-                    } else {
-                        return Err(datafusion::error::DataFusionError::Execution(format!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            index
-                        )));
-                    }
-                }
-                Value::Map(map) => {
-                    if let Some(key) = index.as_str() {
-                        // Check top-level first
-                        if let Some(val) = map.get(key) {
-                            val.clone()
-                        } else if let Some(props) =
-                            uni_common::value::entity_property_container(map)
-                        {
-                            // A schemaless entity's `_all_props`, or a
-                            // serialised one's `properties`.
-                            props.get(key).cloned().unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): map index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Node(node) => {
-                    if let Some(key) = index.as_str() {
-                        // System fields come from the entity, not from its user
-                        // properties. The `Value::Map` arm above answers `_vid`
-                        // because the map literally carries that key; a native
-                        // `Value::Node` carries it in `node.vid`, so looking it
-                        // up as a property found nothing and returned NULL.
-                        //
-                        // The two encodings are produced by different operators
-                        // for the same vertex — a scan projection makes the map,
-                        // a pattern comprehension makes the `Node` — so the same
-                        // vertex answered `n._vid` differently depending on which
-                        // one produced it. A DISTINCT downstream then separated
-                        // two rows holding that one vertex, because one of them
-                        // had the NULL (#234, #235).
-                        match key {
-                            "_vid" | "_id" => Value::Int(node.vid.as_u64() as i64),
-                            "_labels" => Value::List(
-                                node.labels.iter().cloned().map(Value::String).collect(),
-                            ),
-                            _ => node.properties.get(key).cloned().unwrap_or(Value::Null),
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): node index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Edge(edge) => {
-                    if let Some(key) = index.as_str() {
-                        // Twin of the node arm above.
-                        match key {
-                            "_eid" | "_id" => Value::Int(edge.eid.as_u64() as i64),
-                            "_type" | "_type_name" => Value::String(edge.edge_type.clone()),
-                            "_src" | "_src_vid" => Value::Int(edge.src.as_u64() as i64),
-                            "_dst" | "_dst_vid" => Value::Int(edge.dst.as_u64() as i64),
-                            _ => edge.properties.get(key).cloned().unwrap_or(Value::Null),
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): edge index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Null => Value::Null,
-                _ => {
-                    return Err(datafusion::error::DataFusionError::Execution(format!(
-                        "TypeError: InvalidArgumentType - cannot index into {:?}",
-                        container
-                    )));
-                }
-            };
-
-            Ok(result)
+            // A key a schemaless entity's row does not name is one of its
+            // `_all_props`, or of a serialised one's `properties`.
+            if let (Value::Map(map), Some(key)) = (container, index.as_str())
+                && !map.contains_key(key)
+                && let Some(props) = uni_common::value::entity_property_container(map)
+            {
+                return Ok(props.get(key).cloned().unwrap_or(Value::Null));
+            }
+            let part = crate::row_eval::node::index(&Cow::Borrowed(container), index)
+                .map_err(to_datafusion_err)?;
+            Ok(part.map_or(Value::Null, Cow::into_owned))
         })
     }
 }
@@ -5071,62 +4955,8 @@ cypher_scalar_udf! {
                 "_cypher_list_slice(): requires 3 arguments (list, start, end)".to_string(),
             ));
         }
-        // Null list → null
-        if vals[0].is_null() {
-            return Ok(Value::Null);
-        }
-        // A declared `VECTOR` reads back as `Value::Vector`; it slices like the
-        // list of floats it was written as, into a list.
-        let as_list;
-        let list = match &vals[0] {
-            Value::List(l) => l,
-            Value::Vector(v) => {
-                as_list = v.iter().map(|f| Value::Float(f64::from(*f))).collect::<Vec<_>>();
-                &as_list
-            }
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_list_slice(): first argument must be a list, got {:?}",
-                    vals[0]
-                )));
-            }
-        };
-        // Null bounds → null result
-        if vals[1].is_null() || vals[2].is_null() {
-            return Ok(Value::Null);
-        }
-
-        let len = list.len() as i64;
-        // A bound that is not an integer is a type error, as in Cypher. It
-        // used to read as 0 (start) or the length (end), returning a slice the
-        // query never asked for.
-        let bound = |v: &Value| match v {
-            Value::Int(i) => Ok(*i),
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "TypeError: a list slice bound must be an integer, got {other:?}"
-            ))),
-        };
-        let raw_start = bound(&vals[1])?;
-        let raw_end = bound(&vals[2])?;
-
-        // Resolve negative indices: if idx < 0 → len + idx (clamp to 0)
-        let start = if raw_start < 0 {
-            (len + raw_start).max(0) as usize
-        } else {
-            (raw_start).min(len) as usize
-        };
-        let end = if raw_end == i64::MAX {
-            len as usize
-        } else if raw_end < 0 {
-            (len + raw_end).max(0) as usize
-        } else {
-            (raw_end).min(len) as usize
-        };
-
-        if start >= end {
-            return Ok(Value::List(vec![]));
-        }
-        Ok(Value::List(list[start..end.min(list.len())].to_vec()))
+        crate::row_eval::node::slice(&vals[0], Some(&vals[1]), Some(&vals[2]))
+            .map_err(to_datafusion_err)
     })
     }
 }
