@@ -158,34 +158,52 @@ fn canonical(value: &uni_db::Value) -> serde_json::Value {
     serde_json::Value::from(value.clone())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dotted_name_is_one_name() -> anyhow::Result<()> {
+/// Runs every statement under a plain name and under dotted ones.
+///
+/// Each run has a graph of its own, hence one test for each kind of store.
+async fn check_statements(declared: bool, flushed: bool) -> anyhow::Result<()> {
     let mut wrong = Vec::new();
     for statement in STATEMENTS {
-        for (declared, flushed) in [(true, true), (true, false), (false, true), (false, false)] {
-            let plain = outcome(statement, declared, flushed).await?;
-            if plain.starts_with("failed") {
-                wrong.push(format!("{statement} is refused: {plain}"));
-                continue;
-            }
-            for name in ["`d.e`", "`d.e.n`"] {
-                let dotted = renamed(statement, name);
-                let got = outcome(&dotted, declared, flushed).await?;
-                if got != plain {
-                    wrong.push(format!(
-                        "{dotted} (declared: {declared}, flushed: {flushed})\n  {got}\n  instead of\n  {plain}"
-                    ));
-                }
+        let plain = outcome(statement, declared, flushed).await?;
+        if plain.starts_with("failed") {
+            wrong.push(format!("{statement} is refused: {plain}"));
+            continue;
+        }
+        for name in ["`d.e`", "`d.e.n`"] {
+            let dotted = renamed(statement, name);
+            let got = outcome(&dotted, declared, flushed).await?;
+            if got != plain {
+                wrong.push(format!("{dotted}\n  {got}\n  instead of\n  {plain}"));
             }
         }
     }
     assert!(
         wrong.is_empty(),
-        "{} statements depend on a dot in a name:\n{}",
+        "{} statements depend on a dot in a name (declared: {declared}, flushed: {flushed}):\n{}",
         wrong.len(),
         wrong.join("\n")
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dotted_name_is_one_name_declared_flushed() -> anyhow::Result<()> {
+    check_statements(true, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dotted_name_is_one_name_declared_unflushed() -> anyhow::Result<()> {
+    check_statements(true, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dotted_name_is_one_name_undeclared_flushed() -> anyhow::Result<()> {
+    check_statements(false, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dotted_name_is_one_name_undeclared_unflushed() -> anyhow::Result<()> {
+    check_statements(false, false).await
 }
 
 /// Programs over the variable `x`.

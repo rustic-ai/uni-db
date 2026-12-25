@@ -1,7 +1,7 @@
 diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/storage/compaction.rs
 --- a/crates/uni-store/src/storage/compaction.rs
 +++ b/crates/uni-store/src/storage/compaction.rs
-@@ -6,9 +6,7 @@
+@@ -7,9 +7,7 @@ use crate::storage::{RankedRows, RowRank};
  use anyhow::{Result, anyhow};
  use arrow_array::Array;
  use arrow_array::builder::{ListBuilder, UInt64Builder};
@@ -10,18 +10,18 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
 -};
 +use arrow_array::{ListArray, RecordBatch, UInt64Array};
  use metrics;
+ use std::collections::hash_map::Entry;
  use std::collections::{HashMap, HashSet};
- use std::sync::Arc;
-@@ -235,8 +233,6 @@
-         let mut vertex_state: HashMap<Vid, (Properties, bool)> = HashMap::new();
-         let mut vertex_versions: HashMap<Vid, u64> = HashMap::new();
-         let mut vertex_labels: HashMap<Vid, Vec<String>> = HashMap::new();
+@@ -239,8 +237,6 @@ impl Compactor {
+         let mut newest: HashMap<Vid, (RowRank, Properties)> = HashMap::new();
+         // The labels of the newest row that names any.
+         let mut vertex_labels: HashMap<Vid, (RowRank, Vec<String>)> = HashMap::new();
 -        let mut created_at: HashMap<Vid, i64> = HashMap::new();
 -        let mut updated_at: HashMap<Vid, i64> = HashMap::new();
          // A CRDT's value in each row, null where the row has none, and the
          // latest deletion.
          let mut crdt_rows: HashMap<(Vid, String), Vec<(u64, Value)>> = HashMap::new();
-@@ -270,23 +266,6 @@
+@@ -257,23 +253,6 @@ impl Compactor {
                  .column_by_name("_labels")
                  .and_then(|c| c.as_any().downcast_ref::<arrow_array::ListArray>());
  
@@ -44,8 +44,8 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
 -                .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>());
  
              for i in 0..batch.num_rows() {
-                 let vid = Vid::from(vid_col.value(i));
-@@ -352,38 +331,6 @@
+                 let vid = ranked.vid(i);
+@@ -327,38 +306,6 @@ impl Compactor {
                      }
                  }
  
@@ -84,7 +84,7 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
                  // Set aside: they merge in version order, below.
                  for name in &crdt_props {
                      crdt_rows
-@@ -433,13 +380,11 @@
+@@ -411,13 +358,11 @@ impl Compactor {
  
          let kept_rows: usize = kept.iter().map(RecordBatch::num_rows).sum();
          if !valid_vertices.is_empty() || kept_rows > 0 {
@@ -98,4 +98,4 @@ diff --git a/crates/uni-store/src/storage/compaction.rs b/crates/uni-store/src/s
 -                Some(&updated_at),
              )?;
              let batch = append_kept_rows(merged, &kept)?;
-             let merged_through = merged_rows
+             merge
