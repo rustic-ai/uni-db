@@ -17,6 +17,7 @@
 //! used by the SLG / EXPLAIN dispatch path.
 
 use crate::query::df_graph::common::arrow_err;
+use crate::query::df_graph::locy_keys::KeyColumns;
 use crate::query::planner_locy_types::NegationKey;
 use arrow_array::RecordBatch;
 use std::collections::{HashMap, HashSet};
@@ -120,66 +121,38 @@ fn verify_key_columns_are_vids(
     Ok(())
 }
 
-/// The composite negation key of every row of `batch`, encoded as bytes that
-/// compare equal exactly when every component is equal by value.
+/// The composite negation key of every row of `batch`: bytes that are the same
+/// exactly when every component of two rows is equal by `=`.
 ///
-/// Each key column is cast to `types` — the negated facts' column types — so
-/// a body column and the fact column it is compared with share one encoding;
-/// a column that cannot be cast is an error, never a silently empty key. A
-/// row with a NULL component has no key (`None`): it is never banned, and a
-/// negated fact with one bans nothing.
+/// A row with a component that equals nothing, itself included (a null, a NaN,
+/// a list holding one), has no key: a positive reference to its value would
+/// match no fact, so a negated one excludes nothing, and a negated fact with
+/// one bans nothing.
+///
+/// The body column and the fact column can have different types: the key of a
+/// value does not depend on its column's.
+///
+/// # Errors
+///
+/// When a key column is missing or a node component is no id column, or a cell
+/// cannot be read.
 fn negation_key_rows(
     batch: &RecordBatch,
     join_cols: &[NegationKey],
     side: KeySide,
-    types: &[arrow_schema::DataType],
 ) -> datafusion::error::Result<Vec<Option<Box<[u8]>>>> {
-    use arrow_array::Array as _;
-    use arrow_row::{RowConverter, SortField};
-
     let indices = resolve_key_indices(batch, join_cols, side)?;
     verify_key_columns_are_vids(batch, join_cols, &indices)?;
-    let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(indices.len());
-    for ((key, &ci), ty) in join_cols.iter().zip(&indices).zip(types) {
-        let col = batch.column(ci);
-        let col = if col.data_type() == ty {
-            Arc::clone(col)
-        } else {
-            arrow::compute::cast(col, ty).map_err(|e| {
-                datafusion::error::DataFusionError::Plan(format!(
-                    "Locy `IS NOT` cannot compare `{}` ({:?}) with the negated rule's KEY \
-                     column `{}` ({ty:?}): {e}",
-                    key.body_column,
-                    col.data_type(),
-                    key.fact_column,
-                ))
-            })?
-        };
-        columns.push(col);
-    }
-    let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())
-        .map_err(arrow_err)?;
-    let rows = converter.convert_columns(&columns).map_err(arrow_err)?;
-    Ok((0..batch.num_rows())
+    let keys = KeyColumns::new(batch, &indices);
+    let mut key = Vec::new();
+    (0..batch.num_rows())
         .map(|row| {
-            columns
-                .iter()
-                .all(|c| !c.is_null(row))
-                .then(|| Box::<[u8]>::from(rows.row(row).as_ref()))
+            key.clear();
+            Ok(keys
+                .push(row, &mut key)?
+                .then(|| Box::<[u8]>::from(key.as_slice())))
         })
-        .collect())
-}
-
-/// The key column types of the negated facts, from their first batch.
-fn negation_key_types(
-    neg: &RecordBatch,
-    join_cols: &[NegationKey],
-) -> datafusion::error::Result<Vec<arrow_schema::DataType>> {
-    let indices = resolve_key_indices(neg, join_cols, KeySide::NegatedFacts)?;
-    Ok(indices
-        .iter()
-        .map(|&ci| neg.column(ci).data_type().clone())
-        .collect())
+        .collect()
 }
 
 /// Drops the hidden `IS NOT` subject-`_vid` columns after the anti-join has run.
@@ -282,8 +255,6 @@ pub fn strip_derivation_discriminator_columns(
 /// `probe_prob_complement`.
 #[derive(Debug)]
 pub(crate) struct ProbIndex {
-    /// The negated facts' key column types; `None` when there are no facts.
-    types: Option<Vec<arrow_schema::DataType>>,
     /// Composite key to combined probability.
     probs: HashMap<Box<[u8]>, f64>,
     /// Composite key to each fact carrying it: its KEY hash and probability.
@@ -308,60 +279,48 @@ pub(crate) fn build_prob_index(
     prob_col: &str,
     lineage_keys: Option<&[String]>,
 ) -> datafusion::error::Result<ProbIndex> {
-    let types = match neg_facts.first() {
-        Some(neg) => Some(negation_key_types(neg, join_cols)?),
-        None => None,
-    };
-
     // Build composite-key → probability lookup from negative facts.
     let mut probs: HashMap<Box<[u8]>, f64> = HashMap::new();
     let mut facts: Option<HashMap<Box<[u8]>, Vec<super::locy_lineage::NegatedFact>>> =
         lineage_keys.map(|_| HashMap::new());
-    if let Some(types) = &types {
-        for batch in neg_facts {
-            let keys = negation_key_rows(batch, join_cols, KeySide::NegatedFacts, types)?;
-            let prob_idx = batch.schema().index_of(prob_col).map_err(|_| {
-                datafusion::error::DataFusionError::Plan(format!(
-                    "Locy `IS NOT` probabilistic complement cannot resolve PROB column \
-                     `{prob_col}` in the negated rule's derived facts. Dropping the batch \
-                     would silently yield a complement factor of 1.0, i.e. no negation."
-                ))
-            })?;
-            let prob_arr = batch.column(prob_idx);
-            let fact_keys = lineage_keys
-                .map(|names| super::locy_lineage::fact_key_columns(batch, names))
-                .transpose()?;
-            for (row, key) in keys.into_iter().enumerate() {
-                let Some(key) = key else {
-                    continue;
-                };
-                // A NULL probability is no evidence for the negated fact.
-                let p =
-                    super::locy_lineage::f64_at(prob_arr.as_ref(), row, prob_col)?.unwrap_or(0.0);
-                if let (Some(facts), Some(columns)) = (facts.as_mut(), fact_keys.as_deref()) {
-                    facts
-                        .entry(key.clone())
-                        .or_default()
-                        .push(super::locy_lineage::NegatedFact {
-                            key: super::locy_row_hash::row_hash(columns, row)?,
-                            prob: p.clamp(0.0, 1.0),
-                        });
-                }
-                // Noisy-OR combination for duplicate composite keys.
-                probs
-                    .entry(key)
-                    .and_modify(|existing| {
-                        *existing = 1.0 - (1.0 - *existing) * (1.0 - p);
-                    })
-                    .or_insert(p);
+    for batch in neg_facts {
+        let keys = negation_key_rows(batch, join_cols, KeySide::NegatedFacts)?;
+        let prob_idx = batch.schema().index_of(prob_col).map_err(|_| {
+            datafusion::error::DataFusionError::Plan(format!(
+                "Locy `IS NOT` probabilistic complement cannot resolve PROB column \
+                 `{prob_col}` in the negated rule's derived facts. Dropping the batch \
+                 would silently yield a complement factor of 1.0, i.e. no negation."
+            ))
+        })?;
+        let prob_arr = batch.column(prob_idx);
+        let fact_keys = lineage_keys
+            .map(|names| super::locy_lineage::fact_key_columns(batch, names))
+            .transpose()?;
+        for (row, key) in keys.into_iter().enumerate() {
+            let Some(key) = key else {
+                continue;
+            };
+            // A NULL probability is no evidence for the negated fact.
+            let p = super::locy_lineage::f64_at(prob_arr.as_ref(), row, prob_col)?.unwrap_or(0.0);
+            if let (Some(facts), Some(columns)) = (facts.as_mut(), fact_keys.as_ref()) {
+                facts
+                    .entry(key.clone())
+                    .or_default()
+                    .push(super::locy_lineage::NegatedFact {
+                        key: super::locy_row_hash::row_hash(columns, row)?,
+                        prob: p.clamp(0.0, 1.0),
+                    });
             }
+            // Noisy-OR combination for duplicate composite keys.
+            probs
+                .entry(key)
+                .and_modify(|existing| {
+                    *existing = 1.0 - (1.0 - *existing) * (1.0 - p);
+                })
+                .or_insert(p);
         }
     }
-    Ok(ProbIndex {
-        types,
-        probs,
-        facts,
-    })
+    Ok(ProbIndex { probs, facts })
 }
 
 /// Adds `complement_col_name` to each batch: `1 - p` for a body key the
@@ -369,7 +328,7 @@ pub(crate) fn build_prob_index(
 ///
 /// # Errors
 ///
-/// An unresolvable or uncastable body key column.
+/// An unresolvable or unreadable body key column.
 pub(crate) fn probe_prob_complement(
     batches: Vec<RecordBatch>,
     index: &ProbIndex,
@@ -381,27 +340,17 @@ pub(crate) fn probe_prob_complement(
 
     let mut result = Vec::new();
     for batch in batches {
-        let body_keys = match &index.types {
-            Some(types) => Some(negation_key_rows(&batch, join_cols, KeySide::Body, types)?),
-            None => {
-                let indices = resolve_key_indices(&batch, join_cols, KeySide::Body)?;
-                verify_key_columns_are_vids(&batch, join_cols, &indices)?;
-                None
-            }
-        };
-        let complements: Vec<f64> = match &body_keys {
-            Some(keys) => keys
-                .iter()
-                .map(|key| {
-                    let p = key
-                        .as_ref()
-                        .and_then(|key| index.probs.get(key).copied())
-                        .unwrap_or(0.0);
-                    1.0 - p
-                })
-                .collect(),
-            None => vec![1.0; batch.num_rows()],
-        };
+        let body_keys = negation_key_rows(&batch, join_cols, KeySide::Body)?;
+        let complements: Vec<f64> = body_keys
+            .iter()
+            .map(|key| {
+                let p = key
+                    .as_ref()
+                    .and_then(|key| index.probs.get(key).copied())
+                    .unwrap_or(0.0);
+                1.0 - p
+            })
+            .collect();
 
         let complement_arr = Float64Array::from(complements);
         let mut columns: Vec<arrow_array::ArrayRef> = batch.columns().to_vec();
@@ -412,11 +361,10 @@ pub(crate) fn probe_prob_complement(
                      exact inference would read the negation as independent"
                 ))
             })?;
-            let matched: Vec<&[super::locy_lineage::NegatedFact]> = (0..batch.num_rows())
-                .map(|row| {
-                    body_keys
-                        .as_ref()
-                        .and_then(|keys| keys[row].as_ref())
+            let matched: Vec<&[super::locy_lineage::NegatedFact]> = body_keys
+                .iter()
+                .map(|key| {
+                    key.as_ref()
                         .and_then(|key| index.facts.as_ref()?.get(key))
                         .map_or(&[][..], Vec::as_slice)
                 })
@@ -466,8 +414,6 @@ pub fn apply_prob_complement_composite(
 /// Built by `build_banned_index`, probed by `probe_anti_join`.
 #[derive(Debug)]
 pub(crate) struct BannedIndex {
-    /// The negated facts' key column types; `None` when there are no facts.
-    types: Option<Vec<arrow_schema::DataType>>,
     /// Every composite key some negated fact carries.
     banned: HashSet<Box<[u8]>>,
 }
@@ -482,34 +428,23 @@ pub(crate) fn build_banned_index(
     neg_facts: &[RecordBatch],
     join_cols: &[NegationKey],
 ) -> datafusion::error::Result<BannedIndex> {
-    let Some(first) = neg_facts.first() else {
-        return Ok(BannedIndex {
-            types: None,
-            banned: HashSet::new(),
-        });
-    };
-    let types = negation_key_types(first, join_cols)?;
-
     // Collect composite keys from the negated rule's derived facts.
     let mut banned: HashSet<Box<[u8]>> = HashSet::new();
     for batch in neg_facts {
         banned.extend(
-            negation_key_rows(batch, join_cols, KeySide::NegatedFacts, &types)?
+            negation_key_rows(batch, join_cols, KeySide::NegatedFacts)?
                 .into_iter()
                 .flatten(),
         );
     }
-    Ok(BannedIndex {
-        types: Some(types),
-        banned,
-    })
+    Ok(BannedIndex { banned })
 }
 
 /// Keeps the rows of `batches` whose composite body key `index` does not hold.
 ///
 /// # Errors
 ///
-/// An unresolvable or uncastable body key column.
+/// An unresolvable or unreadable body key column.
 pub(crate) fn probe_anti_join(
     batches: Vec<RecordBatch>,
     index: &BannedIndex,
@@ -518,9 +453,6 @@ pub(crate) fn probe_anti_join(
     use arrow::compute::filter_record_batch;
     use arrow_array::BooleanArray;
 
-    let Some(types) = &index.types else {
-        return Ok(batches);
-    };
     // Returning every row is correct here *only* because the build can no
     // longer skip a batch: it errors rather than `continue`-ing on an
     // unresolvable column. Previously a schema mismatch emptied `banned`, and
@@ -533,9 +465,9 @@ pub(crate) fn probe_anti_join(
     // Filter body batches: keep rows where composite left key NOT IN banned.
     let mut result = Vec::new();
     for batch in batches {
-        let keep: Vec<bool> = negation_key_rows(&batch, join_cols, KeySide::Body, types)?
+        let keep: Vec<bool> = negation_key_rows(&batch, join_cols, KeySide::Body)?
             .into_iter()
-            // A null key is never banned.
+            // A row without a key is never banned.
             .map(|key| key.is_none_or(|key| !index.banned.contains(&key)))
             .collect();
         let keep_arr = BooleanArray::from(keep);

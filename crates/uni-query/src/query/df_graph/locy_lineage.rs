@@ -67,9 +67,10 @@ use uni_locy::{
     RuntimeWarningCode, SemiringKind,
 };
 
-use super::common::{arrow_err, extract_scalar_key};
+use super::common::arrow_err;
 use super::locy_bdd::bdd_probability;
 use super::locy_fixpoint::{FixpointRulePlan, pre_fold_column_name, yield_positions_in};
+use super::locy_keys::KeyColumns;
 use super::locy_row_hash::{ROW_HASH_WIDTH, row_hash};
 use crate::query::planner_locy_types::{
     DERIV_EVENT_COL, ISPROB_COL_PREFIX, LIN_COL_PREFIX, LIN_EVENT_COL, ProbRead,
@@ -149,22 +150,19 @@ pub(crate) struct NegatedFact {
 ///
 /// Fails when a column is missing: a fact hashed over fewer columns would be
 /// a different fact.
-pub(crate) fn fact_key_columns(batch: &RecordBatch, names: &[String]) -> DFResult<Vec<ArrayRef>> {
-    names
+pub(crate) fn fact_key_columns(batch: &RecordBatch, names: &[String]) -> DFResult<KeyColumns> {
+    let indices = names
         .iter()
         .map(|name| {
-            batch
-                .schema()
-                .index_of(name)
-                .map(|i| Arc::clone(batch.column(i)))
-                .map_err(|_| {
-                    internal(format!(
-                        "Locy `IS NOT` lineage: KEY column `{name}` is missing from the \
-                         negated rule's facts"
-                    ))
-                })
+            batch.schema().index_of(name).map_err(|_| {
+                internal(format!(
+                    "Locy `IS NOT` lineage: KEY column `{name}` is missing from the \
+                     negated rule's facts"
+                ))
+            })
         })
-        .collect()
+        .collect::<DFResult<Vec<usize>>>()?;
+    Ok(KeyColumns::new(batch, &indices))
 }
 
 /// Encodes, per row, the facts a negated reference's complement read into a
@@ -1061,11 +1059,12 @@ impl LineageStore {
         for batch in rows.iter().filter(|b| b.num_rows() > 0) {
             let (yield_indices, _) = yield_positions_in(rule, &batch.schema())?;
             let terms = lineage_rows(rule, batch, prob_name, LIN_EVENT_COL, RefScope::All)?;
+            let facts = KeyColumns::new(batch, &yield_indices);
             for (row, term) in terms.into_iter().enumerate() {
                 let Some((key, term, event)) = term else {
                     continue;
                 };
-                let identity = super::locy_fixpoint::fact_hash_key(batch, &yield_indices, row);
+                let identity = facts.key(row)?;
                 if entry
                     .seen
                     .insert(derivation_key(&identity, &term, event.as_ref()))
@@ -1115,12 +1114,9 @@ impl LineageStore {
         let mut published: HashSet<Vec<u8>> = HashSet::new();
         for batch in facts.iter().filter(|b| b.num_rows() > 0) {
             let (yield_indices, _) = yield_positions_in(rule, &batch.schema())?;
+            let facts = KeyColumns::new(batch, &yield_indices);
             for row in 0..batch.num_rows() {
-                published.insert(super::locy_fixpoint::fact_hash_key(
-                    batch,
-                    &yield_indices,
-                    row,
-                ));
+                published.insert(facts.key(row)?);
             }
         }
         let mut by_fact: HashMap<FactKey, Vec<RowTerm>> = HashMap::new();
@@ -1223,9 +1219,10 @@ impl LineageStore {
             })?;
             let mut values: Vec<Option<f64>> = Vec::with_capacity(batch.num_rows());
             let mut changed = false;
+            let rows_of = KeyColumns::new(&batch, &yield_indices);
             for row in 0..batch.num_rows() {
                 let current = f64_at(batch.column(prob_index).as_ref(), row, prob_name)?;
-                let identity = super::locy_fixpoint::fact_hash_key(&batch, &yield_indices, row);
+                let identity = rows_of.key(row)?;
                 let corrected = match derivations.get(&identity) {
                     Some((key, rows)) if current.is_some() && inexact(key, rows) => {
                         fact_probability(
@@ -1370,10 +1367,7 @@ impl LineageStore {
             }
             let schema = batch.schema();
             let (_, key_indices) = yield_positions_in(rule, &schema)?;
-            let key_columns: Vec<ArrayRef> = key_indices
-                .iter()
-                .map(|&i| Arc::clone(batch.column(i)))
-                .collect();
+            let key_columns = KeyColumns::new(&batch, &key_indices);
             let prob_index = schema.index_of(prob_name).map_err(|_| {
                 internal(format!(
                     "rule '{}': PROB column `{prob_name}` is missing from a fact batch",
@@ -1467,10 +1461,7 @@ fn lineage_rows(
 ) -> DFResult<Vec<Option<LineageRow>>> {
     let schema = batch.schema();
     let (_, key_indices) = yield_positions_in(rule, &schema)?;
-    let key_columns: Vec<ArrayRef> = key_indices
-        .iter()
-        .map(|&i| Arc::clone(batch.column(i)))
-        .collect();
+    let key_columns = KeyColumns::new(batch, &key_indices);
     let prob_column = schema
         .index_of(prob_name)
         .map(|i| batch.column(i))
@@ -1603,10 +1594,7 @@ fn fact_probability(
     let rule_name = &root.0;
     let ctx = report.ctx;
     if vars.len() > ctx.effective_bdd_variable_limit() {
-        let key_desc = format!(
-            "{:?}",
-            extract_scalar_key(report.batch, report.key_indices, report.row)
-        );
+        let key_desc = KeyColumns::new(report.batch, report.key_indices).describe(report.row)?;
         report
             .fallbacks
             .0

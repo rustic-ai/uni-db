@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use uni_common::Value;
+use uni_common::semantics::{equals, equivalence_key};
 use uni_cypher::locy_ast::{ExplainRule, RuleCondition};
 use uni_locy::types::CompiledRule;
 use uni_locy::{CompiledProgram, DerivationNode, FactRow, LocyConfig, LocyError, LocyStats};
@@ -21,9 +22,7 @@ use super::locy_delta::{
     KeyTuple, RowStore, extract_cypher_conditions, extract_key, resolve_clause_with_is_refs,
 };
 
-use super::locy_eval::{
-    eval_condition, normalize_graph_row, record_batches_to_locy_rows, values_equal_for_join,
-};
+use super::locy_eval::{eval_condition, normalize_graph_row, record_batches_to_locy_rows};
 use super::locy_traits::DerivedFactSource;
 
 /// A single term in a derivation proof: identifies one IS-ref dependency.
@@ -177,7 +176,7 @@ impl ProvenanceStore {
 
     /// Record a derivation of the fact `fact_hash` with top-k filtering.
     ///
-    /// `fact_hash` names the fact, not the derivation ([`top_k_fact_hash`]),
+    /// `fact_hash` names the fact, not the derivation ([`fact_named`]),
     /// so the fact's derivations compete: at most `k` are retained, heaviest
     /// [`ProvenanceAnnotation::proof_probability`] first, a derivation without
     /// a weight counting as 0.0, and earlier derivations winning ties. A
@@ -239,7 +238,7 @@ impl ProvenanceStore {
 
 /// The key top-k filtering records a derivation of `rule`'s fact with KEY
 /// hash `fact_key` under: the fact, so that its derivations compete.
-pub fn top_k_fact_hash(rule: &str, fact_key: &[u8]) -> Vec<u8> {
+pub fn fact_named(rule: &str, fact_key: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(rule.len() + 1 + fact_key.len());
     key.extend_from_slice(rule.as_bytes());
     key.push(0);
@@ -837,13 +836,13 @@ fn build_derivation_node<'a>(
                 record_batches_to_locy_rows(&raw_batches)?
             };
 
-            // Use values_equal_for_join for VID/EID-based comparison: sidecar
-            // schema mode can add `overflow_json: Null` to nodes in some query
-            // paths, making structural equality unreliable.
+            // Entities compare by identity: sidecar schema mode can add
+            // `overflow_json: Null` to nodes in some query paths, making
+            // structural equality unreliable.
             let mut verified = None;
             for row in resolved {
                 let same_key = key_columns.iter().all(|k| match (row.get(k), fact.get(k)) {
-                    (Some(v1), Some(v2)) => values_equal_for_join(v1, v2),
+                    (Some(v1), Some(v2)) => same_value(v1, v2),
                     (None, None) => true,
                     _ => false,
                 });
@@ -1023,9 +1022,7 @@ fn yields_match(
         };
         match super::locy_eval::eval_expr(&item.expr, row) {
             Ok(value) => {
-                let equal = matches!((&value, expected), (Value::Null, Value::Null))
-                    || values_equal_for_join(&value, expected);
-                if !equal {
+                if !same_value(&value, expected) {
                     return Some(false);
                 }
             }
@@ -1042,10 +1039,15 @@ fn yields_match(
     all_compared.then_some(true)
 }
 
+/// Whether two values are one in a fact, where a null is null and a NaN is NaN.
+fn same_value(a: &Value, b: &Value) -> bool {
+    equivalence_key(a) == equivalence_key(b)
+}
+
 /// Check if a binding variable matches a ref-fact key column via VID-based join.
 ///
 /// Looks up `var_name` in `primary` (falling back to `fallback`), then compares
-/// it against `ref_key_col` in `ref_fact` using `values_equal_for_join`.
+/// it against `ref_key_col` in `ref_fact` as a positive `IS` reference does.
 /// Returns `true` when the key column is out of range or the binding is absent.
 fn binding_matches_key(
     primary: &FactRow,
@@ -1062,7 +1064,7 @@ fn binding_matches_key(
     };
     ref_fact
         .get(key_col)
-        .is_some_and(|rv| values_equal_for_join(rv, val))
+        .is_some_and(|rv| equals(rv, val) == Some(true))
 }
 
 fn extract_along_values(fact: &FactRow, rule: &CompiledRule) -> HashMap<String, Value> {

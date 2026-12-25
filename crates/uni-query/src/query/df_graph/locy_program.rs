@@ -1567,9 +1567,14 @@ async fn run_program(
                     .transpose()
                     .map_err(|e| crate::typed_error::df_error_with(e.to_string(), e))?
                     .unwrap_or_default();
+                let ids = derived_store
+                    .get(&validate.rule_name)
+                    .map(|batches| super::locy_validate::id_columns(batches))
+                    .unwrap_or_default();
                 let result = super::locy_validate::run_validate(
                     validate,
                     &rule_key_cols,
+                    &ids,
                     &rule_facts,
                     target_rows,
                 )
@@ -1803,9 +1808,9 @@ fn convert_to_fixpoint_plans(
             // Derivation-discriminator columns for a recursive FOLD / ALONG rule
             // (issue #159), appended in the same order the planner projects them.
             //
-            // This schema is what `FixpointState::new` consumes to build both
-            // `RowDedupState` and `all_column_indices`, so appending here is what
-            // actually puts the discriminators into the dedup key.
+            // This schema is what `FixpointState::new` starts from, and every
+            // column of a rule's rows is part of a fact's identity, so
+            // appending here is what puts the discriminators into it.
             //
             // Widening it is also what keeps provenance correct rather than
             // merely safe: `record_provenance`, `detect_shared_lineage`,

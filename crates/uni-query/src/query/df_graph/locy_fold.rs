@@ -7,9 +7,9 @@
 //! the same KEY columns, it reduces non-key columns via their declared fold functions.
 
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_accounted, compute_plan_properties, concat_accounted,
-    extract_scalar_key, operator_reservation,
+    arrow_err, collect_accounted, compute_plan_properties, concat_accounted, operator_reservation,
 };
+use crate::query::df_graph::locy_keys::{KeyColumns, KeyIndex, RowGroups};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -19,7 +19,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion::scalar::ScalarValue;
 use futures::Stream;
 use smol_str::SmolStr;
-use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -435,33 +434,21 @@ impl ExecutionPlan for FoldExec {
                 return Ok(RecordBatch::new_empty(output_schema));
             }
 
-            // Group by key columns → row indices, preserving insertion order
-            let mut groups: HashMap<Vec<ScalarKey>, Vec<usize>> = HashMap::new();
-            let mut ordered_keys: Vec<Vec<ScalarKey>> = Vec::new();
-            for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(&batch, &key_indices, row_idx);
-                let entry = groups.entry(key.clone());
-                if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
-                    ordered_keys.push(key);
-                }
-                entry.or_default().push(row_idx);
-            }
-
-            let num_groups = ordered_keys.len();
+            // Group by key columns → row indices, in the order groups appear
+            let groups = RowGroups::new(&KeyColumns::new(&batch, &key_indices), batch.num_rows())?;
 
             // Build output columns
             let mut output_columns: Vec<arrow_array::ArrayRef> = Vec::new();
 
-            // Key columns: take from first row of each group
+            // Key columns: the group's least spelling
+            let shown = arrow_array::UInt32Array::from(groups.shown);
+            let groups = groups.rows;
             for &ki in &key_indices {
                 if ki >= batch.num_columns() {
                     continue; // Skip invalid indices after schema reconciliation
                 }
                 let col = batch.column(ki);
-                let first_indices: Vec<u32> =
-                    ordered_keys.iter().map(|k| groups[k][0] as u32).collect();
-                let idx_array = arrow_array::UInt32Array::from(first_indices);
-                let taken = arrow::compute::take(col.as_ref(), &idx_array, None).map_err(|e| {
+                let taken = arrow::compute::take(col.as_ref(), &shown, None).map_err(|e| {
                     datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
                 })?;
                 output_columns.push(taken);
@@ -479,17 +466,18 @@ impl ExecutionPlan for FoldExec {
                     _ => FoldSemiring::AddMult,
                 },
                 // MIN / MAX over a Cypher value order it as `ORDER BY` does.
-                order: Some(uni_plugin::traits::locy::ValueOrder(
-                    crate::query::df_udfs::cypher_value_order,
-                )),
+                order: Some(uni_plugin::traits::locy::ValueOrder(fold_order)),
             };
 
             // Fold binding columns: compute aggregates per group via the
             // resolved `LocyAggregate` trait object.
             for binding in &fold_bindings {
-                let col: Arc<dyn Array> = if binding.name.as_str() == "COUNTALL" {
+                let (col, field): (Arc<dyn Array>, Field) = if binding.name.as_str() == "COUNTALL" {
                     // COUNTALL has no input column — the aggregate ignores it.
-                    Arc::new(arrow_array::Int64Array::from(vec![0i64; batch.num_rows()]))
+                    (
+                        Arc::new(arrow_array::Int64Array::from(vec![0i64; batch.num_rows()])),
+                        Field::new("*", DataType::Int64, false),
+                    )
                 } else {
                     // Resolve the aggregate input column. When the binding carries
                     // a column name (the FOLD variable), the planner always projects
@@ -524,11 +512,14 @@ impl ExecutionPlan for FoldExec {
                             batch.num_columns(),
                         ))
                     })?;
-                    Arc::clone(column)
+                    (
+                        Arc::clone(column),
+                        batch.schema_ref().field(resolved_idx).clone(),
+                    )
                 };
                 let distinct_groups = binding
                     .distinct
-                    .then(|| distinct_value_groups(col.as_ref(), &groups))
+                    .then(|| first_of_each_value(&col, &field, &groups))
                     .transpose()?;
                 let declared = output_schema
                     .field(output_columns.len())
@@ -542,11 +533,7 @@ impl ExecutionPlan for FoldExec {
                         output: &binding.output_name,
                         declared: &declared,
                     },
-                    FoldGroups {
-                        ordered_keys: &ordered_keys,
-                        groups: distinct_groups.as_ref().unwrap_or(&groups),
-                        num_groups,
-                    },
+                    distinct_groups.as_ref().unwrap_or(&groups),
                     &cx,
                 )?;
                 output_columns.push(agg_col);
@@ -570,13 +557,12 @@ impl ExecutionPlan for FoldExec {
 // Aggregate computation
 // ---------------------------------------------------------------------------
 
-/// Per-key-group data threaded into `compute_fold_aggregate` —
-/// bundled to keep the aggregator's signature under the
-/// too-many-arguments threshold.
-struct FoldGroups<'a> {
-    ordered_keys: &'a [Vec<ScalarKey>],
-    groups: &'a HashMap<Vec<ScalarKey>, Vec<usize>>,
-    num_groups: usize,
+/// The order MIN and MAX rank Cypher values by: `ORDER BY`'s, with equivalent
+/// values ordered by their encodings, so that the one shown does not depend on
+/// the order of the rows.
+fn fold_order(a: &uni_common::Value, b: &uni_common::Value) -> std::cmp::Ordering {
+    use uni_common::cypher_value_codec::encode;
+    super::locy_eval::value_cmp(a, b).then_with(|| encode(a).cmp(&encode(b)))
 }
 
 /// Compute one fold-output column by dispatching through the resolved
@@ -601,19 +587,15 @@ fn compute_fold_aggregate(
     col: &dyn Array,
     aggregate: &Arc<dyn LocyAggregate>,
     output: FoldOutput<'_>,
-    groups_ctx: FoldGroups<'_>,
+    groups: &[Vec<usize>],
     cx: &FoldContext,
 ) -> DFResult<arrow_array::ArrayRef> {
-    let ordered_keys = groups_ctx.ordered_keys;
-    let groups = groups_ctx.groups;
-    let num_groups = groups_ctx.num_groups;
-
     // Generic trait dispatch: one aggregate state per key group.
-    let mut scalars: Vec<ScalarValue> = Vec::with_capacity(num_groups);
-    for key in ordered_keys {
+    let mut scalars: Vec<ScalarValue> = Vec::with_capacity(groups.len());
+    for rows in groups {
         let mut state = aggregate.create();
         state
-            .ingest_indices(col, &groups[key], cx)
+            .ingest_indices(col, rows, cx)
             .map_err(fn_error_to_df)?;
         scalars.push(state.finalize().map_err(fn_error_to_df)?);
     }
@@ -646,30 +628,39 @@ struct FoldOutput<'a> {
     declared: &'a DataType,
 }
 
-/// Keeps, per key group, the first row of each distinct input value.
+/// Keeps, per key group, one row of each distinct input value: its least
+/// spelling.
 ///
 /// This is `DISTINCT` in a FOLD aggregate: the aggregate then sees each value
-/// once, as Cypher's `count(DISTINCT x)` does. NULL rows are kept, since every
-/// aggregate skips them anyway.
+/// once, as Cypher's `count(DISTINCT x)` does. One NULL row is
+/// kept, which every aggregate skips.
 ///
 /// # Errors
 ///
 /// Returns an error if a value cannot be read from `col`.
-fn distinct_value_groups(
-    col: &dyn Array,
-    groups: &HashMap<Vec<ScalarKey>, Vec<usize>>,
-) -> DFResult<HashMap<Vec<ScalarKey>, Vec<usize>>> {
+fn first_of_each_value(
+    col: &arrow_array::ArrayRef,
+    field: &Field,
+    groups: &[Vec<usize>],
+) -> DFResult<Vec<Vec<usize>>> {
+    let keys = KeyColumns::of(std::iter::once((col, field)));
+    let mut key = Vec::new();
     groups
         .iter()
-        .map(|(key, rows)| {
-            let mut seen = std::collections::HashSet::new();
-            let mut kept = Vec::with_capacity(rows.len());
+        .map(|rows| {
+            let mut seen = KeyIndex::default();
+            let mut kept: Vec<usize> = Vec::with_capacity(rows.len());
             for &row in rows {
-                if col.is_null(row) || seen.insert(ScalarValue::try_from_array(col, row)?) {
+                key.clear();
+                keys.push(row, &mut key)?;
+                let (value, new) = seen.insert(&key);
+                if new {
                     kept.push(row);
+                } else if keys.respells() && keys.spelling(row, &keys, kept[value])?.is_lt() {
+                    kept[value] = row;
                 }
             }
-            Ok((key.clone(), kept))
+            Ok(kept)
         })
         .collect()
 }

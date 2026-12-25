@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use arrow::array::{Array, BooleanArray, RecordBatch, UInt64Array};
 use arrow::compute::filter_record_batch;
 use uni_common::Value;
+use uni_common::semantics::{equals, push_key};
 use uni_common::value::EntityRef;
 use uni_cypher::ast::Expr;
 use uni_cypher::locy_ast::RuleCondition;
@@ -18,13 +19,11 @@ use uni_locy::binding_plan::{BindingStep, ClauseBindingPlan, Exposure, PositionA
 use uni_locy::types::{CompiledClause, CompiledRule};
 use uni_locy::{FactRow, LocyError};
 
-use super::locy_eval::{
-    eval_condition, eval_locy_expr, record_batches_to_locy_rows, values_equal_for_join,
-};
+use super::locy_eval::{eval_condition, eval_locy_expr, record_batches_to_locy_rows};
 use super::locy_traits::DerivedFactSource;
 
-/// A tuple of key column values used for indexing derived facts.
-pub type KeyTuple = Vec<Value>;
+/// The key of a tuple of key column values (see [`extract_key`]).
+pub type KeyTuple = Vec<u8>;
 
 /// A minimal row-based relation for command dispatch (QUERY, EXPLAIN, ABDUCE).
 #[derive(Debug, Clone)]
@@ -50,12 +49,14 @@ impl RowRelation {
 /// A map from rule name to its RowRelation (the row-based store commands read).
 pub type RowStore = HashMap<String, RowRelation>;
 
-/// Extracts the key tuple from a row given key column names.
+/// The key of a row over its rule's key columns: equal exactly for rows whose
+/// values are equivalent one by one.
 pub fn extract_key(row: &FactRow, key_cols: &[String]) -> KeyTuple {
-    key_cols
-        .iter()
-        .map(|k| row.get(k).cloned().unwrap_or(Value::Null))
-        .collect()
+    let mut key = Vec::new();
+    for column in key_cols {
+        push_key(row.get(column).unwrap_or(&Value::Null), &mut key);
+    }
+    key
 }
 
 /// Extract Cypher expression conditions from rule conditions (skip IS references).
@@ -73,7 +74,8 @@ pub fn extract_cypher_conditions(conditions: &[RuleCondition]) -> Vec<Expr> {
 
 /// Whether a derived fact agrees with a base row on every `(variable,
 /// column)` pair: the row's value of the variable equals the fact's value of
-/// the column. A variable absent from the row compares as `Null`.
+/// the column. A variable absent from the row, or a null value, matches
+/// nothing, as `=` has it.
 fn key_matches(base_row: &FactRow, derived_fact: &FactRow, pairs: &[(String, String)]) -> bool {
     // Compared in place: the values are often whole nodes, and cloning two
     // per comparison dominated large joins.
@@ -81,14 +83,14 @@ fn key_matches(base_row: &FactRow, derived_fact: &FactRow, pairs: &[(String, Str
     pairs.iter().all(|(variable, column)| {
         let base_val = base_row.get(variable).unwrap_or(&null);
         let fact_val = derived_fact.get(column).unwrap_or(&null);
-        values_equal_for_join(base_val, fact_val)
+        equals(base_val, fact_val) == Some(true)
     })
 }
 
 /// Derived facts, indexed for the joins below when one compared column holds
 /// an entity in every fact.
 ///
-/// Join equality on entities is identity ([`values_equal_for_join`]), and a
+/// Join equality on entities is identity ([`equals`]), and a
 /// non-entity never equals an entity, so a base row can only match the facts
 /// whose entity in that column is the row's own. Indexing by that identity
 /// turns a nested loop over rows × facts into a lookup; the candidates are

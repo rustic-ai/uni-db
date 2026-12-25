@@ -20,11 +20,14 @@
 //! anything — the rule has already been evaluated by the fixpoint
 //! loop and the metric pass just *measures*.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::locy_calibrate::target_to_label;
 use uni_common::Value;
+use uni_common::core::id::Vid;
+use uni_common::semantics::{push_entity_key, push_key};
+use uni_common::value::EntityRef;
 use uni_cypher::ast::{Clause, Expr, MatchClause, ReturnClause, ReturnItem, Statement};
 use uni_cypher::locy_ast::ValidationMetric;
 use uni_locy::{
@@ -150,67 +153,75 @@ pub fn validate_collection_query(
     uni_cypher::ast::Query::Single(stmt)
 }
 
-/// Canonicalize a Value for join-key comparison.
+/// The columns of a rule's fact batches that hold node or relationship ids.
 ///
-/// The rule's KEY column (typically a `Node` bound by the rule's
-/// MATCH) can be stored either as a `Value::Node` (full node carrier)
-/// or as `Value::Int(vid)` (just the integer vid) depending on which
-/// runtime path produced it — DerivedStore-to-FactRow conversion
-/// keeps vids as `Int`, while a fresh Cypher MATCH returns `Node`.
-/// To make the join work in both directions we extract the vid where
-/// applicable and stringify other primitive types directly.
-fn canonical_key(v: &Value) -> String {
-    // Critical: a rule's KEY column carrying a node-bound variable
-    // may show up as either `Value::Node` (after a fresh Cypher MATCH)
-    // or `Value::Int(vid)` (after the DerivedStore record-batch
-    // round-trip strips the rich Node value down to its vid). Both
-    // refer to the same node — canonicalize to the bare integer.
-    match v {
-        Value::Node(n) => format!("v:{}", n.vid),
-        Value::Edge(e) => format!("e:{}", e.eid),
-        // Treat any non-node integer as a potential vid for the same
-        // join. False positives here are tolerable because the rule's
-        // KEY column ALWAYS produces semantically-equivalent values
-        // under both encoding paths.
-        Value::Int(i) => format!("v:{i}"),
-        Value::Float(f) => format!("f:{f}"),
-        Value::Bool(b) => format!("b:{b}"),
-        Value::String(s) => format!("s:{s}"),
-        Value::Null => "null".into(),
-        // A vertex also reaches here as a map carrying its id, and it has to
-        // land on the same key as the two arms above or the two join sides
-        // never meet.
-        other => match other.entity_vid() {
-            Some(vid) => format!("v:{}", vid.as_u64()),
-            // Everything else — notably a path-valued KEY, which arrives as a
-            // nested map on both sides — takes the canonical rendering. This was
-            // `format!("{other:?}")`, and `Debug` over the `HashMap` inside a
-            // path rendered its keys in a different order on each side, so
-            // VALIDATE scored a random subset of its target rows and reported a
-            // metric over it without any indication rows had been dropped
-            // (#236).
-            None => other.canonical_string(),
-        },
-    }
+/// A fact carries an entity as its bare id, which as a value is an integer:
+/// only the column says that `7` is the node 7 and not the number.
+#[must_use]
+pub fn id_columns(batches: &[arrow_array::RecordBatch]) -> HashSet<String> {
+    batches
+        .first()
+        .map(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .filter(|f| *f.data_type() == arrow_schema::DataType::UInt64)
+                .map(|f| f.name().clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Build a stable join-key string from a row's KEY column values.
-/// `canonical_key` normalizes Node vs. Int(vid) on each side.
-fn join_key(row: &FactRow, key_columns: &[String]) -> Option<String> {
-    let mut parts = Vec::with_capacity(key_columns.len());
-    for col in key_columns {
-        let v = row.get(col)?;
-        parts.push(canonical_key(v));
+/// Which side of the join a row is on.
+#[derive(Clone, Copy)]
+enum Side {
+    Fact,
+    Target,
+}
+
+/// The key of `row` over the rule's KEY columns, on which facts and target
+/// rows join by `=`.
+///
+/// `Err` names a column the row lacks; `Ok(None)` is a row that joins nothing:
+/// a value that equals nothing (null, NaN), or one that is no entity where the
+/// facts hold entities.
+fn row_key<'a>(
+    row: &FactRow,
+    side: Side,
+    key_columns: &'a [String],
+    ids: &HashSet<String>,
+) -> Result<Option<Vec<u8>>, &'a str> {
+    let mut key = Vec::new();
+    let mut joins = true;
+    for column in key_columns {
+        let value = row.get(column).ok_or(column.as_str())?;
+        if !ids.contains(column) {
+            joins &= push_key(value, &mut key);
+            continue;
+        }
+        let id = match (value.entity_ref(), side) {
+            (Some(EntityRef::Vertex(vid)), _) => Some(vid.as_u64()),
+            (Some(EntityRef::Edge(eid)), _) => Some(eid.as_u64()),
+            (None, Side::Fact) => value.as_id_bits(),
+            (None, Side::Target) => None,
+        };
+        match id {
+            // The column holds one kind of entity, so the id tells them apart.
+            Some(id) => push_entity_key(EntityRef::Vertex(Vid::new(id)), &mut key),
+            None => joins = false,
+        }
     }
-    Some(parts.join("|"))
+    Ok(joins.then_some(key))
 }
 
 /// Execute the validation pass. `rule_facts` is the rule's derived
-/// fact set (read from `LocyResult.derived[rule_name]`); `target_rows`
+/// fact set, `ids` its [`id_columns`], `target_rows`
 /// is the Cypher MATCH+TARGET query result.
 pub fn run_validate(
     cmd: &CompiledValidate,
     rule_key_columns: &[String],
+    ids: &HashSet<String>,
     rule_facts: &[FactRow],
     target_rows: Vec<FactRow>,
 ) -> Result<ValidationResult, ValidateRuntimeError> {
@@ -219,15 +230,14 @@ pub fn run_validate(
             rule_name: cmd.rule_name.clone(),
         });
     }
+    let missing = |key: &str| ValidateRuntimeError::JoinKeysMissing {
+        rule_name: cmd.rule_name.clone(),
+        key: key.to_string(),
+    };
     // Index rule facts by KEY tuple → PROB value.
-    let mut by_key: HashMap<String, f64> = HashMap::with_capacity(rule_facts.len());
+    let mut by_key: HashMap<Vec<u8>, f64> = HashMap::with_capacity(rule_facts.len());
     for row in rule_facts {
-        let key = join_key(row, rule_key_columns).ok_or_else(|| {
-            ValidateRuntimeError::JoinKeysMissing {
-                rule_name: cmd.rule_name.clone(),
-                key: rule_key_columns.join(","),
-            }
-        })?;
+        let key = row_key(row, Side::Fact, rule_key_columns, ids).map_err(missing)?;
         let prob = match row.get(&cmd.prob_column) {
             Some(Value::Float(f)) => *f,
             Some(Value::Int(i)) => *i as f64,
@@ -248,7 +258,9 @@ pub fn run_validate(
                 value: prob.to_string(),
             }
         })?;
-        by_key.insert(key, prob);
+        if let Some(key) = key {
+            by_key.insert(key, prob);
+        }
     }
 
     // Join target rows onto the by_key index.
@@ -257,13 +269,8 @@ pub fn run_validate(
     // A row without a label is left out, not taken for a negative one.
     let mut n_unlabelled = 0;
     for row in &target_rows {
-        let key = join_key(row, rule_key_columns).ok_or_else(|| {
-            ValidateRuntimeError::JoinKeysMissing {
-                rule_name: cmd.rule_name.clone(),
-                key: rule_key_columns.join(","),
-            }
-        })?;
-        if let Some(&pred) = by_key.get(&key) {
+        let key = row_key(row, Side::Target, rule_key_columns, ids).map_err(missing)?;
+        if let Some(&pred) = key.and_then(|key| by_key.get(&key)) {
             let label = target_to_label(row.get("__validate_target")).map_err(|message| {
                 ValidateRuntimeError::InvalidTarget {
                     rule_name: cmd.rule_name.clone(),
@@ -397,7 +404,14 @@ mod tests {
                 ("__validate_target", Value::Bool(false)),
             ]),
         ];
-        let res = run_validate(&cmd, &["s".to_string()], &rule_facts, target_rows).unwrap();
+        let res = run_validate(
+            &cmd,
+            &["s".to_string()],
+            &HashSet::new(),
+            &rule_facts,
+            target_rows,
+        )
+        .unwrap();
         assert_eq!(res.n_samples, 4);
         // Perfect alignment: high probs on True, low on False.
         // Brier should be very small.
@@ -422,14 +436,21 @@ mod tests {
             ("s", Value::Int(99)),
             ("__validate_target", Value::Bool(true)),
         ])];
-        let err = run_validate(&cmd, &["s".to_string()], &rule_facts, target_rows).unwrap_err();
+        let err = run_validate(
+            &cmd,
+            &["s".to_string()],
+            &HashSet::new(),
+            &rule_facts,
+            target_rows,
+        )
+        .unwrap_err();
         assert!(matches!(err, ValidateRuntimeError::EmptyDataset { .. }));
     }
 
     #[test]
     fn validate_errors_on_no_rule_facts() {
         let cmd = dummy_cmd();
-        let err = run_validate(&cmd, &["s".to_string()], &[], vec![]).unwrap_err();
+        let err = run_validate(&cmd, &["s".to_string()], &HashSet::new(), &[], vec![]).unwrap_err();
         assert!(matches!(err, ValidateRuntimeError::RuleNotDerived { .. }));
     }
 }

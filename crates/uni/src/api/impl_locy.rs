@@ -3613,9 +3613,15 @@ fn dispatch_native_command<'a>(
                     .map(|batches| record_batches_to_locy_rows(batches))
                     .transpose()?
                     .unwrap_or_default();
+                let ids = facts
+                    .raw()
+                    .and_then(|raw| raw.get(&cv.rule_name))
+                    .map(|batches| uni_query::query::df_graph::locy_validate::id_columns(batches))
+                    .unwrap_or_default();
                 let result = uni_query::query::df_graph::locy_validate::run_validate(
                     cv,
                     &rule_key_cols,
+                    &ids,
                     &rule_facts,
                     target_rows,
                 )

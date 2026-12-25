@@ -11,11 +11,10 @@ use std::collections::HashMap;
 
 use arrow_array::RecordBatch;
 use uni_common::Value;
+use uni_common::semantics::{self, Comparison};
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, UnaryOp};
 use uni_cypher::locy_ast::{LocyBinaryOp, LocyExpr};
 use uni_locy::{FactRow, LocyError};
-use uni_query_functions::df_udfs::{canonical_cypher_value, cypher_value_order};
-use uni_query_functions::expr_eval::cypher_numeric_cmp;
 
 /// Evaluate a Locy expression (which may contain prev references) given current bindings
 /// and optional previous-iteration values.
@@ -253,21 +252,30 @@ fn eval_new(expr: &Expr, bindings: Bindings<'_>) -> Result<Value, LocyError> {
         Expr::In { expr, list } => {
             let needle = eval_expr(expr)?;
             let haystack = eval_expr(list)?;
-            // `IN` is three-valued: null when nothing matched but a comparison
-            // was unknown. The hand-rolled `any(values_equal)` this replaced
-            // could only answer true or false, so `NOT (x IN ['a', null])`
-            // came back true and kept a row Cypher drops (#216).
-            //
-            // Route through the same helper the two Cypher paths use rather
-            // than growing a third `IN`: `eval_in_op` also brings exact-i64
-            // comparison, NaN handling, recursive list/map descent and the
-            // raw-id fallback (an entity tested against a list of bare vids),
-            // none of which `values_equal` does.
+            // `IN` is a disjunction of `=`, so three-valued: null when nothing
+            // matched but a comparison was unknown. Answering only true or
+            // false made `NOT (x IN ['a', null])` true and kept a row Cypher
+            // drops (#216).
             match &*haystack {
                 // `x IN null` is null, not an error. The list expression is
                 // allowed to evaluate to null — a missing property, an unset
                 // parameter — and Cypher propagates rather than failing.
                 Value::Null => Ok(Value::Null),
+                Value::List(items) => {
+                    let mut unknown = false;
+                    for item in items {
+                        match semantics::equals(&needle, item) {
+                            Some(true) => return Ok(Value::Bool(true)),
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                    Ok(if unknown {
+                        Value::Null
+                    } else {
+                        Value::Bool(false)
+                    })
+                }
                 haystack => uni_query_functions::expr_eval::eval_in_op(&needle, haystack)
                     .map_err(|e| LocyError::evaluation(e.to_string(), e)),
             }
@@ -339,10 +347,26 @@ fn eval_locy_binary_op(left: &Value, op: &LocyBinaryOp, right: &Value) -> Result
 /// and strings, adds a duration to a temporal and rejects integer overflow;
 /// `=` over a list holding NULL is NULL; `=~` matches a regex; `AND`/`OR` are
 /// Kleene logic with a type error for a non-boolean operand no other operand
-/// decides; and durations do not order. Locy used to keep its own copy, in
+/// decides. Equality and order are [`semantics`]'. Locy used to keep its own copy, in
 /// which `+` was numeric only (`'a' + 'b'` failed with "numeric op requires
 /// number"), integer arithmetic wrapped, and `=~` was unsupported.
 fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, LocyError> {
+    let ordered =
+        |holds: fn(std::cmp::Ordering) -> bool| semantics::compare(left, right).test(holds);
+    let truth = match op {
+        BinaryOp::Eq => semantics::equals(left, right),
+        BinaryOp::NotEq => semantics::equals(left, right).map(|equal| !equal),
+        BinaryOp::Lt => ordered(std::cmp::Ordering::is_lt),
+        BinaryOp::LtEq => ordered(std::cmp::Ordering::is_le),
+        BinaryOp::Gt => ordered(std::cmp::Ordering::is_gt),
+        BinaryOp::GtEq => ordered(std::cmp::Ordering::is_ge),
+        _ => return eval_kernel_op(left, op, right),
+    };
+    Ok(truth.map_or(Value::Null, Value::Bool))
+}
+
+/// Applies an operator that is no comparison, as the Cypher evaluator does.
+fn eval_kernel_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, LocyError> {
     crate::query::expr_eval::eval_binary_op(left, op, right)
         .map_err(|e| LocyError::evaluation(e.to_string(), e))
 }
@@ -565,186 +589,28 @@ fn value_to_single_row_columnar(v: &Value) -> datafusion::logical_expr::Columnar
     datafusion::logical_expr::ColumnarValue::Array(arr)
 }
 
-/// Compare two values for equality (Cypher semantics).
-///
-/// Numbers compare by exact value, at any depth of lists and maps: `1` equals
-/// `1.0`, and `2^53 + 1` does not equal `2^53.0`, which widening the integer
-/// to `f64` made equal. Unlike Cypher's `=`, NULL equals NULL and NaN equals
-/// NaN: this is key matching, not a predicate.
-pub fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-            canonical_cypher_value(a.clone()) == canonical_cypher_value(b.clone())
-        }
-        (Value::List(_) | Value::Map(_), Value::List(_) | Value::Map(_))
-            if a.entity_ref().is_none() && b.entity_ref().is_none() =>
-        {
-            canonical_cypher_value(a.clone()) == canonical_cypher_value(b.clone())
-        }
-        _ => {
-            // Entities compare by identity here too. Falling through to derived
-            // equality compared a node's vid, labels *and* whole property map,
-            // so the same entity hydrated differently on either side — or
-            // arriving in the other encoding — came back unequal. `IN` on the
-            // in-memory path routes through this function, so that was a silent
-            // membership miss rather than an error.
-            match (a.entity_ref(), b.entity_ref()) {
-                (Some(x), Some(y)) => x == y,
-                (Some(_), None) | (None, Some(_)) => false,
-                (None, None) => a == b,
-            }
-        }
-    }
-}
-
-/// Compare two values for join equality in IS-ref matching.
-///
-/// For graph entities (`Value::Node`, `Value::Edge`), compares by identity
-/// (VID/EID) rather than full structural equality. This is necessary because
-/// the same node may have different property sets across different query
-/// executions (e.g., schema mode adds `overflow_json: Null` in some paths
-/// but not others). For non-graph values, falls back to `values_equal`.
-pub fn values_equal_for_join(a: &Value, b: &Value) -> bool {
-    // `values_equal` now answers the identity question itself, through
-    // `entity_ref`, which also covers the map encoding and the mixed pairings
-    // the two arms here used to miss. Kept as a named entry point because the
-    // IS-ref call sites read better for it.
-    values_equal(a, b)
-}
-
 /// Order two values as Cypher's `ORDER BY` does.
 ///
-/// A `QUERY`'s `ORDER BY` and its `min` / `max` answer as Cypher's do, so
-/// they share Cypher's orderability ([`cypher_value_order`]): numbers by
-/// exact value, NULL last, and values of different types by type. This was
-/// [`value_less_than`] both ways, under which `2^53 + 1` tied with `2^53.0`
-/// (both widened to `f64`), and any two values of different types tied, so
-/// the sort left them in arrival order.
+/// A `QUERY`'s `ORDER BY`, its `min` / `max` and a FOLD's `MIN` / `MAX` answer
+/// as Cypher's do: numbers by exact value, NULL last, and values of different
+/// types by type.
 pub fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    cypher_value_order(a, b)
+    match semantics::compare(a, b) {
+        Comparison::Less => std::cmp::Ordering::Less,
+        Comparison::Equal => std::cmp::Ordering::Equal,
+        Comparison::Greater => std::cmp::Ordering::Greater,
+        // `<` has no answer for these; `ORDER BY` always does.
+        Comparison::Unordered | Comparison::Unknown => {
+            semantics::order_key(a).cmp(&semantics::order_key(b))
+        }
+    }
 }
 
-/// Whether `a` orders before `b`, for two values of one type.
+/// Whether `a < b` holds.
 ///
-/// Numbers compare by exact value. Values of different types, or of a type
-/// with no order here, are never less.
+/// Values of two types, and values with no order, are never less.
 pub fn value_less_than(a: &Value, b: &Value) -> bool {
-    if let Some(ord) = cypher_numeric_cmp(a, b) {
-        return ord == Some(std::cmp::Ordering::Less);
-    }
-    match (a, b) {
-        (Value::String(x), Value::String(y)) => x < y,
-        // `false` sorts before `true`, matching Cypher boolean ordering.
-        (Value::Bool(x), Value::Bool(y)) => !x & y,
-        (Value::Temporal(x), Value::Temporal(y)) => {
-            temporal_less_than(x, y) == std::cmp::Ordering::Less
-        }
-        _ => false,
-    }
-}
-
-/// Order two temporal values, matching the executor's `ORDER BY` semantics.
-///
-/// Same-kind values compare by their canonical instant; mixed kinds fall back
-/// to a stable per-variant rank so the ordering is total and deterministic.
-fn temporal_less_than(
-    left: &uni_common::TemporalValue,
-    right: &uni_common::TemporalValue,
-) -> std::cmp::Ordering {
-    use uni_common::TemporalValue as T;
-    match (left, right) {
-        (
-            T::Date {
-                days_since_epoch: l,
-            },
-            T::Date {
-                days_since_epoch: r,
-            },
-        ) => l.cmp(r),
-        (
-            T::LocalTime {
-                nanos_since_midnight: l,
-            },
-            T::LocalTime {
-                nanos_since_midnight: r,
-            },
-        ) => l.cmp(r),
-        (
-            T::Time {
-                nanos_since_midnight: lm,
-                offset_seconds: lo,
-            },
-            T::Time {
-                nanos_since_midnight: rm,
-                offset_seconds: ro,
-            },
-        ) => {
-            let l_utc = *lm as i128 - (*lo as i128) * 1_000_000_000;
-            let r_utc = *rm as i128 - (*ro as i128) * 1_000_000_000;
-            l_utc.cmp(&r_utc)
-        }
-        (
-            T::LocalDateTime {
-                nanos_since_epoch: l,
-            },
-            T::LocalDateTime {
-                nanos_since_epoch: r,
-            },
-        ) => l.cmp(r),
-        (
-            T::DateTime {
-                nanos_since_epoch: l,
-                ..
-            },
-            T::DateTime {
-                nanos_since_epoch: r,
-                ..
-            },
-        ) => l.cmp(r),
-        (
-            T::Duration {
-                months: lm,
-                days: ld,
-                nanos: ln,
-            },
-            T::Duration {
-                months: rm,
-                days: rd,
-                nanos: rn,
-            },
-        ) => (*lm, *ld, *ln).cmp(&(*rm, *rd, *rn)),
-        _ => temporal_variant_rank(left).cmp(&temporal_variant_rank(right)),
-    }
-}
-
-/// Stable ordering rank for mixed-kind temporal comparisons.
-fn temporal_variant_rank(v: &uni_common::TemporalValue) -> u8 {
-    use uni_common::TemporalValue as T;
-    match v {
-        T::Date { .. } => 0,
-        T::LocalTime { .. } => 1,
-        T::Time { .. } => 2,
-        T::LocalDateTime { .. } => 3,
-        T::DateTime { .. } => 4,
-        T::Duration { .. } => 5,
-        T::Btic { .. } => 6,
-    }
-}
-
-/// Compare two values with NULL handling (NULLS LAST, matching Cypher semantics).
-pub fn value_compare(a: &Value, b: &Value, null_last: bool) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let null_order = if null_last {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    };
-    match (a.is_null(), b.is_null()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => null_order,
-        (false, true) => null_order.reverse(),
-        (false, false) => value_cmp(a, b),
-    }
+    semantics::compare(a, b).test(std::cmp::Ordering::is_lt) == Some(true)
 }
 
 /// Convert a slice of Arrow RecordBatches into a vector of Locy rows (HashMap<String, Value>).
@@ -1139,29 +1005,37 @@ mod numeric_tests {
     const TWO_63: f64 = 9_223_372_036_854_775_808.0;
 
     #[test]
-    fn values_equal_is_exact_between_integers_and_floats() {
-        assert!(!values_equal(
-            &Value::Int(TWO_53 + 1),
-            &Value::Float(TWO_53 as f64)
-        ));
-        assert!(!values_equal(
-            &Value::Float(TWO_53 as f64),
-            &Value::Int(TWO_53 + 1)
-        ));
-        assert!(!values_equal(&Value::Int(i64::MAX), &Value::Float(TWO_63)));
-        assert!(values_equal(
-            &Value::Int(TWO_53),
-            &Value::Float(TWO_53 as f64)
-        ));
-        assert!(values_equal(&Value::Int(1), &Value::Float(1.0)));
-        assert!(values_equal(
-            &Value::List(vec![Value::Int(1)]),
-            &Value::List(vec![Value::Float(1.0)])
-        ));
-        assert!(!values_equal(
-            &Value::List(vec![Value::Int(TWO_53 + 1)]),
-            &Value::List(vec![Value::Float(TWO_53 as f64)])
-        ));
+    fn equality_is_exact_between_integers_and_floats() {
+        let equal = |a: &Value, b: &Value| eval_binary_op(a, &BinaryOp::Eq, b).unwrap();
+        let (yes, no) = (Value::Bool(true), Value::Bool(false));
+        assert_eq!(
+            equal(&Value::Int(TWO_53 + 1), &Value::Float(TWO_53 as f64)),
+            no
+        );
+        assert_eq!(
+            equal(&Value::Float(TWO_53 as f64), &Value::Int(TWO_53 + 1)),
+            no
+        );
+        assert_eq!(equal(&Value::Int(i64::MAX), &Value::Float(TWO_63)), no);
+        assert_eq!(
+            equal(&Value::Int(TWO_53), &Value::Float(TWO_53 as f64)),
+            yes
+        );
+        assert_eq!(equal(&Value::Int(1), &Value::Float(1.0)), yes);
+        assert_eq!(
+            equal(
+                &Value::List(vec![Value::Int(1)]),
+                &Value::List(vec![Value::Float(1.0)])
+            ),
+            yes
+        );
+        assert_eq!(
+            equal(
+                &Value::List(vec![Value::Int(TWO_53 + 1)]),
+                &Value::List(vec![Value::Float(TWO_53 as f64)])
+            ),
+            no
+        );
     }
 
     #[test]

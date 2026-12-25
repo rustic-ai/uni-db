@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_schema::{DataType, Schema};
-use datafusion::common::ScalarValue;
 use datafusion::physical_plan::{ColumnarValue, DisplayAs, DisplayFormatType, PhysicalExpr};
+
+use super::locy_keys::KeyColumns;
 
 /// The marker function name the Locy planner emits.
 pub(crate) const ROW_HASH_FN: &str = "__locy_row_hash";
@@ -39,21 +40,22 @@ pub(crate) fn row_hash_type() -> DataType {
 /// identity a clause body projected for a referenced fact: both sides hash the
 /// same values in the same order with the same keys.
 ///
+/// It hashes the row's [`KeyColumns`] key, so two spellings of one fact have
+/// one identity, whichever type their columns have.
+///
 /// # Errors
 ///
 /// Fails when a value cannot be read from a column.
 pub(crate) fn row_hash(
-    columns: &[arrow_array::ArrayRef],
+    columns: &KeyColumns,
     row: usize,
 ) -> datafusion::error::Result<[u8; ROW_HASH_WIDTH as usize]> {
+    let key = columns.key(row)?;
     let mut low = std::collections::hash_map::DefaultHasher::new();
     let mut high = std::collections::hash_map::DefaultHasher::new();
     high.write_u8(0x5a);
-    for column in columns {
-        let value = ScalarValue::try_from_array(column, row)?;
-        value.hash(&mut low);
-        value.hash(&mut high);
-    }
+    low.write(&key);
+    high.write(&key);
     let mut bytes = [0u8; ROW_HASH_WIDTH as usize];
     bytes[..8].copy_from_slice(&low.finish().to_le_bytes());
     bytes[8..].copy_from_slice(&high.finish().to_le_bytes());
@@ -62,9 +64,8 @@ pub(crate) fn row_hash(
 
 /// Hashes its children's values row by row into a 16-byte identity.
 ///
-/// Values are hashed through `ScalarValue`'s `Hash`, which is defined for every
-/// type, so no column type is unsupported. The hashers have fixed keys, so the
-/// identity is stable within a process — which is all a fixpoint needs.
+/// The hashers have fixed keys, so the identity is stable within a process,
+/// which is all a fixpoint needs.
 #[derive(Debug, Eq)]
 pub(crate) struct RowHashExpr {
     children: Vec<Arc<dyn PhysicalExpr>>,
@@ -137,11 +138,18 @@ impl PhysicalExpr for RowHashExpr {
         batch: &arrow_array::RecordBatch,
     ) -> datafusion::error::Result<ColumnarValue> {
         let rows = batch.num_rows();
+        let schema = batch.schema();
         let columns = self
             .children
             .iter()
-            .map(|c| c.evaluate(batch)?.into_array(rows))
+            .map(|c| {
+                Ok((
+                    c.evaluate(batch)?.into_array(rows)?,
+                    c.return_field(&schema)?,
+                ))
+            })
             .collect::<datafusion::error::Result<Vec<_>>>()?;
+        let columns = KeyColumns::of(columns.iter().map(|(c, f)| (c, f.as_ref())));
         let mut out = FixedSizeBinaryBuilder::with_capacity(rows, ROW_HASH_WIDTH);
         for row in 0..rows {
             out.append_value(row_hash(&columns, row)?)?;

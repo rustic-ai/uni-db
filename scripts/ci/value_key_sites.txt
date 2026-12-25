@@ -37,26 +37,9 @@ crates/uni-query-functions/src/df_udfs/sort_key.rs | fn sort_key_string_as_tempo
 crates/uni-query-functions/src/df_udfs/sort_key.rs | fn sort_key_type_rank | 1 | B2 | the ORDER BY key, replaced by `order_key`
 crates/uni-query-functions/src/expr_eval.rs | fn cypher_eq | 1 | B2 | the `=` kernel
 crates/uni-query/src/query/df_graph/apply.rs | fn canonical_params_key | 1 | stays | a cache key: a finer one costs a miss, not an answer
-crates/uni-query/src/query/df_graph/common.rs | .to_bits() | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/common.rs | ScalarKey | 11 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/common.rs | fn extract_scalar_key | 1 | B3 | Locy facts, joins and folds
 crates/uni-query/src/query/df_graph/exists_decorrelate.rs | RowConverter::new | 1 | B2 | a semi-join key, exact types only
-crates/uni-query/src/query/df_graph/locy_best_by.rs | ScalarKey | 2 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_complement.rs | RowConverter::new | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_eval.rs | fn values_equal | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_eval.rs | fn values_equal_for_join | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_explain.rs | fn top_k_fact_hash | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fixpoint.rs | RowConverter::new | 2 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fixpoint.rs | ScalarKey | 26 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fixpoint.rs | fn fact_hash_key | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fixpoint.rs | fn provenance_fact_hash | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fold.rs | ScalarKey | 7 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_fold.rs | fn distinct_value_groups | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_priority.rs | ScalarKey | 2 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash_type | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_validate.rs | fn canonical_key | 1 | B3 | Locy facts, joins and folds
-crates/uni-query/src/query/df_graph/locy_validate.rs | fn join_key | 1 | B3 | Locy facts, joins and folds
+crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash | 1 | stays | hashes the semantics module's key bytes into an id
+crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash_type | 1 | stays | hashes the semantics module's key bytes into an id
 crates/uni-query/src/query/df_graph/subquery_join.rs | RowConverter::new | 2 | B2 | a second list of exact key types
 crates/uni-query/src/query/df_graph/subquery_join.rs | fn exact_key_type | 1 | B2 | a second list of exact key types
 crates/uni-query/src/query/df_graph/traverse.rs | fn compute_optional_group_key | 1 | stays | names the source row of an OPTIONAL MATCH, not a value

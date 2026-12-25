@@ -22,7 +22,7 @@ use uni_locy::{CompiledProgram, FactRow, LocyConfig, LocyError};
 use super::locy_delta::RowStore;
 
 use super::locy_eval::{Bindings, eval_bound, eval_bound_condition, value_cmp};
-use uni_query_functions::df_udfs::canonical_cypher_value;
+use uni_common::semantics::{equivalence_key, order_key, push_key, push_text_key};
 
 /// How many rows an in-memory QUERY evaluates between two checks of whether
 /// it must stop (its program's deadline, a cancellation).
@@ -195,38 +195,41 @@ fn apply_return_clause(
 
     // Distinct
     if rc.distinct {
-        // Key on a sorted `BTreeMap` rather than `format!("{row:?}")`: a
-        // `FactRow` is a `HashMap`, whose `Debug` order is instance-dependent,
-        // so byte-identical rows could render to different strings and survive
-        // DISTINCT. `Value` has a canonical `Hash`/`Eq`, so this dedups by
-        // content deterministically. Each value is keyed on its equivalence
-        // class, so `1` and `1.0` are one value, as in Cypher; the row kept
-        // is the first one seen.
+        // Each value is keyed on its equivalence class, so `1` and `1.0` are
+        // one value, as in Cypher; the row kept is the first one seen. The
+        // columns are taken by name: a `FactRow` is a `HashMap`, whose order
+        // differs between rows of the same content.
         let mut seen = std::collections::HashSet::new();
         entries.retain(|(row, _)| {
-            let key: std::collections::BTreeMap<String, uni_common::Value> = row
-                .iter()
-                .map(|(k, v)| (k.clone(), canonical_cypher_value(v.clone())))
-                .collect();
+            let mut columns: Vec<_> = row.iter().collect();
+            columns.sort_unstable_by_key(|(name, _)| *name);
+            let mut key = Vec::new();
+            for (name, value) in columns {
+                push_text_key(name, &mut key);
+                push_key(value, &mut key);
+            }
             seen.insert(key)
         });
     }
 
     // Order by
     if let Some(sort_items) = &rc.order_by {
-        entries.sort_by(|(_, ka), (_, kb)| {
-            for (item, (va, vb)) in sort_items.iter().zip(ka.iter().zip(kb)) {
-                let cmp = if item.ascending {
-                    value_cmp(va, vb)
-                } else {
-                    value_cmp(vb, va)
-                };
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            std::cmp::Ordering::Equal
+        let mut ordered: Vec<(Vec<Vec<u8>>, FactRow)> = entries
+            .into_iter()
+            .map(|(row, keys)| (keys.iter().map(order_key).collect(), row))
+            .collect();
+        ordered.sort_by(|(ka, _), (kb, _)| {
+            sort_items
+                .iter()
+                .zip(ka.iter().zip(kb))
+                .map(|(item, (a, b))| if item.ascending { a.cmp(b) } else { b.cmp(a) })
+                .find(|order| order.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
+        entries = ordered
+            .into_iter()
+            .map(|(_, row)| (row, Vec::new()))
+            .collect();
     }
     let mut projected: Vec<FactRow> = entries.into_iter().map(|(row, _)| row).collect();
 
@@ -330,15 +333,15 @@ fn aggregate_return(
         .collect();
 
     // Groups in first-seen order.
-    let mut index: HashMap<Vec<Value>, usize> = HashMap::new();
+    let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut groups: Vec<Vec<FactRow>> = Vec::new();
     for row in rows {
         check.row()?;
         let bindings = Bindings::with_params(&row, params);
-        let key = keys
-            .iter()
-            .map(|k| eval_bound(k, bindings).map(Cow::into_owned))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut key = Vec::new();
+        for k in &keys {
+            push_key(&*eval_bound(k, bindings)?, &mut key);
+        }
         let slot = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
@@ -427,7 +430,7 @@ fn aggregate(
     let mut seen = std::collections::HashSet::new();
     for row in group {
         let v = eval_bound(arg, Bindings::with_params(row, params))?.into_owned();
-        if !v.is_null() && (!*distinct || seen.insert(canonical_cypher_value(v.clone()))) {
+        if !v.is_null() && (!*distinct || seen.insert(equivalence_key(&v))) {
             values.push(v);
         }
     }

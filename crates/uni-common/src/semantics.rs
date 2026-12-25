@@ -337,6 +337,35 @@ pub fn push_key(value: &Value, buf: &mut Vec<u8>) -> bool {
     }
 }
 
+/// Appends the key of the text `text`, as [`push_key`] does of the value.
+///
+/// # Examples
+/// ```
+/// use uni_common::{Value, semantics::{equivalence_key, push_text_key}};
+///
+/// let mut key = Vec::new();
+/// push_text_key("a", &mut key);
+/// assert_eq!(key, equivalence_key(&Value::String("a".into())));
+/// ```
+pub fn push_text_key(text: &str, buf: &mut Vec<u8>) {
+    push_bytes(TAG_STRING, text.as_bytes(), buf);
+}
+
+/// Appends the key of the node or relationship `entity`, as [`push_key`] does
+/// of the value.
+///
+/// # Examples
+/// ```
+/// use uni_common::{core::id::Vid, semantics::push_entity_key, value::EntityRef};
+///
+/// let mut key = Vec::new();
+/// push_entity_key(EntityRef::Vertex(Vid::new(7)), &mut key);
+/// assert!(!key.is_empty());
+/// ```
+pub fn push_entity_key(entity: EntityRef, buf: &mut Vec<u8>) {
+    push_entity(entity, buf);
+}
+
 fn push_entity(entity: EntityRef, buf: &mut Vec<u8>) {
     let (tag, id) = match entity {
         EntityRef::Vertex(vid) => (TAG_VERTEX, vid.as_u64()),

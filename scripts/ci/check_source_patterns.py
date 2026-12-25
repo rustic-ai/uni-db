@@ -1680,10 +1680,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "as `all_entries`",
     ),
-    ("crates/uni-query/src/query/df_graph/locy_fixpoint.rs", "try_new"): (
-        1,
-        "a schema the row converter does not support takes the other dedup path",
-    ),
     ("crates/uni-query/src/query/df_graph/scan.rs", "cached_table_rows"): (
         1,
         "a row count that only picks the scan strategy; 0 means unknown",

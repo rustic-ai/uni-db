@@ -8,15 +8,16 @@
 
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_all_partitions, compute_plan_properties,
-    execute_locy_clause_body, extract_scalar_key, operator_reservation,
+    arrow_err, collect_all_partitions, compute_plan_properties, execute_locy_clause_body,
+    operator_reservation,
 };
-use crate::query::df_graph::locy_best_by::{BestByExec, SortCriterion, order_column};
+use crate::query::df_graph::locy_best_by::{BestByExec, SortCriterion};
 use crate::query::df_graph::locy_errors::LocyRuntimeError;
 use crate::query::df_graph::locy_explain::{
-    ProofTerm, ProvenanceAnnotation, ProvenanceStore, compute_proof_probability, top_k_fact_hash,
+    ProofTerm, ProvenanceAnnotation, ProvenanceStore, compute_proof_probability, fact_named,
 };
 use crate::query::df_graph::locy_fold::{FoldBinding, FoldExec};
+use crate::query::df_graph::locy_keys::{KeyColumns, KeyIndex, RowGroups, SeenFacts, order_column};
 use crate::query::df_graph::locy_priority::PriorityExec;
 use crate::query::df_graph::locy_profile::{
     LocyProfileCollector, PlanningMark, synthetic_operator,
@@ -25,13 +26,10 @@ use crate::query::df_graph::locy_program::interruption;
 use crate::query::executor::core::OperatorStats;
 use crate::query::planner::LogicalPlan;
 use arrow_array::RecordBatch;
-use arrow_row::{RowConverter, SortField};
 use arrow_schema::{Field, Schema as ArrowSchema, SchemaRef};
-use datafusion::common::JoinType;
 use datafusion::common::Result as DFResult;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -185,10 +183,13 @@ pub struct MonotonicFoldBinding {
 /// are stable (no change between iterations).
 #[derive(Debug)]
 pub struct MonotonicAggState {
-    /// Current accumulator values keyed by (group_key, fold_name).
-    accumulators: HashMap<(Vec<ScalarKey>, String), f64>,
+    /// The number of each KEY group.
+    groups: KeyIndex,
+    /// Current accumulator values: one slot per binding for each group in
+    /// turn, `None` before the first input.
+    accumulators: Vec<Option<f64>>,
     /// Snapshot from the previous iteration for stability check.
-    prev_snapshot: HashMap<(Vec<ScalarKey>, String), f64>,
+    prev_snapshot: Vec<Option<f64>>,
     /// Bindings describing which aggregates to track.
     bindings: Vec<MonotonicFoldBinding>,
 }
@@ -197,8 +198,9 @@ impl MonotonicAggState {
     /// Create a new monotonic aggregate state.
     pub fn new(bindings: Vec<MonotonicFoldBinding>) -> Self {
         Self {
-            accumulators: HashMap::new(),
-            prev_snapshot: HashMap::new(),
+            groups: KeyIndex::default(),
+            accumulators: Vec::new(),
+            prev_snapshot: Vec::new(),
             bindings,
         }
     }
@@ -236,10 +238,18 @@ impl MonotonicAggState {
         semiring_kind: SemiringKind,
     ) -> DFResult<bool> {
         let mut changed = false;
+        let mut key = Vec::new();
         for batch in delta_batches {
+            let keys = KeyColumns::new(batch, key_indices);
             for row_idx in 0..batch.num_rows() {
-                let group_key = extract_scalar_key(batch, key_indices, row_idx);
-                for binding in &self.bindings {
+                key.clear();
+                keys.push(row_idx, &mut key)?;
+                let (group, new) = self.groups.insert(&key);
+                if new {
+                    self.accumulators
+                        .resize(self.groups.len() * self.bindings.len(), None);
+                }
+                for (slot, binding) in self.bindings.iter().enumerate() {
                     let idx = binding
                         .input_col_name
                         .as_ref()
@@ -251,9 +261,9 @@ impl MonotonicAggState {
                     let col = batch.column(idx);
                     let val = extract_f64(col.as_ref(), row_idx);
                     if let Some(val) = val {
-                        let map_key = (group_key.clone(), binding.fold_name.clone());
                         let initial = binding.aggregate.initial_accum_f64().unwrap_or(0.0);
-                        let entry = self.accumulators.entry(map_key).or_insert(initial);
+                        let entry = self.accumulators[group * self.bindings.len() + slot]
+                            .get_or_insert(initial);
                         let old = *entry;
                         // Under `MaxMinProb`, probability aggregates (MNOR /
                         // MPROD) fold via the Viterbi/fuzzy semiring (max /
@@ -292,7 +302,7 @@ impl MonotonicAggState {
                             } else {
                                 sr.times(entry, &p)
                             };
-                            if (*entry - old).abs() > f64::EPSILON {
+                            if !settled(*entry, old) {
                                 changed = true;
                             }
                             continue;
@@ -300,7 +310,7 @@ impl MonotonicAggState {
                         match binding.aggregate.update_step(*entry, val, strict) {
                             Ok(new_val) => {
                                 *entry = new_val;
-                                if (*entry - old).abs() > f64::EPSILON {
+                                if !settled(*entry, old) {
                                     changed = true;
                                 }
                             }
@@ -331,23 +341,32 @@ impl MonotonicAggState {
 
     /// Check if accumulators are stable (no change since last snapshot).
     pub fn is_stable(&self) -> bool {
-        if self.accumulators.len() != self.prev_snapshot.len() {
-            return false;
-        }
-        for (key, val) in &self.accumulators {
-            match self.prev_snapshot.get(key) {
-                Some(prev) if (*val - *prev).abs() <= f64::EPSILON => {}
-                _ => return false,
-            }
-        }
-        true
+        self.accumulators.len() == self.prev_snapshot.len()
+            && self
+                .accumulators
+                .iter()
+                .zip(&self.prev_snapshot)
+                .all(|(now, before)| match (now, before) {
+                    (Some(now), Some(before)) => settled(*now, *before),
+                    (now, before) => now.is_none() && before.is_none(),
+                })
     }
 
     /// Test-only accessor for accumulator values.
     #[cfg(test)]
-    pub(crate) fn get_accumulator(&self, key: &(Vec<ScalarKey>, String)) -> Option<f64> {
-        self.accumulators.get(key).copied()
+    pub(crate) fn accumulator(&self, batch: &RecordBatch, key: usize, fold: &str) -> Option<f64> {
+        let key = KeyColumns::new(batch, &[key]).key(0).ok()?;
+        let slot = self.bindings.iter().position(|b| b.fold_name == fold)?;
+        self.accumulators[self.groups.get(&key)? * self.bindings.len() + slot]
     }
+}
+
+/// Whether an accumulator that went from `before` to `now` has stopped moving.
+///
+/// A sum that reached infinity or NaN stays there, though its difference from
+/// itself is NaN, which no tolerance holds.
+fn settled(now: f64, before: f64) -> bool {
+    now == before || (now.is_nan() && before.is_nan()) || (now - before).abs() <= f64::EPSILON
 }
 
 /// Extract f64 value from an Arrow column at a given row index.
@@ -364,123 +383,30 @@ fn extract_f64(col: &dyn arrow_array::Array, row_idx: usize) -> Option<f64> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RowDedupState — Arrow RowConverter-based persistent dedup set
-// ---------------------------------------------------------------------------
-
-/// Arrow-native row deduplication using [`RowConverter`].
-///
-/// Unlike the legacy `HashSet<Vec<ScalarKey>>` approach, this struct maintains a
-/// persistent `seen` set across iterations so per-iteration cost is O(M) where M
-/// is the number of candidate rows — the full facts table is never re-scanned.
-struct RowDedupState {
-    converter: RowConverter,
-    seen: HashSet<Box<[u8]>>,
-}
-
-impl RowDedupState {
-    /// Try to build a `RowDedupState` for the given schema.
-    ///
-    /// Returns `None` if any column type is not supported by `RowConverter`
-    /// (triggers legacy fallback).
-    fn try_new(schema: &SchemaRef) -> Option<Self> {
-        let fields: Vec<SortField> = schema
-            .fields()
-            .iter()
-            .map(|f| SortField::new(f.data_type().clone()))
-            .collect();
-        match RowConverter::new(fields) {
-            Ok(converter) => Some(Self {
-                converter,
-                seen: HashSet::new(),
-            }),
-            Err(e) => {
-                tracing::warn!(
-                    "RowDedupState: RowConverter unsupported for schema, falling back to legacy dedup: {}",
-                    e
-                );
-                None
-            }
-        }
-    }
-
-    /// Filter `candidates` to only rows not yet seen, updating the persistent set.
-    ///
-    /// Both cross-iteration dedup (rows already accepted in prior iterations) and
-    /// within-batch dedup (duplicate rows in a single candidate batch) are handled
-    /// in a single pass.
-    fn compute_delta(
-        &mut self,
-        candidates: &[RecordBatch],
-        schema: &SchemaRef,
-    ) -> DFResult<Vec<RecordBatch>> {
-        let mut delta_batches = Vec::new();
-        let keys = float_key_view(candidates);
-        for (batch, key_batch) in candidates.iter().zip(&keys) {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-
-            // Vectorized encoding of all rows in this batch, from the key view.
-            let arrays: Vec<_> = key_batch.columns().to_vec();
-            let rows = self.converter.convert_columns(&arrays).map_err(arrow_err)?;
-
-            // One pass: check+insert into persistent seen set.
-            let mut keep = Vec::with_capacity(batch.num_rows());
-            for row_idx in 0..batch.num_rows() {
-                let row_bytes: Box<[u8]> = rows.row(row_idx).data().into();
-                keep.push(self.seen.insert(row_bytes));
-            }
-
-            let keep_mask = arrow_array::BooleanArray::from(keep);
-            let new_cols = batch
-                .columns()
-                .iter()
-                .map(|col| {
-                    arrow::compute::filter(col.as_ref(), &keep_mask).map_err(|e| {
-                        datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-                    })
-                })
-                .collect::<DFResult<Vec<_>>>()?;
-
-            if new_cols.first().is_some_and(|c| !c.is_empty()) {
-                let filtered = RecordBatch::try_new(Arc::clone(schema), new_cols).map_err(|e| {
-                    datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-                })?;
-                delta_batches.push(filtered);
-            }
-        }
-        Ok(delta_batches)
-    }
-}
-
-/// `facts` with each row kept once, by the same rule the fixpoint uses to
-/// suppress re-derivations: every column, compared through
-/// [`float_key_view`].
+/// `facts`, a non-recursive rule's rows, with each row kept once.
 ///
 /// A derived fact is a row, not a derivation (whole-row deduplication, Locy
 /// reference §6.2). The fixpoint gets this from its delta computation; a
 /// non-recursive rule, evaluated in one pass, has none, so three parallel edges
-/// derived `(a, b)` three times.
+/// derived `(a, b)` three times. Rows compare exactly: only a fixpoint rounds
+/// (see [`super::locy_keys`]).
 pub(crate) fn dedup_fact_rows(facts: Vec<RecordBatch>) -> DFResult<Vec<RecordBatch>> {
     let Some(schema) = facts.first().map(RecordBatch::schema) else {
         return Ok(facts);
     };
-    if let Some(mut seen) = RowDedupState::try_new(&schema) {
-        return seen.compute_delta(&facts, &schema);
-    }
-    let all_columns: Vec<usize> = (0..schema.fields().len()).collect();
-    let mut seen: HashSet<Vec<ScalarKey>> = HashSet::new();
-    let keys = float_key_view(&facts);
-    let mut out = Vec::with_capacity(facts.len());
-    for (batch, key_batch) in facts.iter().zip(&keys) {
-        let keep: Vec<bool> = (0..batch.num_rows())
-            .map(|row| seen.insert(extract_scalar_key(key_batch, &all_columns, row)))
-            .collect();
-        let mask = arrow_array::BooleanArray::from(keep);
-        out.push(arrow::compute::filter_record_batch(batch, &mask).map_err(arrow_err)?);
-    }
-    Ok(out)
+    restamp(SeenFacts::exact().admit(&facts)?, &schema)
+}
+
+/// `batches` under `schema`, which differs from theirs in nullability at most.
+///
+/// # Errors
+///
+/// When a batch does not fit `schema`.
+fn restamp(batches: Vec<RecordBatch>, schema: &SchemaRef) -> DFResult<Vec<RecordBatch>> {
+    batches
+        .into_iter()
+        .map(|b| RecordBatch::try_new(Arc::clone(schema), b.columns().to_vec()).map_err(arrow_err))
+        .collect()
 }
 
 /// Debug-build invariant: a rule's stored facts hold no row twice. Not checked
@@ -516,8 +442,8 @@ pub(crate) fn debug_assert_facts_are_rows(rule: &str, facts: &[RecordBatch]) {
 /// Per-rule state for fixpoint iteration.
 ///
 /// Tracks accumulated facts and the delta (new facts from the latest iteration).
-/// Deduplication uses Arrow [`RowConverter`] with a persistent seen set (O(M) per
-/// iteration) when supported, with a legacy `HashSet<Vec<ScalarKey>>` fallback.
+/// Deduplication keeps the keys of all facts ([`SeenFacts`]), so an iteration
+/// costs its candidates.
 pub struct FixpointState {
     rule_name: String,
     facts: Vec<RecordBatch>,
@@ -526,16 +452,14 @@ pub struct FixpointState {
     key_column_indices: Vec<usize>,
     /// KEY column names for recomputing indices after schema reconciliation.
     key_column_names: Vec<String>,
-    /// All column indices for full-row dedup (legacy path only).
-    all_column_indices: Vec<usize>,
     /// Running total of facts bytes for memory limit tracking.
     facts_bytes: usize,
     /// Maximum bytes allowed for this derived relation.
     max_derived_bytes: usize,
     /// Optional monotonic aggregate tracking.
     monotonic_agg: Option<MonotonicAggState>,
-    /// Arrow RowConverter-based dedup state; `None` triggers legacy fallback.
-    row_dedup: Option<RowDedupState>,
+    /// The keys of the facts, for [`Self::merge_delta`].
+    seen: SeenFacts,
     /// Whether strict probability domain checks are enabled.
     strict_probability_domain: bool,
     /// Active probability semiring for this rule's MNOR/MPROD math.
@@ -551,7 +475,7 @@ pub struct FixpointState {
     old_len: Option<usize>,
     /// BEST BY rules only: the held row of every KEY, so a merge finds the
     /// row a candidate competes with without re-sorting the facts.
-    best_index: HashMap<Vec<ScalarKey>, BestSlot>,
+    best_index: HashMap<Vec<u8>, BestSlot>,
 }
 
 /// State backing the per-iteration folded view (issue #162).
@@ -614,7 +538,7 @@ struct FoldViewState {
     /// KEY-grouped snapshot of `facts`, in the rule's contribution schema.
     folded: Vec<RecordBatch>,
     /// Whole-row set from the previous merge, for change detection.
-    prev_rows: HashSet<Vec<ScalarKey>>,
+    prev_rows: HashSet<Vec<u8>>,
     /// The rows of [`Self::folded`] that the previous snapshot did not hold:
     /// a KEY that entered it, or one whose row changed in any column (issue
     /// #301). What a linear self-reference reads; see
@@ -625,9 +549,9 @@ struct FoldViewState {
     /// `folded \ folded_delta`, what a non-linear clause's semi-naive passes
     /// read as the old snapshot (P5).
     folded_old: Vec<RecordBatch>,
-    /// Exact (unrounded) whole-row set of [`Self::folded`], for
+    /// Whole-row set, compared exactly, of [`Self::folded`], for
     /// [`Self::folded_delta`].
-    folded_rows: HashSet<Vec<ScalarKey>>,
+    folded_rows: HashSet<Vec<u8>>,
     /// Whether to keep the snapshot plan's operator metrics, which only the
     /// `profile()` path reads.
     collect_ops: bool,
@@ -670,8 +594,6 @@ impl FixpointState {
         strict_probability_domain: bool,
         semiring_kind: SemiringKind,
     ) -> Self {
-        let num_cols = schema.fields().len();
-        let row_dedup = RowDedupState::try_new(&schema);
         let key_column_names: Vec<String> = key_column_indices
             .iter()
             .filter_map(|&i| schema.fields().get(i).map(|f| f.name().clone()))
@@ -683,11 +605,10 @@ impl FixpointState {
             schema,
             key_column_indices,
             key_column_names,
-            all_column_indices: (0..num_cols).collect(),
             facts_bytes: 0,
             max_derived_bytes,
             monotonic_agg,
-            row_dedup,
+            seen: SeenFacts::settled(),
             strict_probability_domain,
             semiring_kind,
             fold_view: None,
@@ -768,14 +689,14 @@ impl FixpointState {
         let Some(fv) = self.fold_view.as_mut() else {
             return Ok(());
         };
-        let mut rows_now: HashSet<Vec<ScalarKey>> = HashSet::new();
+        let mut rows_now: HashSet<Vec<u8>> = HashSet::new();
         let mut delta: Vec<RecordBatch> = Vec::new();
         let mut old: Vec<RecordBatch> = Vec::new();
         for batch in &folded {
-            let all: Vec<usize> = (0..batch.num_columns()).collect();
+            let keys = KeyColumns::all(batch);
             let mut changed: Vec<bool> = Vec::with_capacity(batch.num_rows());
             for row in 0..batch.num_rows() {
-                let key = extract_scalar_key(batch, &all, row);
+                let key = keys.key(row)?;
                 changed.push(!fv.folded_rows.contains(&key));
                 rows_now.insert(key);
             }
@@ -849,10 +770,7 @@ impl FixpointState {
         // A referenced probability moves with the child's folded value just
         // as the fold input does, so it is no part of the derivation's
         // identity either.
-        let deriv_key_indices: Vec<usize> = self
-            .all_column_indices
-            .iter()
-            .copied()
+        let deriv_key_indices: Vec<usize> = (0..self.schema.fields().len())
             .filter(|i| !fold_inputs.contains(i))
             .filter(|&i| {
                 !self
@@ -865,25 +783,32 @@ impl FixpointState {
 
         // Rows before this index are existing facts; the rest are candidates.
         let facts_rows: usize = self.facts.iter().map(RecordBatch::num_rows).sum();
-        // Keys come from the rounded view; the rows kept are exact.
-        let combined_keys = float_key_view(std::slice::from_ref(&combined))
-            .pop()
-            .expect("one batch in, one out");
-        let mut latest: HashMap<Vec<ScalarKey>, u32> = HashMap::new();
+        // Keys are settled; the rows kept are exact.
+        let derivations = KeyColumns::new(&combined, &deriv_key_indices).settled();
+        let inputs = KeyColumns::new(&combined, &fold_inputs).settled();
+        let whole = KeyColumns::all(&combined);
+        let mut index = KeyIndex::default();
+        let mut latest: Vec<usize> = Vec::new();
+        let mut key = Vec::new();
         for row in 0..combined.num_rows() {
-            let key = extract_scalar_key(&combined_keys, &deriv_key_indices, row);
-            let replaced = latest.insert(key, row as u32);
+            key.clear();
+            derivations.push(row, &mut key)?;
+            let (derivation, new) = index.insert(&key);
+            if new {
+                latest.push(row);
+                continue;
+            }
+            let held = latest[derivation];
+            if held < facts_rows {
+                latest[derivation] = row;
+                continue;
+            }
             // A derivation is evaluated once per iteration, so two candidates
             // sharing a derivation key must agree on their fold input. If they
             // differ, the key failed to tell two derivations apart and the
             // replace would silently drop one (issue #294). Checked in debug
             // builds, where every test and fuzz run exercises it.
-            if cfg!(debug_assertions)
-                && let Some(prev) = replaced
-                && prev as usize >= facts_rows
-                && extract_scalar_key(&combined_keys, &fold_inputs, prev as usize)
-                    != extract_scalar_key(&combined_keys, &fold_inputs, row)
-            {
+            if cfg!(debug_assertions) && inputs.key(held)? != inputs.key(row)? {
                 return Err(datafusion::error::DataFusionError::Internal(format!(
                     "rule '{}': two derivations of one iteration share a derivation key \
                      but differ in their fold input; the derivation discriminators do not \
@@ -891,8 +816,11 @@ impl FixpointState {
                     self.rule_name
                 )));
             }
+            if whole.spelling(row, &whole, held)?.is_lt() {
+                latest[derivation] = row;
+            }
         }
-        let mut keep: Vec<u32> = latest.into_values().collect();
+        let mut keep: Vec<u32> = latest.into_iter().map(|row| row as u32).collect();
         keep.sort_unstable();
 
         let indices = arrow_array::UInt32Array::from(keep);
@@ -906,15 +834,13 @@ impl FixpointState {
             RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)?;
 
         // Change detection and delta over whole rows.
-        let mut rows_now: HashSet<Vec<ScalarKey>> = HashSet::new();
+        let mut rows_now: HashSet<Vec<u8>> = HashSet::with_capacity(retained.num_rows());
         let mut new_row_indices: Vec<u32> = Vec::new();
         {
             let prev = &self.fold_view.as_ref().expect("fold view").prev_rows;
-            let retained_keys = float_key_view(std::slice::from_ref(&retained))
-                .pop()
-                .expect("one batch in, one out");
+            let rows = KeyColumns::all(&retained).settled();
             for row in 0..retained.num_rows() {
-                let full = extract_scalar_key(&retained_keys, &self.all_column_indices, row);
+                let full = rows.key(row)?;
                 if !prev.contains(&full) {
                     new_row_indices.push(row as u32);
                 }
@@ -989,27 +915,19 @@ impl FixpointState {
         let combined_schema = combined.schema();
 
         // Group rows by KEY, preserving first-seen order.
-        let mut order: Vec<Vec<ScalarKey>> = Vec::new();
-        let mut groups: HashMap<Vec<ScalarKey>, Vec<usize>> = HashMap::new();
-        for row in 0..combined.num_rows() {
-            let key = extract_scalar_key(&combined, &self.key_column_indices, row);
-            match groups.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(row),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    order.push(key);
-                    e.insert(vec![row]);
-                }
-            }
-        }
+        let groups = RowGroups::new(
+            &KeyColumns::new(&combined, &self.key_column_indices),
+            combined.num_rows(),
+        )?;
 
         // Representative = the group's first row, restricted to the rows that
         // survive PRIORITY so the snapshot's non-fold columns agree with the
         // rows the fold actually aggregated.
         let priority_idx = combined_schema.index_of("__priority").ok();
-        let representatives: Vec<u32> = order
+        let representatives: Vec<u32> = groups
+            .rows
             .iter()
-            .map(|k| {
-                let rows = &groups[k];
+            .map(|rows| {
                 let pick = priority_idx
                     .and_then(|pi| {
                         let col = combined.column(pi);
@@ -1082,26 +1000,38 @@ impl FixpointState {
         // column per binding. Map each KEY back to its row so the aggregate can
         // be grafted onto the representative.
         let out_key_indices: Vec<usize> = (0..n_keys).collect();
-        let mut fold_row: HashMap<Vec<ScalarKey>, u32> = HashMap::new();
+        let folded_keys = KeyColumns::new(&folded_out, &out_key_indices);
+        let mut fold_row: Vec<Option<u32>> = vec![None; groups.rows.len()];
+        let mut key = Vec::new();
         for row in 0..folded_out.num_rows() {
-            fold_row.insert(
-                extract_scalar_key(&folded_out, &out_key_indices, row),
-                row as u32,
-            );
+            key.clear();
+            folded_keys.push(row, &mut key)?;
+            if let Some(group) = groups.index.get(&key) {
+                fold_row[group] = Some(row as u32);
+            }
         }
-        let mut picks: Vec<u32> = Vec::with_capacity(order.len());
-        for key in &order {
-            let Some(&r) = fold_row.get(key) else {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
+        let picks = fold_row
+            .into_iter()
+            .collect::<Option<Vec<u32>>>()
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(format!(
                     "rule '{}': FOLD produced no row for a KEY group present in \
-                     its own facts — the folded view and the contribution set \
-                     disagree",
+                 its own facts — the folded view and the contribution set \
+                 disagree",
                     self.rule_name
-                )));
-            };
-            picks.push(r);
-        }
+                ))
+            })?;
         let picks = arrow_array::UInt32Array::from(picks);
+
+        // The KEY as FOLD shows it: the group's least spelling, which the
+        // representative row need not have.
+        for (pos, &dest) in self.key_column_indices.iter().enumerate() {
+            let taken = arrow::compute::take(folded_out.column(pos).as_ref(), &picks, None)
+                .map_err(arrow_err)?;
+            if taken.data_type() == combined_schema.field(dest).data_type() {
+                columns[dest] = taken;
+            }
+        }
 
         for (pos, binding) in bindings.iter().enumerate() {
             let Some(dest) = binding
@@ -1188,7 +1118,7 @@ impl FixpointState {
     ///
     /// `infer_expr_type` may guess wrong (e.g. `Property → Float64` for a
     /// string column).  When the first real batch arrives with a different
-    /// schema, update ours so that `RowDedupState` / `RecordBatch::try_new`
+    /// schema, update ours so that `RecordBatch::try_new`
     /// use the correct types.
     ///
     /// # Errors
@@ -1253,9 +1183,6 @@ impl FixpointState {
             "Reconciling fixpoint schema from physical plan output",
         );
         self.schema = Arc::clone(actual_schema);
-        // No facts are stored yet (checked above), so the fresh state misses
-        // nothing.
-        self.row_dedup = RowDedupState::try_new(&self.schema);
         // Recompute key_column_indices from stored KEY column names.
         // Without this, FoldExec groups by wrong columns when the
         // physical plan reorders columns vs the pre-inferred schema.
@@ -1268,19 +1195,18 @@ impl FixpointState {
             self.key_column_indices = new_indices;
         }
         // else: not all KEY columns found in new schema — keep original indices
-        let num_cols = actual_schema.fields().len();
-        self.all_column_indices = (0..num_cols).collect();
         Ok(())
     }
 
     /// Merge candidate rows into facts, computing delta (truly new rows).
     ///
     /// Returns `true` if any new facts were added.
-    pub async fn merge_delta(
-        &mut self,
-        candidates: Vec<RecordBatch>,
-        task_ctx: Option<Arc<TaskContext>>,
-    ) -> DFResult<bool> {
+    ///
+    /// # Errors
+    ///
+    /// When a candidate cannot be read or does not fit the facts' schema, or
+    /// the facts outgrow the rule's budget.
+    pub fn merge_delta(&mut self, candidates: Vec<RecordBatch>) -> DFResult<bool> {
         if candidates.is_empty() || candidates.iter().all(|b| b.num_rows() == 0) {
             self.delta.clear();
             self.old_len = Some(self.facts.len());
@@ -1304,10 +1230,9 @@ impl FixpointState {
             self.reconcile_schema(&first.schema())?;
         }
 
-        // Round floats for stable dedup
         // Compute delta: rows in candidates not already in facts. The dedup
-        // compares a rounded key view; the rows stored stay exact.
-        let delta = self.compute_delta(&candidates, task_ctx.as_ref()).await?;
+        // compares settled keys; the rows stored stay exact.
+        let delta = restamp(self.seen.admit(&candidates)?, &self.schema)?;
 
         if delta.is_empty() || delta.iter().all(|b| b.num_rows() == 0) {
             self.delta.clear();
@@ -1343,90 +1268,6 @@ impl FixpointState {
         Ok(true)
     }
 
-    /// Dispatch to vectorized LeftAntiJoin, Arrow RowConverter dedup, or legacy ScalarKey dedup.
-    ///
-    /// Priority order:
-    /// 1. `arrow_left_anti_dedup` when `total_existing >= DEDUP_ANTI_JOIN_THRESHOLD` and task_ctx available.
-    /// 2. `RowDedupState` (persistent HashSet, O(M) per iteration) when schema is supported.
-    /// 3. `compute_delta_legacy` (rebuilds from facts, fallback for unsupported column types).
-    async fn compute_delta(
-        &mut self,
-        candidates: &[RecordBatch],
-        task_ctx: Option<&Arc<TaskContext>>,
-    ) -> DFResult<Vec<RecordBatch>> {
-        let total_existing: usize = self.facts.iter().map(|b| b.num_rows()).sum();
-        if total_existing >= DEDUP_ANTI_JOIN_THRESHOLD
-            && let Some(ctx) = task_ctx
-        {
-            return arrow_left_anti_dedup(candidates.to_vec(), &self.facts, &self.schema, ctx)
-                .await;
-        }
-        if let Some(ref mut rd) = self.row_dedup {
-            rd.compute_delta(candidates, &self.schema)
-        } else {
-            self.compute_delta_legacy(candidates)
-        }
-    }
-
-    /// Legacy dedup: rebuild a `HashSet<Vec<ScalarKey>>` from all facts each call.
-    ///
-    /// Used as fallback when `RowConverter` does not support the schema's column types.
-    fn compute_delta_legacy(&self, candidates: &[RecordBatch]) -> DFResult<Vec<RecordBatch>> {
-        // Build set of existing fact row keys (ALL columns)
-        let mut existing: HashSet<Vec<ScalarKey>> = HashSet::new();
-        for batch in &float_key_view(&self.facts) {
-            for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(batch, &self.all_column_indices, row_idx);
-                existing.insert(key);
-            }
-        }
-
-        let mut delta_batches = Vec::new();
-        let keys = float_key_view(candidates);
-        for (batch, key_batch) in candidates.iter().zip(&keys) {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            // Filter to only new rows
-            let mut keep = Vec::with_capacity(batch.num_rows());
-            for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(key_batch, &self.all_column_indices, row_idx);
-                keep.push(!existing.contains(&key));
-            }
-
-            // Also dedup within the candidate batch itself
-            for (row_idx, kept) in keep.iter_mut().enumerate() {
-                if *kept {
-                    let key = extract_scalar_key(key_batch, &self.all_column_indices, row_idx);
-                    if !existing.insert(key) {
-                        *kept = false;
-                    }
-                }
-            }
-
-            let keep_mask = arrow_array::BooleanArray::from(keep);
-            let new_rows = batch
-                .columns()
-                .iter()
-                .map(|col| {
-                    arrow::compute::filter(col.as_ref(), &keep_mask).map_err(|e| {
-                        datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-                    })
-                })
-                .collect::<DFResult<Vec<_>>>()?;
-
-            if new_rows.first().is_some_and(|c| !c.is_empty()) {
-                let filtered =
-                    RecordBatch::try_new(Arc::clone(&self.schema), new_rows).map_err(|e| {
-                        datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-                    })?;
-                delta_batches.push(filtered);
-            }
-        }
-
-        Ok(delta_batches)
-    }
-
     /// Check if this rule has converged (no new facts and aggs stable).
     pub fn is_converged(&self) -> bool {
         let delta_empty = self.delta.is_empty() || self.delta.iter().all(|b| b.num_rows() == 0);
@@ -1458,20 +1299,19 @@ impl FixpointState {
         if let Some(n) = self.old_len {
             return Ok(self.facts[..n.min(self.facts.len())].to_vec());
         }
-        let delta_rows: HashSet<Vec<ScalarKey>> = self
-            .delta
-            .iter()
-            .flat_map(|b| {
-                let all: Vec<usize> = (0..b.num_columns()).collect();
-                (0..b.num_rows()).map(move |row| extract_scalar_key(b, &all, row))
-            })
-            .collect();
+        let mut delta_rows: HashSet<Vec<u8>> = HashSet::new();
+        for batch in &self.delta {
+            let keys = KeyColumns::all(batch);
+            for row in 0..batch.num_rows() {
+                delta_rows.insert(keys.key(row)?);
+            }
+        }
         let mut old = Vec::new();
         for batch in &self.facts {
-            let all: Vec<usize> = (0..batch.num_columns()).collect();
+            let keys = KeyColumns::all(batch);
             let in_delta: Vec<bool> = (0..batch.num_rows())
-                .map(|row| delta_rows.contains(&extract_scalar_key(batch, &all, row)))
-                .collect();
+                .map(|row| Ok(delta_rows.contains(&keys.key(row)?)))
+                .collect::<DFResult<_>>()?;
             old.extend(split_rows(batch, &in_delta)?.1);
         }
         Ok(old)
@@ -1533,42 +1373,63 @@ impl FixpointState {
 
         // Reconcile schema from the first non-empty candidate batch.
         self.reconcile_schema(&first.schema())?;
-        // A BEST BY rule never takes the whole-row dedup path, and the row
-        // set it would describe is rewritten by every displacement below.
-        // `None` sends a stray `merge_delta` to the legacy dedup, which reads
-        // the facts themselves.
-        self.row_dedup = None;
         let criteria = resolve_best_by_columns(&self.rule_name, &self.schema, sort_criteria)?;
         self.ensure_best_index(&criteria)?;
 
         let cand = arrow::compute::concat_batches(&self.schema, &candidates).map_err(arrow_err)?;
-        let cand_keys = float_key_view(std::slice::from_ref(&cand))
-            .pop()
-            .expect("one batch in, one out");
-        let rounded_criteria = |batch: &RecordBatch, row: usize| -> Vec<ScalarKey> {
-            criteria
-                .iter()
-                .flat_map(|&(ci, _)| extract_scalar_key(batch, &[ci], row))
-                .collect()
-        };
+        let cand_keys = KeyColumns::new(&cand, &self.key_column_indices).settled();
+        let criteria_columns: Vec<usize> = criteria.iter().map(|&(ci, _)| ci).collect();
+        let cand_criteria = KeyColumns::new(&cand, &criteria_columns).settled();
 
-        // The best candidate per KEY; the earliest on an exact tie.
+        // The best candidate per KEY. Which of several equally good ones is
+        // held may not depend on the order they arrive in, so the other
+        // columns decide, as in `BestByExec`, and then the spelling.
         let cand_cmp = criteria_comparators(&cand, &cand, &criteria)?;
-        let mut best: HashMap<Vec<ScalarKey>, usize> = HashMap::new();
+        let others: Vec<BestByColumn> = (0..cand.num_columns())
+            .filter(|c| !criteria_columns.contains(c) && !self.key_column_indices.contains(c))
+            .map(|c| {
+                (
+                    c,
+                    arrow::compute::SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                )
+            })
+            .collect();
+        // Built for the first tie: most merges have none.
+        let mut tie: Option<(Vec<arrow::array::DynComparator>, KeyColumns)> = None;
+        let mut best: HashMap<Vec<u8>, usize> = HashMap::new();
         for row in 0..cand.num_rows() {
-            let key = extract_scalar_key(&cand_keys, &self.key_column_indices, row);
+            let key = cand_keys.key(row)?;
             match best.entry(key) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(row);
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => {
-                    if lex_compare(&cand_cmp, row, *o.get()).is_lt() {
+                    let held = *o.get();
+                    let mut order = lex_compare(&cand_cmp, row, held);
+                    if order.is_eq() {
+                        if tie.is_none() {
+                            tie = Some((
+                                criteria_comparators(&cand, &cand, &others)?,
+                                KeyColumns::all(&cand),
+                            ));
+                        }
+                        if let Some((others, whole)) = &tie {
+                            order = lex_compare(others, row, held);
+                            if order.is_eq() {
+                                order = whole.spelling(row, whole, held)?;
+                            }
+                        }
+                    }
+                    if order.is_lt() {
                         o.insert(row);
                     }
                 }
             }
         }
-        let mut winners: Vec<(usize, Vec<ScalarKey>)> =
+        let mut winners: Vec<(usize, Vec<u8>)> =
             best.into_iter().map(|(key, row)| (row, key)).collect();
         winners.sort_unstable_by_key(|(row, _)| *row);
 
@@ -1619,7 +1480,7 @@ impl FixpointState {
             let pos = held_pos;
             held_pos += 1;
             let strictly_better = lex_compare(&held_cmp, row, pos).is_lt();
-            let moved = slot.criteria != rounded_criteria(&cand_keys, row);
+            let moved = slot.criteria != cand_criteria.key(row)?;
             if strictly_better && moved {
                 improved_rows.push(row as u32);
                 displaced.entry(slot.batch).or_default().push(slot.row);
@@ -1655,7 +1516,7 @@ impl FixpointState {
                 &arrow_array::BooleanArray::from(keep),
             )
             .map_err(arrow_err)?;
-            self.index_best_batch(b, &criteria);
+            self.index_best_batch(b, &criteria)?;
         }
         self.compact_best_tail(&criteria)?;
 
@@ -1664,7 +1525,7 @@ impl FixpointState {
         let improved = take_rows(&cand, &self.schema, improved_rows)?;
         self.old_len = Some(self.facts.len());
         self.facts.push(improved.clone());
-        self.index_best_batch(self.facts.len() - 1, &criteria);
+        self.index_best_batch(self.facts.len() - 1, &criteria)?;
         self.delta = vec![improved];
         self.facts_bytes = self.facts.iter().map(batch_byte_size).sum();
         self.check_derived_bytes(self.facts_bytes)?;
@@ -1699,7 +1560,7 @@ impl FixpointState {
         }
         self.best_index.clear();
         for b in 0..self.facts.len() {
-            self.index_best_batch(b, criteria);
+            self.index_best_batch(b, criteria)?;
         }
         if self.best_index.len() != rows {
             return Err(datafusion::error::DataFusionError::Internal(format!(
@@ -1713,26 +1574,26 @@ impl FixpointState {
     }
 
     /// Points [`Self::best_index`] at every row of fact batch `b`.
-    fn index_best_batch(&mut self, b: usize, criteria: &[BestByColumn]) {
+    ///
+    /// # Errors
+    ///
+    /// When a fact cannot be read.
+    fn index_best_batch(&mut self, b: usize, criteria: &[BestByColumn]) -> DFResult<()> {
         let batch = &self.facts[b];
-        let keys = float_key_view(std::slice::from_ref(batch))
-            .pop()
-            .expect("one batch in, one out");
-        for row in 0..keys.num_rows() {
-            let key = extract_scalar_key(&keys, &self.key_column_indices, row);
-            let criteria = criteria
-                .iter()
-                .flat_map(|&(ci, _)| extract_scalar_key(&keys, &[ci], row))
-                .collect();
+        let keys = KeyColumns::new(batch, &self.key_column_indices).settled();
+        let columns: Vec<usize> = criteria.iter().map(|&(ci, _)| ci).collect();
+        let criteria = KeyColumns::new(batch, &columns).settled();
+        for row in 0..batch.num_rows() {
             self.best_index.insert(
-                key,
+                keys.key(row)?,
                 BestSlot {
                     batch: b,
                     row,
-                    criteria,
+                    criteria: criteria.key(row)?,
                 },
             );
         }
+        Ok(())
     }
 
     /// Drops the fact batches a displacement emptied, then merges the
@@ -1750,7 +1611,7 @@ impl FixpointState {
         if let Some(first_empty) = self.facts.iter().position(|b| b.num_rows() == 0) {
             self.facts.retain(|b| b.num_rows() > 0);
             for b in first_empty..self.facts.len() {
-                self.index_best_batch(b, criteria);
+                self.index_best_batch(b, criteria)?;
             }
         }
         while let [.., prev, last] = self.facts.as_slice() {
@@ -1761,19 +1622,19 @@ impl FixpointState {
                 arrow::compute::concat_batches(&self.schema, [prev, last]).map_err(arrow_err)?;
             self.facts.truncate(self.facts.len() - 2);
             self.facts.push(merged);
-            self.index_best_batch(self.facts.len() - 1, criteria);
+            self.index_best_batch(self.facts.len() - 1, criteria)?;
         }
         Ok(())
     }
 }
 
 /// Where a BEST BY rule's held row for one KEY sits in its facts, and that
-/// row's criteria through the rounded key view.
+/// key of its settled criteria.
 #[derive(Debug, Clone)]
 struct BestSlot {
     batch: usize,
     row: usize,
-    criteria: Vec<ScalarKey>,
+    criteria: Vec<u8>,
 }
 
 /// One comparator per BEST BY criterion between rows of `left` and `right`.
@@ -1897,210 +1758,6 @@ fn batch_byte_size(batch: &RecordBatch) -> usize {
         .iter()
         .map(|col| col.get_buffer_memory_size())
         .sum()
-}
-
-// ---------------------------------------------------------------------------
-// Float rounding for stable dedup
-// ---------------------------------------------------------------------------
-
-/// A copy of `batches` for building dedup and change-detection *keys*: every
-/// Float64 column rounded to an absolute 1e-12.
-///
-/// Values that differ only by floating-point noise from different evaluation
-/// orders must compare equal, or the fixpoint never sees an empty delta; and a
-/// value decaying toward 0 around a cycle (an `MPROD`, an `ALONG` product)
-/// only converges because it eventually rounds to 0. That is a property of the
-/// comparison, not of the data: the view is used for keys only, and the facts
-/// keep their exact values. Rounding the stored values themselves turned every
-/// magnitude below 1e-12 into 0 — an `ALONG` product of 1e-7 × 1e-7 was stored
-/// as 0.0.
-fn float_key_view(batches: &[RecordBatch]) -> Vec<RecordBatch> {
-    batches
-        .iter()
-        .map(|batch| {
-            let schema = batch.schema();
-            let has_float = schema
-                .fields()
-                .iter()
-                .any(|f| *f.data_type() == arrow_schema::DataType::Float64);
-            if !has_float {
-                return batch.clone();
-            }
-
-            let columns: Vec<arrow_array::ArrayRef> = batch
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if *schema.field(i).data_type() == arrow_schema::DataType::Float64 {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<arrow_array::Float64Array>()
-                            .unwrap();
-                        let rounded: arrow_array::Float64Array = arr
-                            .iter()
-                            .map(|v| v.map(|f| (f * 1e12).round() / 1e12))
-                            .collect();
-                        Arc::new(rounded) as arrow_array::ArrayRef
-                    } else {
-                        Arc::clone(col)
-                    }
-                })
-                .collect();
-
-            RecordBatch::try_new(schema, columns).unwrap_or_else(|_| batch.clone())
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// LeftAntiJoin delta deduplication
-// ---------------------------------------------------------------------------
-
-/// Row threshold above which the vectorized Arrow LeftAntiJoin dedup path is used.
-///
-/// Below this threshold the persistent `RowDedupState` HashSet is O(M) and
-/// avoids rebuilding the existing-row set; above it DataFusion's vectorized
-/// HashJoinExec is more cache-efficient.
-const DEDUP_ANTI_JOIN_THRESHOLD: usize = 300;
-
-/// Rows of `candidates` not already in `existing`, and each only once, using
-/// DataFusion's `HashJoinExec` (LeftAnti) with NULLs comparing equal.
-///
-/// Rows are compared through [`float_key_view`] and returned with their exact
-/// values.
-async fn arrow_left_anti_dedup(
-    candidates: Vec<RecordBatch>,
-    existing: &[RecordBatch],
-    schema: &SchemaRef,
-    task_ctx: &Arc<TaskContext>,
-) -> DFResult<Vec<RecordBatch>> {
-    // Rows are compared through the rounded key view (`float_key_view`) and
-    // returned exact: keys pick the rows, the view is never stored.
-    let candidates: Vec<RecordBatch> = candidates
-        .into_iter()
-        .filter(|b| b.num_rows() > 0)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(vec![]);
-    }
-    let exact = arrow::compute::concat_batches(schema, &candidates).map_err(arrow_err)?;
-    let keys = float_key_view(std::slice::from_ref(&exact))
-        .pop()
-        .expect("one batch in, one out");
-
-    // A single iteration may emit the same row twice: keep first occurrences.
-    let converter = RowConverter::new(
-        schema
-            .fields()
-            .iter()
-            .map(|f| SortField::new(f.data_type().clone()))
-            .collect(),
-    )
-    .map_err(arrow_err)?;
-    let rows = converter
-        .convert_columns(keys.columns())
-        .map_err(arrow_err)?;
-    let mut seen: HashSet<Box<[u8]>> = HashSet::new();
-    let first: Vec<u32> = (0..keys.num_rows())
-        .filter(|&i| seen.insert(rows.row(i).data().into()))
-        .map(|i| i as u32)
-        .collect();
-    let take_exact = |indices: Vec<u32>| -> DFResult<Vec<RecordBatch>> {
-        let idx = arrow_array::UInt32Array::from(indices);
-        let cols = exact
-            .columns()
-            .iter()
-            .map(|c| arrow::compute::take(c.as_ref(), &idx, None))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(arrow_err)?;
-        Ok(vec![
-            RecordBatch::try_new(Arc::clone(schema), cols).map_err(arrow_err)?,
-        ])
-    };
-    if existing.is_empty() || existing.iter().all(|b| b.num_rows() == 0) {
-        return take_exact(first);
-    }
-
-    // Anti-join the first occurrences' keys against the existing facts' keys,
-    // carrying each candidate's row index in a column the join does not use.
-    const ROW: &str = "__locy_candidate_row";
-    let first_idx = arrow_array::UInt32Array::from(first);
-    let mut left_cols = keys
-        .columns()
-        .iter()
-        .map(|c| arrow::compute::take(c.as_ref(), &first_idx, None))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(arrow_err)?;
-    left_cols.push(Arc::new(first_idx.clone()));
-    let mut left_fields: Vec<Arc<arrow_schema::Field>> = schema.fields().iter().cloned().collect();
-    left_fields.push(Arc::new(arrow_schema::Field::new(
-        ROW,
-        arrow_schema::DataType::UInt32,
-        false,
-    )));
-    let left_schema: SchemaRef = Arc::new(arrow_schema::Schema::new(left_fields));
-    let left_batch =
-        RecordBatch::try_new(Arc::clone(&left_schema), left_cols).map_err(arrow_err)?;
-
-    let left: Arc<dyn ExecutionPlan> =
-        MemorySourceConfig::try_new_exec(&[vec![left_batch]], Arc::clone(&left_schema), None)?;
-    let right: Arc<dyn ExecutionPlan> =
-        MemorySourceConfig::try_new_exec(&[float_key_view(existing)], Arc::clone(schema), None)?;
-
-    let on: Vec<(
-        Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-        Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    )> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            let l: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
-                datafusion::physical_plan::expressions::Column::new(field.name(), i),
-            );
-            let r: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
-                datafusion::physical_plan::expressions::Column::new(field.name(), i),
-            );
-            (l, r)
-        })
-        .collect();
-
-    if on.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let join = HashJoinExec::try_new(
-        left,
-        right,
-        on,
-        None,
-        &JoinType::LeftAnti,
-        None,
-        PartitionMode::CollectLeft,
-        datafusion::common::NullEquality::NullEqualsNull,
-        // null_aware = false: this is a set-difference dedup (NOT EXISTS), not a
-        // SQL NOT-IN. `NullEqualsNull` already makes NULL keys dedup against NULL
-        // keys; enabling null-aware semantics would wrongly annihilate all rows
-        // whenever the existing-fact side contains a NULL key.
-        false,
-    )?;
-
-    let join_arc: Arc<dyn ExecutionPlan> = Arc::new(join);
-    let mut reservation = operator_reservation("FixpointExec", 0, task_ctx);
-    let anti = collect_all_partitions(&join_arc, task_ctx.clone(), &mut reservation).await?;
-    let mut survivors: Vec<u32> = anti
-        .iter()
-        .filter_map(|b| {
-            b.column_by_name(ROW)?
-                .as_any()
-                .downcast_ref::<arrow_array::UInt32Array>()
-                .map(|a| a.values().to_vec())
-        })
-        .flatten()
-        .collect();
-    survivors.sort_unstable();
-    take_exact(survivors)
 }
 
 // ---------------------------------------------------------------------------
@@ -2485,9 +2142,7 @@ async fn run_fixpoint_loop(
                     .merge_fold_contributions(all_candidates, &task_ctx)
                     .await?
             } else {
-                states[rule_idx]
-                    .merge_delta(all_candidates, Some(Arc::clone(&task_ctx)))
-                    .await?
+                states[rule_idx].merge_delta(all_candidates)?
             };
             let merge_elapsed = merge_started.elapsed();
             if changed {
@@ -2868,10 +2523,7 @@ async fn record_provenance(
 
     for delta_batch in state.all_delta() {
         let (hash_indices, key_indices) = yield_positions_in(rule, &delta_batch.schema())?;
-        let key_columns: Vec<arrow_array::ArrayRef> = key_indices
-            .iter()
-            .map(|&i| Arc::clone(delta_batch.column(i)))
-            .collect();
+        let key_columns = KeyColumns::new(delta_batch, &key_indices);
         let resolver = super::locy_lineage::RefResolver::new(
             rule,
             delta_batch,
@@ -2879,15 +2531,15 @@ async fn record_provenance(
         )?;
         let derivation_indices =
             derivation_hash_indices(rule, &hash_indices, &delta_batch.schema());
+        let derivations = KeyColumns::new(delta_batch, &derivation_indices);
+        let candidates = KeyColumns::new(delta_batch, &hash_indices);
         for row_idx in 0..delta_batch.num_rows() {
-            let row_hash =
-                provenance_fact_hash(&rule.name, delta_batch, &derivation_indices, row_idx);
+            let row_hash = named_fact(&rule.name, &derivations, row_idx)?;
             let fact_row = batch_row_to_value_map(delta_batch, row_idx)?;
-            let clause_index =
-                find_clause_for_row(rule, &attribution, delta_batch, &hash_indices, row_idx)?;
+            let candidate_key = candidates.key(row_idx)?;
+            let clause_index = find_clause_for_row(rule, &attribution, &candidate_key)?;
 
             let (mut support, fact_key) = row_provenance(&resolver, &key_columns, row_idx)?;
-            let candidate_key = extract_scalar_key(delta_batch, &hash_indices, row_idx);
             if let Some(more) = transient.get(&candidate_key) {
                 support.extend(more.iter().cloned());
             }
@@ -2929,7 +2581,7 @@ async fn record_provenance(
                 )?,
             };
             if top_k_proofs > 0 {
-                let fact = top_k_fact_hash(&entry.rule_name, &entry.fact_key);
+                let fact = fact_named(&entry.rule_name, &entry.fact_key);
                 topk_acc.accumulate(&entry, &fact);
                 tracker.record_top_k(fact, entry, top_k_proofs);
             } else {
@@ -2965,7 +2617,7 @@ impl TopKProofAccumulator {
     }
 
     /// Adds `entry` as a proof of the fact `fact` (its
-    /// [`top_k_fact_hash`]), its referenced facts as its base variables. A
+    /// [`fact_named`]), its referenced facts as its base variables. A
     /// derivation added again (refined by a later iteration) replaces its
     /// earlier proof.
     fn accumulate(&mut self, entry: &ProvenanceAnnotation, fact: &[u8]) {
@@ -2973,7 +2625,7 @@ impl TopKProofAccumulator {
         for term in &entry.support {
             let rv = *self
                 .base_rv_interner
-                .entry(top_k_fact_hash(&term.source_rule, &term.base_fact_id))
+                .entry(fact_named(&term.source_rule, &term.base_fact_id))
                 .or_insert_with(|| {
                     let r = uni_locy::BaseRv(self.next_rv);
                     self.next_rv += 1;
@@ -3295,8 +2947,8 @@ fn row_weight(fact_row: &HashMap<String, Value>, column: Option<&str>) -> Option
 fn transient_support(
     rule: &FixpointRulePlan,
     clause_candidates: &[Vec<RecordBatch>],
-) -> DFResult<HashMap<Vec<ScalarKey>, Vec<ProofTerm>>> {
-    let mut support: HashMap<Vec<ScalarKey>, Vec<ProofTerm>> = HashMap::new();
+) -> DFResult<HashMap<Vec<u8>, Vec<ProofTerm>>> {
+    let mut support: HashMap<Vec<u8>, Vec<ProofTerm>> = HashMap::new();
     for batch in clause_candidates
         .iter()
         .flatten()
@@ -3311,8 +2963,9 @@ fn transient_support(
             continue;
         }
         let (indices, _) = yield_positions_in(rule, &batch.schema())?;
+        let keys = KeyColumns::new(batch, &indices);
         for row in 0..batch.num_rows() {
-            let key = extract_scalar_key(batch, &indices, row);
+            let key = keys.key(row)?;
             if support.contains_key(&key) {
                 continue;
             }
@@ -3332,7 +2985,7 @@ fn transient_support(
 
 /// Each candidate row's model-feature values, by column name, keyed by the
 /// row's yield columns (see [`transient_features`]).
-type FeatureValues = HashMap<Vec<ScalarKey>, Vec<(String, Value)>>;
+type FeatureValues = HashMap<Vec<u8>, Vec<(String, Value)>>;
 
 /// The model-feature columns
 /// ([`FEATURE_COL_PREFIX`](uni_locy::FEATURE_COL_PREFIX)) of an iteration's
@@ -3371,8 +3024,9 @@ fn transient_features(
             continue;
         }
         let (indices, _) = yield_positions_in(rule, &schema)?;
+        let keys = KeyColumns::new(batch, &indices);
         for row in 0..batch.num_rows() {
-            let key = extract_scalar_key(batch, &indices, row);
+            let key = keys.key(row)?;
             if features.contains_key(&key) {
                 continue;
             }
@@ -3423,7 +3077,7 @@ fn proof_term(r: super::locy_lineage::RefTerm) -> ProofTerm {
 /// a fact of a rule without a PROB column is certain, of probability 1.
 fn row_provenance(
     resolver: &super::locy_lineage::RefResolver<'_>,
-    key_columns: &[arrow_array::ArrayRef],
+    key_columns: &KeyColumns,
     row: usize,
 ) -> DFResult<(Vec<ProofTerm>, Vec<u8>)> {
     let support = if resolver.is_empty() {
@@ -3444,11 +3098,6 @@ fn row_provenance(
 // Provenance fact identity
 // ---------------------------------------------------------------------------
 
-/// Build a byte key that uniquely identifies a row across all columns.
-pub(crate) fn fact_hash_key(batch: &RecordBatch, all_indices: &[usize], row_idx: usize) -> Vec<u8> {
-    format!("{:?}", extract_scalar_key(batch, all_indices, row_idx)).into_bytes()
-}
-
 /// The key a derived fact's provenance is recorded and looked up under: its
 /// rule's name and its row.
 ///
@@ -3456,16 +3105,15 @@ pub(crate) fn fact_hash_key(batch: &RecordBatch, all_indices: &[usize], row_idx:
 /// store kept whichever rule recorded it first, so EXPLAIN of the other rule
 /// silently lost that fact, and a support term could point at the wrong rule's
 /// derivation.
-pub(crate) fn provenance_fact_hash(
-    rule_name: &str,
-    batch: &RecordBatch,
-    all_indices: &[usize],
-    row_idx: usize,
-) -> Vec<u8> {
+///
+/// # Errors
+///
+/// When a cell cannot be read.
+pub(crate) fn named_fact(rule_name: &str, columns: &KeyColumns, row: usize) -> DFResult<Vec<u8>> {
     let mut key = rule_name.as_bytes().to_vec();
     key.push(0);
-    key.extend(fact_hash_key(batch, all_indices, row_idx));
-    key
+    columns.push(row, &mut key)?;
+    Ok(key)
 }
 
 /// The columns a derivation's provenance is recorded under.
@@ -3623,32 +3271,33 @@ pub(crate) async fn record_provenance_nonrecursive(
 ) -> DFResult<()> {
     let weight_column = derivation_weight_column(rule);
     let mut topk_acc = TopKProofAccumulator::new();
+    let shown = shown_spellings(rule, tagged_clause_facts)?;
 
     // Record provenance for each clause's facts.
     for (clause_index, batches) in tagged_clause_facts {
         for batch in batches {
             let (hash_indices, key_indices) = yield_positions_in(rule, &batch.schema())?;
-            let key_columns: Vec<arrow_array::ArrayRef> = key_indices
-                .iter()
-                .map(|&i| Arc::clone(batch.column(i)))
-                .collect();
+            let key_columns = KeyColumns::new(batch, &key_indices);
             let resolver = super::locy_lineage::RefResolver::new(
                 rule,
                 batch,
                 super::locy_lineage::RefScope::All,
             )?;
             let derivation_indices = derivation_hash_indices(rule, &hash_indices, &batch.schema());
+            let derivations = KeyColumns::new(batch, &derivation_indices);
             for row_idx in 0..batch.num_rows() {
-                let row_hash =
-                    provenance_fact_hash(&rule.name, batch, &derivation_indices, row_idx);
+                let row_hash = named_fact(&rule.name, &derivations, row_idx)?;
                 // The body row: the model call is looked up by its features,
                 // which the fact the annotation describes does not carry.
                 let invocation_row = batch_row_to_value_map(batch, row_idx)?;
-                let fact_row: HashMap<String, Value> = invocation_row
+                let mut fact_row: HashMap<String, Value> = invocation_row
                     .iter()
                     .filter(|(name, _)| !super::locy_lineage::is_transient_column(name))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
+                if let Some(spelling) = shown.get(&row_hash) {
+                    fact_row.extend(spelling.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
 
                 let (support, fact_key) = row_provenance(&resolver, &key_columns, row_idx)?;
                 let proof_probability = compute_proof_probability(
@@ -3687,7 +3336,7 @@ pub(crate) async fn record_provenance_nonrecursive(
                     )?,
                 };
                 if top_k_proofs > 0 {
-                    let fact = top_k_fact_hash(&entry.rule_name, &entry.fact_key);
+                    let fact = fact_named(&entry.rule_name, &entry.fact_key);
                     topk_acc.accumulate(&entry, &fact);
                     tracker.record_top_k(fact, entry, top_k_proofs);
                 } else {
@@ -3699,6 +3348,66 @@ pub(crate) async fn record_provenance_nonrecursive(
 
     topk_acc.emit_warning_if_any(rule, top_k_proofs, warnings_slot);
     Ok(())
+}
+
+/// The yield values each fact of a non-recursive rule shows, by its
+/// [`named_fact`], for the facts derived in more than one spelling.
+///
+/// # Errors
+///
+/// When a cell cannot be read or a batch lacks a yield column.
+fn shown_spellings(
+    rule: &FixpointRulePlan,
+    tagged_clause_facts: &[(usize, Vec<RecordBatch>)],
+) -> DFResult<HashMap<Vec<u8>, HashMap<String, Value>>> {
+    /// A fact's row to show, and whether another spelled it differently.
+    struct Shown {
+        batch: usize,
+        row: usize,
+        respelled: bool,
+    }
+    let mut batches = Vec::new();
+    for batch in tagged_clause_facts.iter().flat_map(|(_, batches)| batches) {
+        let (yields, _) = yield_positions_in(rule, &batch.schema())?;
+        let derivations = derivation_hash_indices(rule, &yields, &batch.schema());
+        let values = KeyColumns::new(batch, &yields);
+        batches.push((batch, yields, KeyColumns::new(batch, &derivations), values));
+    }
+    if !batches.iter().any(|(.., values)| values.respells()) {
+        return Ok(HashMap::new());
+    }
+    let mut shown: HashMap<Vec<u8>, Shown> = HashMap::new();
+    for (b, (batch, _, derivations, values)) in batches.iter().enumerate() {
+        for row in 0..batch.num_rows() {
+            match shown.entry(named_fact(&rule.name, derivations, row)?) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Shown {
+                        batch: b,
+                        row,
+                        respelled: false,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let held = slot.get_mut();
+                    let order = values.spelling(row, &batches[held.batch].3, held.row)?;
+                    held.respelled |= order.is_ne();
+                    if order.is_lt() {
+                        (held.batch, held.row) = (b, row);
+                    }
+                }
+            }
+        }
+    }
+    shown
+        .into_iter()
+        .filter(|(_, shown)| shown.respelled)
+        .map(|(fact, shown)| {
+            let (batch, yields, ..) = &batches[shown.batch];
+            let row =
+                batch_row_to_value_map(&batch.project(yields).map_err(arrow_err)?, shown.row)?;
+            Ok((fact, row))
+        })
+        .collect()
 }
 
 /// The clause that produced each of this iteration's candidate rows, keyed by
@@ -3714,23 +3423,22 @@ pub(crate) async fn record_provenance_nonrecursive(
 fn clause_attribution(
     rule: &FixpointRulePlan,
     clause_candidates: &[Vec<RecordBatch>],
-) -> DFResult<HashMap<Vec<ScalarKey>, usize>> {
-    let mut attribution: HashMap<Vec<ScalarKey>, usize> = HashMap::new();
+) -> DFResult<HashMap<Vec<u8>, usize>> {
+    let mut attribution: HashMap<Vec<u8>, usize> = HashMap::new();
     for (clause_idx, batches) in clause_candidates.iter().enumerate() {
         for batch in batches.iter().filter(|b| b.num_rows() > 0) {
             let (indices, _) = yield_positions_in(rule, &batch.schema())?;
+            let keys = KeyColumns::new(batch, &indices);
             for row in 0..batch.num_rows() {
-                attribution
-                    .entry(extract_scalar_key(batch, &indices, row))
-                    .or_insert(clause_idx);
+                attribution.entry(keys.key(row)?).or_insert(clause_idx);
             }
         }
     }
     Ok(attribution)
 }
 
-/// The clause that produced row `row_idx` of `delta_batch`, whose yield
-/// columns sit at `hash_indices` (resolved by name).
+/// The clause that produced the delta row whose yield columns have the key
+/// `key`.
 ///
 /// Columns were compared by position, and a candidate batch whose column
 /// count differed from the yield schema's was skipped; a row no clause
@@ -3744,21 +3452,16 @@ fn clause_attribution(
 /// Fails when no clause's candidates hold the row.
 fn find_clause_for_row(
     rule: &FixpointRulePlan,
-    attribution: &HashMap<Vec<ScalarKey>, usize>,
-    delta_batch: &RecordBatch,
-    hash_indices: &[usize],
-    row_idx: usize,
+    attribution: &HashMap<Vec<u8>, usize>,
+    key: &[u8],
 ) -> DFResult<usize> {
-    attribution
-        .get(&extract_scalar_key(delta_batch, hash_indices, row_idx))
-        .copied()
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Internal(format!(
-                "rule '{}': a derived fact matches none of the iteration's clause \
+    attribution.get(key).copied().ok_or_else(|| {
+        datafusion::error::DataFusionError::Internal(format!(
+            "rule '{}': a derived fact matches none of the iteration's clause \
                  candidates; its clause cannot be attributed",
-                rule.name
-            ))
-        })
+            rule.name
+        ))
+    })
 }
 
 /// Convert a single row from a `RecordBatch` at `row_idx` into a `HashMap<String, Value>`.
@@ -6792,7 +6495,7 @@ mod tests {
         let mut state = FixpointState::new("test".into(), schema, vec![0], 1_000_000, None, false);
 
         let batch = make_batch(&["a", "b", "c"], &[1, 2, 3]);
-        let changed = state.merge_delta(vec![batch], None).await.unwrap();
+        let changed = state.merge_delta(vec![batch]).unwrap();
 
         assert!(changed);
         assert_eq!(state.all_facts().len(), 1);
@@ -6807,11 +6510,11 @@ mod tests {
         let mut state = FixpointState::new("test".into(), schema, vec![0], 1_000_000, None, false);
 
         let batch1 = make_batch(&["a", "b"], &[1, 2]);
-        state.merge_delta(vec![batch1], None).await.unwrap();
+        state.merge_delta(vec![batch1]).unwrap();
 
         // Same rows again
         let batch2 = make_batch(&["a", "b"], &[1, 2]);
-        let changed = state.merge_delta(vec![batch2], None).await.unwrap();
+        let changed = state.merge_delta(vec![batch2]).unwrap();
         assert!(!changed);
         assert!(
             state.all_delta().is_empty() || state.all_delta().iter().all(|b| b.num_rows() == 0)
@@ -6824,11 +6527,11 @@ mod tests {
         let mut state = FixpointState::new("test".into(), schema, vec![0], 1_000_000, None, false);
 
         let batch1 = make_batch(&["a", "b"], &[1, 2]);
-        state.merge_delta(vec![batch1], None).await.unwrap();
+        state.merge_delta(vec![batch1]).unwrap();
 
         // "a":1 is duplicate, "c":3 is new
         let batch2 = make_batch(&["a", "c"], &[1, 3]);
-        let changed = state.merge_delta(vec![batch2], None).await.unwrap();
+        let changed = state.merge_delta(vec![batch2]).unwrap();
         assert!(changed);
 
         // Delta should have only "c":3
@@ -6846,38 +6549,37 @@ mod tests {
         let mut state = FixpointState::new("test".into(), schema, vec![0], 1_000_000, None, false);
 
         let batch = make_batch(&["a"], &[1]);
-        state.merge_delta(vec![batch], None).await.unwrap();
+        state.merge_delta(vec![batch]).unwrap();
 
         // Empty candidates → converged
-        let changed = state.merge_delta(vec![], None).await.unwrap();
+        let changed = state.merge_delta(vec![]).unwrap();
         assert!(!changed);
         assert!(state.is_converged());
     }
 
-    // --- RowDedupState tests ---
+    // --- SeenFacts tests ---
 
     #[test]
     fn test_row_dedup_persistent_across_calls() {
-        // RowDedupState should remember rows from the first call so the second
+        // It remembers rows from the first call so the second
         // call does not re-accept them (O(M) per iteration, no facts re-scan).
-        let schema = test_schema();
-        let mut rd = RowDedupState::try_new(&schema).expect("schema should be supported");
+        let mut rd = SeenFacts::settled();
 
         let batch1 = make_batch(&["a", "b"], &[1, 2]);
-        let delta1 = rd.compute_delta(&[batch1], &schema).unwrap();
+        let delta1 = rd.admit(&[batch1]).unwrap();
         // First call: both rows are new.
         let rows1: usize = delta1.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows1, 2);
 
         // Second call with same rows: seen set already has them → empty delta.
         let batch2 = make_batch(&["a", "b"], &[1, 2]);
-        let delta2 = rd.compute_delta(&[batch2], &schema).unwrap();
+        let delta2 = rd.admit(&[batch2]).unwrap();
         let rows2: usize = delta2.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows2, 0);
 
         // Third call with one old + one new: only the new row is returned.
         let batch3 = make_batch(&["a", "c"], &[1, 3]);
-        let delta3 = rd.compute_delta(&[batch3], &schema).unwrap();
+        let delta3 = rd.admit(&[batch3]).unwrap();
         let rows3: usize = delta3.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows3, 1);
     }
@@ -6891,7 +6593,7 @@ mod tests {
             Field::new("a", DataType::Utf8, true),
             Field::new("b", DataType::Int64, true),
         ]));
-        let mut rd = RowDedupState::try_new(&schema).expect("schema should be supported");
+        let mut rd = SeenFacts::settled();
 
         // Two rows: (NULL, 1) and (NULL, 1) — same NULLs → duplicate.
         let batch_nulls = RecordBatch::try_new(
@@ -6902,7 +6604,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let delta = rd.compute_delta(&[batch_nulls], &schema).unwrap();
+        let delta = rd.admit(&[batch_nulls]).unwrap();
         let rows: usize = delta.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 1, "two identical NULL rows should be deduped to one");
 
@@ -6915,7 +6617,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let delta2 = rd.compute_delta(&[batch_diff], &schema).unwrap();
+        let delta2 = rd.admit(&[batch_diff]).unwrap();
         let rows2: usize = delta2.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows2, 1, "(NULL, 2) is distinct from (NULL, 1)");
     }
@@ -6923,12 +6625,11 @@ mod tests {
     #[test]
     fn test_row_dedup_within_candidate_dedup() {
         // Duplicate rows within a single candidate batch should be collapsed to one.
-        let schema = test_schema();
-        let mut rd = RowDedupState::try_new(&schema).expect("schema should be supported");
+        let mut rd = SeenFacts::settled();
 
         // Batch with three rows: a:1, a:1, b:2 — "a:1" appears twice.
         let batch = make_batch(&["a", "a", "b"], &[1, 1, 2]);
-        let delta = rd.compute_delta(&[batch], &schema).unwrap();
+        let delta = rd.admit(&[batch]).unwrap();
         let rows: usize = delta.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 2, "within-batch dup should be collapsed: a:1, b:2");
     }
@@ -6936,7 +6637,7 @@ mod tests {
     // --- Float rounding tests ---
 
     #[test]
-    fn test_float_key_view_near_duplicates() {
+    fn test_settled_facts_near_duplicates() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("name", DataType::Utf8, true),
             Field::new("dist", DataType::Float64, true),
@@ -6950,15 +6651,9 @@ mod tests {
         )
         .unwrap();
 
-        let rounded = float_key_view(&[batch]);
-        assert_eq!(rounded.len(), 1);
-        let col = rounded[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        // Both should round to same value
-        assert_eq!(col.value(0), col.value(1));
+        // Both settle on one value, and are one fact.
+        let facts = SeenFacts::settled().admit(&[batch]).unwrap();
+        assert_eq!(facts[0].num_rows(), 1);
     }
 
     // --- DerivedScanRegistry tests ---
@@ -7063,7 +6758,7 @@ mod tests {
         let mut state = FixpointState::new("test".into(), schema, vec![0], 1, None, false);
 
         let batch = make_batch(&["a", "b", "c"], &[1, 2, 3]);
-        let result = state.merge_delta(vec![batch], None).await;
+        let result = state.merge_delta(vec![batch]);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("memory limit"), "Error was: {}", err);
@@ -7136,8 +6831,9 @@ mod tests {
         }]
     }
 
-    fn acc_key(name: &str) -> (Vec<ScalarKey>, String) {
-        (vec![ScalarKey::Utf8(name.to_string())], "prob".to_string())
+    /// The accumulator of `prob` for the group `name`.
+    fn acc(agg: &MonotonicAggState, name: &str) -> Option<f64> {
+        agg.accumulator(&make_f64_batch(&[name], &[0.0]), 0, "prob")
     }
 
     #[test]
@@ -7148,7 +6844,7 @@ mod tests {
             .update(&[0], &[batch], false, SemiringKind::AddMultProb)
             .unwrap();
         assert!(changed);
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.3).abs() < 1e-10, "expected 0.3, got {}", val);
     }
 
@@ -7162,7 +6858,7 @@ mod tests {
         let batch2 = make_f64_batch(&["a"], &[0.5]);
         agg.update(&[0], &[batch2], false, SemiringKind::AddMultProb)
             .unwrap();
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.65).abs() < 1e-10, "expected 0.65, got {}", val);
     }
 
@@ -7174,7 +6870,7 @@ mod tests {
             .update(&[0], &[batch], false, SemiringKind::AddMultProb)
             .unwrap();
         assert!(changed);
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.6).abs() < 1e-10, "expected 0.6, got {}", val);
     }
 
@@ -7188,7 +6884,7 @@ mod tests {
         let batch2 = make_f64_batch(&["a"], &[0.8]);
         agg.update(&[0], &[batch2], false, SemiringKind::AddMultProb)
             .unwrap();
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.48).abs() < 1e-10, "expected 0.48, got {}", val);
     }
 
@@ -7231,8 +6927,8 @@ mod tests {
         agg.update(&[0], &[batch2], false, SemiringKind::AddMultProb)
             .unwrap();
 
-        let val_a = agg.get_accumulator(&acc_key("a")).unwrap();
-        let val_b = agg.get_accumulator(&acc_key("b")).unwrap();
+        let val_a = acc(&agg, "a").unwrap();
+        let val_b = acc(&agg, "b").unwrap();
         assert!(
             (val_a - 0.65).abs() < 1e-10,
             "expected a=0.65, got {}",
@@ -7252,7 +6948,7 @@ mod tests {
         agg.update(&[0], &[batch2], false, SemiringKind::AddMultProb)
             .unwrap();
 
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.0).abs() < 1e-10, "expected 0.0, got {}", val);
 
         // Further updates don't change the absorbing zero
@@ -7272,7 +6968,7 @@ mod tests {
         let batch = make_f64_batch(&["a"], &[1.5]);
         agg.update(&[0], &[batch], false, SemiringKind::AddMultProb)
             .unwrap();
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 1.0).abs() < 1e-10, "expected 1.0, got {}", val);
     }
 
@@ -7286,7 +6982,7 @@ mod tests {
         let batch2 = make_f64_batch(&["a"], &[1.0]);
         agg.update(&[0], &[batch2], false, SemiringKind::AddMultProb)
             .unwrap();
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 1.0).abs() < 1e-10, "expected 1.0, got {}", val);
     }
 
@@ -7326,7 +7022,7 @@ mod tests {
         let batch = make_f64_batch(&["a"], &[0.5]);
         let result = agg.update(&[0], &[batch], true, SemiringKind::AddMultProb);
         assert!(result.is_ok());
-        let val = agg.get_accumulator(&acc_key("a")).unwrap();
+        let val = acc(&agg, "a").unwrap();
         assert!((val - 0.5).abs() < 1e-10, "expected 0.5, got {}", val);
     }
 
@@ -7408,8 +7104,9 @@ mod tests {
         ];
         let attribution = clause_attribution(&rule, &clause_candidates).unwrap();
         let (hash_indices, _) = yield_positions_in(&rule, &delta.schema()).unwrap();
+        let key = KeyColumns::new(&delta, &hash_indices).key(0).unwrap();
         assert_eq!(
-            find_clause_for_row(&rule, &attribution, &delta, &hash_indices, 0).unwrap(),
+            find_clause_for_row(&rule, &attribution, &key).unwrap(),
             1,
             "the fact is clause 1's candidate"
         );
@@ -7429,8 +7126,9 @@ mod tests {
         let other = vec![vec![r_batch(["a", "p"], true, &[("y", 0.3)])]];
         let attribution = clause_attribution(&rule, &other).unwrap();
         let (hash_indices, _) = yield_positions_in(&rule, &delta.schema()).unwrap();
+        let key = KeyColumns::new(&delta, &hash_indices).key(0).unwrap();
         assert!(
-            find_clause_for_row(&rule, &attribution, &delta, &hash_indices, 0).is_err(),
+            find_clause_for_row(&rule, &attribution, &key).is_err(),
             "a fact absent from every clause's candidates has no clause"
         );
     }

@@ -8,9 +8,9 @@
 //! is consumed and removed from the output schema.
 
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_accounted, compute_plan_properties, concat_accounted,
-    extract_scalar_key, operator_reservation,
+    arrow_err, collect_accounted, compute_plan_properties, concat_accounted, operator_reservation,
 };
+use crate::query::df_graph::locy_keys::{KeyColumns, KeyIndex};
 use arrow::compute::filter as arrow_filter;
 use arrow_array::{BooleanArray, Int64Array, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -19,7 +19,6 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskCo
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
-use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -162,25 +161,29 @@ impl ExecutionPlan for PriorityExec {
                 })?;
 
             // Group by key columns → find max priority per group
-            let mut group_max: HashMap<Vec<ScalarKey>, i64> = HashMap::new();
+            let keys = KeyColumns::new(&batch, &key_indices);
+            let mut index = KeyIndex::default();
+            let mut group_max: Vec<i64> = Vec::new();
+            let mut group_of = Vec::with_capacity(batch.num_rows());
+            let mut key = Vec::new();
             for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(&batch, &key_indices, row_idx);
+                key.clear();
+                keys.push(row_idx, &mut key)?;
+                let (group, new) = index.insert(&key);
                 let prio = priority_col.value(row_idx);
-                let entry = group_max.entry(key).or_insert(i64::MIN);
-                if prio > *entry {
-                    *entry = prio;
+                if new {
+                    group_max.push(prio);
+                } else {
+                    group_max[group] = group_max[group].max(prio);
                 }
+                group_of.push(group);
             }
 
             // Build filter mask: keep rows where priority == max for their group
-            let keep: Vec<bool> = (0..batch.num_rows())
-                .map(|row_idx| {
-                    let key = extract_scalar_key(&batch, &key_indices, row_idx);
-                    let prio = priority_col.value(row_idx);
-                    group_max
-                        .get(&key)
-                        .is_some_and(|&max_prio| prio == max_prio)
-                })
+            let keep: Vec<bool> = group_of
+                .iter()
+                .enumerate()
+                .map(|(row_idx, &group)| priority_col.value(row_idx) == group_max[group])
                 .collect();
 
             let filter_mask = BooleanArray::from(keep);
