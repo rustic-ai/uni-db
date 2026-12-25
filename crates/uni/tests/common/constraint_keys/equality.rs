@@ -327,8 +327,7 @@ async fn typed_columns_collide_after_conversion() -> Result<()> {
 }
 
 /// The key a constraint compares and the key `DISTINCT` groups by follow one
-/// rule, except where openCypher separates equality from equivalence and where
-/// a zoned value is written in two offsets.
+/// rule, except where openCypher separates equality from equivalence.
 #[tokio::test]
 async fn constraint_and_grouping_keys_agree() -> Result<()> {
     /// Pairs the two rules tell apart, as `(a, b, key equal, one group)`.
@@ -338,29 +337,26 @@ async fn constraint_and_grouping_keys_agree() -> Result<()> {
         ("[0.0 / 0.0]", "[0.0 / 0.0]", false, true),
         ("[1, null]", "[1, null]", false, true),
         ("{a: null}", "{a: null}", false, true),
-        // One instant in two offsets: equal, and two groups.
-        ("time('10:00:00Z')", "time('11:00:00+01:00')", true, false),
-        (
-            "datetime('2020-01-01T10:00:00Z')",
-            "datetime('2020-01-01T11:00:00+01:00')",
-            true,
-            false,
-        ),
+    ];
+    /// Values [`PAIRS`] does not have, most of them nested.
+    const NESTED: &[(&str, &str, bool)] = &[
+        // One instant in two offsets is one value, at any depth.
+        ("time('10:00:00Z')", "time('11:00:00+01:00')", true),
         (
             "[datetime('2020-01-01T10:00:00Z')]",
             "[datetime('2020-01-01T11:00:00+01:00')]",
             true,
-            false,
         ),
         (
             "{t: datetime('2020-01-01T10:00:00Z')}",
             "{t: datetime('2020-01-01T11:00:00+01:00')}",
             true,
+        ),
+        (
+            "{t: datetime('2020-01-01T10:00:00Z')}",
+            "{t: datetime('2020-01-01T11:00:00Z')}",
             false,
         ),
-    ];
-    /// Nested values [`PAIRS`] does not have.
-    const NESTED: &[(&str, &str, bool)] = &[
         ("{a: 1}", "{a: 1.0}", true),
         ("{a: 1, b: 2}", "{b: 2, a: 1}", true),
         ("{a: 1}", "{a: 1, b: 2}", false),

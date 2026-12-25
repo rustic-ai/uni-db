@@ -316,3 +316,6 @@ pub mod quoted_variable_columns;
 
 // Case matters for labels and relationship types, on every route.
 pub mod names_differing_in_case;
+
+// Equal values are one to MERGE, DISTINCT, joins, windows and CASE.
+pub mod equal_values_are_one;

@@ -3,7 +3,7 @@
 //! `n IN [n]` returned **false** — the same node, in the same row, was not a
 //! member of a one-element list containing itself. `n = n` was true throughout,
 //! which is why this survived: the planner lowers `=` on nodes to a VID
-//! comparison, so only the paths routed through `cypher_eq` (`IN`, list
+//! comparison, so only the paths that compare values (`IN`, list
 //! membership) saw the structural comparison that `#[derive(PartialEq)]` on
 //! `Node` provides — vid *and* labels *and* the full property map.
 //!
