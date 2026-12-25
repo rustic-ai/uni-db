@@ -31,33 +31,6 @@ use uni_query::query::df_graph::locy_sequence::{
 };
 use uni_query::query::df_graph::{DerivedFactSource, LocyExecutionContext};
 
-/// Copy `parent`'s deadline and cancellation token onto a derived context.
-///
-/// The Locy paths build a fresh `GraphExecutionContext` when a transaction
-/// changes L0 visibility. That constructor takes no budget, so the derived
-/// context would start unbounded even though it stands in for the parent for
-/// the rest of the query. See issue #207.
-fn carry_budget(
-    mut ctx: uni_query::query::df_graph::GraphExecutionContext,
-    parent: &uni_query::query::df_graph::GraphExecutionContext,
-) -> uni_query::query::df_graph::GraphExecutionContext {
-    if let Some(deadline) = parent.deadline_for_host() {
-        ctx = ctx.with_deadline(deadline);
-    }
-    if let Some(token) = parent.cancellation_token_for_host() {
-        ctx = ctx.with_cancellation_token(token);
-    }
-    // Counters travel with the budget. `GraphExecutionContext::with_parts`
-    // defaults them to `None`, so a context rebuilt here silently stopped
-    // counting — which made `tx.locy(...)` under-report against
-    // `session.locy(...)`, since only the transaction path rebuilds one.
-    ctx = ctx.with_counters(parent.counters().cloned());
-    // And the statement's memory pool, so a procedure called from a rebuilt
-    // context charges the same budget.
-    ctx = ctx.with_memory_pool(parent.memory_pool().cloned());
-    ctx
-}
-
 /// Session-level registry for pre-compiled Locy rules.
 ///
 /// Rules registered here are automatically merged into subsequent `evaluate()`
@@ -2554,16 +2527,11 @@ impl<'a> NativeExecutionAdapter<'a> {
                 transaction_l0: active_l0,
                 pending_flush_l0s,
             };
-            // Derived from `self.graph_ctx`, so it inherits that context's
-            // budget too: otherwise it silently drops the deadline (#207).
-            return Arc::new(carry_budget(
-                uni_query::query::df_graph::GraphExecutionContext::with_l0_context(
-                    self.effective_storage(),
-                    l0_ctx,
-                    self.graph_ctx.property_manager().clone(),
-                    Arc::clone(self.graph_ctx.planner_env()),
-                ),
-                &self.graph_ctx,
+            // The program's state over another L0 view (#207).
+            return Arc::new(self.graph_ctx.nested(
+                self.effective_storage(),
+                l0_ctx,
+                Arc::clone(self.graph_ctx.planner_env()),
             ));
         }
         self.graph_ctx.clone()

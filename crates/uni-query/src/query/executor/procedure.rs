@@ -1140,49 +1140,14 @@ impl Executor {
             yield_items,
         );
 
-        // The version-pinned storage inside a transaction, as the outer
-        // query's own scans use: the live manager let a declared procedure's
-        // body read rows another session committed and flushed after the
-        // transaction began.
-        let mut host = crate::query::executor::procedure_host::QueryProcedureHost::from_components(
-            self.effective_storage(),
-            Some(Arc::clone(&self.algo_registry)),
-            self.procedure_registry.clone(),
-        )
-        // The body's executor is a child of this one: the database's
-        // configuration (`strict_schema`, the file sandbox, limits), custom
-        // functions and planning environment carry into it.
-        .with_parent_executor(Arc::new(self.child()));
-        // FU-1 / M11 #6: attach the outer executor's writer handle so
-        // declared `WRITE`-mode procedures synthesized by
-        // `CypherProcedureSynthesizer` can mutate via the write-enabled
-        // inner-query host. The simple-Executor path
-        // (`from_components`) is what the procedure_call -> stream
-        // pipeline lands on for top-level `CALL <declared.qname>()`
-        // invocations.
-        if let Some(writer) = &self.writer {
-            host = host.with_writer(Arc::clone(writer));
-        }
-        host = host.with_property_manager(self.live_property_manager());
-        host = host.with_statement_resources(
-            Arc::clone(&self.counters),
-            Arc::clone(&self.query_runtime()?.memory_pool),
-        );
-        // A declared procedure runs its body as an inner query, inside this
-        // poll and under `block_in_place`, where the caller's timeout and
-        // cancellation cannot reach it. Without the budget the body ran to
-        // completion on a fresh `query_timeout` and ignored the token.
-        let (deadline, token) = self.procedure_budget(ctx);
-        let caller_deadline = deadline.effective();
-        host = host.with_budget(deadline, token);
-        // Same reasoning as the graphRef resolver below: every row-path plugin
-        // procedure (including `uni.graph.project`'s Cypher mode and every
-        // `CypherProcedureSynthesizer`-declared procedure) runs its inner Cypher
-        // through this host, so it needs the outer query's L0 visibility or it
-        // reads committed storage only.
-        if let Some(qc) = ctx {
-            host = host.with_l0_context(crate::query::df_graph::L0Context::from_query_context(qc));
-        }
+        // The body reads the version-pinned storage inside a transaction, as
+        // the outer query's own scans do, sees its L0 view, writes through its
+        // writer (a declared `WRITE` procedure) and spends its budget: it runs
+        // inside this poll and under `block_in_place`, where the caller's
+        // timeout and cancellation cannot reach it.
+        let host =
+            crate::query::executor::procedure_host::QueryProcedureHost::from_executor(self, ctx)?;
+        let caller_deadline = self.procedure_budget(ctx).0.effective();
         // FU-1: propagate the in-flight principal so capability gates
         // (e.g., `Capability::ProcedureWrites` on
         // `uni.plugin.declareProcedure WRITE`) see the session's
@@ -1284,35 +1249,12 @@ impl Executor {
             .and_then(|qc| crate::query::df_graph::L0Context::from_query_context(qc).read_view());
 
         // Guest Cypher/Named projections (issue #151 P3) resolve through a query
-        // host built from the executor's components (the simple-executor path has
-        // no GraphExecutionContext of its own, so the outer query's L0 snapshot
-        // is threaded in explicitly below).
-        let storage = self.effective_storage();
-        let mut resolver_host =
-            crate::query::executor::procedure_host::QueryProcedureHost::from_components(
-                Arc::clone(&storage),
-                Some(Arc::clone(&self.algo_registry)),
-                self.procedure_registry.clone(),
-            )
-            .with_parent_executor(Arc::new(self.child()))
-            .with_property_manager(self.live_property_manager());
-        // The resolver's `nodeQuery` / `edgeQuery` must observe the same L0
-        // snapshot the outer projection does (`l0_manager`, above). Without this
-        // a guest Cypher/Named `graphRef` silently selects from flushed storage
-        // only, while a label-scoped projection on this very call sees L0 — a
-        // wrong answer that depends on which projection mode was used.
-        if let Some(qc) = ctx {
-            resolver_host = resolver_host
-                .with_l0_context(crate::query::df_graph::L0Context::from_query_context(qc));
-        }
-        // The resolver runs `nodeQuery` / `edgeQuery` as inner queries; they
+        // host with this statement's state: `nodeQuery` / `edgeQuery` observe
+        // the L0 snapshot the outer projection does (`l0_manager`, above) and
         // spend the caller's budget, as a declared procedure's body does.
-        let (deadline, token) = self.procedure_budget(ctx);
-        resolver_host = resolver_host.with_budget(deadline, token);
-        resolver_host = resolver_host.with_statement_resources(
-            Arc::clone(&self.counters),
-            Arc::clone(&self.query_runtime()?.memory_pool),
-        );
+        let storage = self.effective_storage();
+        let resolver_host =
+            crate::query::executor::procedure_host::QueryProcedureHost::from_executor(self, ctx)?;
         let resolver = crate::procedures_plugin::algo::guest_graph_resolver(resolver_host);
         let mut stream = crate::procedures_plugin::algo::run_algorithm_provider(
             entry,

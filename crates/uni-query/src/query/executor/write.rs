@@ -317,6 +317,40 @@ fn strict_label<'a>(
 }
 
 impl Executor {
+    /// The context a write probes adjacency through, outside any plan.
+    ///
+    /// It reads the statement's storage and L0 view, stops with the
+    /// statement's deadline and token, and counts into its counters.
+    fn probe_context(
+        &self,
+        prop_manager: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> crate::query::df_graph::GraphExecutionContext {
+        use crate::query::df_graph::{GraphExecutionContext, L0Context};
+
+        let properties = self.prop_manager_arc.clone().unwrap_or_else(|| {
+            Arc::new(PropertyManager::new(
+                self.storage.clone(),
+                self.storage.schema_manager_arc(),
+                prop_manager.cache_size(),
+            ))
+        });
+        let mut probe = GraphExecutionContext::with_l0_context(
+            self.effective_storage(),
+            ctx.map_or_else(L0Context::empty, L0Context::from_query_context),
+            properties,
+            Arc::clone(&self.planner_env),
+        )
+        .with_counters(Some(self.counters.clone()));
+        if let Some(deadline) = ctx.and_then(|c| c.deadline) {
+            probe = probe.with_deadline(deadline);
+        }
+        if let Some(token) = ctx.and_then(|c| c.cancellation_token.clone()) {
+            probe = probe.with_cancellation_token(token);
+        }
+        probe
+    }
+
     /// Extracts labels from a node value.
     ///
     /// Handles both `Value::Map` (with a `_labels` list field) and
@@ -3210,40 +3244,8 @@ impl Executor {
             None
         };
         let rel_keyed_active = rel_keyed.is_some() && on_match_empty;
-        let rel_graph_ctx = (rel_fast.is_some() || rel_keyed_active).then(|| {
-            let l0_context = match ctx {
-                Some(c) => crate::query::df_graph::L0Context::from_query_context(c),
-                None => crate::query::df_graph::L0Context::empty(),
-            };
-            let pm_arc = self.prop_manager_arc.clone().unwrap_or_else(|| {
-                Arc::new(PropertyManager::new(
-                    self.storage.clone(),
-                    self.storage.schema_manager_arc(),
-                    prop_manager.cache_size(),
-                ))
-            });
-            let mut gctx = crate::query::df_graph::GraphExecutionContext::with_l0_context(
-                self.effective_storage(),
-                l0_context,
-                pm_arc,
-                Arc::clone(&self.planner_env),
-            );
-            // Carry the statement's budget into the fastpath's operators; see #207.
-            if let Some(c) = ctx {
-                if let Some(deadline) = c.deadline {
-                    gctx = gctx.with_deadline(deadline);
-                }
-                if let Some(token) = c.cancellation_token.clone() {
-                    gctx = gctx.with_cancellation_token(token);
-                }
-            }
-            // And the counters, for the same reason and with the same
-            // omission: `with_l0_context` defaults them to `None`, so this
-            // path's adjacency probes counted into nothing however it was
-            // reached. A lost deadline is loud; a lost counter just reads low.
-            gctx = gctx.with_counters(Some(self.counters.clone()));
-            gctx
-        });
+        let rel_graph_ctx =
+            (rel_fast.is_some() || rel_keyed_active).then(|| self.probe_context(prop_manager, ctx));
         // Warm the probed types before any probe, as a traversal does: the
         // probes read the CSR plus the in-memory overlay, and without a warm
         // they saw only the overlay, so an edge already flushed (and folded out
@@ -4903,23 +4905,7 @@ impl Executor {
         }
         let shown = |name: &str| names::may_show(NameKind::EdgeType, name);
         probes.sort_by_cached_key(|(name, _, _, endpoint, _)| (!shown(name), *name, *endpoint));
-        let l0_context = match ctx {
-            Some(c) => crate::query::df_graph::L0Context::from_query_context(c),
-            None => crate::query::df_graph::L0Context::empty(),
-        };
-        let pm_arc = self.prop_manager_arc.clone().unwrap_or_else(|| {
-            Arc::new(PropertyManager::new(
-                self.storage.clone(),
-                self.storage.schema_manager_arc(),
-                prop_manager.cache_size(),
-            ))
-        });
-        let graph_ctx = crate::query::df_graph::GraphExecutionContext::with_l0_context(
-            self.effective_storage(),
-            l0_context,
-            pm_arc,
-            Arc::clone(&self.planner_env),
-        );
+        let graph_ctx = self.probe_context(prop_manager, ctx);
         for (name, type_id, dir, endpoint, allowed) in probes {
             // Without the warm this read only the in-memory overlay, so an
             // edge already flushed (and folded out of the overlay) was missed

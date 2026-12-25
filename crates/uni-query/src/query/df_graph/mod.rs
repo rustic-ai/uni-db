@@ -420,7 +420,7 @@ impl GraphExecutionContext {
             planner_env,
             parent_executor: None,
             plugins: crate::PluginContext::current(),
-            statement_time: chrono::Utc::now(),
+            statement_time: uni_common::statement_limits::statement_time(),
             storage,
             l0_context,
             property_manager,
@@ -454,12 +454,76 @@ impl GraphExecutionContext {
         &self.plugins
     }
 
-    /// Run as part of the statement `parent` belongs to, whatever thread this
-    /// context was built on.
-    pub(crate) fn within_statement_of(mut self, parent: &Self) -> Self {
-        self.plugins = parent.plugins.clone();
-        self.statement_time = parent.statement_time;
-        self
+    /// The context of a plan nested in this statement: a subquery's, a
+    /// correlated body's, a Locy rule's or command's.
+    ///
+    /// It reads `storage` and `l0_context`, plans under `planner_env`, and has
+    /// everything else of the statement: its principal and plugins, clock,
+    /// deadline, cancellation token, counters, memory pool, warnings, writer
+    /// and registries. This is the only handover from a statement to a plan
+    /// inside it. Every field is named, so one added later does not compile
+    /// until it is decided here whether a nested plan has it.
+    #[must_use]
+    pub fn nested(
+        &self,
+        storage: Arc<StorageManager>,
+        l0_context: L0Context,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+    ) -> Self {
+        let Self {
+            plugins,
+            statement_time,
+            storage: _,
+            l0_context: _,
+            property_manager,
+            deadline,
+            deadline_credit,
+            algo_registry,
+            procedure_registry,
+            plugin_registry,
+            xervo_runtime,
+            warnings,
+            // Keyed by edge type for the adjacency of one storage view, which
+            // is not the nested plan's.
+            csr_leases: _,
+            counters,
+            memory_pool,
+            limits,
+            cancellation_token,
+            writer,
+            // A plan owns the values it interns: they are released when it
+            // ends, once per outer row, rather than with the statement.
+            handle_scope: _,
+            transient_ids,
+            vector_knn_default_k,
+            planner_env: _,
+            parent_executor,
+        } = self;
+        Self {
+            plugins: plugins.clone(),
+            statement_time: *statement_time,
+            storage,
+            l0_context,
+            property_manager: Arc::clone(property_manager),
+            deadline: *deadline,
+            deadline_credit: Arc::clone(deadline_credit),
+            algo_registry: algo_registry.clone(),
+            procedure_registry: procedure_registry.clone(),
+            plugin_registry: plugin_registry.clone(),
+            xervo_runtime: xervo_runtime.clone(),
+            warnings: Arc::clone(warnings),
+            csr_leases: Arc::default(),
+            counters: counters.clone(),
+            memory_pool: memory_pool.clone(),
+            limits: limits.clone(),
+            cancellation_token: cancellation_token.clone(),
+            writer: writer.clone(),
+            handle_scope: Arc::new(HandleScope::new()),
+            transient_ids: Arc::clone(transient_ids),
+            vector_knn_default_k: *vector_knn_default_k,
+            planner_env,
+            parent_executor: parent_executor.clone(),
+        }
     }
 
     /// The statement clock: the instant every no-argument temporal constructor
@@ -634,31 +698,10 @@ impl GraphExecutionContext {
         self.vector_knn_default_k
     }
 
-    /// Share `sink` as this context's warning collector.
-    ///
-    /// For a sub-plan: its context is built fresh, so without this the
-    /// warnings its operators raise land in a collector nobody harvests.
-    #[must_use]
-    pub(crate) fn with_warnings_sink(mut self, sink: Arc<Mutex<Vec<QueryWarning>>>) -> Self {
-        self.warnings = sink;
-        self
-    }
-
-    /// The warning collector, for a sub-plan to share.
-    pub(crate) fn warnings_sink(&self) -> Arc<Mutex<Vec<QueryWarning>>> {
-        Arc::clone(&self.warnings)
-    }
-
-    /// The query's transient-id stream, for a procedure host or a sub-plan to
-    /// share. See the field.
+    /// The query's transient-id stream, for a procedure host to share. See the
+    /// field.
     pub(crate) fn transient_ids(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.transient_ids)
-    }
-
-    /// Draw transient ids from `ids` — the enclosing query's stream.
-    pub(crate) fn with_transient_ids(mut self, ids: Arc<AtomicU64>) -> Self {
-        self.transient_ids = ids;
-        self
     }
 
     /// Records `n` rows served from an L0 buffer, if counting is active.

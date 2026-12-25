@@ -1907,79 +1907,18 @@ async fn execute_subplan_planned_with(
         params: crate::query::planner::ParamBinding::bound(params.clone()),
         ..(**graph_ctx.planner_env()).clone()
     });
-    let mut planner = HybridPhysicalPlanner::with_l0_context(
+    // Everything else of the statement crosses here, by one handover.
+    let mut planner = HybridPhysicalPlanner::nested(
         session_ctx.clone(),
         storage.clone(),
-        graph_ctx.l0_context().clone(),
-        graph_ctx.property_manager().clone(),
+        graph_ctx,
         planner_env,
         params.clone(),
         outer_values.clone(),
-    )
-    // A procedure called inside the sub-plan derives its inner executor from
-    // the statement's, as one called at the top level does.
-    .with_parent_executor(graph_ctx.parent_executor().cloned())
-    .within_statement_of(graph_ctx);
+    );
     planner.set_outer_entity_vars(outer_entity_vars.clone());
     if let Some(row) = outer_row {
         planner = planner.with_outer_row(row);
-    }
-
-    // A sub-plan inherits the outer query's budget: the planner builds its own
-    // `GraphExecutionContext` from the L0 context alone, so without this the
-    // deadline stops at the subquery boundary and a correlated comprehension
-    // re-enters unbounded work once per outer row. See #207.
-    planner = planner.with_inherited_deadline(
-        &graph_ctx.deadline_clock(),
-        graph_ctx.cancellation_token_for_host(),
-    );
-
-    // The execution counters inherit for the same reason, and were missing for
-    // the same reason: the fresh `GraphExecutionContext` defaults them to
-    // `None`, so every scan below this boundary counted into nothing. Unlike a
-    // lost deadline this is silent — the query still answers, the counter just
-    // reads low, or zero when *all* the work is under a sub-plan. That is the
-    // Locy case: a rule body is executed through here, so
-    // `LocyResult::metrics().rows_scanned` reported 0 no matter what the rules
-    // scanned. Cypher subqueries and correlated `Apply` were under-counting the
-    // same way.
-    planner = planner.with_counters(graph_ctx.counters().cloned());
-
-    // The sub-plan already runs on the outer `SessionContext`, and so on its
-    // memory pool; the pool handle travels too so a procedure called inside
-    // the sub-plan hands it to its inner query.
-    planner = planner.with_memory_pool(graph_ctx.memory_pool().cloned());
-
-    // Warnings and the `~=` default `K` cross the boundary for the same
-    // reason: a fresh context would collect a sub-plan's warnings where
-    // nobody harvests them, and size its vector searches by the built-in
-    // default instead of the database's.
-    planner = planner
-        .with_inherited_warnings(graph_ctx)
-        .with_vector_knn_default_k(graph_ctx.vector_knn_default_k());
-
-    // Propagate registries from parent context so procedures remain available
-    // inside correlated subqueries (Apply operator).
-    if let Some(registry) = graph_ctx.algo_registry() {
-        planner = planner.with_algo_registry(registry.clone());
-    }
-    if let Some(registry) = graph_ctx.procedure_registry() {
-        planner = planner.with_procedure_registry(registry.clone());
-        // The host's plugin registry, as the top-level planner gets it
-        // (`executor/read.rs`): without it a sub-plan, which is how a Locy
-        // rule body runs, resolves plugin surfaces against the built-ins only.
-        if let Some(plugins) = registry.plugin_registry() {
-            planner = planner.with_plugin_registry(plugins);
-        }
-    }
-    if let Some(runtime) = graph_ctx.xervo_runtime() {
-        planner = planner.with_xervo_runtime(runtime.clone());
-    }
-    // The transaction's writer, for the same reason: an in-query `CALL` of a
-    // `WRITE` procedure runs as a sub-plan of `Apply`, and without the writer
-    // its host refused the write that the standalone call performs.
-    if let Some(writer) = graph_ctx.writer() {
-        planner = planner.with_writer(Arc::clone(writer));
     }
 
     // Propagate the outer MutationContext so writes inside CALL { ... }

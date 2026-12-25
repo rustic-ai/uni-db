@@ -663,6 +663,48 @@ impl HybridPhysicalPlanner {
         }
     }
 
+    /// The planner of a plan nested in the statement of `parent`, over
+    /// `storage` and planning under `planner_env`.
+    ///
+    /// The nested plan has all of the statement's state by one handover
+    /// ([`GraphExecutionContext::nested`]) and reads the same L0 view.
+    pub(crate) fn nested(
+        session_ctx: Arc<RwLock<SessionContext>>,
+        storage: Arc<StorageManager>,
+        parent: &GraphExecutionContext,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+        params: uni_common::Params,
+        outer_values: HashMap<String, uni_common::Value>,
+    ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
+        let graph_ctx = Arc::new(parent.nested(
+            Arc::clone(&storage),
+            parent.l0_context().clone(),
+            planner_env,
+        ));
+        // The host's registry, as the statement's own planner gets it. Without
+        // one a plugin aggregate resolves among the built-in ones.
+        let plugin_registry = parent
+            .procedure_registry()
+            .and_then(|registry| registry.plugin_registry())
+            .unwrap_or_else(super::df_graph::locy_fold::default_locy_plugin_registry);
+
+        Self {
+            session_ctx,
+            storage,
+            graph_ctx,
+            schema,
+            last_flush_version: AtomicU64::new(0),
+            params,
+            outer_values,
+            mutation_ctx: None,
+            outer_entity_vars: HashSet::new(),
+            outer_row: None,
+            plugin_registry,
+            multiplicity_insensitive: AtomicBool::new(false),
+        }
+    }
+
     /// Record the executor running the statement on the graph context, so a
     /// procedure host can derive its inner query's executor from it.
     #[must_use]
@@ -740,28 +782,6 @@ impl HybridPhysicalPlanner {
     #[must_use]
     pub fn with_vector_knn_default_k(mut self, k: usize) -> Self {
         let ctx = self.take_graph_ctx().with_vector_knn_default_k(k);
-        self.graph_ctx = Arc::new(ctx);
-        self
-    }
-
-    /// Run the sub-plan with the enclosing query's plugin registries, principal
-    /// and clock ([`GraphExecutionContext::within_statement_of`]).
-    #[must_use]
-    pub(crate) fn within_statement_of(mut self, parent: &GraphExecutionContext) -> Self {
-        let ctx = self.take_graph_ctx().within_statement_of(parent);
-        self.graph_ctx = Arc::new(ctx);
-        self
-    }
-
-    /// Share an enclosing query's warning collector with this sub-plan.
-    #[must_use]
-    pub(crate) fn with_inherited_warnings(mut self, parent: &GraphExecutionContext) -> Self {
-        // The transient-id stream crosses with the warnings: a sub-plan's
-        // `uni.create.vNode` must not mint ids the outer query already used.
-        let ctx = self
-            .take_graph_ctx()
-            .with_warnings_sink(parent.warnings_sink())
-            .with_transient_ids(parent.transient_ids());
         self.graph_ctx = Arc::new(ctx);
         self
     }
