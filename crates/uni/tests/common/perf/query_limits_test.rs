@@ -175,7 +175,7 @@ async fn test_tx_query_builder_profiles_a_read() -> Result<()> {
 //
 // `QueryBuilder::cursor` advertises `.timeout()`, `.max_memory()` and
 // `.cancellation_token()`, but enforcement lived entirely in the materializing
-// path: `UniInner::bounded` wraps execution in `tokio::time::timeout` and
+// path: `execute_plan_internal` wraps execution in `tokio::time::timeout` and
 // calls `enforce_memory_limit`, while `execute_cursor_internal_with_config`
 // did neither and never received the token at all. Every limit the builder
 // accepted was silently inert once `.cursor()` was the terminal.
