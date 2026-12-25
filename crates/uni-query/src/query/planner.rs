@@ -31,7 +31,7 @@ use uni_cypher::ast::{
     CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
     MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement, Query,
     RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem,
-    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
+    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WithClause,
     WithRecursiveClause,
 };
 use uni_query_functions::row_eval::node;
