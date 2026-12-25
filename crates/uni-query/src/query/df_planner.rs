@@ -7227,6 +7227,12 @@ impl HybridPhysicalPlanner {
     /// A bare name is an exact column of the input (the Locy planner reads a
     /// node through its `._vid` column, a relationship through its `._eid`).
     /// Other expressions are compiled normally, then CAST to target type if needed.
+    ///
+    /// Raw `Bytes` are encoded here, so a `LargeBinary` column of a rule body
+    /// always holds encoded values. A marker could not say it: the clauses of
+    /// one rule can fill a column with a declared `Bytes` property and with a
+    /// stored Cypher value, and the facts have the one schema the rule
+    /// declares.
     fn plan_locy_project(
         &self,
         input: &LogicalPlan,
@@ -7263,7 +7269,9 @@ impl HybridPhysicalPlanner {
                 // A column declared as a Cypher value (a generator output,
                 // say) is encoded, so the rule's facts carry the declared
                 // type.
-                let col_expr = if target_type == Some(&DataType::LargeBinary)
+                let col_expr = if uni_common::arrow_value::is_raw_bytes(field) {
+                    encode_raw_bytes(col_expr)
+                } else if target_type == Some(&DataType::LargeBinary)
                     && field.data_type() != &DataType::LargeBinary
                 {
                     crate::query::df_graph::expr_compiler::to_cypher_value_expr(col_expr)
@@ -7313,7 +7321,7 @@ impl HybridPhysicalPlanner {
 
             // Generic expression compilation (property access, literals, etc.)
             let compiler = self.expr_compiler(&state, Some(&ctx));
-            let physical_expr = compiler.compile(expr, &schema)?;
+            let physical_expr = compile_with_encoded_bytes(&compiler, expr, &schema)?;
 
             // CAST if the compiled expression's output type doesn't match target.
             // Skip coercion when actual is a string type but target is numeric
@@ -7412,7 +7420,12 @@ impl HybridPhysicalPlanner {
             .zip(&signature.args)
             .enumerate()
             .map(|(arg_index, (arg, declared))| {
-                let expr = compiler.compile(arg, &schema)?;
+                let expr = match declared {
+                    uni_plugin::traits::scalar::ArgType::CypherValue => {
+                        compile_with_encoded_bytes(&compiler, arg, &schema)?
+                    }
+                    _ => compiler.compile(arg, &schema)?,
+                };
                 let actual = expr.data_type(schema.as_ref())?;
                 Ok(match declared {
                     uni_plugin::traits::scalar::ArgType::CypherValue
@@ -12145,6 +12158,35 @@ fn wrap_with_unary_udf(
         return_field,
         config_options,
     ))
+}
+
+/// Encodes `column`, a column marked as raw `Bytes`, as Cypher values.
+fn encode_raw_bytes(
+    column: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+) -> Arc<dyn datafusion::physical_plan::PhysicalExpr> {
+    let udf = Arc::new(crate::query::df_udfs::create_cypher_scalar_to_cv_udf());
+    wrap_with_unary_udf(column, udf, DataType::LargeBinary)
+}
+
+/// Compiles `expr` with a raw `Bytes` result encoded as a Cypher value.
+///
+/// For a place that keeps no raw-bytes marker.
+///
+/// # Errors
+///
+/// When `expr` does not compile against `schema`.
+fn compile_with_encoded_bytes(
+    compiler: &crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler<'_>,
+    expr: &Expr,
+    schema: &Schema,
+) -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    use crate::query::df_graph::raw_bytes_marker::{encoded_if_raw, is_raw_scalar};
+
+    if is_raw_scalar(expr, schema) {
+        compiler.compile(&encoded_if_raw(expr, schema), schema)
+    } else {
+        compiler.compile(expr, schema)
+    }
 }
 
 /// Key a float grouping expression on its Cypher equivalence class.
