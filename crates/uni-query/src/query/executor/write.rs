@@ -3996,6 +3996,7 @@ impl Executor {
     /// behavior.
     ///
     /// # Errors
+    /// `UniError::InvalidIdentifier` if `prop_name` is reserved, whatever the value.
     /// Returns an error if the value's type is incompatible with the declared column type,
     /// or if a string destined for a temporal column is not a valid temporal literal.
     fn coerce_and_validate_property_value(
@@ -4005,6 +4006,12 @@ impl Executor {
         labels: &[String],
     ) -> Result<Value> {
         use uni_common::core::schema::DataType;
+
+        // Before the type: the engine's own columns are declared, and the type
+        // of one says nothing about why the caller cannot write it.
+        if uni_common::core::schema::is_reserved_property_name(prop_name) {
+            return Err(uni_common::UniError::reserved_property_name(prop_name).into());
+        }
 
         // Resolve the declared type from the first label that declares this property.
         let declared = labels.iter().find_map(|label| {
@@ -4231,12 +4238,14 @@ impl Executor {
     /// than silently nulled — and the row dropped — at flush (issue #68).
     ///
     /// # Errors
+    /// `UniError::InvalidIdentifier` if any name is reserved, before any value is looked at.
     /// Returns an error on the first property whose value is incompatible with its declared type.
     fn coerce_and_validate_props(
         props: HashMap<String, Value>,
         schema: &uni_common::core::schema::Schema,
         labels: &[String],
     ) -> Result<HashMap<String, Value>> {
+        uni_common::core::schema::check_written_property_names(props.keys())?;
         let mut out = HashMap::with_capacity(props.len());
         for (k, v) in props {
             let cv = Self::coerce_and_validate_property_value(&k, v, schema, labels)?;

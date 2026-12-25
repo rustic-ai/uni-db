@@ -152,12 +152,15 @@ impl ResultNormalizer {
     ///    inline user keys beside it (declared properties loaded as columns);
     /// 2. a `properties` map (a serialised entity, e.g. a path element): its
     ///    entries, the other keys being entity fields;
-    /// 3. otherwise (a flattened projection): every non-reserved key.
+    /// 3. otherwise (a flattened projection): every key.
+    ///
+    /// Reserved names are left out of each.
     fn extract_properties_from_field_or_inline(
         map: &HashMap<String, Value>,
     ) -> HashMap<String, Value> {
         let normalized = |m: &HashMap<String, Value>| -> HashMap<String, Value> {
             m.iter()
+                .filter(|(k, _)| Self::is_user_property(k))
                 .map(|(k, v)| (k.clone(), Self::normalize_property_value(v.clone())))
                 .collect()
         };

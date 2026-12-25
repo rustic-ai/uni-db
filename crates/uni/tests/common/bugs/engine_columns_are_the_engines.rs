@@ -81,8 +81,13 @@ async fn declare(db: &Uni) -> Result<()> {
             DataType::List(Box::new(DataType::Vector { dimensions: 2 })),
         )
         .done()
+        // `tokens` without an index. An undeclared property holds no list of lists.
         .label("Plain")
         .property_nullable("id", DataType::Int64)
+        .property_nullable(
+            "tokens",
+            DataType::List(Box::new(DataType::Vector { dimensions: 2 })),
+        )
         .done()
         .edge_type("KNOWS", &["User"], &["User"])
         .property_nullable("w", DataType::Int64)
@@ -206,13 +211,6 @@ async fn engine_columns_are_refused_on_every_write_route() -> Result<()> {
             tx.rollback();
         }
 
-        let mut forged = user(1, "One");
-        forged.insert(name.clone(), text("forged"));
-        let tx = session.tx().await?;
-        let result = tx.bulk_insert_vertices("User", vec![forged.clone()]).await;
-        expect_refused("bulk insert", &name, result.map_err(Into::into), &mut wrong);
-        tx.rollback();
-
         let tx = session.tx().await?;
         let ids = tx
             .bulk_insert_vertices("User", vec![user(1, "One")])
@@ -229,29 +227,54 @@ async fn engine_columns_are_refused_on_every_write_route() -> Result<()> {
         );
         tx.rollback();
 
-        let tx = session.tx().await?;
-        let mut bulk = tx.bulk_writer().build()?;
-        let result = bulk.insert_vertices("User", vec![forged.clone()]).await;
-        expect_refused("bulk writer", &name, result, &mut wrong);
-        bulk.abort().await?;
-        tx.rollback();
-
-        let tx = session.tx().await?;
-        let mut appender = tx.appender("User").batch_size(1).build()?;
-        let result = appender.append(forged).await;
-        expect_refused("appender", &name, result.map_err(Into::into), &mut wrong);
-        appender.abort().await?;
-        tx.rollback();
-
         let files = tempfile::tempdir()?;
         let file = files.path().join("in.csv");
         std::fs::write(&file, format!("id,{name}\n1,forged\n"))?;
-        let tx = session.tx().await?;
-        let result = tx
-            .execute(&format!("COPY User FROM '{}'", file.display()))
-            .await;
-        expect_refused("COPY", &name, result.map_err(Into::into), &mut wrong);
-        tx.rollback();
+        let forged = HashMap::from([
+            ("id".to_owned(), Value::Int(1)),
+            (name.clone(), text("forged")),
+        ]);
+        for label in ["User", "Doc"] {
+            let tx = session.tx().await?;
+            let result = tx.bulk_insert_vertices(label, vec![forged.clone()]).await;
+            expect_refused(
+                &format!("bulk insert of {label}"),
+                &name,
+                result.map_err(Into::into),
+                &mut wrong,
+            );
+            tx.rollback();
+
+            let tx = session.tx().await?;
+            let mut bulk = tx.bulk_writer().build()?;
+            let result = bulk.insert_vertices(label, vec![forged.clone()]).await;
+            expect_refused(
+                &format!("bulk writer of {label}"),
+                &name,
+                result,
+                &mut wrong,
+            );
+            bulk.abort().await?;
+            tx.rollback();
+
+            let tx = session.tx().await?;
+            let mut appender = tx.appender(label).batch_size(1).build()?;
+            let result = appender.append(forged.clone()).await;
+            expect_refused(
+                &format!("appender of {label}"),
+                &name,
+                result.map_err(Into::into),
+                &mut wrong,
+            );
+            appender.abort().await?;
+            tx.rollback();
+
+            let statement = format!("COPY {label} FROM '{}'", file.display());
+            let tx = session.tx().await?;
+            let result = tx.execute(&statement).await;
+            expect_refused(&statement, &name, result.map_err(Into::into), &mut wrong);
+            tx.rollback();
+        }
     }
     assert_eq!(
         rows(&session, "MATCH (n) RETURN count(n)").await?,
@@ -335,6 +358,9 @@ async fn engine_columns_are_not_in_a_node_a_write_returns() -> Result<()> {
         "MATCH (n:User) SET n.id = 3 RETURN n",
         "MATCH (n:User) REMOVE n.id RETURN n",
         "MERGE (n:User {email: 'One'}) RETURN n",
+        "MATCH (n:User) SET n:Plain RETURN n",
+        "MATCH (n:User) SET n.id = 4 WITH n RETURN n",
+        "MATCH (n:User) RETURN n",
     ] {
         let result = tx.query(statement).await?;
         let Some(Value::Node(node)) = result.rows()[0].value("n") else {

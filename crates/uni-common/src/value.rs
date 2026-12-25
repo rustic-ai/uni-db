@@ -954,10 +954,13 @@ impl Value {
         // there. Dropping nulls here is what makes the two forms agree about
         // which properties an entity has, and it is the same rule
         // `property_names` applies.
+        //
+        // Reserved names go too, from a container as well: `_all_props` of an
+        // unflushed row holds the columns the engine fills (`_gen_*`).
         let keep = |props: &HashMap<String, Value>| -> HashMap<String, Value> {
             props
                 .iter()
-                .filter(|(_, v)| !v.is_null())
+                .filter(|(k, v)| !is_reserved_property_name(k) && !v.is_null())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
@@ -3443,6 +3446,34 @@ mod tests {
             );
             let entity = Value::Map(m).canonical_entity();
             assert_eq!(entity.property_names(), Some(vec!["kept".to_string()]));
+        }
+
+        /// A column the engine fills is no property, wherever the map holds it.
+        #[test]
+        fn canonicalising_drops_the_engines_columns() {
+            let props = || {
+                HashMap::from([
+                    ("kept".to_string(), Value::Int(1)),
+                    ("_gen_LOWER_a_1".to_string(), Value::Int(2)),
+                    ("__fde_i".to_string(), Value::Int(3)),
+                ])
+            };
+            let id = ("_vid".to_string(), Value::Int(7));
+            let mut flat = props();
+            flat.extend([id.clone()]);
+            for map in [
+                flat,
+                HashMap::from([id.clone(), ("_all_props".to_string(), Value::Map(props()))]),
+                HashMap::from([id, ("properties".to_string(), Value::Map(props()))]),
+            ] {
+                let Value::Node(node) = Value::Map(map).canonical_entity() else {
+                    panic!("no node");
+                };
+                assert_eq!(
+                    node.properties,
+                    HashMap::from([("kept".to_string(), Value::Int(1))])
+                );
+            }
         }
 
         /// A bare integer is not an entity, and a negative id is not one either.
