@@ -28,10 +28,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyTuple};
 use smol_str::SmolStr;
 
+use uni_plugin::convert::{Callee, Slot};
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPluginFn};
 
-use crate::adapter_scalar_helpers::{PrimitiveColumnBuilder, classify_pyerr, scalar_to_py};
+use crate::adapter_scalar_helpers::{
+    DeclaredType, PrimitiveColumnBuilder, TemporalSlots, argument_to_py, classify_pyerr,
+};
 use crate::arrow_bridge::{arrow_array_to_pyarrow, assert_array_datatype, pyarrow_to_arrow_array};
 use crate::runtime::PyPluginRuntime;
 use crate::watchdog::{CHECK_ROWS, run_guest};
@@ -44,6 +47,7 @@ pub struct PyScalarFn {
     local_name: SmolStr,
     signature: FnSignature,
     vectorized: bool,
+    temporals: TemporalSlots,
 }
 
 impl PyScalarFn {
@@ -59,6 +63,7 @@ impl PyScalarFn {
             local_name: local_name.into(),
             signature,
             vectorized: false,
+            temporals: TemporalSlots::default(),
         }
     }
 
@@ -75,7 +80,15 @@ impl PyScalarFn {
             local_name: local_name.into(),
             signature,
             vectorized: true,
+            temporals: TemporalSlots::default(),
         }
+    }
+
+    /// Says which arguments, and whether the result, are dates, times or
+    /// durations. Only the row mode takes any.
+    pub(crate) fn with_temporals(mut self, temporals: TemporalSlots) -> Self {
+        self.temporals = temporals;
+        self
     }
 
     fn return_datatype(&self) -> Result<DataType, FnError> {
@@ -85,17 +98,6 @@ impl PyScalarFn {
                 0x80,
                 format!("PyO3 scalar adapter only supports primitive returns, got {other:?}"),
             )),
-        }
-    }
-
-    fn arg_datatype(&self, i: usize) -> Result<DataType, FnError> {
-        match self.signature.args.get(i) {
-            Some(ArgType::Primitive(dt)) => Ok(dt.clone()),
-            Some(other) => Err(FnError::new(
-                0x80,
-                format!("PyO3 scalar arg {i}: only primitives supported, got {other:?}"),
-            )),
-            None => Err(FnError::new(0x80, format!("missing arg type at index {i}"))),
         }
     }
 
@@ -180,19 +182,24 @@ impl PyScalarFn {
 
     fn invoke_row(&self, args: &[ColumnarValue], rows: usize) -> Result<ColumnarValue, FnError> {
         let callable = self.lookup_callable()?;
-        let ret_ty = self.return_datatype()?;
+        let ret_ty = self.temporals.output(0, &self.signature.returns)?;
         let arr_args = materialize_args(args, rows)?;
-        let arg_dts: Vec<DataType> = (0..args.len())
-            .map(|i| self.arg_datatype(i))
+        let arg_types: Vec<DeclaredType> = (0..args.len())
+            .map(|i| self.temporals.arg(i, self.signature.args.get(i)))
             .collect::<Result<_, FnError>>()?;
         let null_handling = self.signature.null_handling;
         let local_name = self.local_name.clone();
+        let callee = Callee::function(local_name.as_str());
 
         let mut guest = self.runtime.limits.begin()?;
         run_guest(&mut guest, |py, guest| -> Result<ColumnarValue, FnError> {
             let bound = callable.bind(py);
-            let mut out =
-                PrimitiveColumnBuilder::new(&ret_ty, rows, 0x83, "PyO3 row-mode: return type")?;
+            let mut out = PrimitiveColumnBuilder::declared(
+                &ret_ty,
+                rows,
+                0x83,
+                "PyO3 row-mode: return type",
+            )?;
             let mut counted = 0;
             for row in 0..rows {
                 if row.is_multiple_of(CHECK_ROWS) {
@@ -215,7 +222,14 @@ impl PyScalarFn {
                             }
                         }
                     } else {
-                        let v = scalar_to_py(py, arr.as_ref(), row, &arg_dts[i])?;
+                        let v = argument_to_py(
+                            py,
+                            arr.as_ref(),
+                            row,
+                            &arg_types[i],
+                            &callee,
+                            Slot::Arg(i),
+                        )?;
                         py_args.push(v);
                     }
                 }
@@ -253,7 +267,7 @@ fn materialize_args(args: &[ColumnarValue], rows: usize) -> Result<Vec<ArrayRef>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::Float64Array;
+    use arrow_array::{Float64Array, LargeBinaryArray};
     use datafusion::logical_expr::Volatility;
     use std::ffi::CString;
 
@@ -447,5 +461,90 @@ mod tests {
         let a: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64]));
         let err = adapter.invoke(&[ColumnarValue::Array(a)], 1).unwrap_err();
         assert!(err.message.contains("`nope` not in runtime"));
+    }
+
+    fn encoded(value: &uni_common::Value) -> Vec<u8> {
+        uni_common::cypher_value_codec::encode(value)
+    }
+
+    fn duration(months: i64, days: i64, nanos: i64) -> uni_common::Value {
+        uni_common::Value::Temporal(uni_common::value::TemporalValue::Duration {
+            months,
+            days,
+            nanos,
+        })
+    }
+
+    /// A function of durations: `args` and the result are declared as such.
+    fn duration_fn(body: &str, handling: NullHandling) -> PyScalarFn {
+        let rt = runtime_with_python_fn("f", body);
+        let declared = DeclaredType::from_name("duration").unwrap();
+        let mut signature = FnSignature::new(
+            vec![declared.arg_type()],
+            declared.arg_type(),
+            Volatility::Immutable,
+        );
+        signature.null_handling = handling;
+        let declared = std::slice::from_ref(&declared);
+        PyScalarFn::new(rt, "f", signature).with_temporals(TemporalSlots::of(declared, declared))
+    }
+
+    fn call(f: &PyScalarFn, cells: Vec<Option<Vec<u8>>>) -> Result<Vec<Option<Vec<u8>>>, FnError> {
+        let rows = cells.len();
+        let column: ArrayRef = Arc::new(cells.into_iter().collect::<LargeBinaryArray>());
+        let ColumnarValue::Array(out) = f.invoke(&[ColumnarValue::Array(column)], rows)? else {
+            panic!("expected an array");
+        };
+        let out = out.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+        Ok(out.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect())
+    }
+
+    #[test]
+    fn durations_cross_without_losing_a_count() {
+        let _types = crate::test_types::installed();
+        let same = duration_fn("(d):\n    return d", NullHandling::PropagateNulls);
+        let cells: Vec<_> = [
+            Some(duration(1, 2, 3)),
+            None,
+            Some(duration(0, 0, 86_400_000_000_000)),
+            Some(duration(0, 1, 0)),
+        ]
+        .iter()
+        .map(|value| value.as_ref().map(encoded))
+        .collect();
+        assert_eq!(call(&same, cells.clone()).unwrap(), cells);
+
+        // A NULL reaches a function that handles it as `None`.
+        let handled = duration_fn(
+            "(d):\n    import datetime\n    return d or datetime.timedelta(1)",
+            NullHandling::UserHandled,
+        );
+        let day = Some(encoded(&duration(0, 1, 0)));
+        let null = Some(encoded(&uni_common::Value::Null));
+        assert_eq!(
+            call(&handled, vec![None, null]).unwrap(),
+            [day.clone(), day]
+        );
+    }
+
+    #[test]
+    fn another_type_than_the_declared_one_is_refused() {
+        let _types = crate::test_types::installed();
+        let same = duration_fn("(d):\n    return d", NullHandling::PropagateNulls);
+        let text = encoded(&uni_common::Value::String("P1D".to_owned()));
+        let error = call(&same, vec![Some(text)]).unwrap_err().message;
+        assert!(error.contains("InvalidArgumentType"), "{error}");
+        assert!(error.contains("DURATION"), "{error}");
+
+        for body in [
+            "(d):\n    return 1",
+            "(d):\n    import datetime\n    return datetime.date(2024, 1, 1)",
+        ] {
+            let wrong = duration_fn(body, NullHandling::PropagateNulls);
+            let error = call(&wrong, vec![Some(encoded(&duration(0, 1, 0)))])
+                .unwrap_err()
+                .message;
+            assert!(error.contains("InvalidReturnType"), "{error}");
+        }
     }
 }

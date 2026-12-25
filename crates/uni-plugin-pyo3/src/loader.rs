@@ -20,7 +20,6 @@
 use std::ffi::CString;
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 use smol_str::SmolStr;
@@ -34,9 +33,7 @@ use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar, QName};
 use crate::adapter_aggregate::{PyAggregateFn, build_py_agg_signature};
 use crate::adapter_procedure::PyProcedure;
 use crate::adapter_scalar::PyScalarFn;
-use crate::adapter_scalar_helpers::{
-    determinism_to_volatility, type_name_to_datatype as type_name_to_datatype_shared,
-};
+use crate::adapter_scalar_helpers::{DeclaredType, TemporalSlots, determinism_to_volatility};
 use crate::error::PyPluginError;
 use crate::manifest::{
     ManifestBuilder, PyAggregateEntry, PyManifest, PyProcedureEntry, PyScalarEntry,
@@ -341,16 +338,22 @@ fn register_scalars(
 ) -> Result<Vec<String>, PyPluginError> {
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
-        let args_types: Vec<ArgType> = entry
-            .args
-            .iter()
-            .map(|t| type_name_to_argtype(t.as_str()))
-            .collect::<Result<_, PyPluginError>>()?;
-        let returns_type = type_name_to_argtype(entry.returns.as_str())?;
+        let args = declared_types(&entry.args)?;
+        let returns = declared_type(entry.returns.as_str())?;
+        // PyArrow sees a column of these as opaque bytes.
+        let temporal = |ty: &DeclaredType| ty.temporal().is_some();
+        if entry.vectorized && (args.iter().any(temporal) || temporal(&returns)) {
+            return Err(PyPluginError::ManifestInvalid(format!(
+                "vectorized function `{}` declares a date, time or duration, which only a \
+                 function called row by row can take or return",
+                entry.name
+            )));
+        }
+        let temporals = TemporalSlots::of(&args, std::slice::from_ref(&returns));
         let determinism = effective_determinism(entry.determinism.as_str(), manifest_determinism);
         let sig = FnSignature {
-            args: args_types,
-            returns: returns_type,
+            args: args.iter().map(DeclaredType::arg_type).collect(),
+            returns: returns.arg_type(),
             volatility: determinism_to_volatility(determinism)
                 .map_err(|e| PyPluginError::ManifestInvalid(e.message))?,
             null_handling: entry.null_handling,
@@ -367,7 +370,8 @@ fn register_scalars(
             PyScalarFn::new_vectorized(Arc::clone(&runtime), local_name, sig.clone())
         } else {
             PyScalarFn::new(Arc::clone(&runtime), local_name, sig.clone())
-        };
+        }
+        .with_temporals(temporals);
 
         registrar
             .scalar_fn(qname.clone(), sig, Arc::new(adapter))
@@ -414,7 +418,12 @@ fn register_aggregates(
             );
         });
 
-        let adapter = PyAggregateFn::new(Arc::clone(&runtime), local_name, sig.clone());
+        let temporals = TemporalSlots::of(
+            &declared_types(&entry.args)?,
+            &[declared_type(entry.returns.as_str())?],
+        );
+        let adapter = PyAggregateFn::new(Arc::clone(&runtime), local_name, sig.clone())
+            .with_temporals(temporals);
         registrar
             .aggregate_fn(qname.clone(), sig, Arc::new(adapter))
             .map_err(PyPluginError::from)?;
@@ -435,22 +444,19 @@ fn register_procedures(
 
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
-        let args: Vec<NamedArgType> = entry
-            .args
+        let arg_types = declared_types(&entry.args)?;
+        let args: Vec<NamedArgType> = arg_types
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let ty = type_name_to_argtype(t.as_str())?;
-                Ok(NamedArgType {
-                    name: SmolStr::from(format!("arg{i}")),
-                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
-                    ty,
-                    default: None,
-                    doc: String::new(),
-                })
+            .map(|(i, declared)| NamedArgType {
+                name: SmolStr::from(format!("arg{i}")),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
+                ty: declared.arg_type(),
+                default: None,
+                doc: String::new(),
             })
-            .collect::<Result<_, PyPluginError>>()?;
-        let yields: Vec<Field> = entry
+            .collect();
+        let (yields, yield_types): (Vec<Field>, Vec<DeclaredType>) = entry
             .yields
             .iter()
             .enumerate()
@@ -461,9 +467,12 @@ fn register_procedures(
                     Some((name, type_name)) => (name.trim().to_owned(), type_name.trim()),
                     None => (format!("col{i}"), spec.as_str()),
                 };
-                Ok(Field::new(name, type_name_to_datatype(type_name)?, true))
+                let declared = declared_type(type_name)?;
+                Ok((Field::new(name, declared.arrow(), true), declared))
             })
-            .collect::<Result<_, PyPluginError>>()?;
+            .collect::<Result<Vec<_>, PyPluginError>>()?
+            .into_iter()
+            .unzip();
         let mode = ProcedureMode::from_name(&entry.mode).ok_or_else(|| {
             PyPluginError::ManifestInvalid(format!(
                 "procedure `{}` declares unknown mode `{}`; expected read, write, schema or dbms",
@@ -490,7 +499,8 @@ fn register_procedures(
 
         let callable = Python::attach(|py| entry.callable.clone_ref(py));
         runtime.insert(local_name.clone(), callable);
-        let adapter = PyProcedure::new(Arc::clone(&runtime), local_name, sig.clone());
+        let adapter = PyProcedure::new(Arc::clone(&runtime), local_name, sig.clone())
+            .with_temporals(TemporalSlots::of(&arg_types, &yield_types));
         registrar
             .procedure(qname.clone(), sig, Arc::new(adapter))
             .map_err(PyPluginError::from)?;
@@ -499,21 +509,19 @@ fn register_procedures(
     Ok(registered)
 }
 
-fn type_name_to_datatype(name: &str) -> Result<DataType, PyPluginError> {
-    type_name_to_datatype_shared(name).ok_or_else(|| {
+/// The type a manifest names for an argument, a result or a yield.
+fn declared_type(name: &str) -> Result<DeclaredType, PyPluginError> {
+    DeclaredType::from_name(name).ok_or_else(|| {
         let normalized = name.trim().to_ascii_lowercase();
-        PyPluginError::ManifestInvalid(format!("unknown yield/arg type `{normalized}`"))
+        PyPluginError::ManifestInvalid(format!(
+            "unknown type `{normalized}`; expected float, int, string, bool, date, localtime, \
+             time, localdatetime, datetime or duration"
+        ))
     })
 }
 
-fn type_name_to_argtype(name: &str) -> Result<ArgType, PyPluginError> {
-    let dt = type_name_to_datatype_shared(name).ok_or_else(|| {
-        let normalized = name.trim().to_ascii_lowercase();
-        PyPluginError::ManifestInvalid(format!(
-            "unknown argument/return type `{normalized}` — v1 covers float/int/string/bool"
-        ))
-    })?;
-    Ok(ArgType::Primitive(dt))
+fn declared_types(names: &[SmolStr]) -> Result<Vec<DeclaredType>, PyPluginError> {
+    names.iter().map(|name| declared_type(name)).collect()
 }
 
 fn derive_declared_capabilities(m: &PyManifest) -> CapabilitySet {

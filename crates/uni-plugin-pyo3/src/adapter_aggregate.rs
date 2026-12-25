@@ -16,7 +16,8 @@
 //! string** (a single-row `Utf8` `ScalarValue`) using Python's
 //! standard `json` module — this carries Python primitives / dicts /
 //! lists faithfully and avoids the unsafe-deserialize footprint of
-//! `pickle`. The receiving accumulator's `merge_batch` calls
+//! `pickle`. A date, time or duration anywhere in it, for which JSON has
+//! no form, becomes an object with the one key `__uni_temporal__`. The receiving accumulator's `merge_batch` calls
 //! `json.loads` and then the user's `merge(a, b)` to fuse state.
 //!
 //! Design decision per `plans/magical-rolling-pinwheel.md` §design #4:
@@ -30,21 +31,30 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType, Field};
 use datafusion::scalar::ScalarValue;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyTuple};
+use pyo3::types::{PyAnyMethods, PyCFunction, PyDict, PyTuple};
 use smol_str::SmolStr;
 
+use uni_common::value::TemporalValue;
+use uni_plugin::convert::{Callee, CalleeKind, Slot};
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin::traits::scalar::ArgType;
 
 use crate::adapter_scalar_helpers::{
-    classify_pyerr, determinism_to_volatility, type_name_to_datatype,
+    DeclaredType, TemporalSlots, argument_to_py, classify_pyerr, determinism_to_volatility,
+    result_to_scalar,
 };
 use crate::runtime::PyPluginRuntime;
+use crate::temporal::{temporal_from_py, temporal_to_py};
 use crate::watchdog::{CHECK_ROWS, run_guest};
 
 const STATE_FIELD_NAME: &str = "_py_state_json";
+
+/// The one key of the JSON object that stands for a date, time or duration in
+/// a serialized state.
+const TEMPORAL_KEY: &str = "__uni_temporal__";
 
 /// Aggregate plugin adapter dispatching to a Python aggregate spec
 /// (four callables) held in [`PyPluginRuntime`].
@@ -54,6 +64,7 @@ pub struct PyAggregateFn {
     /// Local name of the aggregate (e.g., `"stats"`).
     local_name: SmolStr,
     signature: AggSignature,
+    temporals: TemporalSlots,
 }
 
 impl PyAggregateFn {
@@ -68,7 +79,15 @@ impl PyAggregateFn {
             runtime,
             local_name: local_name.into(),
             signature,
+            temporals: TemporalSlots::default(),
         }
+    }
+
+    /// Says which arguments, and whether the result, are dates, times or
+    /// durations.
+    pub(crate) fn with_temporals(mut self, temporals: TemporalSlots) -> Self {
+        self.temporals = temporals;
+        self
     }
 }
 
@@ -82,6 +101,7 @@ impl AggregatePluginFn for PyAggregateFn {
             Arc::clone(&self.runtime),
             self.local_name.clone(),
             self.signature.clone(),
+            self.temporals.clone(),
         ))
     }
 }
@@ -94,6 +114,7 @@ pub struct PyAccumulator {
     runtime: Arc<PyPluginRuntime>,
     local_name: SmolStr,
     signature: AggSignature,
+    temporals: TemporalSlots,
     /// Lazily-initialized Python state object.
     state: Option<Py<PyAny>>,
 }
@@ -109,11 +130,17 @@ impl std::fmt::Debug for PyAccumulator {
 }
 
 impl PyAccumulator {
-    fn new(runtime: Arc<PyPluginRuntime>, local_name: SmolStr, signature: AggSignature) -> Self {
+    fn new(
+        runtime: Arc<PyPluginRuntime>,
+        local_name: SmolStr,
+        signature: AggSignature,
+        temporals: TemporalSlots,
+    ) -> Self {
         Self {
             runtime,
             local_name,
             signature,
+            temporals,
             state: None,
         }
     }
@@ -144,17 +171,6 @@ impl PyAccumulator {
         self.state = Some(state);
         Ok(())
     }
-
-    fn input_dt(&self, i: usize) -> Result<DataType, FnError> {
-        match self.signature.args.get(i) {
-            Some(ArgType::Primitive(dt)) => Ok(dt.clone()),
-            Some(other) => Err(FnError::new(
-                0x80,
-                format!("PyO3 aggregate arg {i}: only primitives supported, got {other:?}"),
-            )),
-            None => Err(FnError::new(0x80, format!("missing arg type at index {i}"))),
-        }
-    }
 }
 
 impl PluginAccumulator for PyAccumulator {
@@ -169,11 +185,12 @@ impl PluginAccumulator for PyAccumulator {
         if rows == 0 {
             return Ok(());
         }
-        let arg_dts: Vec<DataType> = (0..values.len())
-            .map(|i| self.input_dt(i))
+        let arg_types: Vec<DeclaredType> = (0..values.len())
+            .map(|i| self.temporals.arg(i, self.signature.args.get(i)))
             .collect::<Result<_, FnError>>()?;
         let accumulate = self.callable("accumulate")?;
         let local_name = self.local_name.clone();
+        let callee = Callee::new(CalleeKind::Aggregate, local_name.as_str());
 
         let mut guest = self.runtime.limits.begin()?;
         run_guest(&mut guest, |py, guest| -> Result<(), FnError> {
@@ -196,11 +213,13 @@ impl PluginAccumulator for PyAccumulator {
                         // decides how to handle.
                         args.push(py.None().into_bound(py));
                     } else {
-                        args.push(crate::adapter_scalar_helpers::scalar_to_py(
+                        args.push(argument_to_py(
                             py,
                             arr.as_ref(),
                             row,
-                            &arg_dts[i],
+                            &arg_types[i],
+                            &callee,
+                            Slot::Arg(i),
                         )?);
                     }
                 }
@@ -245,6 +264,8 @@ impl PluginAccumulator for PyAccumulator {
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
                 .getattr("loads")
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
+            let hook = json_option(py, "object_hook", wrap_pyfunction!(temporal_from_json, py))
+                .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
             let merge_bound = merge.bind(py);
             for i in 0..state_arr.len() {
                 if i.is_multiple_of(CHECK_ROWS) {
@@ -255,7 +276,7 @@ impl PluginAccumulator for PyAccumulator {
                 }
                 let json_str = state_arr.value(i);
                 let other = json_loads
-                    .call1((json_str,))
+                    .call((json_str,), Some(&hook))
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
                 let tuple = PyTuple::new(py, [state.bind(py).clone(), other])
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
@@ -291,8 +312,10 @@ impl PluginAccumulator for PyAccumulator {
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
                     .getattr("dumps")
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
+                let default = json_option(py, "default", wrap_pyfunction!(temporal_to_json, py))
+                    .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
                 let s: String = json_dumps
-                    .call1((state_obj,))
+                    .call((state_obj,), Some(&default))
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
                     .extract()
                     .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
@@ -305,37 +328,24 @@ impl PluginAccumulator for PyAccumulator {
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         let finalize = self.callable("finalize")?;
         let local_name = self.local_name.clone();
-        let return_dt = match &self.signature.returns {
-            ArgType::Primitive(dt) => dt.clone(),
-            other => {
-                return Err(FnError::new(
-                    0x80,
-                    format!(
-                        "PyO3 aggregate adapter only supports primitive returns, got {other:?}"
-                    ),
-                ));
-            }
-        };
+        let returns = self.temporals.output(0, &self.signature.returns)?;
         let mut guest = self.runtime.limits.begin()?;
         run_guest(&mut guest, |py, guest| -> Result<ScalarValue, FnError> {
             let state_obj = match &self.state {
                 Some(s) => s.clone_ref(py),
                 None => {
-                    return Ok(default_scalar_for_type(&return_dt));
+                    return Ok(default_scalar_for_type(&returns.arrow()));
                 }
             };
             let bound = finalize.bind(py);
             let result = bound
                 .call1((state_obj,))
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
-            let value = crate::adapter_scalar_helpers::py_to_declared(
+            let value = result_to_scalar(
                 &result,
-                &return_dt,
-                &uni_plugin::convert::Callee::new(
-                    uni_plugin::convert::CalleeKind::Aggregate,
-                    local_name.as_str(),
-                ),
-                uni_plugin::convert::Slot::Result,
+                &returns,
+                &Callee::new(CalleeKind::Aggregate, local_name.as_str()),
+                Slot::Result,
             )?;
             guest.add_output(value.size())?;
             Ok(value)
@@ -349,6 +359,47 @@ impl PluginAccumulator for PyAccumulator {
         // accounting, where any conservative value is acceptable.
         128
     }
+}
+
+/// The keyword argument `name` of a function of Python's `json` module.
+fn json_option<'py>(
+    py: Python<'py>,
+    name: &str,
+    function: PyResult<Bound<'py, PyCFunction>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let options = PyDict::new(py);
+    options.set_item(name, function?)?;
+    Ok(options)
+}
+
+/// What `json.dumps` writes for an object JSON has no form for.
+#[pyfunction]
+fn temporal_to_json<'py>(object: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+    let py = object.py();
+    let Some(value) = temporal_from_py(object)? else {
+        return Err(PyTypeError::new_err(format!(
+            "Object of type {} is not JSON serializable; the state of an aggregate holds what \
+             JSON has, and dates, times and durations",
+            object.get_type().name()?
+        )));
+    };
+    let text = serde_json::to_string(&value).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let written = PyDict::new(py);
+    written.set_item(TEMPORAL_KEY, text)?;
+    Ok(written)
+}
+
+/// The inverse of [`temporal_to_json`]; any other object is left as it is.
+#[pyfunction]
+fn temporal_from_json<'py>(object: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+    let written = match object.get_item(TEMPORAL_KEY)? {
+        Some(text) if object.len() == 1 => text,
+        _ => return Ok(object.clone().into_any()),
+    };
+    let text: String = written.extract()?;
+    let value: TemporalValue =
+        serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    temporal_to_py(object.py(), &value)
 }
 
 /// Build an `AggSignature` from declared arg type names + return type
@@ -382,11 +433,11 @@ pub fn build_py_agg_signature(
 }
 
 fn type_name_to_argtype(name: &str) -> Result<ArgType, FnError> {
-    let dt = type_name_to_datatype(name).ok_or_else(|| {
+    let declared = DeclaredType::from_name(name).ok_or_else(|| {
         let normalized = name.trim().to_ascii_lowercase();
         FnError::new(0x80, format!("unknown aggregate type `{normalized}`"))
     })?;
-    Ok(ArgType::Primitive(dt))
+    Ok(declared.arg_type())
 }
 
 fn default_scalar_for_type(dt: &DataType) -> ScalarValue {
@@ -395,6 +446,7 @@ fn default_scalar_for_type(dt: &DataType) -> ScalarValue {
         DataType::Int64 => ScalarValue::Int64(None),
         DataType::Utf8 => ScalarValue::Utf8(None),
         DataType::Boolean => ScalarValue::Boolean(None),
+        DataType::LargeBinary => ScalarValue::LargeBinary(None),
         _ => ScalarValue::Null,
     }
 }
@@ -612,5 +664,71 @@ def finalize(state):
         // No update_batch — empty accumulator.
         let result = acc.evaluate().expect("evaluate");
         assert!(matches!(result, ScalarValue::Float64(None)));
+    }
+
+    /// The state of a partial aggregate crosses partitions as JSON, which has
+    /// no form for a duration.
+    #[test]
+    fn a_duration_in_the_state_crosses_partitions() {
+        let _types = crate::test_types::installed();
+        let rt = runtime_with_agg(
+            r#"
+def init():
+    return {"longest": None, "names": ["a"]}
+
+def accumulate(state, x):
+    if state["longest"] is None or x > state["longest"]:
+        state["longest"] = x
+    return state
+
+def merge(a, b):
+    return a if b["longest"] is None else accumulate(a, b["longest"])
+
+def finalize(state):
+    return state["longest"]
+"#,
+        );
+        let name = SmolStr::new("duration");
+        let declared = DeclaredType::from_name(&name).unwrap();
+        let sig = build_py_agg_signature(
+            std::slice::from_ref(&name),
+            &name,
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::PropagateNulls,
+        )
+        .unwrap();
+        let types = std::slice::from_ref(&declared);
+        let agg = PyAggregateFn::new(rt, "sum_floats", sig)
+            .with_temporals(TemporalSlots::of(types, types));
+        let encoded = |nanos: i64| {
+            uni_common::cypher_value_codec::encode(&uni_common::Value::Temporal(
+                TemporalValue::Duration {
+                    months: 0,
+                    days: 0,
+                    nanos,
+                },
+            ))
+        };
+        // 24 hours and a nanosecond, which is no plain `timedelta`.
+        let longest = encoded(86_400_000_000_001);
+
+        let partial = |cells: Vec<Vec<u8>>| {
+            let mut acc = agg.create_accumulator();
+            let column: ArrayRef = Arc::new(arrow_array::LargeBinaryArray::from_iter_values(cells));
+            acc.update_batch(&[column]).unwrap();
+            acc.state().unwrap().remove(0)
+        };
+        let states = [partial(vec![encoded(5)]), partial(vec![longest.clone()])];
+        let states = ScalarValue::iter_to_array(states).unwrap();
+        let mut last = agg.create_accumulator();
+        last.merge_batch(&[states]).unwrap();
+        assert_eq!(
+            last.evaluate().unwrap(),
+            ScalarValue::LargeBinary(Some(longest))
+        );
+        assert_eq!(
+            agg.create_accumulator().evaluate().unwrap(),
+            ScalarValue::LargeBinary(None)
+        );
     }
 }

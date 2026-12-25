@@ -11,6 +11,8 @@ and the source-string `await session.load_python_plugin(...)` path,
 all registering plugins session-scoped per proposal §5.4.2.
 """
 
+import datetime
+
 import pytest
 
 import uni_db
@@ -161,3 +163,23 @@ async def test_null_handling_of_the_decorators(test_dir):
     with pytest.raises(uni_db.UniError, match="takes 1 argument, got 0"):
         await sess.query("RETURN skips() AS a")
     await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dates_and_durations_cross_into_plugins_exactly():
+    db = await uni_db.AsyncUni.in_memory()
+    sess = db.session()
+
+    @sess.scalar_fn("later", args=["datetime", "duration"], returns="datetime")
+    def later(at, by):
+        assert isinstance(at, datetime.datetime)
+        assert isinstance(by, datetime.timedelta)
+        return by + at
+
+    await sess.finalize_plugin("ai.example.times", version="0.1.0")
+    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.timezone.utc, nanosecond=5)
+    for by in (datetime.timedelta(hours=23), uni_db.Duration(hours=24, nanoseconds=1)):
+        rows = await sess.query("RETURN later($at, $by) AS v", {"at": at, "by": by})
+        assert rows[0]["v"] == at + by
+    with pytest.raises(uni_db.UniError, match="InvalidArgumentType.*DURATION"):
+        await sess.query("RETURN later($at, 'P1D') AS v", {"at": at})
