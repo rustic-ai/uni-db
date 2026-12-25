@@ -840,139 +840,6 @@ B2 | R2 order | order | {a: 'map'} before [] | window | declared
 B2 | R2 order | order | {a: 'map'} before [] | window | declared flushed
 B2 | R2 order | order | {a: 'map'} before [] | window | literal
 B2 | R2 order | order | {a: 'map'} before [] | window | literal reversed
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | schemaless flushed
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | schemaless flushed
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | schemaless flushed
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | schemaless flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy FOLD | schemaless flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy IS NOT | schemaless flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy KEY | schemaless flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy FOLD | schemaless flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy IS NOT | schemaless flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy KEY | schemaless flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy FOLD | schemaless flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy IS NOT | schemaless flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy KEY | schemaless flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy FOLD | schemaless flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy IS NOT | schemaless flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy KEY | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy FOLD | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IS NOT | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy KEY | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy QUERY DISTINCT | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | schemaless flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy FOLD | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IS NOT | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy KEY | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy QUERY DISTINCT | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy FOLD | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IS NOT | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy KEY | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy QUERY DISTINCT | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | schemaless flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy FOLD | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IS NOT | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy KEY | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy QUERY DISTINCT | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | schemaless flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | schemaless flushed
-B4a | R4 kernel | functions | -(@) of duration('P1D') | FOREACH | property flushed
-B4a | R4 kernel | functions | -(@) of duration('P1D') | SET | property flushed
-B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | FOREACH | property flushed
-B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | Locy body | property flushed
-B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | RETURN | property flushed
-B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | SET | property flushed
-B4a | R4 kernel | functions | @ % -1 of -9223372036854775808 | WHERE | property flushed
-B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | FOREACH | property flushed
-B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | Locy body | property flushed
-B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | RETURN | property flushed
-B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | SET | property flushed
-B4a | R4 kernel | functions | @ / -1 of -9223372036854775808 | WHERE | property flushed
-B4a | R4 kernel | functions | abs(@) of -1 | Locy body | property flushed
-B4a | R4 kernel | functions | abs(@) of -9223372036854775808 | FOREACH | property flushed
-B4a | R4 kernel | functions | abs(@) of -9223372036854775808 | SET | property flushed
-B4a | R4 kernel | functions | acos(@) of -2 | FOREACH | property flushed
-B4a | R4 kernel | functions | acos(@) of -2 | Locy body | property flushed
-B4a | R4 kernel | functions | acos(@) of -2 | RETURN | property flushed
-B4a | R4 kernel | functions | acos(@) of -2 | SET | property flushed
-B4a | R4 kernel | functions | acos(@) of -2 | WHERE | property flushed
-B4a | R4 kernel | functions | asin(@) of 2 | FOREACH | property flushed
-B4a | R4 kernel | functions | asin(@) of 2 | Locy body | property flushed
-B4a | R4 kernel | functions | asin(@) of 2 | RETURN | property flushed
-B4a | R4 kernel | functions | asin(@) of 2 | SET | property flushed
-B4a | R4 kernel | functions | asin(@) of 2 | WHERE | property flushed
-B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | Locy body | property flushed
-B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | RETURN | property flushed
-B4a | R4 kernel | functions | lTrim(@) of '\u{2003}a ' | WHERE | property flushed
-B4a | R4 kernel | functions | left(@, -1) of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | left(@, -1) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | left(@, 1) of null | Locy body | property flushed
-B4a | R4 kernel | functions | left(@, 2) of 'abc' | Locy body | property flushed
-B4a | R4 kernel | functions | left(@, 2) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | left(@, 5) of 'abc' | Locy body | property flushed
-B4a | R4 kernel | functions | left(@, 5) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | left(@, null) of 'abc' | FOREACH | property flushed
-B4a | R4 kernel | functions | left(@, null) of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | left(@, null) of 'abc' | SET | property flushed
-B4a | R4 kernel | functions | left(@, null) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | ln(@) of 1 | FOREACH | property flushed
-B4a | R4 kernel | functions | ln(@) of 1 | SET | property flushed
-B4a | R4 kernel | functions | log(@) of 0 | FOREACH | property flushed
-B4a | R4 kernel | functions | log(@) of 0 | Locy body | property flushed
-B4a | R4 kernel | functions | log(@) of 0 | RETURN | property flushed
-B4a | R4 kernel | functions | log(@) of 0 | SET | property flushed
-B4a | R4 kernel | functions | log(@) of 0 | WHERE | property flushed
-B4a | R4 kernel | functions | log10(@) of 0 | FOREACH | property flushed
-B4a | R4 kernel | functions | log10(@) of 0 | Locy body | property flushed
-B4a | R4 kernel | functions | log10(@) of 0 | RETURN | property flushed
-B4a | R4 kernel | functions | log10(@) of 0 | SET | property flushed
-B4a | R4 kernel | functions | log10(@) of 0 | WHERE | property flushed
-B4a | R4 kernel | functions | nullIf(@, 1.0) of 1 | FOREACH | property flushed
-B4a | R4 kernel | functions | nullIf(@, 1.0) of 1 | SET | property flushed
-B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | Locy body | property flushed
-B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | RETURN | property flushed
-B4a | R4 kernel | functions | rTrim(@) of ' a\u{2003}' | WHERE | property flushed
-B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | FOREACH | property flushed
-B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | Locy body | property flushed
-B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | SET | property flushed
-B4a | R4 kernel | functions | replace(@, 'b', null) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | FOREACH | property flushed
-B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | Locy body | property flushed
-B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | SET | property flushed
-B4a | R4 kernel | functions | replace(@, null, 'x') of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | right(@, -1) of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | right(@, -1) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | right(@, 1) of null | Locy body | property flushed
-B4a | R4 kernel | functions | right(@, 2) of 'abc' | Locy body | property flushed
-B4a | R4 kernel | functions | right(@, 2) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | right(@, null) of 'abc' | FOREACH | property flushed
-B4a | R4 kernel | functions | right(@, null) of 'abc' | RETURN | property flushed
-B4a | R4 kernel | functions | right(@, null) of 'abc' | SET | property flushed
-B4a | R4 kernel | functions | right(@, null) of 'abc' | WHERE | property flushed
-B4a | R4 kernel | functions | sqrt(@) of -1 | Locy body | property flushed
-B4a | R4 kernel | functions | sqrt(@) of -1 | RETURN | property flushed
-B4a | R4 kernel | functions | sqrt(@) of -1 | WHERE | property flushed
-B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | Locy body | property flushed
-B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | RETURN | property flushed
-B4a | R4 kernel | functions | trim(@) of '\u{2003}a\u{9}' | WHERE | property flushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared flushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared unflushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | literal
@@ -1027,28 +894,24 @@ B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | literal
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | parameter
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | schemaless
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | schemaless flushed
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | literal
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | parameter
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | schemaless
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | schemaless flushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | schemaless
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | schemaless flushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | schemaless
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | schemaless flushed
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | schemaless flushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | literal
@@ -1576,15 +1439,11 @@ B4b | R4 evaluators | functions | -(@) of duration('P1D') | window | property fl
 B4b | R4 evaluators | functions | -(@) of null | declared function | parameter
 B4b | R4 evaluators | functions | -(@) of null | window | property
 B4b | R4 evaluators | functions | -(@) of null | window | property flushed
-B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | CALL argument | property flushed
-B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | declared function | parameter
 B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | window | property
 B4b | R4 evaluators | functions | @ % -1 of -9223372036854775808 | window | property flushed
 B4b | R4 evaluators | functions | @ * 2 of 9223372036854775807 | window | literal
 B4b | R4 evaluators | functions | @ + 1 of 9223372036854775807 | window | literal
-B4b | R4 evaluators | functions | @ / -1 of -9223372036854775808 | CALL argument | property flushed
-B4b | R4 evaluators | functions | @ / -1 of -9223372036854775808 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | @ / 2 of 7 | window | property
 B4b | R4 evaluators | functions | @ / 2 of 7 | window | property flushed
 B4b | R4 evaluators | functions | @ < 'a' of 1 | declared function | parameter
@@ -1620,46 +1479,21 @@ B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | SET | property
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | SET | property flushed
 B4b | R4 evaluators | functions | CASE @ WHEN null THEN 'y' ELSE 'n' END of null | declared function | parameter
-B4b | R4 evaluators | functions | abs(@) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | abs(@) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | abs(@) of -9223372036854775808 | Locy QUERY | property flushed
-B4b | R4 evaluators | functions | acos(@) of -2 | CALL argument | property flushed
-B4b | R4 evaluators | functions | acos(@) of -2 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | acos(@) of -2 | declared function | parameter
-B4b | R4 evaluators | functions | acos(@) of -2 | window | property flushed
 B4b | R4 evaluators | functions | asin(@) of 0 | declared function | parameter
-B4b | R4 evaluators | functions | asin(@) of 2 | CALL argument | property flushed
-B4b | R4 evaluators | functions | asin(@) of 2 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | asin(@) of 2 | declared function | parameter
-B4b | R4 evaluators | functions | asin(@) of 2 | window | property flushed
-B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | CALL argument | property flushed
 B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | declared function | parameter
-B4b | R4 evaluators | functions | lTrim(@) of '\u{2003}a ' | window | property flushed
-B4b | R4 evaluators | functions | left(@, -1) of 'abc' | CALL argument | property flushed
 B4b | R4 evaluators | functions | left(@, -1) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | left(@, -1) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | left(@, 1) of null | declared function | parameter
-B4b | R4 evaluators | functions | left(@, 1) of null | window | property flushed
 B4b | R4 evaluators | functions | left(@, 2) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | left(@, 2) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | left(@, 5) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | left(@, 5) of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | left(@, null) of 'abc' | CALL argument | property flushed
-B4b | R4 evaluators | functions | left(@, null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | left(@, null) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | left(@, null) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | length(@) of {a: 1} | declared function | parameter
-B4b | R4 evaluators | functions | ln(@) of 1 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | ln(@) of 1 | declared function | parameter
-B4b | R4 evaluators | functions | log(@) of 0 | CALL argument | property flushed
-B4b | R4 evaluators | functions | log(@) of 0 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | log(@) of 0 | declared function | parameter
-B4b | R4 evaluators | functions | log(@) of 0 | window | property flushed
 B4b | R4 evaluators | functions | log(@) of 1 | declared function | parameter
-B4b | R4 evaluators | functions | log10(@) of 0 | CALL argument | property flushed
-B4b | R4 evaluators | functions | log10(@) of 0 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | log10(@) of 0 | declared function | parameter
-B4b | R4 evaluators | functions | log10(@) of 0 | window | property flushed
 B4b | R4 evaluators | functions | log10(@) of 100 | declared function | parameter
 B4b | R4 evaluators | functions | md5(@) of 'a' | CALL argument | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | CALL argument | property
@@ -1677,7 +1511,6 @@ B4b | R4 evaluators | functions | md5(@) of 'a' | declared function | parameter
 B4b | R4 evaluators | functions | md5(@) of 'a' | window | literal
 B4b | R4 evaluators | functions | md5(@) of 'a' | window | property
 B4b | R4 evaluators | functions | md5(@) of 'a' | window | property flushed
-B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | declared function | parameter
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | window | literal
 B4b | R4 evaluators | functions | nullIf(@, 1.0) of 1 | window | property
@@ -1686,35 +1519,16 @@ B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | declared function | parame
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | literal
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | property
 B4b | R4 evaluators | functions | nullIf(@, 2) of 1 | window | property flushed
-B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | CALL argument | property flushed
 B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | declared function | parameter
-B4b | R4 evaluators | functions | rTrim(@) of ' a\u{2003}' | window | property flushed
 B4b | R4 evaluators | functions | replace(@, 'b', 'x') of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | replace(@, 'b', 'x') of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | CALL argument | property flushed
-B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | replace(@, 'b', null) of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | CALL argument | property flushed
-B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | replace(@, null, 'x') of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | reverse(@) of 'abc' | Locy body | property flushed
 B4b | R4 evaluators | functions | reverse(@) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | right(@, -1) of 'abc' | CALL argument | property flushed
 B4b | R4 evaluators | functions | right(@, -1) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | right(@, -1) of 'abc' | window | property flushed
 B4b | R4 evaluators | functions | right(@, 1) of null | declared function | parameter
-B4b | R4 evaluators | functions | right(@, 1) of null | window | property flushed
 B4b | R4 evaluators | functions | right(@, 2) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | right(@, 2) of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | right(@, null) of 'abc' | CALL argument | property flushed
-B4b | R4 evaluators | functions | right(@, null) of 'abc' | Locy QUERY | property flushed
 B4b | R4 evaluators | functions | right(@, null) of 'abc' | declared function | parameter
-B4b | R4 evaluators | functions | right(@, null) of 'abc' | window | property flushed
-B4b | R4 evaluators | functions | sqrt(@) of -1 | CALL argument | property flushed
 B4b | R4 evaluators | functions | sqrt(@) of -1 | declared function | parameter
-B4b | R4 evaluators | functions | sqrt(@) of -1 | window | property flushed
 B4b | R4 evaluators | functions | sqrt(@) of 256 | declared function | parameter
 B4b | R4 evaluators | functions | substring(@, -1) of 'abc' | declared function | parameter
 B4b | R4 evaluators | functions | substring(@, 0, -1) of 'abc' | declared function | parameter
@@ -1750,14 +1564,7 @@ B4b | R4 evaluators | functions | toString(@) of [1] | declared function | param
 B4b | R4 evaluators | functions | toString(@) of null | declared function | parameter
 B4b | R4 evaluators | functions | toString(@) of {a: 1} | Locy QUERY | literal
 B4b | R4 evaluators | functions | toString(@) of {a: 1} | declared function | parameter
-B4b | R4 evaluators | functions | toUpper(@) of 'a' | window | property flushed
-B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | CALL argument | property flushed
-B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | Locy body | property flushed
-B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | RETURN | property flushed
-B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | WHERE | property flushed
 B4b | R4 evaluators | functions | toUpper(@, 'b') of 'a' | declared function | parameter
-B4b | R4 evaluators | functions | trim(@) of '\u{2003}a\u{9}' | CALL argument | property flushed
-B4b | R4 evaluators | functions | trim(@) of '\u{2003}a\u{9}' | window | property flushed
 B4b | R4 statement clock | functions | one instant | CREATE | literal
 B4b | R4 window arguments | functions | sum over arithmetic | window | property
 B4b | R4 window arguments | functions | sum over arithmetic | window | property flushed
@@ -1765,9 +1572,6 @@ issue 378 | R2 text shaped like a date | order | '10' before '9' | window | decl
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | schemaless
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | schemaless flushed
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MAX | declared flushed
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MIN | declared flushed
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | literal
@@ -1804,9 +1608,6 @@ issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | schemaless
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | schemaless flushed
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MAX | declared flushed
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MIN | declared flushed
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | literal
@@ -1839,9 +1640,6 @@ issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan 
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | schemaless
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | schemaless flushed
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MAX | declared flushed
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MIN | declared flushed
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy ORDER BY | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | literal
@@ -1878,10 +1676,6 @@ issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | 
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | declared flushed
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | schemaless
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | schemaless flushed
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless against literal flushed
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless flushed
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless against literal flushed
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN < | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN > | schemaless against literal
@@ -1902,10 +1696,6 @@ issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:0
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE > | schemaless against literal flushed
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless against literal flushed
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless flushed
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless against literal flushed
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN < | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN < | schemaless against literal flushed
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN > | schemaless against literal
