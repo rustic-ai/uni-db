@@ -32,6 +32,17 @@ try:
 except ImportError:
     _PyBtic = None
 
+# Import the Rust duration and date/time bindings (optional, like Btic above).
+try:
+    from uni_db import Duration as _RustDuration
+    from uni_db import Temporal as _RustTemporal
+
+    _PyDuration: type[_RustDuration] | None = _RustDuration
+    _PyTemporal: type[_RustTemporal] | None = _RustTemporal
+except ImportError:
+    _PyDuration = None
+    _PyTemporal = None
+
 # Import the Rust SparseVector binding (optional, like Btic above).
 try:
     from uni_db import SparseVector as _RustSparseVector
@@ -413,6 +424,164 @@ class Btic:
         )
 
 
+def _exact_schema(cls: type, accepted: tuple[type, ...]) -> CoreSchema:
+    """The Pydantic schema of a wrapper that is built from ``accepted``."""
+
+    def validate(value: Any) -> Any:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, accepted):
+            raise ValueError(f"Expected {cls.__name__}, got {type(value).__name__}")
+        try:
+            return cls(value)
+        except OverflowError as e:
+            raise ValueError(str(e)) from e
+
+    return core_schema.no_info_plain_validator_function(
+        validate,
+        serialization=core_schema.plain_serializer_function_ser_schema(
+            str, info_arg=False, when_used="json"
+        ),
+    )
+
+
+class Duration:
+    """A duration of months, days and nanoseconds, each counted on its own.
+
+    Use it for a field whose durations a ``timedelta`` cannot hold exactly: one
+    with months, with nanoseconds, or with 24 hours that are not a day::
+
+        class Subscription(UniNode):
+            renews_every: Duration
+
+        Subscription(renews_every=Duration("P1M"))
+
+    A stored duration of any length loads into it, one written as a
+    ``timedelta`` included.
+    """
+
+    def __init__(self, value: str | timedelta | object) -> None:
+        if _PyDuration is None:
+            raise ImportError("uni_db is required for Duration type")
+        self._inner = _PyDuration(
+            value._inner if isinstance(value, Duration) else value
+        )
+
+    @property
+    def months(self) -> int:
+        """The months."""
+        return self._inner.months
+
+    @property
+    def days(self) -> int:
+        """The days, beside the months."""
+        return self._inner.days
+
+    @property
+    def nanoseconds(self) -> int:
+        """The nanoseconds, beside the months and the days."""
+        return self._inner.nanoseconds
+
+    def to_timedelta(self) -> timedelta:
+        """The length as a ``timedelta``.
+
+        Raises ``ValueError`` for a duration with months or with a part of a
+        microsecond, and ``OverflowError`` for one too long.
+        """
+        return self._inner.to_timedelta()
+
+    def __repr__(self) -> str:
+        return f'Duration("{self._inner}")'
+
+    def __str__(self) -> str:
+        return str(self._inner)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Duration):
+            return self._inner == other._inner
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._inner)
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source_type: Any, handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        """Make Duration compatible with Pydantic v2."""
+        rust = () if _PyDuration is None else (_PyDuration,)
+        return _exact_schema(cls, (str, timedelta, *rust))
+
+
+class Temporal:
+    """A date, time or datetime, to the nanosecond.
+
+    Use it for a field whose values Python's ``datetime`` cannot hold exactly.
+    The property is a ``DATETIME``::
+
+        class Trade(UniNode):
+            at: Temporal
+
+        Trade(at=Temporal("2024-05-06T12:30:00.123456789Z"))
+    """
+
+    def __init__(self, value: str | date | time | object) -> None:
+        if _PyTemporal is None:
+            raise ImportError("uni_db is required for Temporal type")
+        self._inner = _PyTemporal(
+            value._inner if isinstance(value, Temporal) else value
+        )
+
+    @property
+    def kind(self) -> str:
+        """The type in the database, like ``"DATETIME"``."""
+        return self._inner.kind
+
+    @property
+    def nanosecond(self) -> int | None:
+        """The nanoseconds since the last second, or None for a date."""
+        return self._inner.nanosecond
+
+    @property
+    def offset_seconds(self) -> int | None:
+        """The seconds east of UTC, or None without a zone."""
+        return self._inner.offset_seconds
+
+    @property
+    def timezone(self) -> str | None:
+        """The name of the time zone, or None without one."""
+        return self._inner.timezone
+
+    def to_python(self, *, lossy: bool = False) -> date | time:
+        """The value as Python's own type.
+
+        Raises ``ValueError`` where that would lose something, unless ``lossy``.
+        """
+        return self._inner.to_python(lossy=lossy)
+
+    def __repr__(self) -> str:
+        return f'Temporal("{self._inner}")'
+
+    def __str__(self) -> str:
+        return str(self._inner)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Temporal):
+            return self._inner == other._inner
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._inner)
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source_type: Any, handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        """Make Temporal compatible with Pydantic v2."""
+        rust = () if _PyTemporal is None else (_PyTemporal,)
+        return _exact_schema(cls, (str, date, time, *rust))
+
+
 def is_optional(type_hint: Any) -> tuple[bool, Any]:
     """
     Check if a type hint is Optional (T | None).
@@ -468,7 +637,15 @@ def unwrap_annotated(type_hint: Any) -> tuple[Any, tuple[Any, ...]]:
 
 
 # Datetime types that need special round-trip handling
-DATETIME_TYPES: set[type] = {datetime, date, time, timedelta, Btic}
+DATETIME_TYPES: set[type] = {
+    datetime,
+    date,
+    time,
+    timedelta,
+    Btic,
+    Duration,
+    Temporal,
+}
 
 
 def python_to_db_value(value: Any, type_hint: Any) -> Any:
@@ -500,8 +677,8 @@ def python_to_db_value(value: Any, type_hint: Any) -> Any:
             )
         return _PySparseVector(value.indices, value.values)
 
-    # Btic → unwrap to the Rust PyBtic for py_object_to_value
-    if isinstance(value, Btic):
+    # Btic, Duration, Temporal → unwrap to the Rust value for py_object_to_value
+    if isinstance(value, (Btic, Duration, Temporal)):
         return value._inner
 
     # datetime/date/time/timedelta pass through — the Rust py_object_to_value
@@ -512,8 +689,11 @@ def python_to_db_value(value: Any, type_hint: Any) -> Any:
 def db_to_python_value(value: Any, type_hint: Any) -> Any:
     """Convert a database value back to a Python value.
 
-    The Rust layer now returns proper Python datetime/date/time objects
-    via Value::Temporal, so in most cases values pass through directly.
+    The Rust layer returns Python's own datetime/date/time/timedelta where one
+    holds the value exactly, so in most cases values pass through directly.
+
+    Raises:
+        TypeMappingError: If the field's type cannot hold the stored value.
     """
     if value is None:
         return None
@@ -540,12 +720,20 @@ def db_to_python_value(value: Any, type_hint: Any) -> Any:
     if type_hint is Btic and _PyBtic is not None and isinstance(value, _PyBtic):
         return Btic(value)
 
-    # Handle struct dict from Arrow deserialization (e.g. datetime struct)
-    if type_hint is datetime and isinstance(value, dict):
-        nanos = value.get("nanos_since_epoch")
-        if nanos is not None:
-            return datetime.fromtimestamp(nanos / 1_000_000_000)
-        return None
+    # Duration and Temporal take every value of theirs, so that the type of a
+    # field does not change with the value in it.
+    if type_hint is Duration or type_hint is Temporal:
+        return type_hint(value)
+
+    # Python's own types do not hold every value: refuse one, never round it.
+    inexact = tuple(t for t in (_PyDuration, _PyTemporal) if t is not None)
+    if type_hint in (datetime, date, time, timedelta) and isinstance(value, inexact):
+        better = "Duration" if type_hint is timedelta else "Temporal"
+        raise TypeMappingError(
+            type_hint,
+            f"the stored value {value} does not fit a {type_hint.__name__} exactly; "
+            f"declare the field as uni_pydantic.{better}",
+        )
 
     # list[Vector[N]] fields: list[list[float]] → list[Vector[N]] (multi-vector)
     is_lst, elem_type = is_list_type(type_hint)
@@ -576,6 +764,8 @@ TYPE_MAP: dict[type, str] = {
     bytes: "bytes",  # raw binary, stored as DataType::Bytes (LargeBinary)
     dict: "json",
     Btic: "btic",
+    Duration: "duration",
+    Temporal: "datetime",
 }
 
 

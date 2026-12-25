@@ -1190,11 +1190,7 @@ impl Session {
 
     /// Pin this session to a specific timestamp (seconds since epoch).
     fn pin_to_timestamp(&mut self, py: Python<'_>, epoch_secs: f64) -> PyResult<()> {
-        let ts = chrono::DateTime::from_timestamp(
-            epoch_secs as i64,
-            ((epoch_secs.fract()) * 1_000_000_000.0) as u32,
-        )
-        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>("Invalid timestamp"))?;
+        let ts = crate::temporal::instant_from_seconds(epoch_secs)?;
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.pin_to_timestamp(ts))
         })

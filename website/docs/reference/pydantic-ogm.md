@@ -673,7 +673,9 @@ Automatic conversion between Python and Uni types:
 | `datetime` | `datetime` | Date and time |
 | `date` | `date` | Date only |
 | `time` | `time` | Time only |
-| `timedelta` | `duration` | Time duration |
+| `timedelta` | `duration` | Time duration without months or nanoseconds |
+| `uni_pydantic.Duration` | `duration` | Any duration, months and nanoseconds included |
+| `uni_pydantic.Temporal` | `datetime` | Date and time to the nanosecond |
 | `bytes` | `bytes` | Binary data |
 | `dict` | `json` | JSON object |
 | `uni_pydantic.Btic` | `btic` | Bounded temporal interval |
@@ -681,6 +683,11 @@ Automatic conversion between Python and Uni types:
 | `Vector[N]` | `vector:N` | N-dim vector |
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector, saved as `uni_db.SparseVector` |
 | `T \| None` | `T` + nullable | Optional field (`Vector[N] \| None` is a nullable vector column) |
+
+A stored value that a `datetime`, `time` or `timedelta` field cannot hold exactly
+raises `TypeMappingError` when it is loaded; it is never rounded. Declare the
+field as `Duration` or `Temporal`, which take every value, those written from
+Python's own types included.
 
 ---
 

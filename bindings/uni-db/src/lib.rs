@@ -33,6 +33,7 @@ pub mod exceptions;
 mod shared;
 pub mod sparse;
 pub mod sync_api;
+pub mod temporal;
 pub mod types;
 
 use pyo3::prelude::*;
@@ -241,6 +242,10 @@ fn _uni_db(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // BTIC temporal interval
     m.add_class::<btic::PyBtic>()?;
+
+    // The dates, times and durations Python's own types cannot hold
+    m.add_class::<temporal::PyTemporal>()?;
+    m.add_class::<temporal::PyDuration>()?;
 
     // Learned-sparse (SPLADE) vector
     m.add_class::<sparse::PySparseVector>()?;

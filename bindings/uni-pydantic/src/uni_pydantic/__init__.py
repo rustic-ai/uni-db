@@ -118,7 +118,9 @@ from .session import UniSession, UniTransaction
 from .types import (
     DATETIME_TYPES,
     Btic,
+    Duration,
     SparseVector,
+    Temporal,
     Vector,
     db_to_python_value,
     get_sparse_vector_dimensions,
@@ -189,6 +191,8 @@ __all__ = [
     "VectorMetric",
     # Types
     "Btic",
+    "Duration",
+    "Temporal",
     "Vector",
     "SparseVector",
     "python_type_to_uni",

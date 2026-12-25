@@ -1523,7 +1523,7 @@ When defining properties with strings in `SchemaBuilder`:
 | `"date"` | `date` | Calendar date |
 | `"time"` | `time` | Time of day |
 | `"datetime"` | `datetime` | Date and time |
-| `"duration"` | `timedelta` | Duration |
+| `"duration"` | `timedelta` or `Duration` | Duration |
 | `"json"` | `Any` | Arbitrary JSON-like value |
 | `"bytes"` | `bytes` | Raw byte buffer |
 
@@ -1538,9 +1538,40 @@ A Python value is stored as it is or refused; it is never rounded or wrapped.
 | The same with no exact 64-bit float, such as `Decimal("0.1")` | `ValueError`; pass `float(x)` to round it or `str(x)` to keep every digit |
 | `datetime` before 1677-09-21 or after 2262-04-11 | `OverflowError` |
 | `datetime` or `time` whose UTC offset has a fraction of a second | `ValueError` |
+| `datetime` in a zone with rules but no name (`key` or `zone`), or one the database does not know | `ValueError`; use `zoneinfo.ZoneInfo(name)`, or a fixed offset with `astimezone()` |
 | Lists and dicts nested more than 200 levels deep, or one that holds itself | `UniInvalidArgumentError` |
 
 A string is always a string, whatever it looks like: `"123"` and `"[1,2]"` are text.
+
+### Dates, times and durations
+
+A value comes back as Python's own type if that holds it exactly, and otherwise as
+a type of `uni_db`. Nothing is rounded.
+
+| Value | Python type |
+|-------|-------------|
+| Date, time or datetime of whole microseconds | `date`, `time`, `datetime` |
+| The same with nanoseconds, a date past the year 9999, or a zone this Python has no data for | `uni_db.Temporal` |
+| Duration of days and less than a day of whole microseconds, of one sign | `timedelta` |
+| Any other duration: with months, with nanoseconds, or `PT24H`, which is not `P1D` | `uni_db.Duration` |
+
+```python
+from uni_db import Duration, Temporal
+
+every = session.query("RETURN duration('P1M') AS d")[0]["d"]
+every.months, every.days, every.nanoseconds   # (1, 0, 0)
+
+at = Temporal("2024-05-06T12:30:00.123456789Z")
+at.nanosecond               # 123456789
+at.to_python(lossy=True)    # datetime(2024, 5, 6, 12, 30, 0, 123456, tzinfo=utc)
+```
+
+For code that must not depend on the value, `Duration(value)` and
+`Temporal(value)` take either kind. `Duration.to_timedelta()` gives the length of
+a duration without months, `PT25H` as 25 hours. All of these work as parameters.
+
+A `datetime` in a `zoneinfo.ZoneInfo` keeps the zone's name both ways. One with a
+fixed offset (`datetime.timezone`) keeps the offset; its label is not stored.
 
 ### DataType Class
 

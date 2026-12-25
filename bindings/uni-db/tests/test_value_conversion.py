@@ -113,9 +113,7 @@ def _same(a, b):
 def test_every_value_comes_back_from_storage(declared, flushed):
     db = uni_db.UniBuilder.temporary().build()
     if declared:
-        db.schema().label("P").property_nullable(
-            "p", uni_db.DataType.JSON()
-        ).apply()
+        db.schema().label("P").property_nullable("p", uni_db.DataType.JSON()).apply()
     session = db.session()
     tx = session.tx()
     for i, value in enumerate(EVERY_VALUE):
@@ -152,7 +150,9 @@ def test_a_map_with_the_keys_of_a_path_is_a_dict():
     assert session.query("RETURN $v AS v", {"v": value})[0]["v"] == value
 
 
-def test_a_duration_beyond_a_timedelta_is_refused():
+def test_a_duration_beyond_a_timedelta_is_kept():
     session = uni_db.UniBuilder.temporary().build().session()
-    with pytest.raises(OverflowError):
-        session.query("RETURN duration({months: 2147483647}) AS d")[0]["d"]
+    got = session.query("RETURN duration({months: 2147483647}) AS d")[0]["d"]
+    assert got == uni_db.Duration.from_parts(months=2147483647)
+    with pytest.raises(ValueError, match="months"):
+        got.to_timedelta()

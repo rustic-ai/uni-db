@@ -3097,11 +3097,7 @@ impl AsyncSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let ts = chrono::DateTime::from_timestamp(
-                epoch_secs as i64,
-                ((epoch_secs.fract()) * 1_000_000_000.0) as u32,
-            )
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>("Invalid timestamp"))?;
+            let ts = crate::temporal::instant_from_seconds(epoch_secs)?;
             let mut guard = inner.lock().await;
             guard
                 .pin_to_timestamp(ts)

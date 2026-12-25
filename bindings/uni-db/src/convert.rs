@@ -12,83 +12,6 @@ use uni_common::value::TemporalValue;
 
 use crate::types::{PyEdge, PyNode, PyPath};
 
-/// Split a nanos-since-midnight count into `(hour, minute, second, microsecond)`.
-///
-/// Shared by the `LocalTime` and `Time` temporal arms, which differ only in
-/// whether they attach a timezone.
-fn split_time_of_day(nanos_since_midnight: i64) -> (i64, i64, i64, i64) {
-    let total_micros = nanos_since_midnight / 1_000;
-    let hour = total_micros / 3_600_000_000;
-    let minute = (total_micros % 3_600_000_000) / 60_000_000;
-    let second = (total_micros % 60_000_000) / 1_000_000;
-    let microsecond = total_micros % 1_000_000;
-    (hour, minute, second, microsecond)
-}
-
-/// Wall-clock nanoseconds since the Unix epoch for a Python date/datetime.
-///
-/// Treats the object's naive calendar and clock components as if they were UTC,
-/// using exact integer arithmetic. This matches the Uni core's
-/// `LocalDateTime.nanos_since_epoch` semantics (wall-clock-as-if-UTC) and avoids
-/// both the local-timezone shift and the f64 precision loss of `.timestamp()`.
-///
-/// # Errors
-///
-/// Returns an error if any component attribute cannot be read from `dt`, and
-/// an `OverflowError` for a datetime outside the range a 64-bit nanosecond
-/// count holds (1677-09-21 to 2262-04-11). Unchecked, the year 2300 wrapped
-/// around to 1715.
-fn wall_clock_nanos_since_epoch(dt: &Bound<'_, PyAny>) -> PyResult<i64> {
-    let ordinal: i64 = dt.call_method0("toordinal")?.extract()?;
-    let epoch_ordinal: i64 = 719163; // date(1970, 1, 1).toordinal()
-    let days = ordinal - epoch_ordinal;
-    let hour: i64 = dt.getattr("hour")?.extract()?;
-    let minute: i64 = dt.getattr("minute")?.extract()?;
-    let second: i64 = dt.getattr("second")?.extract()?;
-    let microsecond: i64 = dt.getattr("microsecond")?.extract()?;
-    let time_of_day = hour * 3_600_000_000_000
-        + minute * 60_000_000_000
-        + second * 1_000_000_000
-        + microsecond * 1_000;
-    // Through i128: at the lower bound the day's start is out of range while
-    // the datetime itself is not.
-    i64::try_from(i128::from(days) * 86_400_000_000_000 + i128::from(time_of_day))
-        .map_err(|_| datetime_out_of_range(dt))
-}
-
-/// The refusal of a datetime no nanosecond timestamp can hold.
-fn datetime_out_of_range(dt: &Bound<'_, PyAny>) -> PyErr {
-    pyo3::exceptions::PyOverflowError::new_err(format!(
-        "datetime {dt} is outside the supported range \
-         (1677-09-21T00:12:43.145225 to 2262-04-11T23:47:16.854775 UTC)"
-    ))
-}
-
-/// The UTC offset of an aware `datetime` or `time`, in whole seconds.
-///
-/// # Errors
-///
-/// A `ValueError` for an offset with a fraction of a second, which the engine
-/// cannot hold; truncating it moved the instant.
-fn utc_offset_seconds(value: &Bound<'_, PyAny>) -> PyResult<i32> {
-    // `datetime.time.utcoffset()` takes NO arguments, unlike `tzinfo`'s.
-    let offset = value.call_method0("utcoffset")?;
-    if offset.is_none() {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "the time zone of {value} has no fixed UTC offset; give a datetime, \
-             or a time with a fixed-offset zone"
-        )));
-    }
-    let seconds = offset.call_method0("total_seconds")?.extract::<f64>()?;
-    if seconds.fract() != 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "the UTC offset of {value} is not a whole number of seconds"
-        )));
-    }
-    // An offset is strictly between -24 h and 24 h.
-    Ok(seconds as i32)
-}
-
 /// A Python number as the engine's `Int` or `Float`, or `None` for an object
 /// that is not a number.
 ///
@@ -131,24 +54,6 @@ fn number_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
         )));
     }
     Ok(Some(Value::Float(float)))
-}
-
-/// Build a Python `datetime.timezone` with the given UTC offset in seconds.
-fn fixed_timezone<'py>(
-    py: Python<'py>,
-    datetime_module: &Bound<'py, PyModule>,
-    offset_seconds: i32,
-) -> PyResult<Bound<'py, PyAny>> {
-    let tz_class = datetime_module.getattr("timezone")?;
-    let td_class = datetime_module.getattr("timedelta")?;
-    let td = td_class.call1(pyo3::types::PyTuple::new(
-        py,
-        &[
-            0i32.into_pyobject(py)?.into_any(),
-            offset_seconds.into_pyobject(py)?.into_any(),
-        ],
-    )?)?;
-    tz_class.call1((td,))
 }
 
 /// Convert a Rust `Node` to a Python `Node` object.
@@ -224,96 +129,7 @@ pub fn value_to_py(py: Python, value: &Value) -> PyResult<Py<PyAny>> {
                 .collect::<PyResult<_>>()?;
             Ok(Py::new(py, PyPath { nodes, edges })?.into_any())
         }
-        Value::Temporal(tv) => {
-            let datetime_module = py.import("datetime")?;
-            match tv {
-                TemporalValue::Date { days_since_epoch } => {
-                    let date_class = datetime_module.getattr("date")?;
-                    let epoch_ordinal: i64 = 719163; // date(1970,1,1).toordinal()
-                    let result = date_class
-                        .call_method1("fromordinal", (epoch_ordinal + *days_since_epoch as i64,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::LocalTime {
-                    nanos_since_midnight,
-                } => {
-                    let (hour, minute, second, microsecond) =
-                        split_time_of_day(*nanos_since_midnight);
-                    let time_class = datetime_module.getattr("time")?;
-                    let result = time_class.call1((hour, minute, second, microsecond))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Time {
-                    nanos_since_midnight,
-                    offset_seconds,
-                } => {
-                    let (hour, minute, second, microsecond) =
-                        split_time_of_day(*nanos_since_midnight);
-                    let tz = fixed_timezone(py, &datetime_module, *offset_seconds)?;
-                    let time_class = datetime_module.getattr("time")?;
-                    let result = time_class.call1((hour, minute, second, microsecond, tz))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                    // Wall-clock-as-UTC: rebuild the naive datetime with exact
-                    // integer arithmetic (`epoch + timedelta(microseconds=..)`),
-                    // never `fromtimestamp`, which applies the host's local
-                    // timezone and loses precision through f64 scaling.
-                    let total_micros = nanos_since_epoch.div_euclid(1_000);
-                    let dt_class = datetime_module.getattr("datetime")?;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let epoch = dt_class.call1((1970, 1, 1))?;
-                    let delta = td_class.call1((0i64, 0i64, total_micros))?;
-                    let result = epoch.call_method1("__add__", (delta,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::DateTime {
-                    nanos_since_epoch,
-                    offset_seconds,
-                    ..
-                } => {
-                    // True UTC instant: build the aware UTC datetime from the
-                    // exact microsecond offset, then convert into the stored
-                    // fixed offset for local rendering. Integer arithmetic only.
-                    let total_micros = nanos_since_epoch.div_euclid(1_000);
-                    let tz = fixed_timezone(py, &datetime_module, *offset_seconds)?;
-                    let dt_class = datetime_module.getattr("datetime")?;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let utc_tz = datetime_module.getattr("timezone")?.getattr("utc")?;
-                    let epoch_utc = dt_class.call1((1970, 1, 1, 0, 0, 0, 0, utc_tz))?;
-                    let delta = td_class.call1((0i64, 0i64, total_micros))?;
-                    let instant_utc = epoch_utc.call_method1("__add__", (delta,))?;
-                    let result = instant_utc.call_method1("astimezone", (tz,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Duration {
-                    months,
-                    days,
-                    nanos,
-                } => {
-                    // A `timedelta` has no months: one counts as 30 days.
-                    let total_days = months
-                        .checked_mul(30)
-                        .and_then(|month_days| month_days.checked_add(*days))
-                        .ok_or_else(|| {
-                            pyo3::exceptions::PyOverflowError::new_err(format!(
-                                "duration {tv} is outside the range of a timedelta"
-                            ))
-                        })?;
-                    let total_secs = nanos / 1_000_000_000;
-                    let remaining_micros = (nanos % 1_000_000_000) / 1_000;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let result = td_class.call1((total_days, total_secs, remaining_micros))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Btic { lo, hi, meta } => {
-                    let btic = uni_common::uni_btic::Btic::new(*lo, *hi, *meta).map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!("invalid BTIC: {e}"))
-                    })?;
-                    Ok(Py::new(py, crate::btic::PyBtic { inner: btic })?.into_any())
-                }
-            }
-        }
+        Value::Temporal(temporal) => crate::temporal::temporal_to_py(py, temporal),
         // Learned-sparse vector → `SparseVector` (without this arm it would fall
         // through to `py.None()`, silently dropping any returned sparse property).
         Value::SparseVector { indices, values } => {
@@ -431,7 +247,8 @@ pub fn json_value_to_py(py: Python, val: &serde_json::Value) -> PyResult<Py<PyAn
 ///
 /// A `TypeError` for a type with no counterpart; an `OverflowError` for an
 /// integer beyond 64 bits or a datetime outside the nanosecond range; a
-/// `ValueError` for a number or a UTC offset the engine cannot hold exactly.
+/// `ValueError` for a number, a UTC offset or a time zone the engine cannot
+/// hold exactly.
 /// A value is refused, never rounded or wrapped. A `UniInvalidArgumentError`
 /// for one that nests deeper than a value may, or holds itself.
 pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
@@ -450,74 +267,8 @@ fn py_object_to_value_inside(
 
     let bound = obj.bind(py);
 
-    // Check for datetime types FIRST (before int/float extraction)
-    // datetime is a subclass of date, so check datetime first
-    let datetime_module = py.import("datetime")?;
-    let datetime_class = datetime_module.getattr("datetime")?;
-    let date_class = datetime_module.getattr("date")?;
-    let time_class = datetime_module.getattr("time")?;
-
-    if bound.is_instance(&datetime_class)? {
-        // Wall-clock nanoseconds from the calendar/clock components, computed
-        // with exact integer arithmetic (never Python's local-timezone-dependent
-        // `.timestamp()`, which both shifts naive values by the host offset and
-        // loses microsecond precision through f64 scaling at modern epochs).
-        let wall_nanos = wall_clock_nanos_since_epoch(bound)?;
-        let tzinfo = bound.getattr("tzinfo")?;
-        if tzinfo.is_none() {
-            // Naive: the wall-clock reading is stored as-if-UTC, matching the
-            // core's `LocalDateTime.nanos_since_epoch` semantics.
-            return Ok(Value::Temporal(TemporalValue::LocalDateTime {
-                nanos_since_epoch: wall_nanos,
-            }));
-        } else {
-            // Aware: `DateTime.nanos_since_epoch` is the true UTC instant, i.e.
-            // the local wall-clock minus the UTC offset.
-            let offset_seconds = utc_offset_seconds(bound)?;
-            let tz_name: Option<String> =
-                bound.call_method0("tzname")?.extract::<Option<String>>()?;
-            let instant_nanos = wall_nanos
-                .checked_sub(i64::from(offset_seconds) * 1_000_000_000)
-                .ok_or_else(|| datetime_out_of_range(bound))?;
-            return Ok(Value::Temporal(TemporalValue::DateTime {
-                nanos_since_epoch: instant_nanos,
-                offset_seconds,
-                timezone_name: tz_name,
-            }));
-        }
-    }
-
-    if bound.is_instance(&date_class)? {
-        // Convert to days since epoch using Python's own toordinal
-        let ordinal: i32 = bound.call_method0("toordinal")?.extract()?;
-        let epoch_ordinal: i32 = 719163; // date(1970,1,1).toordinal()
-        let days = ordinal - epoch_ordinal;
-        return Ok(Value::Temporal(TemporalValue::Date {
-            days_since_epoch: days,
-        }));
-    }
-
-    if bound.is_instance(&time_class)? {
-        let hour: i64 = bound.getattr("hour")?.extract()?;
-        let minute: i64 = bound.getattr("minute")?.extract()?;
-        let second: i64 = bound.getattr("second")?.extract()?;
-        let microsecond: i64 = bound.getattr("microsecond")?.extract()?;
-        let nanos = hour * 3_600_000_000_000
-            + minute * 60_000_000_000
-            + second * 1_000_000_000
-            + microsecond * 1_000;
-        let tzinfo = bound.getattr("tzinfo")?;
-        if tzinfo.is_none() {
-            return Ok(Value::Temporal(TemporalValue::LocalTime {
-                nanos_since_midnight: nanos,
-            }));
-        } else {
-            let offset_seconds = utc_offset_seconds(bound)?;
-            return Ok(Value::Temporal(TemporalValue::Time {
-                nanos_since_midnight: nanos,
-                offset_seconds,
-            }));
-        }
+    if let Some(temporal) = crate::temporal::temporal_from_py(bound)? {
+        return Ok(Value::Temporal(temporal));
     }
 
     // Check for BTIC temporal interval (PyBtic instance)
@@ -2838,24 +2589,6 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
 // ============================================================================
 // Phase 4b — fork helpers
 // ============================================================================
-
-/// Convert a `chrono::DateTime<Utc>` to a Python `datetime.datetime`
-/// in the UTC timezone. Mirrors the existing `TemporalValue::DateTime`
-/// converter above but takes a `chrono` value directly so non-Value
-/// call sites (like `ForkInfo.created_at`) stay readable.
-pub fn utc_datetime_to_py<'py>(
-    py: Python<'py>,
-    dt: chrono::DateTime<chrono::Utc>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let datetime_module = py.import("datetime")?;
-    let tz_class = datetime_module.getattr("timezone")?;
-    let utc = tz_class.getattr("utc")?;
-    let dt_class = datetime_module.getattr("datetime")?;
-    let secs = dt.timestamp();
-    let micros = dt.timestamp_subsec_micros() as f64 / 1_000_000.0;
-    let result = dt_class.call_method1("fromtimestamp", (secs as f64 + micros, utc))?;
-    Ok(result)
-}
 
 /// Convert a Python `datetime.timedelta` to a `std::time::Duration`.
 /// Used by `ForkBuilder.ttl(...)` and the fork-related `UniConfig` fields.

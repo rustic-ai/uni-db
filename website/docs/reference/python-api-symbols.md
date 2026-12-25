@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**220 classes, 6 module functions.**
+**222 classes, 6 module functions.**
 
 ---
 
@@ -1076,6 +1076,21 @@ A vertex row from one side of a fork diff.
 | `uid` | `str` |
 | `vid` | `int | None` |
 | `properties` | `dict[str, Any]` |
+
+---
+
+## `Duration`
+
+A duration of months, days and nanoseconds, each counted on its own.
+
+| Signature | Description |
+|---|---|
+| `from_parts(*, months: int=0, days: int=0, nanoseconds: int=0) -> Duration` *(static)* | — |
+| `months() -> int` *(property)* | — |
+| `days() -> int` *(property)* | — |
+| `nanoseconds() -> int` *(property)* | — |
+| `to_timedelta() -> timedelta` | — |
+| `total_seconds() -> float` | — |
 
 ---
 
@@ -2233,6 +2248,26 @@ Streaming data appender for a single label.
 | `buffered_count() -> int` | — |
 | `__enter__() -> StreamingAppender` | — |
 | `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
+
+---
+
+## `Temporal`
+
+A date, time or datetime, in every range and precision the database has.
+
+| Signature | Description |
+|---|---|
+| `kind() -> str` *(property)* | — |
+| `year() -> int | None` *(property)* | — |
+| `month() -> int | None` *(property)* | — |
+| `day() -> int | None` *(property)* | — |
+| `hour() -> int | None` *(property)* | — |
+| `minute() -> int | None` *(property)* | — |
+| `second() -> int | None` *(property)* | — |
+| `nanosecond() -> int | None` *(property)* | — |
+| `offset_seconds() -> int | None` *(property)* | — |
+| `timezone() -> str | None` *(property)* | — |
+| `to_python(*, lossy: bool=False) -> date | time` | — |
 
 ---
 

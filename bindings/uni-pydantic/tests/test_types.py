@@ -7,10 +7,14 @@ from datetime import date, datetime, time, timedelta
 from typing import Annotated, ForwardRef
 
 import pytest
+import uni_db
+from pydantic import BaseModel, ValidationError
 
 from uni_pydantic import (
     Btic,
+    Duration,
     SparseVector,
+    Temporal,
     Vector,
     db_to_python_value,
     get_sparse_vector_dimensions,
@@ -500,3 +504,49 @@ class TestPythonToDbValue:
             assert result.lo_granularity == "year"
         except ImportError:
             pytest.skip("uni_db not available")
+
+
+class TestExactTemporalFields:
+    """Fields for what Python's own types cannot hold."""
+
+    def test_type_mapping(self):
+        assert python_type_to_uni(Duration) == ("duration", False)
+        assert python_type_to_uni(Temporal | None) == ("datetime", True)
+
+    def test_a_duration_field_takes_every_duration(self):
+        for value in (uni_db.Duration("P1M"), timedelta(days=1)):
+            loaded = db_to_python_value(value, Duration)
+            assert loaded == Duration(value)
+            assert python_to_db_value(loaded, Duration) == uni_db.Duration(value)
+
+    def test_a_temporal_field_takes_every_datetime(self):
+        text = "2024-05-06T12:30:00.123456789Z"
+        loaded = db_to_python_value(uni_db.Temporal(text), Temporal)
+        assert loaded == Temporal(text)
+        assert loaded.nanosecond == 123_456_789
+
+    @pytest.mark.parametrize(
+        ("type_hint", "value", "better"),
+        [
+            (timedelta, "P1M", "Duration"),
+            (timedelta | None, "PT24H", "Duration"),
+            (datetime, "2024-05-06T12:30:00.123456789Z", "Temporal"),
+            (time, "12:30:00.000000001", "Temporal"),
+        ],
+    )
+    def test_a_value_that_does_not_fit_is_refused(self, type_hint, value, better):
+        stored = getattr(uni_db, better)(value)
+        with pytest.raises(TypeMappingError, match=f"uni_pydantic.{better}"):
+            db_to_python_value(stored, type_hint)
+
+    def test_models_validate_and_serialize(self):
+        class Plan(BaseModel):
+            every: Duration
+            at: Temporal | None = None
+
+        plan = Plan(every="P1M", at=datetime(2024, 5, 6))
+        assert plan.every.months == 1
+        assert Plan.model_validate_json(plan.model_dump_json()) == plan
+        for value in (1, "monthly"):
+            with pytest.raises(ValidationError):
+                Plan(every=value)
