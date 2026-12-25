@@ -1824,6 +1824,9 @@ pub struct FixpointClausePlan {
 pub struct FixpointRulePlan {
     /// Rule name.
     pub name: String,
+    /// Whether a fixpoint derives the rule, whose facts then compare settled
+    /// (see [`super::locy_keys`]).
+    pub recursive: bool,
     /// Clause bodies (each evaluates to candidate rows).
     pub clauses: Vec<FixpointClausePlan>,
     /// Output schema for this rule's derived relation.
@@ -6137,6 +6140,7 @@ impl ExecutionPlan for FixpointExec {
                 // does implement Clone since it's an enum.
                 FixpointRulePlan {
                     name: r.name.clone(),
+                    recursive: r.recursive,
                     clauses: r
                         .clauses
                         .iter()
@@ -7018,6 +7022,7 @@ mod tests {
     fn mnor_rule_plan() -> FixpointRulePlan {
         FixpointRulePlan {
             name: "r".into(),
+            recursive: false,
             clauses: Vec::new(),
             yield_schema: Arc::new(Schema::new(vec![
                 Field::new("a", DataType::Utf8, true),

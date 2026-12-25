@@ -50,16 +50,20 @@ pub(crate) fn row_hash(
     columns: &KeyColumns,
     row: usize,
 ) -> datafusion::error::Result<[u8; ROW_HASH_WIDTH as usize]> {
-    let key = columns.key(row)?;
+    Ok(hash(&columns.key(row)?))
+}
+
+/// The 16-byte identity of `key`.
+pub(crate) fn hash(key: &[u8]) -> [u8; ROW_HASH_WIDTH as usize] {
     let mut low = std::collections::hash_map::DefaultHasher::new();
     let mut high = std::collections::hash_map::DefaultHasher::new();
     high.write_u8(0x5a);
-    low.write(&key);
-    high.write(&key);
+    low.write(key);
+    high.write(key);
     let mut bytes = [0u8; ROW_HASH_WIDTH as usize];
     bytes[..8].copy_from_slice(&low.finish().to_le_bytes());
     bytes[8..].copy_from_slice(&high.finish().to_le_bytes());
-    Ok(bytes)
+    bytes
 }
 
 /// Hashes its children's values row by row into a 16-byte identity.

@@ -112,6 +112,8 @@ read in:
 A recursive rule treats floats less than about 1e-12 apart as one while it looks for
 its fixpoint: a sum that only differs by the order of its terms must not go round for
 ever. The facts keep their exact values. A rule without recursion compares exactly.
+[Exact probabilities](advanced/probabilistic-logic.md) follow the same rule: every
+derivation merged into a fact counts in the fact's probability.
 
 ## Semi-Naive Evaluation
 

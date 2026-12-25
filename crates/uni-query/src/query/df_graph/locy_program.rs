@@ -1015,6 +1015,7 @@ async fn run_program(
                 &registry,
                 &plugin_registry,
                 deterministic_best_by,
+                stratum.is_recursive,
             )?;
             let fixpoint_schema = build_fixpoint_output_schema(&stratum.rules);
 
@@ -1106,6 +1107,7 @@ async fn run_program(
                 &registry,
                 &plugin_registry,
                 deterministic_best_by,
+                stratum.is_recursive,
             )?;
             let task_ctx = session_ctx.read().task_ctx();
 
@@ -1740,6 +1742,7 @@ fn convert_to_fixpoint_plans(
     registry: &DerivedScanRegistry,
     plugin_registry: &PluginRegistry,
     deterministic_best_by: bool,
+    recursive: bool,
 ) -> DFResult<Vec<FixpointRulePlan>> {
     // `rules` is one stratum's rule set, so membership here means
     // "same stratum" — the recursion-detection set for `non_linear`.
@@ -1852,6 +1855,7 @@ fn convert_to_fixpoint_plans(
 
             Ok(FixpointRulePlan {
                 name: rule.name.clone(),
+                recursive,
                 clauses,
                 yield_schema: Arc::new(yield_schema),
                 key_column_indices,

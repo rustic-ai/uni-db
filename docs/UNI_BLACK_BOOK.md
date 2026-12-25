@@ -12421,7 +12421,14 @@ rows, which turned every magnitude below 1e-12 into 0 (an ALONG product of
 1e-7 × 1e-7 was stored as 0.0). A purely relative rounding was tried first and
 broke convergence on cyclic `MPROD` folds
 (`issue_162_cyclic_recursive_fold_terminates`). A rule without recursion has
-nothing to converge and compares exactly.
+nothing to converge and compares exactly. Exact inference and the shared-lineage
+check (`locy_lineage`) match a derivation to its published fact by the same keys
+(`fact_columns`, on `FixpointRulePlan::recursive`), and record it under the KEY
+spelling the fact is published with, which is what references hash. They compared
+exactly at first, so a derivation the fixpoint had merged by rounding was missing
+from the fact's formula and its probability came out too low. A `BEST BY` fact that
+replaced one with another spelling is also recorded under the former hash, with the
+same event names.
 
 **A Locy command that does not write never changes what a later command reads (C-NONINTERFERENCE).** Commands run in sequence, so a `DERIVE` or a Cypher write does change what later commands read (see *Top-level commands are sequenced*); every other command does not. Each state's facts are published to `QUERY`, `EXPLAIN RULE`, `ABDUCE` and `ASSUME`
 body commands by shared reference (`&RowStore`), at the top

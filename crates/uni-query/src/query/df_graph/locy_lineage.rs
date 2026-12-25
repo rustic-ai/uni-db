@@ -71,7 +71,7 @@ use super::common::arrow_err;
 use super::locy_bdd::bdd_probability;
 use super::locy_fixpoint::{FixpointRulePlan, pre_fold_column_name, yield_positions_in};
 use super::locy_keys::KeyColumns;
-use super::locy_row_hash::{ROW_HASH_WIDTH, row_hash};
+use super::locy_row_hash::{ROW_HASH_WIDTH, hash, row_hash};
 use crate::query::planner_locy_types::{
     DERIV_EVENT_COL, ISPROB_COL_PREFIX, LIN_COL_PREFIX, LIN_EVENT_COL, ProbRead,
 };
@@ -738,10 +738,8 @@ fn derivation_key(identity: &[u8], term: &RowTerm, event: Option<&FactKey>) -> V
         key.extend_from_slice(event);
     }
     match term {
-        RowTerm::Opaque { prob } => {
-            key.push(2);
-            key.extend_from_slice(&prob.to_le_bytes());
-        }
+        // Its probability is part of the row.
+        RowTerm::Opaque { .. } => key.push(2),
         RowTerm::Conj { refs, negs, .. } => {
             for r in refs {
                 key.push(3);
@@ -763,12 +761,46 @@ fn derivation_key(identity: &[u8], term: &RowTerm, event: Option<&FactKey>) -> V
 }
 
 /// The distinct derivation rows of a PROB rule without a fold seen so far,
-/// in order: each yield row's identity, its fact's KEY hash, its term and
-/// its event; and the [`derivation_key`] of each.
+/// in order, and the [`derivation_key`] of each.
 #[derive(Debug, Default)]
 struct PendingLineage {
-    rows: Vec<(Vec<u8>, LineageRow)>,
+    rows: Vec<PendingRow>,
     seen: HashSet<Vec<u8>>,
+}
+
+/// One derivation row whose fact is not published yet.
+#[derive(Debug)]
+struct PendingRow {
+    /// Which fact it derives: the key of the row as the rule compares facts.
+    identity: Vec<u8>,
+    /// The key of its KEY columns, compared likewise; empty unless
+    /// [`respells_keys`].
+    group: Vec<u8>,
+    row: LineageRow,
+}
+
+/// Whether a published fact can take the place of one that rows of the
+/// stratum already reference under another spelling of the same KEY.
+///
+/// `BEST BY` replaces a fact during recursion, where KEYs compare settled.
+/// Every other fact keeps the spelling it was first derived with.
+fn respells_keys(rule: &FixpointRulePlan) -> bool {
+    rule.recursive && rule.has_best_by
+}
+
+/// The columns of `batch`, rows of `rule`, at `indices`, compared as the
+/// evaluation of `rule` compares its facts.
+///
+/// Compared exactly for a recursive rule, a derivation whose floats differ
+/// from its fact's only by rounding matched no published fact and was left
+/// out of the fact's formula.
+fn fact_columns(rule: &FixpointRulePlan, batch: &RecordBatch, indices: &[usize]) -> KeyColumns {
+    let columns = KeyColumns::new(batch, indices);
+    if rule.recursive {
+        columns.settled()
+    } else {
+        columns
+    }
 }
 
 /// A variable of a lineage formula.
@@ -1057,9 +1089,10 @@ impl LineageStore {
         };
         let entry = pending.entry(rule.name.clone()).or_default();
         for batch in rows.iter().filter(|b| b.num_rows() > 0) {
-            let (yield_indices, _) = yield_positions_in(rule, &batch.schema())?;
+            let (yield_indices, key_indices) = yield_positions_in(rule, &batch.schema())?;
             let terms = lineage_rows(rule, batch, prob_name, LIN_EVENT_COL, RefScope::All)?;
-            let facts = KeyColumns::new(batch, &yield_indices);
+            let facts = fact_columns(rule, batch, &yield_indices);
+            let groups = respells_keys(rule).then(|| fact_columns(rule, batch, &key_indices));
             for (row, term) in terms.into_iter().enumerate() {
                 let Some((key, term, event)) = term else {
                     continue;
@@ -1069,7 +1102,16 @@ impl LineageStore {
                     .seen
                     .insert(derivation_key(&identity, &term, event.as_ref()))
                 {
-                    entry.rows.push((identity, (key, term, event)));
+                    let group = groups
+                        .as_ref()
+                        .map(|g| g.key(row))
+                        .transpose()?
+                        .unwrap_or_default();
+                    entry.rows.push(PendingRow {
+                        identity,
+                        group,
+                        row: (key, term, event),
+                    });
                 }
             }
         }
@@ -1082,6 +1124,11 @@ impl LineageStore {
     /// is not exact. A row that a post-fixpoint operator (PRIORITY, BEST BY)
     /// dropped is no fact, and is not one of its fact's derivations either.
     /// Replaces any lineage the rule had.
+    ///
+    /// Rows derive one fact when the rule's evaluation merged them, floats
+    /// less than 1e-12 apart included in a recursive rule. All of them are
+    /// recorded under the KEY the fact is published with, which is what a
+    /// reference to the fact hashes.
     ///
     /// A fact's PROB value is its row's: the row's weight times the
     /// probabilities it referenced, as if they were independent, from one
@@ -1111,12 +1158,20 @@ impl LineageStore {
         else {
             return Ok(facts);
         };
-        let mut published: HashSet<Vec<u8>> = HashSet::new();
+        // The KEY hash of each published fact, by its identity and by its KEY.
+        let mut published: HashMap<Vec<u8>, FactKey> = HashMap::new();
+        let mut shown: HashMap<Vec<u8>, FactKey> = HashMap::new();
         for batch in facts.iter().filter(|b| b.num_rows() > 0) {
-            let (yield_indices, _) = yield_positions_in(rule, &batch.schema())?;
-            let facts = KeyColumns::new(batch, &yield_indices);
+            let (yield_indices, key_indices) = yield_positions_in(rule, &batch.schema())?;
+            let identities = fact_columns(rule, batch, &yield_indices);
+            let groups = fact_columns(rule, batch, &key_indices);
+            let keys = KeyColumns::new(batch, &key_indices);
             for row in 0..batch.num_rows() {
-                published.insert(facts.key(row)?);
+                let key = row_hash(&keys, row)?;
+                published.insert(identities.key(row)?, key);
+                if respells_keys(rule) {
+                    shown.insert(groups.key(row)?, key);
+                }
             }
         }
         let mut by_fact: HashMap<FactKey, Vec<RowTerm>> = HashMap::new();
@@ -1124,8 +1179,18 @@ impl LineageStore {
         // Each published row's derivations: its KEY and their indices among
         // the KEY's rows.
         let mut derivations: HashMap<Vec<u8>, (FactKey, Vec<usize>)> = HashMap::new();
-        for (identity, (key, term, event)) in rows.rows {
-            if published.contains(&identity) {
+        // KEY hashes that rows reference and no published fact has.
+        let mut former: HashMap<FactKey, FactKey> = HashMap::new();
+        for PendingRow {
+            identity,
+            group,
+            row: (own_key, term, event),
+        } in rows.rows
+        {
+            if let Some(&key) = shown.get(&group).filter(|key| **key != own_key) {
+                former.insert(own_key, key);
+            }
+            if let Some(&key) = published.get(&identity) {
                 let rows_of_key = by_fact.entry(key).or_default();
                 derivations
                     .entry(identity)
@@ -1135,6 +1200,19 @@ impl LineageStore {
                 rows_of_key.push(term);
                 events.entry(key).or_default().push(event);
             }
+        }
+        for (own_key, key) in former {
+            let (Some(rows), Some(names)) = (by_fact.get(&key).cloned(), events.get_mut(&key))
+            else {
+                continue;
+            };
+            // The same rows under both hashes are the same events.
+            for (index, name) in names.iter_mut().enumerate() {
+                name.get_or_insert_with(|| row_event(&rule.name, &key, index));
+            }
+            let names = names.clone();
+            by_fact.insert(own_key, rows);
+            events.insert(own_key, names);
         }
         if let Ok(mut rules) = self.rules.write() {
             rules.insert(
@@ -1219,7 +1297,7 @@ impl LineageStore {
             })?;
             let mut values: Vec<Option<f64>> = Vec::with_capacity(batch.num_rows());
             let mut changed = false;
-            let rows_of = KeyColumns::new(&batch, &yield_indices);
+            let rows_of = fact_columns(rule, &batch, &yield_indices);
             for row in 0..batch.num_rows() {
                 let current = f64_at(batch.column(prob_index).as_ref(), row, prob_name)?;
                 let identity = rows_of.key(row)?;
@@ -1789,6 +1867,16 @@ impl LineageStore {
     }
 }
 
+/// A name for the event of row `index` of the fact `key` of `rule`, which
+/// has none of its own.
+fn row_event(rule: &str, key: &FactKey, index: usize) -> FactKey {
+    let mut name = rule.as_bytes().to_vec();
+    name.push(0);
+    name.extend_from_slice(key);
+    name.extend_from_slice(&index.to_le_bytes());
+    hash(&name)
+}
+
 /// The variable of row `index` of lineage fact `fact`.
 fn row_var(snapshot: &HashMap<String, Arc<RuleLineage>>, fact: &FactId, index: usize) -> Var {
     snapshot
@@ -2066,6 +2154,7 @@ mod tests {
     fn rule() -> FixpointRulePlan {
         FixpointRulePlan {
             name: "r".into(),
+            recursive: false,
             clauses: vec![FixpointClausePlan {
                 body_logical: LogicalPlan::Empty,
                 is_ref_bindings: vec![IsRefBinding {
@@ -2187,6 +2276,96 @@ mod tests {
         }
         rows.sort_by(|l, r| l.0.cmp(&r.0));
         rows
+    }
+
+    /// Rows `(k KEY, p PROB)` of a rule without a fold, each its own event,
+    /// and the rule.
+    fn unfolded(rows: &[(f64, f64)]) -> (FixpointRulePlan, RecordBatch) {
+        let mut rule = rule();
+        rule.has_fold = false;
+        rule.fold_bindings.clear();
+        rule.clauses[0].is_ref_bindings.clear();
+        let fields = [
+            Field::new("k", DataType::Float64, true),
+            Field::new("p", DataType::Float64, true),
+        ];
+        rule.yield_schema = Arc::new(Schema::new(fields.to_vec()));
+        let events: Vec<Option<[u8; 16]>> = (1..=rows.len() as u8).map(|i| Some([i; 16])).collect();
+        let [k, p] = fields;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                k,
+                p,
+                Field::new(
+                    LIN_EVENT_COL,
+                    DataType::FixedSizeBinary(ROW_HASH_WIDTH),
+                    true,
+                ),
+            ])),
+            vec![
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                hashes(&events),
+            ],
+        )
+        .unwrap();
+        (rule, batch)
+    }
+
+    /// Records `batch`, publishes its row `shown` and returns the fact's
+    /// probability and the store.
+    fn publish(rule: &FixpointRulePlan, batch: &RecordBatch, shown: usize) -> (f64, LineageStore) {
+        let store = LineageStore::new();
+        store
+            .record_rows(rule, std::slice::from_ref(batch))
+            .unwrap();
+        let facts = batch.project(&[0, 1]).unwrap().slice(shown, 1);
+        let warnings = Arc::new(StdRwLock::new(Vec::new()));
+        let approximate = Arc::new(StdRwLock::new(HashMap::new()));
+        let out = store
+            .publish_rows(rule, vec![facts], &ctx(&warnings, &approximate, 64))
+            .unwrap();
+        let p = f64_at(out[0].column(1).as_ref(), 0, "p").unwrap().unwrap();
+        (p, store)
+    }
+
+    /// A derivation the recursion merged into a fact is in its formula,
+    /// though its floats differ by rounding; without recursion the two are
+    /// two facts.
+    #[test]
+    fn a_derivation_merged_by_rounding_stays_in_the_formula() {
+        let (mut rule, batch) = unfolded(&[(0.3, 0.5), (0.1 + 0.2, 0.5 + 1e-15)]);
+        assert_eq!(publish(&rule, &batch, 0).0, 0.5);
+        rule.recursive = true;
+        for shown in [0, 1] {
+            let (p, store) = publish(&rule, &batch, shown);
+            assert!((p - 0.75).abs() < 1e-12, "row {shown} shown: {p}");
+            // Under the KEY of the published spelling, which a reference has.
+            let key = row_hash(&KeyColumns::new(&batch, &[0]), shown).unwrap();
+            let lineage = store.snapshot();
+            assert_eq!(lineage["r"].facts.keys().collect::<Vec<_>>(), [&key]);
+            assert_eq!(lineage["r"].facts[&key].len(), 2);
+        }
+    }
+
+    /// A `BEST BY` fact replaced by one whose KEY is spelled differently can
+    /// still be referenced as it was, and is the same event.
+    #[test]
+    fn a_replaced_fact_is_found_under_its_former_key() {
+        let (mut rule, batch) = unfolded(&[(0.3, 0.5), (0.1 + 0.2, 0.9)]);
+        rule.recursive = true;
+        rule.has_best_by = true;
+        let (_, store) = publish(&rule, &batch, 1);
+        let keys = KeyColumns::new(&batch, &[0]);
+        let lineage = store.snapshot();
+        let vars: Vec<Var> = (0..2)
+            .map(|row| {
+                let fact = ("r".to_string(), row_hash(&keys, row).unwrap());
+                assert_eq!(rows_of(&lineage, &fact).unwrap().len(), 1);
+                row_var(&lineage, &fact, 0)
+            })
+            .collect();
+        assert_eq!(vars[0], vars[1]);
     }
 
     /// Exact inference groups and reads a pre-fold batch by column NAME.

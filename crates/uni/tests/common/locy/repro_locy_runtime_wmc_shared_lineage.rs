@@ -166,6 +166,57 @@ async fn wmc_shared_lineage_exact_path_with_renamed_fold_output() -> Result<()> 
     Ok(())
 }
 
+/// Two derivations of one fact whose probabilities differ only by rounding
+/// are both in its formula.
+///
+/// `0.1 * (0.2 * 0.3)` and `0.3 * (0.2 * 0.1)` are 6.0e-3 and the next float.
+/// The recursion merges the two rows of `reach(s, t)` into one fact, but exact
+/// inference compared the floats exactly, found no fact for the other row and
+/// answered with the probability of one path.
+#[tokio::test]
+async fn a_path_merged_by_rounding_counts_in_the_exact_probability() -> Result<()> {
+    assert_ne!(0.1 * (0.2 * 0.3), 0.3 * (0.2 * 0.1));
+    let db = Uni::in_memory().build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        "CREATE (s:N {name: 's'}), (t:N {name: 't'}), \
+         (a:N {name: 'a'}), (b:N {name: 'b'}), (c:N {name: 'c'}), (d:N {name: 'd'}), \
+         (s)-[:E {p: 0.1}]->(a), (a)-[:E {p: 0.2}]->(b), (b)-[:E {p: 0.3}]->(t), \
+         (s)-[:E {p: 0.3}]->(c), (c)-[:E {p: 0.2}]->(d), (d)-[:E {p: 0.1}]->(t)",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let program = "CREATE RULE reach AS \
+         MATCH (a:N)-[e:E]->(b:N) YIELD KEY a, KEY b, e.p AS p PROB \n\
+         CREATE RULE reach AS \
+         MATCH (a:N)-[e:E]->(m:N) WHERE m IS reach TO b \
+         YIELD KEY a, KEY b, e.p AS p PROB \n\
+         QUERY reach RETURN a.name AS src, b.name AS dst, p AS prob";
+    let result = db
+        .session()
+        .locy_with(program)
+        .with_config(exact_config())
+        .run()
+        .await?;
+
+    let of_st: Vec<f64> = result
+        .rows()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r.get("src").and_then(Value::as_str) == Some("s")
+                && r.get("dst").and_then(Value::as_str) == Some("t")
+        })
+        .filter_map(|r| r.get("prob").and_then(Value::as_f64))
+        .collect();
+    let path: f64 = 0.1 * 0.2 * 0.3;
+    let want = 1.0 - (1.0 - path).powi(2);
+    assert_eq!(of_st.len(), 1, "one fact: {of_st:?}");
+    assert!((of_st[0] - want).abs() < 1e-9, "want {want}: {of_st:?}");
+    Ok(())
+}
+
 // The ignored `wmc_shared_lineage_positional_misgroup_would_diverge` that
 // stood here asserted `0.745` for this diamond. That is the possible-worlds
 // value, which `wmc_shared_lineage_exact_path_engages` now asserts; the

@@ -153,6 +153,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Equivalent values are one fact.** `1` and `1.0` were two facts, two `KEY` groups and two `FOLD` groups, did not meet in `IS NOT` or `PRIORITY`, and `QUERY` grouped them apart. They are now one everywhere, as in Cypher, and so are `0.0` and `-0.0`, equal instants in two zones and lists of equal values. A rule over both spellings derives fewer facts, and its counts and sums per `KEY` cover both. The integer spelling is shown; in a recursive rule, the one derived first.
 - **A column that one clause fills with integers and another with floats keeps both.** The integers became floats, which changed those above 2^53, and a rule reading the column through `IS` failed when the integer clause came first. `PROB` columns and `FOLD` inputs are still floats.
 - **A rule without recursion compares floats exactly.** Facts whose floats were less than 1e-12 apart were merged. Round the value in the rule if you relied on it.
+- **Exact inference counts every derivation of a recursive fact.** With `exact_probability`, or a top-k proof limit, a derivation whose floats differed from the fact's only by rounding was left out, and the probability was too low.
 - **`IS NOT` keeps a row whose value is NaN** or a list holding null, since that value equals no fact.
 - **`VALIDATE` no longer joins an integer `KEY` with a node that has this id.**
 - **`ABDUCE ... RETURN` and `EXPLAIN RULE ... RETURN` are parse errors.** The clause was never read. Delete it; narrow with `WHERE`.
