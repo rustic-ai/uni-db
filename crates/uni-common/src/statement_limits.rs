@@ -137,6 +137,12 @@ impl StatementLimits {
         self.max_bytes
     }
 
+    /// The time the statement was given when it started; a refusal reports it.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Runs `f` with these limits as the ones this thread's evaluators ask.
     pub fn enter<R>(self: &Arc<Self>, f: impl FnOnce() -> R) -> R {
         /// Restores the previous limits, on unwinding too.

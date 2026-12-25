@@ -12,11 +12,18 @@
 
 // Rust guideline compliant
 
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use uni_db::{Transaction, Uni, UniError, Value};
+use arrow_schema::DataType;
+use datafusion::logical_expr::{ColumnarValue, Volatility};
+use datafusion::scalar::ScalarValue;
+use uni_common::statement_limits;
+use uni_db::{QueryWarning, Transaction, Uni, UniError, Value};
 use uni_locy::DerivedFactSet;
+use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPluginFn};
+use uni_plugin::{Capability, CapabilitySet, FnError, PluginId, PluginRegistrar, QName};
 
 const COPY: &str = "MATCH (a:A) CREATE (:Copy {k: a.k})";
 const COPIES: &str = "MATCH (c:Copy) RETURN count(c)";
@@ -196,6 +203,136 @@ async fn a_session_program_shows_and_explains() -> Result<()> {
                 .derived_fact_set
                 .is_none_or(|derived| derived.mutation_queries.is_empty()),
             "{command} changes nothing"
+        );
+    }
+    Ok(())
+}
+
+/// What a program writes in a transaction takes the ids the transaction has
+/// reserved, by whatever route.
+#[tokio::test]
+async fn a_program_uses_the_ids_its_transaction_reserved() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    write(&db, "CREATE (:A {k: 1})").await?;
+    let derived = derived_copy(&db).await?;
+    let tx = db.session().tx().await?;
+    // Reserves a block of ids; another transaction then gets the next block.
+    tx.execute("CREATE (:First)").await?;
+    write(&db, "CREATE (:Elsewhere)").await?;
+
+    tx.locy(&format!("CREATE (:Second)\n{RULE}\nCREATE (:Third)"))
+        .await?;
+    tx.prepare_locy("CREATE (:Fourth)")
+        .await?
+        .execute(&[])
+        .await?;
+    tx.apply_with(derived).allow_stale().run().await?;
+
+    let mut ids = Vec::new();
+    for label in ["First", "Second", "Third", "Fourth", "Copy"] {
+        let id = scalar(&tx, &format!("MATCH (n:{label}) RETURN id(n)")).await?;
+        ids.push(id.as_i64().ok_or_else(|| anyhow!("{label}: {id:?}"))?);
+    }
+    tx.rollback();
+    let elsewhere = db
+        .session()
+        .query("MATCH (n:Elsewhere) RETURN id(n) AS id")
+        .await?;
+    let elsewhere: i64 = elsewhere.rows()[0].get("id")?;
+    assert!(ids.is_sorted(), "{ids:?}");
+    assert!(
+        ids.iter().all(|id| *id < elsewhere),
+        "{ids:?} should come before {elsewhere}, the first id of the next block"
+    );
+    Ok(())
+}
+
+/// How long the function `test.given` takes.
+const SPENT: Duration = Duration::from_millis(50);
+
+/// `test.given()`: records the time its statement was given, then takes some.
+struct Given(Arc<Mutex<Vec<Duration>>>);
+
+impl ScalarPluginFn for Given {
+    fn signature(&self) -> &FnSignature {
+        static SIGNATURE: OnceLock<FnSignature> = OnceLock::new();
+        SIGNATURE.get_or_init(|| FnSignature {
+            args: vec![],
+            returns: ArgType::Primitive(DataType::Int64),
+            volatility: Volatility::Volatile,
+            null_handling: NullHandling::PropagateNulls,
+        })
+    }
+
+    fn invoke(&self, _args: &[ColumnarValue], _rows: usize) -> Result<ColumnarValue, FnError> {
+        if let Some(limits) = statement_limits::current() {
+            self.0.lock().unwrap().push(limits.timeout());
+        }
+        std::thread::sleep(SPENT);
+        Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))
+    }
+}
+
+/// A Cypher command gets the time its program has left, not the program's
+/// timeout again.
+#[tokio::test]
+async fn a_command_gets_the_time_its_program_has_left() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let function = Given(Arc::clone(&given));
+    let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
+    let mut registrar = PluginRegistrar::new(PluginId::new("test"), &caps, db.plugin_registry());
+    let signature = function.signature().clone();
+    registrar.scalar_fn(QName::new("test", "given"), signature, Arc::new(function))?;
+    registrar.commit_to_registry()?;
+
+    let timeout = Duration::from_secs(60);
+    let command = "CREATE (:A {k: test.given()})";
+    let program = format!("{command}\n{RULE}\n{command}");
+    let session = db.session();
+    session.locy_with(&program).timeout(timeout).run().await?;
+
+    let given = given.lock().unwrap();
+    let (Some(first), Some(last)) = (given.first(), given.last()) else {
+        return Err(anyhow!("the function ran outside of a statement"));
+    };
+    assert!(*first <= timeout, "{given:?}");
+    assert!(*last + SPENT <= *first, "{given:?}");
+    Ok(())
+}
+
+/// `PROFILE` returns the warnings and the timings of the statement it ran, as
+/// running it does.
+#[tokio::test]
+async fn a_profile_has_warnings_and_timings() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema().label("Paper").apply().await?;
+    write(&db, "CREATE (:Paper)").await?;
+    let query = "MATCH (n:paper) RETURN n";
+    let session = db.session();
+    let plain = session.query(query).await?;
+    assert!(
+        matches!(plain.warnings(), [QueryWarning::NameInOtherCase { .. }]),
+        "precondition: {:?}",
+        plain.warnings()
+    );
+    let tx = db.session().tx().await?;
+    for (route, (result, profile)) in [
+        ("session", session.query_with(query).profile().await?),
+        ("transaction", tx.query_with(query).profile().await?),
+    ] {
+        assert_eq!(result.warnings(), plain.warnings(), "{route}");
+        let metrics = result.metrics();
+        assert!(metrics.parse_time > Duration::ZERO, "{route}: {metrics:?}");
+        assert!(metrics.plan_time > Duration::ZERO, "{route}: {metrics:?}");
+        assert!(metrics.exec_time > Duration::ZERO, "{route}: {metrics:?}");
+        let parts = metrics.parse_time + metrics.plan_time + metrics.exec_time;
+        assert!(metrics.total_time >= parts, "{route}: {metrics:?}");
+        let planned = metrics.plan_time.as_secs_f64() * 1000.0;
+        assert!(
+            (profile.logical_planning_ms - planned).abs() < 1e-6,
+            "{route}: {} ms, not {planned}",
+            profile.logical_planning_ms
         );
     }
     Ok(())
