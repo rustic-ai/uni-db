@@ -179,6 +179,10 @@
   and grouping, `compare` for `<`, `order_key` for `ORDER BY` and `min`/`max`,
   `truth` for a condition, `key_domain` for a column that is its own key. `Value ==`
   is structural (`1` is not `1.0`) and never answers a query.
+- **Locy keys rows only with `df_graph::locy_keys::KeyColumns`**: `settled()` in a
+  fixpoint, exact elsewhere, and `push`'s `false` (null, NaN) matches nothing in a
+  join or `IS NOT`. Which spelling a merged fact shows must never depend on row or
+  partition order: take the least (`KeyColumns::spelling`).
 - **A copy needs a line in `scripts/ci/value_key_sites.txt`** (rule `value-key`)
   with its exact count. Removing one of the listed copies removes its line.
 - **Tables of answers hold the engines to openCypher**

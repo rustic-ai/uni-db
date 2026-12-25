@@ -84,6 +84,35 @@ regular expression; `STARTS WITH` / `ENDS WITH` / `CONTAINS` over a non-string
 is `NULL`; any operator over `NULL` is `NULL` except Kleene `AND` / `OR`; and
 `AND` / `OR` with a non-boolean operand is a type error.
 
+## Which Rows Are One Fact
+
+A fact is a row of its rule, so a row derived twice is one fact. Two rows are the
+same when their values are equivalent as in Cypher's `DISTINCT`:
+
+- `1` and `1.0` are one value, and so are `0.0` and `-0.0`, two spellings of one
+  instant, and lists or maps of such values;
+- all `NaN`s are one value, and so are all nulls;
+- integers compare with floats exactly: `9007199254740993` and
+  `9007199254740992.0` are two values;
+- a node is never its id: `KEY n` and `KEY 7` do not meet.
+
+The same rule holds for a `KEY`, a `FOLD` group, `BEST BY`, `PRIORITY`, the
+grouping and `DISTINCT` of `QUERY`, and the facts `EXPLAIN RULE` names.
+
+`IS` and `IS NOT` compare with `=` instead. They differ from the above for null and
+`NaN`, which equal nothing: such a value matches no fact, so `IS NOT` keeps its row.
+
+A merged fact shows one of its spellings, whatever the order the rows are stored or
+read in:
+
+- within a round of evaluation, and for the `KEY` of a `FOLD`, the integer before the
+  equal float, `0.0` before `-0.0`, and otherwise a fixed order of the encodings;
+- in a recursive rule, a fact keeps the spelling of the round that first derived it.
+
+A recursive rule treats floats less than about 1e-12 apart as one while it looks for
+its fixpoint: a sum that only differs by the order of its terms must not go round for
+ever. The facts keep their exact values. A rule without recursion compares exactly.
+
 ## Semi-Naive Evaluation
 
 Within a recursive stratum, Locy only re-evaluates rules using *newly derived* facts (the delta) rather than all known facts each iteration. This provides exponential speedup for transitive closures:
@@ -193,6 +222,9 @@ fixpoint has settled when no KEY has been added *and* no value has moved.
 It does *not* extend to reopening a database. Persisted rules are recompiled during open, before any plugin can be added, so a stored rule folding over a plugin aggregate no longer compiles and the open fails naming that rule — unless you open with `skip_invalid_locy_rules(true)`, which drops it with a warning. Rules folding over built-in aggregates (`MIN`, `MAX`, `COUNT`, `COLLECT`, the `M*` names) reload normally.
 
 ## Determinism
+
+The facts of a program do not depend on the order its rows are stored or read in, nor
+does the spelling a merged fact shows (see [Which Rows Are One Fact](#which-rows-are-one-fact)).
 
 `BEST BY` can use deterministic tie-breaking through config (`deterministic_best_by = true`).
 

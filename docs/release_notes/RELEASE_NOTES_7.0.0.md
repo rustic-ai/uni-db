@@ -147,6 +147,11 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 ### Locy
 
+- **Equivalent values are one fact.** `1` and `1.0` were two facts, two `KEY` groups and two `FOLD` groups, did not meet in `IS NOT` or `PRIORITY`, and `QUERY` grouped them apart. They are now one everywhere, as in Cypher, and so are `0.0` and `-0.0`, equal instants in two zones and lists of equal values. A rule over both spellings derives fewer facts, and its counts and sums per `KEY` cover both. The integer spelling is shown; in a recursive rule, the one derived first.
+- **A column that one clause fills with integers and another with floats keeps both.** The integers became floats, which changed those above 2^53, and a rule reading the column through `IS` failed when the integer clause came first. `PROB` columns and `FOLD` inputs are still floats.
+- **A rule without recursion compares floats exactly.** Facts whose floats were less than 1e-12 apart were merged. Round the value in the rule if you relied on it.
+- **`IS NOT` keeps a row whose value is NaN** or a list holding null, since that value equals no fact.
+- **`VALIDATE` no longer joins an integer `KEY` with a node that has this id.**
 - **`ABDUCE ... RETURN` and `EXPLAIN RULE ... RETURN` are parse errors.** The clause was never read. Delete it; narrow with `WHERE`.
 - **`CREATE MODEL ... CALIBRATION <method>` is enforced.** Evaluation fails with `UniError::ModelCalibrationNotRegistered` unless the registered classifier carries a calibrator of that method. Register it with one (Python `register_classifier(..., calibrator=...)`), or remove the clause.
 - **`dirichlet` calibration, `OUTPUT LABEL` and `OUTPUT VECTOR` are compile errors.** Use a binary method, and `OUTPUT PROB` or `OUTPUT SCORE`.
@@ -539,6 +544,9 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 #### Forks, search, Locy and algorithms
 
+- Which of several equally good `BEST BY` rows a recursive rule keeps no longer depends on the order they are read in.
+- A recursive `MSUM` that reaches NaN through infinities converges. It ran until the iteration limit.
+- A Locy `=` or `IN` compares nested values, points and zoned times as Cypher does, and `<` answers null for values with no order.
 - A transaction no longer sees relationships that were created and deleted again after it began. Counts, degrees, traversals, variable-length and shortest paths, `EXISTS` and `COUNT` subqueries and algorithms showed them once a flush, a compaction or a cold read had moved the deletion out of memory.
 - A transaction keeps seeing a relationship that was unflushed when it began, also after another transaction updates it and the update is flushed.
 - A deleted relationship no longer reappears after a compaction that ran while a query was loading the same relationship type.
