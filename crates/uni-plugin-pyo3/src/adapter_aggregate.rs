@@ -731,4 +731,73 @@ def finalize(state):
             ScalarValue::LargeBinary(None)
         );
     }
+
+    /// What a date, time or duration is written as counts as output, in the
+    /// state as in the result.
+    #[test]
+    fn a_duration_counts_as_output() {
+        use uni_common::UniError;
+        use uni_plugin::limits::{GuestLimits, GuestRuntime};
+        use uni_plugin::{Capability, CapabilitySet};
+
+        let _types = crate::test_types::installed();
+        let made = runtime_with_agg(
+            r#"
+def init():
+    return None
+
+def accumulate(state, x):
+    return x
+
+def merge(a, b):
+    return b
+
+def finalize(state):
+    return state
+"#,
+        );
+        let limits = GuestLimits::resolve(
+            GuestRuntime::Python,
+            "ai.test.agg",
+            &CapabilitySet::from_iter_of([Capability::MaxOutputBytes(4)]),
+            &uni_common::PluginLimits::default(),
+            &CapabilitySet::new(),
+        )
+        .unwrap();
+        let rt = PyPluginRuntime::with_limits(PluginId::new("ai.test.agg"), limits);
+        for name in made.names() {
+            rt.insert(name.clone(), made.get(&name).unwrap());
+        }
+        let name = SmolStr::new("duration");
+        let declared = DeclaredType::from_name(&name).unwrap();
+        let types = std::slice::from_ref(&declared);
+        let sig = build_py_agg_signature(
+            std::slice::from_ref(&name),
+            &name,
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::PropagateNulls,
+        )
+        .unwrap();
+        let mut acc = PyAggregateFn::new(rt, "sum_floats", sig)
+            .with_temporals(TemporalSlots::of(types, types))
+            .create_accumulator();
+        let day = uni_common::Value::Temporal(TemporalValue::Duration {
+            months: 0,
+            days: 1,
+            nanos: 0,
+        });
+        let column = arrow_array::LargeBinaryArray::from_iter_values([
+            uni_common::cypher_value_codec::encode(&day),
+        ]);
+        acc.update_batch(&[Arc::new(column)]).unwrap();
+        for over in [acc.state().unwrap_err(), acc.evaluate().unwrap_err()] {
+            assert!(
+                matches!(
+                    UniError::recover(&over),
+                    Some(UniError::PluginLimitExceeded { .. })
+                ),
+                "{over}"
+            );
+        }
+    }
 }

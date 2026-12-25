@@ -196,7 +196,9 @@ def test_a_python_function_has_thirty_seconds_by_default(db):
     assert outcome["limits"]["call_timeout"] == pytest.approx(30.0)
 
 
-@pytest.mark.parametrize("limit", ["fuel_per_call", "max_memory_bytes", "max_call_depth"])
+@pytest.mark.parametrize(
+    "limit", ["fuel_per_call", "max_memory_bytes", "max_call_depth"]
+)
 def test_a_limit_python_cannot_keep_to_is_refused(db, limit):
     with pytest.raises(uni_db.UniInvalidArgumentError, match=limit):
         db.load_python_plugin(PYTHON, "t.py", limits={limit: 10})
@@ -217,6 +219,53 @@ def test_decorated_functions_are_limited_too(db):
     with pytest.raises(uni_db.UniPluginLimitError) as failure:
         session.query("RETURN t.live.spin(1) AS n")
     assert (failure.value.plugin, failure.value.limit) == ("t.live", "call_timeout")
+
+
+TEMPORALS = """
+@db.scalar_fn("spin", args=["date"], returns="date", determinism="volatile")
+def spin(d):
+    while True:
+        pass
+
+@db.scalar_fn("same", args=["duration"], returns="duration", determinism="volatile")
+def same(d):
+    return d
+
+@db.procedure("days", args=["date", "int"], yields=["day:date"], mode="read")
+def days(first, n):
+    return [{"day": first}] * n
+
+@db.aggregate_fn("hang", args=["date"], returns="date")
+class Hang:
+    init = staticmethod(lambda: None)
+    accumulate = staticmethod(lambda state, d: spin(d))
+    merge = staticmethod(lambda a, b: b)
+    finalize = staticmethod(lambda state: state)
+"""
+
+
+@pytest.mark.parametrize("call", ["t.when.spin(date())", "t.when.hang(date())"])
+def test_functions_of_dates_are_limited_in_time(db, call):
+    db.load_python_plugin(TEMPORALS, "t.when", limits={"call_timeout": 0.3})
+    with pytest.raises(uni_db.UniPluginLimitError) as failure:
+        db.session().query(f"RETURN {call} AS n")
+    assert failure.value.limit == "call_timeout"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "UNWIND range(1, {n}) AS x RETURN t.when.same(duration({{days: x}})) AS n",
+        "CALL t.when.days(date(), {n}) YIELD day RETURN day",
+    ],
+)
+def test_dates_and_durations_count_as_output(db, query):
+    db.load_python_plugin(TEMPORALS, "t.when", limits={"max_output_bytes": 2000})
+    session = db.session()
+    assert len(session.query(query.format(n=5))) == 5
+    with pytest.raises(uni_db.UniPluginLimitError) as failure:
+        session.query(query.format(n=1000))
+    assert failure.value.limit == "max_output_bytes"
 
 
 @pytest.mark.asyncio
