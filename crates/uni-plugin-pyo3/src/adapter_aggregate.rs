@@ -345,6 +345,7 @@ pub fn build_py_agg_signature(
     args: &[SmolStr],
     returns: &SmolStr,
     determinism: &str,
+    null_handling: uni_plugin::traits::scalar::NullHandling,
 ) -> Result<AggSignature, FnError> {
     let arg_types: Vec<ArgType> = args
         .iter()
@@ -352,13 +353,14 @@ pub fn build_py_agg_signature(
         .collect::<Result<_, FnError>>()?;
     let returns_type = type_name_to_argtype(returns.as_str())?;
     let state_fields = vec![Field::new(STATE_FIELD_NAME, DataType::Utf8, true)];
-    let volatility = determinism_to_volatility(determinism);
+    let volatility = determinism_to_volatility(determinism)?;
     Ok(AggSignature {
         args: arg_types,
         returns: returns_type,
         state_fields,
         volatility,
         supports_partial: true,
+        null_handling,
     })
 }
 
@@ -438,8 +440,13 @@ def finalize(state):
     return state["sum"]
 "#,
         );
-        let sig = build_py_agg_signature(&[SmolStr::new("float")], &SmolStr::new("float"), "pure")
-            .expect("sig");
+        let sig = build_py_agg_signature(
+            &[SmolStr::new("float")],
+            &SmolStr::new("float"),
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::UserHandled,
+        )
+        .expect("sig");
         let agg = PyAggregateFn::new(Arc::clone(&rt), "sum_floats", sig);
         let mut acc = agg.create_accumulator();
         let batch: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, 2.0, 3.0, 4.5]));
@@ -475,8 +482,13 @@ def finalize(state):
     return state["sum"]
 "#,
         );
-        let sig = build_py_agg_signature(&[SmolStr::new("float")], &SmolStr::new("float"), "pure")
-            .expect("sig");
+        let sig = build_py_agg_signature(
+            &[SmolStr::new("float")],
+            &SmolStr::new("float"),
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::UserHandled,
+        )
+        .expect("sig");
         let agg = PyAggregateFn::new(Arc::clone(&rt), "sum_floats", sig);
 
         // Partition A: [1, 2, 3]
@@ -532,8 +544,13 @@ def finalize(state):
     return state["sum"]
 "#,
         );
-        let sig = build_py_agg_signature(&[SmolStr::new("float")], &SmolStr::new("float"), "pure")
-            .expect("sig");
+        let sig = build_py_agg_signature(
+            &[SmolStr::new("float")],
+            &SmolStr::new("float"),
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::UserHandled,
+        )
+        .expect("sig");
         let agg = PyAggregateFn::new(Arc::clone(&rt), "sum_floats", sig);
         let mut acc = agg.create_accumulator();
         let batch: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, 2.0]));
@@ -566,8 +583,13 @@ def finalize(state):
     return state
 "#,
         );
-        let sig = build_py_agg_signature(&[SmolStr::new("float")], &SmolStr::new("float"), "pure")
-            .expect("sig");
+        let sig = build_py_agg_signature(
+            &[SmolStr::new("float")],
+            &SmolStr::new("float"),
+            "pure",
+            uni_plugin::traits::scalar::NullHandling::UserHandled,
+        )
+        .expect("sig");
         let agg = PyAggregateFn::new(Arc::clone(&rt), "sum_floats", sig);
         let acc = agg.create_accumulator();
         // No update_batch — empty accumulator.

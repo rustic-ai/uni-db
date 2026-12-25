@@ -2168,13 +2168,44 @@ class Session:
         returns: str,
         vectorized: bool = False,
         determinism: str = "pure",
-    ) -> Callable[..., Any]: ...
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare a scalar function of the plugin under construction.
+
+        A null argument makes the result null without calling the function;
+        with ``null_handling="user_handled"`` it is called with ``None``.
+        """
+        ...
     def aggregate_fn(
-        self, name: str, args: Any, returns: str, determinism: str = "pure"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        returns: str,
+        determinism: str = "pure",
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare an aggregate of the plugin under construction.
+
+        A row with a null argument is skipped; with
+        ``null_handling="user_handled"`` it is accumulated with ``None``.
+        """
+        ...
     def procedure(
-        self, name: str, args: Any, yields: Any, mode: str = "read"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        yields: Any,
+        mode: str = "read",
+        null_handling: str = "user_handled",
+    ) -> Callable[..., Any]:
+        """Declare a procedure of the plugin under construction.
+
+        A yield is a type (``"int"``, named ``col0``, ``col1``, ...) or
+        ``"name:type"``, the name being the key of the dicts it returns. With
+        ``null_handling="propagate"`` a call with a null argument yields
+        nothing.
+        """
+        ...
 
     # --- Context Manager ---
     def __enter__(self) -> Session: ...
@@ -2927,13 +2958,44 @@ class AsyncSession:
         returns: str,
         vectorized: bool = False,
         determinism: str = "pure",
-    ) -> Callable[..., Any]: ...
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare a scalar function of the plugin under construction.
+
+        A null argument makes the result null without calling the function;
+        with ``null_handling="user_handled"`` it is called with ``None``.
+        """
+        ...
     def aggregate_fn(
-        self, name: str, args: Any, returns: str, determinism: str = "pure"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        returns: str,
+        determinism: str = "pure",
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare an aggregate of the plugin under construction.
+
+        A row with a null argument is skipped; with
+        ``null_handling="user_handled"`` it is accumulated with ``None``.
+        """
+        ...
     def procedure(
-        self, name: str, args: Any, yields: Any, mode: str = "read"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        yields: Any,
+        mode: str = "read",
+        null_handling: str = "user_handled",
+    ) -> Callable[..., Any]:
+        """Declare a procedure of the plugin under construction.
+
+        A yield is a type (``"int"``, named ``col0``, ``col1``, ...) or
+        ``"name:type"``, the name being the key of the dicts it returns. With
+        ``null_handling="propagate"`` a call with a null argument yields
+        nothing.
+        """
+        ...
 
     # --- Context Manager ---
     async def __aenter__(self) -> AsyncSession: ...

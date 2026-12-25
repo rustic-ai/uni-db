@@ -7399,13 +7399,13 @@ impl HybridPhysicalPlanner {
         })
         .ok_or_else(|| anyhow!("generator '{name}' is not registered"))?;
         let signature = entry.generator.signature();
-        if signature.args.len() != args.len() || signature.outputs.len() != outputs.len() {
+        let callee =
+            uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Generator, name);
+        uni_plugin::call::check_type_count(&callee, &signature.args, args.len())?;
+        if signature.outputs.len() != outputs.len() {
             return Err(anyhow!(
-                "generator '{name}' takes {} argument(s) and binds {} output(s), \
-                 but is called with {} and binds {}",
-                signature.args.len(),
+                "generator '{name}' binds {} output(s), but the call names {}",
                 signature.outputs.len(),
-                args.len(),
                 outputs.len()
             ));
         }
@@ -7418,9 +7418,11 @@ impl HybridPhysicalPlanner {
         let compiler = self.expr_compiler(&state, Some(&ctx));
         let physical_args = args
             .iter()
-            .zip(&signature.args)
             .enumerate()
-            .map(|(arg_index, (arg, declared))| {
+            .map(|(arg_index, arg)| {
+                // The count was checked, so every argument has a declaration.
+                let declared = uni_plugin::convert::declared_arg_type(&signature.args, arg_index)
+                    .unwrap_or(&uni_plugin::traits::scalar::ArgType::CypherValue);
                 let expr = match declared {
                     uni_plugin::traits::scalar::ArgType::CypherValue => {
                         compile_with_encoded_bytes(&compiler, arg, &schema)?
@@ -7443,10 +7445,7 @@ impl HybridPhysicalPlanner {
                     {
                         return Err(anyhow::Error::new(uni_plugin::convert::refusal(
                             uni_plugin::convert::inconvertible_arg_message(
-                                &uni_plugin::convert::Callee::new(
-                                    uni_plugin::convert::CalleeKind::Generator,
-                                    name,
-                                ),
+                                &callee,
                                 uni_plugin::convert::Slot::Arg(arg_index),
                                 dt,
                                 &actual,
@@ -7907,7 +7906,9 @@ impl HybridPhysicalPlanner {
                         );
                         // A zero-argument aggregate gets a row marker, so its
                         // accumulator sees each batch's row count.
-                        let arg_exprs = adapter.call_args(arg_exprs).map_err(|e| anyhow!("{e}"))?;
+                        let arg_exprs = adapter
+                            .call_args(arg_exprs)
+                            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
                         let udaf = Arc::new(datafusion::logical_expr::AggregateUDF::from(adapter));
                         udaf.call(arg_exprs)
                     } else {

@@ -83,7 +83,8 @@ impl SyntheticProcedurePlugin {
                 .map(|n| uni_plugin::traits::procedure::NamedArgType {
                     name: smol_str::SmolStr::new(n),
                     names: uni_plugin::traits::procedure::ArgNames::Nothing,
-                    ty: uni_plugin::traits::scalar::ArgType::Primitive(DataType::Utf8),
+                    // A declaration names its arguments and types none.
+                    ty: uni_plugin::traits::scalar::ArgType::CypherValue,
                     default: None,
                     doc: format!("Parameter `{n}`."),
                 })
@@ -96,8 +97,7 @@ impl SyntheticProcedurePlugin {
                 ProcedureMode::Read => uni_plugin::SideEffects::ReadOnly,
                 _ => uni_plugin::SideEffects::Writes,
             },
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: format!("Declared procedure `{}`.", decl.qname),
         };
         Ok(Self {
@@ -140,7 +140,8 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                 )
             })?;
 
-        // Build the params map from positional args by name.
+        // Build the params map from positional args by name; the host has
+        // checked their number against the signature.
         let mut params = uni_common::Params::new();
         for (i, name) in self.param_names.iter().enumerate() {
             let arg = args.get(i).ok_or_else(|| {

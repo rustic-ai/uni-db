@@ -44,6 +44,7 @@ fn aggregate_signature() -> AggSignature {
         state_fields: vec![arrow_schema::Field::new("n", DataType::Int64, true)],
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     }
 }
 

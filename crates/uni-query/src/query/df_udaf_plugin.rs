@@ -16,8 +16,8 @@
 //! Plugin aggregates' `AggSignature.state_fields` declares the schema
 //! of partial state for distributed aggregation. The M9 declared
 //! aggregates ship with `state_fields: vec![]` and
-//! `supports_partial: false`; the adapter respects whatever the
-//! registry entry declares.
+//! `supports_partial: false`; the adapter refuses to take or merge the state
+//! of such an aggregate.
 //!
 //! # Zero-argument aggregates
 //!
@@ -36,12 +36,10 @@ use arrow::datatypes::Field;
 use arrow_schema::DataType;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{
-    Accumulator as DfAccumulator, AggregateUDFImpl, Signature, TypeSignature,
-};
+use datafusion::logical_expr::{Accumulator as DfAccumulator, AggregateUDFImpl, Signature};
 use datafusion::scalar::ScalarValue;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
-use uni_plugin::traits::scalar::ArgType;
+use uni_plugin::traits::scalar::{ArgType, NullHandling};
 use uni_plugin::{PluginRegistry, QName};
 
 /// DataFusion `AggregateUDFImpl` wrapping a plugin-registered
@@ -68,9 +66,9 @@ impl PluginAggregateUdaf {
     /// `registry` so reloads pick up.
     #[must_use]
     pub fn new(qname: QName, registry: Arc<PluginRegistry>, sig: AggSignature) -> Self {
-        let arity = sig.args.len();
-        let row_marker = arity == 0;
-        let df_signature = Signature::new(TypeSignature::Any(arity.max(1)), sig.volatility);
+        let row_marker = sig.args.is_empty();
+        // `call_args` checks the number of arguments.
+        let df_signature = Signature::variadic_any(sig.volatility);
         let name = format!("{}.{}", qname.namespace(), qname.local());
         Self {
             qname,
@@ -88,24 +86,23 @@ impl PluginAggregateUdaf {
     ///
     /// # Errors
     ///
-    /// Refuses arguments to a zero-argument aggregate (DataFusion would
-    /// otherwise take the first one for the marker). Other arities are
-    /// checked by DataFusion against the signature.
+    /// Refuses a number of arguments the aggregate does not declare
+    /// ([`uni_plugin::call::check_type_count`]).
     pub fn call_args(
         &self,
         args: Vec<datafusion::logical_expr::Expr>,
     ) -> DFResult<Vec<datafusion::logical_expr::Expr>> {
-        if !self.row_marker {
-            return Ok(args);
+        uni_plugin::call::check_type_count(&self.callee(), &self.sig.args, args.len())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if self.row_marker {
+            Ok(vec![datafusion::logical_expr::lit(true)])
+        } else {
+            Ok(args)
         }
-        if !args.is_empty() {
-            return Err(DataFusionError::Plan(format!(
-                "aggregate `{}` takes no arguments, but is called with {}",
-                self.name,
-                args.len()
-            )));
-        }
-        Ok(vec![datafusion::logical_expr::lit(true)])
+    }
+
+    fn callee(&self) -> uni_plugin::convert::Callee<'_> {
+        uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Aggregate, &self.name)
     }
 
     fn fetch(&self) -> DFResult<Arc<dyn AggregatePluginFn>> {
@@ -156,14 +153,7 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
     fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
         // A zero-argument aggregate's one column is the row marker.
         if !self.row_marker {
-            uni_plugin::convert::check_arg_types(
-                &uni_plugin::convert::Callee::new(
-                    uni_plugin::convert::CalleeKind::Aggregate,
-                    &self.name,
-                ),
-                &self.sig.args,
-                arg_types,
-            )?;
+            uni_plugin::convert::check_arg_types(&self.callee(), &self.sig.args, arg_types)?;
         }
         result_type_to_arrow(&self.sig.returns).ok_or_else(|| {
             DataFusionError::Execution(format!(
@@ -181,6 +171,8 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
             name: self.name.clone(),
             args: self.sig.args.clone(),
             returns: self.sig.returns.clone(),
+            null_handling: self.sig.null_handling,
+            supports_partial: self.sig.supports_partial,
         }))
     }
 
@@ -211,6 +203,10 @@ struct PluginAccumulatorAdapter {
     name: String,
     args: Vec<ArgType>,
     returns: ArgType,
+    /// Whether rows with a `NULL` argument are shown to the accumulator.
+    null_handling: NullHandling,
+    /// Whether the accumulator has a partial state.
+    supports_partial: bool,
 }
 
 impl std::fmt::Debug for PluginAccumulatorAdapter {
@@ -223,6 +219,19 @@ impl std::fmt::Debug for PluginAccumulatorAdapter {
 impl PluginAccumulatorAdapter {
     fn callee(&self) -> uni_plugin::convert::Callee<'_> {
         uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Aggregate, &self.name)
+    }
+
+    /// Refuses to split an aggregate that declares no partial state: its
+    /// `state()` holds nothing, so what one part folded would be lost.
+    fn require_partial(&self) -> DFResult<()> {
+        if self.supports_partial {
+            return Ok(());
+        }
+        Err(DataFusionError::ResourcesExhausted(format!(
+            "{} keeps no partial state (`supports_partial` is false), so its groups cannot be \
+             split or spilled to disk; raise the query memory limit or group fewer rows",
+            self.callee()
+        )))
     }
 
     fn with_inner<F, R>(&self, f: F) -> DFResult<R>
@@ -246,10 +255,16 @@ impl DfAccumulator for PluginAccumulatorAdapter {
             values
         };
         let values = uni_plugin::convert::convert_arg_arrays(values, &self.args, &self.callee())?;
+        let (values, rows) =
+            uni_plugin::call::skip_null_rows(&values, &self.args, self.null_handling, rows)?;
+        if rows == 0 {
+            return Ok(());
+        }
         self.with_inner(|acc| acc.update_rows(&values, rows))
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
+        self.require_partial()?;
         self.with_inner(|acc| acc.merge_batch(states))
     }
 
@@ -259,6 +274,7 @@ impl DfAccumulator for PluginAccumulatorAdapter {
     }
 
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
+        self.require_partial()?;
         self.with_inner(|acc| acc.state())
     }
 

@@ -95,8 +95,7 @@ fn echo_signature() -> ProcedureSignature {
         reads: GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Yields its argument.".to_owned(),
     }
 }
@@ -162,7 +161,7 @@ async fn a_declared_functions_argument_keeps_the_value() -> Result<()> {
         .await?;
     tx.execute(
         "CALL uni.plugin.declareProcedure('vc.year', 'RETURN $x.year AS y, $x AS d', 'READ', \
-         '[{\"name\":\"x\",\"type\":\"any\"}]', '[]')",
+         '[]', '[]', '[\"x\"]')",
     )
     .await?;
     tx.commit().await?;

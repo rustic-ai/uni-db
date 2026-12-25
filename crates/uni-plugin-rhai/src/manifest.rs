@@ -30,6 +30,7 @@
 #![cfg(feature = "rhai-runtime")]
 
 use rhai::{AST, Dynamic, Engine, Map, Scope};
+use uni_plugin::traits::scalar::NullHandling;
 
 use crate::error::RhaiError;
 
@@ -80,6 +81,9 @@ pub struct ScalarEntry {
     /// Opt-in vectorised mode — the function takes column userdata.
     /// Defaults to `false` (row mode).
     pub vectorized: bool,
+    /// What a null argument does, `"propagate"` (the default) or
+    /// `"user_handled"`.
+    pub null_handling: NullHandling,
 }
 
 /// One aggregate fn entry.
@@ -96,6 +100,9 @@ pub struct AggregateEntry {
     /// State type — informational; v1 always wraps as JSON-blob
     /// `LargeBinary` regardless.
     pub state: String,
+    /// What a row with a null argument does: skipped (`"propagate"`, the
+    /// default) or accumulated (`"user_handled"`).
+    pub null_handling: NullHandling,
 }
 
 /// One declared procedure yield column.
@@ -125,6 +132,9 @@ pub struct ProcedureEntry {
     /// Mode: `"read"`, `"write"`, `"schema"`, or `"dbms"`. Default
     /// `"read"`.
     pub mode: String,
+    /// What a call with a null argument does: run (`"user_handled"`, the
+    /// default) or yield nothing (`"propagate"`).
+    pub null_handling: NullHandling,
 }
 
 /// Compile a Rhai script into an AST.
@@ -149,6 +159,19 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
         .try_cast::<Map>()
         .ok_or_else(|| RhaiError::ManifestInvalid("uni_manifest() must return a map".into()))?;
 
+    only_keys(
+        &map,
+        "uni_manifest()",
+        &[
+            "id",
+            "version",
+            "determinism",
+            "scalar_fns",
+            "aggregate_fns",
+            "procedures",
+            "algorithms",
+        ],
+    )?;
     let id = required_string(&map, "id")?;
     let version = required_string(&map, "version")?;
     // An ABSENT `determinism` keeps the documented default of `"pure"`, which
@@ -204,39 +227,58 @@ fn parse_entry_array<T>(
 
 fn parse_scalar_entries(map: &Map) -> Result<Vec<ScalarEntry>, RhaiError> {
     parse_entry_array(map, "scalar_fns", |m| {
+        only_keys(
+            m,
+            "scalar_fns entry",
+            &["name", "args", "returns", "vectorized", "null_handling"],
+        )?;
         Ok(ScalarEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             returns: required_string(m, "returns")?,
             vectorized: optional_bool(m, "vectorized")?.unwrap_or(false),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::PropagateNulls),
         })
     })
 }
 
 fn parse_aggregate_entries(map: &Map) -> Result<Vec<AggregateEntry>, RhaiError> {
     parse_entry_array(map, "aggregate_fns", |m| {
+        only_keys(
+            m,
+            "aggregate_fns entry",
+            &["name", "args", "returns", "state", "null_handling"],
+        )?;
         Ok(AggregateEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             returns: required_string(m, "returns")?,
             state: optional_string(m, "state")?.unwrap_or_else(|| "map".into()),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::PropagateNulls),
         })
     })
 }
 
 fn parse_procedure_entries(map: &Map) -> Result<Vec<ProcedureEntry>, RhaiError> {
     parse_entry_array(map, "procedures", |m| {
+        only_keys(
+            m,
+            "procedures entry",
+            &["name", "args", "yields", "mode", "null_handling"],
+        )?;
         Ok(ProcedureEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             yields: parse_yield_fields(m)?,
             mode: optional_string(m, "mode")?.unwrap_or_else(|| "read".into()),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::UserHandled),
         })
     })
 }
 
 fn parse_algorithm_entries(map: &Map) -> Result<Vec<AlgorithmEntry>, RhaiError> {
     parse_entry_array(map, "algorithms", |m| {
+        only_keys(m, "algorithms entry", &["name", "args", "yields"])?;
         Ok(AlgorithmEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
@@ -311,6 +353,39 @@ fn optional_string(map: &Map, key: &str) -> Result<Option<String>, RhaiError> {
              silently defaulted"
         ))
     })
+}
+
+/// Refuses a key of `map` that nothing reads, such as a misspelled one.
+///
+/// # Errors
+///
+/// Returns [`RhaiError::ManifestInvalid`] naming the key and the ones `what`
+/// may have.
+fn only_keys(map: &Map, what: &str, known: &[&str]) -> Result<(), RhaiError> {
+    match map.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(RhaiError::ManifestInvalid(format!(
+            "{what} has the unknown field `{key}`; it may have {}",
+            known.join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Reads the optional `null_handling` of an entry.
+///
+/// # Errors
+///
+/// Returns [`RhaiError::ManifestInvalid`] for anything but the two policies.
+fn optional_null_handling(map: &Map) -> Result<Option<NullHandling>, RhaiError> {
+    optional_string(map, "null_handling")?
+        .map(|name| {
+            NullHandling::from_name(&name).ok_or_else(|| {
+                RhaiError::ManifestInvalid(format!(
+                    "unknown null_handling `{name}`; expected propagate or user_handled"
+                ))
+            })
+        })
+        .transpose()
 }
 
 /// Read an optional boolean field, rejecting a present-but-wrong-typed value.
@@ -422,6 +497,48 @@ mod tests {
             msg.contains("determinism"),
             "the error should name the offending field, got: {msg}"
         );
+    }
+
+    /// What an entry says about nulls is read; a policy that does not exist,
+    /// and a field that nothing reads, are refused.
+    #[test]
+    fn null_handling_is_read_and_unknown_fields_are_refused() {
+        let parse = |entry: &str| {
+            let eng = engine();
+            let script = format!(
+                r#"fn uni_manifest() {{ #{{ id: "ai.test.nulls", version: "0.1.0",
+                    scalar_fns: [#{{ name: "f", args: ["int"], returns: "int" {entry} }}],
+                    aggregate_fns: [#{{ name: "a", args: ["int"], returns: "int" {entry} }}],
+                    procedures: [#{{ name: "p", args: ["int"], yields: ["int"] {entry} }}] }} }}"#
+            );
+            let ast = compile(&eng, &script).expect("compiles");
+            parse_manifest(&eng, &ast)
+        };
+        let policies = |entry: &str| {
+            let m = parse(entry).expect("parses");
+            [
+                m.scalar_fns[0].null_handling,
+                m.aggregate_fns[0].null_handling,
+                m.procedures[0].null_handling,
+            ]
+        };
+        use NullHandling::{PropagateNulls, UserHandled};
+        assert_eq!(policies(""), [PropagateNulls, PropagateNulls, UserHandled]);
+        assert_eq!(
+            policies(r#", null_handling: "user_handled""#),
+            [UserHandled; 3]
+        );
+        assert_eq!(
+            policies(r#", null_handling: "propagate""#),
+            [PropagateNulls; 3]
+        );
+        for (entry, named) in [
+            (r#", null_handling: "skip""#, "`skip`"),
+            (r#", null_handeling: "propagate""#, "`null_handeling`"),
+        ] {
+            let err = parse(entry).expect_err(entry).to_string();
+            assert!(err.contains(named), "{err}");
+        }
     }
 
     /// The same guard on the other optional fields.

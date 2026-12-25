@@ -18,6 +18,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use smol_str::SmolStr;
+use uni_plugin::traits::scalar::NullHandling;
 
 use crate::error::PyPluginError;
 
@@ -37,6 +38,9 @@ pub struct PyScalarEntry {
     pub vectorized: bool,
     /// Determinism declaration (`"pure"`, `"session"`, `"nondeterministic"`).
     pub determinism: SmolStr,
+    /// What a null argument does: a null result (`"propagate"`, the default)
+    /// or a call with `None` (`"user_handled"`).
+    pub null_handling: NullHandling,
     /// The captured Python callable.
     pub callable: Py<PyAny>,
 }
@@ -52,6 +56,9 @@ pub struct PyAggregateEntry {
     pub returns: SmolStr,
     /// Determinism.
     pub determinism: SmolStr,
+    /// What a row with a null argument does: skipped (`"propagate"`, the
+    /// default) or accumulated with `None` (`"user_handled"`).
+    pub null_handling: NullHandling,
     /// `init` callable producing the per-group state.
     pub init: Py<PyAny>,
     /// `accumulate(state, *args) -> new_state` callable.
@@ -69,10 +76,14 @@ pub struct PyProcedureEntry {
     pub name: SmolStr,
     /// Argument types.
     pub args: Vec<SmolStr>,
-    /// Yielded column type names.
+    /// Yielded columns, each a type name or a `"name:type"` pair. A column
+    /// without a name is `col{i}`.
     pub yields: Vec<SmolStr>,
     /// Procedure mode (`"read"`, `"write"`, `"schema"`, `"dbms"`).
     pub mode: SmolStr,
+    /// What a call with a null argument does: run with `None`
+    /// (`"user_handled"`, the default) or yield nothing (`"propagate"`).
+    pub null_handling: NullHandling,
     /// The captured Python callable (returns PyArrow RecordBatch or
     /// iterable of dicts).
     pub callable: Py<PyAny>,

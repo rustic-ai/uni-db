@@ -3563,6 +3563,37 @@ impl QueryPlanner {
         })
     }
 
+    /// Refuses a call with a number of arguments the procedure or algorithm
+    /// does not declare, showing its signature.
+    ///
+    /// An algorithm that declares no arguments takes any, and reads them by
+    /// itself, as does a procedure that says so
+    /// ([`ProcedurePlugin::checks_argument_count`]). A procedure the plugin
+    /// registry does not know is resolved, and its arguments counted, when it
+    /// runs.
+    ///
+    /// [`ProcedurePlugin::checks_argument_count`]: uni_plugin::traits::procedure::ProcedurePlugin::checks_argument_count
+    fn check_procedure_arity(&self, procedure: &str, given: usize) -> Result<()> {
+        use uni_plugin::convert::{Callee, CalleeKind};
+
+        if crate::builtin_procedure_mode(procedure).is_some() {
+            crate::query::executor::procedure::check_builtin_procedure_count(procedure, given)?;
+            return Ok(());
+        }
+        let callee = Callee::new(CalleeKind::Procedure, procedure);
+        if let Some(entry) = self.resolve_plugin_procedure(procedure) {
+            if !entry.procedure.checks_argument_count() {
+                uni_plugin::call::check_named_count(&callee, &entry.signature.args, given)?;
+            }
+        } else if let Some(entry) = self.resolve_plugin_algorithm(procedure) {
+            let declared = &entry.provider.signature().args;
+            if !declared.is_empty() {
+                uni_plugin::call::check_named_count(&callee, declared, given)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses, at planning, a literal procedure argument whose type never
     /// converts to the type the procedure declares for it (a string literal
     /// where an integer is declared, a list where a float is), naming the
@@ -4656,6 +4687,7 @@ impl QueryPlanner {
                             };
                             self.check_yield_names(&procedure_name, &yields)?;
                             self.check_procedure_argument_literals(&procedure_name, arguments)?;
+                            self.check_procedure_arity(&procedure_name, arguments.len())?;
                             if matches!(plan, LogicalPlan::Empty) {
                                 // Standalone CALL (first clause) — use directly
                                 plan = LogicalPlan::ProcedureCall {

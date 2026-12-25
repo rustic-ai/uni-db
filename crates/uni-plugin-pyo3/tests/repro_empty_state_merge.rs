@@ -78,8 +78,13 @@ fn runtime_with_agg(spec_src: &str) -> Arc<PyPluginRuntime> {
 fn empty_partition_state_is_noop_in_merge() {
     Python::initialize();
     let rt = runtime_with_agg(SUM_SPEC);
-    let sig = build_py_agg_signature(&[SmolStr::new("float")], &SmolStr::new("float"), "pure")
-        .expect("sig");
+    let sig = build_py_agg_signature(
+        &[SmolStr::new("float")],
+        &SmolStr::new("float"),
+        "pure",
+        uni_plugin::traits::scalar::NullHandling::UserHandled,
+    )
+    .expect("sig");
     let agg = PyAggregateFn::new(Arc::clone(&rt), "sum_floats", sig);
 
     // Partition A: [1, 2, 3] -> proper JSON state.

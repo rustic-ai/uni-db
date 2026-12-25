@@ -143,8 +143,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "Register a background job to fire on the given schedule.".to_owned(),
             },
             Self::Cancel => ProcedureSignature {
@@ -159,8 +158,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "Cancel a previously-scheduled job.".to_owned(),
             },
             Self::List => ProcedureSignature {
@@ -173,8 +171,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "List every known background job with its current status.".to_owned(),
             },
             Self::Submit => ProcedureSignature {
@@ -189,8 +186,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "Submit a one-shot Cypher body for synchronous write-mode execution.".to_owned(),
             },
             Self::Iterate => ProcedureSignature {
@@ -230,8 +226,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "Run a read-only driver query and apply a write query to its rows in \
                        batches, one transaction per batch."
                     .to_owned(),
@@ -242,8 +237,7 @@ impl PeriodicProc {
                 reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: "Force the scheduler persistence backend to flush its checkpoint buffer."
                     .to_owned(),
             },

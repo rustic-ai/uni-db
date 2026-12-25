@@ -173,8 +173,7 @@ impl VNodeProcedure {
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.create.vNode(labels, props) — mint a transient, \
                    in-query ephemeral node. Yields a single canonical \
                    Node column; when the caller writes `YIELD node` the \
@@ -359,8 +358,7 @@ impl VEdgeProcedure {
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.create.vEdge(src, type, props, dst) — mint a \
                    transient, in-query ephemeral edge between two \
                    (stored or ephemeral) vids. Yields a single \

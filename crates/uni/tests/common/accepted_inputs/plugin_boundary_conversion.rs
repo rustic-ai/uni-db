@@ -74,8 +74,7 @@ fn take_signature() -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Yields its arguments.".to_owned(),
     }
 }
@@ -452,6 +451,7 @@ async fn bytes_and_unsigned_numbers_leave_a_plugin_as_values() -> Result<()> {
                 state_fields: vec![Field::new("s", DataType::Float64, true)],
                 volatility: Volatility::Immutable,
                 supports_partial: true,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             },
             window: WindowSignature {
                 args: vec![float],
@@ -645,6 +645,7 @@ fn float_sum_signature() -> AggSignature {
         state_fields: vec![Field::new("s", DataType::Float64, true)],
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     }
 }
 

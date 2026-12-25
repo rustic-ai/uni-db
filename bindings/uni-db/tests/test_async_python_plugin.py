@@ -135,3 +135,29 @@ async def test_session_scoped_plugin_invisible_to_other_session(test_dir):
     with pytest.raises(Exception):
         result_b = await sess_b.query("RETURN greet('bob') AS s")
         list(result_b)
+
+
+@pytest.mark.asyncio
+async def test_null_handling_of_the_decorators(test_dir):
+    """A decorator's `null_handling` decides whether a call sees `None`."""
+    db = await uni_db.AsyncUni.open(test_dir)
+    sess = db.session()
+
+    @sess.scalar_fn("skips", args=["float"], returns="float")
+    def skips(x):
+        return 1.0
+
+    @sess.scalar_fn(
+        "sees", args=["float"], returns="float", null_handling="user_handled"
+    )
+    def sees(x):
+        return 1.0
+
+    await sess.finalize_plugin("ai.example.nulls", version="0.1.0")
+    rows = await sess.query(
+        "UNWIND [1.0, null] AS x RETURN skips(x) AS a, sees(x) AS b"
+    )
+    assert [(r["a"], r["b"]) for r in rows] == [(1.0, 1.0), (None, 1.0)]
+    with pytest.raises(uni_db.UniError, match="takes 1 argument, got 0"):
+        await sess.query("RETURN skips() AS a")
+    await db.shutdown()

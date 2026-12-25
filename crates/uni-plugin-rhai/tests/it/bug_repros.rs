@@ -64,6 +64,7 @@ fn agg_evaluate_ignores_declared_return_type_int_for_float() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "cnt", sig);
     let mut acc = agg.create_accumulator();
@@ -96,6 +97,7 @@ fn agg_evaluate_unit_finalize_becomes_untyped_null() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "u", sig);
     let mut acc = agg.create_accumulator();
@@ -133,6 +135,7 @@ fn agg_nan_partial_state_silently_lost_on_serialize_merge() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "s", sig);
 
@@ -261,8 +264,7 @@ async fn procedure_float_into_int64_converts_exactly_or_fails() {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: String::new(),
     };
     let run = |value: &str| {

@@ -72,13 +72,42 @@ impl FnSignature {
     }
 }
 
-/// How the framework handles `NULL` values in scalar-fn arguments.
+/// Who handles a `NULL` argument of a function, an aggregate or a procedure.
+///
+/// The host honours it for every loader (see [`crate::call`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NullHandling {
-    /// Any `NULL` in an arg short-circuits to `NULL` output (standard Cypher).
+    /// The host. The callee never sees a `NULL` argument: a function's result
+    /// is `NULL` for that row, an aggregate skips the row, a procedure yields
+    /// no rows.
     PropagateNulls,
-    /// The function handles `NULL` explicitly via `Option<T>` semantics.
+    /// The callee, which gets every `NULL` as it is.
     UserHandled,
+}
+
+impl NullHandling {
+    /// The policy a manifest or a declaration names.
+    ///
+    /// `None` for an unknown name. Refuse it: whichever policy it was taken
+    /// for, the plugin asked for something else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::traits::scalar::NullHandling;
+    ///
+    /// let policy = NullHandling::from_name("user_handled");
+    /// assert_eq!(policy, Some(NullHandling::UserHandled));
+    /// assert_eq!(NullHandling::from_name("skip"), None);
+    /// ```
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "propagate" => Some(Self::PropagateNulls),
+            "user_handled" => Some(Self::UserHandled),
+            _ => None,
+        }
+    }
 }
 
 /// Logical type of a scalar function argument or return.

@@ -117,8 +117,7 @@ fn extract_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Extract facts (head --relation--> tail, with polarity, modality, holder, \
                time and margin) from text with a kniv v7 model."
             .to_owned(),
@@ -146,8 +145,7 @@ fn entities_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Extract typed entities, grouped across their mentions, from text with a \
                kniv v7 model."
             .to_owned(),
@@ -196,8 +194,7 @@ fn words_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Analyse text word by word with a kniv v7 model: part of speech, \
                morphology, lemma, and dependency head and relation."
             .to_owned(),
@@ -227,8 +224,7 @@ fn sentences_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Analyse text sentence by sentence with a kniv v7 model: sentiment and \
                dialogue acts."
             .to_owned(),

@@ -510,6 +510,7 @@ pub fn build_agg_signature(
     args: &[String],
     returns: &str,
     determinism: &str,
+    null_handling: uni_plugin::traits::scalar::NullHandling,
 ) -> Result<AggSignature, crate::error::RhaiError> {
     use crate::wire_translate::{determinism_to_volatility, type_name_to_argtype};
     let arg_types: Vec<ArgType> = args
@@ -525,8 +526,9 @@ pub fn build_agg_signature(
         args: arg_types,
         returns: return_type,
         state_fields: rhai_state_fields(),
-        volatility: determinism_to_volatility(determinism),
+        volatility: determinism_to_volatility(determinism)?,
         supports_partial: true,
+        null_handling,
     })
 }
 
@@ -573,6 +575,7 @@ mod tests {
             state_fields: rhai_state_fields(),
             volatility: Volatility::Immutable,
             supports_partial: true,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         };
         let agg = RhaiAggregateFn::new(runtime, "stats", sig);
         let mut acc = agg.create_accumulator();
@@ -600,6 +603,7 @@ mod tests {
             state_fields: rhai_state_fields(),
             volatility: Volatility::Immutable,
             supports_partial: true,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         };
         let agg = RhaiAggregateFn::new(runtime, "sum", sig);
 

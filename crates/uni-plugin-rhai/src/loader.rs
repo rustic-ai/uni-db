@@ -217,7 +217,12 @@ impl RhaiLoader {
         let mut scalars_registered = Vec::with_capacity(manifest.scalar_fns.len());
         if effective.contains(&Capability::ScalarFn) {
             for entry in &manifest.scalar_fns {
-                let sig = build_fn_signature(&entry.args, &entry.returns, &manifest.determinism)?;
+                let sig = build_fn_signature(
+                    &entry.args,
+                    &entry.returns,
+                    &manifest.determinism,
+                    entry.null_handling,
+                )?;
                 let qname = QName::new(plugin_id.as_str(), entry.name.clone());
                 let adapter = if entry.vectorized {
                     RhaiScalarFn::new_vectorized(
@@ -238,7 +243,12 @@ impl RhaiLoader {
         let mut aggregates_registered = Vec::with_capacity(manifest.aggregate_fns.len());
         if effective.contains(&Capability::AggregateFn) {
             for entry in &manifest.aggregate_fns {
-                let sig = build_agg_signature(&entry.args, &entry.returns, &manifest.determinism)?;
+                let sig = build_agg_signature(
+                    &entry.args,
+                    &entry.returns,
+                    &manifest.determinism,
+                    entry.null_handling,
+                )?;
                 let qname = QName::new(plugin_id.as_str(), entry.name.clone());
                 let adapter =
                     RhaiAggregateFn::new(Arc::clone(&runtime), entry.name.clone(), sig.clone());
@@ -346,8 +356,7 @@ fn build_procedure_signature(entry: &ProcedureEntry) -> Result<ProcedureSignatur
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: entry.null_handling,
         docs: String::new(),
     })
 }

@@ -317,8 +317,9 @@ fn register_scalars(
         let sig = FnSignature {
             args: args_types,
             returns: returns_type,
-            volatility: determinism_to_volatility(determinism),
-            null_handling: NullHandling::PropagateNulls,
+            volatility: determinism_to_volatility(determinism)
+                .map_err(|e| PyPluginError::ManifestInvalid(e.message))?,
+            null_handling: entry.null_handling,
         };
 
         let local_name = entry.name.clone();
@@ -352,8 +353,13 @@ fn register_aggregates(
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
         let determinism = effective_determinism(entry.determinism.as_str(), manifest_determinism);
-        let sig = build_py_agg_signature(&entry.args, &entry.returns, determinism)
-            .map_err(|e| PyPluginError::ManifestInvalid(e.message))?;
+        let sig = build_py_agg_signature(
+            &entry.args,
+            &entry.returns,
+            determinism,
+            entry.null_handling,
+        )
+        .map_err(|e| PyPluginError::ManifestInvalid(e.message))?;
         let local_name = entry.name.clone();
         let qname = QName::new(plugin_id.as_str(), local_name.clone());
 
@@ -414,9 +420,14 @@ fn register_procedures(
             .yields
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let dt = type_name_to_datatype(t.as_str())?;
-                Ok(Field::new(format!("col{i}"), dt, true))
+            .map(|(i, spec)| {
+                // `"name:type"` names the column by the key the procedure's
+                // rows carry; a bare type is `col{i}`.
+                let (name, type_name) = match spec.split_once(':') {
+                    Some((name, type_name)) => (name.trim().to_owned(), type_name.trim()),
+                    None => (format!("col{i}"), spec.as_str()),
+                };
+                Ok(Field::new(name, type_name_to_datatype(type_name)?, true))
             })
             .collect::<Result<_, PyPluginError>>()?;
         let mode = ProcedureMode::from_name(&entry.mode).ok_or_else(|| {
@@ -436,8 +447,7 @@ fn register_procedures(
             reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode,
             side_effects,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: entry.null_handling,
             docs: String::new(),
         };
 
@@ -664,12 +674,14 @@ impl PyDecoratorSink {
 
 #[pymethods]
 impl PyDecoratorSink {
-    /// `@db.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism='inherit')`
+    /// `@db.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism='inherit', null_handling='propagate')`
     ///
     /// The default `"inherit"` takes the manifest-wide determinism set via
     /// `db.set_determinism(...)` (itself defaulting to `"pure"`); pass an explicit
-    /// spelling here to override it per entry.
-    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="inherit"))]
+    /// spelling here to override it per entry. A null argument makes the result
+    /// null; `null_handling="user_handled"` calls the function with `None`.
+    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="inherit", null_handling="propagate"))]
+    #[allow(clippy::too_many_arguments)]
     fn scalar_fn(
         &self,
         py: Python<'_>,
@@ -678,6 +690,7 @@ impl PyDecoratorSink {
         returns: String,
         vectorized: bool,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         make_scalar_trampoline(
             py,
@@ -687,14 +700,16 @@ impl PyDecoratorSink {
             returns,
             vectorized,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@db.aggregate_fn(name, args=[...], returns=..., determinism='pure')`
+    /// `@db.aggregate_fn(name, args=[...], returns=..., determinism='pure', null_handling='propagate')`
     /// — the wrapped object MUST be a `dict` with `init`/`accumulate`/
     /// `merge`/`finalize` keys, or a class with those attributes. The
-    /// trampoline validates on call.
-    #[pyo3(signature = (name, args, returns, determinism="inherit"))]
+    /// trampoline validates on call. A row with a null argument is skipped;
+    /// `null_handling="user_handled"` accumulates it with `None`.
+    #[pyo3(signature = (name, args, returns, determinism="inherit", null_handling="propagate"))]
     fn aggregate_fn(
         &self,
         py: Python<'_>,
@@ -702,6 +717,7 @@ impl PyDecoratorSink {
         args: Bound<'_, PyAny>,
         returns: String,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         make_aggregate_trampoline(
             py,
@@ -710,11 +726,16 @@ impl PyDecoratorSink {
             args,
             returns,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@db.procedure(name, args=[...], yields=[...], mode='read')`
-    #[pyo3(signature = (name, args, yields, mode="read"))]
+    /// `@db.procedure(name, args=[...], yields=[...], mode='read', null_handling='user_handled')`
+    ///
+    /// A yield is a type or `"name:type"`, the name being the key of the rows'
+    /// dicts (`col0`, `col1`.. without one). `null_handling="propagate"` yields
+    /// nothing for a call with a null argument.
+    #[pyo3(signature = (name, args, yields, mode="read", null_handling="user_handled"))]
     fn procedure(
         &self,
         py: Python<'_>,
@@ -722,8 +743,17 @@ impl PyDecoratorSink {
         args: Bound<'_, PyAny>,
         yields: Bound<'_, PyAny>,
         mode: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
-        make_procedure_trampoline(py, Arc::clone(&self.builder), name, args, yields, mode)
+        make_procedure_trampoline(
+            py,
+            Arc::clone(&self.builder),
+            name,
+            args,
+            yields,
+            mode,
+            null_handling,
+        )
     }
 
     /// `@db.algorithm(name, args=[...], yields=[...])` — a GraphCompute algorithm
@@ -768,8 +798,13 @@ impl PyDecoratorSink {
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if `args` cannot be coerced to a list of strings.
+/// Returns a `PyErr` if `args` cannot be coerced to a list of strings, or
+/// `null_handling` is no policy.
 #[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one per keyword of the Python decorator"
+)]
 pub fn make_scalar_trampoline(
     py: Python<'_>,
     builder: Arc<ManifestBuilder>,
@@ -778,6 +813,7 @@ pub fn make_scalar_trampoline(
     returns: String,
     vectorized: bool,
     determinism: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let trampoline = PyDecoratorTrampoline::new_scalar(
@@ -787,6 +823,7 @@ pub fn make_scalar_trampoline(
         SmolStr::new(&returns),
         vectorized,
         SmolStr::new(determinism),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -796,7 +833,8 @@ pub fn make_scalar_trampoline(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if `args` cannot be coerced to a list of strings.
+/// Returns a `PyErr` if `args` cannot be coerced to a list of strings, or
+/// `null_handling` is no policy.
 #[doc(hidden)]
 pub fn make_aggregate_trampoline(
     py: Python<'_>,
@@ -805,6 +843,7 @@ pub fn make_aggregate_trampoline(
     args: Bound<'_, PyAny>,
     returns: String,
     determinism: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let trampoline = PyDecoratorTrampoline::new_aggregate(
@@ -813,6 +852,7 @@ pub fn make_aggregate_trampoline(
         args_vec,
         SmolStr::new(&returns),
         SmolStr::new(determinism),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -831,6 +871,7 @@ pub fn make_procedure_trampoline(
     args: Bound<'_, PyAny>,
     yields: Bound<'_, PyAny>,
     mode: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let yields_vec = extract_args_list(&yields)?;
@@ -840,6 +881,7 @@ pub fn make_procedure_trampoline(
         args_vec,
         yields_vec,
         SmolStr::new(mode),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -861,6 +903,15 @@ pub fn make_algorithm_trampoline(
     let trampoline =
         PyDecoratorTrampoline::new_algorithm(builder, SmolStr::new(&name), args_vec, yields_vec);
     Ok(Py::new(py, trampoline)?.into_any())
+}
+
+/// Reads a decorator's `null_handling`.
+fn parse_null_handling(name: &str) -> PyResult<NullHandling> {
+    NullHandling::from_name(name).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown null_handling `{name}`; expected propagate or user_handled"
+        ))
+    })
 }
 
 fn extract_args_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SmolStr>> {
@@ -890,6 +941,7 @@ pub struct PyDecoratorTrampoline {
     mode: SmolStr,
     vectorized: bool,
     determinism: SmolStr,
+    null_handling: NullHandling,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -908,6 +960,7 @@ impl PyDecoratorTrampoline {
         returns: SmolStr,
         vectorized: bool,
         determinism: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Scalar,
@@ -919,6 +972,7 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized,
             determinism,
+            null_handling,
         }
     }
 
@@ -928,6 +982,7 @@ impl PyDecoratorTrampoline {
         args: Vec<SmolStr>,
         returns: SmolStr,
         determinism: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Aggregate,
@@ -939,6 +994,7 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized: false,
             determinism,
+            null_handling,
         }
     }
 
@@ -948,6 +1004,7 @@ impl PyDecoratorTrampoline {
         args: Vec<SmolStr>,
         yields: Vec<SmolStr>,
         mode: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Procedure,
@@ -959,6 +1016,7 @@ impl PyDecoratorTrampoline {
             mode,
             vectorized: false,
             determinism: SmolStr::default(),
+            null_handling,
         }
     }
 
@@ -978,6 +1036,8 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized: false,
             determinism: SmolStr::default(),
+            // An algorithm's arguments are checked by its signature.
+            null_handling: NullHandling::UserHandled,
         }
     }
 }
@@ -993,6 +1053,7 @@ impl PyDecoratorTrampoline {
                     returns: self.returns.clone(),
                     vectorized: self.vectorized,
                     determinism: self.determinism.clone(),
+                    null_handling: self.null_handling,
                     callable: target.clone_ref(py),
                 };
                 self.builder.push_scalar(entry);
@@ -1007,6 +1068,7 @@ impl PyDecoratorTrampoline {
                     args: self.args.clone(),
                     returns: self.returns.clone(),
                     determinism: self.determinism.clone(),
+                    null_handling: self.null_handling,
                     init,
                     accumulate,
                     merge,
@@ -1020,6 +1082,7 @@ impl PyDecoratorTrampoline {
                     args: self.args.clone(),
                     yields: self.yields.clone(),
                     mode: self.mode.clone(),
+                    null_handling: self.null_handling,
                     callable: target.clone_ref(py),
                 };
                 self.builder.push_procedure(entry);

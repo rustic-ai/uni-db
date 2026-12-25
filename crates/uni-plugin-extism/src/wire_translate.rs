@@ -91,15 +91,8 @@ pub fn wire_volatility_to_internal(s: &str) -> Result<Volatility, ExtismError> {
 ///
 /// - [`ExtismError::ManifestInvalid`] for any other input.
 pub fn wire_null_handling_to_internal(s: &str) -> Result<NullHandling, ExtismError> {
-    Ok(match s {
-        "propagate" => NullHandling::PropagateNulls,
-        "user_handled" => NullHandling::UserHandled,
-        other => {
-            return Err(ExtismError::ManifestInvalid(format!(
-                "unsupported null_handling: `{other}`"
-            )));
-        }
-    })
+    NullHandling::from_name(s)
+        .ok_or_else(|| ExtismError::ManifestInvalid(format!("unsupported null_handling: `{s}`")))
 }
 
 /// Translate a full wire scalar/window signature into the internal
@@ -176,6 +169,7 @@ pub fn wire_agg_sig_to_internal(
         state_fields,
         volatility,
         supports_partial: true,
+        null_handling: wire_null_handling_to_internal(&wire_sig.null_handling)?,
     })
 }
 
@@ -214,6 +208,7 @@ pub fn wire_proc_sig_to_internal(
     args: &[WireArgType],
     yields: &[WireArgType],
     mode: &str,
+    null_handling: &str,
 ) -> Result<ProcedureSignature, ExtismError> {
     let named_args: Vec<NamedArgType> = args
         .iter()
@@ -244,8 +239,7 @@ pub fn wire_proc_sig_to_internal(
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects: SideEffects::default(),
-        retry_contract: None,
-        batch_input: None,
+        null_handling: wire_null_handling_to_internal(null_handling)?,
         docs: String::new(),
     })
 }

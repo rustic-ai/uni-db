@@ -99,8 +99,9 @@ impl Executor {
         self.plan_physical_only(plan, prop_manager, params).await
     }
 
-    /// Refuse a call to a function nothing registers in a row-evaluated
-    /// position of `plan`, before any of it runs.
+    /// Refuse a call to a function nothing registers, or with a number of
+    /// arguments a plugin function does not take, in a row-evaluated position
+    /// of `plan`, before any of it runs.
     ///
     /// The positions are the property values of `CREATE` and `MERGE`
     /// patterns, the values of `SET` items (and of `MERGE`'s `ON CREATE` /
@@ -112,7 +113,8 @@ impl Executor {
     ///
     /// # Errors
     ///
-    /// Returns `SyntaxError: UnknownFunction` naming the first such function.
+    /// Returns `SyntaxError: UnknownFunction` or
+    /// `SyntaxError: InvalidNumberOfArguments` naming the first such function.
     pub(crate) fn check_row_evaluated_functions(&self, plan: &LogicalPlan) -> Result<()> {
         let mut calls: Vec<Call> = Vec::new();
         collect_plan_calls(plan, &mut calls);
@@ -134,24 +136,31 @@ impl Executor {
             .df_session_template
             .as_deref()
             .map(SessionContext::state_ref);
-        let unresolved: Vec<&Call> = calls
-            .iter()
-            .filter(|(name, arity)| {
-                let Some(udf) = placeholder_for(name, *arity) else {
-                    return false;
-                };
-                let in_template = template_udfs
-                    .as_ref()
-                    .is_some_and(|s| s.read().scalar_functions().contains_key(&udf));
-                let plugin =
-                    crate::query::df_udfs_plugin::find_plugin_scalar(host.as_ref(), name).is_some();
-                let custom = self
-                    .custom_function_registry
-                    .as_deref()
-                    .is_some_and(|r| r.get(name).is_some());
-                !(in_template || plugin || custom)
-            })
-            .collect();
+        let mut unresolved: Vec<&Call> = Vec::new();
+        for call in &calls {
+            let (name, arity) = call;
+            let Some(udf) = placeholder_for(name, *arity) else {
+                continue;
+            };
+            let in_template = template_udfs
+                .as_ref()
+                .is_some_and(|s| s.read().scalar_functions().contains_key(&udf));
+            let custom = self
+                .custom_function_registry
+                .as_deref()
+                .is_some_and(|r| r.get(name).is_some());
+            if in_template || custom {
+                continue;
+            }
+            match crate::query::df_udfs_plugin::find_plugin_scalar(host.as_ref(), name) {
+                Some(entry) => uni_plugin::call::check_type_count(
+                    &uni_plugin::convert::Callee::function(name),
+                    &entry.signature.args,
+                    *arity,
+                )?,
+                None => unresolved.push(call),
+            }
+        }
         if unresolved.is_empty() {
             return Ok(());
         }

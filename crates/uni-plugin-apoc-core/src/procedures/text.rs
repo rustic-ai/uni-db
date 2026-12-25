@@ -64,8 +64,7 @@ fn binary_str_bool_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -83,8 +82,7 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -118,8 +116,7 @@ fn ternary_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -137,8 +134,7 @@ fn length_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -165,8 +161,7 @@ fn repeat_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -193,8 +188,7 @@ fn index_of_sig(docs: &str) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }

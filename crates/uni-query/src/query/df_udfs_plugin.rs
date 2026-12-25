@@ -572,6 +572,7 @@ pub fn invoke_plugin_scalar_row(
     use datafusion::scalar::ScalarValue;
     use uni_plugin::convert::{Callee, convert_args, convert_result};
     let callee = Callee::function(name);
+    uni_plugin::call::check_type_count(&callee, &entry.signature.args, args.len())?;
     let cols = args
         .iter()
         .map(|v| {
@@ -587,12 +588,13 @@ pub fn invoke_plugin_scalar_row(
         .collect();
     let cols = convert_args(cols, &entry.signature.args, 1, &callee)
         .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
-    let out = entry.function.invoke(&cols, 1).map_err(|e| {
-        crate::typed_error::anyhow_with(
-            format!("plugin `{}` fn `{name}` failed: {e}", entry.plugin),
-            e,
-        )
-    })?;
+    let out = uni_plugin::call::invoke_scalar(entry.function.as_ref(), &entry.signature, &cols, 1)
+        .map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("plugin `{}` fn `{name}` failed: {e}", entry.plugin),
+                e,
+            )
+        })?;
     let out = convert_result(out, &entry.signature.returns, 1, &callee)
         .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
     let scalar = match out {
@@ -744,7 +746,7 @@ impl PluginPredicateUdf {
     fn new(name: String, entry: Arc<uni_plugin::registry::LocyPredicateEntry>) -> Self {
         let volatility = entry.signature.volatility;
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, volatility),
+            signature: any_arguments(volatility),
             name,
             entry,
         }
@@ -767,7 +769,7 @@ impl std::fmt::Debug for PluginPredicateUdf {
 
 impl PartialEq for PluginPredicateUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.entry, &other.entry)
     }
 }
 
@@ -787,11 +789,7 @@ impl ScalarUDFImpl for PluginPredicateUdf {
         &self.signature
     }
     fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
-        uni_plugin::convert::check_arg_types(
-            &self.callee(),
-            &self.entry.signature.args,
-            arg_types,
-        )?;
+        uni_plugin::call::check_signature(&self.callee(), &self.entry.signature.args, arg_types)?;
         Ok(DataType::Boolean)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
@@ -909,19 +907,26 @@ impl PluginScalarUdf {
         // FnSignature is the canonical source of truth.)
         let volatility = entry.signature.volatility;
         let return_type = derive_return_type(&entry);
-        // `VariadicAny` alone requires at least one argument, so a function
-        // declared with no arguments could be registered but never called
-        // ("does not support zero arguments"). Admit the nullary call too.
         Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
-                volatility,
-            ),
+            signature: any_arguments(volatility),
             name,
             entry,
             return_type,
         }
     }
+}
+
+/// The signature of a plugin callable: any arguments, none included.
+///
+/// `return_type` checks them against the declaration
+/// ([`uni_plugin::call::check_signature`]), whose error shows it; DataFusion's
+/// own check would list its type classes. `VariadicAny` alone requires an
+/// argument.
+fn any_arguments(volatility: datafusion::logical_expr::Volatility) -> Signature {
+    Signature::one_of(
+        vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+        volatility,
+    )
 }
 
 /// Derive the DataFusion return type from the plugin's declared signature.
@@ -946,7 +951,7 @@ impl std::fmt::Debug for PluginScalarUdf {
 
 impl PartialEq for PluginScalarUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.entry, &other.entry)
     }
 }
 
@@ -968,7 +973,7 @@ impl ScalarUDFImpl for PluginScalarUdf {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
-        uni_plugin::convert::check_arg_types(
+        uni_plugin::call::check_signature(
             &uni_plugin::convert::Callee::function(&self.name),
             &self.entry.signature.args,
             arg_types,
@@ -985,12 +990,14 @@ impl ScalarUDFImpl for PluginScalarUdf {
         // `TypeError`, never truncated.
         let cols =
             uni_plugin::convert::convert_args(args.args, &entry.signature.args, rows, &callee)?;
-        let out = entry.function.invoke(&cols, rows).map_err(|e| {
-            crate::typed_error::df_error_with(
-                format!("plugin `{}` fn `{}` failed: {e}", entry.plugin, self.name),
-                e,
-            )
-        })?;
+        let out =
+            uni_plugin::call::invoke_scalar(entry.function.as_ref(), &entry.signature, &cols, rows)
+                .map_err(|e| {
+                    crate::typed_error::df_error_with(
+                        format!("plugin `{}` fn `{}` failed: {e}", entry.plugin, self.name),
+                        e,
+                    )
+                })?;
         uni_plugin::convert::convert_result(out, &entry.signature.returns, rows, &callee)
     }
 }

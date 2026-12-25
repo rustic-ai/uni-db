@@ -48,8 +48,7 @@ fn signature(mode: ProcedureMode, side_effects: SideEffects) -> ProcedureSignatu
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Yields true; stands in for a call to an outside service.".to_owned(),
     }
 }

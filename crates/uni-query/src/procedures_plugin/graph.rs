@@ -139,8 +139,7 @@ impl ProjectProcedure {
             reads: GraphReads::Named,
             mode: ProcedureMode::Read, // store mutation is in-memory, no graph-write
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.graph.project(name, graphRef, config) — materialise \
                    a named graph projection from a Native or Cypher graphRef \
                    (no Named-of-Named). v1: in-memory, restart-clears."
@@ -410,8 +409,7 @@ impl DropProcedure {
             reads: GraphReads::Named,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.graph.drop(name) — remove a named projection. Returns \
                    `false` if no projection by that name existed."
                 .to_owned(),
@@ -474,8 +472,7 @@ impl ListProcedure {
             reads: GraphReads::Everything,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.graph.list — one row per stored projection. \
                    `source_kind` is `Native` or `Cypher`."
                 .to_owned(),
@@ -554,8 +551,7 @@ impl ExistsProcedure {
             reads: GraphReads::Named,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "uni.graph.exists(name) — `true` iff a projection by that \
                    name is currently in the store."
                 .to_owned(),

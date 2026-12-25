@@ -49,8 +49,7 @@ impl ProcedurePlugin for EchoProcedure {
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "Health-check procedure: returns its `message` argument unchanged.".to_owned(),
         })
     }

@@ -1,8 +1,8 @@
 //! Cypher procedure plugins — `CALL ... YIELD ...`.
 //!
 //! Procedures differ from scalar functions in three ways: they can perform
-//! writes, they return streams of rows (`YIELD a, b, c`), and they may
-//! take optional input streams (`CALL ... { } IN TRANSACTIONS OF N`).
+//! writes, they return streams of rows (`YIELD a, b, c`), and their trailing
+//! arguments may have defaults.
 
 use std::any::Any;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use smol_str::SmolStr;
 use crate::capability::SideEffects;
 use crate::errors::FnError;
 use crate::traits::connector::Principal;
-use crate::traits::scalar::ArgType;
+use crate::traits::scalar::{ArgType, NullHandling};
 
 /// A Cypher procedure plugin — `CALL uni.foo.bar(args) YIELD ...`.
 ///
@@ -42,6 +42,18 @@ pub trait ProcedurePlugin: Send + Sync {
         ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError>;
+
+    /// Whether the procedure checks the number of its arguments by itself.
+    ///
+    /// The host otherwise refuses a call [`ProcedureSignature::args`] excludes
+    /// while it plans the statement, and fills in the defaults of omitted
+    /// arguments. A procedure that can be called in two forms, one of which
+    /// its signature does not describe (`uni.algo.*` with a `graphRef` map),
+    /// answers `true`, gets the arguments as written, and refuses a wrong
+    /// number itself.
+    fn checks_argument_count(&self) -> bool {
+        false
+    }
 }
 
 /// Static signature of a procedure.
@@ -60,10 +72,10 @@ pub struct ProcedureSignature {
     /// registration with `Read`); `ExternalIo` refuses the procedure in
     /// `ASSUME` bodies and session-level Locy programs (see [`SideEffects`]).
     pub side_effects: SideEffects,
-    /// Optional retry contract for atomic / CAS-style procedures.
-    pub retry_contract: Option<RetryContract>,
-    /// Optional batch-input shape for `CALL { } IN TRANSACTIONS OF N`.
-    pub batch_input: Option<BatchInputShape>,
+    /// What a `NULL` argument does: under [`NullHandling::PropagateNulls`] the
+    /// call yields no rows and the procedure is not invoked. An omitted
+    /// argument whose default is `NULL` counts as one.
+    pub null_handling: NullHandling,
     /// Markdown docs surfaced via `uni.plugin.help`.
     pub docs: String,
 }
@@ -209,26 +221,6 @@ impl ProcedureMode {
             Self::Dbms => Some(crate::Capability::ProcedureDbms),
         }
     }
-}
-
-/// Retry contract for procedures with optimistic-CAS semantics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RetryContract {
-    /// Host will re-run the procedure on retryable conflict up to
-    /// `max_retries` times.
-    Atomic {
-        /// Maximum retry count before giving up.
-        max_retries: u32,
-    },
-}
-
-/// Shape of an optional input stream for `CALL { } IN TRANSACTIONS OF N`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum BatchInputShape {
-    /// Plain rows; the host batches them into N-row groups.
-    Rows,
 }
 
 /// Marker trait for the host's procedure execution facilities.

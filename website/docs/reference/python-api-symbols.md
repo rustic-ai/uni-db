@@ -342,9 +342,9 @@ An async query session with scoped variables.
 | `set_plugin_version(version: str) -> None` | — |
 | `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `async finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure') -> Callable[..., Any]` | — |
-| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure') -> Callable[..., Any]` | — |
-| `procedure(name: str, args: Any, yields: Any, mode: str='read') -> Callable[..., Any]` | — |
+| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
+| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
+| `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
 | `async compile_locy_with_config(program: str, config: LocyConfig | dict[str, Any]) -> CompiledProgram` | — |
 | `async build_fork_local_index(label: str, column: str, kind: str) -> None` | — |
 | `async execute_with_retry(cypher: str) -> ExecuteResult` | — |
@@ -2077,9 +2077,9 @@ A query session with scoped variables.
 | `set_plugin_version(version: str) -> None` | — |
 | `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
 | `finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure') -> Callable[..., Any]` | — |
-| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure') -> Callable[..., Any]` | — |
-| `procedure(name: str, args: Any, yields: Any, mode: str='read') -> Callable[..., Any]` | — |
+| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
+| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
+| `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
 | `__enter__() -> Session` | — |
 | `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `compile_locy_with_config(program: str, config: LocyConfig | dict[str, Any]) -> CompiledProgram` | — |

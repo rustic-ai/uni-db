@@ -89,6 +89,13 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
         &self.signature
     }
 
+    /// The signature describes the positional form; a call may also be
+    /// `(graphRef[, config])`. The algorithm checks the first form
+    /// (`validate_args`), `invoke` the second.
+    fn checks_argument_count(&self) -> bool {
+        true
+    }
+
     fn invoke(
         &self,
         ctx: ProcedureContext<'_>,
@@ -124,6 +131,19 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                 return Err(FnError::new(0x820, refusal.to_string()).with_cause(refusal));
             }
             Some(v) if v.is_object() => {
+                if raw_args.len() > 2 {
+                    let refusal = OptionError::new(
+                        self.proc.name(),
+                        None,
+                        OptionErrorKind::Invalid,
+                        format!(
+                            "too many arguments: a call with a graphRef map takes \
+                             (graphRef[, config]), got {}",
+                            raw_args.len()
+                        ),
+                    );
+                    return Err(FnError::new(0x820, refusal.to_string()).with_cause(refusal));
+                }
                 let projection = parse_graph_ref_in(&format!("{} graphRef", self.proc.name()), v)
                     .map_err(|e| {
                     FnError::new(0x820, format!("graphRef parse: {e}")).with_cause(e)
@@ -851,18 +871,16 @@ fn build_plugin_signature(
         reads: GraphReads::Everything,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: format!("uni.{} (algorithm adapter)", proc.name()),
     };
     (plugin_sig, algo_sig.yields)
 }
 
 /// Best-effort conversion of an algo optional-arg default to a
-/// DataFusion `ScalarValue`. Returns `None` if the shape doesn't map
-/// cleanly; callers requesting the optional arg without supplying it
-/// will then see `Null` and the algo's own `validate_args` re-applies
-/// the default from `signature().optional_args`.
+/// DataFusion `ScalarValue`, for whoever reads the signature. Returns `None`
+/// if the shape doesn't map cleanly. A call is not filled in from it: the
+/// algorithm's own `validate_args` applies `signature().optional_args`.
 fn serde_json_to_scalar(v: &serde_json::Value, vt: &ValueType) -> Option<ScalarValue> {
     match (v, vt) {
         (serde_json::Value::Null, _) => Some(ScalarValue::Null),

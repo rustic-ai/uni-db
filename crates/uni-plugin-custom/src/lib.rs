@@ -980,8 +980,7 @@ mod tests {
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: uni_plugin::traits::procedure::ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "stub".to_owned(),
         }
     }

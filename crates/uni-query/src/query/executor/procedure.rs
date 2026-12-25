@@ -114,6 +114,55 @@ pub fn builtin_procedure_args(name: &str) -> Option<&'static [ArgNames]> {
         .map(|(_, _, args)| *args)
 }
 
+/// The arguments of each executor built-in, by position. One in brackets may
+/// be left out.
+const BUILTIN_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("uni.admin.compact", &[]),
+    ("uni.admin.verifyEdgeEndpoints", &["[edgeType]"]),
+    ("uni.admin.compactionStatus", &[]),
+    ("uni.admin.snapshot.create", &["[name]"]),
+    ("uni.admin.snapshot.list", &[]),
+    ("uni.admin.snapshot.restore", &["snapshotId"]),
+    ("uni.admin.snapshot.delete", &["snapshotId"]),
+    ("uni.schema.createLabel", &["name", "config"]),
+    (
+        "uni.schema.createEdgeType",
+        &["name", "sourceLabels", "targetLabels", "config"],
+    ),
+    ("uni.schema.createIndex", &["label", "property", "config"]),
+    (
+        "uni.schema.createConstraint",
+        &["label", "type", "properties"],
+    ),
+    ("uni.schema.dropLabel", &["name"]),
+    ("uni.schema.dropEdgeType", &["name"]),
+    ("uni.schema.dropIndex", &["name"]),
+    ("uni.schema.dropConstraint", &["name"]),
+];
+
+/// Refuses a call of the executor built-in `name` with a number of arguments
+/// it does not take; any other name passes.
+///
+/// # Errors
+///
+/// `SyntaxError: InvalidNumberOfArguments`
+/// ([`uni_plugin::call::check_count`]).
+pub(crate) fn check_builtin_procedure_count(
+    name: &str,
+    given: usize,
+) -> std::result::Result<(), uni_common::UniError> {
+    let Some((_, arguments)) = BUILTIN_ARGUMENTS.iter().find(|(n, _)| *n == name) else {
+        return Ok(());
+    };
+    let arity = uni_plugin::call::Arity {
+        least: arguments.iter().filter(|a| !a.starts_with('[')).count(),
+        most: Some(arguments.len()),
+    };
+    let callee = uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Procedure, name);
+    let signature = || format!("{name}({})", arguments.join(", "));
+    uni_plugin::call::check_count(&callee, arity, signature, given)
+}
+
 /// Value type for procedure parameters and outputs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcedureValueType {
@@ -626,6 +675,7 @@ impl Executor {
                 .execute_non_builtin_procedure(name, args, yield_items, prop_manager, params, ctx)
                 .await;
         }
+        check_builtin_procedure_count(name, args.len())?;
         match name {
             "uni.admin.compact" => {
                 let stats = self.storage.compact().await?;
@@ -1075,15 +1125,20 @@ impl Executor {
                     .await?,
             );
         }
-        // The same conversion to the declared argument types as the
-        // vectorized engine's (`procedure_args_to_columnar`).
+        // The same arguments, null policy and outputs as on the vectorized
+        // engine.
         let columnar_args: Vec<ColumnarValue> =
-            crate::query::df_graph::procedure_call::procedure_args_to_columnar(
-                &entry.signature,
-                &values,
-                name,
-            )
-            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+            crate::query::df_graph::procedure_call::procedure_call_args(entry, &values, name)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+        if crate::query::df_graph::procedure_call::skipped_for_null(entry, &columnar_args).is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let outputs = crate::query::df_graph::procedure_call::DeclaredOutputs::new(
+            name,
+            &entry.signature.yields,
+            yield_items,
+        );
 
         // The version-pinned storage inside a transaction, as the outer
         // query's own scans use: the live manager let a declared procedure's
@@ -1151,14 +1206,9 @@ impl Executor {
             let batch = item.map_err(|e| {
                 crate::typed_error::anyhow_with(format!("Procedure '{name}' stream error: {e}"), e)
             })?;
-            // Each declared yield at its declared type, as on the vectorized
-            // engine (`convert_procedure_batch`).
-            let batch = crate::query::df_graph::procedure_call::convert_procedure_batch(
-                batch,
-                &entry.signature,
-                name,
-            )
-            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+            let batch = outputs
+                .convert(batch)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
@@ -1273,12 +1323,20 @@ impl Executor {
             Some(resolver),
         )
         .map_err(|e| crate::typed_error::anyhow_with(format!("Algorithm '{name}': {e}"), e))?;
+        let outputs = crate::query::df_graph::procedure_call::DeclaredOutputs::new(
+            name,
+            &entry.provider.signature().output_fields,
+            yield_items,
+        );
 
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         while let Some(item) = stream.next().await {
             let batch = item.map_err(|e| {
                 crate::typed_error::anyhow_with(format!("Algorithm '{name}' stream error: {e}"), e)
             })?;
+            let batch = outputs
+                .convert(batch)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
@@ -1441,6 +1499,34 @@ fn check_type_compatible(val: &Value, expected: &ProcedureValueType) -> bool {
 /// are equivalent, so a null argument selects the rows without a value.
 pub(crate) fn values_match(row_val: &Value, arg_val: &Value) -> bool {
     equivalence_key(row_val) == equivalence_key(arg_val)
+}
+
+#[cfg(test)]
+mod builtin_argument_tests {
+    use super::*;
+
+    /// A built-in without an entry would index arguments the call lacks.
+    #[test]
+    fn every_builtin_declares_its_arguments() {
+        for (name, _, names) in BUILTIN_PROCEDURES {
+            let entry = BUILTIN_ARGUMENTS.iter().find(|(n, _)| n == name);
+            let (_, arguments) = entry.unwrap_or_else(|| panic!("{name} declares no arguments"));
+            assert!(names.len() <= arguments.len(), "{name}");
+        }
+        assert_eq!(BUILTIN_ARGUMENTS.len(), BUILTIN_PROCEDURES.len());
+    }
+
+    #[test]
+    fn a_builtin_refuses_a_wrong_number_of_arguments() {
+        let create = "uni.schema.createLabel";
+        assert!(check_builtin_procedure_count(create, 2).is_ok());
+        let err = check_builtin_procedure_count(create, 1).unwrap_err();
+        assert!(matches!(err, uni_common::UniError::Parse { .. }));
+        assert!(err.to_string().contains("(name, config)"), "{err}");
+        assert!(check_builtin_procedure_count("uni.admin.snapshot.create", 0).is_ok());
+        assert!(check_builtin_procedure_count("uni.admin.compact", 1).is_err());
+        assert!(check_builtin_procedure_count("t.other", 9).is_ok());
+    }
 }
 
 #[cfg(test)]

@@ -981,7 +981,7 @@ async fn execute_algorithm_provider(
     schema: &SchemaRef,
     reservation: MemoryReservation,
 ) -> DFResult<Option<RecordBatch>> {
-    let stream = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args)?;
+    let stream = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args, yield_items)?;
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
 }
 
@@ -990,13 +990,15 @@ async fn execute_algorithm_provider(
 /// Shared by the buffered path ([`execute_algorithm_provider`]) and the
 /// streaming path ([`execute_algorithm_provider_streaming`], proposal §6 DF-4):
 /// builds the positional `config_json`, snapshots L0 for read-your-writes
-/// visibility, and starts the provider. Neither finalization nor projection is
+/// visibility, starts the provider and holds its batches to the outputs it
+/// declares ([`DeclaredOutputs`]). Neither finalization nor projection is
 /// applied here.
 fn run_algorithm_provider_raw(
     graph_ctx: &GraphExecutionContext,
     procedure_name: &str,
     entry: &uni_plugin::registry::AlgorithmEntry,
     args: &[Value],
+    yield_items: &[(String, Option<String>)],
 ) -> DFResult<SendableRecordBatchStream> {
     // Positional JSON array — the provider `config_json` contract.
     let json_args = args
@@ -1017,7 +1019,7 @@ fn run_algorithm_provider_raw(
     let resolver = Some(crate::procedures_plugin::algo::guest_graph_resolver(
         crate::query::executor::procedure_host::QueryProcedureHost::from_graph_ctx(graph_ctx),
     ));
-    crate::procedures_plugin::algo::run_algorithm_provider(
+    let stream = crate::procedures_plugin::algo::run_algorithm_provider(
         entry,
         Arc::clone(graph_ctx.storage()),
         l0_mgr,
@@ -1025,7 +1027,16 @@ fn run_algorithm_provider_raw(
         &config_json,
         resolver,
     )
-    .map_err(|e| crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e))
+    .map_err(|e| {
+        crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e)
+    })?;
+    let named = yield_items.iter().map(|(name, _)| name);
+    Ok(DeclaredOutputs::new(
+        procedure_name,
+        &entry.provider.signature().output_fields,
+        named,
+    )
+    .convert_stream(stream))
 }
 
 /// Streams an [`AlgorithmProvider`]'s batches **incrementally** (proposal §6,
@@ -1047,7 +1058,7 @@ fn execute_algorithm_provider_streaming(
 ) -> DFResult<SendableRecordBatchStream> {
     use futures::StreamExt;
 
-    let raw = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args)?;
+    let raw = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args, yield_items)?;
     let yield_items = yield_items.to_vec();
     let procedure_name = procedure_name.to_string();
     let planned = schema.clone();
@@ -1083,7 +1094,11 @@ async fn execute_plugin_procedure(
     schema: &SchemaRef,
     reservation: MemoryReservation,
 ) -> DFResult<Option<RecordBatch>> {
-    let columnar_args = procedure_args_to_columnar(&entry.signature, args, procedure_name)?;
+    let columnar_args = procedure_call_args(entry, args, procedure_name)?;
+    if let Some(none) = skipped_for_null(entry, &columnar_args) {
+        return finalize_procedure_stream(none, procedure_name, yield_items, schema, reservation)
+            .await;
+    }
 
     let mut host =
         crate::query::executor::procedure_host::QueryProcedureHost::from_graph_ctx_with_request(
@@ -1113,7 +1128,9 @@ async fn execute_plugin_procedure(
     let stream = entry.procedure.invoke(ctx, &columnar_args).map_err(|e| {
         crate::typed_error::df_error_with(format!("Procedure '{procedure_name}': {e}"), e)
     })?;
-    let stream = convert_procedure_stream(stream, &entry.signature, procedure_name);
+    let named = yield_items.iter().map(|(name, _)| name);
+    let stream =
+        DeclaredOutputs::new(procedure_name, &entry.signature.yields, named).convert_stream(stream);
 
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
 }
@@ -1138,100 +1155,143 @@ pub(crate) fn caller_procedure_context(
     ctx
 }
 
-/// Convert every column of a plugin procedure's output `batch` named by one
-/// of its declared yields to the yield's declared type, under the
-/// plugin-boundary contract ([`uni_plugin::convert`]).
+/// The outputs a procedure or an algorithm declares, and which of them a call
+/// reads.
 ///
-/// A narrower integer is widened, an integral float converted to a declared
-/// integer; a value the declared type cannot represent exactly (a fractional
-/// float under a declared `Int64`) or of a type that never converts is a
-/// `TypeError` naming the procedure and the output, never truncated or turned
-/// into NULL. Columns the signature does not declare (a search procedure's
-/// expanded entity columns) and yields declared `LargeBinary` (a dynamic
-/// value) pass through.
-///
-/// # Errors
-///
-/// The conversion error of the first output that does not convert.
-pub(crate) fn convert_procedure_batch(
-    batch: RecordBatch,
-    signature: &uni_plugin::traits::procedure::ProcedureSignature,
-    procedure_name: &str,
-) -> DFResult<RecordBatch> {
-    use uni_plugin::convert::{Callee, CalleeKind, convert_output_array};
-
-    let callee = Callee::new(CalleeKind::Procedure, procedure_name);
-    let schema = batch.schema();
-    let mut changed = false;
-    let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        let declared = signature
-            .yields
-            .iter()
-            .find(|y| y.name() == field.name())
-            .map(|y| y.data_type())
-            .filter(|t| *t != field.data_type() && **t != DataType::LargeBinary);
-        match declared {
-            Some(target) => {
-                let converted = convert_output_array(column, target, field.name(), &callee)?;
-                fields.push(field.as_ref().clone().with_data_type(target.clone()));
-                columns.push(converted);
-                changed = true;
-            }
-            None => {
-                fields.push(field.as_ref().clone());
-                columns.push(Arc::clone(column));
-            }
-        }
-    }
-    if !changed {
-        return Ok(batch);
-    }
-    RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-        columns,
-    )
-    .map_err(arrow_err)
+/// The one check of what a callee returns against what it declares, for the
+/// vectorized and the row engine alike ([`uni_plugin::convert`]).
+#[derive(Clone)]
+pub(crate) struct DeclaredOutputs {
+    procedure: String,
+    fields: Vec<Field>,
+    /// The outputs the call names; empty for all of them.
+    named: Vec<String>,
 }
 
-/// [`convert_procedure_batch`] over every batch of a plugin procedure's
-/// result stream.
-pub(crate) fn convert_procedure_stream(
-    stream: SendableRecordBatchStream,
-    signature: &uni_plugin::traits::procedure::ProcedureSignature,
-    procedure_name: &str,
-) -> SendableRecordBatchStream {
-    use futures::StreamExt;
+impl DeclaredOutputs {
+    /// The declared outputs `fields` of `procedure`, of which a call reads
+    /// `named`, or all when it names none.
+    pub(crate) fn new<'a>(
+        procedure: &str,
+        fields: &[Field],
+        named: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        Self {
+            procedure: procedure.to_owned(),
+            fields: fields.to_vec(),
+            named: named.into_iter().cloned().collect(),
+        }
+    }
 
-    let signature = signature.clone();
-    let procedure_name = procedure_name.to_owned();
-    let input_schema = stream.schema();
-    // The stream's schema with every declared yield at its declared type.
-    let fields: Vec<Field> = input_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            match signature
-                .yields
-                .iter()
-                .find(|y| y.name() == f.name())
-                .map(|y| y.data_type())
-                .filter(|t| **t != DataType::LargeBinary)
-            {
-                Some(t) => f.as_ref().clone().with_data_type(t.clone()),
-                None => f.as_ref().clone(),
-            }
+    fn declared(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|y| y.name() == name)
+    }
+
+    /// Whether the callee expands a yield into the columns of an entity, which
+    /// then have other names than the declaration (the search procedures).
+    fn expands_entities(&self) -> bool {
+        self.fields.iter().any(|f| {
+            f.metadata()
+                .get("_yield_kind")
+                .is_some_and(|kind| kind == "node_vid_source")
         })
-        .collect();
-    let schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        input_schema.metadata().clone(),
-    ));
-    let converted = stream.map(move |item| {
-        item.and_then(|batch| convert_procedure_batch(batch, &signature, &procedure_name))
-    });
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, converted))
+    }
+
+    /// `batch` with every declared column in its declared type.
+    ///
+    /// A narrower integer is widened, an integral float converted to a declared
+    /// integer; a value the declared type cannot represent exactly (a fractional
+    /// float under a declared `Int64`) or of a type that never converts is a
+    /// `TypeError` naming the procedure and the output, never truncated or turned
+    /// into NULL. Columns the signature does not declare (a search procedure's
+    /// expanded entity columns) and yields declared `LargeBinary` (a dynamic
+    /// value) pass through.
+    ///
+    /// # Errors
+    ///
+    /// The conversion error of the first output that does not convert;
+    /// `TypeError: InvalidReturnValue` for a declared output the call reads
+    /// and `batch` has no column for, which would read as NULL.
+    pub(crate) fn convert(&self, batch: RecordBatch) -> DFResult<RecordBatch> {
+        use uni_plugin::convert::{Callee, CalleeKind, convert_output_array};
+
+        let callee = Callee::new(CalleeKind::Procedure, &self.procedure);
+        let schema = batch.schema();
+        if !self.expands_entities() {
+            let absent = self.fields.iter().map(Field::name).find(|name| {
+                (self.named.is_empty() || self.named.contains(name))
+                    && schema.index_of(name).is_err()
+            });
+            if let Some(absent) = absent {
+                let returned: Vec<&str> =
+                    schema.fields().iter().map(|f| f.name().as_str()).collect();
+                return Err(uni_plugin::convert::refusal_error(format!(
+                    "TypeError: InvalidReturnValue - {callee} declares the output `{absent}` but \
+                     returned no column of that name; it returned: {}",
+                    returned.join(", ")
+                )));
+            }
+        }
+        let mut changed = false;
+        let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+        for (field, column) in schema.fields().iter().zip(batch.columns()) {
+            let declared = self
+                .declared(field.name())
+                .map(|y| y.data_type())
+                .filter(|t| *t != field.data_type() && **t != DataType::LargeBinary);
+            match declared {
+                Some(target) => {
+                    let converted = convert_output_array(column, target, field.name(), &callee)?;
+                    fields.push(field.as_ref().clone().with_data_type(target.clone()));
+                    columns.push(converted);
+                    changed = true;
+                }
+                None => {
+                    fields.push(field.as_ref().clone());
+                    columns.push(Arc::clone(column));
+                }
+            }
+        }
+        if !changed {
+            return Ok(batch);
+        }
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )
+        .map_err(arrow_err)
+    }
+
+    /// [`Self::convert`] over every batch of the callee's result stream.
+    fn convert_stream(self, stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        use futures::StreamExt;
+
+        let input_schema = stream.schema();
+        // The stream's schema with every declared yield at its declared type.
+        let fields: Vec<Field> = input_schema
+            .fields()
+            .iter()
+            .map(|f| {
+                match self
+                    .declared(f.name())
+                    .map(|y| y.data_type())
+                    .filter(|t| **t != DataType::LargeBinary)
+                {
+                    Some(t) => f.as_ref().clone().with_data_type(t.clone()),
+                    None => f.as_ref().clone(),
+                }
+            })
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            input_schema.metadata().clone(),
+        ));
+        let converted = stream.map(move |item| item.and_then(|batch| self.convert(batch)));
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, converted),
+        )
+    }
 }
 
 /// Drain a plugin's result stream into a single, yield-projected batch.
@@ -1369,13 +1429,12 @@ fn project_procedure_batch(
 /// integer, an integer past 2^53 for a float) or of a type that never converts
 /// (a string, a list) is a `TypeError` naming the procedure and the argument.
 /// An argument declared `CypherValue` (or `Vector`, or past the declared list)
-/// travels as [`dynamic_scalar`](uni_plugin::convert::dynamic_scalar) encodes it. Both the vectorized and the
-/// row engine call this, so a procedure sees the same scalars from either.
+/// travels as [`dynamic_scalar`](uni_plugin::convert::dynamic_scalar) encodes it.
 ///
 /// # Errors
 ///
 /// The conversion error of the first argument that does not convert.
-pub(crate) fn procedure_args_to_columnar(
+fn procedure_args_to_columnar(
     signature: &uni_plugin::traits::procedure::ProcedureSignature,
     args: &[Value],
     procedure_name: &str,
@@ -1408,6 +1467,62 @@ pub(crate) fn procedure_args_to_columnar(
             }
         })
         .collect()
+}
+
+/// The arguments the procedure of `entry` is invoked with for a call written
+/// with `args`: each converted to its declared type, an omitted one as its
+/// declared default.
+///
+/// Both the vectorized and the row engine call this, so a procedure sees the
+/// same scalars from either.
+///
+/// # Errors
+///
+/// A number of arguments the signature excludes (the planner has refused it
+/// before, for a statement it knew the procedure of); the conversion error of
+/// the first argument that does not convert.
+pub(crate) fn procedure_call_args(
+    entry: &uni_plugin::registry::ProcedureEntry,
+    args: &[Value],
+    procedure_name: &str,
+) -> DFResult<Vec<datafusion::logical_expr::ColumnarValue>> {
+    use uni_plugin::convert::{Callee, CalleeKind};
+
+    let declared = &entry.signature.args;
+    let checked = !entry.procedure.checks_argument_count();
+    if checked {
+        let callee = Callee::new(CalleeKind::Procedure, procedure_name);
+        uni_plugin::call::check_named_count(&callee, declared, args.len())
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+    }
+    let mut columnar = procedure_args_to_columnar(&entry.signature, args, procedure_name)?;
+    if checked {
+        columnar.extend(uni_plugin::call::omitted_arguments(declared, args.len())?);
+    }
+    Ok(columnar)
+}
+
+/// The result of a call the null policy of `entry` leaves out, if it does:
+/// no rows, in the declared yields.
+///
+/// Under [`NullHandling::PropagateNulls`] a procedure is not invoked with a
+/// `NULL` argument.
+///
+/// [`NullHandling::PropagateNulls`]: uni_plugin::traits::scalar::NullHandling::PropagateNulls
+pub(crate) fn skipped_for_null(
+    entry: &uni_plugin::registry::ProcedureEntry,
+    args: &[datafusion::logical_expr::ColumnarValue],
+) -> Option<SendableRecordBatchStream> {
+    let signature = &entry.signature;
+    let skipped = signature.null_handling
+        == uni_plugin::traits::scalar::NullHandling::PropagateNulls
+        && uni_plugin::call::any_null(args, &signature.args);
+    skipped.then(|| {
+        let schema = Arc::new(Schema::new(signature.yields.clone()));
+        Box::pin(datafusion::physical_plan::EmptyRecordBatchStream::new(
+            schema,
+        )) as SendableRecordBatchStream
+    })
 }
 
 /// Build a typed Arrow column from an iterator of optional `Value`s.
@@ -1729,8 +1844,7 @@ mod tests {
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: String::new(),
         };
         let out = procedure_args_to_columnar(

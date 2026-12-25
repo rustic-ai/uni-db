@@ -44,6 +44,7 @@ fn vector_return_type_diverges_extism_vs_datafusion() {
         state_fields: vec![],
         volatility: Volatility::Immutable,
         supports_partial: false,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
 
     // (A) EXTISM SIDE — exactly what `build_returns_field` (adapter_aggregate

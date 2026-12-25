@@ -80,8 +80,7 @@ async fn register_finds(db: &Uni, reads: GraphReads) -> Result<()> {
         reads,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: String::new(),
     };
     let caps = CapabilitySet::from_iter_of([Capability::Procedure]);

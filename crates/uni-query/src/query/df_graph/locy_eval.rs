@@ -526,15 +526,13 @@ fn invoke_locy_predicate(
         .iter()
         .map(|arg| value_to_single_row_columnar(arg))
         .collect();
-    // Arguments cross the plugin boundary under `uni_plugin::convert`, as on
-    // the columnar path (`PluginPredicateUdf`).
-    let columnar = uni_plugin::convert::convert_args(
-        columnar,
-        &entry.signature.args,
-        1,
-        &uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Predicate, name),
-    )
-    .map_err(|e| LocyError::evaluation(e.to_string(), e))?;
+    // Arguments cross the plugin boundary under `uni_plugin::call` and
+    // `uni_plugin::convert`, as on the columnar path (`PluginPredicateUdf`).
+    let callee = uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Predicate, name);
+    uni_plugin::call::check_type_count(&callee, &entry.signature.args, args.len())
+        .map_err(|e| LocyError::evaluation(e.to_string(), e))?;
+    let columnar = uni_plugin::convert::convert_args(columnar, &entry.signature.args, 1, &callee)
+        .map_err(|e| LocyError::evaluation(e.to_string(), e))?;
 
     let err = |e: uni_plugin::FnError| {
         let message = format!("{name}: {e}");

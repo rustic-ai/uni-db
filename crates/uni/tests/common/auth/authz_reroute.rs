@@ -132,8 +132,7 @@ impl Find {
             } else {
                 uni_plugin::SideEffects::Writes
             },
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: String::new(),
         };
         Self { from, signature }

@@ -106,6 +106,9 @@ fn default_volatility() -> String {
 fn default_null_handling() -> String {
     "propagate".to_owned()
 }
+fn default_proc_null_handling() -> String {
+    "user_handled".to_owned()
+}
 fn default_proc_mode() -> String {
     "read".to_owned()
 }
@@ -147,6 +150,10 @@ pub enum RegistrationEntry {
         /// Mode — `"read"`, `"write"`, `"schema"`, or `"dbms"`.
         #[serde(default = "default_proc_mode")]
         mode: String,
+        /// Null handling: `"user_handled"` (the default) runs a call with a
+        /// null argument, `"propagate"` answers it with no rows.
+        #[serde(default = "default_proc_null_handling")]
+        null_handling: String,
     },
     /// A GraphCompute algorithm driving the coarse kernels via `host-graph`.
     Algorithm {
@@ -1166,9 +1173,10 @@ fn apply_registration(
                 args,
                 yields,
                 mode,
+                null_handling,
             } => {
                 let parsed_qname = parse_qname(&qname)?;
-                let sig = wire_proc_sig_to_internal(&args, &yields, &mode)?;
+                let sig = wire_proc_sig_to_internal(&args, &yields, &mode, &null_handling)?;
                 let pool_ref = match &proc_pool {
                     Some(p) => Arc::clone(p),
                     None => {
@@ -1623,16 +1631,8 @@ fn parse_volatility(s: &str) -> Result<datafusion::logical_expr::Volatility, Was
 
 /// Parse a wire `null_handling` string into a [`NullHandling`].
 fn parse_null_handling(s: &str) -> Result<uni_plugin::traits::scalar::NullHandling, WasmError> {
-    use uni_plugin::traits::scalar::NullHandling;
-    Ok(match s {
-        "propagate" => NullHandling::PropagateNulls,
-        "user_handled" => NullHandling::UserHandled,
-        other => {
-            return Err(WasmError::InvalidWasm(format!(
-                "unsupported null_handling: `{other}`"
-            )));
-        }
-    })
+    uni_plugin::traits::scalar::NullHandling::from_name(s)
+        .ok_or_else(|| WasmError::InvalidWasm(format!("unsupported null_handling: `{s}`")))
 }
 
 /// Parse a wire procedure `mode` string into a [`ProcedureMode`].
@@ -1676,6 +1676,7 @@ fn wire_agg_sig_to_internal(
         returns: internal.returns,
         state_fields: vec![state_field],
         supports_partial: true,
+        null_handling: internal.null_handling,
     })
 }
 
@@ -1683,11 +1684,11 @@ fn wire_proc_sig_to_internal(
     args: &[WireArgType],
     yields: &[WireArgType],
     mode: &str,
+    null_handling: &str,
 ) -> Result<uni_plugin::traits::procedure::ProcedureSignature, WasmError> {
     use arrow_schema::Field;
     use uni_plugin::capability::SideEffects;
     use uni_plugin::traits::procedure::{NamedArgType, ProcedureSignature};
-    use uni_plugin::traits::scalar::ArgType;
 
     let named_args: Vec<NamedArgType> = args
         .iter()
@@ -1707,12 +1708,7 @@ fn wire_proc_sig_to_internal(
         .iter()
         .enumerate()
         .map(|(i, w)| {
-            let ty = wire_arg(w)?;
-            let dt = match ty {
-                ArgType::Primitive(d) => d,
-                ArgType::CypherValue | ArgType::Variadic(_) => arrow_schema::DataType::LargeBinary,
-                ArgType::Vector { element, .. } => element,
-            };
+            let dt = uni_plugin::adapter_common::arrow_types::argtype_to_arrow(&wire_arg(w)?);
             Ok::<Field, WasmError>(Field::new(format!("yield{i}"), dt, true))
         })
         .collect::<Result<_, _>>()?;
@@ -1722,8 +1718,7 @@ fn wire_proc_sig_to_internal(
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: parse_proc_mode(mode)?,
         side_effects: SideEffects::default(),
-        retry_contract: None,
-        batch_input: None,
+        null_handling: parse_null_handling(null_handling)?,
         docs: String::new(),
     })
 }

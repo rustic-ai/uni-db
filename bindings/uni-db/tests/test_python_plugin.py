@@ -14,6 +14,7 @@ import unittest
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
 import uni_db
 
 PY_SCALAR_SRC = """
@@ -148,6 +149,80 @@ class TestPythonPluginSessionIsolation(unittest.TestCase):
         # Session B does NOT see it — query must fail.
         with self.assertRaises(Exception):
             list(sess_b.query("RETURN greet('bob') AS s"))
+
+
+def test_null_handling_of_the_decorators():
+    """A decorator's `null_handling` decides whether a call sees `None`."""
+    db = uni_db.Uni.in_memory()
+    sess = db.session()
+
+    @sess.scalar_fn("skips", args=["float"], returns="float")
+    def skips(x):
+        return 1.0
+
+    @sess.scalar_fn(
+        "sees", args=["float"], returns="float", null_handling="user_handled"
+    )
+    def sees(x):
+        return 1.0
+
+    class Rows:
+        @staticmethod
+        def init():
+            return 0
+
+        @staticmethod
+        def accumulate(state, x):
+            return state + 1
+
+        @staticmethod
+        def merge(a, b):
+            return a + b
+
+        @staticmethod
+        def finalize(state):
+            return state
+
+    sess.aggregate_fn("rows_with", args=["float"], returns="int")(Rows)
+    sess.aggregate_fn(
+        "rows_all", args=["float"], returns="int", null_handling="user_handled"
+    )(Rows)
+
+    @sess.procedure(
+        "none_for_null",
+        args=["float"],
+        yields=["v:float"],
+        mode="read",
+        null_handling="propagate",
+    )
+    def none_for_null(x):
+        return [{"v": 1.0}]
+
+    sess.finalize_plugin("ai.example.nulls", version="0.1.0")
+    unwind = "UNWIND [1.0, null] AS x "
+    rows = sess.query(unwind + "RETURN skips(x) AS a, sees(x) AS b")
+    assert [(r["a"], r["b"]) for r in rows] == [(1.0, 1.0), (None, 1.0)]
+    rows = sess.query(unwind + "RETURN rows_with(x) AS a, rows_all(x) AS b")
+    assert [(r["a"], r["b"]) for r in rows] == [(1, 2)]
+    rows = sess.query(
+        unwind + "CALL ai.example.nulls.none_for_null(x) YIELD v RETURN v"
+    )
+    assert [r["v"] for r in rows] == [1.0]
+    db.shutdown()
+
+
+def test_a_wrong_policy_or_argument_count_is_refused():
+    db = uni_db.Uni.in_memory()
+    sess = db.session()
+    with pytest.raises(ValueError, match="unknown null_handling `skip`"):
+        sess.scalar_fn("f", args=[], returns="int", null_handling="skip")(lambda: 1)
+
+    other = db.session()
+    other.scalar_fn("inc", args=["int"], returns="int")(lambda x: x + 1)
+    other.finalize_plugin("ai.example.count", version="0.1.0")
+    with pytest.raises(uni_db.UniError, match="takes 1 argument, got 2; signature"):
+        other.query("RETURN inc(1, 2) AS v")
+    db.shutdown()
 
 
 if __name__ == "__main__":

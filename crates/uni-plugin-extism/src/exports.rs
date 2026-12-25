@@ -91,6 +91,10 @@ pub enum RegistrationEntry {
         /// Mode — `"read"`, `"write"`, `"schema"`, or `"dbms"`. Default `"read"`.
         #[serde(default = "default_proc_mode")]
         mode: String,
+        /// Null handling: `"user_handled"` (the default) runs a call with a
+        /// null argument, `"propagate"` answers it with no rows.
+        #[serde(default = "default_proc_null_handling")]
+        null_handling: String,
     },
     /// A GraphCompute algorithm. Its guest export drives the coarse kernels via
     /// the `uni_graph_call` host fn and emits its per-vertex result (proposal
@@ -104,6 +108,10 @@ pub enum RegistrationEntry {
         /// the emitted column and the special `nodeId` column bind by name.
         yields: Vec<String>,
     },
+}
+
+fn default_proc_null_handling() -> String {
+    "user_handled".to_owned()
 }
 
 fn default_proc_mode() -> String {
@@ -350,7 +358,9 @@ mod tests {
                 args,
                 yields,
                 mode,
+                null_handling,
             } => {
+                assert_eq!(null_handling, "user_handled");
                 assert_eq!(qname, "myorg.scan");
                 assert_eq!(args.len(), 1);
                 assert_eq!(yields.len(), 2);

@@ -63,8 +63,7 @@ fn signature(mode: ProcedureMode) -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode,
         side_effects: uni_plugin::SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Counts its calls.".to_owned(),
     }
 }

@@ -46,7 +46,11 @@ pub(crate) struct PluginWindowUdwf {
 impl PluginWindowUdwf {
     pub(crate) fn new(name: String, entry: &WindowEntry) -> Self {
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, entry.signature.volatility),
+            // `field` checks the arguments against the declaration.
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                entry.signature.volatility,
+            ),
             name,
             window: Arc::clone(&entry.window),
             return_type: window_return_type(entry),
@@ -69,7 +73,7 @@ impl std::fmt::Debug for PluginWindowUdwf {
 
 impl PartialEq for PluginWindowUdwf {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.window, &other.window)
     }
 }
 
@@ -105,7 +109,7 @@ impl WindowUDFImpl for PluginWindowUdwf {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
-        uni_plugin::convert::check_arg_types(&self.callee(), &self.declared.args, &arg_types)?;
+        uni_plugin::call::check_signature(&self.callee(), &self.declared.args, &arg_types)?;
         Ok(Arc::new(Field::new(
             field_args.name(),
             self.return_type.clone(),

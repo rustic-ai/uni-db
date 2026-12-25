@@ -2607,8 +2607,9 @@ impl AsyncSession {
     // dispatch to the (sync) Rust `Session::finalize_python_plugin` /
     // `add_python_plugin` methods.
 
-    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure")`
-    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure"))]
+    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure", null_handling="propagate")`
+    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure", null_handling="propagate"))]
+    #[allow(clippy::too_many_arguments)]
     fn scalar_fn(
         &self,
         py: Python<'_>,
@@ -2617,6 +2618,7 @@ impl AsyncSession {
         returns: String,
         vectorized: bool,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_scalar_trampoline(
             py,
@@ -2626,11 +2628,12 @@ impl AsyncSession {
             returns,
             vectorized,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure")`
-    #[pyo3(signature = (name, args, returns, determinism="pure"))]
+    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure", null_handling="propagate")`
+    #[pyo3(signature = (name, args, returns, determinism="pure", null_handling="propagate"))]
     fn aggregate_fn(
         &self,
         py: Python<'_>,
@@ -2638,6 +2641,7 @@ impl AsyncSession {
         args: Bound<'_, PyAny>,
         returns: String,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_aggregate_trampoline(
             py,
@@ -2646,11 +2650,12 @@ impl AsyncSession {
             args,
             returns,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.procedure(name, args=[...], yields=[...], mode="read")`
-    #[pyo3(signature = (name, args, yields, mode="read"))]
+    /// `@session.procedure(name, args=[...], yields=[...], mode="read", null_handling="user_handled")`
+    #[pyo3(signature = (name, args, yields, mode="read", null_handling="user_handled"))]
     fn procedure(
         &self,
         py: Python<'_>,
@@ -2658,6 +2663,7 @@ impl AsyncSession {
         args: Bound<'_, PyAny>,
         yields: Bound<'_, PyAny>,
         mode: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_procedure_trampoline(
             py,
@@ -2666,6 +2672,7 @@ impl AsyncSession {
             args,
             yields,
             mode,
+            null_handling,
         )
     }
 

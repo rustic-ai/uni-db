@@ -634,6 +634,7 @@ fn register_plugins(db: &Uni) -> Result<()> {
         state_fields: vec![Field::new("s", ArrowType::LargeBinary, true)],
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     r.aggregate_fn(QName::new("big", "last"), agg(), Arc::new(LastValue(agg())))?;
     let window = WindowSignature {
@@ -658,8 +659,7 @@ fn register_plugins(db: &Uni) -> Result<()> {
         yields: vec![Field::new("n", ArrowType::Int64, true)],
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Measures its argument.".to_owned(),
     };
     r.procedure(QName::new("big", "take"), proc(), Arc::new(TakeArg(proc())))?;

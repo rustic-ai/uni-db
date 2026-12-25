@@ -12,7 +12,7 @@ use datafusion::logical_expr::Volatility;
 use datafusion::scalar::ScalarValue;
 
 use crate::errors::FnError;
-use crate::traits::scalar::ArgType;
+use crate::traits::scalar::{ArgType, NullHandling};
 
 /// A Cypher aggregate function plugin.
 pub trait AggregatePluginFn: Send + Sync {
@@ -111,13 +111,20 @@ pub struct AggSignature {
     pub state_fields: Vec<Field>,
     /// DataFusion volatility.
     pub volatility: Volatility,
-    /// `true` if this aggregate supports partial aggregation (the common
-    /// case). `false` aggregates only run in a single physical pass.
+    /// `true` if [`PluginAccumulator::state`] and
+    /// [`PluginAccumulator::merge_batch`] work (the common case). A `false`
+    /// aggregate runs in a single physical pass, and a query that would have
+    /// to split it, to spill a group to disk, fails.
     pub supports_partial: bool,
+    /// What a `NULL` argument does: under [`NullHandling::PropagateNulls`] the
+    /// accumulator is not shown the row, as Cypher's own aggregates ignore
+    /// `NULL`.
+    pub null_handling: NullHandling,
 }
 
 impl AggSignature {
-    /// Convenience constructor for partial-aggregation-capable signatures.
+    /// Convenience constructor for partial-aggregation-capable signatures
+    /// that skip rows with a `NULL` argument.
     #[must_use]
     pub fn new(
         args: Vec<ArgType>,
@@ -131,6 +138,7 @@ impl AggSignature {
             state_fields,
             volatility,
             supports_partial: true,
+            null_handling: NullHandling::PropagateNulls,
         }
     }
 }

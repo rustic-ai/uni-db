@@ -294,8 +294,7 @@ mod tests {
             reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: String::new(),
         }
     }

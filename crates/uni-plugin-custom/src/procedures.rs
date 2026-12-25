@@ -42,8 +42,7 @@ pub fn list_declared_signature() -> ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every declared plugin (apoc.custom analogue) with its kind, declarer, and active state.".to_owned(),
     }
 }
@@ -72,15 +71,10 @@ fn named_arg(name: &str, ty: DataType, doc: &str) -> NamedArgType {
     }
 }
 
-/// Variant of [`named_arg`] that records a default value for the
-/// arg.
+/// Variant of [`named_arg`] for an argument a call may leave out.
 ///
-/// Note: today's procedure dispatch in
-/// `crates/uni-query/src/query/df_graph/procedure_call.rs` does not
-/// auto-fill defaults from the signature; the declare* procedures
-/// instead read the default through [`extract_string_or`]. The
-/// `default` field stays informative for tooling and the eventual
-/// dispatch-side default expansion.
+/// The host passes the default then. The declare* procedures also read it
+/// through [`extract_string_or`], for a `NULL` argument.
 fn named_arg_default(name: &str, ty: DataType, doc: &str, default: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
@@ -113,8 +107,7 @@ fn write_signature(args: Vec<NamedArgType>, yield_col: &str, docs: &str) -> Proc
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Write,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -162,10 +155,19 @@ pub fn declare_procedure_signature() -> ProcedureSignature {
                  string column, `row_json`.",
             ),
             deps_arg(),
+            named_arg_default(
+                "arg_names_json",
+                DataType::Utf8,
+                "JSON array of argument names, in positional order; the body reads each as a \
+                 parameter.",
+                "[]",
+            ),
         ],
         "registered",
-        "Declare a new procedure. The body is a full Cypher query. The procedure takes no arguments, \
-         and yields each row of the body as JSON in one string column, `row_json`.",
+        "Declare a new procedure. The body is a full Cypher query that reads the arguments as \
+         parameters. The procedure yields each row of the body as JSON in one string column, \
+         `row_json`. A call with another number of arguments than `arg_names_json` names is \
+         refused.",
     )
 }
 
@@ -736,8 +738,9 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
 // write-enabled `ProcedureHost::execute_inner_query`)
 // -------------------------------------------------------------
 
+/// `$deps` is the position of the `deps_json` argument.
 macro_rules! declare_kind_procedure {
-    ($name:ident, $sig_fn:ident, $kind:literal, $field_count:literal) => {
+    ($name:ident, $sig_fn:ident, $kind:literal, $deps:literal) => {
         /// Record-and-persist implementation for a declare* kind.
         ///
         /// Stores the declaration through [`Persistence`]. The one
@@ -772,9 +775,8 @@ macro_rules! declare_kind_procedure {
                 // `arg1`/`arg2` placeholders.
                 let sig_args = $sig_fn().args;
                 let mut sig = serde_json::Map::new();
-                // `$field_count - 1` skips the trailing `deps_json`
-                // arg, which is parsed separately via `parse_deps`.
-                for i in 1..($field_count - 1) {
+                // `deps_json`, and what follows it, is parsed separately.
+                for i in 1..$deps {
                     let key = sig_args
                         .get(i)
                         .map(|a| a.name.to_string())
@@ -817,7 +819,11 @@ macro_rules! declare_kind_procedure {
                     let name = name.trim().to_owned();
                     sig.insert("mode".to_owned(), serde_json::Value::String(name));
                 }
-                let dependencies = parse_deps(args, $field_count - 1)?;
+                if $kind == "procedure" {
+                    let names = parse_arg_names(args, $deps + 1, &qname)?;
+                    sig.insert("arg_names".to_owned(), serde_json::json!(names));
+                }
+                let dependencies = parse_deps(args, $deps)?;
                 let declared_by = principal_id(&ctx);
                 // `body` mirrors the declared signature's `body`
                 // argument by NAME, not by a hardcoded position.
@@ -858,13 +864,13 @@ declare_kind_procedure!(
     DeclareProcedureProcedure,
     declare_procedure_signature,
     "procedure",
-    5
+    4
 );
 declare_kind_procedure!(
     DeclareTriggerProcedure,
     declare_trigger_signature,
     "trigger",
-    4
+    3
 );
 
 // -------------------------------------------------------------
@@ -889,10 +895,8 @@ fn columnar_utf8(cv: &ColumnarValue) -> Option<String> {
 }
 
 /// Like [`extract_string`] but returns `default` when the argument
-/// is missing, null, or not a Utf8 string. Used for trailing
-/// optional args (`deps_json`, defaulted-on-declare* signatures)
-/// since the current procedure dispatch path does not auto-fill
-/// defaults from the [`ProcedureSignature`].
+/// is missing, null, or not a Utf8 string. Used for the trailing
+/// optional args (`deps_json`, the defaults of `declareAggregate`).
 fn extract_string_or(args: &[ColumnarValue], i: usize, default: &str) -> String {
     args.get(i)
         .and_then(columnar_utf8)
@@ -909,6 +913,32 @@ fn parse_deps(args: &[ColumnarValue], i: usize) -> Result<Vec<String>, FnError> 
             format!("declare: deps_json parse: {e}"),
         )
     })
+}
+
+/// The argument names in the JSON array at position `i`, none when it is
+/// left out.
+///
+/// # Errors
+///
+/// For text that is no array of strings, and for a name given twice: the body
+/// could read one of the two arguments only.
+fn parse_arg_names(args: &[ColumnarValue], i: usize, qname: &str) -> Result<Vec<String>, FnError> {
+    let refuse = |what: String| {
+        FnError::new(
+            FnError::CODE_TYPE_COERCION,
+            format!("declareProcedure `{qname}`: arg_names_json {what}"),
+        )
+    };
+    let names: Vec<String> = serde_json::from_str(&extract_string_or(args, i, "[]"))
+        .map_err(|e| refuse(format!("parse: {e}")))?;
+    let repeated = names
+        .iter()
+        .enumerate()
+        .find(|(at, name)| names[..*at].contains(name));
+    if let Some((_, name)) = repeated {
+        return Err(refuse(format!("names `{name}` twice")));
+    }
+    Ok(names)
 }
 
 fn extract_string(args: &[ColumnarValue], i: usize, name: &str) -> Result<String, FnError> {

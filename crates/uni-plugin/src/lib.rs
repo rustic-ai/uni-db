@@ -58,6 +58,7 @@
 pub mod adapter_common;
 pub mod adapters;
 pub mod allow;
+pub mod call;
 pub mod capability;
 pub mod circuit_breaker;
 pub mod convert;

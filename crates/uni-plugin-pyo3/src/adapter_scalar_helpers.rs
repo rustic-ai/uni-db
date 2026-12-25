@@ -32,15 +32,21 @@ pub fn type_name_to_datatype(name: &str) -> Option<DataType> {
     }
 }
 
-/// Map a determinism spelling (`pure` / `session` / other) to the
-/// DataFusion [`Volatility`] used for the registered function.
-#[must_use]
-pub fn determinism_to_volatility(determinism: &str) -> Volatility {
-    match determinism.trim().to_ascii_lowercase().as_str() {
-        "pure" => Volatility::Immutable,
-        "session" | "session-scoped" | "sessionscoped" => Volatility::Stable,
-        _ => Volatility::Volatile,
-    }
+/// Map a determinism declaration to a DataFusion volatility.
+///
+/// # Errors
+///
+/// Returns an [`FnError`] for a name that is none of
+/// [`volatility_from_determinism`](uni_plugin::adapter_common::volatility_from_determinism)'s.
+pub fn determinism_to_volatility(determinism: &str) -> Result<Volatility, FnError> {
+    uni_plugin::adapter_common::volatility_from_determinism(determinism).ok_or_else(|| {
+        FnError::new(
+            0x80,
+            format!(
+                "unknown determinism `{determinism}`; expected pure, session or nondeterministic"
+            ),
+        )
+    })
 }
 
 /// Read scalar at `row` from `arr` and produce a `Bound<PyAny>`.

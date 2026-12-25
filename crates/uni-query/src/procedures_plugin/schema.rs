@@ -146,8 +146,7 @@ fn schema_labels_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Everything,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every label with property / node / index counts.".to_owned(),
     })
 }
@@ -222,8 +221,7 @@ fn schema_edge_types_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every edge type with source / target labels and property count.".to_owned(),
     })
 }
@@ -285,8 +283,7 @@ fn schema_indexes_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every index (Vector / FullText / Scalar / JsonFullText / Inverted).".to_owned(),
     })
 }
@@ -357,8 +354,7 @@ fn schema_constraints_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every constraint (Unique / Exists / Check) per label or edge type.".to_owned(),
     })
 }
@@ -451,8 +447,7 @@ fn schema_label_info_signature() -> &'static ProcedureSignature {
         reads: uni_plugin::traits::procedure::GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Per-property metadata (type, nullable, indexed, unique) for a given label."
             .to_owned(),
     })

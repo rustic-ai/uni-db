@@ -125,6 +125,7 @@ impl DeclaredAggregateFn {
             state_fields: Vec::new(),
             volatility: Volatility::Volatile,
             supports_partial: false,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         }
     }
 

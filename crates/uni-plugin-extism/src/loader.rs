@@ -569,10 +569,15 @@ impl ExtismLoader {
                     args,
                     yields,
                     mode,
+                    null_handling,
                 } => {
                     let parsed_qname = parse_entry_qname(&qname)?;
-                    let sig =
-                        crate::wire_translate::wire_proc_sig_to_internal(&args, &yields, &mode)?;
+                    let sig = crate::wire_translate::wire_proc_sig_to_internal(
+                        &args,
+                        &yields,
+                        &mode,
+                        &null_handling,
+                    )?;
                     let adapter =
                         std::sync::Arc::new(crate::adapter_procedure::ExtismProcedure::new(
                             std::sync::Arc::clone(&pool),

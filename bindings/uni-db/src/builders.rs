@@ -1216,13 +1216,14 @@ impl Session {
     // commits the accumulated entries into the session's local
     // plugin registry (proposal §5.4.2 default scope).
 
-    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure")`
+    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure", null_handling="propagate")`
     ///
     /// Returns a Python decorator that, when applied to a function,
     /// captures it as a session-scoped scalar UDF. Call
     /// `session.finalize_plugin("plugin.id")` to commit accumulated
     /// decorations.
-    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure"))]
+    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure", null_handling="propagate"))]
+    #[allow(clippy::too_many_arguments)]
     fn scalar_fn(
         &self,
         py: Python<'_>,
@@ -1231,6 +1232,7 @@ impl Session {
         returns: String,
         vectorized: bool,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_scalar_trampoline(
             py,
@@ -1240,15 +1242,16 @@ impl Session {
             returns,
             vectorized,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure")`
+    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure", null_handling="propagate")`
     ///
     /// The wrapped target must be a dict with `init` / `accumulate` /
     /// `merge` / `finalize` callables (or a class exposing those as
     /// methods).
-    #[pyo3(signature = (name, args, returns, determinism="pure"))]
+    #[pyo3(signature = (name, args, returns, determinism="pure", null_handling="propagate"))]
     fn aggregate_fn(
         &self,
         py: Python<'_>,
@@ -1256,6 +1259,7 @@ impl Session {
         args: Bound<'_, PyAny>,
         returns: String,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_aggregate_trampoline(
             py,
@@ -1264,15 +1268,16 @@ impl Session {
             args,
             returns,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.procedure(name, args=[...], yields=[...], mode="read")`
+    /// `@session.procedure(name, args=[...], yields=[...], mode="read", null_handling="user_handled")`
     ///
     /// The wrapped callable receives the procedure args and must
     /// return an iterable of dicts mapping the yield column names to
     /// values. (M8.7 contract.)
-    #[pyo3(signature = (name, args, yields, mode="read"))]
+    #[pyo3(signature = (name, args, yields, mode="read", null_handling="user_handled"))]
     fn procedure(
         &self,
         py: Python<'_>,
@@ -1280,6 +1285,7 @@ impl Session {
         args: Bound<'_, PyAny>,
         yields: Bound<'_, PyAny>,
         mode: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_procedure_trampoline(
             py,
@@ -1288,6 +1294,7 @@ impl Session {
             args,
             yields,
             mode,
+            null_handling,
         )
     }
 
