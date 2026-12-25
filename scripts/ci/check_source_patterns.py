@@ -75,6 +75,15 @@ allowlist entry carrying its reason. The rules:
                       few means the line is out of date. About thirty copies
                       gave different answers for 1 and 1.0, for one instant in
                       two zones, and for lists that hold null.
+  expression-text     `Expr::to_string_repr` is text for people: `(a + b) * c`
+                      and `a + b * c` have one, as do 1 and 1.0. In non-test
+                      code each use needs a line in
+                      scripts/ci/expression_text_sites.txt with its exact
+                      count and where the text is shown. An expression is told
+                      apart by `Expr::is_same` or `Expr::identity`, and its
+                      column named by `Expr::column_name`: two aggregates of
+                      one text were one column, and a sum was returned for
+                      another.
   value-decode        a value is turned into an Arrow cell and back only in
                       crates/uni-common/src/arrow_value.rs. In other non-test
                       code, a `Value` made of an array's `.value(..)`, a
@@ -994,6 +1003,25 @@ def check_value_keys(root: Path, listing: Path) -> list[str]:
         VALUE_KEY_FILE,
         VALUE_KEY_ROOTS,
         "compares or keys values",
+    )
+
+
+EXPRESSION_TEXT = re.compile(r"\b(to_string_repr)\b")
+EXPRESSION_TEXT_FILE = "crates/uni-cypher/src/ast.rs"
+EXPRESSION_TEXT_ROOTS = ("crates/", "bindings/")
+EXPRESSION_TEXT_SITES = Path("scripts/ci/expression_text_sites.txt")
+EXPRESSION_TEXT_OWNERS = {"shown"}
+
+
+def check_expression_text(root: Path, listing: Path) -> list[str]:
+    return check_value_sites(
+        root,
+        read_value_sites(listing, "expression-text", EXPRESSION_TEXT_OWNERS),
+        "expression-text",
+        EXPRESSION_TEXT,
+        EXPRESSION_TEXT_FILE,
+        EXPRESSION_TEXT_ROOTS,
+        "uses the text an expression is shown as",
     )
 
 
@@ -2367,6 +2395,7 @@ def main() -> int:
     parser.add_argument("--consumed", type=Path, default=None)
     parser.add_argument("--value-keys", type=Path, default=None)
     parser.add_argument("--value-decode", type=Path, default=None)
+    parser.add_argument("--expression-text", type=Path, default=None)
     args = parser.parse_args()
     root = args.root.resolve()
     registry = args.registry or (root / REGISTRY)
@@ -2374,6 +2403,7 @@ def main() -> int:
     consumed = args.consumed or (ROOT / CONSUMED)
     value_keys = args.value_keys or (ROOT / VALUE_KEY_SITES)
     value_decode = args.value_decode or (ROOT / VALUE_DECODE_SITES)
+    expression_text = args.expression_text or (ROOT / EXPRESSION_TEXT_SITES)
     failpoint_problems = check_failpoint_registry(root, registry)
     construction_problems = check_fresh_construction(root)
     exhaustive_problems = check_exhaustive_match(root, exhaustive)
@@ -2391,6 +2421,7 @@ def main() -> int:
     truth_problems = check_silent_truth(root)
     value_key_problems = check_value_keys(root, value_keys)
     value_decode_problems = check_value_decode(root, value_decode)
+    expression_text_problems = check_expression_text(root, expression_text)
     binding_lock_problems = check_binding_locks(root)
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
@@ -2419,6 +2450,7 @@ def main() -> int:
         + truth_problems
         + value_key_problems
         + value_decode_problems
+        + expression_text_problems
         + binding_lock_problems
         + cancel_lock_problems
         + notify_problems
@@ -2522,6 +2554,12 @@ def main() -> int:
                 "that must build a value itself goes in scripts/ci/value_decode_sites.txt with "
                 "its reason, and a removed copy leaves the list"
             )
+        if expression_text_problems:
+            print(
+                "\nfix: compare expressions with `Expr::is_same`, key them by `Expr::identity` "
+                "and name their columns with `Expr::column_name`; text that is only shown goes in "
+                "scripts/ci/expression_text_sites.txt with where it is shown"
+            )
         if temporal_problems:
             print(
                 "\nfix: read text with `uni_common::datetime` (`TemporalParts::parse`, "
@@ -2594,6 +2632,9 @@ def main() -> int:
         f"({len(read_value_sites(value_keys)[0])} listed sites); "
         f"values and Arrow cells converted only in {VALUE_DECODE_FILE} "
         f"({len(read_value_sites(value_decode, 'value-decode', VALUE_DECODE_OWNERS)[0])} listed); "
+        f"expressions compared by their shown text nowhere "
+        f"({len(read_value_sites(expression_text, 'expression-text', EXPRESSION_TEXT_OWNERS)[0])} "
+        f"files listed that show it); "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"statement threads only through StatementScope ({len(THREAD_ALLOWLIST)} allowlisted); "

@@ -76,6 +76,10 @@ MUST_REPORT = [
     "value-decode: `append_value` at crates/demo/src/cells.rs:11",
     "value-decode: `Value::Float` appears 1 times in crates/demo/src/cells.rs, and 2 are listed",
     "value-decode: `fn gone_to_value` is no longer in crates/demo/src/cells.rs",
+    # expression-text: a use beyond the listed one (not the prose or the test).
+    "expression-text: `to_string_repr` at crates/demo/src/expressions.rs:3, "
+    "crates/demo/src/expressions.rs:6 uses the text",
+    "expression-text: `to_string_repr` is no longer in crates/demo/src/expressions_gone.rs",
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
@@ -276,7 +280,8 @@ def main() -> int:
          "--exhaustive", str(FIXTURE / "exhaustive_fns.txt"),
          "--consumed", str(FIXTURE / "consumed_inputs.txt"),
          "--value-keys", str(FIXTURE / "value_key_sites.txt"),
-         "--value-decode", str(FIXTURE / "value_decode_sites.txt")],
+         "--value-decode", str(FIXTURE / "value_decode_sites.txt"),
+         "--expression-text", str(FIXTURE / "expression_text_sites.txt")],
         capture_output=True,
         text=True,
     )
