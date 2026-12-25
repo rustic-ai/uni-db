@@ -72,6 +72,15 @@ allowlist entry carrying its reason. The rules:
                       About twenty copies read a date as a map, a number they
                       did not know as null and a list of small integers as
                       bytes.
+  temporal-arith      text becomes a date, a time or a datetime, and one moves
+                      by a duration, only in uni_common::datetime. In other
+                      non-test code: no `parse_from_rfc3339(` or
+                      `parse_from_str(`; no `timestamp_nanos_opt()` or
+                      `num_nanoseconds()` that ends in a default; and no
+                      chrono duration made of anything but a literal, which
+                      panics past its range. uni-btic reads interval literals
+                      of its own. Five parsers took different forms, and an
+                      epoch past the year 2262 became 1970 or a wrapped date.
   metered-operator    every `impl ExecutionPlan for T` in non-test code has a
                       `fn metrics(` inside its impl block, and its file
                       builds an `OperatorMeter::new(` (the shared
@@ -497,6 +506,20 @@ CANCEL_CALL = re.compile(r"\.cancel\(\)")
 
 NOTIFIED = re.compile(r"(\.notified\(\))")
 NOTIFY_ENABLE_LINES = 6
+
+TEMPORAL_ARITH = re.compile(
+    r"\b(parse_from_(?:rfc3339|str)(?=\s*\()"
+    r"|(?:timestamp_nanos_opt|num_nanoseconds)\(\)\s*\.unwrap_or(?:_default|_else)?(?=\s*\()"
+    r"|(?:Duration|TimeDelta)::(?:weeks|days|hours|minutes|seconds)(?=\s*\(\s*[^\s\d]))"
+)
+TEMPORAL_HOME = ("crates/uni-common/src/datetime.rs", "crates/uni-common/src/datetime/", "crates/uni-btic/")
+# (path, spelling) -> (count, reason).
+TEMPORAL_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni-common/src/value.rs", "TimeDelta::seconds"): (
+        1,
+        "an `i32` offset added to an instant of 64-bit nanoseconds, far inside chrono's range",
+    ),
+}
 
 RAW_SECONDS = re.compile(r"\b((?:try_)?from_secs_f(?:32|64))\s*\(")
 RAW_SECONDS_FILE = f"{BINDING_SRC}/convert.rs"
@@ -981,6 +1004,27 @@ def check_notify_order(root: Path) -> list[str]:
                 problems.append(
                     f"notify-order: `.notified()` at {rel}:{line} is not enabled before the "
                     "condition is checked"
+                )
+    return problems
+
+
+def check_temporal_arith(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(TEMPORAL_HOME):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        found: dict[str, list[int]] = {}
+        for spelling, line in production_matches(text, TEMPORAL_ARITH):
+            found.setdefault(re.sub(r"\s+", "", spelling), []).append(line)
+        for spelling, lines in found.items():
+            allowed = TEMPORAL_ALLOWLIST.get((rel, spelling), (0, ""))[0]
+            if len(lines) > allowed:
+                where = ", ".join(f"{rel}:{line}" for line in lines)
+                problems.append(
+                    f"temporal-arith: `{spelling}(` at {where} reads or moves a date or time "
+                    "outside uni_common::datetime"
                 )
     return problems
 
@@ -2010,6 +2054,7 @@ def main() -> int:
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
     raw_seconds_problems = check_raw_seconds(root)
+    temporal_problems = check_temporal_arith(root)
     swallow_problems = check_swallowed_lookups(root)
     default_problems = check_silent_defaults(root)
     query_text_problems = check_query_text(root)
@@ -2033,6 +2078,7 @@ def main() -> int:
         + cancel_lock_problems
         + notify_problems
         + raw_seconds_problems
+        + temporal_problems
         + swallow_problems
         + default_problems
     )
@@ -2113,6 +2159,12 @@ def main() -> int:
                 "column with `encode_column` (a plugin's through `uni_plugin::convert`); a site "
                 "that must build a value itself goes in scripts/ci/value_decode_sites.txt with "
                 "its reason, and a removed copy leaves the list"
+            )
+        if temporal_problems:
+            print(
+                "\nfix: read text with `uni_common::datetime` (`TemporalParts::parse`, "
+                "`parse_datetime_utc`, `parse_duration`) and move a value with `plus_duration`, "
+                "`add_days`, `add_months` or `add_seconds`, which refuse what is out of range"
             )
         if consumed_problems:
             print(

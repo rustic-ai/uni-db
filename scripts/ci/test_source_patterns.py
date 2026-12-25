@@ -120,6 +120,11 @@ MUST_REPORT = [
     "cancel-lock: `AsyncTransaction::cancellation_token` is no longer defined",
     # notify-order.
     "notify-order: `.notified()` at crates/demo/src/notify.rs:8",
+    # temporal-arith.
+    "temporal-arith: `parse_from_rfc3339(` at crates/demo/src/temporal.rs:5",
+    "temporal-arith: `timestamp_nanos_opt().unwrap_or(` at crates/demo/src/temporal.rs:7",
+    "temporal-arith: `parse_from_str(` at crates/demo/src/temporal.rs:11 ",
+    "temporal-arith: `Duration::hours(` at crates/demo/src/temporal.rs:15",
     # raw-seconds.
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/builders.rs:15",
     "raw-seconds: `try_from_secs_f64(` at bindings/uni-db/src/builders.rs:19",
@@ -230,6 +235,10 @@ MUST_NOT_REPORT = [
     "crates/demo/src/notify.rs:26",
     "crates/demo/src/notify.rs:31",
     "crates/demo/src/notify_one.rs",
+    # temporal-arith: a literal, prose and a unit test pass.
+    "crates/demo/src/temporal.rs:20",
+    "crates/demo/src/temporal.rs:23",
+    "crates/demo/src/temporal.rs:28",
     # raw-seconds: the validated conversion, prose and a unit test pass.
     "bindings/uni-db/src/convert.rs:4",
     "bindings/uni-db/src/builders.rs:12",
