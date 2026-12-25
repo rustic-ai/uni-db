@@ -2558,7 +2558,9 @@ impl<'a> LocyPlanBuilder<'a> {
             .unwrap_or_default();
         let graph_schema = self.planner.schema();
         let along_types = along_column_types(&rule.clauses, graph_schema);
-        let var_labels = first_clause.map(clause_var_labels).unwrap_or_default();
+        let var_labels = first_clause
+            .map(|c| clause_var_labels(c, graph_schema))
+            .unwrap_or_default();
 
         let yield_schema: Vec<LocyYieldColumn> = rule
             .yield_schema
@@ -4739,7 +4741,9 @@ fn yield_schema_to_arrow_from_rule(
         .map(|c| c.fold.iter().map(|fb| fb.name.as_str()).collect())
         .unwrap_or_default();
     let along_types = along_column_types(&target_rule.clauses, schema);
-    let var_labels = first_clause.map(clause_var_labels).unwrap_or_default();
+    let var_labels = first_clause
+        .map(|c| clause_var_labels(c, schema))
+        .unwrap_or_default();
     // A column some clause folds into is typed by that fold, even when the
     // first clause only seeds it; see `fold_input_column_types`.
     let fold_types = fold_input_column_types(target_rule, rule_catalog, schema);
