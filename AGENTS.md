@@ -620,7 +620,9 @@ from each phase for deeper context.
   Its tables change before the catalog names them, so an intent
   (`catalog/property_change_intent.json`) lets the next open finish or undo it
   (`recover_interrupted_change`). A new place that stores properties by name
-  must be added to `property_change::change_tables`. It is refused while any
+  must be added to `property_change::change_tables`. A label and an edge type
+  of one name share their properties: handle both, never pick one kind by name
+  (`StorageManager::property_tables_for`). It is refused while any
   fork exists: a branch keeps the columns it was created with.
   A fork's merged view (`with_overlay`) refuses both `transact` and
   `save`: it shares primary's catalog path, and saving it wrote the

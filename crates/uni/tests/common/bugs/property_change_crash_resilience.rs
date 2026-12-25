@@ -32,19 +32,28 @@ const SEAMS: [(&str, bool); 3] = [
     ("schema::save::before-put", true),
 ];
 
-const CHANGES: [&str; 4] = [
+/// `Same` is a label and a relationship type, which share their properties.
+const CHANGES: [&str; 6] = [
     "ALTER LABEL Doc RENAME PROPERTY a TO c",
     "ALTER LABEL Doc DROP PROPERTY a",
     "ALTER EDGE TYPE REL RENAME PROPERTY a TO c",
     "ALTER EDGE TYPE REL DROP PROPERTY a",
+    "ALTER LABEL Same RENAME PROPERTY a TO c",
+    "ALTER EDGE TYPE Same DROP PROPERTY a",
 ];
 
 type Props = HashMap<String, Value>;
 
-/// The properties of the node and of the relationship, without the nulls.
-async fn both(session: &Session) -> Result<[Props; 2]> {
-    let statement = "MATCH (d:Doc)-[r:REL]->() RETURN properties(d) AS d, properties(r) AS r";
-    let result = session.query(statement).await?;
+/// The properties of the node and of the relationship that `change` is about,
+/// or is beside, without the nulls.
+async fn both(session: &Session, change: &str) -> Result<[Props; 2]> {
+    let pattern = if change.contains(" Same ") {
+        "(d:Same)-[r:Same]->()"
+    } else {
+        "(d:Doc)-[r:REL]->()"
+    };
+    let statement = format!("MATCH {pattern} RETURN properties(d) AS d, properties(r) AS r");
+    let result = session.query(&statement).await?;
     assert_eq!(result.rows().len(), 1);
     let of = |name: &str| match result.rows()[0].value(name) {
         Some(Value::Map(props)) => props
@@ -69,6 +78,7 @@ fn row(name: Option<&str>) -> Props {
 fn expected(change: &str, happened: bool) -> [Props; 2] {
     let changed = row(change.contains("RENAME").then_some("c"));
     match (happened, change.contains("LABEL")) {
+        (true, _) if change.contains(" Same ") => [changed.clone(), changed],
         (false, _) => [row(Some("a")), row(Some("a"))],
         (true, true) => [changed, row(Some("a"))],
         (true, false) => [row(Some("a")), changed],
@@ -82,6 +92,13 @@ async fn create(session: &Session) -> Result<()> {
         .await?;
     session
         .run("CREATE (d:Doc {k: 1, a: 'x'})-[:REL {k: 1, a: 'x'}]->(d)")
+        .await?;
+    session.run("CREATE LABEL Same (k INT, a STRING)").await?;
+    session
+        .run("CREATE EDGE TYPE Same FROM Same TO Same")
+        .await?;
+    session
+        .run("CREATE (d:Same {k: 1, a: 'x'})-[:Same {k: 1, a: 'x'}]->(d)")
         .await?;
     Ok(())
 }
@@ -117,12 +134,16 @@ async fn a_crash_while_a_property_changes_leaves_a_readable_store() -> Result<()
             let rows = expected(change, happened);
             // Reads what the crash left and settles nothing.
             let reader = open_reader(path).await?;
-            assert_eq!(both(&reader.session()).await?, rows, "{at}: reader");
+            assert_eq!(both(&reader.session(), change).await?, rows, "{at}: reader");
             reader.shutdown().await?;
             for open_again in ["first", "second"] {
                 let db = open(path).await?;
                 let session = db.session();
-                assert_eq!(both(&session).await?, rows, "{at}: {open_again} open");
+                assert_eq!(
+                    both(&session, change).await?,
+                    rows,
+                    "{at}: {open_again} open"
+                );
                 db.shutdown().await?;
             }
 
@@ -130,17 +151,20 @@ async fn a_crash_while_a_property_changes_leaves_a_readable_store() -> Result<()
             let db = open(path).await?;
             let session = db.session();
             if happened {
-                let entity = if change.contains("LABEL") {
-                    "LABEL Doc"
-                } else {
-                    "EDGE TYPE REL"
-                };
-                let add = format!("ALTER {entity} ADD PROPERTY a STRING");
+                let (alter, _) = change
+                    .split_once(" RENAME")
+                    .or_else(|| change.split_once(" DROP"))
+                    .expect("a rename or a drop");
+                let add = format!("{alter} ADD PROPERTY a STRING");
                 session.run(&add).await?;
-                assert_eq!(both(&session).await?, rows, "{at}: declared again");
+                assert_eq!(both(&session, change).await?, rows, "{at}: declared again");
             } else {
                 session.run(change).await?;
-                assert_eq!(both(&session).await?, expected(change, true), "{at}");
+                assert_eq!(
+                    both(&session, change).await?,
+                    expected(change, true),
+                    "{at}"
+                );
             }
             db.shutdown().await?;
         }
@@ -174,7 +198,7 @@ async fn a_change_is_one_step_for_what_runs_beside_it() -> Result<()> {
         reached(seen).await?;
 
         let session = db.session();
-        let query = tokio::spawn(async move { both(&session).await });
+        let query = tokio::spawn(async move { both(&session, change).await });
         let session = db.session();
         let write = tokio::spawn(async move { session.run("MATCH (d:Doc) SET d.c = 'x'").await });
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -182,7 +206,11 @@ async fn a_change_is_one_step_for_what_runs_beside_it() -> Result<()> {
         assert!(!write.is_finished(), "{seam}: a write waits");
         // The catalog is not saved yet, so another handle stays where it was.
         let before = expected(change, false);
-        assert_eq!(both(&reader.session()).await?, before, "{seam}: reader");
+        assert_eq!(
+            both(&reader.session(), change).await?,
+            before,
+            "{seam}: reader"
+        );
 
         drop(go);
         changing.await??;
@@ -195,7 +223,11 @@ async fn a_change_is_one_step_for_what_runs_beside_it() -> Result<()> {
             matches!(ended, Err(UniError::StoreRestored)),
             "{seam}: {ended:?}"
         );
-        assert_eq!(both(&reader.session()).await?, after, "{seam}: reader");
+        assert_eq!(
+            both(&reader.session(), change).await?,
+            after,
+            "{seam}: reader"
+        );
         reader.shutdown().await?;
         db.shutdown_in_place().await?;
     }
@@ -231,7 +263,7 @@ async fn a_change_that_is_dropped_part_way_is_settled_at_the_next_open() -> Resu
     let _ = db.shutdown_in_place().await;
     drop(db);
     let db = open(dir.path()).await?;
-    assert_eq!(both(&db.session()).await?, expected(change, true));
+    assert_eq!(both(&db.session(), change).await?, expected(change, true));
     db.shutdown().await?;
     Ok(())
 }

@@ -1581,7 +1581,6 @@ impl Writer {
             return Ok(violations);
         }
         let backend = self.storage.head_backend();
-        let schema = self.schema_manager.schema();
         for (entity, property) in &violations {
             tracing::warn!(
                 entity = %entity,
@@ -1589,15 +1588,7 @@ impl Writer {
                 "WAL replay: committed rows lack this NOT NULL property; storing it \
                  nullable so they can be flushed; new writes are still held to it"
             );
-            let tables: Vec<String> = if schema.resolve_label(entity).is_some() {
-                vec![crate::backend::table_names::vertex_table_name(entity)]
-            } else {
-                vec![
-                    crate::backend::table_names::delta_table_name(entity, "fwd"),
-                    crate::backend::table_names::delta_table_name(entity, "bwd"),
-                ]
-            };
-            for table in tables {
+            for table in self.storage.property_tables_for(entity) {
                 let stored_strict = backend
                     .get_table_schema(&table)
                     .await?
@@ -1610,7 +1601,6 @@ impl Writer {
                 }
             }
         }
-        drop(schema);
         self.storage.publish_cut().await?;
         let relax = violations.clone();
         self.schema_manager
@@ -6615,6 +6605,9 @@ impl Writer {
 
     /// Renames or drops a declared property in every row and in the catalog.
     ///
+    /// A label and an edge type of one name share their properties, so the
+    /// change reaches nodes and relationships of that name.
+    ///
     /// `running` is the statement that asks for it. A transaction goes on with
     /// its own writes changed the same way; every other statement, transaction
     /// and bulk load that began before ends with `UniError::StoreRestored`, as
@@ -6725,10 +6718,9 @@ impl Writer {
         manifest.parent_snapshot = Some(current.snapshot_id);
         manifest.restores += 1;
         // The version the catalog has once it holds the change.
-        manifest.schema_version =
-            property_change::changed(&self.storage.schema_manager().schema(), change)?
-                .schema_version;
-        if change.kind == crate::storage::declared_values::DeclaredEntity::Label {
+        let catalog = self.storage.schema_manager().schema();
+        manifest.schema_version = property_change::changed(&catalog, change)?.schema_version;
+        if change.covers_nodes(&catalog) {
             // The rows keep the UIDs of the content they had.
             manifest.writer_features.retain(|f| {
                 f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS

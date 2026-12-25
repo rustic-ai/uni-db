@@ -28,8 +28,12 @@ use uni_common::core::schema::DataType;
 /// What kind of entity a declaration gives properties to. Decides where its
 /// existing values live before the declaration: a label's in the main vertex
 /// table, an edge type's in its delta tables and the main edge table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// A label and an edge type of one name share their properties, so a
+/// declaration reaches the relationships of the name in either case, and its
+/// nodes if the label is declared or is being declared (`Label`, also when
+/// both are).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclaredEntity {
     /// A vertex label.
     Label,

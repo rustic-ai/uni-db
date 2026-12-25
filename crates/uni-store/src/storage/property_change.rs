@@ -7,7 +7,7 @@
 //! must agree with the catalog, or a reader finds the wrong value, an old one,
 //! or no column at all:
 //!
-//! - the typed column of the label's table, or of both delta tables of the
+//! - the typed column of the label's table and of both delta tables of the
 //!   edge type: renamed or dropped without rewriting a row
 //!   ([`StorageBackend::change_column`]);
 //! - `props_json` in the main vertex or edge table, which holds every property
@@ -16,6 +16,13 @@
 //!   a property only one of them declares is overflow in the others' tables;
 //! - buffers in memory, of which only the running transaction's is left once
 //!   everything committed is flushed ([`crate::Writer::change_property`]).
+//!
+//! A label and an edge type of one name share one set of declared properties
+//! (`Schema::properties` is keyed by the name), so a change covers the rows of
+//! both, whichever the statement names. Relationships are covered even when
+//! only the label is declared, for their tables have the columns of that set.
+//! Nodes are not when only the edge type is: they have no table, and their
+//! properties are undeclared.
 //!
 //! Every stored version of a row is rewritten, not only the newest, since a
 //! transaction that began before the change, and a time-travel read, look at
@@ -45,7 +52,6 @@ use uni_common::{Properties, UniError, Value, cypher_value_codec};
 use crate::backend::StorageBackend;
 use crate::backend::table_names;
 use crate::backend::types::{FilterExpr, Scalar, ScanRequest};
-use crate::storage::declared_values::DeclaredEntity;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::manager::{StorageManager, merge_insert_batch_with_lance_conflict_retry};
 
@@ -55,10 +61,9 @@ const REWRITE_BYTES: usize = 32 << 20;
 /// The rename or drop of one declared property.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropertyChange {
-    /// The label or edge type that declares the property.
+    /// The name of the label, the edge type, or both, that declare the
+    /// property.
     pub entity: String,
-    /// Which of the two `entity` is.
-    pub kind: DeclaredEntity,
     /// The property's name before the change.
     pub property: String,
     /// Its name afterwards; `None` when it is dropped.
@@ -118,6 +123,12 @@ impl PropertyChange {
         !holds(&self.property) && self.renamed_to.as_deref().is_none_or(holds)
     }
 
+    /// Whether a row with `props` has a value under the new name already.
+    fn finds_new_name(&self, props: &Properties) -> bool {
+        let new = self.renamed_to.as_ref().and_then(|new| props.get(new));
+        new.is_some_and(|value| !value.is_null())
+    }
+
     /// Makes the change in the properties of one row; tells whether it had
     /// anything to change.
     ///
@@ -138,24 +149,28 @@ impl PropertyChange {
         }
     }
 
-    /// The tables with a typed column for the property.
-    fn own_tables(&self) -> Vec<String> {
-        match self.kind {
-            DeclaredEntity::Label => vec![table_names::vertex_table_name(&self.entity)],
-            DeclaredEntity::EdgeType => ["fwd", "bwd"]
-                .map(|direction| table_names::delta_table_name(&self.entity, direction))
-                .to_vec(),
-        }
+    /// Whether the change covers nodes: whether `schema` declares a label of
+    /// this name. Relationships are always covered.
+    #[must_use]
+    pub fn covers_nodes(&self, schema: &Schema) -> bool {
+        schema.resolve_label(&self.entity).is_some()
     }
 
-    /// How a message counts rows of the entity.
-    fn rows(&self, n: usize) -> String {
-        let noun = match self.kind {
-            DeclaredEntity::Label => "node",
-            DeclaredEntity::EdgeType => "relationship",
-        };
-        format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+    /// The stored tables with a typed column for the property.
+    async fn own_tables(&self, storage: &StorageManager) -> Result<Vec<String>> {
+        let mut stored = Vec::new();
+        for table in storage.property_tables_for(&self.entity) {
+            if storage.head_backend().table_exists(&table).await? {
+                stored.push(table);
+            }
+        }
+        Ok(stored)
     }
+}
+
+/// `n` rows, called `noun` one by one.
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// `schema` once it holds `change`.
@@ -182,25 +197,30 @@ pub fn blockers_in_catalog(schema: &Schema, change: &PropertyChange) -> Result<V
 /// Fed with the live rows of the entity, wherever they are.
 #[derive(Debug, Default)]
 pub struct RowsInTheWay {
-    /// Rows that have a value under the new name already.
-    named: usize,
-    /// Rows by a second label of theirs that declares the property, too.
+    /// Nodes that have a value under the new name already.
+    nodes: usize,
+    /// Relationships that do.
+    relationships: usize,
+    /// Nodes by a second label of theirs that declares the property, too.
     shared: BTreeMap<String, usize>,
 }
 
 impl RowsInTheWay {
-    /// Looks at one live row, with the `labels` of a node.
-    pub fn look_at(
+    /// Looks at one live relationship.
+    pub fn look_at_relationship(&mut self, change: &PropertyChange, props: &Properties) {
+        self.relationships += usize::from(change.finds_new_name(props));
+    }
+
+    /// Looks at one live node.
+    pub fn look_at_node(
         &mut self,
         schema: &Schema,
         change: &PropertyChange,
         labels: &[String],
         props: &Properties,
     ) {
+        self.nodes += usize::from(change.finds_new_name(props));
         let new = change.renamed_to.as_ref();
-        if new.is_some_and(|new| props.get(new).is_some_and(|v| !v.is_null())) {
-            self.named += 1;
-        }
         for label in labels.iter().filter(|label| **label != change.entity) {
             let declared = schema.properties.get(label);
             let declares = |name: &String| declared.is_some_and(|props| props.contains_key(name));
@@ -214,21 +234,24 @@ impl RowsInTheWay {
     #[must_use]
     pub fn into_blockers(self, change: &PropertyChange) -> Vec<String> {
         let mut blockers = Vec::new();
-        if let (Some(new), 1..) = (&change.renamed_to, self.named) {
-            let rows = change.rows(self.named);
-            blockers.push(format!(
-                "{rows} with a value for '{new}' already; remove it there first"
-            ));
+        let named = [(self.nodes, "node"), (self.relationships, "relationship")];
+        for (n, noun) in named {
+            if let (Some(new), 1..) = (&change.renamed_to, n) {
+                blockers.push(format!(
+                    "{} with a value for '{new}' already; remove it there first",
+                    counted(n, noun)
+                ));
+            }
         }
         for (label, n) in self.shared {
-            let rows = change.rows(n);
+            let nodes = counted(n, "node");
             let which = if may_show(NameKind::Label, &label) {
                 format!("label '{label}'")
             } else {
                 "another label".to_string()
             };
             blockers.push(format!(
-                "{which}, which declares a property of that name too, on {rows}"
+                "{which}, which declares a property of that name too, on {nodes}"
             ));
         }
         blockers
@@ -251,9 +274,11 @@ pub async fn blockers_in_storage(
     let mut blockers = Vec::new();
     // A rename by a 6.x release changed the catalog only. The property's
     // column still has its first name, and renaming the property back to that
-    // name is what repairs the store: the rows have it there already.
-    let mut repairs = false;
-    for table in change.own_tables() {
+    // name is what repairs the store: the rows have it there already. That is
+    // so for the nodes, the relationships or both.
+    let of_nodes = table_names::vertex_table_name(&change.entity);
+    let (mut nodes_repaired, mut relationships_repaired) = (false, false);
+    for table in change.own_tables(storage).await? {
         let Some(stored) = backend.get_table_schema(&table).await? else {
             continue;
         };
@@ -261,7 +286,11 @@ pub async fn blockers_in_storage(
             && stored.field_with_name(&change.property).is_err()
         {
             if stored.field_with_name(new).is_ok() {
-                repairs = true;
+                if table == of_nodes {
+                    nodes_repaired = true;
+                } else {
+                    relationships_repaired = true;
+                }
             } else {
                 blockers.push(format!(
                     "table '{table}', which has no column '{}': an earlier release renamed the \
@@ -271,29 +300,27 @@ pub async fn blockers_in_storage(
             }
         }
     }
-    if repairs || !blockers.is_empty() {
+    if !blockers.is_empty() {
         return Ok(blockers);
     }
 
     let schema = storage.schema_manager().schema();
     let mut found = RowsInTheWay::default();
-    match change.kind {
-        DeclaredEntity::Label => {
-            let latest = MainVertexDataset::find_label_latest_rows(
-                backend,
-                &change.entity,
-                crate::storage::bulk_gate::RowVisibility::at_most(None),
-                None,
-            )
-            .await?;
-            for row in latest.values().filter(|r| r.is_live_with(&change.entity)) {
-                found.look_at(&schema, change, &row.labels, &row.props);
-            }
+    if change.covers_nodes(&schema) && !nodes_repaired {
+        let latest = MainVertexDataset::find_label_latest_rows(
+            backend,
+            &change.entity,
+            crate::storage::bulk_gate::RowVisibility::at_most(None),
+            None,
+        )
+        .await?;
+        for row in latest.values().filter(|r| r.is_live_with(&change.entity)) {
+            found.look_at_node(&schema, change, &row.labels, &row.props);
         }
-        DeclaredEntity::EdgeType => {
-            for props in live_edges(backend, &change.entity).await?.values() {
-                found.look_at(&schema, change, &[], props);
-            }
+    }
+    if !relationships_repaired {
+        for props in live_edges(backend, &change.entity).await?.values() {
+            found.look_at_relationship(change, props);
         }
     }
     Ok(found.into_blockers(change))
@@ -352,43 +379,41 @@ async fn live_edges(
 /// A table cannot be read or written, or a stored row is corrupt.
 pub async fn change_tables(storage: &StorageManager, change: &PropertyChange) -> Result<usize> {
     let backend = storage.head_backend();
-    for table in change.own_tables() {
+    let schema = storage.schema_manager().schema();
+    let own_tables = change.own_tables(storage).await?;
+    for table in &own_tables {
         let new = change.renamed_to.as_deref();
-        backend.change_column(&table, &change.property, new).await?;
+        backend.change_column(table, &change.property, new).await?;
         // Test-only seam (no-op without the `failpoints` feature): some tables
         // are changed and others not, and nothing is published.
         fail::fail_point!("property-change::after-table");
     }
-    let (table, id, filter) = match change.kind {
-        DeclaredEntity::Label => (
-            table_names::main_vertex_table_name(),
-            "_vid",
-            FilterExpr::array_contains("labels", Scalar::Str(change.entity.clone())),
-        ),
-        DeclaredEntity::EdgeType => (
-            table_names::main_edge_table_name(),
-            "_eid",
-            FilterExpr::equals("type", Scalar::Str(change.entity.clone())),
-        ),
-    };
-    let blobs = Blobs {
-        table,
-        id,
+    let entity = || Scalar::Str(change.entity.clone());
+    let of_relationships = Blobs {
+        table: table_names::main_edge_table_name(),
+        id: "_eid",
         blob: "props_json",
-        filter: Some(filter),
+        filter: Some(FilterExpr::equals("type", entity())),
     };
-    let rewritten = blobs.rewrite(backend, |props| change.apply(props)).await?;
+    let of_nodes = Blobs {
+        table: table_names::main_vertex_table_name(),
+        id: "_vid",
+        blob: "props_json",
+        filter: Some(FilterExpr::array_contains("labels", entity())),
+    };
+    let nodes = change.covers_nodes(&schema).then_some(of_nodes);
+    let mut rewritten = 0;
+    for blobs in nodes.into_iter().chain([of_relationships]) {
+        rewritten += blobs.rewrite(backend, |props| change.apply(props)).await?;
+    }
 
     // The entity's own overflow may hold a leftover of the declared name. The
     // column was read in its place, and would not be any more.
-    let id = match change.kind {
-        DeclaredEntity::Label => "_vid",
-        DeclaredEntity::EdgeType => "eid",
-    };
-    for table in change.own_tables() {
+    let label_table = table_names::vertex_table_name(&change.entity);
+    for table in &own_tables {
         let blobs = Blobs {
-            table: &table,
-            id,
+            table,
+            id: if *table == label_table { "_vid" } else { "eid" },
             blob: "overflow_json",
             filter: None,
         };
@@ -396,15 +421,13 @@ pub async fn change_tables(storage: &StorageManager, change: &PropertyChange) ->
             .rewrite(backend, |props| props.remove(&change.property).is_some())
             .await?;
     }
-    if change.kind == DeclaredEntity::Label {
-        let schema = storage.schema_manager().schema();
+    if change.covers_nodes(&schema) {
         for label in schema.labels.keys().filter(|l| **l != change.entity) {
-            let of_both = Scalar::Str(change.entity.clone());
             let blobs = Blobs {
                 table: &table_names::vertex_table_name(label),
-                id,
+                id: "_vid",
                 blob: "overflow_json",
-                filter: Some(FilterExpr::array_contains("_labels", of_both)),
+                filter: Some(FilterExpr::array_contains("_labels", entity())),
             };
             blobs.rewrite(backend, |props| change.apply(props)).await?;
         }
@@ -598,7 +621,6 @@ mod tests {
     fn change(renamed_to: Option<&str>) -> PropertyChange {
         PropertyChange {
             entity: "Doc".to_string(),
-            kind: DeclaredEntity::Label,
             property: "a".to_string(),
             renamed_to: renamed_to.map(str::to_string),
         }
@@ -657,16 +679,27 @@ mod tests {
         let rename = change(Some("c"));
         let mut found = RowsInTheWay::default();
         let clear = props(&[("a", Value::Int(1)), ("c", Value::Null)]);
-        found.look_at(&schema, &rename, &labels(&["Doc", "Tag"]), &clear);
+        found.look_at_node(&schema, &rename, &labels(&["Doc", "Tag"]), &clear);
         assert!(found.into_blockers(&rename).is_empty());
 
         let mut found = RowsInTheWay::default();
         let taken = props(&[("c", Value::Int(1))]);
-        found.look_at(&schema, &rename, &labels(&["Doc"]), &taken);
-        found.look_at(&schema, &rename, &labels(&["Doc", "Note"]), &clear);
+        found.look_at_node(&schema, &rename, &labels(&["Doc"]), &taken);
+        found.look_at_node(&schema, &rename, &labels(&["Doc", "Note"]), &clear);
         let blockers = found.into_blockers(&rename);
         assert_eq!(blockers.len(), 2, "{blockers:?}");
         assert!(blockers[0].starts_with("1 node with a value for 'c'"));
         assert!(blockers[1].contains("on 1 node"), "{blockers:?}");
+
+        // Relationships of the same name are counted for themselves.
+        let mut found = RowsInTheWay::default();
+        found.look_at_node(&schema, &rename, &labels(&["Doc"]), &taken);
+        found.look_at_relationship(&rename, &taken);
+        found.look_at_relationship(&rename, &taken);
+        found.look_at_relationship(&rename, &clear);
+        let blockers = found.into_blockers(&rename);
+        assert_eq!(blockers.len(), 2, "{blockers:?}");
+        assert!(blockers[0].starts_with("1 node with"), "{blockers:?}");
+        assert!(blockers[1].starts_with("2 relationships with"));
     }
 }

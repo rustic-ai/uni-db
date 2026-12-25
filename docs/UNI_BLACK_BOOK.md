@@ -1637,7 +1637,21 @@ DROP EDGE TYPE IF EXISTS OLD_RELATION
 with a `PropertyChange` (`uni-store/src/storage/property_change.rs`), which
 changes the rows with the catalog. A value lives in the typed column of the
 label's table (or both delta tables), in `props_json` of the main table, in
-`overflow_json` of the tables of a node's *other* labels, and in L0. The steps:
+`overflow_json` of the tables of a node's *other* labels, and in L0.
+
+`Schema::properties` is keyed by name alone, so a label and an edge type of one
+name share one set of properties, and every step below covers the rows of both,
+whichever the statement names. Relationships are covered even when only the
+label is declared (a flush gives the delta tables of a schemaless type the
+columns of that set); nodes only when the label is declared, since they have no
+table otherwise. Declaring a property follows the same rule
+(`StorageManager::property_tables_for`): all three tables are widened, the values
+of both kinds must fit, and `NOT NULL` counts the rows of both. A label declared
+after an edge type of its name has its nodes checked against that type's
+properties (`inherited_by_new_label`). A constraint and a description belong to
+the kind the statement names.
+
+The steps:
 
 1. Refuse with `PropertyChangeBlocked` for `Schema::users_of_property` (indexes,
    constraints, generated columns, by name or by a mention in their expression)

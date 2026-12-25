@@ -269,8 +269,11 @@ impl<'a> SchemaBuilder<'a> {
         // writer's declaration lock keeps commits out, so none can slip a
         // value past both the check and its own commit-time re-validation.
         // See `StorageManager::check_declared_values`.
+        // A new label also gains what an edge type of its name declares.
         let gaining: Vec<String> = {
             let schema = manager.schema();
+            let storage = &self.db.inner.storage;
+            let inherits = |label: &&String| !storage.inherited_by_new_label(label).is_empty();
             by_entity
                 .iter()
                 .filter(|(entity, props)| {
@@ -279,7 +282,9 @@ impl<'a> SchemaBuilder<'a> {
                         .iter()
                         .any(|(name, _)| !declared.is_some_and(|p| p.contains_key(name)))
                 })
-                .map(|(entity, _)| entity.clone())
+                .map(|(entity, _)| entity)
+                .chain(new_labels.iter().filter(inherits))
+                .cloned()
                 .collect()
         };
         let mut declaration_lock = match self.db.inner.writer.as_ref() {
@@ -307,8 +312,14 @@ impl<'a> SchemaBuilder<'a> {
                     _ => None,
                 })
                 .collect();
+            let new_labels: std::collections::HashSet<String> =
+                new_labels.iter().cloned().collect();
             move |entity: &str| {
-                if schema.resolve_edge_type(entity).is_some() || new_edge_types.contains(entity) {
+                let is_label =
+                    schema.resolve_label(entity).is_some() || new_labels.contains(entity);
+                let is_type =
+                    schema.resolve_edge_type(entity).is_some() || new_edge_types.contains(entity);
+                if is_type && !is_label {
                     DeclaredEntity::EdgeType
                 } else {
                     DeclaredEntity::Label
@@ -351,7 +362,7 @@ impl<'a> SchemaBuilder<'a> {
                 .storage
                 .mark_label_backfill_pending(label)
                 .await
-                .map_err(UniError::Internal)?;
+                .map_err(crate::api::storage_error)?;
         }
 
         for (entity, properties) in &by_entity {
@@ -1686,10 +1697,10 @@ impl Uni {
                 .properties
                 .iter()
                 .filter_map(|(entity, props)| {
-                    let kind = if schema.resolve_edge_type(entity).is_some() {
-                        DeclaredEntity::EdgeType
-                    } else if schema.resolve_label(entity).is_some() {
+                    let kind = if schema.resolve_label(entity).is_some() {
                         DeclaredEntity::Label
+                    } else if schema.resolve_edge_type(entity).is_some() {
+                        DeclaredEntity::EdgeType
                     } else {
                         return None;
                     };
@@ -1703,15 +1714,22 @@ impl Uni {
                 })
                 .collect()
         };
+        // A new label also gains what an edge type of its name declares.
+        let gaining: Vec<&str> = {
+            let storage = &self.inner.storage;
+            let inherits = |label: &&String| !storage.inherited_by_new_label(label).is_empty();
+            let inheriting = new_labels.iter().filter(inherits);
+            let entities = added.iter().map(|(entity, _, _)| entity);
+            entities.chain(inheriting).map(String::as_str).collect()
+        };
         let mut declaration_lock = match self.inner.writer.as_ref() {
-            Some(writer) if !added.is_empty() => {
+            Some(writer) if !gaining.is_empty() => {
                 let held = writer
                     .declaration_lock()
                     .await
                     .map_err(crate::api::storage_error)?;
-                let entities: Vec<&str> = added.iter().map(|(e, _, _)| e.as_str()).collect();
                 writer
-                    .flush_before_declaration(&held, &entities)
+                    .flush_before_declaration(&held, &gaining)
                     .await
                     .map_err(crate::api::storage_error)?;
                 Some(held)
@@ -1809,7 +1827,7 @@ impl Uni {
                 .storage
                 .mark_label_backfill_pending(label)
                 .await
-                .map_err(UniError::Internal)?;
+                .map_err(crate::api::storage_error)?;
         }
 
         // Published through a draft: saved before it goes live, so a failed

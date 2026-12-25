@@ -1110,7 +1110,8 @@ impl Executor {
         kind: DeclaredEntity,
         declared: &[(String, DataType)],
     ) -> Result<Option<uni_store::runtime::DeclarationLock>> {
-        if declared.is_empty() {
+        // A label may also get properties from an edge type of its name.
+        if declared.is_empty() && self.storage.inherited_by_new_label(entity).is_empty() {
             return Ok(None);
         }
         let held = match self.writer.as_ref() {
@@ -1343,11 +1344,14 @@ impl Executor {
     /// Executes an ALTER action on a schema entity.
     ///
     /// This is a shared helper for both `execute_alter_label` and
-    /// `execute_alter_edge_type` since they have identical logic.
+    /// `execute_alter_edge_type` since they have identical logic. `kind` says
+    /// which: properties belong to the name, which a label and an edge type
+    /// may share, but a description and a constraint belong to one of them.
     pub(crate) async fn execute_alter_entity(
         &self,
         held: &mut Option<uni_store::runtime::DeclarationLock>,
         l0: &uni_store::runtime::l0_visibility::L0Context,
+        kind: DeclaredEntity,
         entity_name: &str,
         action: AlterAction,
         default: Option<Value>,
@@ -1355,6 +1359,17 @@ impl Executor {
         let storage = &*self.storage;
         let sm = storage.schema_manager_arc();
         let sm = &sm;
+        // The other kind where the name is declared only as that.
+        let kind = {
+            let schema = sm.schema();
+            let is_label = schema.resolve_label(entity_name).is_some();
+            let is_type = schema.resolve_edge_type(entity_name).is_some();
+            match (is_label, is_type) {
+                (true, false) => DeclaredEntity::Label,
+                (false, true) => DeclaredEntity::EdgeType,
+                _ => kind,
+            }
+        };
         match action {
             AlterAction::AddProperty(prop) => {
                 let dt = Self::parse_data_type(&prop.data_type)?;
@@ -1374,10 +1389,9 @@ impl Executor {
                 // anything is published. A property already declared is
                 // refused by `add_property_with_desc` on the draft, so it is
                 // not widened to a type it does not have.
-                let target = if sm.schema().resolve_edge_type(entity_name).is_some() {
-                    ConstraintTarget::EdgeType(entity_name.to_string())
-                } else {
-                    ConstraintTarget::Label(entity_name.to_string())
+                let target = match kind {
+                    DeclaredEntity::Label => ConstraintTarget::Label(entity_name.to_string()),
+                    DeclaredEntity::EdgeType => ConstraintTarget::EdgeType(entity_name.to_string()),
                 };
                 let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
                     draft.add_property_with_desc(
@@ -1428,10 +1442,11 @@ impl Executor {
             }
             AlterAction::SetDescription(desc) => {
                 sm.transact(
-                    |draft| {
-                        if draft.schema().resolve_label(entity_name).is_some() {
+                    |draft| match kind {
+                        DeclaredEntity::Label => {
                             draft.set_label_description(entity_name, desc.clone())
-                        } else {
+                        }
+                        DeclaredEntity::EdgeType => {
                             draft.set_edge_type_description(entity_name, desc.clone())
                         }
                     },
@@ -1463,14 +1478,8 @@ impl Executor {
         property: String,
         renamed_to: Option<String>,
     ) -> Result<()> {
-        let schema = self.storage.schema_manager().schema();
         let change = PropertyChange {
             entity: entity.to_string(),
-            kind: if schema.resolve_edge_type(entity).is_some() {
-                DeclaredEntity::EdgeType
-            } else {
-                DeclaredEntity::Label
-            },
             property,
             renamed_to,
         };
@@ -1532,7 +1541,8 @@ impl Executor {
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        self.execute_alter_entity(&mut held, &l0, &clause.name, clause.action, default)
+        let kind = DeclaredEntity::Label;
+        self.execute_alter_entity(&mut held, &l0, kind, &clause.name, clause.action, default)
             .await
     }
 
@@ -1544,7 +1554,8 @@ impl Executor {
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        self.execute_alter_entity(&mut held, &l0, &clause.name, clause.action, default)
+        let kind = DeclaredEntity::EdgeType;
+        self.execute_alter_entity(&mut held, &l0, kind, &clause.name, clause.action, default)
             .await
     }
 

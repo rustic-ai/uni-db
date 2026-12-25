@@ -2370,25 +2370,30 @@ impl StorageManager {
     }
 
     /// Tables whose Arrow schema is derived from `entity`'s declared
-    /// properties.
+    /// properties, stored or not.
     ///
-    /// A vertex label owns one table. An edge type owns *both* delta
+    /// A declared vertex label owns one table. An edge type owns *both* delta
     /// directions: `PropertyManager` only ever updates through `fwd`, but
     /// `bwd` carries the same property columns and its `get_arrow_schema`
     /// would disagree with the stored table if it were skipped.
+    ///
+    /// The catalog keys properties by name alone, so a label and an edge type
+    /// of one name have the same ones, and the tables of both are named. The
+    /// delta tables are, declared or not: a flush gives those of a schemaless
+    /// type the columns of a label of its name.
     pub fn property_tables_for(&self, entity: &str) -> Vec<String> {
         use crate::backend::table_names::{delta_table_name, vertex_table_name};
-        let schema = self.schema_manager().schema();
-        if schema.resolve_label(entity).is_some() {
-            vec![vertex_table_name(entity)]
-        } else if schema.resolve_edge_type(entity).is_some() {
-            vec![
-                delta_table_name(entity, "fwd"),
-                delta_table_name(entity, "bwd"),
-            ]
-        } else {
-            Vec::new()
+        let is_label = self
+            .schema_manager()
+            .schema()
+            .resolve_label(entity)
+            .is_some();
+        let mut tables = Vec::with_capacity(3);
+        if is_label {
+            tables.push(vertex_table_name(entity));
         }
+        tables.extend(["fwd", "bwd"].map(|direction| delta_table_name(entity, direction)));
+        tables
     }
 
     /// Rows that already exist for `entity`, flushed or not.
@@ -2407,23 +2412,19 @@ impl StorageManager {
     ) -> anyhow::Result<usize> {
         let backend = self.head_backend();
         let mut total = l0.entity_count(entity);
-        // An entity the catalog does not declare yet may be an edge type
-        // whose relationships were written schemaless: they are flushed into
-        // the type's delta tables (one direction is counted).
-        let mut tables = self.property_tables_for(entity);
-        if tables.is_empty() {
-            tables.push(table_names::delta_table_name(entity, "fwd"));
-        }
-        for table in tables {
+        // The nodes and the relationships of the name, for they share its
+        // properties; relationships written schemaless are in delta tables too.
+        for table in self.property_tables_for(entity) {
             if backend.table_exists(&table).await? {
                 total += backend.count_rows(&table, None).await?;
             }
         }
         // A label's schemaless rows live only in the main table until the
         // label is declared and backfilled (#304), so a label populated
-        // schemalessly and flushed has no label table to count yet.
-        let schema = self.schema_manager.schema();
-        if total == 0 && schema.resolve_edge_type(entity).is_none() {
+        // schemalessly and flushed has no label table to count yet. Also when
+        // an edge type of the name is declared: the label would inherit the
+        // `NOT NULL` with the property.
+        if total == 0 {
             let main = table_names::main_vertex_table_name();
             if backend.table_exists(main).await? {
                 let carries = FilterExpr::array_contains("labels", Scalar::Str(entity.to_string()));
@@ -2699,6 +2700,20 @@ impl StorageManager {
         Ok(copied)
     }
 
+    /// The properties `label`, not declared yet, gets with its declaration
+    /// from the edge type of the same name; empty for a declared label.
+    #[must_use]
+    pub fn inherited_by_new_label(&self, label: &str) -> Vec<(String, uni_common::DataType)> {
+        let schema = self.schema_manager.schema();
+        if schema.resolve_label(label).is_some() {
+            return Vec::new();
+        }
+        let shared = schema.properties.get(label).into_iter().flatten();
+        shared
+            .map(|(name, meta)| (name.clone(), meta.r#type.clone()))
+            .collect()
+    }
+
     /// Record that `label` is being declared and its backfill has not yet
     /// completed (#304).
     ///
@@ -2709,15 +2724,30 @@ impl StorageManager {
     /// the next open; [`Self::clear_label_backfill_marker`] retires the marker
     /// once the backfill and the catalog save have both completed.
     ///
-    /// A no-op on a fork-scoped manager. A fork persists its schema only
+    /// No marker on a fork-scoped manager. A fork persists its schema only
     /// through its overlay, which its declaration path writes after the
     /// backfill, so ordering alone covers it.
     ///
+    /// A label with the name of a declared edge type gets that type's
+    /// properties, which its nodes were not held to so far. Their values are
+    /// checked and converted here, as those of the properties the declaration
+    /// itself adds are, so the caller must have flushed them
+    /// ([`Self::inherited_by_new_label`] tells whether there is a need).
+    ///
     /// # Errors
     ///
-    /// Propagates the object-store write failure.
+    /// [`uni_common::UniError::DeclaredTypeConflict`] when a node holds a value
+    /// that a property of the edge type cannot. Otherwise propagates scan
+    /// failures and the object-store write failure.
     pub async fn mark_label_backfill_pending(&self, label: &str) -> Result<()> {
         use object_store::ObjectStoreExt;
+        let inherited = self.inherited_by_new_label(label);
+        if !inherited.is_empty() {
+            self.check_values(label, &inherited, &[], true).await?;
+            self.convert_main_table_values(label, DeclaredEntity::Label, &inherited)
+                .await?;
+            self.publish_cut().await?;
+        }
         if self.fork_scope.is_some() {
             return Ok(());
         }
@@ -2847,7 +2877,6 @@ impl StorageManager {
         kind: DeclaredEntity,
         properties: &[(String, uni_common::DataType)],
     ) -> Result<()> {
-        use crate::storage::declared_values::check_value;
         // A property the catalog already declares had its values checked
         // when it was declared, and they live in its typed column; re-running
         // the check for an unchanged re-declaration (the register-on-every-
@@ -2861,10 +2890,29 @@ impl StorageManager {
                 .cloned()
                 .collect()
         };
-        let properties = properties.as_slice();
         if properties.is_empty() {
             return Ok(());
         }
+        // A relationship's rows sit in both delta directions; one is read.
+        let mut tables = self.property_tables_for(entity);
+        tables.retain(|table| *table != table_names::delta_table_name(entity, "bwd"));
+        let undeclared_label = kind == DeclaredEntity::Label
+            && self.schema_manager.schema().resolve_label(entity).is_none();
+        self.check_values(entity, &properties, &tables, undeclared_label)
+            .await
+    }
+
+    /// Refuses `properties` when a value held for one of them does not fit: in
+    /// the overflow of `tables`, which are `entity`'s own, and with
+    /// `main_nodes` in the main table's nodes that carry the label.
+    async fn check_values(
+        &self,
+        entity: &str,
+        properties: &[(String, uni_common::DataType)],
+        tables: &[String],
+        main_nodes: bool,
+    ) -> Result<()> {
+        use crate::storage::declared_values::check_value;
         let backend = self.head_backend();
         // Per property: (count, first offender as (id, value)).
         let mut conflicts: Vec<(usize, Option<(String, uni_common::Value)>)> =
@@ -2877,52 +2925,49 @@ impl StorageManager {
             }
         };
 
-        // A relationship's rows sit in both delta directions; one is read.
-        let tables = self.declaration_tables(entity, kind);
-        if !tables.is_empty() {
-            for table in tables.iter().take(1) {
-                if !backend.table_exists(table).await? {
+        for table in tables {
+            if !backend.table_exists(table).await? {
+                continue;
+            }
+            let is_vertex_table = table == &table_names::vertex_table_name(entity);
+            let id_column = if is_vertex_table { "_vid" } else { "eid" };
+            let batches = backend
+                .scan(
+                    ScanRequest::all(table)
+                        .with_columns(vec![id_column.to_string(), "overflow_json".to_string()]),
+                )
+                .await?;
+            for batch in &batches {
+                let ids = batch
+                    .column_by_name(id_column)
+                    .and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
+                let overflow = batch
+                    .column_by_name("overflow_json")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
+                if overflow.is_none() {
                     continue;
                 }
-                let is_vertex_table = table == &table_names::vertex_table_name(entity);
-                let id_column = if is_vertex_table { "_vid" } else { "eid" };
-                let batches = backend
-                    .scan(
-                        ScanRequest::all(table)
-                            .with_columns(vec![id_column.to_string(), "overflow_json".to_string()]),
-                    )
-                    .await?;
-                for batch in &batches {
-                    let ids = batch
-                        .column_by_name(id_column)
-                        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
-                    let overflow = batch
-                        .column_by_name("overflow_json")
-                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
-                    if overflow.is_none() {
-                        continue;
-                    }
-                    for row in 0..batch.num_rows() {
-                        for (i, (name, declared)) in properties.iter().enumerate() {
-                            let Some(bytes) =
-                                crate::runtime::columnar_scan::extract_from_overflow_blob(
-                                    overflow, row, name,
-                                )?
-                            else {
-                                continue;
-                            };
-                            let value = uni_common::cypher_value_codec::decode(&bytes)
-                                .map_err(|e| anyhow!("corrupt overflow value: {e}"))?;
-                            if !check_value(name, declared, &value) {
-                                let id = ids.map_or(0, |a| a.value(row));
-                                let kind = if is_vertex_table { "vid" } else { "eid" };
-                                note(i, format!("{kind} {id}"), &value);
-                            }
+                for row in 0..batch.num_rows() {
+                    for (i, (name, declared)) in properties.iter().enumerate() {
+                        let Some(bytes) =
+                            crate::runtime::columnar_scan::extract_from_overflow_blob(
+                                overflow, row, name,
+                            )?
+                        else {
+                            continue;
+                        };
+                        let value = uni_common::cypher_value_codec::decode(&bytes)
+                            .map_err(|e| anyhow!("corrupt overflow value: {e}"))?;
+                        if !check_value(name, declared, &value) {
+                            let id = ids.map_or(0, |a| a.value(row));
+                            let kind = if is_vertex_table { "vid" } else { "eid" };
+                            note(i, format!("{kind} {id}"), &value);
                         }
                     }
                 }
             }
-        } else if kind == DeclaredEntity::Label {
+        }
+        if main_nodes {
             let latest = MainVertexDataset::find_label_latest_rows(
                 backend,
                 entity,
@@ -3000,38 +3045,19 @@ impl StorageManager {
         if properties.is_empty() {
             return Ok(());
         }
-        let kind = if self
-            .schema_manager
-            .schema()
-            .resolve_edge_type(entity)
-            .is_some()
-        {
-            DeclaredEntity::EdgeType
-        } else {
-            DeclaredEntity::Label
+        let kind = {
+            let schema = self.schema_manager.schema();
+            let is_label = schema.resolve_label(entity).is_some();
+            if !is_label && schema.resolve_edge_type(entity).is_some() {
+                DeclaredEntity::EdgeType
+            } else {
+                DeclaredEntity::Label
+            }
         };
         // Before anything changes: a refused declaration leaves storage as it was.
         self.check_declared_values(entity, kind, properties).await?;
         self.widen_for_checked_properties(entity, kind, properties)
             .await
-    }
-
-    /// The tables a declaration of `entity`'s properties widens and promotes
-    /// from: the entity's own tables once declared (see
-    /// [`Self::property_tables_for`]); for an edge type not yet declared, the
-    /// delta tables its schemaless relationships were flushed to, which keep
-    /// serving it once declared; for a label not yet declared, none -- its
-    /// rows are backfilled into a new table instead
-    /// ([`Self::backfill_declared_label`]).
-    fn declaration_tables(&self, entity: &str, kind: DeclaredEntity) -> Vec<String> {
-        let tables = self.property_tables_for(entity);
-        if !tables.is_empty() || kind == DeclaredEntity::Label {
-            return tables;
-        }
-        vec![
-            table_names::delta_table_name(entity, "fwd"),
-            table_names::delta_table_name(entity, "bwd"),
-        ]
     }
 
     /// Rewrite the main-table copies of `entity`'s values for newly declared
@@ -3048,7 +3074,9 @@ impl StorageManager {
     /// in place by `(id, _version)`, and only when a value changes; older
     /// versions keep the form they were written in.
     ///
-    /// Primary only, as for the promotion out of `overflow_json`.
+    /// Primary only, as for the promotion out of `overflow_json`. Both main
+    /// tables where nodes and relationships share the name and so the
+    /// properties; see [`DeclaredEntity`] for `kind`.
     ///
     /// # Errors
     ///
@@ -3060,10 +3088,34 @@ impl StorageManager {
         kind: DeclaredEntity,
         properties: &[(String, uni_common::DataType)],
     ) -> Result<usize> {
-        use crate::storage::declared_values::coerce;
         if properties.is_empty() || self.fork_scope.is_some() {
             return Ok(0);
         }
+        let schema = self.schema_manager.schema();
+        let mut converted = 0;
+        if kind == DeclaredEntity::Label || schema.resolve_label(entity).is_some() {
+            converted += self
+                .convert_main_rows(entity, DeclaredEntity::Label, properties)
+                .await?;
+        }
+        // A name no relationship was written under needs no scan for them.
+        if kind == DeclaredEntity::EdgeType || schema.edge_type_id_unified(entity).is_some() {
+            converted += self
+                .convert_main_rows(entity, DeclaredEntity::EdgeType, properties)
+                .await?;
+        }
+        Ok(converted)
+    }
+
+    /// [`Self::convert_main_table_values`] in the one main table that holds
+    /// the rows of `kind`.
+    async fn convert_main_rows(
+        &self,
+        entity: &str,
+        kind: DeclaredEntity,
+        properties: &[(String, uni_common::DataType)],
+    ) -> Result<usize> {
+        use crate::storage::declared_values::coerce;
         let backend = self.head_backend();
         let convert = |props: &uni_common::Properties| -> Result<Option<uni_common::Properties>> {
             let mut out = props.clone();
@@ -3235,8 +3287,14 @@ impl StorageManager {
         // safe ahead of the catalog.
         self.convert_main_table_values(entity, kind, properties)
             .await?;
-        let mut tables = self.declaration_tables(entity, kind);
-        if self.property_tables_for(entity).is_empty() {
+        // Without the table of a label not declared yet: its rows are
+        // backfilled into a new one (`backfill_declared_label`).
+        let mut tables = self.property_tables_for(entity);
+        let undeclared = {
+            let schema = self.schema_manager.schema();
+            schema.resolve_label(entity).is_none() && schema.resolve_edge_type(entity).is_none()
+        };
+        if undeclared {
             // An undeclared edge type's delta tables exist only if its
             // relationships were ever flushed.
             let mut existing = Vec::with_capacity(tables.len());

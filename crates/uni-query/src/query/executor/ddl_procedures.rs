@@ -261,7 +261,8 @@ async fn prepare_declaration(
     kind: DeclaredEntity,
     properties: &HashMap<String, PropertyConfig>,
 ) -> Result<Option<uni_store::runtime::DeclarationLock>> {
-    if properties.is_empty() {
+    // A label may also get properties from an edge type of its name.
+    if properties.is_empty() && storage.inherited_by_new_label(name).is_empty() {
         return Ok(None);
     }
     let mut declared = Vec::with_capacity(properties.len());

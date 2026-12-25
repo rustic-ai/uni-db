@@ -664,3 +664,337 @@ async fn a_rename_that_is_none_changes_nothing() -> Result<()> {
     db.shutdown().await?;
     Ok(())
 }
+
+const SAME_NODES: &str = "(x:Same)";
+const SAME_EDGES: &str = "(:Same)-[x:Same]->(:Same)";
+
+/// Either statement, for a name that is a label and a relationship type.
+const OF_SAME: [&str; 2] = ["ALTER LABEL Same", "ALTER EDGE TYPE Same"];
+
+/// Declares `Same` as a label and as a relationship type with `k` and `a`,
+/// which the two share.
+async fn declare_same(db: &Uni) -> Result<()> {
+    db.schema()
+        .label("Same")
+        .property("k", DataType::Int64)
+        .property_nullable("a", DataType::String)
+        .edge_type("Same", &["Same"], &["Same"])
+        .apply()
+        .await?;
+    Ok(())
+}
+
+/// Asserts that the nodes and the relationships `Same` hold `expected`, as a
+/// whole and by the name of each property.
+async fn assert_same(session: &Session, expected: &[Props], at: &str) -> Result<()> {
+    for pattern in [SAME_NODES, SAME_EDGES] {
+        assert_eq!(read(session, pattern).await?, expected, "{at}: {pattern}");
+        for name in ["a", "c"] {
+            let statement =
+                format!("MATCH {pattern} WHERE x.{name} IS NOT NULL RETURN count(x) AS n");
+            let found = session.query(&statement).await?.rows()[0].get::<i64>("n")?;
+            let held = expected.iter().filter(|p| p.contains_key(name)).count();
+            assert_eq!(found, held as i64, "{at}: {pattern}, {name}");
+        }
+    }
+    Ok(())
+}
+
+/// A label and a relationship type of one name have one set of properties, so
+/// a change of either changes the rows of both. Those of the one that was not
+/// named could not be read any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_reaches_nodes_and_relationships_of_one_name() -> Result<()> {
+    for alter in OF_SAME {
+        for change in [RENAME, DROP] {
+            for flushed in [true, false] {
+                let at = format!("{alter} {change}, flushed: {flushed}");
+                let dir = tempfile::tempdir()?;
+                let db = open(dir.path()).await?;
+                declare_same(&db).await?;
+                let session = db.session();
+                session
+                    .run("CREATE (d:Same {k: 1, a: 'x'})-[:Same {k: 1, a: 'x'}]->(d)")
+                    .await?;
+                if flushed {
+                    db.flush().await?;
+                }
+                session
+                    .run("CREATE (d:Same {k: 2, a: 'x'})-[:Same {k: 2, a: 'x'}]->(d)")
+                    .await?;
+                session.run(&format!("{alter} {change}")).await?;
+                let expected = [changed(change, 1), changed(change, 2)];
+                assert_same(&session, &expected, &at).await?;
+
+                // Written with the new names, into the changed tables.
+                session.run("MATCH (d:Same {k: 1}) SET d.k = 1").await?;
+                db.flush().await?;
+                assert_same(&session, &expected, &format!("{at}, flushed")).await?;
+                drop(session);
+                db.shutdown().await?;
+                let db = open(dir.path()).await?;
+                assert_same(&db.session(), &expected, &format!("{at}, reopened")).await?;
+                db.shutdown().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The same for what the transaction that runs the change wrote before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_goes_on_with_nodes_and_relationships_of_one_name() -> Result<()> {
+    for alter in OF_SAME {
+        for change in [RENAME, DROP] {
+            let at = format!("{alter} {change}");
+            let dir = tempfile::tempdir()?;
+            let db = open(dir.path()).await?;
+            declare_same(&db).await?;
+            let session = db.session();
+            session
+                .run("CREATE (d:Same {k: 1, a: 'was'})-[:Same {k: 1, a: 'was'}]->(d)")
+                .await?;
+            let tx = session.tx().await?;
+            tx.execute("MATCH (d:Same)-[r:Same]->() SET d.a = 'x', r.a = 'x'")
+                .await?;
+            tx.execute("CREATE (d:Same {k: 2, a: 'x'})-[:Same {k: 2, a: 'x'}]->(d)")
+                .await?;
+            tx.execute(&at).await?;
+            tx.commit().await?;
+            let expected = [changed(change, 1), changed(change, 2)];
+            assert_same(&session, &expected, &at).await?;
+            db.flush().await?;
+            assert_same(&session, &expected, &format!("{at}, flushed")).await?;
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Rows of either kind are in the way, and so is a constraint on either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_either_kind_of_one_name_can_be_in_the_way() -> Result<()> {
+    let db = Uni::in_memory().config(quiet()).build().await?;
+    declare_same(&db).await?;
+    let session = db.session();
+    session
+        .run("CREATE (d:Same {k: 1, a: 'x'})-[:Same {k: 1, a: 'x'}]->(d)")
+        .await?;
+    let cases = [
+        (
+            "MATCH (d:Same) SET d.c = 'mine'",
+            "MATCH (d:Same) REMOVE d.c",
+            "1 node with a value for 'c'",
+        ),
+        (
+            "MATCH ()-[r:Same]->() SET r.c = 'mine'",
+            "MATCH ()-[r:Same]->() REMOVE r.c",
+            "1 relationship with a value for 'c'",
+        ),
+    ];
+    for alter in OF_SAME {
+        let rename = format!("{alter} {RENAME}");
+        for (set, remove, named) in cases {
+            for flushed in [false, true] {
+                session.run(set).await?;
+                if flushed {
+                    db.flush().await?;
+                }
+                let found = blockers(session.run(&rename).await);
+                assert_eq!(found.len(), 1, "{rename}: {found:?}");
+                assert!(found[0].starts_with(named), "{rename}: {found:?}");
+                session.run(remove).await?;
+            }
+            let tx = session.tx().await?;
+            tx.execute(set).await?;
+            let refused = tx.execute(&rename).await;
+            let Err(UniError::PropertyChangeBlocked {
+                blockers: found, ..
+            }) = refused
+            else {
+                panic!("not refused: {refused:?}");
+            };
+            assert!(found[0].contains(named), "{rename}: {found:?}");
+            tx.rollback();
+        }
+    }
+    session
+        .run("CREATE CONSTRAINT one FOR (d:Same) REQUIRE d.a IS UNIQUE")
+        .await?;
+    let refused = session.run("ALTER EDGE TYPE Same DROP PROPERTY a").await;
+    assert_eq!(blockers(refused), ["constraint 'one'"]);
+    session.run("DROP CONSTRAINT one").await?;
+    session
+        .run("ALTER EDGE TYPE Same RENAME PROPERTY a TO c")
+        .await?;
+    assert_same(&session, &[changed(RENAME, 1)], "nothing in the way").await?;
+    db.shutdown().await?;
+    Ok(())
+}
+
+/// Relationships whose type is not declared have the columns of the label of
+/// the same name, so a change of the label reaches them. Nodes whose label is
+/// not declared have no table, and keep what a relationship type declares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_where_one_kind_is_not_declared() -> Result<()> {
+    for change in [RENAME, DROP] {
+        for flushed in [true, false] {
+            let at = format!("{change}, flushed: {flushed}");
+            let dir = tempfile::tempdir()?;
+            let db = open(dir.path()).await?;
+            let session = db.session();
+            session.run("CREATE LABEL Lab (k INT, a STRING)").await?;
+            session.run("CREATE LABEL End (k INT)").await?;
+            session
+                .run("CREATE EDGE TYPE Typ (k INT, a STRING) FROM End TO End")
+                .await?;
+            session
+                .run("CREATE (d:Lab {k: 1, a: 'x'})-[:Lab {k: 1, a: 'x'}]->(d)")
+                .await?;
+            session.run("CREATE (:Typ {k: 1, a: 'x'})").await?;
+            session
+                .run("CREATE (e:End {k: 1})-[:Typ {k: 1, a: 'x'}]->(e)")
+                .await?;
+            if flushed {
+                db.flush().await?;
+            }
+            session.run(&format!("ALTER LABEL Lab {change}")).await?;
+            session
+                .run(&format!("ALTER EDGE TYPE Typ {change}"))
+                .await?;
+            let kept = props(&[("k", Value::Int(1)), ("a", text("x"))]);
+            for (pattern, expected) in [
+                ("(x:Lab)", changed(change, 1)),
+                ("(:Lab)-[x:Lab]->(:Lab)", changed(change, 1)),
+                ("(:End)-[x:Typ]->(:End)", changed(change, 1)),
+                ("(x:Typ)", kept),
+            ] {
+                assert_eq!(
+                    read(&session, pattern).await?,
+                    [expected],
+                    "{at}: {pattern}"
+                );
+            }
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A property added to a name reaches the tables of the label and of the
+/// relationship type, with the values either held for it undeclared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_added_property_reaches_both_kinds_of_one_name() -> Result<()> {
+    for alter in OF_SAME {
+        for flushed in [true, false] {
+            let at = format!("{alter}, flushed: {flushed}");
+            let dir = tempfile::tempdir()?;
+            let db = open(dir.path()).await?;
+            declare_same(&db).await?;
+            let session = db.session();
+            session
+                .run("CREATE (d:Same {k: 1, c: 'x'})-[:Same {k: 1, c: 'x', n: 'text'}]->(d)")
+                .await?;
+            if flushed {
+                db.flush().await?;
+            }
+            // The relationship has a value that is no number.
+            let refused = session.run(&format!("{alter} ADD PROPERTY n INT")).await;
+            assert!(
+                matches!(refused, Err(UniError::DeclaredTypeConflict { .. })),
+                "{at}: {refused:?}"
+            );
+            session.run("MATCH ()-[r:Same]->() REMOVE r.n").await?;
+            session
+                .run(&format!("{alter} ADD PROPERTY c STRING"))
+                .await?;
+            session.run(&format!("{alter} ADD PROPERTY d INT")).await?;
+            let first = changed(RENAME, 1);
+            assert_same(&session, &[first.clone()], &at).await?;
+            session
+                .run("CREATE (d:Same {k: 2, d: 5})-[:Same {k: 2, d: 5}]->(d)")
+                .await?;
+            db.flush().await?;
+            let second = props(&[("k", Value::Int(2)), ("d", Value::Int(5))]);
+            let expected = [first, second];
+            assert_same(&session, &expected, &format!("{at}, flushed")).await?;
+            drop(session);
+            db.shutdown().await?;
+            let db = open(dir.path()).await?;
+            assert_same(&db.session(), &expected, &format!("{at}, reopened")).await?;
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// `NOT NULL` counts the rows of both kinds, and `UNIQUE` is on the kind that
+/// the statement names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_added_property_requires_of_one_name() -> Result<()> {
+    for (alter, unique) in [(OF_SAME[0], "label"), (OF_SAME[1], "type")] {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path()).await?;
+        let session = db.session();
+        session.run("CREATE LABEL End (k INT)").await?;
+        session.run("CREATE LABEL Same (k INT)").await?;
+        session.run("CREATE EDGE TYPE Same FROM End TO End").await?;
+        // Relationships only: the label has no row that lacks a value.
+        session
+            .run("CREATE (e:End {k: 1})-[:Same {k: 1}]->(e)")
+            .await?;
+        db.flush().await?;
+        session
+            .run(&format!("{alter} ADD PROPERTY req INT NOT NULL"))
+            .await?;
+        session
+            .run("MATCH ()-[r:Same]->() SET r.k = 2, r.req = 7")
+            .await?;
+        db.flush().await?;
+        let row = props(&[("k", Value::Int(2)), ("req", Value::Int(7))]);
+        assert_eq!(read(&session, "()-[x:Same]->()").await?, [row], "{alter}");
+        assert!(session.run("CREATE (:Same {k: 3})").await.is_err());
+
+        session
+            .run(&format!("{alter} ADD PROPERTY u INT UNIQUE"))
+            .await?;
+        let node = "CREATE (:Same {k: 4, req: 1, u: 1})";
+        let relationship = "MATCH (e:End) CREATE (e)-[:Same {k: 4, req: 1, u: 1}]->(e)";
+        for (statement, kind) in [(node, "label"), (relationship, "type")] {
+            session.run(statement).await?;
+            let again = session.run(statement).await;
+            assert_eq!(again.is_err(), kind == unique, "{alter}: {statement}");
+        }
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A label declared after a relationship type of its name gets the properties
+/// of that type, so its nodes must hold values that fit them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_label_declared_later_shares_the_properties_of_a_type() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path()).await?;
+    let session = db.session();
+    session.run("CREATE LABEL End (k INT)").await?;
+    session.run("CREATE (:Same {k: 1, n: 'text'})").await?;
+    session
+        .run("CREATE EDGE TYPE Same (k INT, n INT) FROM End TO End")
+        .await?;
+    let declare_it = "CREATE LABEL Same (b INT)";
+    let refused = session.run(declare_it).await;
+    assert!(
+        matches!(refused, Err(UniError::DeclaredTypeConflict { .. })),
+        "{refused:?}"
+    );
+    session.run("MATCH (x:Same) SET x.n = 7").await?;
+    session.run(declare_it).await?;
+    let row = props(&[("k", Value::Int(1)), ("n", Value::Int(7))]);
+    assert_eq!(read(&session, SAME_NODES).await?, [row.clone()]);
+    db.shutdown().await?;
+    let db = open(dir.path()).await?;
+    assert_eq!(read(&db.session(), SAME_NODES).await?, [row]);
+    db.shutdown().await?;
+    Ok(())
+}
