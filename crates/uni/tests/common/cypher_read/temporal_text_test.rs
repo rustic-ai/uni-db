@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! Text that looks like a date is text, and temporal arithmetic is checked.
+//!
+//! openCypher 9 compares strings by their characters (Comparison3) and has no
+//! arithmetic between a string and a duration but concatenation.
+
+// Rust guideline compliant
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use uni_db::{DataType, Uni, Value};
+
+/// Text of every shape a temporal value has, in ascending order.
+const TEXT: &[&str] = &[
+    "+12:00",
+    "10",
+    "10:00Z",
+    "11:00+05:00",
+    "2019-W52-7",
+    "2020-01-01",
+    "2020-01-01T09:00-05:00",
+    "2020-01-01T10:00Z",
+    "20200101",
+    "9",
+    "P1M",
+    "P30D",
+    "P4D",
+    "PT1H",
+    "PT60M",
+    "p1d",
+];
+
+async fn rows(db: &Uni, cypher: &str) -> Result<Vec<Vec<Value>>> {
+    let result = db
+        .session()
+        .query(cypher)
+        .await
+        .with_context(|| cypher.to_string())?;
+    Ok(result.rows().iter().map(|r| r.values().to_vec()).collect())
+}
+
+async fn one(db: &Uni, cypher: &str) -> Result<Value> {
+    Ok(rows(db, cypher).await?.remove(0).remove(0))
+}
+
+fn text(s: &str) -> Value {
+    Value::String(s.to_string())
+}
+
+#[tokio::test]
+async fn text_that_looks_like_a_date_is_ordered_as_text() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("Declared")
+        .property("t", DataType::String)
+        .apply()
+        .await?;
+    let descending: Vec<Value> = TEXT.iter().rev().map(|t| text(t)).collect();
+    let params = HashMap::from([("ts", Value::List(descending))]);
+    let tx = db.session().tx().await?;
+    tx.execute_with("UNWIND $ts AS t CREATE (:Declared {t: t}), (:Loose {t: t})")
+        .params(params)
+        .run()
+        .await?;
+    tx.commit().await?;
+
+    let ascending: Vec<Vec<Value>> = TEXT.iter().map(|t| vec![text(t)]).collect();
+    let all_but_greatest = i64::try_from(TEXT.len() - 1)?;
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        for label in ["Declared", "Loose"] {
+            let sorted = format!("MATCH (n:{label}) RETURN n.t AS t ORDER BY t");
+            let sorted = rows(&db, &sorted).await?;
+            assert_eq!(sorted, ascending, "{label}, flushed: {flushed}");
+
+            let ends = format!("MATCH (n:{label}) RETURN min(n.t), max(n.t)");
+            let ends = rows(&db, &ends).await?;
+            assert_eq!(ends, [[text("+12:00"), text("p1d")]], "{label}");
+
+            let below = format!("MATCH (n:{label}) WHERE n.t < 'p1d' RETURN count(n)");
+            let below = one(&db, &below).await?;
+            assert_eq!(below, Value::Int(all_but_greatest), "{label}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_operator_takes_text_for_text() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    for (expression, want) in [
+        ("'2020-01-01' + 'P1D'", "2020-01-01P1D"),
+        ("'P1D' + 'P1D'", "P1DP1D"),
+        ("date('2020-01-01') + 'P1D'", "2020-01-01P1D"),
+        ("'2020-01-01' + duration('P1D')", "2020-01-01P1D"),
+    ] {
+        // Folded as a constant, and evaluated on a row.
+        for q in [
+            format!("RETURN {expression} AS v"),
+            format!("UNWIND [1, 2] AS i WITH i, {expression} AS v RETURN DISTINCT v"),
+        ] {
+            assert_eq!(rows(&db, &q).await?, [[text(want)]], "{q}");
+        }
+    }
+    for expression in [
+        "'P1D' * 2",
+        "'P1D' / 2",
+        "'2020-01-02' - '2020-01-01'",
+        "'2020-01-02' - duration('P1D')",
+    ] {
+        let q = format!("RETURN {expression} AS v");
+        assert!(rows(&db, &q).await.is_err(), "{q}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporal_arithmetic_is_the_same_on_columns_and_literals() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("E")
+        .property("day", DataType::Date)
+        .property("at", DataType::DateTime)
+        .property("by", DataType::Duration)
+        .apply()
+        .await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        "CREATE (:E {day: date('2020-01-31'), at: datetime('2020-01-31T12:00Z'), \
+         by: duration('P1M1DT36H')})",
+    )
+    .await?;
+    tx.commit().await?;
+    db.flush().await?;
+    for (over_column, over_literal, want) in [
+        (
+            "e.day + e.by",
+            "date('2020-01-31') + duration('P1M1DT36H')",
+            "2020-03-02",
+        ),
+        (
+            "e.day - e.by",
+            "date('2020-01-31') - duration('P1M1DT36H')",
+            "2019-12-29",
+        ),
+        (
+            "e.at + e.by",
+            "datetime('2020-01-31T12:00Z') + duration('P1M1DT36H')",
+            "2020-03-03T00:00Z",
+        ),
+        (
+            "e.by + e.by",
+            "duration('P1M1DT36H') + duration('P1M1DT36H')",
+            "P2M2DT72H",
+        ),
+        (
+            "e.by * 1.5",
+            "duration('P1M1DT36H') * 1.5",
+            // Half of a month is 15 days and 5:14:33.
+            "P1M16DT71H14M33S",
+        ),
+    ] {
+        for expression in [over_column, over_literal] {
+            let q = format!("MATCH (e:E) RETURN toString({expression}) AS v");
+            assert_eq!(one(&db, &q).await?, text(want), "{q}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_duration_out_of_range_is_an_error() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    for expression in [
+        "duration({nanoseconds: 9223372036854775807}) + duration({nanoseconds: 1})",
+        "-duration({nanoseconds: -9223372036854775807}) + duration({nanoseconds: 1})",
+        "duration({nanoseconds: 9223372036854775807}) * 2",
+        "duration('P1D') / 0",
+        "duration('P1D') * (0.0 / 0.0)",
+        "datetime.fromepoch(9223372036854775807, 0)",
+    ] {
+        for q in [
+            format!("RETURN {expression} AS v"),
+            format!("UNWIND [1] AS i WITH i, {expression} AS v RETURN v"),
+        ] {
+            let error = rows(&db, &q).await.expect_err(&q);
+            let said = format!("{error:#}").to_lowercase();
+            assert!(!said.contains("panic"), "{q}: {said}");
+        }
+    }
+    Ok(())
+}
+
+/// A datetime no value can hold is text in a result, and a datetime to `+`,
+/// `-` and `ORDER BY`.
+#[tokio::test]
+async fn a_datetime_out_of_range_moves_and_sorts_as_one() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    for (expression, want) in [
+        (
+            "datetime('3000-01-01T00:00Z') + duration('P1D')",
+            "3000-01-02T00:00Z",
+        ),
+        (
+            "datetime('3000-01-01T00:00Z') - duration('P1Y')",
+            "2999-01-01T00:00Z",
+        ),
+        // Into the range and out of it.
+        (
+            "datetime('2263-01-01T00:00Z') - duration('P2Y')",
+            "2261-01-01T00:00Z",
+        ),
+        (
+            "datetime('2261-01-01T00:00Z') + duration('P2Y')",
+            "2263-01-01T00:00Z",
+        ),
+        (
+            "datetime('3000-01-02T00:00Z') - datetime('3000-01-01T00:00Z')",
+            "PT24H",
+        ),
+    ] {
+        let q = format!("RETURN toString({expression}) AS v");
+        assert_eq!(one(&db, &q).await?, text(want), "{q}");
+    }
+    let sorted = rows(
+        &db,
+        "UNWIND [datetime('3000-01-01T00:00Z'), datetime('2020-01-01T00:00Z'), \
+         datetime('1600-01-01T00:00Z')] AS at WITH at ORDER BY at RETURN toString(at)",
+    )
+    .await?;
+    assert_eq!(
+        sorted,
+        [
+            [text("1600-01-01T00:00Z")],
+            [text("2020-01-01T00:00Z")],
+            [text("3000-01-01T00:00Z")],
+        ]
+    );
+    Ok(())
+}

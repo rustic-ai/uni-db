@@ -3694,39 +3694,21 @@ fn is_temporal_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
     }
 }
 
-/// Whether arithmetic over a temporal operand must be evaluated per row by
-/// the Cypher UDF rather than an Arrow kernel.
+/// Whether arithmetic must be evaluated per row by the Cypher UDF rather than
+/// an Arrow kernel: any with a temporal operand.
 ///
 /// Arrow answers `date - date` as an integer day count where openCypher
 /// answers a duration, renders a duration Arrow's way when concatenated
 /// (`'ab' + duration('P1D')` was `'ab1 days'`, not `'abP1D'`), has no kernel
 /// for a `datetime` / `time` struct or for `duration * number`, and rejects
-/// `date - 1` with a kernel error rather than a type error. Only a date,
-/// local time or local datetime plus or minus a duration, and duration plus
-/// or minus duration, stay native: those kernels answer what the row path
-/// answers.
+/// `date - 1` with a kernel error rather than a type error. Where it has a
+/// kernel, a second arithmetic would decide what is out of range:
+/// `uni_common::datetime` does, alone.
 fn needs_cypher_temporal_arithmetic(
     left: &datafusion::arrow::datatypes::DataType,
-    op: datafusion::logical_expr::Operator,
     right: &datafusion::arrow::datatypes::DataType,
 ) -> bool {
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::Operator;
-    if !is_temporal_type(left) && !is_temporal_type(right) {
-        return false;
-    }
-    let is_interval = |t: &DataType| matches!(t, DataType::Interval(_));
-    let is_point = |t: &DataType| matches!(t, DataType::Date32 | DataType::Timestamp(_, None));
-    let native = match op {
-        Operator::Plus => {
-            (is_point(left) && is_interval(right))
-                || (is_interval(left) && is_point(right))
-                || (is_interval(left) && is_interval(right))
-        }
-        Operator::Minus => (is_point(left) || is_interval(left)) && is_interval(right),
-        _ => false,
-    };
-    !native
+    is_temporal_type(left) || is_temporal_type(right)
 }
 
 /// Coerce a binary expression's operands for type compatibility.
@@ -3832,8 +3814,8 @@ fn coerce_binary_expr(
             return result;
         }
 
-        // Temporal arithmetic Arrow's kernels cannot answer as openCypher does.
-        if is_arithmetic && needs_cypher_temporal_arithmetic(&left_type, binary.op, &right_type) {
+        // Temporal arithmetic is never Arrow's.
+        if is_arithmetic && needs_cypher_temporal_arithmetic(&left_type, &right_type) {
             let name = arithmetic_udf_name(binary.op)
                 .expect("is_arithmetic guarantees a valid arithmetic operator");
             return Ok(dummy_udf_expr(name, vec![left, right]));
