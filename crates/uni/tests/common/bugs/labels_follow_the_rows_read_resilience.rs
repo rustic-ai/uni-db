@@ -129,9 +129,11 @@ async fn a_bulk_load_is_never_seen_without_its_labels() -> Result<()> {
                 for vid in &loaded {
                     assert_eq!(labels(&db, *vid), only("P"), "{at}: {vid:?}");
                 }
-                session
-                    .run("MATCH (a:P {k: 100}), (b:P {k: 101}) CREATE (a)-[:NEXT]->(b)")
-                    .await?;
+                // Also by a transaction, which `run` begins for this.
+                let create = "MATCH (a:P {k: 100}), (b:P {k: 101}) \
+                              CREATE (a)-[:NEXT]->(b) RETURN id(a) AS i";
+                let created = session.run(create).await?.rows().len();
+                assert_eq!(created, 1, "{at}: the rows the CREATE matched");
                 let fork = session.fork("between").await?;
                 for (session, whose) in [(&session, "primary"), (&fork, "fork")] {
                     for pattern in ["(:P)-[r:NEXT]->(:P)", "(:P)<-[r:NEXT]-(:P)"] {
@@ -172,6 +174,68 @@ async fn a_bulk_load_is_never_seen_without_its_labels() -> Result<()> {
         let fork = db.session().fork("between").await?;
         assert_eq!(count(&fork, "(:P)-[r:NEXT]->(:P)").await?, 1, "{at}: fork");
     }
+    Ok(())
+}
+
+/// The step that shows a load is one for transactions too. One begun after it
+/// finds the rows, their keys and their edges, and is free to delete what an
+/// edge of the load joins; one begun before never does, and is refused where it
+/// clashes with the load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_sees_a_bulk_load_as_soon_as_a_statement_does() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Arc::new(open(dir.path()).await?);
+    let session = db.session();
+    session.run("CREATE LABEL P (k INT)").await?;
+    session.run("CREATE EDGE TYPE E FROM P TO P").await?;
+    session
+        .run("CREATE CONSTRAINT p_k ON (p:P) ASSERT p.k IS UNIQUE")
+        .await?;
+    session.run("CREATE (:P {k: 1}), (:P {k: 2})").await?;
+    db.flush().await?;
+    let stored = vids(&session, "(n:P)").await?;
+
+    let loading = db.session().tx().await?;
+    let mut bulk = loading.bulk_writer().build()?;
+    let row = HashMap::from([("k".to_string(), Value::Int(100))]);
+    let loaded = bulk.insert_vertices("P", vec![row]).await?;
+    let edge = uni_bulk::EdgeData::new(loaded[0], stored[0], HashMap::new());
+    bulk.insert_edges("E", vec![edge]).await?;
+    let before = db.session().tx().await?;
+
+    let (seen, go) = stop_at("bulk::after-show");
+    let in_between = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move {
+            reached(seen).await?;
+            let session = db.session();
+            let found = vids(&session, "(n:P {k: 100})").await?;
+            assert_eq!(found, loaded, "premise: a statement finds the load");
+
+            let ask = "MATCH (n:P {k: 100}) RETURN n.k AS k";
+            let after = session.tx().await?;
+            assert_eq!(after.query(ask).await?.rows().len(), 1, "begun after");
+            after.rollback();
+            assert_eq!(before.query(ask).await?.rows().len(), 0, "begun before");
+            let clash = async {
+                before.execute("CREATE (:P {k: 100})").await?;
+                before.commit().await
+            };
+            assert!(clash.await.is_err(), "the key of a load it did not see");
+
+            let second = session.run("CREATE (:P {k: 100})").await;
+            assert!(second.is_err(), "the key is taken");
+            session.run("MATCH (n:P {k: 1}) DETACH DELETE n").await?;
+            assert_eq!(count(&session, "(:P)-[r:E]->(:P)").await?, 0);
+            drop(go);
+            anyhow::Ok(())
+        })
+    };
+    bulk.commit().await?;
+    drop(loading);
+    tokio::time::timeout(2 * PATIENCE, in_between).await???;
+    fail::remove("bulk::after-show");
+    assert_eq!(vids(&session, "(n:P {k: 100})").await?.len(), 1);
     Ok(())
 }
 

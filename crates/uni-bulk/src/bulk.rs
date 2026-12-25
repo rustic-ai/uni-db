@@ -42,6 +42,7 @@ use uni_plugin_host::shutdown::ShutdownHandle;
 use uni_store::backend::table_names;
 use uni_store::backend::traits::{StagedAppend, StagedFilesHold};
 use uni_store::runtime::constraints::{BatchCheck, HeldKeys, Owner, SeenKeys};
+use uni_store::runtime::l0_manager::BulkVersionReservation;
 use uni_store::runtime::load_keys::LoadEntry;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::bulk_gate::GateHold;
@@ -677,9 +678,9 @@ pub struct BulkWriter {
     write_version: Option<u64>,
     /// Keeps `write_version` recorded as not yet visible, so every version
     /// ceiling captured before the load is visible excludes it for good;
-    /// released once the load is shown (or discarded). See
+    /// released as the load is shown ([`show_load`]) or discarded. See
     /// [`L0Manager::reserve_bulk_version`](uni_store::runtime::l0_manager::L0Manager::reserve_bulk_version).
-    version_reservation: Option<uni_store::runtime::l0_manager::BulkVersionReservation>,
+    version_reservation: Option<BulkVersionReservation>,
     /// Names this load's crash-recovery marker, so concurrent loads each keep
     /// their own and never overwrite or delete another's.
     load_id: String,
@@ -2849,18 +2850,17 @@ impl BulkWriter {
             .into());
         }
         let visible = hold.is_some();
+        // Again, for a map that was asked for since: its scan missed the tables
+        // not published then. One asked for from now on finds them all.
+        self.offer_held_keys();
         show_load(
             &self.backend.storage,
             hold,
             &self.touched_edge_types,
             &mut self.written_vids,
+            self.version_reservation.take(),
+            self.entry.take(),
         );
-        self.offer_held_keys();
-        if let Some(entry) = self.entry.take() {
-            entry.shown();
-        }
-        // Visible now: a ceiling captured from here on includes the load.
-        self.version_reservation = None;
         // Every staged file is referenced by a table version now.
         self.staged_holds.clear();
         // Announce the load and stream its events to after-phase triggers and
@@ -3163,9 +3163,19 @@ async fn flush_l0_if_buffered(writer: &Writer) -> Result<()> {
     Ok(())
 }
 
-/// Show a load hidden by [`BulkWriter::hide_load`], dropping -- under the
-/// gate's lock, so no reader sees the load without them dropped -- the cached
-/// adjacency CSRs of its edge types, which were built without its edges.
+/// Show a load hidden by [`BulkWriter::hide_load`], in one step for every
+/// reader: under the gate's lock, which each read of a table takes, it also
+///
+/// - drops the cached adjacency CSRs of the load's edge types, which were built
+///   without its edges;
+/// - drops `reservation`. While it is held, a transaction or a flush excludes
+///   the load for good, so a transaction begun after other statements saw the
+///   load would not find it;
+/// - tells the transactions begun until then, through `entry`, that they did
+///   not see the load. Last, so that a transaction which excludes the load is
+///   always told; one begun in between is told needlessly.
+///
+/// The locks these take are leaves: nobody asks for the gate while holding one.
 ///
 /// First it registers the labels of the load's vertices, `written_vids` by
 /// label, which it empties. `VidLabelsIndex` learns of vertices from
@@ -3180,13 +3190,22 @@ pub(crate) fn show_load(
     hold: Option<GateHold>,
     edge_types: &HashSet<String>,
     written_vids: &mut HashMap<String, Vec<Vid>>,
+    reservation: Option<BulkVersionReservation>,
+    entry: Option<LoadEntry>,
 ) {
+    let shown = move || {
+        drop(reservation);
+        if let Some(entry) = entry {
+            entry.shown();
+        }
+    };
     for (label, vids) in written_vids.iter_mut() {
         for vid in vids.drain(..) {
             storage.update_vid_labels_index(vid, vec![label.clone()]);
         }
     }
     let Some(hold) = hold else {
+        shown();
         return;
     };
     let schema = storage.schema_manager().schema();
@@ -3200,6 +3219,7 @@ pub(crate) fn show_load(
                 storage.invalidate_adjacency_csr(id, dir);
             }
         }
+        shown();
     });
     // Test-only seam: the load is visible, and nothing after it has run.
     fail::fail_point!("bulk::after-show");
@@ -3236,8 +3256,8 @@ pub(crate) struct Redrive {
     edge_types: HashSet<String>,
     written_vids: HashMap<String, Vec<Vid>>,
     hold: Option<GateHold>,
-    /// Released once the load is shown; see `BulkWriter::version_reservation`.
-    version_reservation: Option<uni_store::runtime::l0_manager::BulkVersionReservation>,
+    /// Released as the load is shown; see `BulkWriter::version_reservation`.
+    version_reservation: Option<BulkVersionReservation>,
     staged_holds: Vec<StagedFilesHold>,
     /// Receives the load's events once it is shown; see [`crate::events`].
     events: Option<Arc<dyn crate::events::BulkEventSink>>,
@@ -3333,20 +3353,18 @@ impl Redrive {
 
     async fn finish(mut self) {
         let visible = self.hold.is_some();
+        if let Some(writer) = &self.writer {
+            // A map built while the load was published lacks some of its rows.
+            writer.l0_manager.key_candidates().invalidate();
+        }
         show_load(
             &self.storage,
             self.hold.take(),
             &self.edge_types,
             &mut self.written_vids,
+            self.version_reservation.take(),
+            self.entry.take(),
         );
-        if let Some(writer) = &self.writer {
-            // A map built while the load was hidden lacks its rows.
-            writer.l0_manager.key_candidates().invalidate();
-        }
-        if let Some(entry) = self.entry.take() {
-            entry.shown();
-        }
-        self.version_reservation = None;
         // The load is visible from here: announce it and deliver its events,
         // as `BulkWriter::commit` does for a load it publishes itself.
         let mut events = EventDelivery::Finished;

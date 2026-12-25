@@ -2827,7 +2827,11 @@ Invariants:
   `L0Manager::reserve_bulk_version` now advances the counter and records the
   version as unpublished under the current buffer's lock (the lock every
   ceiling capture reads the counter under); `BulkVersionReservation` releases
-  it once the load is shown (or discarded). Every ceiling records the
+  it as the load is shown, under the gate's lock (`show_load`), or discarded.
+  Released after that step, a transaction or a flush manifest begun in between
+  excluded for good a load that other statements had read; and because the
+  load's keys were let go first (`LoadEntry::shown`), such a transaction could
+  commit a key of the load. Every ceiling records the
   unpublished versions at or below it and excludes them for good:
   `SnapshotView::unpublished_bulk` (transactions,
   `pinned_at_version_excluding`), `SnapshotManifest::unpublished_bulk_versions`
@@ -7099,7 +7103,7 @@ name too many entities, never too few. "Cannot be expressed" used to be read as
   edge types at a writable open (`Writer::prepare_edge_keys`, primary and fork)
   and otherwise at first use. It is extended by `L0Manager::complete_flush`,
   before the buffer leaves the pending list, and by a bulk load around its
-  publish (`BulkWriter::offer_held_keys`). A snapshot restore and a re-driven
+  publish, both times while hidden (`BulkWriter::offer_held_keys`). A snapshot restore and a re-driven
   bulk load drop all maps. Keys given up stay as stale candidates; a map with
   more than twice its built size plus 2^20 entries is rebuilt.
 

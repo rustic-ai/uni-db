@@ -345,6 +345,10 @@
 - **What makes rows visible makes their labels visible first or at once.** A bulk
   load registers them in `show_load` before it releases its hold; a restore swaps
   them in with the publish of its manifest (`ReadCut::at_publish`).
+- **A bulk load is shown in one step, `show_load`.** Under the gate's lock it
+  releases the load's version reservation and then its key entry
+  (`LoadEntry::shown`), in that order: a transaction that still excludes the load
+  must be told of its keys, and one that begins after others saw it must see it.
 - **A statement reads one state of the store.** A restore replaces tables, labels,
   edges, caches and the catalog one by one while `StoreStates`
   (`uni_store::storage::store_state`) is odd. A new way to run a statement takes
@@ -460,8 +464,9 @@
   a buffer index or `KeyCandidates` may name too many entities, never too few: a
   key a filter cannot express is looked up in memory, not treated as absent.
 - **Whatever adds rows without L0 must add their keys** to `KeyCandidates`, before
-  and after they become visible (`BulkWriter::offer_held_keys`), or invalidate the
-  maps (restore, re-driven load). Compacted edges can be found no other way.
+  the first table is published and again after the last one, before the rows are
+  shown (`BulkWriter::offer_held_keys`), or invalidate the maps (restore, re-driven
+  load). Compacted edges can be found no other way.
 - **A write that gives a key up records it** (`KeySlot::Vacant`, through
   `key_slots` and `record_*_keys`), so a commit frees the key in the main buffer.
 - **Pending buffers have no plain iterator.** Ask `L0Chain` (`find`,

@@ -357,7 +357,8 @@ pub struct L0Manager {
     // `from_view`; `None` for every manager that owns an L0 lifecycle.
     transaction: Option<Arc<RwLock<L0Buffer>>>,
     // Versions reserved by bulk loads that are not visible yet; see
-    // `reserve_bulk_version`. Locked only inside a buffer's lock, as a leaf.
+    // `reserve_bulk_version`. A leaf lock: it is taken inside a buffer's lock,
+    // and inside the bulk gate's when a load is shown.
     bulk_reserved: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     // Flushed holders of keys storage cannot be asked for. Here because a
     // buffer's keys have to reach it as the buffer leaves `pending_flush`.
