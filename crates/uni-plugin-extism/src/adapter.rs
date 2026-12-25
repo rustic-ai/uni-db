@@ -24,9 +24,10 @@ use datafusion::logical_expr::ColumnarValue;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 
-use crate::adapter_common::{acquire, call_export, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{call_guest, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batch, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -51,6 +52,7 @@ pub(crate) fn scalar_export_name(qname: &QName) -> String {
 /// memory.
 pub struct ExtismScalarFn {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     export_name: String,
     sig: FnSignature,
@@ -76,11 +78,20 @@ impl ExtismScalarFn {
     ) -> Self {
         let export_name = scalar_export_name(&qname);
         Self {
+            limits: GuestLimits::defaults(GuestRuntime::Extism, qname.to_string()),
             pool,
             qname,
             export_name,
             sig,
         }
+    }
+
+    /// Holds the calls of this adapter to `limits`, instead of the defaults of
+    /// Extism plugins.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Arc<GuestLimits>) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Build the host-side `RecordBatch` we ship to the plugin.
@@ -124,10 +135,12 @@ impl ScalarPluginFn for ExtismScalarFn {
         let batch = self.args_to_batch(args, rows)?;
         let bytes = encode_batch(&batch).map_err(extism_err_to_fn_err)?;
 
-        let mut leased = acquire(&self.pool)?;
-        // Copy out of the plugin's borrow before releasing the lease.
-        let out_bytes = call_export(leased.get_mut(), &self.export_name, bytes.as_slice())?;
-        drop(leased);
+        let out_bytes = call_guest(
+            &self.pool,
+            &self.limits,
+            &self.export_name,
+            bytes.as_slice(),
+        )?;
 
         let out_batch = decode_batch(&out_bytes)
             .map_err(extism_err_to_fn_err)?

@@ -11,19 +11,22 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use uni_common::{PluginLimits, UniError};
+use uni_plugin::limits::{GuestCall, GuestLimits, GuestRuntime};
 
 use crate::error::ExtismError;
 use crate::host_fns::HostFnRegistry;
 
-/// Host-imposed default wall-clock budget per call when the manifest does not
-/// declare `timeout_ms`. Mirrors `uni_plugin_wasm::loader::DEFAULT_TIMEOUT_MS`
-/// so the Extism and Component-Model loaders sandbox identically.
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Size of a linear-memory page, the unit of `memory_max_pages`.
+const PAGE_BYTES: u64 = 65_536;
 
-/// Host-imposed default linear-memory cap (in 64 KiB pages, = 1 GiB) when the
-/// manifest does not declare `memory_max_pages`. Mirrors
-/// `uni_plugin_wasm::loader::DEFAULT_MEMORY_MAX_PAGES`.
-const DEFAULT_MEMORY_MAX_PAGES: u32 = 16_384;
+/// Fuel for starting an instance of a plugin whose calls are not metered.
+///
+/// The runtime times and can interrupt only the call itself, not the start
+/// functions that run before it, so fuel is what ends a loop there. One unit is
+/// about one instruction: this is some ten seconds of work, where a language
+/// runtime needs milliseconds to start.
+const START_FUEL: u64 = 20_000_000_000;
 
 /// Extism host-fn surface majors this host implements.
 ///
@@ -109,6 +112,16 @@ impl ExtismPluginManifest {
     pub fn declared_capability_set(&self) -> uni_plugin::CapabilitySet {
         uni_plugin::CapabilitySet::from_manifest(self.capabilities.iter().cloned())
     }
+
+    /// The limits the manifest asks for in its own fields.
+    fn declared_limits(&self) -> PluginLimits {
+        PluginLimits {
+            call_timeout: self.timeout_ms.map(std::time::Duration::from_millis),
+            fuel_per_call: self.fuel_per_call,
+            max_memory_bytes: self.memory_max_pages.map(|n| u64::from(n) * PAGE_BYTES),
+            ..PluginLimits::default()
+        }
+    }
 }
 
 /// Result of [`ExtismLoader::prepare`] — everything the host needs to
@@ -126,6 +139,8 @@ pub struct PreparedExtismPlugin {
     /// the loader uses these for diagnostics and decides whether to
     /// reject the load or proceed with reduced functionality.
     pub denied_capabilities: Vec<String>,
+    /// What each call may use: the host's limits, lowered by the manifest's.
+    pub limits: std::sync::Arc<GuestLimits>,
 }
 
 /// Top-level Extism plugin loader.
@@ -327,6 +342,8 @@ impl ExtismLoader {
     ///
     /// - [`ExtismError::ManifestInvalid`] if the JSON doesn't parse or
     ///   doesn't match [`ExtismPluginManifest`].
+    /// - [`ExtismError::Limits`] if a limit is refused, see
+    ///   [`Self::prepare_parsed`].
     pub fn prepare(
         &self,
         manifest_json: &[u8],
@@ -353,6 +370,9 @@ impl ExtismLoader {
     /// - [`ExtismError::AbiUnsupported`] if the manifest's `abi-extism` range
     ///   names no host-supported major.
     /// - [`ExtismError::ManifestInvalid`] if that range is not valid semver.
+    /// - [`ExtismError::Limits`] if the manifest asks for more than `grants` or
+    ///   the host's defaults allow, or either side sets a limit that cannot be
+    ///   enforced; see [`GuestLimits::resolve`].
     pub fn prepare_parsed(
         &self,
         manifest: ExtismPluginManifest,
@@ -366,6 +386,13 @@ impl ExtismLoader {
         // Effective = declared ∩ granted (retains per-variant attenuation).
         let declared = manifest.declared_capability_set();
         let effective = declared.intersect(grants);
+        let limits = GuestLimits::resolve(
+            GuestRuntime::Extism,
+            manifest.id.clone(),
+            grants,
+            &manifest.declared_limits(),
+            &declared,
+        )?;
         // Shared variant-aware derivation via `CapabilitySet::denied_against`.
         let denied: Vec<String> = declared
             .denied_against(&effective)
@@ -383,6 +410,7 @@ impl ExtismLoader {
             effective,
             allowed_host_fns: allowed,
             denied_capabilities: denied,
+            limits,
         })
     }
 
@@ -399,11 +427,8 @@ impl ExtismLoader {
     /// each `host_svc` body (`kms_allows` / `secret_allows` /
     /// `network_allows`) is the defense-in-depth half.
     ///
-    /// Resource limits declared in the parsed manifest are applied to
-    /// the underlying wasmtime config: `memory_max_pages` (linear
-    /// memory cap), `timeout_ms` (per-call wall-clock), `fuel_per_call`
-    /// (instruction budget). If a field is `None`, the host's default
-    /// (no cap) applies.
+    /// `prepared.limits` are applied to the instance: its linear memory, the
+    /// time of a call and the fuel.
     ///
     /// # Errors
     ///
@@ -473,6 +498,7 @@ impl ExtismLoader {
         // importing a host fn the host did *not* offer still fails to instantiate
         // here, which is the intended link-time gate.
         let bootstrap_allowed = self.allowed_host_fn_names(host_grants);
+        let nothing = uni_plugin::CapabilitySet::new();
         let bootstrap_prepared = PreparedExtismPlugin {
             manifest: ExtismPluginManifest {
                 id: String::new(),
@@ -487,13 +513,21 @@ impl ExtismLoader {
             },
             // Only the host's quotas, NOT host_grants: bootstrap host-fn bodies
             // must grant nothing.
-            effective: uni_plugin::CapabilitySet::new().intersect(host_grants),
+            effective: nothing.intersect(host_grants),
             allowed_host_fns: bootstrap_allowed,
             denied_capabilities: Vec::new(),
+            limits: GuestLimits::resolve(
+                GuestRuntime::Extism,
+                "extism.loading",
+                host_grants,
+                &PluginLimits::default(),
+                &nothing,
+            )?,
         };
         let mut bootstrap_plugin = self.build_plugin(bytes, &bootstrap_prepared)?;
-        let parsed_manifest = crate::exports::read_manifest_export(&mut bootstrap_plugin)?;
-        drop(bootstrap_plugin);
+        let guest = begin(&bootstrap_prepared.limits)?;
+        let parsed_manifest = crate::exports::read_manifest_export(&mut bootstrap_plugin, &guest)?;
+        drop((bootstrap_plugin, guest));
 
         // Rewrite the registrar's plugin id to match the manifest. The
         // caller supplies a placeholder id (e.g., `"extism.loading"`)
@@ -522,8 +556,9 @@ impl ExtismLoader {
         // parses of the same wasm export, so the second pass added no
         // signal.
         let mut leased = crate::pool::PooledInstance::acquire(std::sync::Arc::clone(&pool))?;
-        let registration = crate::exports::read_register_export(leased.get_mut())?;
-        drop(leased);
+        let guest = begin(&prepared.limits)?;
+        let registration = crate::exports::read_register_export(leased.get_mut(), &guest)?;
+        drop((leased, guest));
 
         let mut scalars_registered: Vec<String> = Vec::new();
         let mut aggregates_registered: Vec<String> = Vec::new();
@@ -536,11 +571,14 @@ impl ExtismLoader {
                 crate::exports::RegistrationEntry::Scalar { qname, signature } => {
                     let parsed_qname = parse_entry_qname(&qname)?;
                     let sig = crate::wire_translate::wire_fn_sig_to_internal(&signature)?;
-                    let adapter = std::sync::Arc::new(crate::adapter::ExtismScalarFn::new(
-                        std::sync::Arc::clone(&pool),
-                        parsed_qname.clone(),
-                        sig.clone(),
-                    ));
+                    let adapter = std::sync::Arc::new(
+                        crate::adapter::ExtismScalarFn::new(
+                            std::sync::Arc::clone(&pool),
+                            parsed_qname.clone(),
+                            sig.clone(),
+                        )
+                        .with_limits(std::sync::Arc::clone(&prepared.limits)),
+                    );
                     registrar
                         .scalar_fn(parsed_qname, sig, adapter)
                         .map_err(ExtismError::Registration)?;
@@ -553,12 +591,14 @@ impl ExtismLoader {
                 } => {
                     let parsed_qname = parse_entry_qname(&qname)?;
                     let sig = crate::wire_translate::wire_agg_sig_to_internal(&signature, &state)?;
-                    let adapter =
-                        std::sync::Arc::new(crate::adapter_aggregate::ExtismAggregateFn::new(
+                    let adapter = std::sync::Arc::new(
+                        crate::adapter_aggregate::ExtismAggregateFn::new(
                             std::sync::Arc::clone(&pool),
                             parsed_qname.clone(),
                             sig.clone(),
-                        ));
+                        )
+                        .with_limits(std::sync::Arc::clone(&prepared.limits)),
+                    );
                     registrar
                         .aggregate_fn(parsed_qname, sig, adapter)
                         .map_err(ExtismError::Registration)?;
@@ -578,12 +618,14 @@ impl ExtismLoader {
                         &mode,
                         &null_handling,
                     )?;
-                    let adapter =
-                        std::sync::Arc::new(crate::adapter_procedure::ExtismProcedure::new(
+                    let adapter = std::sync::Arc::new(
+                        crate::adapter_procedure::ExtismProcedure::new(
                             std::sync::Arc::clone(&pool),
                             parsed_qname.clone(),
                             sig.clone(),
-                        ));
+                        )
+                        .with_limits(std::sync::Arc::clone(&prepared.limits)),
+                    );
                     registrar
                         .procedure(parsed_qname, sig, adapter)
                         .map_err(ExtismError::Registration)?;
@@ -602,13 +644,15 @@ impl ExtismLoader {
                         ))
                     })?;
                     let sig = build_algorithm_signature(&args, &yields)?;
-                    let adapter =
-                        std::sync::Arc::new(crate::adapter_algorithm::ExtismAlgorithm::new(
+                    let adapter = std::sync::Arc::new(
+                        crate::adapter_algorithm::ExtismAlgorithm::new(
                             std::sync::Arc::clone(&pool),
                             registry,
                             parsed_qname.clone(),
                             sig,
-                        ));
+                        )
+                        .with_limits(std::sync::Arc::clone(&prepared.limits)),
+                    );
                     registrar
                         .algorithm(parsed_qname, adapter)
                         .map_err(ExtismError::Registration)?;
@@ -626,6 +670,7 @@ impl ExtismLoader {
                 .map(|c| format!("{c:?}"))
                 .collect(),
             denied_capabilities: prepared.denied_capabilities,
+            limits: prepared.limits.in_force(),
             scalars_registered,
             aggregates_registered,
             procedures_registered,
@@ -633,6 +678,14 @@ impl ExtismLoader {
             pool,
         })
     }
+}
+
+/// Opens a call of the load itself.
+fn begin(limits: &std::sync::Arc<GuestLimits>) -> Result<GuestCall, ExtismError> {
+    limits.begin().map_err(|e| match UniError::recover(&e) {
+        Some(limit) => ExtismError::Limits(limit),
+        None => ExtismError::ResourceLimit(e.to_string()),
+    })
 }
 
 /// Parse a registration entry's qname, mapping a parse failure to
@@ -703,14 +756,13 @@ fn build_plugin_from_parts(
 ) -> Result<extism::Plugin, ExtismError> {
     let manifest = build_extism_manifest(bytes, prepared);
     let mut builder = extism::PluginBuilder::new(manifest).with_wasi(true);
-    let granted_fuel = lowest_quota(&prepared.effective, |c| match c {
-        uni_plugin::Capability::FuelPerCall(fuel) => Some(*fuel),
-        _ => None,
-    });
-    let declared_fuel = prepared.manifest.fuel_per_call;
-    if let Some(fuel) = declared_fuel.into_iter().chain(granted_fuel).min() {
-        builder = builder.with_fuel_limit(fuel);
-    }
+    builder = match prepared.limits.fuel_per_call() {
+        Some(fuel) => builder.with_fuel_limit(fuel),
+        // The start of an instance can only be limited along with its calls.
+        None => builder
+            .with_fuel_limit(u64::MAX)
+            .with_initialization_fuel_limit(START_FUEL),
+    };
     let mut selected: Vec<extism::Function> = Vec::with_capacity(prepared.allowed_host_fns.len());
     for fn_name in &prepared.allowed_host_fns {
         let function = runtime_fns.get(fn_name).ok_or_else(|| {
@@ -727,44 +779,12 @@ fn build_plugin_from_parts(
         .map_err(|e| ExtismError::Instantiate(e.to_string()))
 }
 
-/// The lowest value of one quota in `effective`.
-fn lowest_quota(
-    effective: &uni_plugin::CapabilitySet,
-    value: impl Fn(&uni_plugin::Capability) -> Option<u64>,
-) -> Option<u64> {
-    effective.iter().filter_map(value).min()
-}
-
 fn build_extism_manifest(bytes: &[u8], prepared: &PreparedExtismPlugin) -> extism::Manifest {
-    // Apply the host memory cap and wall-clock timeout UNCONDITIONALLY: an
-    // undeclared limit resolves to the host default rather than "unbounded", so
-    // an untrusted manifest cannot opt out of its own sandbox (a manifest with
-    // all limits `None` previously ran with no memory cap and no timeout).
-    // Mirrors the Component-Model loader's `EffectiveLimits::resolve`. A plugin
-    // may still declare a *larger* value if it genuinely needs one. (review H15)
-    // A quota the host granted is a ceiling over both.
-    let plugin_manifest = &prepared.manifest;
-    let granted_pages = lowest_quota(&prepared.effective, |c| match c {
-        uni_plugin::Capability::MemoryBytes(bytes) => Some(bytes / 65_536),
-        _ => None,
-    })
-    .map_or(u32::MAX, |pages| u32::try_from(pages).unwrap_or(u32::MAX));
-    let granted_ms = lowest_quota(&prepared.effective, |c| match c {
-        uni_plugin::Capability::WallClockMillisPerCall(ms) => Some(*ms),
-        _ => None,
-    })
-    .unwrap_or(u64::MAX);
-    let pages = plugin_manifest
-        .memory_max_pages
-        .unwrap_or(DEFAULT_MEMORY_MAX_PAGES)
-        .min(granted_pages);
-    let ms = plugin_manifest
-        .timeout_ms
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .min(granted_ms);
+    // Always both: an undeclared limit is the host's or the default, never
+    // "unbounded", so a manifest cannot opt out of its own sandbox (review H15).
     extism::Manifest::new([extism::Wasm::data(bytes.to_vec())])
-        .with_memory_max(pages)
-        .with_timeout(std::time::Duration::from_millis(ms))
+        .with_memory_max(prepared.limits.memory_pages())
+        .with_timeout(prepared.limits.call_timeout())
 }
 
 fn build_pool(
@@ -785,7 +805,14 @@ fn build_pool(
         move || build_plugin_from_parts(&bytes, &prepared, &runtime_fns)
     };
 
-    let pool = crate::pool::ExtismInstancePool::new(crate::pool::PoolConfig::default(), factory)?;
+    // As large as the plugin's concurrent calls, which are counted before an
+    // instance is asked for: the pool itself never refuses one.
+    let calls = prepared.limits.in_force().max_concurrent_calls;
+    let config = crate::pool::PoolConfig {
+        max_instances: calls.map_or(usize::MAX, |n| n as usize),
+        ..crate::pool::PoolConfig::default()
+    };
+    let pool = crate::pool::ExtismInstancePool::new(config, factory)?;
     Ok(std::sync::Arc::new(pool))
 }
 
@@ -804,6 +831,8 @@ pub struct LoadOutcome {
     pub effective_capabilities: Vec<String>,
     /// Capabilities the plugin requested but the host did not grant.
     pub denied_capabilities: Vec<String>,
+    /// The limits each call runs under.
+    pub limits: PluginLimits,
     /// Qnames registered as scalar fns.
     pub scalars_registered: Vec<String>,
     /// Qnames registered as aggregate fns.
@@ -825,6 +854,7 @@ impl std::fmt::Debug for LoadOutcome {
             .field("version", &self.version)
             .field("effective_capabilities", &self.effective_capabilities)
             .field("denied_capabilities", &self.denied_capabilities)
+            .field("limits", &self.limits)
             .field("scalars_registered", &self.scalars_registered)
             .field("aggregates_registered", &self.aggregates_registered)
             .field("procedures_registered", &self.procedures_registered)
@@ -1048,18 +1078,18 @@ mod tests {
         let m = build_extism_manifest(b"\0asm", &prep);
         assert_eq!(
             m.memory.max_pages,
-            Some(DEFAULT_MEMORY_MAX_PAGES),
+            Some(16_384),
             "undeclared memory cap must fall back to the host default"
         );
         assert_eq!(
             m.timeout_ms,
-            Some(DEFAULT_TIMEOUT_MS),
+            Some(30_000),
             "undeclared timeout must fall back to the host default"
         );
     }
 
-    /// A manifest may still request its own (e.g. larger) limits — those are
-    /// honored rather than overwritten by the default.
+    /// A manifest may request its own, lower limits — those are honored rather
+    /// than overwritten by the default.
     #[test]
     fn declared_limits_are_honored() {
         let l = ExtismLoader::new();
@@ -1070,8 +1100,8 @@ mod tests {
         assert_eq!(m.timeout_ms, Some(500));
     }
 
-    /// A quota the host granted is a ceiling over a declared limit and over the
-    /// default, and never raises either.
+    /// A quota the host granted replaces the default, and a manifest asking for
+    /// more than it does not load.
     #[test]
     fn host_quotas_lower_the_limits() {
         let l = ExtismLoader::new();
@@ -1079,15 +1109,22 @@ mod tests {
             Capability::MemoryBytes(3 * 65_536),
             Capability::WallClockMillisPerCall(200),
         ]);
-        for limits in [
-            "",
-            r#", "memory_max_pages": 64, "timeout_ms": 500"#,
-            r#", "memory_max_pages": 2, "timeout_ms": 100"#,
-        ] {
-            let json = format!(
+        let json = |limits: &str| {
+            format!(
                 r#"{{ "id": "ai.example.test", "version": "1.0.0", "capabilities": []{limits} }}"#
-            );
-            let prep = l.prepare(json.as_bytes(), &quotas).unwrap();
+            )
+        };
+        for greedy in [r#", "memory_max_pages": 64"#, r#", "timeout_ms": 500"#] {
+            assert!(matches!(
+                l.prepare(json(greedy).as_bytes(), &quotas),
+                Err(ExtismError::Limits(UniError::PluginRefused {
+                    reason: uni_common::PluginRefusal::LimitAboveHost,
+                    ..
+                }))
+            ));
+        }
+        for limits in ["", r#", "memory_max_pages": 2, "timeout_ms": 100"#] {
+            let prep = l.prepare(json(limits).as_bytes(), &quotas).unwrap();
             let m = build_extism_manifest(b"\0asm", &prep);
             let declared = &prep.manifest;
             assert_eq!(

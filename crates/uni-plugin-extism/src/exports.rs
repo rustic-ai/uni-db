@@ -17,7 +17,10 @@
 //! exercised end-to-end by the M6a.1.7 example plugin.
 
 use serde::{Deserialize, Serialize};
+use uni_common::UniError;
+use uni_plugin::limits::GuestCall;
 
+use crate::adapter_common::call_export;
 use crate::error::ExtismError;
 use crate::loader::ExtismPluginManifest;
 
@@ -174,11 +177,13 @@ pub fn parse_registration_json(bytes: &[u8]) -> Result<RegistrationManifest, Ext
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export doesn't exist or the
 ///   underlying Extism call fails.
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
 /// - [`ExtismError::ManifestInvalid`] if the returned JSON is malformed.
 pub fn read_manifest_export(
     plugin: &mut extism::Plugin,
+    guest: &GuestCall,
 ) -> Result<ExtismPluginManifest, ExtismError> {
-    let bytes = read_required_export(plugin, "manifest")?;
+    let bytes = read_required_export(plugin, guest, "manifest")?;
     parse_manifest_json(&bytes)
 }
 
@@ -191,16 +196,21 @@ pub fn read_manifest_export(
 /// # Errors
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export is absent or the call fails.
-fn read_required_export(plugin: &mut extism::Plugin, export: &str) -> Result<Vec<u8>, ExtismError> {
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
+fn read_required_export(
+    plugin: &mut extism::Plugin,
+    guest: &GuestCall,
+    export: &str,
+) -> Result<Vec<u8>, ExtismError> {
     if !plugin.function_exists(export) {
         return Err(ExtismError::InvalidPlugin(format!(
             "plugin does not export required `{export}` function"
         )));
     }
-    plugin
-        .call::<&str, &[u8]>(export, "")
-        .map(<[u8]>::to_vec)
-        .map_err(|e| ExtismError::InvalidPlugin(format!("call {export}: {e}")))
+    call_export(plugin, guest, export, &[]).map_err(|e| match UniError::recover(&e) {
+        Some(limit) => ExtismError::Limits(limit),
+        None => ExtismError::InvalidPlugin(format!("call {export}: {e}")),
+    })
 }
 
 /// Call a live plugin's `register` export and parse the response.
@@ -214,11 +224,13 @@ fn read_required_export(plugin: &mut extism::Plugin, export: &str) -> Result<Vec
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export doesn't exist or the
 ///   underlying Extism call fails.
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
 /// - [`ExtismError::OutputDecode`] if the returned JSON is malformed.
 pub fn read_register_export(
     plugin: &mut extism::Plugin,
+    guest: &GuestCall,
 ) -> Result<RegistrationManifest, ExtismError> {
-    let bytes = read_required_export(plugin, "register")?;
+    let bytes = read_required_export(plugin, guest, "register")?;
     parse_registration_json(&bytes)
 }
 
