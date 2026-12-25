@@ -34,6 +34,7 @@ use arrow_array::{Array as _, LargeBinaryArray, RecordBatch, UInt64Array};
 use futures::StreamExt as _;
 use parking_lot::{Mutex, RwLock};
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, PropertyMeta, Schema};
 use uni_common::{Properties, Value, semantics};
 
@@ -74,6 +75,22 @@ impl<'a> Owner<'a> {
             Owner::Label(_) => "label",
             Owner::EdgeType(_) => "edge type",
         }
+    }
+
+    /// What a message calls a label or edge type the caller may not be shown;
+    /// `None` if it may ([`names::may_show`]).
+    ///
+    /// Whoever writes a vertex by one of its labels meets the constraints of
+    /// the others, which the policies may bar from reading. The refusal then
+    /// says no more of the constraint than its kind: the constraint's name, its
+    /// properties and the holder of a key tell of the label too.
+    #[must_use]
+    pub fn hidden(&self) -> Option<&'static str> {
+        let (kind, hidden) = match self {
+            Owner::Label(_) => (NameKind::Label, "a label that is not shown"),
+            Owner::EdgeType(_) => (NameKind::EdgeType, "an edge type that is not shown"),
+        };
+        (!names::may_show(kind, self.name())).then_some(hidden)
     }
 
     fn is_edge(&self) -> bool {
@@ -340,15 +357,18 @@ pub fn check_row(
             if let Some(value) = props.get(prop)
                 && let Err(e) = meta.r#type.check_vector_dims(value)
             {
-                return Some(anyhow!(
-                    "vector dimension mismatch: property '{name}.{prop}': {e}"
-                ));
+                return Some(match owner.hidden() {
+                    Some(hidden) => anyhow!("vector dimension mismatch: a property of {hidden}"),
+                    None => anyhow!("vector dimension mismatch: property '{name}.{prop}': {e}"),
+                });
             }
             (meta.required_on_write() && absent(prop) && !filled_later(prop)).then(|| {
-                violation(format!(
-                    "NOT NULL constraint violation: Property '{prop}' cannot be null for {kind} \
-                     '{name}'"
-                ))
+                refusal(owner, "NOT NULL", || {
+                    format!(
+                        "NOT NULL constraint violation: Property '{prop}' cannot be null for \
+                         {kind} '{name}'"
+                    )
+                })
             })
         };
         // The first by name, so that a row breaking two always reports the same.
@@ -388,32 +408,52 @@ pub fn check_presence(
     match rule {
         ConstraintType::Unique { .. } => Ok(()),
         ConstraintType::NodeKey { properties } => match properties.iter().find(|p| absent(p)) {
-            Some(prop) => Err(violation(format!(
-                "NODE KEY constraint '{constraint}' violated: property '{prop}' must exist and be \
-                 non-null for {kind} '{name}'"
-            ))),
+            Some(prop) => Err(refusal(owner, "NODE KEY", || {
+                format!(
+                    "NODE KEY constraint '{constraint}' violated: property '{prop}' must exist \
+                     and be non-null for {kind} '{name}'"
+                )
+            })),
             None => Ok(()),
         },
-        ConstraintType::Exists { property } if absent(property) => Err(violation(format!(
-            "EXISTS constraint '{constraint}' violated: property '{property}' must exist for \
-             {kind} '{name}'"
-        ))),
+        ConstraintType::Exists { property } if absent(property) => {
+            Err(refusal(owner, "EXISTS", || {
+                format!(
+                    "EXISTS constraint '{constraint}' violated: property '{property}' must exist \
+                     for {kind} '{name}'"
+                )
+            }))
+        }
         ConstraintType::Exists { .. } => Ok(()),
         ConstraintType::Check { expression } => {
-            if uni_common::core::check_constraint::evaluate(expression, props)? {
+            let holds =
+                uni_common::core::check_constraint::evaluate(expression, props).map_err(|e| {
+                    match owner.hidden() {
+                        Some(hidden) => {
+                            anyhow!("a CHECK constraint on {hidden} cannot compare the values")
+                        }
+                        None => e,
+                    }
+                })?;
+            if holds {
                 Ok(())
             } else {
-                Err(violation(format!(
-                    "CHECK constraint '{constraint}' violated: expression '{expression}' \
-                     evaluated to false for {kind} '{name}'"
-                )))
+                Err(refusal(owner, "CHECK", || {
+                    format!(
+                        "CHECK constraint '{constraint}' violated: expression '{expression}' \
+                         evaluated to false for {kind} '{name}'"
+                    )
+                }))
             }
         }
         // It cannot be enforced, so the row is refused rather than stored in
         // possible violation of it.
-        _ => Err(violation(format!(
-            "constraint '{constraint}' on {kind} '{name}' has a kind this version cannot enforce"
-        ))),
+        _ => Err(refusal(owner, "unknown", || {
+            format!(
+                "constraint '{constraint}' on {kind} '{name}' has a kind this version cannot \
+                 enforce"
+            )
+        })),
     }
 }
 
@@ -468,12 +508,29 @@ pub fn duplicate_key(
     } else {
         format!("{place}: ")
     };
-    violation(format!(
-        "{place}Duplicate composite key for {} '{}' ({rule} constraint '{constraint}' violated): \
-         {shown} is held by {holder}",
-        owner.kind(),
-        owner.name(),
-    ))
+    violation(match owner.hidden() {
+        Some(hidden) => format!("{place}{}", broken(rule, hidden)),
+        None => format!(
+            "{place}Duplicate composite key for {} '{}' ({rule} constraint '{constraint}' \
+             violated): {shown} is held by {holder}",
+            owner.kind(),
+            owner.name(),
+        ),
+    })
+}
+
+/// The refusal of a row by a constraint of the kind `rule` on `owner`:
+/// `message`, or only the kind if the caller may not be shown the owner
+/// ([`Owner::hidden`]).
+fn refusal(owner: Owner<'_>, rule: &str, message: impl FnOnce() -> String) -> anyhow::Error {
+    violation(match owner.hidden() {
+        Some(hidden) => broken(rule, hidden),
+        None => message(),
+    })
+}
+
+fn broken(rule: &str, hidden: &str) -> String {
+    format!("the row breaks a constraint ({rule}) on {hidden}")
 }
 
 /// Characters of a key member shown in an error: enough to recognize a value,
@@ -1344,6 +1401,97 @@ mod tests {
             .map(|(n, v)| ((*n).to_string(), v.clone()))
             .collect();
         serialize_constraint_key("L", &values)
+    }
+
+    /// Every refusal of a row by a constraint of `owner`, with its kind.
+    fn refusals(owner: Owner<'_>) -> Vec<(&'static str, String)> {
+        let target = match owner {
+            Owner::Label(name) => ConstraintTarget::Label(name.to_owned()),
+            Owner::EdgeType(name) => ConstraintTarget::EdgeType(name.to_owned()),
+        };
+        let field = "field_p".to_owned();
+        let present = |value: Value| Properties::from([(field.clone(), value)]);
+        let one = |rule: ConstraintType, props: &Properties| {
+            check_presence("name_of_it", &rule, owner, props)
+                .unwrap_err()
+                .to_string()
+        };
+        let check = || ConstraintType::Check {
+            expression: "n.field_p >= 7".to_owned(),
+        };
+        let key = |constraint_type: ConstraintType| {
+            let mut schema = Schema::default();
+            schema
+                .constraints
+                .push(uni_common::core::schema::Constraint {
+                    name: "name_of_it".to_owned(),
+                    constraint_type,
+                    target: target.clone(),
+                    enabled: true,
+                });
+            let props = present(Value::Int(3));
+            let keys = check_row(&schema, owner, &props, &|_| false).unwrap();
+            duplicate_key(&schema, owner, &keys[0], "vertex 12345", "at row 4").to_string()
+        };
+        let properties = vec![field.clone()];
+        let absent = Properties::new();
+        vec![
+            (
+                "NODE KEY",
+                one(
+                    ConstraintType::NodeKey {
+                        properties: properties.clone(),
+                    },
+                    &absent,
+                ),
+            ),
+            (
+                "EXISTS",
+                one(
+                    ConstraintType::Exists {
+                        property: field.clone(),
+                    },
+                    &absent,
+                ),
+            ),
+            ("CHECK", one(check(), &present(Value::Int(3)))),
+            (
+                "UNIQUE",
+                key(ConstraintType::Unique {
+                    properties: properties.clone(),
+                }),
+            ),
+            ("NODE KEY", key(ConstraintType::NodeKey { properties })),
+        ]
+    }
+
+    #[test]
+    fn a_refusal_tells_of_a_constraint_only_what_the_caller_may_read() {
+        use uni_common::core::names::{MayShow, sync_scope};
+        for owner in [Owner::Label("Secret"), Owner::EdgeType("Secret")] {
+            for (rule, error) in sync_scope(MayShow::all(), || refusals(owner)) {
+                for part in [rule, "Secret", "name_of_it", "field_p"] {
+                    assert!(error.contains(part), "{part}: {error}");
+                }
+            }
+            let barred = MayShow::only(|_, name| name != "Secret");
+            // Outside a scope nobody knows who asks.
+            let refused = sync_scope(barred, || refusals(owner))
+                .into_iter()
+                .chain(refusals(owner));
+            for (rule, error) in refused {
+                assert!(error.contains(rule), "{rule}: {error}");
+                assert!(error.contains("that is not shown"), "{error}");
+                for part in ["Secret", "name_of_it", "field_p", "12345"] {
+                    assert!(!error.contains(part), "{part}: {error}");
+                }
+            }
+        }
+        let other = MayShow::only(|kind, _| kind == NameKind::Label);
+        sync_scope(other, || {
+            assert!(Owner::Label("X").hidden().is_none());
+            assert!(Owner::EdgeType("X").hidden().is_some());
+        });
     }
 
     #[test]

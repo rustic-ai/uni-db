@@ -14,6 +14,7 @@
 
 // Rust guideline compliant
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1021,12 +1022,124 @@ async fn authz_a_taken_index_name_does_not_name_a_barred_label() -> Result<()> {
     register(&db)?;
     let owner = as_user(&db, "owner");
     let barred = as_user(&db, "barred");
-    // There is one of this name on `Secret`.
-    let taken = "CREATE INDEX secret_t FOR (d:Doc) ON (d.t)";
-    let error = barred.run(taken).await.map(drop).unwrap_err().to_string();
-    assert!(error.contains("already exists"), "{error}");
-    assert!(!error.contains("Secret"), "{error}");
-    let error = owner.run(taken).await.map(drop).unwrap_err().to_string();
+    // There is one of this name on `Secret`, of the same kind or another.
+    for taken in [
+        "CREATE INDEX secret_t FOR (d:Doc) ON (d.t)",
+        "CREATE INDEX secret_fts FOR (d:Doc) ON (d.t)",
+        "CREATE FULLTEXT INDEX secret_t FOR (d:Doc) ON EACH [d.t]",
+        "CREATE FULLTEXT INDEX secret_fts FOR (d:Doc) ON EACH [d.t]",
+    ] {
+        let error = barred.run(taken).await.map(drop).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{taken}: {error}");
+        assert!(!error.contains("Secret"), "{taken}: {error}");
+        let error = owner.run(taken).await.map(drop).unwrap_err().to_string();
+        assert!(error.contains("Secret"), "{taken}: {error}");
+    }
+    Ok(())
+}
+
+/// Checks the refusal of a write by a constraint of the kind `rule` on `Secret`:
+/// to whom it `shows` the label, the constraint and its property.
+fn check_refusal<T>(result: uni_db::Result<T>, rule: &str, shows: bool, at: &str) {
+    let Err(error) = result else {
+        panic!("{at}: accepted");
+    };
+    let text = error.to_string();
+    let at = format!("{at}: {text}");
+    assert!(matches!(error, UniError::Constraint { .. }), "{at}");
+    assert!(text.contains(rule), "{at}");
+    assert_eq!(text.contains("Secret"), shows, "{at}");
+    if !shows {
+        // The names of its constraints and of its properties.
+        assert!(!text.contains("secret_"), "{at}");
+        assert!(!text.contains("sp_"), "{at}");
+    }
+}
+
+/// A vertex that is `Plain` and `Secret` is written by who may read `Plain`,
+/// and held to the constraints of `Secret`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_a_broken_constraint_does_not_name_a_barred_label() -> Result<()> {
+    let db = Uni::temporary().build().await?;
+    let mut secret = db
+        .schema()
+        .label("Plain")
+        .property_nullable("t", DataType::String)
+        .done()
+        .label("Secret")
+        .property("sp_n", DataType::Int64);
+    for property in ["sp_u", "sp_k", "sp_e", "sp_c", "sp_late"] {
+        secret = secret.property_nullable(property, DataType::Int64);
+    }
+    secret.apply().await?;
+    let session = db.session();
+    session
+        .run(
+            "UNWIND [1, 2] AS i \
+             CREATE (:Plain:Secret {t: toString(i), sp_n: i, sp_u: i, sp_k: i, sp_e: i, sp_c: i})",
+        )
+        .await?;
+    for ddl in [
+        "CREATE CONSTRAINT secret_u ON (s:Secret) ASSERT s.sp_u IS UNIQUE",
+        "CREATE CONSTRAINT secret_k ON (s:Secret) ASSERT s.sp_k IS NODE KEY",
+        "CREATE CONSTRAINT secret_e ON (s:Secret) ASSERT EXISTS(s.sp_e)",
+        "CREATE CONSTRAINT secret_c ON (s:Secret) ASSERT s.sp_c >= 0",
+    ] {
+        session.run(ddl).await?;
+    }
+    let incomplete = || vec![HashMap::from([("sp_u".to_owned(), Value::Int(9))])];
+    // Every name is shown where no policy is registered.
+    let refused = session.run("CREATE (:Secret {sp_u: 9})").await;
+    check_refusal(refused, "NOT NULL", true, "no policy");
+    let tx = session.tx().await?;
+    let mut bulk = tx.bulk_writer().build()?;
+    let error = bulk.insert_vertices("Secret", incomplete()).await;
+    assert!(error.unwrap_err().to_string().contains("Secret"));
+    bulk.abort().await?;
+    drop(tx);
+
+    register(&db)?;
+    let owner = as_user(&db, "owner");
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        for (user, shows) in [("barred", false), ("owner", true)] {
+            let session = as_user(&db, user);
+            for (rule, change) in [
+                ("NOT NULL", "SET p.sp_n = null"),
+                ("NOT NULL", "REMOVE p.sp_n"),
+                ("UNIQUE", "SET p.sp_u = 1"),
+                ("NODE KEY", "SET p.sp_k = 1"),
+                ("NODE KEY", "REMOVE p.sp_k"),
+                ("EXISTS", "REMOVE p.sp_e"),
+                ("CHECK", "SET p.sp_c = -1"),
+            ] {
+                let refused = session
+                    .run(&format!("MATCH (p:Plain {{t: '2'}}) {change}"))
+                    .await;
+                let at = format!("{user}: flushed={flushed}: {change}");
+                check_refusal(refused, rule, shows, &at);
+            }
+            // Declared while the transaction is open, so its commit is refused.
+            let tx = session.tx().await?;
+            tx.execute("MATCH (p:Plain {t: '2'}) SET p.sp_late = -1")
+                .await?;
+            owner
+                .run("CREATE CONSTRAINT secret_late ON (s:Secret) ASSERT s.sp_late >= 0")
+                .await?;
+            let at = format!("{user}: flushed={flushed}: commit");
+            check_refusal(tx.commit().await, "CHECK", shows, &at);
+            owner.run("DROP CONSTRAINT secret_late").await?;
+        }
+    }
+
+    // A load of the label by who may write it.
+    let tx = owner.tx().await?;
+    let mut bulk = tx.bulk_writer().build()?;
+    let error = bulk.insert_vertices("Secret", incomplete()).await;
+    let error = error.unwrap_err().to_string();
     assert!(error.contains("Secret"), "{error}");
+    bulk.abort().await?;
     Ok(())
 }

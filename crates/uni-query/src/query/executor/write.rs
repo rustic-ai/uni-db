@@ -1670,6 +1670,13 @@ impl Executor {
             }
             .into()
         };
+        // A refusal by a row shows its values.
+        let refuse_row = |reason: String| {
+            refuse(match owner.hidden() {
+                Some(_) => "a row that is not shown violates it".to_owned(),
+                None => reason,
+            })
+        };
         let rule = &constraint.constraint_type;
         let names: Vec<String> = match rule {
             ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
@@ -1728,7 +1735,7 @@ impl Executor {
         for batch in &batches {
             for (id, props) in rows_of(batch)? {
                 if let Err(e) = check_presence(&constraint.name, rule, owner, &props) {
-                    return Err(refuse(format!(
+                    return Err(refuse_row(format!(
                         "{noun} {id} has {}, which it refuses ({e}); fix or delete that {noun} \
                          first",
                         shown(&props)
@@ -1763,7 +1770,7 @@ impl Executor {
                 if let Some(other) = holders.insert(key, id)
                     && other != id
                 {
-                    return Err(refuse(format!(
+                    return Err(refuse_row(format!(
                         "{nouns} {other} and {id} both have {}; remove the duplicates first",
                         shown(&props)
                     )));

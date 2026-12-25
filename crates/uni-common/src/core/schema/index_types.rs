@@ -1243,7 +1243,7 @@ impl Schema {
         {
             return None;
         }
-        let on = if !names::may_show(NameKind::Label, existing.label()) {
+        let on = if !self.may_show_indexed(existing.label()) {
             "a label that is not shown".to_owned()
         } else if same_kind {
             format!("{}({})", existing.label(), existing.properties().join(", "))
@@ -1254,6 +1254,15 @@ impl Schema {
             "an index named '{}' already exists on {on}; drop it first or choose another name",
             index.name()
         ))
+    }
+
+    /// Whether the caller may be shown `name`, the label or relationship type
+    /// an index is on: as each that it names.
+    fn may_show_indexed(&self, name: &str) -> bool {
+        let is_type = self.resolve_edge_type(name).is_some();
+        let is_label = !is_type || self.resolve_label(name).is_some();
+        (!is_type || names::may_show(NameKind::EdgeType, name))
+            && (!is_label || names::may_show(NameKind::Label, name))
     }
 
     /// Whether the catalog already records a scalar index named as `config`,
@@ -1611,6 +1620,38 @@ mod point_and_refusal_tests {
             );
         }
         schema
+    }
+
+    /// The name of an index on a relationship type is taken too.
+    #[test]
+    fn a_taken_index_name_tells_of_its_type_who_may_read_it() {
+        use crate::core::names::{MayShow, sync_scope};
+        let mut schema = Schema::default();
+        schema.edge_types.insert(
+            "HID".into(),
+            EdgeTypeMeta {
+                id: 1,
+                src_labels: vec![],
+                dst_labels: vec![],
+                state: SchemaElementState::Active,
+                description: None,
+                endpoint_conformance: EndpointConformance::Unverified,
+            },
+        );
+        let on_type = ScalarIndexConfig {
+            label: "HID".into(),
+            ..config("w")
+        };
+        schema.indexes.push(IndexDefinition::Scalar(on_type));
+        let clash = |may_show| {
+            sync_scope(may_show, || schema.scalar_index_name_clash(&config("w"))).unwrap()
+        };
+        assert!(clash(MayShow::all()).contains("HID(w)"));
+        let no_types = MayShow::only(|kind, _| kind == NameKind::Label);
+        assert!(!clash(no_types).contains("HID"));
+        // It is no label, so what the caller may read of labels is no matter.
+        let no_labels = MayShow::only(|kind, _| kind == NameKind::EdgeType);
+        assert!(clash(no_labels).contains("HID(w)"));
     }
 
     /// A key with a space or a hyphen is a key.

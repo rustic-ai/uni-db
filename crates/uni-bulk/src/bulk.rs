@@ -162,10 +162,13 @@ impl BulkBackend {
     /// Runs `f`, which makes the error for a name the catalog lacks, with
     /// hints kept to what the load's caller may be shown.
     fn with_hints<R>(&self, f: impl FnOnce() -> R) -> R {
-        let may_show = self
-            .authorizer()
-            .map_or_else(MayShow::all, AuthorizeLoad::may_show);
-        names::sync_scope(may_show, f)
+        names::sync_scope(self.may_show(), f)
+    }
+
+    /// Which names of the catalog an error may show the load's caller.
+    fn may_show(&self) -> MayShow {
+        self.authorizer()
+            .map_or_else(MayShow::all, AuthorizeLoad::may_show)
     }
 
     /// Track `handle` as [`Self::track_task`] says: so the database's shutdown
@@ -1111,9 +1114,8 @@ impl BulkWriter {
         // The rows have no ids yet, so there is nothing to exclude.
         let exclude = HashSet::new();
         let mut check = BatchCheck::new("at row").beside(entry.keys());
-        check
-            .check_rows(&schema, owner, rows.iter().copied(), &probe, &exclude)
-            .await?;
+        let checked = check.check_rows(&schema, owner, rows.iter().copied(), &probe, &exclude);
+        names::scope(self.backend.may_show(), checked).await?;
         if matches!(owner, Owner::Label(_)) {
             check
                 .check_ext_ids(rows.iter().copied(), &probe, &exclude)

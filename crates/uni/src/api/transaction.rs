@@ -23,6 +23,7 @@ use crate::api::session::Session;
 use crate::api::triggers::{MutationEvents, TriggerRouter, tx_id_to_u64};
 use crate::api::tx_gate::TxGate;
 use crate::shutdown::ShutdownHandle;
+use uni_common::core::names;
 use uni_common::{Result, UniError};
 use uni_locy::{DerivedFactSet, LocyConfig};
 use uni_plugin::traits::trigger::TriggerContext;
@@ -1531,24 +1532,27 @@ impl Transaction {
             flush_pending: _,
             version,
             ticket: announce_ticket,
-        } = writer_lock
-            .commit_transaction_l0_sequenced(
+        } = names::scope(
+            // The commit checks constraints declared since the statements ran.
+            uni_query::authz::Judge::new(self.plugins.clone(), None).may_show(),
+            writer_lock.commit_transaction_l0_sequenced(
                 self.tx_l0.clone(),
                 Some(self.db.config.commit_timeout),
                 Some(on_abandon),
-            )
-            .await
-            // Preserve typed commit errors (e.g. SSI `SerializationConflict` /
-            // `ConstraintConflict`) so callers can detect and retry them, instead
-            // of flattening every error into `Internal`.
-            .map_err(|e| match e.downcast::<UniError>() {
-                Ok(UniError::CommitTimeout { hint, .. }) => UniError::CommitTimeout {
-                    tx_id: self.id.clone(),
-                    hint,
-                },
-                Ok(typed) => typed,
-                Err(other) => UniError::Internal(other),
-            })?;
+            ),
+        )
+        .await
+        // Preserve typed commit errors (e.g. SSI `SerializationConflict` /
+        // `ConstraintConflict`) so callers can detect and retry them, instead
+        // of flattening every error into `Internal`.
+        .map_err(|e| match e.downcast::<UniError>() {
+            Ok(UniError::CommitTimeout { hint, .. }) => UniError::CommitTimeout {
+                tx_id: self.id.clone(),
+                hint,
+            },
+            Ok(typed) => typed,
+            Err(other) => UniError::Internal(other),
+        })?;
         if on_fork {
             self.effects.publish();
         }
