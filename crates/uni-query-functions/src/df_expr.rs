@@ -3618,6 +3618,45 @@ pub(crate) fn is_carried_datetime(text: &str) -> bool {
     uni_common::datetime::carried_instant(text).is_some()
 }
 
+/// Refuses arithmetic on a type that has none, before a row is read.
+///
+/// It is asked once nothing else has taken the operator: what joins texts or
+/// lists, moves a temporal, or is only known for each row is decided by then.
+///
+/// # Errors
+///
+/// `InvalidArgumentType` if an operand is a boolean, a text, a list or a map
+/// (TCK Quantifier1 \[15\]).
+fn check_arithmetic_types(
+    op: datafusion::logical_expr::Operator,
+    left: &datafusion::arrow::datatypes::DataType,
+    right: &datafusion::arrow::datatypes::DataType,
+) -> Result<()> {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::Operator;
+
+    let has_none = |t: &DataType| match t {
+        DataType::Boolean => true,
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(..)
+        | DataType::Struct(_) => op != Operator::Plus,
+        _ => false,
+    };
+    if has_none(left) || has_none(right) {
+        let name = crate::df_udfs::column_type_name;
+        return Err(anyhow!(
+            "SyntaxError: InvalidArgumentType - `{op}` requires numbers, got {} and {}",
+            name(left),
+            name(right)
+        ));
+    }
+    Ok(())
+}
+
 /// Coerce a binary expression's operands for type compatibility.
 fn coerce_binary_expr(
     binary: &datafusion::logical_expr::expr::BinaryExpr,
@@ -3677,7 +3716,12 @@ fn coerce_binary_expr(
         let left_is_null = left_type.is_null();
         let right_is_null = right_type.is_null();
         if left_is_null && right_is_null {
-            return Ok(lit(ScalarValue::Boolean(None)));
+            // As a boolean, the sum in `null + null + 1` would be no number.
+            return Ok(lit(if is_arithmetic {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Boolean(None)
+            }));
         }
         if left_is_null || right_is_null {
             let target = if left_is_null {
@@ -3795,6 +3839,10 @@ fn coerce_binary_expr(
                 right,
                 &right_type,
             );
+        }
+
+        if is_arithmetic {
+            check_arithmetic_types(binary.op, &left_type, &right_type)?;
         }
 
         // Type mismatch handling

@@ -4610,12 +4610,15 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
 }
 
 /// What Cypher calls the values of a column, as [`cypher_type_name`] calls one.
-fn column_type_name(data_type: &DataType) -> &'static str {
+pub(crate) fn column_type_name(data_type: &DataType) -> &'static str {
     use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
     match data_type {
         t if is_datetime_struct(t) || is_time_struct(t) => "Temporal",
         t if is_sparse_vector_struct(t) => "Vector",
         DataType::Boolean => "Boolean",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "String",
+        DataType::List(_) | DataType::LargeList(_) => "List",
+        DataType::FixedSizeList(..) => "Vector",
         t if t.is_integer() => "Integer",
         t if t.is_floating() => "Float",
         t if t.is_temporal() => "Temporal",
@@ -8189,8 +8192,10 @@ mod tests {
     fn size_error_names_the_type_not_the_value() {
         let err = cypher_size_scalar(&ScalarValue::Float64(Some(123_456.789))).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("size() is not supported"), "{msg}");
-        assert!(msg.contains("Float64"), "{msg}");
+        assert!(
+            msg.contains("size() is not supported for Float values"),
+            "{msg}"
+        );
         assert!(
             !msg.contains("123456"),
             "value leaked into the message: {msg}"

@@ -263,29 +263,9 @@ impl PhysicalExpr for QuantifierExecExpr {
         let inner_batch = RecordBatch::try_new(inner_schema, inner_columns)?;
 
         // --- Step 5: Evaluate predicate and reduce ---
-        let pred_val = self.predicate.evaluate(&inner_batch).map_err(|e| {
-            let err_msg = e.to_string();
-            if err_msg.contains("Invalid arithmetic operation") {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "SyntaxError: InvalidArgumentType - {}",
-                    err_msg
-                ))
-            } else {
-                e
-            }
-        })?;
+        let pred_val = self.predicate.evaluate(&inner_batch)?;
         let pred_array = pred_val.into_array(inner_batch.num_rows())?;
-        let pred_array = cast(&pred_array, &DataType::Boolean).map_err(|e| {
-            let err_msg = e.to_string();
-            if err_msg.contains("Invalid arithmetic operation") {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "SyntaxError: InvalidArgumentType - {}",
-                    err_msg
-                ))
-            } else {
-                datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-            }
-        })?;
+        let pred_array = cast(&pred_array, &DataType::Boolean)?;
         let pred_bools = pred_array
             .as_any()
             .downcast_ref::<BooleanArray>()

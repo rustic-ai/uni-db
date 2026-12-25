@@ -205,11 +205,54 @@ async fn arithmetic_over_a_null_literal_is_null() -> Result<()> {
         "datetime('2020-01-02T03:04:05Z') % null",
         "duration('P1D') * null",
         "null / duration('P1D')",
+        "null + null + 1",
+        "2 * (null - null)",
     ]
     .into_iter()
     .map(|e| (e, Value::Null))
     .collect();
     assert_values(&db, &cases).await;
+    Ok(())
+}
+
+/// Quantifier1 \[15\] and its like: a type that has no arithmetic is refused
+/// before a row is read, in a condition over a list as anywhere else.
+#[tokio::test]
+async fn arithmetic_on_a_type_without_any_is_refused_before_a_row_is_read() -> Result<()> {
+    let db = graph().await?;
+    for expr in [
+        "none(x IN ['Clara'] WHERE x % 2 = 0)",
+        "single(x IN [false, true] WHERE x % 2 = 0)",
+        "any(x IN ['Clara', 'Bob'] WHERE x * 2 = 0)",
+        "all(x IN ['Clara', 'Bob'] WHERE 1 - x = 0)",
+        "[x IN ['Clara'] WHERE x / 2 = 0]",
+        "'ab' % 2",
+        "true + 1",
+        "true * false",
+    ] {
+        for label in ["One", "NoSuchLabel"] {
+            let query = format!("MATCH (n:{label}) RETURN {expr} AS v");
+            let error = match db.session().query(&query).await {
+                Ok(rows) => panic!("{query}: {} rows", rows.len()),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                error.contains("SyntaxError: InvalidArgumentType"),
+                "{query}: {error}"
+            );
+        }
+    }
+    // A list of several types is only known by its elements.
+    assert_values(
+        &db,
+        &[
+            ("any(x IN [2, 'a'] WHERE x = 2)", Value::Bool(true)),
+            ("all(x IN ['a', 'b'] WHERE x + 1 <> 'c')", Value::Bool(true)),
+            ("all(x IN [null, null] WHERE x % 2 = 0)", Value::Null),
+            ("none(x IN [] WHERE x % 2 = 0)", Value::Bool(true)),
+        ],
+    )
+    .await;
     Ok(())
 }
 
