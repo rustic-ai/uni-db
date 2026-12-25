@@ -183,6 +183,13 @@ declared with no arguments gets an empty `values` and must override
 refused at its first non-empty batch rather than folding nothing. Arguments
 passed to a zero-argument aggregate are refused at planning.
 
+A label or edge type that a catalog resolves, and a label for which a replacement scan
+returns a table, is read-only: every write and every declaration of the name is refused,
+unless the schema already declares it. That holds for a replacement scan even in a session
+that has replacement scans off. A catalog that resolves a name the schema declares fails to
+register with `NameDeclared`. Both providers are asked about a written name once per
+statement.
+
 There are **22** surfaces (`SurfaceKind`). The list is asserted against the code in
 `uni_plugin::surfaces` (`assert_eq!(kinds.len(), 22)`), so it cannot drift
 silently. Three of them are refused at registration:
