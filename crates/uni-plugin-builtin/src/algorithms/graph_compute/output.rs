@@ -174,6 +174,24 @@ pub fn finish(
     vertex_batch(schema, graph, &session.finish_emitted()?)
 }
 
+/// Bytes a per-vertex guest emitted into `batch`, for its output limit.
+///
+/// Every emitted value takes eight bytes. The `nodeId` column is the host's.
+/// None for a record: a loader measures that as the value the guest returned.
+#[must_use]
+pub fn emitted_bytes(batch: &RecordBatch) -> usize {
+    let schema = batch.schema_ref();
+    if is_record_schema(schema) {
+        return 0;
+    }
+    let emitted = schema
+        .fields()
+        .iter()
+        .filter(|f| f.name() != HOST_NODE_ID_COLUMN)
+        .count();
+    emitted * batch.num_rows() * size_of::<f64>()
+}
+
 fn is_record_schema(schema: &SchemaRef) -> bool {
     !schema.fields().is_empty()
         && schema
@@ -421,6 +439,24 @@ mod tests {
         assert!(record_batch(&mut session(100), &columns, record(60, 40)).is_ok());
         let err = record_batch(&mut session(100), &columns, record(60, 41)).unwrap_err();
         assert_eq!(err.code, error::ARENA_CAP_EXCEEDED);
+    }
+
+    #[test]
+    fn only_what_a_guest_emitted_counts_as_its_output() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Float64Array::from(vec![0.0, 0.5, 1.0])),
+        ];
+        let fields = declared(&[("nodeId", "int"), ("a", "float")]).unwrap();
+        let batch = into_batch(&Arc::new(Schema::new(fields)), columns).unwrap();
+        assert_eq!(emitted_bytes(&batch), 3 * 8);
+        let record = record_batch(
+            &mut session(100),
+            &schema(&["a"]),
+            Returned::Text("abc".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(emitted_bytes(&record), 0);
     }
 
     #[test]

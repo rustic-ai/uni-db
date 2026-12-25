@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, BinaryArray, LargeBinaryArray};
 use arrow_schema::{DataType, Field};
 use datafusion::scalar::ScalarValue;
-use rhai::{Dynamic, Scope};
+use rhai::Dynamic;
 use smol_str::SmolStr;
 
 use uni_common::Value;
@@ -30,7 +30,7 @@ use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccum
 use uni_plugin::traits::scalar::ArgType;
 
 use crate::dynamic_bridge::array_row_to_dynamic;
-use crate::runtime::RhaiPluginRuntime;
+use crate::runtime::{RhaiPluginRuntime, output_bytes};
 
 /// Aggregate fn adapter — implements `AggregatePluginFn` by dispatching
 /// to four Rhai callables.
@@ -70,22 +70,18 @@ impl AggregatePluginFn for RhaiAggregateFn {
         // for any init failure (missing function, panic, type error) and
         // then corrupted every downstream call. We now capture the init
         // error and surface it on the first call to any trait method.
-        let mut scope = Scope::new();
         let init_fn = format!("{}_init", self.name);
-        let (state, init_error) = match self.runtime.engine.call_fn::<Dynamic>(
-            &mut scope,
-            &self.runtime.ast,
-            &init_fn,
-            (),
-        ) {
-            Ok(s) => (s, None),
-            Err(e) => (
-                Dynamic::UNIT,
-                Some(FnError::new(
+        let init = self.runtime.limits.begin().and_then(|guest| {
+            self.runtime.call(&guest, &init_fn, (), |e| {
+                FnError::new(
                     0x723,
                     format!("Rhai aggregate `{}` init failed: {e}", self.name),
-                )),
-            ),
+                )
+            })
+        });
+        let (state, init_error) = match init {
+            Ok(s) => (s, None),
+            Err(e) => (Dynamic::UNIT, Some(e)),
         };
         Box::new(RhaiAccumulator {
             runtime: Arc::clone(&self.runtime),
@@ -146,6 +142,7 @@ impl PluginAccumulator for RhaiAccumulator {
     fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         self.check_init()?;
         let accumulate_fn = format!("{}_accumulate", self.name);
+        let guest = self.runtime.limits.begin()?;
 
         for row in 0..rows {
             let mut dyn_args: Vec<Dynamic> = Vec::with_capacity(values.len() + 1);
@@ -156,12 +153,9 @@ impl PluginAccumulator for RhaiAccumulator {
                     .map_err(|e| FnError::new(0x12, e.to_string()))?;
                 dyn_args.push(d);
             }
-            let mut scope = Scope::new();
-            let new_state = self
-                .runtime
-                .engine
-                .call_fn::<Dynamic>(&mut scope, &self.runtime.ast, &accumulate_fn, dyn_args)
-                .map_err(|e| FnError::new(0x720, format!("Rhai accumulate: {e}")))?;
+            let new_state = self.runtime.call(&guest, &accumulate_fn, dyn_args, |e| {
+                FnError::new(0x720, format!("Rhai accumulate: {e}"))
+            })?;
             self.state = new_state;
         }
         Ok(())
@@ -174,22 +168,17 @@ impl PluginAccumulator for RhaiAccumulator {
             return Ok(());
         };
         let n = state_arr.len();
+        let guest = self.runtime.limits.begin()?;
 
         for row in 0..n {
             // Decode peer state bytes from a Binary/LargeBinary column.
             let bytes = peer_state_bytes(state_arr, row)?;
             let peer_state = decode_state(&bytes)?;
-            let mut scope = Scope::new();
-            let new_state = self
-                .runtime
-                .engine
-                .call_fn::<Dynamic>(
-                    &mut scope,
-                    &self.runtime.ast,
-                    &merge_fn,
-                    (self.state.clone(), peer_state),
-                )
-                .map_err(|e| FnError::new(0x721, format!("Rhai merge: {e}")))?;
+            let new_state =
+                self.runtime
+                    .call(&guest, &merge_fn, (self.state.clone(), peer_state), |e| {
+                        FnError::new(0x721, format!("Rhai merge: {e}"))
+                    })?;
             self.state = new_state;
         }
         Ok(())
@@ -204,17 +193,13 @@ impl PluginAccumulator for RhaiAccumulator {
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         self.check_init()?;
         let finalize_fn = format!("{}_finalize", self.name);
-        let mut scope = Scope::new();
+        let guest = self.runtime.limits.begin()?;
         let result = self
             .runtime
-            .engine
-            .call_fn::<Dynamic>(
-                &mut scope,
-                &self.runtime.ast,
-                &finalize_fn,
-                (self.state.clone(),),
-            )
-            .map_err(|e| FnError::new(0x722, format!("Rhai finalize: {e}")))?;
+            .call(&guest, &finalize_fn, (self.state.clone(),), |e| {
+                FnError::new(0x722, format!("Rhai finalize: {e}"))
+            })?;
+        guest.add_output(output_bytes(&result))?;
         dynamic_to_scalar_typed(self.name.as_str(), result, &self.return_type)
     }
 

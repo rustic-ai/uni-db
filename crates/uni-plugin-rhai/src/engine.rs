@@ -9,8 +9,11 @@
 //!   Rhai packages (none are exposed in v1).
 //! - **Resource limits** wired from the effective `CapabilitySet`:
 //!   `Capability::FuelPerCall(N)` → `Engine::set_max_operations(N)`;
-//!   `Capability::MemoryBytes(N)` → conservative caps on string / array /
-//!   map sizes (full memory accounting is M10's broader work).
+//!   `Capability::MaxCallDepth(N)` → `Engine::set_max_call_levels(N)`;
+//!   `Capability::MemoryBytes(N)` → caps on the sizes of a string, an array
+//!   and a map: Rhai counts no total. The time of a call and the statement's
+//!   timeout or cancellation are looked at between operations
+//!   ([`crate::runtime`]).
 //! - **Capability-gated host fns** registered conditionally — fns whose
 //!   `required_capability` is not in the effective set are simply not
 //!   registered, and the script fails at parse-resolution with
@@ -20,24 +23,20 @@
 #[cfg(feature = "rhai-runtime")]
 use rhai::Engine;
 
+use uni_plugin::limits::{DEFAULT_RHAI_OPERATIONS, MAX_RHAI_CALL_DEPTH};
 use uni_plugin::{Capability, CapabilitySet};
 
 use crate::host_fns::RhaiHostFnRegistry;
 
-/// Default maximum recursion depth for Rhai scripts. Overridable by
-/// scripts via the loader's per-plugin engine configuration; future:
-/// expose a `Capability::MaxCallLevels(N)` so plugins can request more.
-pub const DEFAULT_MAX_CALL_LEVELS: usize = 64;
+/// Deepest nesting of script functions; a `MaxCallDepth` grant lowers it.
+pub const DEFAULT_MAX_CALL_LEVELS: usize = MAX_RHAI_CALL_DEPTH as usize;
 
-/// Default Rhai operation-limit floor applied to every engine.
+/// Operations of one script function call without a `FuelPerCall` grant.
 ///
-/// Rhai's built-in default of `max_operations = 0` means *unlimited*, so
-/// without an explicit cap a malicious or buggy plugin running `while true
-/// {}` would wedge the synchronous DataFusion worker thread forever. This
-/// floor bounds every engine's per-call work even when no
-/// `Capability::FuelPerCall` grant is present. A `FuelPerCall` grant may
-/// only *raise* this floor, never lower or disable it.
-pub const DEFAULT_MAX_OPERATIONS: u64 = 10_000_000;
+/// Rhai's own default of 0 means *unlimited*, so without a cap a script running
+/// `while true {}` would hold the thread that evaluates the query. A grant
+/// replaces this number, whether higher or lower; none lifts the limit.
+pub const DEFAULT_MAX_OPERATIONS: u64 = DEFAULT_RHAI_OPERATIONS;
 
 /// Longest string, in bytes, of a script without a `MemoryBytes` grant.
 ///
@@ -76,10 +75,7 @@ pub fn build_engine(effective_caps: &CapabilitySet, host_fns: &RhaiHostFnRegistr
     // Always cap call depth (stack-overflow protection).
     engine.set_max_call_levels(DEFAULT_MAX_CALL_LEVELS);
 
-    // Always apply an operation-limit floor. Rhai defaults to
-    // `max_operations = 0` (unlimited); without this every engine lacking a
-    // `FuelPerCall` grant could be wedged forever by an unbounded loop. A
-    // grant raises this floor in `apply_resource_limits`; it never lowers it.
+    // Always cap the operations; a `FuelPerCall` grant replaces the number.
     engine.set_max_operations(DEFAULT_MAX_OPERATIONS);
 
     // The same for sizes, which Rhai leaves unlimited too. A `MemoryBytes`
@@ -90,6 +86,7 @@ pub fn build_engine(effective_caps: &CapabilitySet, host_fns: &RhaiHostFnRegistr
 
     // Apply resource limits from capabilities.
     apply_resource_limits(&mut engine, effective_caps);
+    crate::runtime::watch_progress(&mut engine);
 
     // Always-available column userdata for vectorized mode.
     crate::columns::register_column_types(&mut engine);
@@ -120,28 +117,35 @@ pub fn build_engine(effective_caps: &CapabilitySet, host_fns: &RhaiHostFnRegistr
 #[cfg(not(feature = "rhai-runtime"))]
 pub fn build_engine(_effective_caps: &CapabilitySet, _host_fns: &RhaiHostFnRegistry) {}
 
+/// Applies the quotas of `caps`; a loader refuses the ones it cannot apply.
+///
+/// Zero means *unlimited* to Rhai, so no limit is ever set to it.
 #[cfg(feature = "rhai-runtime")]
-fn apply_resource_limits(engine: &mut Engine, caps: &CapabilitySet) {
-    for cap in caps.iter() {
+pub(crate) fn apply_resource_limits(engine: &mut Engine, caps: &CapabilitySet) {
+    // Intersected with nothing: only the quotas are left, the lowest of each.
+    for cap in CapabilitySet::new().intersect(caps).iter() {
         match cap {
             Capability::FuelPerCall(n) => {
-                // A grant may only raise the always-applied floor, never
-                // lower it (and never re-enable Rhai's unlimited default of 0).
-                engine.set_max_operations((*n).max(DEFAULT_MAX_OPERATIONS));
+                engine.set_max_operations((*n).max(1));
+            }
+            Capability::MaxCallDepth(n) => {
+                engine.set_max_call_levels((*n).clamp(1, MAX_RHAI_CALL_DEPTH) as usize);
             }
             Capability::MemoryBytes(n) => {
-                // Rhai doesn't have a direct total-memory cap. Apply
-                // conservative per-collection caps derived from the
-                // total budget. Full memory accounting is M10 work.
-                let per_collection = (*n / 4).max(1024) as usize;
-                engine.set_max_string_size(per_collection);
-                engine.set_max_array_size(per_collection);
-                engine.set_max_map_size(per_collection);
+                let bytes = usize::try_from(*n).unwrap_or(usize::MAX);
+                let entries = |size: usize| (bytes / size).max(1);
+                engine.set_max_string_size(bytes.max(1));
+                engine.set_max_array_size(entries(size_of::<rhai::Dynamic>()));
+                engine.set_max_map_size(entries(MAP_ENTRY_BYTES));
             }
             _ => {}
         }
     }
 }
+
+/// Smallest memory of one map entry: a key and a value in a tree node.
+#[cfg(feature = "rhai-runtime")]
+const MAP_ENTRY_BYTES: usize = 64;
 
 /// Does the effective set grant a capability variant that satisfies
 /// `required`?
@@ -227,8 +231,7 @@ mod tests {
 
     #[test]
     fn fuel_limit_trips() {
-        // Grant a budget above the always-applied DEFAULT_MAX_OPERATIONS
-        // floor so this exercises the granted limit, not the floor.
+        // Above the default, so this exercises the granted limit.
         let grant = DEFAULT_MAX_OPERATIONS + 2_000_000;
         let caps = CapabilitySet::from_iter_of([Capability::FuelPerCall(grant)]);
         let engine = build_engine(&caps, &RhaiHostFnRegistry::new());
@@ -282,23 +285,35 @@ mod tests {
         assert_eq!(n, 2 << 20);
     }
 
+    /// The host's number holds below the default as well as above it.
     #[test]
-    fn fuel_grant_below_floor_is_raised_to_floor() {
-        // A grant below the floor must not lower it: a loop that exceeds the
-        // tiny grant but stays under the floor must succeed.
-        let caps = CapabilitySet::from_iter_of([Capability::FuelPerCall(1_000)]);
+    fn a_fuel_grant_below_the_default_lowers_the_limit() {
+        let script = "let i = 0; while i < 50000 { i += 1; } i";
+        let run = |caps: &CapabilitySet| {
+            build_engine(caps, &RhaiHostFnRegistry::new()).eval::<i64>(script)
+        };
+        assert_eq!(run(&empty_caps()).unwrap(), 50_000);
+        let low = CapabilitySet::from_iter_of([
+            Capability::FuelPerCall(1_000),
+            Capability::FuelPerCall(100_000_000),
+        ]);
+        let err = run(&low).unwrap_err().to_string();
+        assert!(err.contains("operations"), "{err}");
+    }
+
+    #[test]
+    fn a_memory_grant_bounds_strings_arrays_and_maps() {
+        let caps = CapabilitySet::from_iter_of([Capability::MemoryBytes(1 << 10)]);
         let engine = build_engine(&caps, &RhaiHostFnRegistry::new());
-        let script = r#"
-            let i = 0;
-            while i < 50000 {
-                i += 1;
-            }
-            i
-        "#;
-        let result: i64 = engine
-            .eval(script)
-            .expect("a sub-floor grant must be raised to the floor, not lowered");
-        assert_eq!(result, 50000);
+        for script in [
+            "let x = \"ab\"; for i in 0..10 { x += x; } x.len()",
+            "let x = []; for i in 0..100 { x.push(i); } x.len()",
+            "let x = #{}; for i in 0..100 { x.set(\"k\" + i, i); } x.len()",
+        ] {
+            let err = engine.eval::<i64>(script).unwrap_err().to_string();
+            assert!(err.contains("too large"), "{script}: {err}");
+        }
+        assert_eq!(engine.eval::<i64>("[1, 2, 3].len()").unwrap(), 3);
     }
 
     #[test]

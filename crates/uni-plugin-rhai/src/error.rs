@@ -34,6 +34,11 @@ pub enum RhaiError {
     #[error("rhai <-> arrow conversion failure: {0}")]
     Conversion(String),
 
+    /// A limit of the load is refused, or the manifest went over one; the
+    /// API reports the wrapped error itself.
+    #[error(transparent)]
+    Limits(#[from] uni_common::UniError),
+
     /// Internal / unexpected error.
     #[error("uni-plugin-rhai internal error: {0}")]
     Internal(String),

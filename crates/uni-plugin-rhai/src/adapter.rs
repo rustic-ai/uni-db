@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_array::{Array, Float64Array, Int64Array, StringArray};
 use arrow_schema::DataType;
 use datafusion::logical_expr::ColumnarValue;
-use rhai::{Dynamic, Scope};
+use rhai::Dynamic;
 use smol_str::SmolStr;
 
 use uni_plugin::errors::FnError;
@@ -16,7 +16,7 @@ use uni_plugin::traits::scalar::{ArgType, FnSignature, ScalarPluginFn};
 
 use crate::columns::{Float64Column, Int64Column, MutableFloat64Column, Utf8Column};
 use crate::dynamic_bridge::{OutBuilder, column_row_to_dynamic};
-use crate::runtime::RhaiPluginRuntime;
+use crate::runtime::{RhaiPluginRuntime, output_bytes, root_error};
 
 /// Per-row Rhai scalar function adapter.
 ///
@@ -108,6 +108,7 @@ impl RhaiScalarFn {
         let ret_ty = self.return_datatype()?.clone();
         let mut builder =
             OutBuilder::new(&ret_ty, rows).map_err(|e| FnError::new(0x11, e.to_string()))?;
+        let guest = self.runtime.limits.begin()?;
 
         // Per-row dispatch. Engine + AST are Send+Sync via Rhai's `sync`
         // feature so multiple DataFusion partitions can share the Arc
@@ -122,17 +123,10 @@ impl RhaiScalarFn {
             }
 
             // Call the Rhai function with a fresh per-call Scope.
-            let mut scope = Scope::new();
-            let result: Dynamic = self
-                .runtime
-                .engine
-                .call_fn(
-                    &mut scope,
-                    &self.runtime.ast,
-                    self.local_name.as_str(),
-                    dyn_args,
-                )
-                .map_err(|e| classify_rhai_error(&self.local_name, &e))?;
+            let result = self.runtime.call(&guest, &self.local_name, dyn_args, |e| {
+                classify_rhai_error(&self.local_name, e)
+            })?;
+            guest.add_output(output_bytes(&result))?;
 
             builder
                 .push(result)
@@ -191,17 +185,10 @@ impl RhaiScalarFn {
         }
 
         // Call the script's vectorized fn once.
-        let mut scope = Scope::new();
-        let result: Dynamic = self
-            .runtime
-            .engine
-            .call_fn(
-                &mut scope,
-                &self.runtime.ast,
-                self.local_name.as_str(),
-                dyn_args,
-            )
-            .map_err(|e| classify_rhai_error(&self.local_name, &e))?;
+        let guest = self.runtime.limits.begin()?;
+        let result = self.runtime.call(&guest, &self.local_name, dyn_args, |e| {
+            classify_rhai_error(&self.local_name, e)
+        })?;
 
         // v1 only supports MutableFloat64Column as the return shape.
         let out_col: MutableFloat64Column = result.try_cast().ok_or_else(|| {
@@ -214,6 +201,7 @@ impl RhaiScalarFn {
             )
         })?;
         let arr = out_col.freeze();
+        guest.add_output(arr.get_buffer_memory_size())?;
         Ok(ColumnarValue::Array(arr))
     }
 }
@@ -223,7 +211,7 @@ impl RhaiScalarFn {
 /// failures).
 fn classify_rhai_error(local: &str, e: &rhai::EvalAltResult) -> FnError {
     use rhai::EvalAltResult as E;
-    let code = match e {
+    let code = match root_error(e) {
         E::ErrorTooManyOperations(_) | E::ErrorTooManyModules(_) => 0x711,
         E::ErrorStackOverflow(_) => 0x712,
         E::ErrorDataTooLarge(..) => 0x713,

@@ -23,13 +23,17 @@
 //!     procedures: [
 //!       #{ name: "rows", args: [], yields: ["int","string"] },
 //!     ],
+//!     limits:      #{ call_timeout_ms: 500, fuel_per_call: 100000 },
 //!   }
 //! }
 //! ```
 
 #![cfg(feature = "rhai-runtime")]
 
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use std::time::Duration;
+
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, Scope};
+use uni_common::PluginLimits;
 use uni_plugin::traits::scalar::NullHandling;
 
 use crate::error::RhaiError;
@@ -51,6 +55,8 @@ pub struct RhaiManifest {
     pub procedures: Vec<ProcedureEntry>,
     /// Declared GraphCompute algorithms.
     pub algorithms: Vec<AlgorithmEntry>,
+    /// Limits the plugin asks for, at or below the host's.
+    pub limits: PluginLimits,
 }
 
 /// One GraphCompute algorithm entry.
@@ -151,10 +157,22 @@ pub fn compile(engine: &Engine, script: &str) -> Result<AST, RhaiError> {
 /// Call the script's `uni_manifest()` function and parse the returned
 /// map into a [`RhaiManifest`].
 pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiError> {
+    parse_manifest_or(engine, ast, |_| None)
+}
+
+/// [`parse_manifest`], where `limit` recognizes a script stopped by a limit.
+pub(crate) fn parse_manifest_or(
+    engine: &Engine,
+    ast: &AST,
+    limit: impl FnOnce(&EvalAltResult) -> Option<RhaiError>,
+) -> Result<RhaiManifest, RhaiError> {
     let mut scope = Scope::new();
     let dynamic: Dynamic = engine
         .call_fn(&mut scope, ast, "uni_manifest", ())
-        .map_err(|e| RhaiError::ManifestInvalid(format!("calling uni_manifest: {e}")))?;
+        .map_err(|e| {
+            limit(&e)
+                .unwrap_or_else(|| RhaiError::ManifestInvalid(format!("calling uni_manifest: {e}")))
+        })?;
 
     let map: Map = dynamic
         .try_cast::<Map>()
@@ -171,6 +189,7 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
             "aggregate_fns",
             "procedures",
             "algorithms",
+            "limits",
         ],
     )?;
     let id = required_string(&map, "id")?;
@@ -186,6 +205,7 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
     let aggregate_fns = parse_aggregate_entries(&map)?;
     let procedures = parse_procedure_entries(&map)?;
     let algorithms = parse_algorithm_entries(&map)?;
+    let limits = parse_limits(&map)?;
 
     Ok(RhaiManifest {
         id,
@@ -195,7 +215,51 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
         aggregate_fns,
         procedures,
         algorithms,
+        limits,
     })
+}
+
+/// Parses the optional `limits` map: every key known, every number positive.
+fn parse_limits(map: &Map) -> Result<PluginLimits, RhaiError> {
+    let mut limits = PluginLimits::default();
+    let Some(declared) = map.get("limits") else {
+        return Ok(limits);
+    };
+    let declared = declared
+        .as_map_ref()
+        .map_err(|t| RhaiError::ManifestInvalid(format!("`limits` must be a map (got {t})")))?;
+    for (key, value) in declared.iter() {
+        let n = value
+            .as_int()
+            .ok()
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                RhaiError::ManifestInvalid(format!(
+                    "`limits.{key}` must be a positive integer, got {value}"
+                ))
+            })?;
+        let small = || {
+            u32::try_from(n).map_err(|_| {
+                RhaiError::ManifestInvalid(format!("`limits.{key}` = {n} is too large"))
+            })
+        };
+        match key.as_str() {
+            "call_timeout_ms" => limits.call_timeout = Some(Duration::from_millis(n)),
+            "fuel_per_call" => limits.fuel_per_call = Some(n),
+            "max_memory_bytes" => limits.max_memory_bytes = Some(n),
+            "max_output_bytes" => limits.max_output_bytes = Some(n),
+            "max_call_depth" => limits.max_call_depth = Some(small()?),
+            "max_concurrent_calls" => limits.max_concurrent_calls = Some(small()?),
+            other => {
+                return Err(RhaiError::ManifestInvalid(format!(
+                    "unknown limit `{other}`; supported: call_timeout_ms, fuel_per_call, \
+                     max_memory_bytes, max_output_bytes, max_call_depth, max_concurrent_calls"
+                )));
+            }
+        }
+    }
+    Ok(limits)
 }
 
 /// Parse the array under `key` into a `Vec<T>`, building each entry from
@@ -434,6 +498,60 @@ mod tests {
 
     fn engine() -> Engine {
         build_engine(&CapabilitySet::new(), &RhaiHostFnRegistry::new())
+    }
+
+    /// The manifest of a script that declares `limits`.
+    fn with_limits(limits: &str) -> Result<RhaiManifest, RhaiError> {
+        let script = format!(
+            "fn uni_manifest() {{ #{{ id: \"ai.test\", version: \"0.1.0\", \
+             scalar_fns: [#{{ name: \"f\", args: [], returns: \"int\" }}], \
+             limits: {limits} }} }} fn f() {{ 1 }}"
+        );
+        let eng = engine();
+        let ast = compile(&eng, &script).expect("compiles");
+        parse_manifest(&eng, &ast)
+    }
+
+    #[test]
+    fn a_script_declares_every_limit() {
+        let manifest = with_limits(
+            "#{ call_timeout_ms: 500, fuel_per_call: 1, max_memory_bytes: 2, \
+             max_output_bytes: 3, max_call_depth: 4, max_concurrent_calls: 5 }",
+        )
+        .expect("parses");
+        assert_eq!(
+            manifest.limits,
+            PluginLimits {
+                call_timeout: Some(Duration::from_millis(500)),
+                fuel_per_call: Some(1),
+                max_memory_bytes: Some(2),
+                max_output_bytes: Some(3),
+                max_call_depth: Some(4),
+                max_concurrent_calls: Some(5),
+            }
+        );
+        assert_eq!(
+            with_limits("#{}").expect("parses").limits,
+            PluginLimits::default()
+        );
+    }
+
+    #[test]
+    fn a_declared_limit_that_means_nothing_is_refused() {
+        for (limits, named) in [
+            ("#{ fuel: 1 }", "fuel"),
+            ("#{ fuel_per_call: 0 }", "fuel_per_call"),
+            ("#{ fuel_per_call: -1 }", "fuel_per_call"),
+            ("#{ fuel_per_call: 1.5 }", "fuel_per_call"),
+            ("#{ fuel_per_call: \"1\" }", "fuel_per_call"),
+            ("#{ max_call_depth: 4294967296 }", "max_call_depth"),
+            ("[]", "limits"),
+        ] {
+            match with_limits(limits) {
+                Err(RhaiError::ManifestInvalid(m)) => assert!(m.contains(named), "{limits}: {m}"),
+                other => panic!("{limits} is accepted: {other:?}"),
+            }
+        }
     }
 
     #[test]

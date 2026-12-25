@@ -15,6 +15,8 @@
 
 use std::sync::Arc;
 
+use uni_common::{PluginLimits, UniError};
+use uni_plugin::errors::FnError;
 use uni_plugin::{
     Capability, CapabilitySet, HttpEgress, KmsProvider, PluginError, PluginId, PluginRegistrar,
     QName,
@@ -24,6 +26,7 @@ use arrow_schema::Field;
 
 use uni_plugin::adapter_common::arrow_types::arg_type_from_token;
 use uni_plugin::capability::SideEffects;
+use uni_plugin::limits::{GuestLimits, GuestRuntime, grant_limits};
 use uni_plugin::secrets::SecretStore;
 use uni_plugin::traits::procedure::{NamedArgType, ProcedureMode, ProcedureSignature};
 
@@ -33,11 +36,11 @@ use crate::adapter::RhaiScalarFn;
 use crate::adapter_aggregate::{RhaiAggregateFn, build_agg_signature};
 use crate::adapter_algorithm::RhaiAlgorithm;
 use crate::adapter_procedure::RhaiProcedure;
-use crate::engine::build_engine;
+use crate::engine::{apply_resource_limits, build_engine};
 use crate::error::RhaiError;
 use crate::host_fns::RhaiHostFnRegistry;
-use crate::manifest::{AlgorithmEntry, ProcedureEntry, RhaiManifest, compile, parse_manifest};
-use crate::runtime::RhaiPluginRuntime;
+use crate::manifest::{AlgorithmEntry, ProcedureEntry, RhaiManifest, compile, parse_manifest_or};
+use crate::runtime::{RhaiPluginRuntime, Running, limit_reached};
 use crate::wire_translate::{build_fn_signature, type_name_to_argtype, type_name_to_datatype};
 
 /// Outcome of a successful Rhai plugin load.
@@ -159,12 +162,22 @@ impl RhaiLoader {
     /// The caller is responsible for calling
     /// `registrar.commit_to_registry()` on success.
     ///
+    /// The resource quotas among `registrar_caps` are the limits of every call
+    /// ([`uni_plugin::limits`]); the manifest's `limits` may only lower them.
+    /// `uni_manifest()` itself runs under them too.
+    ///
     /// `registrar_caps` is the **host grant set** — what capabilities
     /// the host is willing to give this plugin. The effective set is
     /// the intersection of `registrar_caps` and the manifest's
     /// declared capability set. Granted-but-not-declared capabilities
     /// are silently ignored (least-authority); declared-but-not-granted
     /// are surfaced as `denied_capabilities`.
+    ///
+    /// # Errors
+    ///
+    /// [`RhaiError::Limits`] for a limit that is refused or that
+    /// `uni_manifest()` exceeded, and the other variants for a script that does
+    /// not compile or whose manifest is invalid.
     pub fn load(
         &self,
         script: &str,
@@ -189,11 +202,33 @@ impl RhaiLoader {
         // host_fns)` inputs and the identical script, and `parse_manifest`
         // only *calls* `uni_manifest()` against the AST (it never mutates it),
         // so a second build+compile would be byte-for-byte redundant.
-        let engine = build_engine(registrar_caps, &self.host_fns);
+        let nothing = CapabilitySet::new();
+        let resolve = |plugin: &str, declared: &PluginLimits| {
+            GuestLimits::resolve(
+                GuestRuntime::Rhai,
+                plugin,
+                registrar_caps,
+                declared,
+                &nothing,
+            )
+        };
+        let host_limits = resolve(registrar.plugin_id().as_str(), &PluginLimits::default())?;
+        let mut engine = build_engine(registrar_caps, &self.host_fns);
         let ast = compile(&engine, script)?;
-        let manifest = parse_manifest(&engine, &ast)?;
+        let manifest = {
+            let guest = host_limits.begin().map_err(limit_to_rhai_err)?;
+            let _running = Running::enter(&guest);
+            parse_manifest_or(&engine, &ast, |e| {
+                limit_reached(&guest, e).map(limit_to_rhai_err)
+            })?
+        };
 
         let plugin_id = PluginId::new(manifest.id.clone());
+        let limits = resolve(plugin_id.as_str(), &manifest.limits)?;
+        let mut in_force = CapabilitySet::new();
+        // Without a memory limit the engine keeps its own caps on sizes.
+        grant_limits(&mut in_force, &limits.in_force());
+        apply_resource_limits(&mut engine, &in_force);
 
         // Phase 2: declared capabilities for this plugin. v1 derives the
         // declared set from the function-kind entries — every script
@@ -204,7 +239,7 @@ impl RhaiLoader {
         let declared = derive_declared_capabilities(&manifest);
         let (effective, denied) = intersect_caps(&declared, registrar_caps);
 
-        let runtime = RhaiPluginRuntime::new(plugin_id.clone(), engine, ast);
+        let runtime = RhaiPluginRuntime::with_limits(plugin_id.clone(), engine, ast, limits);
 
         // Phase 3: register entries.
         registrar.set_plugin_id(plugin_id.clone());
@@ -450,6 +485,14 @@ fn intersect_caps(
     // misreported as denied. See `CapabilitySet::denied_against`.
     let denied = declared.denied_against(&effective);
     (effective, denied)
+}
+
+/// The error a limit check carries, as a failure of the load.
+fn limit_to_rhai_err(e: FnError) -> RhaiError {
+    match UniError::recover(&e) {
+        Some(typed) => RhaiError::Limits(typed),
+        None => RhaiError::Internal(e.to_string()),
+    }
 }
 
 fn plugin_to_rhai_err(e: PluginError) -> RhaiError {

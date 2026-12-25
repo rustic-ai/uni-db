@@ -16,7 +16,8 @@
 //!
 //! The projection is capability-gated on both `GraphCompute` and `HostQuery`
 //! (proposal §4.6), and the per-invocation budget / arena caps are installed
-//! from the invocation's capabilities, so a runaway guest loop fails closed.
+//! from the invocation's capabilities, so a runaway guest loop fails closed. The
+//! limits of the plugin ([`uni_plugin::limits`]) hold for the script on top.
 //!
 //! v1 projects the whole graph (all labels / all edge types); a per-algorithm
 //! projection spec is a follow-up.
@@ -34,6 +35,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use rhai::{Dynamic, Scope};
 use smol_str::SmolStr;
 
+use uni_common::PluginLimit;
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, AlgorithmSignature};
 use uni_plugin_builtin::algorithms::bridge::{
@@ -45,7 +47,7 @@ use uni_plugin_builtin::algorithms::graph_compute::{
 };
 
 use crate::graph_compute::new_session;
-use crate::runtime::RhaiPluginRuntime;
+use crate::runtime::{RhaiPluginRuntime, Running, limit_reached, output_bytes, root_error};
 
 /// Per-algorithm Rhai callable adapter driving the GraphCompute kernels.
 #[derive(Debug)]
@@ -128,6 +130,8 @@ impl AlgorithmProvider for RhaiAlgorithm {
                 .await
                 .map_err(|e| projection_error("rhai algorithm", e))?;
             let graph = Arc::clone(&bound.primary);
+            // Begun after the projection: only the guest is timed.
+            let guest = runtime.limits.begin().map_err(external)?;
 
             // An explicit grant is authoritative and may raise the ceiling;
             // otherwise the size-derived default (proposal §9), sized across
@@ -141,6 +145,7 @@ impl AlgorithmProvider for RhaiAlgorithm {
                     budget,
                     Arena::new(arena_bytes, DEFAULT_ARENA_MAX_HANDLES),
                 )
+                .with_deadline(guest.deadline())
                 .with_declared_output(&output_fields),
             ));
             // The primary binds FIRST: `bind_graph` treats the first bind as the
@@ -171,15 +176,33 @@ impl AlgorithmProvider for RhaiAlgorithm {
             let ast = Arc::clone(&runtime.ast);
             let fn_name = name.clone();
             let started = std::time::Instant::now();
+            let running = Running::enter(&guest);
             let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 engine.call_fn::<Dynamic>(&mut scope, &ast, fn_name.as_str(), call_args)
             }));
-            let value = match call {
-                Ok(Ok(value)) => value,
-                Ok(Err(e)) => {
-                    // A drained native-work budget is a typed Exhausted outcome
-                    // (§5.2); a Rhai guest has no host wall-clock deadline, so a
-                    // Timeout is never inferred here. Other faults report verbatim.
+            drop(running);
+            // Before anything the script says: it was told to stop because the
+            // statement was.
+            guest.check_statement().map_err(external)?;
+            let ran = match call {
+                // A script may catch the kernels' deadline error and go on.
+                Ok(Ok(_)) if guest.timed_out() => Err(None),
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(e)) => Err(Some(e)),
+                Err(_) => {
+                    return Err(DataFusionError::External(Box::new(FnError::new(
+                        FnError::CODE_GUEST_FAILED,
+                        format!("rhai algorithm `{name}`: kernel panicked (isolated)"),
+                    ))));
+                }
+            };
+            let value = match ran {
+                Ok(value) => value,
+                Err(e) => {
+                    // An elapsed deadline is a typed Timeout outcome and a
+                    // drained native-work budget a typed Exhausted one (§5.2);
+                    // the other limits of the plugin are errors of their own.
+                    // Other faults report verbatim.
                     let (spent, budget, crumbs) = {
                         let s = session.lock();
                         (
@@ -191,35 +214,47 @@ impl AlgorithmProvider for RhaiAlgorithm {
                     return Err(
                         uni_plugin_builtin::algorithms::graph_compute::error::incomplete_tag_after_guest(
                             name.as_str(),
-                            false,
+                            guest.timed_out(),
                             spent,
                             budget,
                             started.elapsed().as_millis() as u64,
                             &crumbs,
                         )
                         .map_or_else(
-                            || DataFusionError::External(Box::new(guest_failure(name.as_str(), &e))),
+                            || {
+                                external(match &e {
+                                    Some(e) => limit_reached(&guest, e)
+                                        .unwrap_or_else(|| guest_failure(name.as_str(), e)),
+                                    None => guest.limits().exceeded(PluginLimit::CallTimeout),
+                                })
+                            },
                             DataFusionError::Execution,
                         ),
                     );
                 }
-                Err(_) => {
-                    return Err(DataFusionError::External(Box::new(FnError::new(
-                        FnError::CODE_GUEST_FAILED,
-                        format!("rhai algorithm `{name}`: kernel panicked (isolated)"),
-                    ))));
-                }
             };
 
             // What the guest emitted, or the record it returned.
-            output::finish(&mut session.lock(), &schema_for_batch, &graph, || {
+            if output::is_record(&output_fields) {
+                guest.add_output(output_bytes(&value)).map_err(external)?;
+            }
+            let batch = output::finish(&mut session.lock(), &schema_for_batch, &graph, || {
                 Ok(returned(value))
             })
-            .map_err(output_error)
+            .map_err(output_error)?;
+            guest
+                .add_output(output::emitted_bytes(&batch))
+                .map_err(external)?;
+            Ok(batch)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
+}
+
+/// `e` with its cause, as an error of the stream.
+fn external(e: FnError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
 }
 
 /// The [`FnError`] for a guest algorithm `name` that failed with `e`.
@@ -233,13 +268,7 @@ impl AlgorithmProvider for RhaiAlgorithm {
 /// reserved code, a script error) is [`FnError::CODE_GUEST_FAILED`].
 fn guest_failure(name: &str, e: &rhai::EvalAltResult) -> FnError {
     use rhai::EvalAltResult as E;
-    // The error raised where the guest failed, through the call frames of the
-    // script functions it was raised in.
-    let mut root = e;
-    while let E::ErrorInFunctionCall(_, _, inner, _) | E::ErrorInModule(_, inner, _) = root {
-        root = inner;
-    }
-    match root {
+    match root_error(e) {
         E::ErrorRuntime(thrown, _) => thrown_failure(name, thrown).unwrap_or_else(|| {
             FnError::new(
                 FnError::CODE_GUEST_FAILED,
@@ -285,10 +314,12 @@ fn thrown_failure(name: &str, thrown: &Dynamic) -> Option<FnError> {
 }
 
 /// A failure to publish what the guest output, as its own [`FnError`].
-fn output_error(e: FnError) -> DataFusionError {
-    let mut err = FnError::new(e.code, format!("rhai algorithm emit: {}", e.message));
-    err.retryable = e.retryable;
-    DataFusionError::External(Box::new(err))
+///
+/// Its code, retry hint and cause stay: a limit of the session is still that
+/// limit.
+fn output_error(mut e: FnError) -> DataFusionError {
+    e.message = format!("rhai algorithm emit: {}", e.message);
+    external(e)
 }
 
 /// What a guest function returned, for a record algorithm.

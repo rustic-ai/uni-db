@@ -195,3 +195,61 @@ fn bounded_loop_without_fuel_succeeds() {
     };
     assert_eq!(scalar, 1000, "bounded loop should count to 1000");
 }
+
+/// Two calls of one plugin at once, where the host allows one.
+#[test]
+fn a_call_over_the_concurrency_limit_fails_and_may_be_retried() {
+    use uni_common::{PluginLimit, UniError};
+    let script = r#"
+        fn uni_manifest() {
+            #{ id: "ai.test.calls", version: "0.1.0",
+               scalar_fns: [#{ name: "spin", args: [], returns: "int" }] }
+        }
+        fn spin() { loop { } }
+    "#;
+    let registry = PluginRegistry::new();
+    let caps = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::FuelPerCall(u64::MAX),
+        Capability::WallClockMillisPerCall(1_000),
+        Capability::ConcurrentInstances(1),
+    ]);
+    let mut r = PluginRegistrar::new(PluginId::new("rhai.loading"), &caps, &registry);
+    RhaiLoader::new()
+        .load(script, &mut r, &caps)
+        .expect("loads");
+    r.commit_to_registry().expect("commits");
+    let entry = registry
+        .scalar_fn(&QName::new("ai.test.calls", "spin"))
+        .expect("scalar registered");
+
+    // Whichever call comes second is refused at once; the other one runs until
+    // its time is up.
+    let start = std::sync::Barrier::new(2);
+    let mut limits: Vec<PluginLimit> = thread::scope(|scope| {
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    let err = entry.function.invoke(&[], 1).expect_err("never returns");
+                    match UniError::recover(&err) {
+                        Some(UniError::PluginLimitExceeded { limit, .. }) => {
+                            assert_eq!(err.retryable, limit == PluginLimit::ConcurrentCalls);
+                            limit
+                        }
+                        other => panic!("expected a limit, got {other:?}"),
+                    }
+                })
+            })
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("the call does not panic"))
+            .collect()
+    });
+    limits.sort_by_key(|limit| limit.as_str());
+    assert_eq!(
+        limits,
+        [PluginLimit::CallTimeout, PluginLimit::ConcurrentCalls]
+    );
+}

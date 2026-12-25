@@ -17,7 +17,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
-use rhai::{Dynamic, Map, Scope};
+use rhai::{Dynamic, Map};
 use smol_str::SmolStr;
 
 use uni_plugin::adapter_common::batch_builder::{batch_into_stream, record_batch_with_rows};
@@ -25,7 +25,7 @@ use uni_plugin::errors::FnError;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
 use crate::dynamic_bridge::{OutBuilder, scalar_to_dynamic};
-use crate::runtime::RhaiPluginRuntime;
+use crate::runtime::{RhaiPluginRuntime, output_bytes};
 
 /// Per-procedure Rhai callable adapter.
 #[derive(Debug)]
@@ -83,15 +83,15 @@ impl ProcedurePlugin for RhaiProcedure {
         }
 
         // Call the Rhai fn; expect an Array of Maps (rows).
-        let mut scope = Scope::new();
-        let result: Dynamic = self
-            .runtime
-            .engine
-            .call_fn(&mut scope, &self.runtime.ast, self.name.as_str(), dyn_args)
-            .map_err(|e| FnError::new(0x730, format!("Rhai procedure `{}`: {e}", self.name)))?;
+        let guest = self.runtime.limits.begin()?;
+        let result = self.runtime.call(&guest, &self.name, dyn_args, |e| {
+            FnError::new(0x730, format!("Rhai procedure `{}`: {e}", self.name))
+        })?;
+        guest.add_output(output_bytes(&result))?;
 
         let yield_schema = Arc::new(Schema::new(self.signature.yields.clone()));
         let batch = dynamic_to_record_batch(self.name.as_str(), result, &yield_schema)?;
+        guest.check_rows(batch.num_rows())?;
         Ok(batch_into_stream(batch))
     }
 }
