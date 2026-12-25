@@ -62,7 +62,7 @@ const ROWS: &str = "UNWIND [{i: 1, a: 1, b: 2, c: 3, s: 'x', l: [1, 2]}, \
 enum Route {
     Graph,
     Maps,
-    /// After a procedure that changes the schema, which the row executor runs.
+    /// After an administrative procedure, which only the row executor runs.
     RowExecutor,
 }
 
@@ -72,7 +72,7 @@ impl Route {
             Route::Graph => format!("MATCH (n:T) {clause}"),
             Route::Maps => format!("{ROWS} {clause}"),
             Route::RowExecutor => {
-                format!("CALL uni.schema.createLabel('Unused', {{}}) YIELD success {ROWS} {clause}")
+                format!("CALL uni.admin.compactionStatus() YIELD l1_runs {ROWS} {clause}")
             }
         }
     }
