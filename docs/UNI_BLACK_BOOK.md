@@ -10478,7 +10478,7 @@ cancellation and memory budget where any code can ask for them:
   which stops an infallible algorithm by unwinding to its caller) call
   `check()`. The planner's own type lookup, `df_expr::type_of`, is linear;
   `Expr::get_type` is quadratic in depth.
-- **Outputs an argument sizes.** `range`, `repeat`, `lpad`, `rpad`, `replace`,
+- **Outputs an argument sizes.** `range`, `lpad`, `rpad`, `replace`,
   algorithm steps and plugin columns call `reserve(bytes)` or
   `reserve_elements(count, size)` *before* they allocate. A function whose
   result is as large as an argument asks must do the same; the text functions

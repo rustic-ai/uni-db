@@ -377,7 +377,7 @@ A BTree, Hash or Bitmap index on a type Lance cannot index directly is built on 
 | `POINT`, `POINT3D`, `GEOPOINT` | `point.withinBBox(p, ll, ur)`, `distance(p, c) < r` / `<= r` (a 3-D point's z is not indexed) | point `=` and ordering, a constant of another CRS |
 | `MAP<STRING, T>` key path, `ON (n.m.k)` | `n.m.k` `=`, `<`, `<=`, `>`, `>=`, `IN`, for `T` a string, integer or float | whole-map predicates, deeper paths |
 
-A key containing spaces or punctuation is quoted: ``CREATE INDEX i FOR (n:Doc) ON (n.m.`content-type`)``. An expression such as `n.m.a + 1` is an expression index, not a map key.
+A key containing spaces or punctuation is quoted: ``CREATE INDEX i FOR (n:Doc) ON (n.m.`content-type`)``. An expression such as `n.m.a + 1` is an expression index, not a map key. No query uses an expression index yet: it adds work to every write and speeds up nothing. To look a computed value up, store it in a property of its own and index that.
 
 Types no scalar index can serve are refused when declared, with the index that fits:
 
