@@ -173,10 +173,10 @@ pub(crate) fn is_identity_field(field: &Field) -> bool {
 /// A yield the engine would read as something else than the procedure means
 /// ([`uni_plugin::convert::engine_type`]) is planned as a Cypher value
 /// (`LargeBinary`), and [`encode_yields`] converts its column. `Binary` is
-/// bytes, where the engine has a CRDT. An unsigned value past `i64::MAX` is
-/// the float it is, since Cypher has one, signed, integer type; read with
-/// `as i64`, `u64::MAX` came back as `-1`. An identity field keeps its type
-/// (see [`is_identity_field`]).
+/// bytes, where the engine has a CRDT. A `UInt64` is a number, where the
+/// engine has an id: one past `i64::MAX`, which no Cypher integer holds, is
+/// refused; read as an id, `u64::MAX` came back as `-1`. An identity field
+/// keeps its type (see [`is_identity_field`]).
 fn field_from_signature(col_name: &str, sig_field: &Field) -> Field {
     let data_type = if is_identity_field(sig_field) {
         sig_field.data_type().clone()
@@ -197,7 +197,22 @@ fn field_from_signature(col_name: &str, sig_field: &Field) -> Field {
 
 /// Converts each column the plan types as a Cypher value, though its own type
 /// is another ([`field_from_signature`]), into those values.
-fn encode_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch> {
+///
+/// `yield_items` are the projected yields, in the order of the columns; an
+/// error names the output by the name the procedure gives it.
+///
+/// # Errors
+///
+/// As [`uni_plugin::convert::engine_column`].
+fn encode_yields(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    procedure_name: &str,
+    yield_items: &[(String, Option<String>)],
+) -> DFResult<RecordBatch> {
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, engine_column};
+
+    let callee = Callee::new(CalleeKind::Procedure, procedure_name);
     let planned_as_value = |col: &ArrayRef, planned: &Field| {
         planned.data_type() == &DataType::LargeBinary
             && col.data_type() != &DataType::LargeBinary
@@ -216,11 +231,12 @@ fn encode_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch
     let batch_schema = batch.schema();
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
-    for ((col, field), planned) in batch
+    for (index, ((col, field), planned)) in batch
         .columns()
         .iter()
         .zip(batch_schema.fields())
         .zip(schema.fields())
+        .enumerate()
     {
         if !planned_as_value(col, planned) {
             fields.push(field.as_ref().clone());
@@ -231,7 +247,10 @@ fn encode_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch
             Field::new(field.name(), DataType::LargeBinary, true)
                 .with_metadata(planned.metadata().clone()),
         );
-        columns.push(uni_plugin::convert::engine_column(col)?);
+        let output = yield_items
+            .get(index)
+            .map_or(field.name(), |(name, _)| name);
+        columns.push(engine_column(col, &callee, Slot::Output(output))?);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_err)
 }
@@ -1034,7 +1053,7 @@ fn execute_algorithm_provider_streaming(
     let planned = schema.clone();
     let projected = raw.map(move |item| {
         item.and_then(|batch| project_procedure_batch(batch, &yield_items, &procedure_name))
-            .and_then(|batch| encode_yields(batch, &planned))
+            .and_then(|batch| encode_yields(batch, &planned, &procedure_name, &yield_items))
     });
     Ok(Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema.clone(), projected),
@@ -1284,7 +1303,7 @@ async fn finalize_procedure_stream(
     }
 
     let projected = project_procedure_batch(combined, yield_items, procedure_name)?;
-    encode_yields(projected, schema).map(Some)
+    encode_yields(projected, schema, procedure_name, yield_items).map(Some)
 }
 
 /// Projects one procedure-output batch onto the requested `YIELD` columns,

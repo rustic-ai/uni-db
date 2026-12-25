@@ -173,7 +173,11 @@ fn generate_batch(
         };
         let column =
             uni_plugin::convert::convert_output_array(&column, declared, field.name(), &callee)?;
-        columns.push(uni_plugin::convert::engine_column(&column)?);
+        columns.push(uni_plugin::convert::engine_column(
+            &column,
+            &callee,
+            uni_plugin::convert::Slot::Output(field.name()),
+        )?);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }

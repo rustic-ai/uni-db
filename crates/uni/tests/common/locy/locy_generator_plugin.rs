@@ -72,7 +72,7 @@ impl LocyGenerator for RangeGen {
 }
 
 /// `myplugin.blob(n) -> (b, u)`: for input `n`, the bytes `[0xff, n]` as an
-/// Arrow `Binary`, and `u64::MAX`.
+/// Arrow `Binary`, and `i64::MAX + n - 3` as a `UInt64`.
 #[derive(Debug)]
 struct BlobGen {
     sig: GenSignature,
@@ -107,13 +107,14 @@ impl LocyGenerator for BlobGen {
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or_else(|| FnError::new(0, "blob expects an Int64"))?;
+        let unsigned: UInt64Array = n
+            .iter()
+            .map(|n| n.map(|n| i64::MAX as u64 - 3 + n as u64))
+            .collect();
         let blobs: BinaryArray = n.iter().map(|n| n.map(|n| [0xff, n as u8])).collect();
         Ok(GeneratorOutput {
             row_map: (0..rows as u32).collect(),
-            columns: vec![
-                Arc::new(blobs),
-                Arc::new(UInt64Array::from(vec![u64::MAX; rows])),
-            ],
+            columns: vec![Arc::new(blobs), Arc::new(unsigned)],
         })
     }
 }
@@ -400,7 +401,7 @@ async fn a_generator_rule_runs_the_generate_operator() -> anyhow::Result<()> {
 ///
 /// The columns kept the declared Arrow types, which the engine reads as a CRDT
 /// and as an id: a rule that yielded the bytes failed to decode them, and
-/// `u64::MAX` read as -1.
+/// a number past `i64::MAX` wrapped. The latter is refused.
 #[tokio::test]
 async fn locy_generator_bytes_and_unsigned_numbers_are_values() -> anyhow::Result<()> {
     use uni_db::Value;
@@ -416,7 +417,6 @@ async fn locy_generator_bytes_and_unsigned_numbers_are_values() -> anyhow::Resul
 
     const BLOB: &str = "CREATE RULE g AS MATCH (n:Cnt) WHERE myplugin.blob(n.k) -> (b, u)";
     let blob = |k: u8| Value::Bytes(vec![0xff, k]);
-    let max = Value::Float(u64::MAX as f64);
     let cases = [
         (
             "values",
@@ -452,6 +452,7 @@ async fn locy_generator_bytes_and_unsigned_numbers_are_values() -> anyhow::Resul
             vec![blob(2), blob(3)],
         ),
     ];
+    let unsigned = |k: Option<&Value>| Some(Value::Int(i64::MAX - 3 + k?.as_i64()?));
     let mut failures = Vec::new();
     for (label, program, want) in &cases {
         let result = match session.locy_with(program).param("two", blob(2)).run().await {
@@ -464,12 +465,33 @@ async fn locy_generator_bytes_and_unsigned_numbers_are_values() -> anyhow::Resul
         let mut rows = result.rows().cloned().unwrap_or_default();
         rows.sort_by_key(|r| r.get("k").and_then(Value::as_i64));
         let bytes: Vec<Value> = rows.iter().filter_map(|r| r.get("b").cloned()).collect();
-        if bytes != *want || rows.iter().any(|r| r.get("u") != Some(&max)) {
-            failures.push(format!(
-                "{label}: expected {want:?} and {max:?}, got {rows:?}"
-            ));
+        if bytes != *want
+            || rows
+                .iter()
+                .any(|r| r.get("u") != unsigned(r.get("k")).as_ref())
+        {
+            failures.push(format!("{label}: expected {want:?}, got {rows:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let tx = session.tx().await?;
+    tx.execute("CREATE (:Cnt {k: 4})").await?;
+    tx.commit().await?;
+    let e = session
+        .locy(&format!(
+            "{BLOB} YIELD KEY n.k AS k, u AS u\nQUERY g RETURN u"
+        ))
+        .await
+        .expect_err("2^63 is no integer");
+    let shown = e.to_string();
+    for part in [
+        "InvalidReturnValue",
+        "myplugin.blob",
+        "output `u`",
+        "9223372036854775808",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
     Ok(())
 }

@@ -174,8 +174,8 @@ as a `LargeBinary` cell in the CypherValue codec: read it with
 `uni_common::cypher_value_codec::decode` and write it with `encode`. A cell that
 does not decode is an error. A column of raw bytes is `Binary`, or a
 `LargeBinary` field with the metadata `uni_raw_bytes = true`. A result declared
-`UInt64` is a number: an integer while it fits Cypher's signed 64 bits, a float
-past them.
+`UInt64` is a number; one above 9223372036854775807, which no Cypher integer
+holds, is an `InvalidReturnValue` error. Declare `Float64` or `Utf8` for those.
 
 ### Declared vs granted: effective capabilities
 

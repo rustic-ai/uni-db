@@ -327,12 +327,17 @@ impl ProcedureRegistry {
 ///
 /// As [`output_value`](uni_plugin::convert::output_value).
 fn arrow_scalar_to_value(
+    procedure: &str,
     arr: &dyn arrow_array::Array,
     row_idx: usize,
     field: &arrow_schema::Field,
 ) -> std::result::Result<Value, uni_common::UniError> {
+    use uni_plugin::convert::{Callee, CalleeKind, Slot};
+
     let identity = crate::query::df_graph::procedure_call::is_identity_field(field);
-    uni_plugin::convert::output_value(arr, row_idx, field, identity)
+    let callee = Callee::new(CalleeKind::Procedure, procedure);
+    let slot = Slot::Output(field.name());
+    uni_plugin::convert::output_value(arr, row_idx, field, identity, &callee, slot)
 }
 
 /// Filters a full result map to only the requested yield items.
@@ -1158,13 +1163,19 @@ impl Executor {
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
+                    // Not read, as on the vectorized engine: a value it
+                    // cannot give would fail the call.
+                    if !yield_items.is_empty() && !yield_items.contains(field.name()) {
+                        continue;
+                    }
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field).map_err(|e| {
-                        crate::typed_error::anyhow_with(
-                            format!("Procedure '{name}': output decode: {e}"),
-                            e,
-                        )
-                    })?;
+                    let v =
+                        arrow_scalar_to_value(name, arr.as_ref(), row_idx, field).map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("Procedure '{name}': output decode: {e}"),
+                                e,
+                            )
+                        })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));
@@ -1272,13 +1283,19 @@ impl Executor {
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
+                    // Not read, as on the vectorized engine: a value it
+                    // cannot give would fail the call.
+                    if !yield_items.is_empty() && !yield_items.contains(field.name()) {
+                        continue;
+                    }
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field).map_err(|e| {
-                        crate::typed_error::anyhow_with(
-                            format!("Algorithm '{name}': output decode: {e}"),
-                            e,
-                        )
-                    })?;
+                    let v =
+                        arrow_scalar_to_value(name, arr.as_ref(), row_idx, field).map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("Algorithm '{name}': output decode: {e}"),
+                                e,
+                            )
+                        })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));
@@ -1462,7 +1479,7 @@ mod arrow_scalar_to_value_tests {
     fn cypher_value_transport_is_decoded() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::Int(42));
         let arr = large_binary(&encoded);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
             .expect("decode succeeds");
         assert_eq!(
             got,
@@ -1476,8 +1493,8 @@ mod arrow_scalar_to_value_tests {
     fn cypher_value_string_is_decoded() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::String("hi".into()));
         let arr = large_binary(&encoded);
-        let got =
-            arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary)).expect("decode");
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect("decode");
         assert_eq!(got, Value::String("hi".into()));
     }
 
@@ -1492,7 +1509,7 @@ mod arrow_scalar_to_value_tests {
         // Deliberately valid CypherValue bytes: only the marker should decide.
         let encoded = uni_common::cypher_value_codec::encode(&Value::Int(42));
         let arr = large_binary(&encoded);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &raw_bytes_field(Dt::LargeBinary))
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &raw_bytes_field(Dt::LargeBinary))
             .expect("raw path succeeds");
         assert_eq!(
             got,
@@ -1509,11 +1526,11 @@ mod arrow_scalar_to_value_tests {
     fn undecodable_bytes_are_an_error() {
         let junk = vec![0xFFu8, 0xFE, 0xFD, 0x00, 0x01];
         let arr = large_binary(&junk);
-        arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+        arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
             .expect_err("not an encoded value");
         let arr: ArrayRef =
             std::sync::Arc::new(arrow_array::BinaryArray::from(vec![Some(junk.as_slice())]));
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::Binary));
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::Binary));
         assert_eq!(
             got.expect("a Binary column holds bytes"),
             Value::Bytes(junk)
@@ -1524,7 +1541,8 @@ mod arrow_scalar_to_value_tests {
     #[test]
     fn other_types_are_unchanged() {
         let arr: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![Some(7i64)]));
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::Int64)).expect("int");
+        let got =
+            arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::Int64)).expect("int");
         assert_eq!(got, Value::Int(7));
     }
 
@@ -1532,8 +1550,8 @@ mod arrow_scalar_to_value_tests {
     #[test]
     fn nulls_are_preserved() {
         let arr: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>]));
-        let got =
-            arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary)).expect("null");
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect("null");
         assert_eq!(got, Value::Null);
     }
 }

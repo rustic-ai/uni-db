@@ -524,13 +524,15 @@ fn has_no_json(value: &Value) -> bool {
 /// The value in `row` of the output column `field` of a callee.
 ///
 /// A `LargeBinary` output holds encoded values; one of raw bytes is declared
-/// `Binary` or marked with [`raw_bytes_field_metadata`]. An unsigned number
-/// past the range of a Cypher integer is the float it is, unless `identity`:
-/// an id keeps its bits.
+/// `Binary` or marked with [`raw_bytes_field_metadata`]. An `identity` is an
+/// id, which keeps its bits.
 ///
 /// # Errors
 ///
 /// For bytes that do not decode and for a type that has no Cypher value.
+/// `TypeError: InvalidReturnValue`, naming the callee and the output, for an
+/// unsigned number past the range of a Cypher integer: as a float it would
+/// lose digits.
 ///
 /// [`raw_bytes_field_metadata`]: uni_common::core::schema::raw_bytes_field_metadata
 pub fn output_value(
@@ -538,15 +540,19 @@ pub fn output_value(
     row: usize,
     field: &arrow_schema::Field,
     identity: bool,
+    callee: &Callee<'_>,
+    slot: Slot<'_>,
 ) -> Result<Value, uni_common::UniError> {
-    if let (false, true, Some(unsigned)) = (
-        identity,
-        array.is_valid(row),
-        array.as_any().downcast_ref::<arrow::array::UInt64Array>(),
-    ) {
-        return Ok(Value::from(unsigned.value(row)));
-    }
-    cell_to_value(array, row, CellType::plugin(field, identity))
+    cell_to_value(array, row, CellType::plugin(field, identity)).map_err(|e| match e {
+        uni_common::UniError::Storage { message, .. }
+            if engine_reads_otherwise(array.data_type()) =>
+        {
+            refusal(format!(
+                "TypeError: InvalidReturnValue - {callee}: {slot} row {row}: {message}"
+            ))
+        }
+        e => e,
+    })
 }
 
 /// The Arrow type of the engine's column for an output declared `declared`.
@@ -598,14 +604,14 @@ fn engine_reads_otherwise(t: &DataType) -> bool {
 /// # Errors
 ///
 /// As [`output_value`].
-pub fn engine_column(array: &ArrayRef) -> DFResult<ArrayRef> {
+pub fn engine_column(array: &ArrayRef, callee: &Callee<'_>, slot: Slot<'_>) -> DFResult<ArrayRef> {
     if !engine_reads_otherwise(array.data_type()) {
         return Ok(std::sync::Arc::clone(array));
     }
     let field = arrow_schema::Field::new("", array.data_type().clone(), true);
     let encoded = (0..array.len())
         .map(|row| {
-            let value = output_value(array.as_ref(), row, &field, false)?;
+            let value = output_value(array.as_ref(), row, &field, false, callee, slot)?;
             Ok((!value.is_null()).then(|| uni_common::cypher_value_codec::encode(&value)))
         })
         .collect::<Result<LargeBinaryArray, uni_common::UniError>>()
@@ -613,12 +619,16 @@ pub fn engine_column(array: &ArrayRef) -> DFResult<ArrayRef> {
     Ok(std::sync::Arc::new(encoded))
 }
 
-/// [`engine_column`] of a columnar value.
-fn engine_columnar(col: ColumnarValue) -> DFResult<ColumnarValue> {
+/// [`engine_column`] of a columnar result.
+fn engine_columnar(col: ColumnarValue, callee: &Callee<'_>) -> DFResult<ColumnarValue> {
     match col {
-        ColumnarValue::Array(array) => Ok(ColumnarValue::Array(engine_column(&array)?)),
+        ColumnarValue::Array(array) => Ok(ColumnarValue::Array(engine_column(
+            &array,
+            callee,
+            Slot::Result,
+        )?)),
         ColumnarValue::Scalar(scalar) if engine_reads_otherwise(&scalar.data_type()) => {
-            let one = engine_column(&scalar.to_array()?)?;
+            let one = engine_column(&scalar.to_array()?, callee, Slot::Result)?;
             Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&one, 0)?))
         }
         scalar => Ok(scalar),
@@ -752,7 +762,7 @@ fn convert_array(
     // Under a declared `CypherValue`, bytes are a value like any other; cast,
     // they would be read as the encoding of one.
     if slot.is_result() && target == &DataType::LargeBinary && engine_reads_otherwise(actual) {
-        return engine_column(array);
+        return engine_column(array, callee, slot);
     }
     let conv = conversion(target, actual);
     // A column of NULLs only carries no value to convert: it is a NULL column
@@ -883,13 +893,8 @@ pub fn convert_result(
     rows: usize,
     callee: &Callee<'_>,
 ) -> DFResult<ColumnarValue> {
-    engine_columnar(convert_columnar(
-        col,
-        Some(declared),
-        rows,
-        callee,
-        Slot::Result,
-    )?)
+    let converted = convert_columnar(col, Some(declared), rows, callee, Slot::Result)?;
+    engine_columnar(converted, callee)
 }
 
 /// Convert a callee's single-value result (an aggregate's) to its declared
@@ -1134,14 +1139,16 @@ mod tests {
                 value.clone(),
             ),
             (
-                Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])),
-                Value::Float(u64::MAX as f64),
+                Arc::new(UInt64Array::from(vec![Some(i64::MAX as u64), None])),
+                Value::Int(i64::MAX),
             ),
             (Arc::new(list), Value::List(vec![value])),
         ];
+        let callee = Callee::function("t.f");
+        let slot = Slot::Output("o");
         for (array, want) in cases {
             let declared = array.data_type().clone();
-            let column = engine_column(&array).unwrap();
+            let column = engine_column(&array, &callee, slot).unwrap();
             assert_eq!(column.data_type(), &engine_type(&declared), "{declared}");
             let encoded = column.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
             let got = uni_common::cypher_value_codec::decode(encoded.value(0)).unwrap();
@@ -1151,7 +1158,6 @@ mod tests {
             // A scalar result, declared by its type and as any value.
             let scalar = ScalarValue::try_from_array(&array, 0).unwrap();
             for returns in [ArgType::Primitive(declared.clone()), ArgType::CypherValue] {
-                let callee = Callee::function("t.f");
                 let out = convert_result_scalar(scalar.clone(), &returns, &callee).unwrap();
                 assert_eq!(
                     out,
@@ -1161,7 +1167,46 @@ mod tests {
             }
         }
         let ints: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![1]));
-        assert!(Arc::ptr_eq(&engine_column(&ints).unwrap(), &ints));
+        assert!(Arc::ptr_eq(
+            &engine_column(&ints, &callee, slot).unwrap(),
+            &ints
+        ));
+    }
+
+    /// An unsigned number no Cypher integer holds is refused, also inside a
+    /// list, by an error that names the callee, the output and the number.
+    #[test]
+    fn an_unsigned_number_out_of_range_is_refused() {
+        use arrow::array::{ListArray, UInt64Array};
+        use arrow::buffer::OffsetBuffer;
+
+        let callee = Callee::new(CalleeKind::Procedure, "t.p");
+        for n in [1u64 << 63, u64::MAX] {
+            let numbers: ArrayRef = Arc::new(UInt64Array::from(vec![5, n]));
+            let list: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(arrow_schema::Field::new("item", DataType::UInt64, true)),
+                OffsetBuffer::from_lengths([2]),
+                Arc::clone(&numbers),
+                None,
+            ));
+            for array in [numbers, list] {
+                let err = engine_column(&array, &callee, Slot::Output("big")).unwrap_err();
+                let DataFusionError::External(source) = &err else {
+                    panic!("no typed error: {err}");
+                };
+                assert!(
+                    matches!(
+                        source.downcast_ref::<uni_common::UniError>(),
+                        Some(uni_common::UniError::Type { .. })
+                    ),
+                    "{err}"
+                );
+                let shown = err.to_string();
+                for part in ["InvalidReturnValue", "t.p", "`big`", &n.to_string()] {
+                    assert!(shown.contains(part), "{part}: {shown}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! plugin procedure's declared yield, for one) was read into it with `as i64`,
 //! which wraps: `u64::MAX` came back as `-1` and `2^63` as `i64::MIN`, a
 //! confident wrong answer that also compared, ordered and summed as negative.
-//! Such a value now continues as the float it is, as an integer sum does past
-//! the 64-bit range.
+//! Such a value is now a `TypeError` that names the procedure and the output:
+//! as the float it also was for a while it silently lost digits.
 //!
 //! Identities are not values: a node or relationship id with the ephemeral
 //! bit set (`uni.create.vNode`) is carried as the `Int64` with the same bits,
@@ -26,7 +26,7 @@ use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
-use uni_db::{Uni, Value};
+use uni_db::{Uni, UniError, Value};
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
@@ -36,15 +36,19 @@ use uni_plugin::{Capability, CapabilitySet, FnError, PluginId, PluginRegistrar, 
 /// `2^63`, the first unsigned value a signed 64-bit integer cannot hold.
 const TWO_POW_63: u64 = 1 << 63;
 
-/// `u64probe.big()` — yields `u64::MAX`, `2^63` and `5` as a `UInt64` column.
+/// Yields `values` as the `UInt64` column `big`, and `1` as `small`.
 struct Big {
     signature: ProcedureSignature,
+    values: Vec<u64>,
 }
 
 fn signature() -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
-        yields: vec![Field::new("big", DataType::UInt64, true)],
+        yields: vec![
+            Field::new("big", DataType::UInt64, true),
+            Field::new("small", DataType::UInt64, true),
+        ],
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: uni_plugin::SideEffects::ReadOnly,
@@ -64,10 +68,10 @@ impl ProcedurePlugin for Big {
         _ctx: ProcedureContext<'_>,
         _args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
-        let schema: SchemaRef =
-            Arc::new(Schema::new(vec![Field::new("big", DataType::UInt64, true)]));
-        let arr = Arc::new(UInt64Array::from(vec![u64::MAX, TWO_POW_63, 5])) as Arc<dyn Array>;
-        let batch = RecordBatch::try_new(schema, vec![arr])
+        let schema: SchemaRef = Arc::new(Schema::new(self.signature.yields.clone()));
+        let big = Arc::new(UInt64Array::from(self.values.clone())) as Arc<dyn Array>;
+        let small = Arc::new(UInt64Array::from(vec![1; self.values.len()])) as Arc<dyn Array>;
+        let batch = RecordBatch::try_new(schema, vec![big, small])
             .map_err(|e| FnError::new(0x600, format!("u64probe.big: {e}")))?;
         Ok(batch_into_stream(batch))
     }
@@ -77,13 +81,20 @@ async fn open() -> Result<Uni> {
     let db = Uni::in_memory().build().await?;
     let caps = CapabilitySet::from_iter_of([Capability::Procedure]);
     let mut r = PluginRegistrar::new(PluginId::new("u64probe"), &caps, db.plugin_registry());
-    r.procedure(
-        QName::new("u64probe", "big"),
-        signature(),
-        Arc::new(Big {
-            signature: signature(),
-        }),
-    )?;
+    for (name, values) in [
+        ("fits", vec![i64::MAX as u64, 5]),
+        ("half", vec![5, TWO_POW_63]),
+        ("max", vec![u64::MAX]),
+    ] {
+        r.procedure(
+            QName::new("u64probe", name),
+            signature(),
+            Arc::new(Big {
+                signature: signature(),
+                values,
+            }),
+        )?;
+    }
     r.commit_to_registry()?;
     Ok(db)
 }
@@ -98,53 +109,67 @@ async fn column(db: &Uni, query: &str) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// A value a Cypher integer holds is that integer; a greater one is refused,
+/// on the row and the vectorized engine, unless the query does not yield it.
 #[tokio::test]
 async fn uint64_values_do_not_wrap() -> Result<()> {
     let db = open().await?;
-    let max = Value::Float(u64::MAX as f64);
-    let half = Value::Float(TWO_POW_63 as f64);
-    let call = "CALL u64probe.big() YIELD big";
-    let cases: Vec<(String, Vec<Value>)> = vec![
-        (
-            format!("{call} RETURN big"),
-            vec![max.clone(), half.clone(), Value::Int(5)],
-        ),
-        (
-            format!("{call} WITH big RETURN big"),
-            vec![max.clone(), half.clone(), Value::Int(5)],
-        ),
+    let max = Value::Int(i64::MAX);
+    let call = "CALL u64probe.fits() YIELD big";
+    let mut failures = Vec::new();
+    for (query, want) in [
+        (call.to_owned(), vec![max.clone(), Value::Int(5)]),
         (
             format!("{call} RETURN big ORDER BY big"),
-            vec![Value::Int(5), half.clone(), max.clone()],
+            vec![Value::Int(5), max.clone()],
         ),
         (
-            format!("{call} WITH big WHERE big > 0 RETURN big ORDER BY big"),
-            vec![Value::Int(5), half.clone(), max.clone()],
+            format!("{call} WITH big WHERE big > 5 RETURN big"),
+            vec![max.clone()],
         ),
         (
             format!("{call} RETURN collect(big)"),
-            vec![Value::List(vec![max.clone(), half.clone(), Value::Int(5)])],
+            vec![Value::List(vec![max.clone(), Value::Int(5)])],
         ),
-        (format!("{call} RETURN max(big)"), vec![max.clone()]),
+        (format!("{call} RETURN max(big)"), vec![max]),
         (
-            format!("{call} RETURN sum(big)"),
-            vec![Value::Float(u64::MAX as f64 + TWO_POW_63 as f64 + 5.0)],
+            "CALL u64probe.max() YIELD small".to_owned(),
+            vec![Value::Int(1)],
         ),
         (
-            format!("{call} RETURN toString(big) ORDER BY big"),
-            vec![
-                Value::String("5".to_owned()),
-                Value::String("9223372036854775808.0".to_owned()),
-                Value::String("18446744073709551616.0".to_owned()),
-            ],
+            "CALL u64probe.max() YIELD small RETURN small".to_owned(),
+            vec![Value::Int(1)],
         ),
-    ];
-    let mut failures = Vec::new();
-    for (query, want) in cases {
+    ] {
         match column(&db, &query).await {
             Ok(got) if got == want => {}
             Ok(got) => failures.push(format!("{query}: expected {want:?}, got {got:?}")),
             Err(e) => failures.push(format!("{query}: expected {want:?}, got error {e}")),
+        }
+    }
+    for (name, value) in [("half", TWO_POW_63), ("max", u64::MAX)] {
+        let call = format!("CALL u64probe.{name}()");
+        for query in [
+            call.clone(),
+            format!("{call} YIELD big"),
+            format!("{call} YIELD big RETURN big"),
+            format!("{call} YIELD big AS b RETURN b"),
+            format!("{call} YIELD big RETURN sum(big)"),
+            format!("UNWIND [1] AS x {call} YIELD big RETURN big"),
+        ] {
+            match db.session().query(&query).await {
+                Err(e @ UniError::Type { .. })
+                    if [
+                        "InvalidReturnValue",
+                        &format!("`u64probe.{name}`"),
+                        "output `big`",
+                        &value.to_string(),
+                    ]
+                    .iter()
+                    .all(|part| e.to_string().contains(part)) => {}
+                Err(e) => failures.push(format!("{query}: another error: {e:?}")),
+                Ok(got) => failures.push(format!("{query}: expected an error, got {got:?}")),
+            }
         }
     }
     if !failures.is_empty() {

@@ -617,7 +617,11 @@ fn compute_fold_aggregate(
     if own != *output.declared && uni_plugin::convert::engine_type(&own) == *output.declared {
         let array =
             uni_plugin::convert::convert_output_array(&array, &own, output.output, &callee)?;
-        return uni_plugin::convert::engine_column(&array);
+        return uni_plugin::convert::engine_column(
+            &array,
+            &callee,
+            uni_plugin::convert::Slot::Output(output.output),
+        );
     }
     // The finalized values cross the plugin boundary into the column the
     // aggregate declared (`output_type_for_input`): converted exactly, or a
