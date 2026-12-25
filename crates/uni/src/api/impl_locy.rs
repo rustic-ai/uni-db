@@ -2271,6 +2271,8 @@ struct NativeExecutionAdapter<'a> {
     next_epoch: std::sync::atomic::AtomicU64,
     /// The epoch at each `fork_l0`, restored by the paired `restore_l0`.
     epoch_save_stack: std::sync::Mutex<Vec<u64>>,
+    /// The names its writes were found free to use, across its statements.
+    free_names: uni_common::core::name_claims::FreeNames,
     /// Facts of earlier states, innermost last: the program's own (when
     /// enabled), then one per enclosing ASSUME body.
     baselines: std::sync::Mutex<Vec<HypotheticalBaseline>>,
@@ -2349,6 +2351,7 @@ impl<'a> NativeExecutionAdapter<'a> {
             epoch: std::sync::atomic::AtomicU64::new(0),
             next_epoch: std::sync::atomic::AtomicU64::new(1),
             epoch_save_stack: std::sync::Mutex::new(Vec::new()),
+            free_names: Default::default(),
             baselines: std::sync::Mutex::new(Vec::new()),
             cancel,
             hypothetical_plan_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -2412,6 +2415,7 @@ impl<'a> NativeExecutionAdapter<'a> {
                 id_reservoir: self.id_reservoir.clone(),
                 snapshot: self.read_snapshot.clone(),
             }),
+            free_names: self.free_names.clone(),
             ..StatementRun::new("<locy>", params)
         };
         self.db.run_ast(ast, run).await.map_err(|e| match e {

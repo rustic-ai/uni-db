@@ -13,7 +13,7 @@
 use std::sync::atomic::Ordering;
 
 use uni_common::core::fork::ForkId;
-use uni_common::core::names;
+use uni_common::core::names::{self, NameKind};
 use uni_common::{Result, UniError};
 
 use crate::api::{Uni, fork_diff};
@@ -607,7 +607,8 @@ impl Uni {
     /// Returns [`UniError::ReadOnly`] on a read-only handle,
     /// [`UniError::LabelNotFound`] / [`UniError::EdgeTypeNotFound`]
     /// when a pattern targets a label or edge type the fork declared but
-    /// primary does not,
+    /// primary does not, [`UniError::InvalidArgument`] when a catalog or
+    /// replacement scan serves it,
     /// [`UniError::ForkLifecycle`] at stage `promote_lookup` when what primary
     /// already holds cannot be looked up, or
     /// any error from the underlying fork flush, transaction, or commit.
@@ -651,6 +652,16 @@ impl Uni {
         // fork declared in its overlay but primary lacks is refused before
         // the transaction opens: promoting it schemalessly would silently
         // drop the fork's declaration (types, constraints, indexes).
+        // Nor may a plugin serve the name: primary would read the plugin's
+        // table, never the rows promoted.
+        let names = patterns.iter().map(|pat| {
+            if pat.is_edge() {
+                (NameKind::EdgeType, pat.edge_type_name())
+            } else {
+                (NameKind::Label, pat.label_name())
+            }
+        });
+        self.inner.schema.refuse_claimed(names, "promote into")?;
         let primary_schema = self.inner.schema.schema();
         let fork_schema = fork.db.schema.schema();
         for pat in patterns {

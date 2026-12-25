@@ -26,7 +26,8 @@ use crate::api::statement_hooks::{Observation, StatementObserver};
 use crate::api::triggers::{MutationEvents, TriggerRouter, tx_id_to_u64};
 use crate::api::tx_gate::TxGate;
 use crate::shutdown::ShutdownHandle;
-use uni_common::core::names;
+use uni_common::core::name_claims::FreeNames;
+use uni_common::core::names::{self, NameKind};
 use uni_common::{Result, UniError};
 use uni_locy::DerivedFactSet;
 use uni_plugin::traits::trigger::TriggerContext;
@@ -845,11 +846,13 @@ impl Transaction {
         // with: a Cypher write command reading `$param` stored NULL when
         // replayed without them.
         let params = uni_common::Params::from(derived.mutation_params);
+        let free_names = FreeNames::default();
         for query in derived.mutation_queries {
             let run = StatementRun {
                 overrides: self.statement_overrides(None, None),
                 cancel: cancel.clone(),
                 tx: Some(self.view()),
+                free_names: free_names.clone(),
                 ..StatementRun::new(APPLY, params.clone())
             };
             self.db.run_ast(query, run).await?;
@@ -896,7 +899,8 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns [`UniError::LabelNotFound`] if any label is undeclared, or
+    /// Returns [`UniError::InvalidArgument`] if a catalog or replacement scan
+    /// serves a label, [`UniError::LabelNotFound`] if any is undeclared, or
     /// [`UniError::Schema`] if `labels` is empty — a vertex with no label cannot
     /// be matched by any pattern, so it is rejected rather than stored.
     #[instrument(skip(self, properties_list), fields(transaction_id = %self.id))]
@@ -912,7 +916,8 @@ impl Transaction {
 
     /// Shared body of the bulk vertex inserts. `allow_schemaless` admits
     /// undeclared labels, as a Cypher `CREATE` does; the public bulk API
-    /// stays strict and only fork promote passes `true`.
+    /// stays strict and only fork promote passes `true`, having refused the
+    /// labels a plugin serves for all its patterns at once.
     async fn insert_vertices_batch_impl(
         &self,
         labels: &[&str],
@@ -927,6 +932,8 @@ impl Transaction {
             });
         }
         if !allow_schemaless {
+            let names = labels.iter().map(|label| (NameKind::Label, *label));
+            self.db.schema.refuse_claimed(names, "bulk insert into")?;
             let schema = self.db.schema.schema();
             for label in labels {
                 schema
@@ -1043,6 +1050,11 @@ impl Transaction {
     ///
     /// Mutations are written to the transaction's private L0 and become
     /// visible on commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UniError::InvalidArgument`] if a catalog serves the edge type,
+    /// [`UniError::EdgeTypeNotFound`] if it is undeclared, or a write error.
     #[instrument(skip(self, edges), fields(transaction_id = %self.id))]
     pub async fn bulk_insert_edges(
         &self,
@@ -1095,6 +1107,8 @@ impl Transaction {
                     })?
             }
             None => {
+                let name = [(NameKind::EdgeType, edge_type)];
+                self.db.schema.refuse_claimed(name, "bulk insert into")?;
                 return Err(self.db.schema.schema().edge_type_not_found(edge_type));
             }
         };

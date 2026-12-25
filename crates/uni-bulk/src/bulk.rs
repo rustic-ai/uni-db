@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use uni_common::UniConfig;
 use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::names::{self, MayShow};
-use uni_common::core::schema::SchemaManager;
+use uni_common::core::names::{self, MayShow, NameKind};
+use uni_common::core::schema::{Schema, SchemaManager};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_common::{Properties, UniError};
 use uni_plugin_host::shutdown::ShutdownHandle;
@@ -163,6 +163,23 @@ impl BulkBackend {
     /// hints kept to what the load's caller may be shown.
     fn with_hints<R>(&self, f: impl FnOnce() -> R) -> R {
         names::sync_scope(self.may_show(), f)
+    }
+
+    /// Why nothing can be loaded into the undeclared `name`.
+    ///
+    /// That a plugin serves it, or that nobody knows it.
+    fn unknown_target(&self, kind: NameKind, name: &str, schema: &Schema) -> anyhow::Error {
+        if let Err(claimed) = self
+            .schema
+            .refuse_claimed([(kind, name)], "bulk insert into")
+        {
+            return claimed.into();
+        }
+        self.with_hints(|| match kind {
+            NameKind::Label => schema.label_not_found(name),
+            NameKind::EdgeType => schema.edge_type_not_found(name),
+        })
+        .into()
     }
 
     /// Which names of the catalog an error may show the load's caller.
@@ -847,7 +864,8 @@ impl BulkWriter {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The label is not found in the schema
+    /// - The label is not found in the schema, or a catalog or replacement
+    ///   scan serves it
     /// - A synchronous before-trigger subscribes to the label's creates
     ///   (`UniError::BulkLoadBlockedByTrigger`; see
     ///   [`BulkWriterBuilder::skip_before_triggers`])
@@ -868,9 +886,9 @@ impl BulkWriter {
         let mut vertices = vertices.into_property_maps()?;
         let schema = self.backend.schema.schema();
         // Validate label exists in schema
-        schema
-            .resolve_label(label)
-            .ok_or_else(|| self.backend.with_hints(|| schema.label_not_found(label)))?;
+        if schema.resolve_label(label).is_none() {
+            return Err(self.backend.unknown_target(NameKind::Label, label, &schema));
+        }
         if let Some(refusal) = self.backend.storage.plugin_storage_write_refusal([label]) {
             return Err(refusal.into());
         }
@@ -1353,7 +1371,8 @@ impl BulkWriter {
     /// Returns `UniError::BulkLoadBlockedByTrigger` if a synchronous
     /// before-trigger subscribes to the type's creates (see
     /// [`BulkWriterBuilder::skip_before_triggers`]), and an error if the edge
-    /// type is not found in the schema or a row is refused: such a call has no
+    /// type is not found in the schema, a catalog serves it, or a row is
+    /// refused: such a call has no
     /// effect. A failed storage write ends the load, as in
     /// [`insert_vertices`](Self::insert_vertices), and every later call returns
     /// `UniError::BulkLoadFailed`.
@@ -1374,7 +1393,7 @@ impl BulkWriter {
         // `allocate_eids` does not partition by type.
         let meta = schema.resolve_edge_type(edge_type).ok_or_else(|| {
             self.backend
-                .with_hints(|| schema.edge_type_not_found(edge_type))
+                .unknown_target(NameKind::EdgeType, edge_type, &schema)
         })?;
         // Before anything of this edge type is staged or recorded.
         if !edges.is_empty() {

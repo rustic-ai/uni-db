@@ -41,6 +41,7 @@ use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Field, Schema as ArrowSchema};
 use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::NameKind;
 use uni_common::core::schema::{DataType, PropertyMeta, is_reserved_property_name};
 use uni_store::cloud::is_cloud_url;
 use uni_store::runtime::property_manager::PropertyManager;
@@ -550,7 +551,8 @@ impl Executor {
     /// # Errors
     ///
     /// Returns an error for an unsupported format, a source the file sandbox
-    /// refuses, an undeclared target under `strict_schema`, a cell a declared
+    /// refuses, a target a catalog or replacement scan serves, an undeclared
+    /// target under `strict_schema`, a cell a declared
     /// type cannot parse, a missing or malformed endpoint, or a failed write.
     pub(crate) async fn execute_copy_from(
         &self,
@@ -579,6 +581,18 @@ impl Executor {
             CopyTarget::Label(n) => schema.resolve_label(n).is_some(),
             CopyTarget::EdgeType(n) => schema.resolve_edge_type(n).is_some(),
         };
+        if !declared_target {
+            // An undeclared name of neither kind is taken for a label, though
+            // a catalog may serve it as an edge type.
+            let kinds: &[NameKind] = match target {
+                CopyTarget::Label(_) => &[NameKind::Label, NameKind::EdgeType],
+                CopyTarget::EdgeType(_) => &[NameKind::EdgeType],
+            };
+            let names = kinds.iter().map(|kind| (*kind, target.name()));
+            self.storage
+                .schema_manager()
+                .refuse_claimed(names, "COPY into")?;
+        }
         if self.config.strict_schema && !declared_target {
             return Err(anyhow!(
                 "COPY FROM: '{identifier}' is not declared (strict_schema is enabled){}",

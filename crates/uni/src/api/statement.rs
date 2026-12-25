@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use uni_common::core::name_claims::FreeNames;
 use uni_common::{Params, Result, UniConfig, UniError, Value};
 use uni_cypher::ast::Query;
 use uni_query::{
@@ -104,6 +105,10 @@ pub(crate) struct StatementRun<'a> {
     /// Refuse a statement that does more than read.
     pub(crate) read_only: bool,
     pub(crate) plans: Option<CacheUse<'a>>,
+    /// The names found free to write. The statements of one program share
+    /// them, which may be one per derived fact: a plugin is asked about a name
+    /// once for them all.
+    pub(crate) free_names: FreeNames,
     /// When the statement began: its timeout counts from here.
     pub(crate) started: Instant,
 }
@@ -120,6 +125,7 @@ impl<'a> StatementRun<'a> {
             replacement_scans: false,
             read_only: false,
             plans: None,
+            free_names: FreeNames::default(),
             started: Instant::now(),
         }
     }
@@ -471,10 +477,12 @@ impl UniInner {
 
     /// The planning environment of `run` on this instance.
     fn statement_env(&self, run: &StatementRun<'_>) -> Arc<PlannerEnv> {
-        Arc::new(self.planner_env(
+        let mut env = self.planner_env(
             ParamBinding::bound(run.params.clone()),
             run.replacement_scans && run.tx.is_none(),
-        ))
+        );
+        env.free_names = run.free_names.clone();
+        Arc::new(env)
     }
 
     async fn explain_ast(
