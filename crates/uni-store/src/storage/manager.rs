@@ -1499,6 +1499,15 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Makes the names in the catalog known to the store's file names, for
+    /// types that the replay of the WAL added to it.
+    ///
+    /// A table that the open met under the name of its file has its own name
+    /// from here on, in listings and in the read cut.
+    pub fn learn_names_of_catalog(&self) {
+        let _ = self.learn_file_names([]);
+    }
+
     /// Makes the names of `tables` and of the catalog known to the store's
     /// file names, which it returns.
     ///
@@ -1591,6 +1600,8 @@ impl StorageManager {
             affected.extend(indexed_entity_of(key, &files));
         }
         undone.extend(datasets);
+        // The labels were read when the manager was made, from what is gone.
+        self.reload_vid_labels_index().await?;
         tracing::warn!(
             undone = ?undone,
             "discarded a crashed first flush's commits, which no manifest names; \
@@ -1686,6 +1697,12 @@ impl StorageManager {
         self.read_cut.adopt(&manifest.snapshot_id, target.clone());
         self.read_cut.hold(self.head_versions().await?);
         self.read_cut.start_checking();
+        // The labels were read when the manager was made, before the rollback.
+        let vtable = table_names::main_vertex_table_name();
+        let of_labels = self.vid_labels_index.read().read_at();
+        if of_labels.is_none() || of_labels != target.get(vtable).copied() {
+            self.reload_vid_labels_index().await?;
+        }
         Ok(affected.into_iter().collect())
     }
 
@@ -1721,6 +1738,30 @@ impl StorageManager {
         Ok(labels)
     }
 
+    /// Makes a read-only handle read what `manifest` names from now on.
+    ///
+    /// The labels of the vertices go with it: a traversal drops the targets
+    /// whose labels the index does not hold, so one left at an earlier version
+    /// hid the relationships of an undeclared type written since.
+    ///
+    /// # Errors
+    /// The labels could not be read; the handle then reads as before.
+    pub async fn read_at(&self, manifest: &SnapshotManifest) -> Result<()> {
+        let tables = &manifest.tables;
+        let labels = match tables.get(table_names::main_vertex_table_name()) {
+            // An older binary's manifest: every table at its newest version.
+            None if tables.is_empty() => Some(self.vid_labels_in(self.head.as_ref()).await?),
+            None => Some(crate::storage::vid_labels::VidLabelsIndex::new()),
+            Some(&version) if self.vid_labels_index.read().read_at() == Some(version) => None,
+            Some(&version) => Some(self.vid_labels_at(version).await?),
+        };
+        self.read_cut.publish(&manifest.snapshot_id, tables.clone());
+        if let Some(labels) = labels {
+            self.replace_vid_labels(labels);
+        }
+        Ok(())
+    }
+
     /// For a read-only handle, at most once per
     /// [`UniConfig::read_cut_refresh`]: re-reads `catalog/latest` and reads at
     /// the manifest it names from now on. A writable handle moves its own cut
@@ -1748,7 +1789,7 @@ impl StorageManager {
             };
             if self.read_cut.published_id().as_deref() != Some(id.as_str()) {
                 let manifest = self.snapshot_manager.load_snapshot(&id).await?;
-                self.read_cut.publish(&id, manifest.tables);
+                self.read_at(&manifest).await?;
             }
             anyhow::Ok(())
         };
@@ -2138,7 +2179,9 @@ impl StorageManager {
             // the parent's reach it (review H1/L2). The clone is copy-on-write
             // by shard, so taking it costs no pass over the index. The snapshot
             // is taken after flush-before-branch so inherited labels (#99) are
-            // preserved.
+            // preserved. It is right only while neither the parent nor the fork
+            // has flushed since the fork point: `UniInner::at_fork` reads the
+            // labels again otherwise.
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
@@ -4311,7 +4354,11 @@ impl StorageManager {
     /// Always called on startup. On a fresh database (no vertex table yet) the
     /// index is left empty and filled incrementally by flush-time updates.
     async fn rebuild_vid_labels_index(&mut self) -> Result<()> {
-        let index = self.load_vid_labels_index().await?;
+        let vtable = table_names::main_vertex_table_name();
+        let index = match self.head.get_table_version(vtable).await? {
+            Some(version) => self.vid_labels_at(version).await?,
+            None => self.load_vid_labels_index().await?,
+        };
         self.vid_labels_index = Arc::new(parking_lot::RwLock::new(index));
         Ok(())
     }
@@ -4320,15 +4367,47 @@ impl StorageManager {
     /// vertex table.
     ///
     /// For a snapshot restore, which rewinds that table under a live handle:
-    /// in place, so every holder of the index sees the restored labels.
+    /// in place, so every holder of the index sees the restored labels. Also
+    /// for an open that undid commits on that table, and for a fork opened
+    /// again, whose index starts as a copy of its parent's
+    /// ([`Self::at_fork_with_schema`]).
     ///
     /// # Errors
     ///
     /// When the main vertex table cannot be read; the index is then unchanged.
     pub async fn reload_vid_labels_index(&self) -> Result<()> {
         let index = self.load_vid_labels_index().await?;
-        *self.vid_labels_index.write() = index;
+        self.replace_vid_labels(index);
         Ok(())
+    }
+
+    /// Makes `index` this manager's, sharing what is unchanged with the one it
+    /// replaces, which other views may hold too.
+    fn replace_vid_labels(&self, mut index: crate::storage::vid_labels::VidLabelsIndex) {
+        let current = self.vid_labels_index.read().clone();
+        index.share_with(&current);
+        *self.vid_labels_index.write() = index;
+    }
+
+    /// The newest version of the main vertex table that this manager writes:
+    /// of the fork's branch on a fork. `None` if there is no such table.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be opened.
+    pub async fn main_vertex_version(&self) -> Result<Option<u64>> {
+        let vtable = table_names::main_vertex_table_name();
+        let Some(scope) = &self.fork_scope else {
+            return self.head.get_table_version(vtable).await;
+        };
+        let (Some(branch), Some(branching)) = (scope.branch_for(vtable), self.head.branching())
+        else {
+            return Ok(None);
+        };
+        branching
+            .current_version_on_branch(vtable, &branch)
+            .await
+            .map(Some)
     }
 
     /// Bring this pinned view's VID-to-labels index back to its version.
@@ -4410,9 +4489,32 @@ impl StorageManager {
 
     /// The VID-to-labels index as the main vertex table holds it.
     async fn load_vid_labels_index(&self) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        self.vid_labels_in(self.backend.as_ref()).await
+    }
+
+    /// The VID-to-labels index as `version` of the store's main vertex table
+    /// holds it, whatever the read cut.
+    async fn vid_labels_at(
+        &self,
+        version: u64,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        let vtable = table_names::main_vertex_table_name();
+        let versions = std::collections::BTreeMap::from([(vtable.to_string(), version)]);
+        let Some(view) = self.head.at_table_versions(&versions) else {
+            return self.vid_labels_in(self.head.as_ref()).await;
+        };
+        let mut index = self.vid_labels_in(view.as_ref()).await?;
+        index.set_read_at(version);
+        Ok(index)
+    }
+
+    /// The VID-to-labels index as the main vertex table of `backend` holds it.
+    async fn vid_labels_in(
+        &self,
+        backend: &dyn StorageBackend,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
         use crate::storage::vid_labels::VidLabelsIndex;
 
-        let backend = self.backend.as_ref();
         let vtable = table_names::main_vertex_table_name();
 
         // Check if the table exists (fresh database)

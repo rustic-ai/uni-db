@@ -29,10 +29,10 @@ fn long_names() -> Vec<(String, bool)> {
     ]
 }
 
-/// A relationship type that the fork writes, and later primary, neither of
-/// which declares it.
-fn type_of_both() -> String {
-    "b".repeat(300)
+/// Relationship types that the fork writes, and later primary, neither of
+/// which declares them: a long name and a short one.
+fn types_of_both() -> [String; 2] {
+    ["b".repeat(300), "SHORT_OF_BOTH".to_owned()]
 }
 
 /// A label that only the fork declares.
@@ -84,12 +84,13 @@ async fn write(session: &Session, k: i64, unsaved: bool) -> Result<()> {
     commit(tx, unsaved).await
 }
 
-/// As [`write()`], for a relationship of [`type_of_both`] alone.
-async fn write_type_of_both(session: &Session, k: i64, unsaved: bool) -> Result<()> {
-    let ty = type_of_both();
+/// As [`write()`], for relationships of [`types_of_both`] alone.
+async fn write_types_of_both(session: &Session, k: i64, unsaved: bool) -> Result<()> {
     let tx = session.tx().await?;
-    tx.execute(&format!("CREATE (:Tip)-[:`{ty}` {{k: {k}}}]->(:Tip)"))
-        .await?;
+    for ty in types_of_both() {
+        tx.execute(&format!("CREATE (:Tip)-[:`{ty}` {{k: {k}}}]->(:Tip)"))
+            .await?;
+    }
     commit(tx, unsaved).await
 }
 
@@ -113,10 +114,12 @@ async fn keys(session: &Session, statement: &str) -> Result<Vec<i64>> {
         .collect::<Result<_, _>>()?)
 }
 
-async fn check_type_of_both(session: &Session, expected: &[i64], at: &str) -> Result<()> {
-    let ty = type_of_both();
-    let of_type = format!("MATCH (:Tip)-[r:`{ty}`]->(:Tip) RETURN r.k AS k ORDER BY k");
-    assert_eq!(keys(session, &of_type).await?, expected, "{at}");
+async fn check_types_of_both(session: &Session, expected: &[i64], at: &str) -> Result<()> {
+    for ty in types_of_both() {
+        let of_type = format!("MATCH (:Tip)-[r:`{ty}`]->(:Tip) RETURN r.k AS k ORDER BY k");
+        let first: String = ty.chars().take(1).collect();
+        assert_eq!(keys(session, &of_type).await?, expected, "{at}: {first}..");
+    }
     Ok(())
 }
 
@@ -189,7 +192,7 @@ async fn long_names_abort_child() -> Result<()> {
         "again" => {}
         "beside a fork" => {
             write(&session, 2, false).await?;
-            write_type_of_both(&session, 2, true).await?;
+            write_types_of_both(&session, 2, true).await?;
         }
         other => crash_harness::unknown_scenario(CHILD, other),
     }
@@ -268,9 +271,16 @@ async fn recovery_of_long_names_leaves_a_reader_and_a_fork_their_rows() -> Resul
     let fork = db.session().fork("f").await?;
     fork.fork_schema().label(&of_fork).apply().await?;
     write(&fork, 10, false).await?;
-    write_type_of_both(&fork, 10, false).await?;
+    write_types_of_both(&fork, 10, false).await?;
     fork.run(&format!("CREATE (:`{of_fork}`)")).await?;
     fork.flush().await?;
+    check(&fork, &[1, 10], "fork that wrote").await?;
+    check_types_of_both(&fork, &[10], "fork that wrote").await?;
+    drop(fork);
+    // Its rows do not need the session that wrote them, nor a crash to go.
+    let fork = db.session().fork("f").await?;
+    check(&fork, &[1, 10], "fork opened again").await?;
+    check_types_of_both(&fork, &[10], "fork opened again").await?;
     drop(fork);
     db.shutdown().await?;
 
@@ -281,7 +291,11 @@ async fn recovery_of_long_names_leaves_a_reader_and_a_fork_their_rows() -> Resul
         .await?;
     check(&reader.session(), &[1], "reader before the crash").await?;
     crash_harness::run_child_async(CHILD, "beside a fork", path).await;
-    assert!(!catalog(path)?.contains(&type_of_both()), "premise");
+    let saved = catalog(path)?;
+    assert!(
+        types_of_both().iter().all(|ty| !saved.contains(ty)),
+        "premise"
+    );
     check(&reader.session(), &[1], "reader after the crash").await?;
 
     for round in 0..3 {
@@ -294,10 +308,10 @@ async fn recovery_of_long_names_leaves_a_reader_and_a_fork_their_rows() -> Resul
         }
         let at = format!("round {round}");
         check(&db.session(), &[1, 2], &at).await?;
-        check_type_of_both(&db.session(), &[2], &at).await?;
+        check_types_of_both(&db.session(), &[2], &at).await?;
         let fork = db.session().fork("f").await?;
         check(&fork, &[1, 10], &format!("fork, {at}")).await?;
-        check_type_of_both(&fork, &[10], &format!("fork, {at}")).await?;
+        check_types_of_both(&fork, &[10], &format!("fork, {at}")).await?;
         assert_eq!(keys(&fork, &fork_nodes).await?, [1], "fork, {at}");
         drop(fork);
         db.flush().await?;

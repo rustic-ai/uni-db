@@ -385,3 +385,143 @@ async fn promote_schemaless_edge_type_with_endpoints() -> Result<()> {
     db.shutdown().await?;
     Ok(())
 }
+
+/// The count `pattern`, with a relationship `r`, has on `session`.
+async fn count_pattern(session: &uni_db::Session, pattern: &str) -> Result<i64> {
+    Ok(session
+        .query(&format!("MATCH {pattern} RETURN count(r) AS c"))
+        .await?
+        .rows()[0]
+        .get::<i64>("c")?)
+}
+
+/// Checks that `fork` has `links` relationships of `LINK`, from and to a
+/// `Thing`, whichever way they are asked for.
+async fn check_links(fork: &uni_db::Session, links: i64, at: &str) -> Result<()> {
+    for (pattern, expected) in [
+        ("()-[r:LINK]->()", links),
+        ("(:Thing)-[r:LINK]->(:Thing)", links),
+        ("(:Thing)<-[r:LINK]-(:Thing)", links),
+        ("(:Thing)-[r:LINK]-(:Thing)", 2 * links),
+        ("(:Thing {k: 1})-[r:LINK]->(:Thing)", 1),
+        ("(:Thing {k: 2})<-[r:LINK]-(:Thing)", 1),
+        ("()-[r:LINK]->(:Other)", 0),
+        ("()<-[r:LINK]-(:Other)", 0),
+    ] {
+        assert_eq!(
+            count_pattern(fork, pattern).await?,
+            expected,
+            "{at}: {pattern}"
+        );
+    }
+    Ok(())
+}
+
+async fn ids(session: &uni_db::Session, label: &str) -> Result<Vec<i64>> {
+    let statement = format!("MATCH (n:{label}) RETURN id(n) AS i ORDER BY i");
+    let result = session.query(&statement).await?;
+    let rows = result.rows().iter();
+    Ok(rows
+        .map(|row| row.get::<i64>("i"))
+        .collect::<Result<_, _>>()?)
+}
+
+/// A fork that is opened again took the labels of its vertices from primary,
+/// which has none for those the fork flushed: a relationship of an undeclared
+/// type to one of them was gone as soon as its end had a label.
+///
+/// The names are short, and nothing crashes.
+#[tokio::test]
+async fn flushed_links_between_labels_survive_reopening_the_fork() -> Result<()> {
+    for declared in [false, true] {
+        for reopen_database in [false, true] {
+            let at = format!("declared: {declared}, database reopened: {reopen_database}");
+            let dir = tempfile::tempdir()?;
+            let mut db = db_with_flushed_fork_link(dir.path(), declared).await?;
+            if reopen_database {
+                db.shutdown().await?;
+                db = Uni::open(dir.path().to_str().unwrap()).build().await?;
+            }
+            for time in 1..=2 {
+                let fork = db.session().fork("f").await?;
+                check_links(&fork, 1, &format!("{at}, time {time}")).await?;
+            }
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Primary gives the ids the fork gave its vertices to others, of another
+/// label, and deletes one that the fork inherited.
+#[tokio::test]
+async fn a_reopened_fork_does_not_take_the_labels_primary_wrote_since() -> Result<()> {
+    for declared in [false, true] {
+        for reopen_database in [false, true] {
+            let at = format!("declared: {declared}, database reopened: {reopen_database}");
+            let dir = tempfile::tempdir()?;
+            let mut db = db_with_flushed_fork_link(dir.path(), declared).await?;
+            let session = db.session();
+            session
+                .run("CREATE (:Other {k: 1})-[:FOO]->(:Other {k: 2})")
+                .await?;
+            session
+                .run("MATCH (t:Thing {k: 1}) DETACH DELETE t")
+                .await?;
+            db.flush().await?;
+            let of_primary = ids(&session, "Other").await?;
+            drop(session);
+            if reopen_database {
+                db.shutdown().await?;
+                db = Uni::open(dir.path().to_str().unwrap()).build().await?;
+            }
+
+            let fork = db.session().fork("f").await?;
+            let of_fork = ids(&fork, "Thing").await?;
+            assert!(
+                of_fork.iter().any(|id| of_primary.contains(id)),
+                "{at}: premise: {of_fork:?} and {of_primary:?} share an id"
+            );
+            check_links(&fork, 1, &at).await?;
+            assert_eq!(count_pattern(&fork, "()-[r:FOO]->()").await?, 0, "{at}");
+            drop(fork);
+            let session = db.session();
+            let foo = "(:Other)-[r:FOO]->(:Other)";
+            assert_eq!(count_pattern(&session, foo).await?, 1, "{at}: primary");
+            drop(session);
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A fork of a fork takes the labels from its parent, which may have been
+/// opened again itself.
+#[tokio::test]
+async fn flushed_links_between_labels_survive_reopening_a_nested_fork() -> Result<()> {
+    for declared in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let db = db_with_flushed_fork_link(dir.path(), declared).await?;
+        {
+            let parent = db.session().fork("f").await?;
+            let child = parent.fork("g").await?;
+            check_links(&child, 1, "new child").await?;
+            child
+                .run("MATCH (t:Thing {k: 2}) CREATE (t)-[:LINK]->(:Thing {k: 3})")
+                .await?;
+            child.flush().await?;
+            check_links(&child, 2, "child that wrote").await?;
+        }
+        db.shutdown().await?;
+
+        let db = Uni::open(dir.path().to_str().unwrap()).build().await?;
+        let parent = db.session().fork("f").await?;
+        check_links(&parent, 1, &format!("declared: {declared}, parent")).await?;
+        let child = parent.fork("g").await?;
+        check_links(&child, 2, &format!("declared: {declared}, child")).await?;
+        drop(child);
+        drop(parent);
+        db.shutdown().await?;
+    }
+    Ok(())
+}

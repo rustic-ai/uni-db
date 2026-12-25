@@ -32,6 +32,7 @@
 //! unpublished commits are still in the WAL, so nothing is lost; the next
 //! writable open rolls every table back to the published cut.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 
-use crate::backend::table_names::StoredNames;
+use crate::backend::table_names::{StoredNames, is_cut};
 
 tokio::task_local! {
     /// The unit the running task's commits belong to.
@@ -104,6 +105,9 @@ struct State {
     /// Tables dropped since the last publish.
     dropped: BTreeSet<String>,
     ops: HashMap<String, TableOps>,
+    /// The tables above that go by the name of their file, for want of their
+    /// own; see [`ReadCut::lock`].
+    of_files: BTreeSet<String>,
     /// What this handle reads: `published` with the loose commits on top.
     view: Option<Published>,
 }
@@ -124,7 +128,55 @@ fn overlay_dropping(
     }
 }
 
+/// Moves what `versions` has for `from` to `to`, the newer version winning.
+fn rename(versions: &mut BTreeMap<String, u64>, from: &str, to: &str) {
+    if let Some(version) = versions.remove(from) {
+        let slot = versions.entry(to.to_string()).or_insert(version);
+        *slot = (*slot).max(version);
+    }
+}
+
 impl State {
+    /// Notes which of `tables` go by the name of their file.
+    fn note_files<'t>(&mut self, tables: impl IntoIterator<Item = &'t String>) {
+        self.of_files
+            .extend(tables.into_iter().filter(|t| is_cut(t)).cloned());
+    }
+
+    /// Gives each table that goes by the name of its file its own name, if
+    /// `names` knows it by now.
+    ///
+    /// Not in `ops`: a commit that started under one name ends under it.
+    fn name_tables(&mut self, names: &StoredNames) {
+        let known: Vec<(String, String)> = self
+            .of_files
+            .iter()
+            .map(|file| (file.clone(), names.table_of(file)))
+            .filter(|(_, table)| !is_cut(table))
+            .collect();
+        if known.is_empty() {
+            return;
+        }
+        for (file, table) in &known {
+            self.of_files.remove(file);
+            for versions in [&mut self.baseline, &mut self.committed, &mut self.loose]
+                .into_iter()
+                .chain(self.units.values_mut())
+            {
+                rename(versions, file, table);
+            }
+            if self.dropped.remove(file) {
+                self.dropped.insert(table.clone());
+            }
+            if let Some(published) = &mut self.published
+                && published.tables.contains_key(file)
+            {
+                rename(Arc::make_mut(&mut published.tables), file, table);
+            }
+        }
+        self.refresh_view();
+    }
+
     fn base(&self) -> BTreeMap<String, u64> {
         match &self.published {
             Some(p) => (*p.tables).clone(),
@@ -251,6 +303,32 @@ impl ReadCut {
             .unwrap_or_default()
     }
 
+    /// The state, with every table under its own name that has become known.
+    ///
+    /// The file of a long name holds a part of it only. An open that finds one
+    /// whose type the catalog does not have yet (a crash came before it was
+    /// saved) undoes what it holds under the name of the file; the replay of
+    /// the WAL then tells the type. Keyed by both names, the table would be in
+    /// a manifest twice, once under a name no reader asks for.
+    fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
+        let mut state = self.state.lock();
+        if !state.of_files.is_empty()
+            && let Some(names) = self.stored_names.get()
+        {
+            state.name_tables(names);
+        }
+        state
+    }
+
+    /// `table` by its own name if it was given by that of its file, and the
+    /// name is known.
+    fn own_name<'t>(&self, table: &'t str) -> Cow<'t, str> {
+        match self.stored_names.get() {
+            Some(names) if is_cut(table) => names.table_of(table).into(),
+            _ => table.into(),
+        }
+    }
+
     /// How many table commits this cut has recorded. It only grows; a flush
     /// stream whose count stays put is making no progress.
     #[must_use]
@@ -303,21 +381,21 @@ impl ReadCut {
     /// table's newest version.
     #[must_use]
     pub fn published(&self) -> Option<Published> {
-        self.state.lock().published.clone()
+        self.lock().published.clone()
     }
 
     /// The manifest the published cut came from, also when it names no
     /// tables (an older binary's).
     #[must_use]
     pub fn published_id(&self) -> Option<String> {
-        self.state.lock().published_id.clone()
+        self.lock().published_id.clone()
     }
 
     /// What this handle reads: the published versions with its own loose
     /// commits on top. `None` reads every table's newest version.
     #[must_use]
     pub fn view(&self) -> Option<Published> {
-        self.state.lock().view.clone()
+        self.lock().view.clone()
     }
 
     /// Makes `tables`, named by manifest `snapshot_id`, the published cut,
@@ -325,7 +403,8 @@ impl ReadCut {
     /// older binary: reads go back to every table's newest version.
     pub fn publish(&self, snapshot_id: &str, tables: BTreeMap<String, u64>) {
         {
-            let mut state = self.state.lock();
+            let mut state = self.lock();
+            state.note_files(tables.keys());
             state.units.remove(snapshot_id);
             state.visible_units.remove(snapshot_id);
             state
@@ -352,7 +431,7 @@ impl ReadCut {
 
     /// Takes `tables` as both what this handle holds and what is published.
     pub fn adopt(&self, snapshot_id: &str, tables: BTreeMap<String, u64>) {
-        self.state.lock().committed = tables.clone();
+        self.lock().committed = tables.clone();
         self.publish(snapshot_id, tables);
     }
 
@@ -360,7 +439,8 @@ impl ReadCut {
     /// every table. With nothing published, a manifest saved before the
     /// first publish names them.
     pub fn hold(&self, tables: BTreeMap<String, u64>) {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
+        state.note_files(tables.keys());
         if state.published.is_none() {
             state.baseline = tables.clone();
         }
@@ -370,10 +450,14 @@ impl ReadCut {
     /// Records a loose commit, or one of the running task's unit: `table` now
     /// holds `version`.
     pub fn record(&self, table: &str, version: u64) {
+        let table = &*self.own_name(table);
         self.commits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unit = current_unit();
-        let mut state = self.state.lock();
+        let mut state = self.lock();
+        if is_cut(table) {
+            state.of_files.insert(table.to_string());
+        }
         let slot = state.committed.entry(table.to_string()).or_insert(0);
         *slot = (*slot).max(version);
         let unit = unit.filter(|u| state.units.contains_key(u));
@@ -396,7 +480,8 @@ impl ReadCut {
     /// Forgets `table`: it was dropped, so a table created under its name
     /// starts its versions again.
     pub fn forget(&self, table: &str) {
-        let mut state = self.state.lock();
+        let table = &*self.own_name(table);
+        let mut state = self.lock();
         state.committed.remove(table);
         state.loose.remove(table);
         state.baseline.remove(table);
@@ -404,13 +489,16 @@ impl ReadCut {
             unit.remove(table);
         }
         state.dropped.insert(table.to_string());
+        if is_cut(table) {
+            state.of_files.insert(table.to_string());
+        }
         state.refresh_view();
     }
 
     /// The version of `table` this handle holds.
     #[must_use]
     pub fn committed_version(&self, table: &str) -> Option<u64> {
-        self.state.lock().committed.get(table).copied()
+        self.lock().committed.get(table).copied()
     }
 
     /// Opens unit `id` (a flush, named by its manifest's snapshot id).
@@ -429,7 +517,7 @@ impl ReadCut {
     }
 
     fn open_unit_with(self: &Arc<Self>, id: &str, keep: bool) -> UnitGuard {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         state.units.insert(id.to_string(), BTreeMap::new());
         if keep {
             state.visible_units.insert(id.to_string());
@@ -445,9 +533,13 @@ impl ReadCut {
     /// The versions a manifest with `snapshot_id` names: the published cut,
     /// with the commits of that unit -- or, for a manifest no unit saves,
     /// the loose commits -- on top.
+    ///
+    /// A table known by the name of its file only is left out. It has no rows:
+    /// what a crash left in it was undone, and whatever writes to it knows its
+    /// name.
     #[must_use]
     pub fn stamp(&self, snapshot_id: &str) -> BTreeMap<String, u64> {
-        let state = self.state.lock();
+        let state = self.lock();
         let mut tables = state.base();
         // Loose commits on a table another open flush has written contain
         // that flush's rows; they wait for it.
@@ -473,6 +565,7 @@ impl ReadCut {
             overlay_dropping(&mut top, unit, &BTreeSet::new());
         }
         overlay_dropping(&mut tables, &top, &state.dropped);
+        tables.retain(|table, _| !state.of_files.contains(table));
         tables
     }
 
@@ -490,7 +583,7 @@ impl ReadCut {
     /// Whether loose commits are waiting for a publish.
     #[must_use]
     pub fn has_loose(&self) -> bool {
-        let state = self.state.lock();
+        let state = self.lock();
         !state.loose.is_empty() || !state.dropped.is_empty()
     }
 
@@ -502,7 +595,7 @@ impl ReadCut {
         // since its finalize may itself wait for `flush_lock`, which a
         // declaration publishing here can hold.
         let open: Vec<String> = {
-            let state = self.state.lock();
+            let state = self.lock();
             state
                 .units
                 .keys()
@@ -514,10 +607,7 @@ impl ReadCut {
             let notified = self.units_closed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !open
-                .iter()
-                .any(|id| self.state.lock().units.contains_key(id))
-            {
+            if !open.iter().any(|id| self.lock().units.contains_key(id)) {
                 return;
             }
             notified.await;
@@ -561,7 +651,7 @@ impl ReadCut {
                 epoch: 0,
             };
         }
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let ops = state.ops.entry(table.to_string()).or_default();
         ops.epoch += 1;
         if ops.inflight > 0 {
@@ -696,7 +786,7 @@ impl Drop for UnitGuard {
     fn drop(&mut self) {
         if let Some(cut) = self.cut.take() {
             let closed = {
-                let mut state = cut.state.lock();
+                let mut state = cut.lock();
                 let visible = state.visible_units.remove(&self.id);
                 match state.units.remove(&self.id) {
                     Some(commits) => {
@@ -732,7 +822,7 @@ impl CommitTicket {
     /// during this one: only then is a version this handle has not recorded
     /// someone else's.
     fn sole(cut: &ReadCut, table: &str, epoch: u64) -> bool {
-        let state = cut.state.lock();
+        let state = cut.lock();
         state
             .ops
             .get(table)
@@ -753,7 +843,7 @@ impl CommitTicket {
             return Ok(());
         };
         let uncertain = {
-            let mut state = cut.state.lock();
+            let mut state = cut.lock();
             state
                 .ops
                 .get_mut(&self.table)
@@ -807,7 +897,7 @@ impl CommitTicket {
     }
 
     fn release(cut: &ReadCut, table: &str) {
-        let mut state = cut.state.lock();
+        let mut state = cut.lock();
         if let Some(ops) = state.ops.get_mut(table) {
             ops.inflight = ops.inflight.saturating_sub(1);
         }
@@ -820,7 +910,7 @@ impl Drop for CommitTicket {
         // commit on the table takes the version it finds as this handle's.
         if let Some(cut) = self.cut.take() {
             Self::release(&cut, &self.table);
-            if let Some(ops) = cut.state.lock().ops.get_mut(&self.table) {
+            if let Some(ops) = cut.lock().ops.get_mut(&self.table) {
                 ops.uncertain = true;
             }
         }
@@ -1119,5 +1209,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// A cut over files of these names, and a table whose file holds a part of
+    /// its name, with the name of that file.
+    fn cut_with_a_long_name() -> (Arc<ReadCut>, Arc<StoredNames>, String, String) {
+        let cut = recording();
+        let names = Arc::new(StoredNames::default());
+        cut.set_stored_names(Arc::clone(&names));
+        let table = format!("deltas_{}_fwd", "u".repeat(300));
+        // Asked of others: `names` is to learn the table later.
+        let file = StoredNames::default().table(&table);
+        assert!(is_cut(&file));
+        (cut, names, table, file)
+    }
+
+    #[test]
+    fn a_table_goes_by_its_own_name_once_that_is_known() {
+        let (cut, names, table, file) = cut_with_a_long_name();
+        cut.adopt("s0", map(&[("t", 1), (&file, 2)]));
+        cut.begin(&file).finish(Some(2), 3).unwrap();
+        cut.begin("t").finish(Some(1), 2).unwrap();
+        assert_eq!(cut.stamp("x"), map(&[("t", 2)]), "no name to give");
+        assert_eq!(cut.view().unwrap().tables[&file], 3);
+
+        assert_eq!(names.table(&table), file);
+        assert_eq!(cut.committed_version(&table), Some(3));
+        assert_eq!(cut.committed_version(&file), None);
+        assert_eq!(cut.stamp("x"), map(&[("t", 2), (&table, 3)]));
+        assert_eq!(*cut.view().unwrap().tables, map(&[("t", 2), (&table, 3)]));
+        // Its next commit is on the version met under the name of the file.
+        let ticket = cut.begin(&table);
+        ticket.check_read(3).unwrap();
+        ticket.finish(Some(3), 4).unwrap();
+        cut.publish("s1", cut.stamp("s1"));
+        assert_eq!(
+            *cut.published().unwrap().tables,
+            map(&[("t", 2), (&table, 4)])
+        );
+        assert!(!cut.has_loose());
+    }
+
+    #[test]
+    fn a_table_met_under_both_names_is_named_once_at_its_newest_version() {
+        let (cut, names, table, file) = cut_with_a_long_name();
+        cut.begin(&file).finish(None, 5).unwrap();
+        cut.record(&table, 6);
+        let _ = names.table(&table);
+        assert_eq!(cut.stamp("x"), map(&[(&table, 6)]));
+        cut.record(&file, 7);
+        assert_eq!(cut.stamp("x"), map(&[(&table, 7)]));
+    }
+
+    #[test]
+    fn a_table_dropped_under_the_name_of_its_file_is_dropped() {
+        let (cut, names, table, file) = cut_with_a_long_name();
+        let _ = names.table(&table);
+        cut.adopt("s0", map(&[("t", 1), (&table, 2)]));
+        cut.forget(&file);
+        assert_eq!(cut.committed_version(&table), None);
+        assert_eq!(cut.stamp("x"), map(&[("t", 1)]));
     }
 }

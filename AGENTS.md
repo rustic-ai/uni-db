@@ -338,6 +338,12 @@
 - **A write outside a flush must call `StorageManager::publish_cut()` before the
   catalog depends on it** (DDL widening, index builds): other handles read it only once
   a manifest names it. Never call it from inside a flush (it returns at once there).
+- **Move a read-only handle's cut only through `StorageManager::read_at`**: it
+  takes the vertices' labels (`VidLabelsIndex`) along. With the cut alone, the
+  handle dropped every target it knew no labels for.
+- **A manifest names tables, never files.** A long name's file holds a part of
+  it; `ReadCut` re-keys a table met under its file's name once the name is known
+  and `stamp` leaves out one still unknown, and `save_snapshot` refuses the rest.
 - **Never roll a table back mid-session on suspicion.** A version this handle did not
   write trips the fence instead; the WAL still holds the handle's unpublished commits.
 - **A multi-table write that publishes its own manifest is a unit.** Flushes, bulk
@@ -503,6 +509,12 @@ from each phase for deeper context.
   pass a `SharedLineage` for views that do not descend from one another.
   A fork created before the marks existed has zero floors (ext_id
   pairing only).
+- **A fork's label index is a copy of its parent's only when just created.**
+  The parent's `VidLabelsIndex` lacks the vertices the fork flushed and holds
+  the parent's own under the same VIDs. `UniInner::at_fork` reads it again
+  from the fork's branch unless the parent's `vertices` is still at the
+  version the fork was branched at. Without it a reopened fork lost its
+  relationships of undeclared types between labeled vertices.
 - **A tagged fork cannot be dropped.** Lance refuses to delete a branch
   a tag references, even forced, so `drop_fork` / `drop_fork_cascade`
   check for tags before `begin_drop` and return `ForkTagged`; nothing is

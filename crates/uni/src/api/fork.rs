@@ -88,6 +88,7 @@ impl<'a> ForkBuilder<'a> {
         let _name_guard = name_lock.lock().await;
 
         // Open-or-create dispatch.
+        let mut vertices_at_fork_point = None;
         let info = match registry.get(&self.name).await {
             Ok(existing) => {
                 if self.must_create {
@@ -141,7 +142,10 @@ impl<'a> ForkBuilder<'a> {
                 )?;
                 // Resolve effective TTL: builder override > config default > None.
                 let effective_ttl = self.ttl.or(parent.db.config.fork_default_ttl);
-                create_fork_2pc(parent, &registry, self.name.clone(), effective_ttl).await?
+                let (info, vertices) =
+                    create_fork_2pc(parent, &registry, self.name.clone(), effective_ttl).await?;
+                vertices_at_fork_point = vertices;
+                info
             }
             Err(other) => return Err(other),
         };
@@ -172,8 +176,10 @@ impl<'a> ForkBuilder<'a> {
                 existing
             }
             None => {
-                let (new_inner, recovered_loads, recovered_commits) =
-                    parent.db.at_fork(scope.clone()).await?;
+                let (new_inner, recovered_loads, recovered_commits) = parent
+                    .db
+                    .at_fork(scope.clone(), vertices_at_fork_point)
+                    .await?;
                 let new_inner = Arc::new(new_inner);
                 parent
                     .db
@@ -334,7 +340,7 @@ async fn create_fork_2pc(
     registry: &Arc<ForkRegistryHandle>,
     name: String,
     ttl: Option<Duration>,
-) -> Result<ForkInfo> {
+) -> Result<(ForkInfo, Option<u64>)> {
     // L6 backstop: every schema label/edge-type name becomes part of the name of
     // a dataset and of a `fork_{id}_…` Lance branch.
     // `add_label`/`add_edge_type` already reject a name that cannot be used,
@@ -568,7 +574,14 @@ async fn create_fork_2pc(
 
     // Step 4: promote to Active with the full datasets map.
     match registry.finish_create(&name, datasets.clone()).await {
-        Ok(active) => Ok(active),
+        Ok(active) => {
+            let vertices = uni_store::backend::table_names::main_vertex_table_name();
+            let versions = match parent.fork_scope() {
+                Some(_) => &fork_point.parent_branch_versions,
+                None => &fork_point.dataset_versions,
+            };
+            Ok((active, versions.get(vertices).copied()))
+        }
         Err(e) => {
             // The entry goes first. The write that failed may have landed, so
             // until it is known to be gone the stored fork may be Active, and

@@ -172,3 +172,38 @@ async fn second_handle_observes_fork_created_elsewhere() -> Result<()> {
     );
     Ok(())
 }
+
+/// Relationships of an undeclared type, between labeled vertices, that another
+/// handle flushed after the reader was opened. The reader kept the labels it
+/// had read at the open, and dropped each end it knew none for.
+#[tokio::test]
+async fn second_handle_observes_undeclared_relationships_between_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().unwrap();
+    seed(path).await?;
+    let count = async |handle: &Uni, pattern: &str| -> Result<i64> {
+        let statement = format!("MATCH {pattern} RETURN count(r) AS c");
+        let result = handle.session().query(&statement).await?;
+        Ok(result.rows()[0].get::<i64>("c")?)
+    };
+
+    let reader = Uni::open_existing(path).read_only().build().await?;
+    let links = "(:Left)-[r:LINKS_TO]->(:Right)";
+    assert_eq!(count(&reader, links).await?, 0);
+
+    let writer = Uni::open(path).build().await?;
+    for written in 1..=2 {
+        let session = writer.session();
+        session.run("CREATE (:Left)-[:LINKS_TO]->(:Right)").await?;
+        writer.flush().await?;
+        for pattern in [links, "(:Right)<-[r:LINKS_TO]-(:Left)"] {
+            assert_eq!(count(&writer, pattern).await?, written, "writer: {pattern}");
+            assert_eq!(count(&reader, pattern).await?, written, "reader: {pattern}");
+        }
+        let turned = "(:Right)-[r:LINKS_TO]->(:Left)";
+        assert_eq!(count(&reader, turned).await?, 0);
+    }
+    writer.shutdown().await?;
+    reader.shutdown().await?;
+    Ok(())
+}

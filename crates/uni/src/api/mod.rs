@@ -813,12 +813,17 @@ impl UniInner {
     /// rule registry is a deep clone of primary's so rule registration
     /// on a forked session does not leak to primary.
     ///
+    /// `vertices_at_fork_point` is the version of the parent's main vertex
+    /// table that a fork created just now was branched at, and `None` for one
+    /// that is opened again.
+    ///
     /// Also returns the bulk loads on this fork that recovery completed and
     /// whose events are still to be delivered: hand them to
     /// `bulk_events::deliver_recovered_loads` once the inner is shared.
     pub(crate) async fn at_fork(
         &self,
         scope: Arc<uni_store::fork::ForkScope>,
+        vertices_at_fork_point: Option<u64>,
     ) -> Result<(
         UniInner,
         Vec<uni_bulk::RecoveredLoad>,
@@ -861,6 +866,25 @@ impl UniInner {
             self.storage
                 .at_fork_with_schema(scope.clone(), merged_schema.clone()),
         );
+        // The fork's view of its vertices' labels began as a copy of the
+        // parent's, which has none of the vertices the fork flushed in an
+        // earlier session, and has those the parent wrote since the fork
+        // point, under the same ids. The copy was taken above, and a flush
+        // commits before it changes the parent's, so if the parent's table is
+        // still where the fork branched off the copy is what the fork holds.
+        let as_branched = vertices_at_fork_point.is_some()
+            && self
+                .storage
+                .main_vertex_version()
+                .await
+                .map_err(UniError::Internal)?
+                == vertices_at_fork_point;
+        if !as_branched {
+            forked_storage
+                .reload_vid_labels_index()
+                .await
+                .map_err(UniError::Internal)?;
+        }
 
         // Complete a bulk load on this fork that passed its commit point but
         // whose publish was interrupted, before anything reads the fork: its
@@ -3209,8 +3233,9 @@ impl UniBuilder {
         if read_only {
             if let Some(manifest) = recovered_manifest.as_ref() {
                 storage
-                    .read_cut()
-                    .publish(&manifest.snapshot_id, manifest.tables.clone());
+                    .read_at(manifest)
+                    .await
+                    .map_err(UniError::Internal)?;
             }
         } else {
             let undone = storage
@@ -3538,6 +3563,7 @@ impl UniBuilder {
                 info!("WAL recovery: replayed {} mutations", replayed);
                 writer.raise_id_floor_from_l0().await;
             }
+            storage.learn_names_of_catalog();
             // Replay re-resolves edge types by name and may intern a
             // schemaless one the catalog never saved (a crash between a
             // commit and its schema save). Save it before a flush moves the
@@ -4299,7 +4325,7 @@ mod fork_inner_tests {
             registry,
         ));
 
-        let (forked_inner, _, _) = primary_inner.at_fork(scope.clone()).await.unwrap();
+        let (forked_inner, _, _) = primary_inner.at_fork(scope.clone(), None).await.unwrap();
         assert!(forked_inner.storage.fork_scope().is_some());
         // Phase 2 Day 4: a forked UniInner now carries its own Writer.
         // The Writer's storage is the fork-scoped clone; its allocator

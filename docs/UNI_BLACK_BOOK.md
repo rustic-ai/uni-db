@@ -2103,8 +2103,11 @@ digits and the first 100 bytes of the readable part; a file system takes 255, an
 `StoredNames` remembers the names it was asked for (`table_of`, `label_of`), and
 `StorageManager::learn_file_names` asks for those of the catalog and the manifest before an open, a
 fork or a restore lists tables. A table nobody knows (its first flush crashed before the catalog had
-the name) is listed under its file name, which stands for it everywhere, and emptied like any table
-no manifest names. Branches and tags of forks use `fork::ref_part`, cut in the same way at 112 bytes, so that a tag with 64
+the name) is listed under its file name, which stands for it, and emptied like any table
+no manifest names. The replay of the WAL then tells the name: `ReadCut` moves what it holds under the
+file name to the table's own as soon as `StoredNames` knows it (`ReadCut::lock`), and `ReadCut::stamp`
+leaves out a table that still has none, which has no rows. So a manifest never names a file;
+`SnapshotManager::save_snapshot` refuses to write one that would. Branches and tags of forks use `fork::ref_part`, cut in the same way at 112 bytes, so that a tag with 64
 bytes of the user's fits in `fork::MAX_REF` (209): Lance writes a ref as `{ref}.json.tmp.{32 digits}#{n}`
 first. It makes that path anew from the text of the final one, percent-encoded, which for a table or a
 store directory called `Café` is a directory beside it. `backend::lance_refs` takes the encoding back;
@@ -3365,6 +3368,7 @@ VidLabelsIndex {
     shards: HashMap<u64, Arc<HashMap<Vid, Vec<String>>>>, // keyed by vid >> 12
     label_counts: Arc<HashMap<String, usize>>,
     len: usize,
+    read_at: Option<u64>, // the version of `vertices` it is exactly what holds
 }
 ```
 
@@ -3379,6 +3383,21 @@ vertices, 636× its cost at 1k; it is now flat (9.6 µs at both;
 `label_counts` answers the per-label counts the map was kept for.
 
 Rebuilt from the main vertex table on database open. Updated incrementally on writes.
+
+It has to go where the rows a handle reads go, since a schemaless expansion drops a target it
+has no labels for (`GraphTraverseMainExec`), and a typed one judges a target by labels that may be
+another vertex's. So it is read again, in a pass over the table, when they move without a write of
+the handle's own:
+
+- a fork that is opened again (`UniInner::at_fork`). The copy of the parent's index has no vertex the
+  fork flushed, and has those the parent wrote since the fork point under the same VIDs. A fork
+  created just now keeps the copy if the parent's table is still at the version it was branched at;
+- a read-only handle that moves to a newer manifest (`StorageManager::read_at`), unless `read_at` says
+  the index is of the version the manifest names;
+- an open that undid commits on the table (`reconcile_read_cut`, `discard_unpublished_first_flush`),
+  and a restore.
+
+An index read again shares its unchanged shards with the one it replaces (`share_with`).
 
 A rebuild that fails fails the open. Nothing stands in for the index: a
 traversal keeps a target whose labels it does not know, so an open that logged

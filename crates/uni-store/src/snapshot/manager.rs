@@ -366,6 +366,18 @@ impl SnapshotManager {
         let cut = self
             .recording_cut()
             .map(|cut| cut.stamp(&manifest.snapshot_id));
+        // A reader asks for a table by its name, never by that of its file.
+        if let Some(file) = cut
+            .as_ref()
+            .unwrap_or(&manifest.tables)
+            .keys()
+            .find(|table| crate::backend::table_names::is_cut(table))
+        {
+            anyhow::bail!(
+                "snapshot {} would name the file '{file}' instead of its table",
+                manifest.snapshot_id
+            );
+        }
         let json = if manifest.writer_features.as_slice()
             == uni_common::core::schema::WRITER_FEATURES
             && !needs_marks
@@ -949,6 +961,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&held[..], b"s3");
+    }
+
+    /// Whatever put the name of a file among the tables, no manifest has it.
+    #[tokio::test]
+    async fn a_manifest_that_would_name_a_file_is_not_written() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manager = SnapshotManager::new(store);
+        let table = format!("deltas_{}_fwd", "u".repeat(300));
+        let file = crate::backend::table_names::StoredNames::default().table(&table);
+        let mut manifest: SnapshotManifest = serde_json::from_value(serde_json::json!({
+            "snapshot_id": "s1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "schema_version": 1,
+            "version_high_water_mark": 0,
+            "wal_high_water_mark": 0,
+            "vertices": {},
+            "edges": {},
+        }))
+        .unwrap();
+        manifest.tables.insert(file.clone(), 1);
+        let refused = manager.save_snapshot(&manifest).await.unwrap_err();
+        assert!(refused.to_string().contains(&file), "{refused}");
+        assert!(manager.load_snapshot("s1").await.is_err());
+
+        manifest.tables = std::collections::BTreeMap::from([(table, 1)]);
+        manager.save_snapshot(&manifest).await.unwrap();
+        assert_eq!(
+            manager.load_snapshot("s1").await.unwrap().tables,
+            manifest.tables
+        );
     }
 
     /// The `latest` pointer is compare-and-swapped: a manager whose view of it
