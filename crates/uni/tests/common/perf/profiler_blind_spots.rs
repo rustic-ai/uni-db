@@ -229,6 +229,82 @@ async fn a_lookup_reads_its_rows_while_the_index_is_rebuilt() -> Result<()> {
     Ok(())
 }
 
+/// An index out of `Online` hides no row and shows none that is gone.
+///
+/// The filter is handed to storage in every state, where the index as built
+/// answers for the rows it covers. What it says must then be corrected for
+/// rows that a later flush updated or deleted, for rows still in memory, and
+/// after a compaction has moved the rows it points to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_being_rebuilt_neither_hides_nor_revives_a_row() -> Result<()> {
+    let db = flushed_graph(200).await?;
+    let write = |statements: &'static [&'static str]| {
+        let db = &db;
+        async move {
+            let tx = db.session().tx().await?;
+            for statement in statements {
+                tx.execute(statement).await?;
+            }
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    };
+    write(&[
+        "MATCH (n:N {uid: 'u1'}) SET n.uid = 'moved'",
+        "MATCH (n:N {uid: 'u2'}) DETACH DELETE n",
+        "CREATE (:N {uid: 'later', x: 1000})",
+    ])
+    .await?;
+    db.flush().await?;
+    write(&[
+        "MATCH (n:N {uid: 'u3'}) SET n.uid = 'staged'",
+        "MATCH (n:N {uid: 'u4'}) DETACH DELETE n",
+        "CREATE (:N {uid: 'fresh', x: 1001})",
+    ])
+    .await?;
+
+    for compacted in [false, true] {
+        if compacted {
+            db.compaction().compact("N").await?;
+        }
+        for status in [
+            IndexStatus::Online,
+            IndexStatus::Stale,
+            IndexStatus::Building,
+        ] {
+            db.schema_manager()
+                .update_index_metadata("idx_n_uid", |m| m.status = status.clone())?;
+            for (predicate, matches) in [
+                ("n.uid = 'u0'", 1),
+                ("n.uid = 'u1'", 0),
+                ("n.uid = 'moved'", 1),
+                ("n.uid = 'u2'", 0),
+                ("n.uid = 'later'", 1),
+                ("n.uid = 'u3'", 0),
+                ("n.uid = 'staged'", 1),
+                ("n.uid = 'u4'", 0),
+                ("n.uid = 'fresh'", 1),
+                (
+                    "n.uid IN ['u0', 'u1', 'u2', 'u3', 'u4', 'moved', 'staged']",
+                    3,
+                ),
+                ("n.uid STARTS WITH 'u'", 196),
+                ("n.uid >= 'u0'", 196),
+                ("n.uid IS NOT NULL", 200),
+                ("n.uid IS NULL", 0),
+            ] {
+                let q = format!("MATCH (n:N) WHERE {predicate} RETURN count(*) AS c");
+                let (count, ..) = profiled(&db, &q).await?;
+                assert_eq!(
+                    count, matches,
+                    "compacted={compacted} {status:?}: {predicate}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a quantified walk from vertex 0 must read for
 /// `((x)-[:R {w: 0}]->(y)-[:R]->(z)){1,iterations}`: the hop-0 edges leaving
 /// every vertex reached at the start of an iteration through passing edges,
