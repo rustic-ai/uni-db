@@ -39,18 +39,19 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array,
+    Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array,
     LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, UInt64Array,
 };
 use arrow_schema::{DataType as ArrowDataType, Field};
 use datafusion::common::Result as DFResult;
 use datafusion::common::hash_map::EntryRef;
+use uni_common::Value;
+use uni_common::arrow_value::{CellType, cell_to_value, is_raw_bytes};
 use uni_common::core::id::Vid;
 use uni_common::cypher_value_codec as codec;
 use uni_common::semantics::{order_key, push_entity_key, push_key, push_text_key};
 use uni_common::value::EntityRef;
-use uni_common::{DataType, Value};
-use uni_store::storage::arrow_convert::{arrow_to_value, field_type_hint};
+use uni_store::storage::arrow_convert::CRDT;
 
 use crate::query::planner_locy_types::{FOLD_DISCRIMINATOR_COL_PREFIX, LIN_COL_PREFIX};
 
@@ -94,7 +95,17 @@ fn is_lineage(name: &str) -> bool {
 
 /// One column, with its type resolved once.
 #[derive(Debug, Clone)]
-enum Column {
+struct Column {
+    cells: Cells,
+    array: ArrayRef,
+    /// Says what the cells hold.
+    field: Field,
+}
+
+/// The cells of a column whose type has a key that needs no [`Value`], or
+/// that are written in more than one way.
+#[derive(Debug, Clone)]
+enum Cells {
     /// An engine identity column.
     Id(UInt64Array),
     Int(Int64Array),
@@ -106,61 +117,46 @@ enum Column {
     Encoded(LargeBinaryArray),
     /// A derivation discriminator: bytes that stand for themselves.
     Hash(FixedSizeBinaryArray),
-    /// A lineage column's bytes, which likewise stand for themselves.
-    Raw(BinaryArray),
     /// Any other type, read through its [`Value`].
-    Other(ArrayRef, Option<&'static DataType>),
+    Other,
 }
 
 impl Column {
     fn new(array: &ArrayRef, field: &Field) -> Self {
-        let hint = field_type_hint(field);
-        match array.data_type() {
-            ArrowDataType::UInt64 => Self::Id(array.as_primitive::<UInt64Type>().clone()),
-            ArrowDataType::Int64 => Self::Int(array.as_primitive::<Int64Type>().clone()),
-            ArrowDataType::Float64 => Self::Float(array.as_primitive::<Float64Type>().clone()),
-            ArrowDataType::Boolean => Self::Bool(array.as_boolean().clone()),
-            ArrowDataType::Utf8 => Self::Text(array.as_string::<i32>().clone()),
-            ArrowDataType::LargeUtf8 => Self::LargeText(array.as_string::<i64>().clone()),
-            ArrowDataType::LargeBinary if hint.is_none() => {
-                Self::Encoded(array.as_binary::<i64>().clone())
+        let cells = match array.data_type() {
+            ArrowDataType::UInt64 => Cells::Id(array.as_primitive::<UInt64Type>().clone()),
+            ArrowDataType::Int64 => Cells::Int(array.as_primitive::<Int64Type>().clone()),
+            ArrowDataType::Float64 => Cells::Float(array.as_primitive::<Float64Type>().clone()),
+            ArrowDataType::Boolean => Cells::Bool(array.as_boolean().clone()),
+            ArrowDataType::Utf8 => Cells::Text(array.as_string::<i32>().clone()),
+            ArrowDataType::LargeUtf8 => Cells::LargeText(array.as_string::<i64>().clone()),
+            ArrowDataType::LargeBinary if !is_raw_bytes(field) => {
+                Cells::Encoded(array.as_binary::<i64>().clone())
             }
             ArrowDataType::FixedSizeBinary(super::locy_row_hash::ROW_HASH_WIDTH) => {
-                Self::Hash(array.as_fixed_size_binary().clone())
+                Cells::Hash(array.as_fixed_size_binary().clone())
             }
-            ArrowDataType::FixedSizeBinary(_) => {
-                Self::Other(Arc::clone(array), Some(&DataType::Btic))
-            }
-            ArrowDataType::Binary if is_lineage(field.name()) => {
-                Self::Raw(array.as_binary::<i32>().clone())
-            }
-            _ => Self::Other(Arc::clone(array), hint),
+            _ => Cells::Other,
+        };
+        Self {
+            cells,
+            array: Arc::clone(array),
+            field: field.clone(),
         }
     }
 
     /// Whether two equivalent values of this column can be written
     /// differently.
     fn respells(&self) -> bool {
-        match self {
-            Self::Float(_) | Self::Encoded(_) => true,
-            Self::Other(array, _) => array.data_type().is_nested(),
+        match &self.cells {
+            Cells::Float(_) | Cells::Encoded(_) => true,
+            Cells::Other => self.array.data_type().is_nested(),
             _ => false,
         }
     }
 
     fn is_null(&self, row: usize) -> bool {
-        match self {
-            Self::Id(a) => a.is_null(row),
-            Self::Int(a) => a.is_null(row),
-            Self::Float(a) => a.is_null(row),
-            Self::Bool(a) => a.is_null(row),
-            Self::Text(a) => a.is_null(row),
-            Self::LargeText(a) => a.is_null(row),
-            Self::Encoded(a) => a.is_null(row),
-            Self::Hash(a) => a.is_null(row),
-            Self::Raw(a) => a.is_null(row),
-            Self::Other(a, _) => a.is_null(row),
-        }
+        self.array.is_null(row)
     }
 
     /// Appends the key of row `row`; whether the value equals itself.
@@ -168,31 +164,31 @@ impl Column {
         if self.is_null(row) {
             return Ok(push_key(&Value::Null, buf));
         }
-        Ok(match self {
-            Self::Id(a) => {
+        Ok(match &self.cells {
+            Cells::Id(a) => {
                 push_entity_key(EntityRef::Vertex(Vid::new(a.value(row))), buf);
                 true
             }
-            Self::Int(a) => push_key(&Value::Int(a.value(row)), buf),
-            Self::Float(a) => {
+            Cells::Int(a) => push_key(&Value::Int(a.value(row)), buf),
+            Cells::Float(a) => {
                 let f = a.value(row);
                 push_key(&Value::Float(if settled { settle(f) } else { f }), buf)
             }
-            Self::Bool(a) => push_key(&Value::Bool(a.value(row)), buf),
-            Self::Text(a) => {
+            Cells::Bool(a) => push_key(&Value::Bool(a.value(row)), buf),
+            Cells::Text(a) => {
                 push_text_key(a.value(row), buf);
                 true
             }
-            Self::LargeText(a) => {
+            Cells::LargeText(a) => {
                 push_text_key(a.value(row), buf);
                 true
             }
-            Self::Hash(a) => {
+            Cells::Hash(a) => {
                 buf.push(HASH);
                 buf.extend_from_slice(a.value(row));
                 true
             }
-            Self::Encoded(_) | Self::Raw(_) | Self::Other(..) => {
+            Cells::Encoded(_) | Cells::Other => {
                 let value = self.value(row)?;
                 push_key(&if settled { settle_value(value) } else { value }, buf)
             }
@@ -201,28 +197,27 @@ impl Column {
 
     /// Row `row` as a value.
     fn value(&self, row: usize) -> DFResult<Value> {
-        if self.is_null(row) {
-            return Ok(Value::Null);
-        }
-        match self {
-            Self::Id(a) => Ok(Value::from_id_bits(a.value(row))),
-            Self::Int(a) => Ok(Value::Int(a.value(row))),
-            Self::Float(a) => Ok(Value::Float(a.value(row))),
-            Self::Bool(a) => Ok(Value::Bool(a.value(row))),
-            Self::Text(a) => Ok(Value::String(a.value(row).to_string())),
-            Self::LargeText(a) => Ok(Value::String(a.value(row).to_string())),
-            Self::Hash(a) => Ok(Value::Bytes(a.value(row).to_vec())),
-            Self::Raw(a) => Ok(Value::Bytes(a.value(row).to_vec())),
-            // A body column can hold raw bytes that no field marks.
-            Self::Encoded(a) => codec::decode_or_opaque(a.value(row)).map_err(unreadable),
-            Self::Other(a, hint) => arrow_to_value(a.as_ref(), row, *hint).map_err(unreadable),
-        }
+        let cell = if is_lineage(self.field.name()) {
+            // Its `Binary` is bytes, not a CRDT.
+            CellType::plugin(&self.field, true)
+        } else {
+            CellType::engine(&self.field, CRDT)
+        };
+        cell_to_value(self.array.as_ref(), row, cell).map_err(|e| {
+            crate::typed_error::df_error_with(
+                format!(
+                    "column '{}' of a Locy fact cannot be read: {e}",
+                    self.field.name()
+                ),
+                e,
+            )
+        })
     }
 
     /// Orders two equivalent values by how they are written.
     fn spelling(&self, row: usize, other: &Self, other_row: usize) -> DFResult<Ordering> {
-        Ok(match (self, other) {
-            (Self::Float(a), Self::Float(b)) => {
+        Ok(match (&self.cells, &other.cells) {
+            (Cells::Float(a), Cells::Float(b)) => {
                 let (x, y) = (a.value(row), b.value(other_row));
                 // Settled floats can differ in value; equal ones only in sign.
                 x.partial_cmp(&y)
@@ -231,18 +226,13 @@ impl Column {
             }
             // Encodings are canonical, an integer's begins below a float's,
             // and a float's is its bits with the sign first.
-            (Self::Encoded(a), Self::Encoded(b)) => a.value(row).cmp(b.value(other_row)),
-            (Self::Other(a, _), Self::Other(..)) if a.data_type().is_nested() => {
+            (Cells::Encoded(a), Cells::Encoded(b)) => a.value(row).cmp(b.value(other_row)),
+            (Cells::Other, Cells::Other) if self.array.data_type().is_nested() => {
                 codec::encode(&self.value(row)?).cmp(&codec::encode(&other.value(other_row)?))
             }
             _ => Ordering::Equal,
         })
     }
-}
-
-fn unreadable(e: impl Into<anyhow::Error>) -> datafusion::error::DataFusionError {
-    let e = e.into();
-    crate::typed_error::df_error_with(format!("a Locy fact cannot be read: {e}"), e)
 }
 
 /// The columns that say whether two rows of a batch are the same.
@@ -533,8 +523,9 @@ impl SeenFacts {
 ///
 /// When a cell cannot be read.
 pub(crate) fn order_column(column: &ArrayRef, field: &Field) -> DFResult<ArrayRef> {
-    match Column::new(column, field) {
-        Column::Float(a) => Ok(Arc::new(a.unary::<_, Float64Type>(|f| {
+    let cells = Column::new(column, field);
+    match &cells.cells {
+        Cells::Float(a) => Ok(Arc::new(a.unary::<_, Float64Type>(|f| {
             if f.is_nan() {
                 f64::NAN
             } else {
@@ -542,27 +533,7 @@ pub(crate) fn order_column(column: &ArrayRef, field: &Field) -> DFResult<ArrayRe
                 f + 0.0
             }
         }))),
-        Column::Encoded(a) => {
-            let keys = a
-                .iter()
-                .map(|bytes| {
-                    bytes
-                        .map(|b| codec::decode(b).map(|v| order_key(&v)))
-                        .transpose()
-                        .map_err(|e| {
-                            crate::typed_error::df_error_with(
-                                format!(
-                                    "BEST BY: undecodable value in column '{}': {e}",
-                                    field.name()
-                                ),
-                                e,
-                            )
-                        })
-                })
-                .collect::<DFResult<LargeBinaryArray>>()?;
-            Ok(Arc::new(keys))
-        }
-        cells @ Column::Other(..) if column.data_type().is_nested() || is_interval(column) => {
+        Cells::Encoded(_) | Cells::Other if orders_by_value(&cells) => {
             let keys = (0..column.len())
                 .map(|row| {
                     (!cells.is_null(row))
@@ -576,9 +547,13 @@ pub(crate) fn order_column(column: &ArrayRef, field: &Field) -> DFResult<ArrayRe
     }
 }
 
-/// Whether `column` holds temporal intervals, whose bytes have no order.
-fn is_interval(column: &ArrayRef) -> bool {
-    matches!(column.data_type(), ArrowDataType::FixedSizeBinary(_))
+/// Whether the Arrow order of `column` is not the order of its values.
+///
+/// It is not for encodings, nested types and temporal intervals.
+fn orders_by_value(column: &Column) -> bool {
+    matches!(column.cells, Cells::Encoded(_))
+        || column.array.data_type().is_nested()
+        || matches!(column.array.data_type(), ArrowDataType::FixedSizeBinary(_))
 }
 
 /// `column` in a form whose Arrow order is the order of spellings among
@@ -589,10 +564,10 @@ fn is_interval(column: &ArrayRef) -> bool {
 /// When a cell cannot be read.
 pub(crate) fn spelling_column(column: &ArrayRef, field: &Field) -> DFResult<Option<ArrayRef>> {
     let cells = Column::new(column, field);
-    Ok(match &cells {
-        Column::Float(a) => Some(Arc::new(BooleanArray::from_unary(a, f64::is_sign_negative))),
-        Column::Encoded(_) => Some(Arc::clone(column)),
-        Column::Other(a, _) if a.data_type().is_nested() => Some(Arc::new(
+    Ok(match &cells.cells {
+        Cells::Float(a) => Some(Arc::new(BooleanArray::from_unary(a, f64::is_sign_negative))),
+        Cells::Encoded(_) => Some(Arc::clone(column)),
+        Cells::Other if column.data_type().is_nested() => Some(Arc::new(
             (0..column.len())
                 .map(|row| cells.value(row).map(|v| Some(codec::encode(&v))))
                 .collect::<DFResult<LargeBinaryArray>>()?,

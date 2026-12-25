@@ -4905,25 +4905,11 @@ fn extract_common_value(
     col: &dyn arrow_array::Array,
     row_idx: usize,
 ) -> DFResult<uni_common::Value> {
-    let undecodable = |e: &dyn std::fmt::Display| {
+    uni_store::storage::arrow_convert::arrow_to_value(col, row_idx, None).map_err(|e| {
         datafusion::error::DataFusionError::Execution(format!(
             "a model feature's value failed to decode: {e}"
         ))
-    };
-    if col.is_null(row_idx) {
-        return Ok(uni_common::Value::Null);
-    }
-    // `arrow_to_value` reads bytes it cannot decode as opaque `Bytes`; no
-    // feature is opaque bytes, so here they are an error.
-    if let Some(b) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let bytes = b.value(row_idx);
-        if bytes.is_empty() {
-            return Ok(uni_common::Value::Null);
-        }
-        return uni_common::cypher_value_codec::decode(bytes).map_err(|e| undecodable(&e));
-    }
-    uni_store::storage::arrow_convert::arrow_to_value(col, row_idx, None)
-        .map_err(|e| undecodable(&e))
+    })
 }
 
 /// One cell of an Arrow column as a feature value.

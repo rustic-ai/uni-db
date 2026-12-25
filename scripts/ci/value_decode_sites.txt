@@ -25,6 +25,8 @@ crates/uni-query/src/query/df_graph/common.rs | fn typed_large_list_to_cv_array 
 crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Bool | 1 | B3 | the result of a Locy predicate
 crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Float | 1 | B3 | the result of a Locy predicate
 crates/uni-query/src/query/df_graph/locy_eval.rs | fn value_to_single_row_columnar | 1 | B3 | the arguments of a Locy predicate
+crates/uni-query/src/query/df_graph/locy_keys.rs | Value::Bool | 1 | stays | keys a boolean column; its values are read with `cell_to_value`
+crates/uni-query/src/query/df_graph/locy_keys.rs | Value::Int | 1 | stays | keys an integer column; its values are read with `cell_to_value`
 crates/uni-query/src/query/df_graph/similar_to_expr.rs | fn arrow_to_value_at | 1 | stays | calls `cell_to_value`
 crates/uni-query/src/query/df_graph/similar_to_expr.rs | fn columnar_value_to_value | 1 | stays | calls `cell_to_value`
 crates/uni-query/src/query/executor/plugin_adapter.rs | fn columnar_to_values | 1 | stays | calls `cell_to_value`
