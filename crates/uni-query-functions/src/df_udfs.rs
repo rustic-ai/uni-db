@@ -4600,12 +4600,30 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         | ScalarValue::LargeBinary(None) => Ok(ScalarValue::Int64(None)),
         other if other.is_null() => Ok(ScalarValue::Int64(None)),
         // A map, a node, a relationship and a path have no size (OC9, p. 172).
-        // Name the type, never the value: `{other:?}` printed the whole value,
-        // which for a 1024-dim vector buried the message under 1024 floats.
+        // Name the kind of value, neither the value nor its Arrow type: both
+        // are as long as the value is nested.
         other => Err(datafusion::error::DataFusionError::Execution(format!(
-            "TypeError: InvalidArgumentValue - size() is not supported for values of type {}",
-            other.data_type()
+            "TypeError: InvalidArgumentValue - size() is not supported for {} values",
+            column_type_name(&other.data_type())
         ))),
+    }
+}
+
+/// What Cypher calls the values of a column, as [`cypher_type_name`] calls one.
+fn column_type_name(data_type: &DataType) -> &'static str {
+    use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
+    match data_type {
+        t if is_datetime_struct(t) || is_time_struct(t) => "Temporal",
+        t if is_sparse_vector_struct(t) => "Vector",
+        DataType::Boolean => "Boolean",
+        t if t.is_integer() => "Integer",
+        t if t.is_floating() => "Float",
+        t if t.is_temporal() => "Temporal",
+        DataType::Struct(fields) if fields.find("_vid").is_some() => "Node",
+        DataType::Struct(fields) if fields.find("_eid").is_some() => "Relationship",
+        DataType::Struct(_) | DataType::Map(..) => "Map",
+        DataType::Binary | DataType::FixedSizeBinary(_) => "Bytes",
+        _ => "such",
     }
 }
 

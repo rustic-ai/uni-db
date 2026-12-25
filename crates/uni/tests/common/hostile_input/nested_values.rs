@@ -48,16 +48,30 @@ async fn a_nested_parameter_takes_time_linear_in_its_size() -> Result<()> {
         return Ok(());
     }
     let db = Uni::in_memory().build().await?;
-    for deep in [nested(150), nested_map(150)] {
+    for (deep, size) in [
+        (nested(150), "size($deep)"),
+        (nested_map(150), "size(keys($deep))"),
+    ] {
         let rows = db
             .session()
-            .query_with("RETURN size($deep) AS n, $deep AS v")
+            .query_with(&format!("RETURN {size} AS n, $deep AS v"))
             .param("deep", deep.clone())
             .fetch_all()
             .await?;
         assert_eq!(rows.rows()[0].get::<i64>("n")?, 1);
         assert_eq!(rows.rows()[0].value("v"), Some(&deep));
     }
+    // OC9 p. 172: a map has no size. The refusal is not as long as the map.
+    let e = db
+        .session()
+        .query_with("RETURN size($deep) AS n")
+        .param("deep", nested_map(150))
+        .fetch_all()
+        .await
+        .expect_err("the size of a map")
+        .to_string();
+    assert!(e.contains("size() is not supported for Map values"), "{e}");
+    assert!(e.len() < 200, "{e}");
     Ok(())
 }
 
