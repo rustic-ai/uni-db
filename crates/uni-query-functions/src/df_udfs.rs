@@ -48,8 +48,8 @@ use uni_cypher::ast::BinaryOp;
 use uni_store::storage::arrow_convert::{CRDT, values_to_array};
 
 use super::expr_eval::{
-    cypher_type_name, eval_substring, eval_toboolean, eval_tointeger, eval_tostring, is_list_item,
-    to_datafusion_err,
+    cypher_type_name, eval_nodes, eval_relationships, eval_size, eval_substring, eval_toboolean,
+    eval_tointeger, eval_tostring, is_list_item, to_datafusion_err,
 };
 
 mod float_cmp;
@@ -139,16 +139,33 @@ macro_rules! impl_udf_eq_hash {
     };
 }
 
-/// Register all Cypher UDFs with the given SessionContext.
+/// Takes the library's own functions out of `ctx`.
 ///
-/// Only registers UDFs that are graph-specific or not available in DataFusion.
-/// Type conversions (toInteger, toFloat, etc.) use CAST expressions instead.
-/// String functions (left, right, substring, split) use DataFusion's built-ins.
+/// A query could call every one of them (`md5`, `date_trunc`, ..) where its
+/// expressions are compiled and nowhere else, with the library's rules for null
+/// and for types. The planner holds the few it uses, and does not look them up.
+fn remove_library_functions(ctx: &SessionContext) {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        datafusion::execution::SessionStateDefaults::default_scalar_functions()
+            .iter()
+            .map(|function| function.name().to_owned())
+            .collect()
+    });
+    for name in NAMES.iter() {
+        ctx.deregister_udf(name);
+    }
+}
+
+/// Registers every function of the engine with `ctx`, and removes the library's.
+///
+/// Comes before the functions of plugins and of users, which may have the name
+/// of one of the library's.
 ///
 /// # Errors
 ///
 /// Returns an error if UDF registration fails.
 pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
+    remove_library_functions(ctx);
     ctx.register_udf(create_id_udf());
     ctx.register_udf(create_created_at_udf());
     ctx.register_udf(create_updated_at_udf());
@@ -158,7 +175,6 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_labels_udf());
     ctx.register_udf(create_nodes_udf());
     ctx.register_udf(create_relationships_udf());
-    super::sized::register(ctx)?;
     ctx.register_udf(create_range_udf());
     ctx.register_udf(create_index_udf());
     ctx.register_udf(create_startnode_udf());
@@ -1217,41 +1233,9 @@ cypher_scalar_udf! {
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    let output_type = DataType::LargeBinary;
-    invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.is_empty() {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "nodes(): requires 1 argument".to_string(),
-            ));
-        }
-
-        let path = &val_args[0];
-        let nodes = match path {
-            // The `Value::Path` arm, without which a real path answered Null.
-            // Only the legacy map encoding was handled, so `nodes(p)` worked
-            // wherever a path arrived as a map and silently emptied wherever it
-            // arrived as a path. `expr_eval::eval_nodes` has always had both.
-            Value::Path(p) => Value::List(p.nodes.iter().cloned().map(Value::Node).collect()),
-            Value::Map(map) => map.get("nodes").cloned().unwrap_or(Value::Null),
-            // Null in, null out — the Cypher convention for a function applied
-            // to a missing value, and the one case where a null answer is a
-            // real answer rather than an absent one.
-            Value::Null => Value::Null,
-            // Anything else is a type error. This used to answer `Null`, which
-            // is indistinguishable from "a path with no nodes" and from "the
-            // encoding was not recognised" — the reading that let a missing
-            // `Value::Path` arm go unnoticed here for as long as it did.
-            // `expr_eval::eval_nodes` has always errored.
-            other => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "TypeError: InvalidArgumentValue - nodes() expects a Path, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-
-        Ok(nodes)
-    })
+        invoke_cypher_udf(args, &DataType::LargeBinary, |args| {
+            eval_nodes(&args[0]).map_err(to_datafusion_err)
+        })
     }
 }
 
@@ -1265,34 +1249,9 @@ cypher_scalar_udf! {
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    let output_type = DataType::LargeBinary;
-    invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.is_empty() {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "relationships(): requires 1 argument".to_string(),
-            ));
-        }
-
-        let path = &val_args[0];
-        let rels = match path {
-            // See `nodes`: the same arm was missing here, so `relationships(p)`
-            // answered Null for a path that arrived as a path rather than as
-            // the legacy map.
-            Value::Path(p) => Value::List(p.edges.iter().cloned().map(Value::Edge).collect()),
-            Value::Map(map) => map.get("relationships").cloned().unwrap_or(Value::Null),
-            // See `nodes`: null in, null out; anything else is a type error
-            // rather than an empty-looking answer.
-            Value::Null => Value::Null,
-            other => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "TypeError: InvalidArgumentValue - relationships() expects a Path, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-
-        Ok(rels)
-    })
+        invoke_cypher_udf(args, &DataType::LargeBinary, |args| {
+            eval_relationships(&args[0]).map_err(to_datafusion_err)
+        })
     }
 }
 
@@ -1874,6 +1833,13 @@ struct TemporalUdf {
 
 impl TemporalUdf {
     fn new(name: String) -> Self {
+        // One value within a statement, and another in the next one. The wall
+        // clock has a new one for every row.
+        let volatility = if name.ends_with(".realtime") {
+            Volatility::Volatile
+        } else {
+            Volatility::Stable
+        };
         Self {
             name,
             // Accept zero or more args of any type — the datetime module validates.
@@ -1883,7 +1849,7 @@ impl TemporalUdf {
                     TypeSignature::Exact(vec![]),
                     TypeSignature::VariadicAny,
                 ]),
-                Volatility::Immutable,
+                volatility,
             ),
         }
     }
@@ -4835,109 +4801,9 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
                     "size(): the argument failed to decode: {e}"
                 ))
             })?;
-            match &uni_val {
-                    uni_common::Value::Node(_) => {
-                        Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - size() is not supported for Node values".to_string(),
-                        ))
-                    }
-                    uni_common::Value::Edge(_) => {
-                        Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - size() is not supported for Relationship values".to_string(),
-                        ))
-                    }
-                    // A path's length is its relationship count, as
-                    // `expr_eval::eval_length` has always had it. Without this
-                    // arm a path fell to the catch-all below, which renders it
-                    // as the JSON object `{nodes, relationships}` and returns
-                    // that object's *key count* — so every path, of any length,
-                    // measured 2. Plausible enough to survive: a one-hop path
-                    // is 2 nodes, and 2 is what came back.
-                    uni_common::Value::Path(path) => {
-                        Ok(ScalarValue::Int64(Some(path.edges.len() as i64)))
-                    }
-                    _ => {
-                        let type_name = uni_val.type_name();
-                        let json_val: serde_json::Value = uni_val.into();
-                        match json_val {
-                            serde_json::Value::Array(arr) => Ok(ScalarValue::Int64(Some(arr.len() as i64))),
-                            serde_json::Value::String(s) => {
-                                Ok(ScalarValue::Int64(Some(s.chars().count() as i64)))
-                            }
-                            serde_json::Value::Object(m) => Ok(ScalarValue::Int64(Some(m.len() as i64))),
-                            // Null in, null out: the Cypher convention for a
-                            // function applied to a missing value.
-                            serde_json::Value::Null => Ok(ScalarValue::Int64(None)),
-                            // A number or a boolean has no length. Answering
-                            // null was indistinguishable from "an empty
-                            // collection" and from "this encoding was not
-                            // understood" — and the second reading is what hid
-                            // a missing `Value::Path` arm in this very match
-                            // until `length(p)` was caught measuring a JSON
-                            // object's key count. The outer match already
-                            // errors on a type it does not know; this one now
-                            // agrees with it.
-                            _ => Err(datafusion::error::DataFusionError::Execution(format!(
-                                "TypeError: InvalidArgumentValue - size() is not supported \
-                                 for {type_name} values"
-                            ))),
-                        }
-                    }
-                }
-        }
-        // Map type — return number of keys
-        ScalarValue::Map(arr) => {
-            if arr.is_empty() || arr.is_null(0) {
-                Ok(ScalarValue::Int64(None))
-            } else {
-                // MapArray wraps a single map entry; value(0) returns the entries struct
-                Ok(ScalarValue::Int64(Some(arr.value(0).len() as i64)))
-            }
-        }
-        // Struct — for path structs (nodes + relationships), return edge count
-        ScalarValue::Struct(arr) => {
-            if arr.is_null(0) {
-                Ok(ScalarValue::Int64(None))
-            } else {
-                let schema = arr.fields();
-                let field_names: Vec<&str> = schema.iter().map(|f| f.name().as_str()).collect();
-                // Check if this is a node struct (_vid field present, no "relationships" field)
-                if field_names.contains(&"_vid") && !field_names.contains(&"relationships") {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - size() is not supported for Node values"
-                            .to_string(),
-                    ));
-                }
-                // Check if this is an edge struct (_eid or _src/_dst fields)
-                if field_names.contains(&"_eid")
-                    || (field_names.contains(&"_src") && field_names.contains(&"_dst"))
-                {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - size() is not supported for Relationship values".to_string(),
-                    ));
-                }
-                // Path struct: has "relationships" field
-                if let Some((rels_idx, _)) = schema
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.name() == "relationships")
-                {
-                    // Path struct: length = number of relationships
-                    let rels_col = arr.column(rels_idx);
-                    if let Some(list_arr) =
-                        rels_col.as_any().downcast_ref::<arrow_array::ListArray>()
-                    {
-                        if list_arr.is_null(0) {
-                            Ok(ScalarValue::Int64(Some(0)))
-                        } else {
-                            Ok(ScalarValue::Int64(Some(list_arr.value(0).len() as i64)))
-                        }
-                    } else {
-                        Ok(ScalarValue::Int64(Some(arr.num_columns() as i64)))
-                    }
-                } else {
-                    Ok(ScalarValue::Int64(Some(arr.num_columns() as i64)))
-                }
+            match eval_size(&uni_val).map_err(to_datafusion_err)? {
+                Value::Int(size) => Ok(ScalarValue::Int64(Some(size))),
+                _ => Ok(ScalarValue::Int64(None)),
             }
         }
         // Null
@@ -4945,6 +4811,8 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         | ScalarValue::Utf8(None)
         | ScalarValue::LargeUtf8(None)
         | ScalarValue::LargeBinary(None) => Ok(ScalarValue::Int64(None)),
+        other if other.is_null() => Ok(ScalarValue::Int64(None)),
+        // A map, a node, a relationship and a path have no size (OC9, p. 172).
         // Name the type, never the value: `{other:?}` printed the whole value,
         // which for a 1024-dim vector buried the message under 1024 floats.
         other => Err(datafusion::error::DataFusionError::Execution(format!(

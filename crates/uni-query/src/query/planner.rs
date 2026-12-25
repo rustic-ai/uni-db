@@ -458,7 +458,7 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
         && info.var_type == VariableType::Path
     {
         return Err(anyhow!(
-            "SyntaxError: InvalidArgumentType - size() requires a string, list, or map argument"
+            "SyntaxError: InvalidArgumentType - size() requires a string or a list argument"
         ));
     }
 

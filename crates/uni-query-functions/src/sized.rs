@@ -3,33 +3,28 @@
 
 //! Functions whose result can be far larger than their arguments.
 //!
-//! `range(1, 2000000000)` and `repeat('ab', 9000000000)` name a size, and the
+//! `range(1, 2000000000)` and `lpad('a', 9000000000, 'b')` name a size, and the
 //! code that built the result allocated it: the process aborted, or a column's
 //! 32-bit offsets overflowed. Each such function is measured first, against
 //! what the statement may still use ([`uni_common::statement_limits`]):
 //!
 //! - [`RangeSpan`] is the one implementation of `range()`, for the columnar
 //!   function, the row evaluator and `UNWIND`;
-//! - `register` puts a check in front of the library functions a query can
-//!   call by name. A function added to that library with an output size of its
-//!   own choosing belongs in `GUARDED`.
+//! - `concat` is the library's concatenation of texts, which `+` runs, behind
+//!   a check of the sum of the lengths.
 
 // Rust guideline compliant
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::compute::cast;
-use arrow::datatypes::{
-    DataType, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, TimeUnit,
-    TimestampNanosecondType,
-};
-use datafusion::error::{DataFusionError, Result as DFResult};
+use arrow::datatypes::{DataType, FieldRef};
+use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    ColumnarValue, Expr as DfExpr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature,
 };
-use datafusion::prelude::SessionContext;
 use uni_common::statement_limits::{OutputSize, reserve_elements};
 use uni_common::{UniError, Value};
 
@@ -118,104 +113,6 @@ impl RangeSpan {
     }
 }
 
-/// An upper bound, in bytes, of what one row makes of its arguments.
-type RowBytes = fn(&[Arg], usize) -> DFResult<usize>;
-
-/// Every library function whose output size an argument, or the product of
-/// two, decides; and that size.
-const GUARDED: &[(&str, RowBytes)] = &[
-    ("array_repeat", |a, row| {
-        Ok(a[1].count(row)?.saturating_mul(a[0].bytes(row)))
-    }),
-    ("array_resize", |a, row| {
-        let fill = a.get(2).map_or(8, |fill| fill.bytes(row).max(8));
-        Ok(a[1].count(row)?.saturating_mul(fill))
-    }),
-    ("array_to_string", |a, row| {
-        // Each element is one delimiter, and prints as at most 32 bytes when it
-        // is not text.
-        let (list, delimiter) = (a[0].bytes(row), a[1].bytes(row));
-        Ok(list.saturating_mul(32 + delimiter))
-    }),
-    ("concat", |a, row| Ok(sum(a, row))),
-    ("concat_ws", |a, row| {
-        Ok(sum(a, row).saturating_add(a[0].bytes(row).saturating_mul(a.len())))
-    }),
-    ("generate_series", |a, row| {
-        Ok(series_len(a, row)?.saturating_mul(16))
-    }),
-    ("lpad", padded),
-    ("regexp_replace", |a, row| {
-        // Every position matches at most once, and a reference in the
-        // replacement (`\1`, two bytes) stands for at most what matched.
-        let (text, with) = (a[0].bytes(row), a[2].bytes(row));
-        Ok((text + 1).saturating_mul(with + 1))
-    }),
-    ("repeat", |a, row| {
-        Ok(a[1].count(row)?.saturating_mul(a[0].bytes(row)))
-    }),
-    ("rpad", padded),
-    ("translate", |a, row| Ok(a[0].bytes(row).saturating_mul(4))),
-];
-
-fn sum(args: &[Arg], row: usize) -> usize {
-    args.iter()
-        .fold(0, |n: usize, a| n.saturating_add(a.bytes(row)))
-}
-
-fn padded(args: &[Arg], row: usize) -> DFResult<usize> {
-    let fill = args.get(2).and_then(|a| a.text(row)).unwrap_or(" ");
-    let widest = |s: &str| s.chars().map(char::len_utf8).max().unwrap_or(1);
-    let width = widest(args[0].text(row).unwrap_or_default()).max(widest(fill));
-    Ok(args[1].count(row)?.saturating_mul(width))
-}
-
-/// How many elements `generate_series(start, stop, step)` has.
-fn series_len(args: &[Arg], row: usize) -> DFResult<usize> {
-    if args.iter().any(|a| a.is_null(row)) {
-        return Ok(0);
-    }
-    let last = args.get(1).unwrap_or(&args[0]);
-    let (first, step) = (args.len() > 1).then(|| &args[0]).zip(args.get(2)).map_or(
-        ((args.len() > 1).then(|| &args[0]), None),
-        |(first, step)| (Some(first), Some(step)),
-    );
-    let point = |a: &Arg| -> DFResult<i64> {
-        match a.values.data_type() {
-            t if t.is_integer() => a.integer(row),
-            _ => {
-                let at = DataType::Timestamp(TimeUnit::Nanosecond, None);
-                let at = cast(&a.values, &at)?;
-                Ok(at
-                    .as_primitive::<TimestampNanosecondType>()
-                    .value(a.at(row)))
-            }
-        }
-    };
-    let span = point(last)?.abs_diff(first.map_or(Ok(0), point)?);
-    let step = match step {
-        None => 1,
-        Some(a) if a.values.data_type().is_integer() => a.integer(row)?.unsigned_abs(),
-        Some(a) => {
-            let by = DataType::Interval(IntervalUnit::MonthDayNano);
-            let by = cast(&a.values, &by)?;
-            let by = by
-                .as_primitive::<IntervalMonthDayNanoType>()
-                .value(a.at(row));
-            // At least so long: the shortest month, and the day a clock change
-            // shortens.
-            const HOUR: u64 = 3_600_000_000_000;
-            u64::from(by.months.unsigned_abs())
-                .saturating_mul(28 * 23 * HOUR)
-                .saturating_add(u64::from(by.days.unsigned_abs()).saturating_mul(23 * HOUR))
-                .saturating_add(by.nanoseconds.unsigned_abs())
-        }
-    };
-    Ok(usize::try_from(span / step.max(1))
-        .unwrap_or(usize::MAX)
-        .saturating_add(1))
-}
-
 /// One argument of a call: a column, or one value for every row.
 struct Arg {
     values: ArrayRef,
@@ -257,24 +154,6 @@ impl Arg {
         }
     }
 
-    /// The size this argument asks for; none if it is null or negative.
-    fn count(&self, row: usize) -> DFResult<usize> {
-        if self.is_null(row) {
-            return Ok(0);
-        }
-        Ok(usize::try_from(self.integer(row)?).unwrap_or(0))
-    }
-
-    fn integer(&self, row: usize) -> DFResult<i64> {
-        let at = self.at(row);
-        let value = cast(&self.values.slice(at, 1), &DataType::Int64)?;
-        if value.is_null(0) {
-            // Past the range of an integer: more than any limit.
-            return Ok(i64::MAX);
-        }
-        Ok(value.as_primitive::<Int64Type>().value(0))
-    }
-
     fn bytes(&self, row: usize) -> usize {
         if let Some(text) = self.text(row) {
             return text.len();
@@ -290,11 +169,10 @@ impl Arg {
     }
 }
 
-/// A library function that asks for room before it runs.
+/// The library's `concat`, which asks for room before it runs.
 #[derive(Debug)]
 struct Guarded {
     inner: Arc<ScalarUDF>,
-    row_bytes: RowBytes,
 }
 
 impl PartialEq for Guarded {
@@ -321,7 +199,9 @@ impl Guarded {
         let mut size = OutputSize::new();
         let mut in_one_go = true;
         for row in 0..args.number_rows {
-            let bytes = (self.row_bytes)(&columns, row)?;
+            let bytes = columns
+                .iter()
+                .fold(0, |n: usize, c| n.saturating_add(c.bytes(row)));
             // One row has to fit whatever the others do.
             uni_common::statement_limits::reserve(bytes).map_err(to_datafusion_err)?;
             in_one_go &= bytes < i32::MAX as usize && size.add(bytes).is_ok();
@@ -387,28 +267,16 @@ impl ScalarUDFImpl for Guarded {
     }
 }
 
-/// Replaces the [`GUARDED`] library functions of `ctx` by checked ones.
+/// The texts `args` one after another, as one text.
 ///
-/// # Errors
-///
-/// `DataFusionError::Internal` if the library no longer has one of them.
-pub(crate) fn register(ctx: &SessionContext) -> DFResult<()> {
-    for (name, row_bytes) in GUARDED {
-        // By reference: `ctx.state()` would copy the whole function registry, and
-        // every statement comes through here.
-        let inner = ctx
-            .state_ref()
-            .read()
-            .scalar_functions()
-            .get(*name)
-            .cloned()
-            .ok_or_else(|| DataFusionError::Internal(format!("no library function '{name}'")))?;
-        ctx.register_udf(ScalarUDF::new_from_impl(Guarded {
-            inner,
-            row_bytes: *row_bytes,
-        }));
-    }
-    Ok(())
+/// Not a function a query can call: `+` is.
+pub(crate) fn concat(args: Vec<DfExpr>) -> DfExpr {
+    static CONCAT: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+        Arc::new(ScalarUDF::new_from_impl(Guarded {
+            inner: datafusion::functions::string::concat(),
+        }))
+    });
+    CONCAT.call(args)
 }
 
 #[cfg(test)]
@@ -418,10 +286,11 @@ mod tests {
     use datafusion::common::ScalarValue;
     use datafusion::config::ConfigOptions;
 
-    fn call(name: &str, args: Vec<ScalarValue>) -> DFResult<ScalarValue> {
-        let ctx = SessionContext::new();
-        crate::df_udfs::register_cypher_udfs(&ctx)?;
-        let udf = Arc::clone(&ctx.state().scalar_functions()[name]);
+    fn joined(args: Vec<ScalarValue>) -> DFResult<ScalarValue> {
+        let DfExpr::ScalarFunction(call) = concat(vec![]) else {
+            unreachable!("a call of a function");
+        };
+        let udf = call.func;
         let types: Vec<DataType> = args.iter().map(ScalarValue::data_type).collect();
         let arg_fields: Vec<FieldRef> = types
             .iter()
@@ -444,10 +313,6 @@ mod tests {
 
     fn text(s: &str) -> ScalarValue {
         ScalarValue::Utf8(Some(s.to_owned()))
-    }
-
-    fn int(i: i64) -> ScalarValue {
-        ScalarValue::Int64(Some(i))
     }
 
     #[test]
@@ -484,43 +349,10 @@ mod tests {
     }
 
     #[test]
-    fn library_functions_answer_as_before_and_refuse_what_is_too_large() {
-        assert_eq!(
-            call("repeat", vec![text("ab"), int(3)]).unwrap(),
-            text("ababab")
-        );
-        assert_eq!(
-            call("replace", vec![text("aXbX"), text("X"), text("--")]).unwrap(),
-            text("a--b--")
-        );
+    fn texts_are_joined_once_there_is_room_for_them() {
+        assert_eq!(joined(vec![text("ab"), text("c")]).unwrap(), text("abc"));
         let long = "x".repeat(1 << 20);
-        for (name, args) in [
-            ("repeat", vec![text("ab"), int(1 << 40)]),
-            ("lpad", vec![text("ab"), int(1 << 40)]),
-            ("rpad", vec![text("ab"), int(1 << 40), text("é")]),
-            ("replace", vec![text(&long), text("x"), text(&long)]),
-            ("concat_ws", vec![text(&long); 1100]),
-            (
-                "regexp_replace",
-                vec![text(&long), text("x"), text(&long), text("g")],
-            ),
-            ("generate_series", vec![int(1), int(1 << 40)]),
-            ("generate_series", vec![int(1), int(1 << 40), int(2)]),
-            ("array_repeat", vec![int(1), int(1 << 40)]),
-        ] {
-            let e = call(name, args).expect_err(name);
-            assert!(e.to_string().contains("memory limit"), "{name}: {e}");
-        }
-    }
-
-    /// The same names, and every alias, reach the checked function.
-    #[test]
-    fn an_alias_is_checked_too() {
-        let ctx = SessionContext::new();
-        register(&ctx).unwrap();
-        for name in ["list_repeat", "list_resize", "list_to_string", "array_join"] {
-            let udf = Arc::clone(&ctx.state().scalar_functions()[name]);
-            assert!(udf.inner().as_ref().downcast_ref::<Guarded>().is_some());
-        }
+        let e = joined(vec![text(&long); 1100]).unwrap_err();
+        assert!(e.to_string().contains("memory limit"), "{e}");
     }
 }

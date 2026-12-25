@@ -799,19 +799,20 @@ pub fn temporal_from_map_wrapper(
 // List/Collection function helpers
 // ============================================================================
 
-fn eval_size(arg: &Value) -> Result<Value> {
+/// `size()` of a list or a text (OC9, pp. 172-173): a map has none.
+pub(crate) fn eval_size(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::Int(arr.len() as i64)),
         // A vector's size is its dimension count, as it is for the list it
         // reads as, and as `cypher_size_scalar` answers for a VECTOR column.
         Value::Vector(v) => Ok(Value::Int(v.len() as i64)),
-        Value::Map(map) => Ok(Value::Int(map.len() as i64)),
-        // Character count, not byte length: Cypher size()/length() count
-        // codepoints (matching the DataFusion `cypher_size_scalar` path), so a
-        // non-ASCII string like "café" is 4, not 5.
+        // Characters, not bytes: `size('café')` is 4.
         Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("size() expects a List, Vector, Map, or String")),
+        other => Err(anyhow!(
+            "TypeError: InvalidArgumentValue - size() is not supported for {} values",
+            cypher_type_name(other)
+        )),
     }
 }
 
@@ -922,40 +923,35 @@ pub(crate) fn eval_length(arg: &Value) -> Result<Value> {
         // non-ASCII string like "café" is 4, not 5.
         Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         Value::Path(p) => Ok(Value::Int(p.edges.len() as i64)),
-        Value::Map(map) => {
-            // Path object encoded as map (legacy fallback)
-            if map.contains_key("nodes")
-                && map.contains_key("relationships")
-                && let Some(Value::List(rels)) = map.get("relationships")
-            {
-                return Ok(Value::Int(rels.len() as i64));
-            }
-            Err(length_type_error(arg))
-        }
         Value::Null => Ok(Value::Null),
         other => Err(length_type_error(other)),
     }
 }
 
-fn eval_nodes(arg: &Value) -> Result<Value> {
+fn path_type_error(function: &str, value: &Value) -> anyhow::Error {
+    anyhow!(
+        "TypeError: InvalidArgumentValue - {function}() expects a Path, got {}",
+        cypher_type_name(value)
+    )
+}
+
+pub(crate) fn eval_nodes(arg: &Value) -> Result<Value> {
     match arg {
         Value::Path(p) => Ok(Value::List(
             p.nodes.iter().map(|n| Value::Node(n.clone())).collect(),
         )),
-        Value::Map(map) => Ok(map.get("nodes").cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("nodes() expects a Path")),
+        other => Err(path_type_error("nodes", other)),
     }
 }
 
-fn eval_relationships(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_relationships(arg: &Value) -> Result<Value> {
     match arg {
         Value::Path(p) => Ok(Value::List(
             p.edges.iter().map(|e| Value::Edge(e.clone())).collect(),
         )),
-        Value::Map(map) => Ok(map.get("relationships").cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("relationships() expects a Path")),
+        other => Err(path_type_error("relationships", other)),
     }
 }
 

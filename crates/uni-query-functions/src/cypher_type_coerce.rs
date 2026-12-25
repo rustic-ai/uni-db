@@ -275,9 +275,7 @@ pub(crate) fn build_cypher_plus(
 
     // 4. Both string: Concatenate
     if is_string_type(left_type) && is_string_type(right_type) {
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left, right,
-        ]));
+        return Ok(crate::sized::concat(vec![left, right]));
     }
 
     // 5. String + a value Arrow's string cast does not render as `toString`
@@ -309,17 +307,13 @@ pub(crate) fn build_cypher_plus(
     // 6. String + anything: toString(right) and concat
     if is_string_type(left_type) {
         let right_str = to_string_expr(right, right_type)?;
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left, right_str,
-        ]));
+        return Ok(crate::sized::concat(vec![left, right_str]));
     }
 
     // 7. Anything + String: toString(left) and concat
     if is_string_type(right_type) {
         let left_str = to_string_expr(left, left_type)?;
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left_str, right,
-        ]));
+        return Ok(crate::sized::concat(vec![left_str, right]));
     }
 
     // 8. List operations

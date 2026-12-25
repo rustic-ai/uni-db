@@ -85,8 +85,8 @@ refused!(
 
 refused!(
     a_padded_string_is_charged_before_it_is_built,
-    "RETURN size(repeat('abcdefgh', 2000000000)) AS n",
-    "MATCH (x:N) RETURN size(repeat(x.s, x.n)) AS n",
+    "MATCH (x:N) RETURN size(lpad(x.s, x.n)) AS n",
+    "MATCH (x:N) WHERE rpad(x.s, x.n, 'ab') = '' RETURN x.s",
     "RETURN size(lpad('a', $big, 'x')) AS n",
     "RETURN size(rpad('a', $big, 'x')) AS n",
 );
