@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use pest::iterators::{Pair, Pairs};
 use uni_common::Value;
+use uni_common::core::names::{as_written, in_plan};
 
 use super::{ParseError, Rule};
 use crate::ast::*;
@@ -30,6 +32,39 @@ fn ident(pair: &Pair<Rule>) -> String {
     normalize_identifier(pair.as_str())
 }
 
+thread_local! {
+    /// Whether variables are read by the names they are written with.
+    static PLAIN_VARIABLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Builds with every variable called as it is written, for a part of a Locy
+/// program: rules pass columns on by the names of variables.
+pub(super) fn with_plain_variables<R>(build: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PLAIN_VARIABLES.set(self.0);
+        }
+    }
+    let _reset = Reset(PLAIN_VARIABLES.replace(true));
+    build()
+}
+
+/// The variable an identifier pair names, as plans call it; see [`in_plan`].
+fn variable_of(pair: &Pair<Rule>) -> String {
+    variable_named(ident(pair))
+}
+
+fn variable_named(name: String) -> String {
+    if PLAIN_VARIABLES.get() {
+        return name;
+    }
+    match in_plan(&name) {
+        Cow::Borrowed(_) => name,
+        Cow::Owned(name) => name,
+    }
+}
+
 /// The name a `$parameter` token denotes: `$p`, `$1` or `` $`p q` ``.
 pub(super) fn parameter_name(pair: &Pair<Rule>) -> String {
     normalize_identifier(&pair.as_str()[1..])
@@ -40,10 +75,11 @@ fn extract_where_expr(pair: Pair<Rule>) -> Result<Expr, ParseError> {
     build_expression(pair.into_inner().nth(1).unwrap())
 }
 
-/// Consume an identifier token if it is the next token, returning its string value.
-fn consume_identifier(inner: &mut std::iter::Peekable<Pairs<Rule>>) -> Option<String> {
+/// Consume an identifier token if it is the next token, returning the variable
+/// it names.
+fn consume_variable(inner: &mut std::iter::Peekable<Pairs<Rule>>) -> Option<String> {
     if peek_is(inner, Rule::identifier) {
-        Some(normalize_identifier(inner.next().unwrap().as_str()))
+        Some(variable_of(&inner.next().unwrap()))
     } else {
         None
     }
@@ -98,6 +134,70 @@ fn build_time_travel_spec(pair: Pair<Rule>) -> Result<TimeTravelSpec, ParseError
     }
 }
 
+/// Gives every result column of `body` that has a `.` in its text a name that
+/// a variable can have: `CALL { … RETURN a.id }` binds `` `a.id` ``.
+fn name_columns_as_variables(body: &mut Query) {
+    match body {
+        Query::Union { left, right, .. } => {
+            name_columns_as_variables(left);
+            name_columns_as_variables(right);
+        }
+        Query::Single(statement) => {
+            let Some(Clause::Return(returned)) = statement.clauses.last_mut() else {
+                return;
+            };
+            for item in &mut returned.items {
+                if let ReturnItem::Expr {
+                    expr,
+                    alias: alias @ None,
+                    source_text: Some(text),
+                } = item
+                    && !matches!(expr, Expr::Variable(_))
+                {
+                    let name = variable_named(text.clone());
+                    *alias = Some(name).filter(|name| name != text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a result column of `body` has a name other than it was written with.
+fn has_renamed_column(body: &Query) -> bool {
+    match body {
+        Query::Union { left, right, .. } => has_renamed_column(left) || has_renamed_column(right),
+        Query::Single(statement) => match statement.clauses.last() {
+            Some(Clause::Return(returned)) => returned.items.iter().any(|item| match item {
+                ReturnItem::Expr {
+                    alias: Some(name), ..
+                }
+                | ReturnItem::Expr {
+                    expr: Expr::Variable(name),
+                    ..
+                } => matches!(as_written(name), Cow::Owned(_)),
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The union of two queries, whose columns are to have the same names: the
+/// `a.id` of one is the `` 1 AS `a.id` `` of the other.
+fn union(mut left: Query, mut right: Query, all: bool) -> Query {
+    if has_renamed_column(&left) || has_renamed_column(&right) {
+        name_columns_as_variables(&mut left);
+        name_columns_as_variables(&mut right);
+    }
+    Query::Union {
+        left: Box::new(left),
+        right: Box::new(right),
+        all,
+    }
+}
+
 fn build_union_query(pair: Pair<Rule>) -> Result<Query, ParseError> {
     let mut inner = pair.into_inner();
     let first = inner.next().unwrap();
@@ -106,11 +206,7 @@ fn build_union_query(pair: Pair<Rule>) -> Result<Query, ParseError> {
     while let Some(op_pair) = inner.next() {
         let all = op_pair.into_inner().count() > 1; // UNION has 1 token, UNION ALL has 2
         let right = build_single_query(inner.next().unwrap())?;
-        left = Query::Union {
-            left: Box::new(left),
-            right: Box::new(right),
-            all,
-        };
+        left = union(left, right, all);
     }
 
     Ok(left)
@@ -335,7 +431,7 @@ fn build_with_recursive_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     let mut inner = pair.into_inner();
     inner.next(); // WITH
     inner.next(); // RECURSIVE
-    let name = ident(&inner.next().unwrap());
+    let name = variable_of(&inner.next().unwrap());
     inner.next(); // AS
     // Note: parentheses are not separate tokens
     let union_query = inner.next().unwrap();
@@ -358,7 +454,7 @@ fn build_unwind_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     inner.next(); // UNWIND
     let expr = build_expression(inner.next().unwrap())?;
     inner.next(); // AS
-    let variable = ident(&inner.next().unwrap());
+    let variable = variable_of(&inner.next().unwrap());
     Ok(Clause::Unwind(UnwindClause { expr, variable }))
 }
 
@@ -371,7 +467,7 @@ fn build_unwind_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
 fn build_foreach_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     let mut inner = pair.into_inner();
     inner.next(); // FOREACH
-    let variable = ident(&inner.next().unwrap());
+    let variable = variable_of(&inner.next().unwrap());
     inner.next(); // IN
     let expr = build_expression(inner.next().unwrap())?;
     let body = inner
@@ -409,9 +505,9 @@ fn build_property_expr_chain(pair: Pair<Rule>) -> Expr {
     let mut p_inner = pair.into_inner();
     let first_token = p_inner.next().unwrap();
     let var = if first_token.as_str() == "(" {
-        ident(&p_inner.next().unwrap())
+        variable_of(&p_inner.next().unwrap())
     } else {
-        ident(&first_token)
+        variable_of(&first_token)
     };
     p_inner
         .filter(|p| p.as_str() != ")")
@@ -433,7 +529,7 @@ fn build_set_item(pair: Pair<Rule>) -> Result<SetItem, ParseError> {
                 Rule::plus_eq => {
                     let expr = build_expression(inner.next().unwrap())?;
                     Ok(SetItem::VariablePlus {
-                        variable: ident(&first),
+                        variable: variable_of(&first),
                         value: expr,
                     })
                 }
@@ -453,14 +549,14 @@ fn build_set_item(pair: Pair<Rule>) -> Result<SetItem, ParseError> {
                         .map(|l| normalize_identifier(l.as_str()))
                         .collect();
                     Ok(SetItem::Labels {
-                        variable: ident(&first),
+                        variable: variable_of(&first),
                         labels,
                     })
                 }
                 Rule::eq => {
                     let expr = build_expression(inner.next().unwrap())?;
                     Ok(SetItem::Variable {
-                        variable: ident(&first),
+                        variable: variable_of(&first),
                         value: expr,
                     })
                 }
@@ -492,7 +588,7 @@ fn build_remove_item(pair: Pair<Rule>) -> Result<RemoveItem, ParseError> {
     match first.as_rule() {
         Rule::property_expr => Ok(RemoveItem::Property(build_property_expr_chain(first))),
         Rule::identifier => {
-            let id = ident(&first);
+            let id = variable_of(&first);
             let labels_pair = inner.next().unwrap();
             // `REMOVE n:A|B` read as `REMOVE n:A:B`: the `|` was dropped. A
             // label alternation selects, it does not list; refused as in SET.
@@ -578,12 +674,9 @@ fn build_call_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
             while let Some(op_pair) = parts.next() {
                 let all = op_pair.into_inner().count() > 1; // UNION: 1 token, UNION ALL: 2
                 let right = Query::Single(build_statement(parts.next().unwrap())?);
-                body = Query::Union {
-                    left: Box::new(body),
-                    right: Box::new(right),
-                    all,
-                };
+                body = union(body, right, all);
             }
+            name_columns_as_variables(&mut body);
             Ok(Clause::Call(CallClause {
                 kind: CallKind::Subquery(Box::new(body)),
                 yield_items: vec![],
@@ -653,9 +746,10 @@ fn build_yield_item(pair: Pair<Rule>) -> Result<YieldItem, ParseError> {
     let name = normalize_identifier(inner.next().unwrap().as_str());
     let alias = if inner.next().is_some() {
         // AS
-        Some(normalize_identifier(inner.next().unwrap().as_str()))
+        Some(variable_of(&inner.next().unwrap()))
     } else {
-        None
+        // What the procedure calls it can be no name of a variable.
+        Some(variable_named(name.clone())).filter(|variable| *variable != name)
     };
     Ok(YieldItem { name, alias })
 }
@@ -677,7 +771,7 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         Rule::postfix_expression => build_postfix_expression(pair),
         Rule::primary_expression => build_primary_expression(pair),
         Rule::literal => build_literal(pair),
-        Rule::identifier => Ok(Expr::Variable(ident(&pair))),
+        Rule::identifier => Ok(Expr::Variable(variable_of(&pair))),
         Rule::parameter => Ok(Expr::Parameter(parameter_name(&pair))),
         _ => unreachable!("Unexpected expression rule: {:?}", pair.as_rule()),
     }
@@ -1146,9 +1240,9 @@ fn build_primary_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         Rule::literal => build_literal(first),
         Rule::function_name => {
             // function_name is atomic, just get the string directly
-            Ok(Expr::Variable(ident(&first)))
+            Ok(Expr::Variable(variable_of(&first)))
         }
-        Rule::identifier => Ok(Expr::Variable(ident(&first))),
+        Rule::identifier => Ok(Expr::Variable(variable_of(&first))),
         Rule::parameter => Ok(Expr::Parameter(parameter_name(&first))),
         Rule::case_expression => build_case_expression(first),
         Rule::list_expression => build_list_expression(first),
@@ -1430,7 +1524,7 @@ fn build_list_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
     match first.as_rule() {
         Rule::pattern_comprehension_body => {
             let mut p_inner = first.into_inner().peekable();
-            let variable = consume_identifier(&mut p_inner);
+            let variable = consume_variable(&mut p_inner);
             let path = build_path_pattern(p_inner.next().unwrap())?;
             let pattern = Pattern { paths: vec![path] };
 
@@ -1453,7 +1547,7 @@ fn build_list_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         }
         Rule::list_comprehension_body => {
             let mut l_inner = first.into_inner();
-            let var = ident(&l_inner.next().unwrap());
+            let var = variable_of(&l_inner.next().unwrap());
             l_inner.next(); // IN
             let source = l_inner.next().unwrap();
 
@@ -1599,7 +1693,7 @@ fn build_quantifier_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         _ => unreachable!(),
     };
 
-    let variable = ident(&inner.next().unwrap());
+    let variable = variable_of(&inner.next().unwrap());
     inner.next(); // IN
     let list = build_expression(inner.next().unwrap())?;
     inner.next(); // WHERE
@@ -1615,11 +1709,11 @@ fn build_quantifier_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
 fn build_reduce_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
     let mut inner = pair.into_inner();
     inner.next(); // REDUCE
-    let accumulator = ident(&inner.next().unwrap());
+    let accumulator = variable_of(&inner.next().unwrap());
     inner.next(); // =
     let init = build_expression(inner.next().unwrap())?;
     // , skipped
-    let variable = ident(&inner.next().unwrap());
+    let variable = variable_of(&inner.next().unwrap());
     inner.next(); // IN
     let list = build_expression(inner.next().unwrap())?;
     inner.next(); // pipe
@@ -1710,7 +1804,7 @@ fn process_pattern_element(
 fn build_path_pattern(pair: Pair<Rule>) -> Result<PathPattern, ParseError> {
     let mut inner = pair.into_inner().peekable();
 
-    let variable = consume_identifier(&mut inner);
+    let variable = consume_variable(&mut inner);
 
     let mut shortest_path_mode = None;
     let mut elements = vec![];
@@ -1747,7 +1841,7 @@ fn build_path_pattern(pair: Pair<Rule>) -> Result<PathPattern, ParseError> {
 fn build_parenthesized_pattern(pair: Pair<Rule>) -> Result<PatternElement, ParseError> {
     let mut inner = pair.into_inner().peekable();
 
-    let variable = consume_identifier(&mut inner);
+    let variable = consume_variable(&mut inner);
 
     let pattern_part = inner.next().unwrap();
     let elements = pattern_part
@@ -1916,7 +2010,7 @@ fn build_node_pattern(pair: Pair<Rule>) -> Result<NodePattern, ParseError> {
 
     for p in pair.into_inner() {
         match p.as_rule() {
-            Rule::identifier => variable = Some(ident(&p)),
+            Rule::identifier => variable = Some(variable_of(&p)),
             Rule::node_labels => {
                 let has_pipe = p.clone().into_inner().any(|t| t.as_rule() == Rule::pipe);
                 let names: Vec<String> = p
@@ -1969,7 +2063,7 @@ fn build_relationship_pattern(pair: Pair<Rule>) -> Result<RelationshipPattern, P
             Rule::relationship_detail => {
                 for detail in p.into_inner() {
                     match detail.as_rule() {
-                        Rule::identifier => variable = Some(ident(&detail)),
+                        Rule::identifier => variable = Some(variable_of(&detail)),
                         Rule::relationship_types => {
                             // Relationship types are always disjunction
                             // semantically — `[r:A|B]` matches edges of
@@ -2026,7 +2120,7 @@ fn build_single_return_item(pair: Pair<Rule>) -> Result<ReturnItem, ParseError> 
     let expr = build_expression(expr_pair)?;
     let alias = if inner.next().is_some() {
         // AS keyword consumed; next is the alias identifier
-        Some(normalize_identifier(inner.next().unwrap().as_str()))
+        Some(variable_of(&inner.next().unwrap()))
     } else {
         None
     };
@@ -2183,7 +2277,13 @@ fn build_map_projection_items(pair: Pair<Rule>) -> Result<Vec<MapProjectionItem>
             } else {
                 // Variable selector: just an identifier
                 let first = inner.next().unwrap();
-                Ok(MapProjectionItem::Variable(ident(&first)))
+                let (key, name) = (ident(&first), variable_of(&first));
+                // The key is the name as written.
+                Ok(if key == name {
+                    MapProjectionItem::Variable(name)
+                } else {
+                    MapProjectionItem::LiteralEntry(key, Box::new(Expr::Variable(name)))
+                })
             }
         })
         .collect()
@@ -2232,7 +2332,7 @@ fn parse_label_binding(inner: &mut std::iter::Peekable<Pairs<Rule>>) -> (Option<
         Some(p) if p.as_rule() == Rule::identifier_or_keyword => {
             // var:Label pattern - consume and return the label
             let label = normalize_identifier(inner.next().unwrap().as_str());
-            (Some(ident(&first_token)), label)
+            (Some(variable_of(&first_token)), label)
         }
         _ => (None, normalize_identifier(first_token.as_str())),
     }
@@ -2243,7 +2343,7 @@ fn property_expr_variable(pair: &Pair<Rule>) -> Option<String> {
     pair.clone()
         .into_inner()
         .find(|p| p.as_rule() == Rule::identifier)
-        .map(|p| ident(&p))
+        .map(|p| variable_of(&p))
 }
 
 /// Every variable `expr` references.
@@ -2417,7 +2517,7 @@ fn build_create_scalar_index(pair: Pair<Rule>) -> Result<SchemaCommand, ParseErr
     // FOR clause: expect identifier ":" label
     // Parentheses are not separate tokens
     inner.next(); // FOR
-    let variable = ident(&inner.next().unwrap()); // variable name (e.g., "p")
+    let variable = variable_of(&inner.next().unwrap()); // variable name (e.g., "p")
     let label = normalize_identifier(inner.next().unwrap().as_str()); // label name (e.g., "Person")
     inner.next(); // ON
 
@@ -2522,7 +2622,7 @@ fn build_create_constraint(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError
     let pattern = inner.next().unwrap();
     let on_relationship = matches!(pattern.as_rule(), Rule::constraint_rel_pattern);
     let mut pat_inner = pattern.into_inner();
-    let var = ident(&pat_inner.next().unwrap());
+    let var = variable_of(&pat_inner.next().unwrap());
     let label = normalize_identifier(pat_inner.next().unwrap().as_str());
     inner.next(); // ASSERT
 
@@ -2634,7 +2734,10 @@ fn extract_property_names_from_expr(
 
     collect_identifiers(pair, &mut parts);
 
-    if parts.first().is_some_and(|p| p == expected_var) {
+    if parts
+        .first()
+        .is_some_and(|p| *p == as_written(expected_var))
+    {
         parts.remove(0);
     }
 

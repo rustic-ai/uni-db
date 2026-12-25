@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
 use uni_store::QueryContext;
@@ -1975,7 +1976,7 @@ impl Executor {
                     // EXPLAIN refuses what running the statement would refuse
                     // at planning.
                     self.check_plan(&plan, prop_manager, params).await?;
-                    let plan_str = format!("{:#?}", plan);
+                    let plan_str = plan_as_written(&plan);
                     let mut row = HashMap::new();
                     row.insert("plan".to_string(), Value::String(plan_str));
                     Ok(vec![row])

@@ -9,6 +9,7 @@
 
 // Rust guideline compliant
 
+use uni_common::core::names::as_written;
 use uni_common::cypher_text::{quote_identifier, quote_string};
 
 use crate::ast::{CypherLiteral, Expr, UnaryOp};
@@ -33,7 +34,13 @@ impl Expr {
     #[must_use]
     pub fn to_source(&self) -> Option<String> {
         let text = write(self)?;
-        (crate::parse_expression(&text).ok()? == *self).then_some(text)
+        let parses_back = [
+            crate::parse_expression,
+            crate::grammar::parse_statement_expression,
+        ]
+        .iter()
+        .any(|parse| parse(&text).is_ok_and(|expr| expr == *self));
+        parses_back.then_some(text)
     }
 }
 
@@ -44,7 +51,7 @@ fn write(expr: &Expr) -> Option<String> {
         Expr::Literal(CypherLiteral::Float(f)) => format!("{f:?}"),
         Expr::Literal(CypherLiteral::Bytes(_)) => return None,
         Expr::Literal(literal) => literal.to_string(),
-        Expr::Variable(name) => identifier(name),
+        Expr::Variable(name) => identifier(&as_written(name)),
         Expr::Property(base, name) => format!("{}.{}", operand(base)?, identifier(name)),
         Expr::List(items) => format!("[{}]", list(items)?),
         Expr::Map(entries) => {

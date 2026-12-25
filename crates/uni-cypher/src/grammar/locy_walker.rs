@@ -200,7 +200,7 @@ fn reparse<T>(
 ) -> Result<T, ParseError> {
     let pairs = CypherParser::parse(rule, text)
         .map_err(|e| ParseError::new(format!("Cypher{label} re-parse error: {e}")))?;
-    build(pairs.into_iter().next().unwrap())
+    walker::with_plain_variables(|| build(pairs.into_iter().next().unwrap()))
 }
 
 /// Re-parse a text span as a complete Cypher query.

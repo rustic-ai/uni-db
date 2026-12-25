@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use uni_common::core::names::as_written;
 use uni_common::{Result, UniConfig, UniError};
 use uni_query::{
     ExplainOutput, LogicalPlan, ProfileOutput, QueryCursor, QueryMetrics, QueryResult,
@@ -18,6 +19,7 @@ use uni_query::{
 /// This keeps behavioral semantics unchanged while making error classification
 /// stable across planner backends.
 fn normalize_error_message(raw: &str, cypher: &str) -> String {
+    let raw = &*as_written(raw);
     let mut normalized = raw.to_string();
     let cypher_upper = cypher.to_uppercase();
     let cypher_lower = cypher.to_lowercase();
@@ -238,6 +240,32 @@ const INTERNAL_COLUMN_SUFFIXES: [&str; 6] = [
     ".overflow_json",
 ];
 
+/// The columns of a result, in order.
+#[derive(Clone, Debug)]
+struct ResultColumns {
+    /// What the rows of the plan call them.
+    keys: Arc<Vec<String>>,
+    /// What the statement calls them, as the caller sees them.
+    names: Arc<Vec<String>>,
+}
+
+impl ResultColumns {
+    fn new(keys: Vec<String>) -> Self {
+        let keys = Arc::new(keys);
+        let written = |key: &String| matches!(as_written(key), std::borrow::Cow::Borrowed(_));
+        let names = if keys.iter().all(written) {
+            Arc::clone(&keys)
+        } else {
+            Arc::new(
+                keys.iter()
+                    .map(|key| as_written(key).into_owned())
+                    .collect(),
+            )
+        };
+        Self { keys, names }
+    }
+}
+
 /// Determine the output column order for a result set.
 ///
 /// Uses the planner's projection order when available; otherwise falls back to
@@ -255,11 +283,11 @@ const INTERNAL_COLUMN_SUFFIXES: [&str; 6] = [
 fn columns_for_results(
     results: &[HashMap<String, ApiValue>],
     projection_order: Option<Vec<String>>,
-) -> Result<Arc<Vec<String>>> {
+) -> Result<ResultColumns> {
     if results.is_empty() {
-        Ok(Arc::new(vec![]))
+        Ok(ResultColumns::new(vec![]))
     } else if let Some(order) = projection_order {
-        Ok(Arc::new(order))
+        Ok(ResultColumns::new(order))
     } else {
         let mut cols: Vec<String> = results[0].keys().cloned().collect();
         cols.sort();
@@ -278,7 +306,7 @@ fn columns_for_results(
                 query: None,
             });
         }
-        Ok(Arc::new(cols))
+        Ok(ResultColumns::new(cols))
     }
 }
 
@@ -290,14 +318,14 @@ fn columns_for_results(
 /// Missing columns become `Null`.
 fn rows_for_results(
     results: Vec<HashMap<String, ApiValue>>,
-    columns: &Arc<Vec<String>>,
+    columns: &ResultColumns,
     normalize: bool,
 ) -> Vec<Row> {
     results
         .into_iter()
         .map(|map| {
-            let mut values = Vec::with_capacity(columns.len());
-            for col in columns.iter() {
+            let mut values = Vec::with_capacity(columns.keys.len());
+            for col in columns.keys.iter() {
                 let value = map.get(col).cloned().unwrap_or(ApiValue::Null);
                 let value = if normalize {
                     ResultNormalizer::normalize_value(value).unwrap_or(ApiValue::Null)
@@ -306,7 +334,7 @@ fn rows_for_results(
                 };
                 values.push(value);
             }
-            Row::new(columns.clone(), values)
+            Row::new(Arc::clone(&columns.names), values)
         })
         .collect()
 }
@@ -1088,7 +1116,7 @@ impl crate::api::UniInner {
             rows_returned: rows.len(),
             ..Default::default()
         };
-        let mut result = QueryResult::new(columns, rows, Vec::new(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, Vec::new(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok((result, profile_output))
@@ -1257,7 +1285,7 @@ impl crate::api::UniInner {
         let mut streamed_bytes: usize = 0;
 
         // The result's column names, fixed by the first batch that has rows.
-        let mut named_columns: Option<Arc<Vec<String>>> = None;
+        let mut named_columns: Option<ResultColumns> = None;
 
         // Convert raw hash-map batches to Row batches, chunked by batch_size.
         let row_stream = stream
@@ -1290,11 +1318,11 @@ impl crate::api::UniInner {
                 // column list it was built with. One item per query hid this;
                 // a real stream does not.
                 let columns = match &named_columns {
-                    Some(columns) => Arc::clone(columns),
+                    Some(columns) => columns.clone(),
                     None => {
                         let columns =
                             columns_for_results(&results, projection_order_for_rows.clone())?;
-                        named_columns = Some(Arc::clone(&columns));
+                        named_columns = Some(columns.clone());
                         columns
                     }
                 };
@@ -1361,7 +1389,7 @@ impl crate::api::UniInner {
         });
 
         // We need columns ahead of time for QueryCursor if possible.
-        let columns = projection_order.map_or_else(|| Arc::new(vec![]), Arc::new);
+        let columns = ResultColumns::new(projection_order.unwrap_or_default()).names;
 
         // `.fuse()` is required, not cosmetic: `stream::unfold` panics if polled
         // after it yields `None`, and callers legitimately do that — an empty
@@ -1613,7 +1641,7 @@ impl crate::api::UniInner {
             ..Default::default()
         };
 
-        let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
@@ -1717,7 +1745,7 @@ impl crate::api::UniInner {
             rows_returned: rows.len(),
             ..Default::default()
         };
-        let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok((result, profile_output))
@@ -2020,7 +2048,7 @@ impl crate::api::UniInner {
             ..Default::default()
         };
 
-        let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
@@ -2119,7 +2147,7 @@ impl crate::api::UniInner {
             ..Default::default()
         };
 
-        let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
@@ -2244,7 +2272,7 @@ impl crate::api::UniInner {
             ..Default::default()
         };
 
-        let mut result = QueryResult::new(columns, rows, executor.take_warnings(), metrics);
+        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
         result.set_counters(executor.take_counters());
         result.set_declined_reasons(executor.take_declined_reasons());
         Ok(result)
@@ -2268,7 +2296,7 @@ mod tests {
         let results = vec![row(&["zeta", "alpha"])];
         let cols =
             columns_for_results(&results, Some(vec!["zeta".into(), "alpha".into()])).unwrap();
-        assert_eq!(*cols, vec!["zeta".to_string(), "alpha".to_string()]);
+        assert_eq!(*cols.names, vec!["zeta".to_string(), "alpha".to_string()]);
     }
 
     /// DDL and admin plans have no projection and no internal columns. The
@@ -2279,7 +2307,7 @@ mod tests {
     fn an_unknown_order_still_falls_back_for_plain_column_names() {
         let results = vec![row(&["success"])];
         let cols = columns_for_results(&results, None).unwrap();
-        assert_eq!(*cols, vec!["success".to_string()]);
+        assert_eq!(*cols.names, vec!["success".to_string()]);
     }
 
     /// The guard. These are exactly the row keys a traversal produced under a
@@ -2309,7 +2337,7 @@ mod tests {
         let results = vec![row(&["n.name", "n.type_of_thing"])];
         let cols = columns_for_results(&results, None).unwrap();
         assert_eq!(
-            *cols,
+            *cols.names,
             vec!["n.name".to_string(), "n.type_of_thing".to_string()]
         );
     }

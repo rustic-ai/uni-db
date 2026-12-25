@@ -442,40 +442,119 @@ async fn a_name_too_long_for_a_file_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The property `b.c` of `a` and the property `c` of `` `a.b` `` are both the
-/// column `a.b.c`.
+/// The property `b.c` of `a` and the property `c` of `` `a.b` `` were both the
+/// column `a.b.c`; then, having both was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_that_reads_as_a_property_is_refused() -> anyhow::Result<()> {
+async fn a_name_that_reads_as_a_property_is_no_property() -> anyhow::Result<()> {
     let db = Uni::temporary().build().await?;
+    db.schema().label("Known").apply().await?;
     let session = db.session();
     session
         .run("CREATE (:P {id: 1, `b.c`: 'p'})-[:T {id: 7}]->(:Q {id: 2, c: 'q'})")
         .await?;
     let mut wrong = Vec::new();
-    for statement in [
-        "MATCH (a:P), (`a.b`:Q) RETURN a.`b.c` AS x, `a.b`.c AS y",
-        "MATCH (`a.b`:Q), (a:P) RETURN a.`b.c` AS x, `a.b`.c AS y",
-        "MATCH (a:P) WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P) WITH a, 5 AS `a.id` WHERE `a.id` = 5 RETURN a.id AS x",
-        "MATCH (a:P) UNWIND [5] AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH ()-[r:T]->() WITH r, 5 AS `r.id` RETURN r.id AS x, `r.id` AS y",
-        "MATCH (a:P) WITH a CALL { RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
-        "WITH {id: 1} AS a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "UNWIND [{id: 1}] AS a WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P), (b:Q) WITH a, b.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P), (b:Q) WITH b AS a, a.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P), (b:Q) WITH a, b, a.id AS `a.id` WITH b AS a, `a.id` RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P) CALL { WITH a RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
-        "MATCH (a:P) CALL { WITH a MATCH (b:Q) WITH b AS a RETURN a.id } RETURN a.id AS x",
-    ] {
-        match rows(&session, statement).await {
-            Ok(got) => wrong.push(format!("{statement}: {got:?}")),
-            Err(error) if error.to_string().contains("property of `") => {}
-            Err(error) => wrong.push(format!("{statement}: {error}")),
-        }
-    }
-    // Where only one of the two is bound, or the names merely look alike.
     for (statement, expected) in [
+        (
+            "MATCH (a:P), (`a.b`:Q) RETURN a.`b.c` AS x, `a.b`.c AS y",
+            "[String(\"p\"), String(\"q\")]",
+        ),
+        (
+            "MATCH (`a.b`:Q), (a:P) RETURN a.`b.c` AS x, `a.b`.c AS y",
+            "[String(\"p\"), String(\"q\")]",
+        ),
+        (
+            "MATCH (a:P)-[`a.r`:T]->(`a.b`) RETURN a.id, `a.r`.id, `a.b`.id",
+            "[Int(1), Int(7), Int(2)]",
+        ),
+        (
+            "MATCH (a:P) WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "MATCH (a:P) WITH a, 5 AS `a.id` WHERE `a.id` = 5 RETURN a.id AS x",
+            "[Int(1)]",
+        ),
+        (
+            "MATCH (a:P) UNWIND [5] AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "MATCH ()-[r:T]->() WITH r, 5 AS `r.id` RETURN r.id AS x, `r.id` AS y",
+            "[Int(7), Int(5)]",
+        ),
+        (
+            "MATCH (a:P) WITH a CALL { RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "WITH {id: 1} AS a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "UNWIND [{id: 1}] AS a WITH a, 5 AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "MATCH (a:P), (b:Q) WITH a, b.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(2)]",
+        ),
+        (
+            "MATCH (a:P), (b:Q) WITH b AS a, a.id AS `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(2), Int(1)]",
+        ),
+        (
+            "MATCH (a:P), (b:Q) WITH a, b, a.id AS `a.id` WITH b AS a, `a.id` RETURN a.id AS x, `a.id` AS y",
+            "[Int(2), Int(1)]",
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a RETURN 5 AS `a.id` } RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(5)]",
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a MATCH (b:Q) WITH b AS a RETURN a.id } RETURN a.id AS x, `a.id` AS y",
+            "[Int(1), Int(2)]",
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a RETURN a.id UNION RETURN 1 AS `a.id` } RETURN `a.id` AS y",
+            "[Int(1)]",
+        ),
+        (
+            "MATCH (a:P) RETURN a.id UNION RETURN 1 AS `a.id`",
+            "[Int(1)]",
+        ),
+        // Every place a variable can stand in.
+        (
+            "MATCH (a:P) WITH a, [1, 2] AS `a.l` \
+             RETURN [`a.x` IN `a.l` WHERE `a.x` > a.id | `a.x`] AS x, \
+                    any(`a.x` IN `a.l` WHERE `a.x` = 2) AS y, \
+                    reduce(`a.s` = 0, `a.x` IN `a.l` | `a.s` + `a.x`) AS z",
+            "[List([Int(2)]), Bool(true), Int(3)]",
+        ),
+        (
+            "MATCH (a:P) WITH a, 5 AS `a.id` WITH a {`a.id`, .id} AS m RETURN m.`a.id`, m.id",
+            "[Int(5), Int(1)]",
+        ),
+        (
+            "MATCH `a.p` = (a:P)-[:T]->(`a.b`) RETURN length(`a.p`) AS x, \
+             [(a)-[`a.r`]->(`a.c`) | `a.c`.id + `a.r`.id] AS y",
+            "[Int(1), List([Int(9)])]",
+        ),
+        (
+            "MATCH (a:P) WITH a, 5 AS `a.id` ORDER BY `a.id` \
+             RETURN `a.id`, count(a.id) AS n, sum(`a.id`) AS s ORDER BY `a.id`",
+            "[Int(5), Int(1), Int(5)]",
+        ),
+        (
+            "MATCH (a:P) WITH a, 5 AS `a.id` \
+             RETURN EXISTS { MATCH (a) WHERE a.id < `a.id` } AS x, \
+                    COUNT { MATCH (a)-->(`a.b`) WHERE `a.b`.id < `a.id` } AS y",
+            "[Bool(true), Int(1)]",
+        ),
+        (
+            "CALL uni.schema.labels() YIELD label AS `a.id` WITH `a.id` WHERE `a.id` = 'Known' \
+             RETURN `a.id`",
+            "[String(\"Known\")]",
+        ),
         ("MATCH (a:P) RETURN a.id AS `a.id`", "[Int(1)]"),
         ("MATCH (a:P) WITH a.id AS `a.id` RETURN `a.id`", "[Int(1)]"),
         (
@@ -500,13 +579,135 @@ async fn a_name_that_reads_as_a_property_is_refused() -> anyhow::Result<()> {
             got => wrong.push(format!("{statement}: {got:?}, expected {expected}")),
         }
     }
+    // The two may stand side by side, but no result has two columns of one name.
+    for statement in [
+        "MATCH (a:P) WITH a, 5 AS `a.id` RETURN a.id, `a.id`",
+        "MATCH (a:P) WITH a, 5 AS `a.id` RETURN `a.id`, a.id",
+        "MATCH (a:P) RETURN a.id, 5 AS `a.id`",
+        "MATCH (a:P) WITH a, 5 AS `a.id` RETURN *, a.id",
+        "MATCH (a:P) CALL { WITH a RETURN a.id, 5 AS `a.id` } RETURN 1 AS x",
+        "RETURN 1 AS `a.id`, 2 AS `a.id`",
+    ] {
+        match rows(&session, statement).await {
+            Err(error) if error.to_string().contains("Duplicate column name 'a.id'") => {}
+            got => wrong.push(format!("{statement}: {got:?}, expected a refusal")),
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
-/// `` a.id AS `a.id` `` beside `a` holds what the property does, so it is let
-/// in, and stays what it was: every statement answers as with the alias `k`,
-/// or is refused because it writes the property.
+/// A statement that a procedure runs has its columns as they are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_of_a_procedure_may_use_a_name_with_a_dot() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session
+        .run("CREATE (:P {id: 1})-[:T]->(:Q {id: 2})")
+        .await?;
+    session
+        .run(
+            "CALL uni.plugin.declareProcedure('my.dots', \
+             'MATCH (a:P) WITH a, 5 AS `a.id` RETURN a.id AS k, `a.id`', 'READ', '[]', '[]')",
+        )
+        .await?;
+    let row = session
+        .query("MATCH (a:P) CALL my.dots() YIELD row_json AS `a.id` RETURN a.id AS x, `a.id` AS y")
+        .await?;
+    assert_eq!(row.rows()[0].get::<i64>("x")?, 1);
+    let json: serde_json::Value = serde_json::from_str(&row.rows()[0].get::<String>("y")?)?;
+    assert_eq!(json, serde_json::json!({"k": 1, "a.id": 5}));
+
+    session
+        .run(
+            "CALL uni.periodic.iterate('MATCH (a:P) RETURN a.id AS `a.id`', \
+             'CREATE (:Made {id: `a.id`})', '{\"batchSize\": 2}') YIELD batches RETURN batches",
+        )
+        .await?;
+    assert_eq!(
+        rows(&session, "MATCH (n:Made) RETURN n.id").await?,
+        ["[Int(1)]"]
+    );
+
+    let reached = "WITH RECURSIVE `r.s` AS (MATCH (`a.b`:P) RETURN `a.b` \
+                   UNION MATCH (`a.b`)-[:T]->(c) WHERE `a.b` IN `r.s` RETURN c) \
+                   MATCH (n) WHERE n IN `r.s` RETURN count(n) AS n";
+    assert_eq!(rows(&session, reached).await?, ["[Int(2)]"]);
+    Ok(())
+}
+
+/// Rules pass columns on by the names of variables, so a Locy program keeps
+/// them as written and cannot tell the two apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_refuses_a_name_that_reads_as_a_property() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session
+        .run("CREATE (:P {id: 1, `b.c`: 'p'})-[:T]->(:Q {id: 2, c: 'q'})")
+        .await?;
+    let refused = session
+        .locy("CREATE RULE r AS MATCH (a:P)-[:T]->(`a.b`:Q) YIELD KEY a, `a.b`.c AS c")
+        .await
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("property of `a`"), "{refused}");
+    let result = session
+        .locy(
+            "CREATE RULE r AS MATCH (`a.b`:P)-[:T]->(b:Q) YIELD KEY `a.b`.id AS `k.id`, b.id AS n \
+             QUERY r WHERE `k.id` = 1 RETURN `k.id`, n",
+        )
+        .await?;
+    let text = format!("{:?}", result.into_inner().rows());
+    assert!(text.contains("\"k.id\": Int(1)"), "{text}");
+    Ok(())
+}
+
+/// Nobody sees what a plan calls such a variable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variable_with_a_dot_is_shown_as_it_is_written() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let session = db.session();
+    session.run("CREATE (:P {id: 1})").await?;
+    let query = "MATCH (`a.b`:P) WITH *, 1 AS `c.d` RETURN *";
+    assert_eq!(session.query(query).await?.columns(), ["a.b", "c.d"]);
+    let mut cursor = session.query_with(query).cursor().await?;
+    assert_eq!(cursor.columns(), ["a.b", "c.d"]);
+    let batch = cursor.next_batch().await.unwrap()?;
+    assert_eq!(batch[0].get::<i64>("c.d")?, 1);
+    let mut texts = vec![session.query_with(query).explain().await?.plan_text];
+    let (result, profile) = session.query_with(query).profile().await?;
+    assert_eq!(result.columns(), ["a.b", "c.d"]);
+    texts.push(format!("{profile:?}"));
+    texts.push(format!(
+        "{:?}",
+        session.query(&format!("EXPLAIN {query}")).await?
+    ));
+    assert!(texts[0].contains("a.b"), "{}", texts[0]);
+    for wrong in [
+        "MATCH (`a.b`:P) RETURN `a.c`",
+        "MATCH (`a.b`:P) WITH `a.b`, 1 AS `a.b` RETURN 1",
+        "MATCH (`a.b`:P) MATCH ()-[`a.b`]->() RETURN 1",
+        "MATCH (`a.b`:P) RETURN `a.b` + date()",
+        "MATCH (`a.b`:P) CREATE (`a.b`:Q)",
+    ] {
+        let error = match session.query(wrong).await {
+            Ok(_) => session.run(wrong).await.unwrap_err(),
+            Err(error) => error,
+        };
+        texts.push(error.to_string());
+    }
+    for text in texts {
+        assert!(
+            !text.contains('\u{1}') && !text.contains("\\u{1}"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+/// `` `a.id` `` beside `a` is a variable like any other: every statement answers
+/// as with the alias `k`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_property_may_be_carried_under_its_own_name() -> anyhow::Result<()> {
     let mut wrong = Vec::new();
@@ -568,16 +769,7 @@ async fn a_property_may_be_carried_under_its_own_name() -> anyhow::Result<()> {
                 Err(error) => vec![error.to_string()],
             });
         }
-        let writes = [
-            "SET a.id", "SET r.id", "SET b.id", "SET c.id", "SET a +", "SET a =", "b.id =",
-        ]
-        .iter()
-        .any(|write| rest.contains(write))
-            || rest.starts_with("REMOVE");
-        let refused = answers[1].iter().any(|a| a.contains("property of `"));
-        if refused != writes {
-            wrong.push(format!("{rest}: refused is {refused}: {:?}", answers[1]));
-        } else if !refused && answers[0] != answers[1] {
+        if answers[0] != answers[1] {
             wrong.push(format!(
                 "{rest}: {:?}, expected {:?}",
                 answers[1], answers[0]

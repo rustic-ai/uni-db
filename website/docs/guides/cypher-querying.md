@@ -53,10 +53,9 @@ WHERE `the paper`.`order` = $`min order`
 RETURN `the paper`.`has``tick` AS `a``b`   // property has`tick, column a`b
 ```
 
-A variable cannot be named like a property of another variable in scope:
-``WITH a, 5 AS `a.id` `` is an error, because `a.id` would be both. Only ``WITH a, a.id AS `a.id` `` is
-accepted, where both hold the same value, as long as no later clause writes
-`id`.
+A dot in a quoted variable is part of its name: after ``WITH a, 5 AS `a.id` ``, `a.id`
+is the property of `a` and `` `a.id` `` is 5. In a Locy rule, two such names cannot be
+used together.
 
 The quoted and the bare spelling of a name are the same name: `` `p` `` and
 `p` are one variable.

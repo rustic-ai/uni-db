@@ -16,6 +16,7 @@
 
 // Rust guideline compliant
 
+use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -140,6 +141,57 @@ pub fn did_you_mean(known: Option<&str>) -> String {
     known.map_or_else(String::new, |known| format!("; did you mean `{known}`?"))
 }
 
+/// What stands for a `.` in the name of a variable inside a plan.
+const DOT: char = '\u{1}';
+
+/// The name a plan has for the variable written as `name`.
+///
+/// The property `b` of the variable `a` is the column `a.b`, and a variable can
+/// be called `` `a.b` ``. So no variable of a plan has a `.` in its name: it
+/// is written as a control character, that one itself as two. Any other name
+/// stays as it is. [`as_written`] leads back.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::core::names::{as_written, in_plan};
+///
+/// assert_eq!(in_plan("paper"), "paper");
+/// assert_eq!(in_plan("a.id"), "a\u{1}0id");
+/// assert_eq!(as_written("a\u{1}0id"), "a.id");
+/// ```
+#[must_use]
+pub fn in_plan(name: &str) -> Cow<'_, str> {
+    if !name.contains(['.', DOT]) {
+        return name.into();
+    }
+    name.replace(DOT, "\u{1}1").replace('.', "\u{1}0").into()
+}
+
+/// `text`, a name from a plan or a message about one, with every variable
+/// called as in the statement.
+#[must_use]
+pub fn as_written(text: &str) -> Cow<'_, str> {
+    if !text.contains(DOT) {
+        return text.into();
+    }
+    text.replace("\u{1}0", ".")
+        .replace("\u{1}1", "\u{1}")
+        .into()
+}
+
+/// The indented `Debug` text of a plan, with every variable called as in the
+/// statement.
+#[must_use]
+pub fn plan_as_written(plan: &impl fmt::Debug) -> String {
+    let text = format!("{plan:#?}");
+    // `Debug` writes the control character as an escape.
+    if !text.contains("\\u{1}") {
+        return text;
+    }
+    text.replace("\\u{1}0", ".").replace("\\u{1}1", "\\u{1}")
+}
+
 /// What an [`escaped`] name starts with.
 const ESCAPED: &str = "x-";
 
@@ -211,6 +263,25 @@ mod tests {
         assert_eq!(hint("paper", &["Papers", "Pap er"]), None);
         assert_eq!(hint("paper", &["paper"]), None);
         assert_eq!(hint("pAPER", &["paper", "Paper"]), Some("Paper"));
+    }
+
+    #[test]
+    fn a_variable_of_a_plan_has_no_dot_and_leads_back_to_its_name() {
+        let mut seen = std::collections::HashSet::new();
+        for name in [
+            "a",
+            "a.b",
+            "a\u{1}b",
+            "a\u{1}0b",
+            "a.\u{1}.b",
+            ".",
+            "a\u{1}1b",
+        ] {
+            let inside = in_plan(name);
+            assert!(!inside.contains('.'), "{name:?}");
+            assert_eq!(as_written(&inside), name);
+            assert!(seen.insert(inside.into_owned()), "{name:?}");
+        }
     }
 
     #[test]

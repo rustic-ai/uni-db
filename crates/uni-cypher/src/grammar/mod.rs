@@ -72,7 +72,20 @@ pub fn parse_with_parameters(input: &str) -> Result<(Query, Vec<String>), ParseE
     Ok((walker::build_query(pairs)?, names))
 }
 
+/// Parses a single expression that is no part of a statement.
+///
+/// Its variables are called as they are written, for whoever evaluates it binds
+/// them by name; those of a statement [`parse`] calls as a plan does
+/// ([`in_plan`](uni_common::core::names::in_plan)).
+///
+/// # Errors
+/// `input` is not one complete expression, or exceeds the parser's limits.
 pub fn parse_expression(input: &str) -> Result<Expr, ParseError> {
+    walker::with_plain_variables(|| parse_statement_expression(input))
+}
+
+/// [`parse_expression`] for an expression of a statement.
+pub(crate) fn parse_statement_expression(input: &str) -> Result<Expr, ParseError> {
     check_limits(input, Dialect::Cypher)?;
     // Parse via the SOI/EOI-anchored `standalone_expression` so the entire input
     // must be a single complete expression; trailing garbage now errors instead

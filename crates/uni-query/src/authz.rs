@@ -1349,10 +1349,9 @@ impl FieldWalk<'_> {
     /// identity column (see [`Misused::Reserved`]).
     fn check_names(&mut self) {
         if self.misused.is_none()
-            && let Some(info) = self
-                .scope
-                .iter()
-                .find(|info| info.name.contains("._") && !self.given.contains(&info.name))
+            && let Some(info) = self.scope.iter().find(|info| {
+                names::as_written(&info.name).contains("._") && !self.given.contains(&info.name)
+            })
         {
             self.misused = Some(Misused::Reserved(info.name.clone()));
         }

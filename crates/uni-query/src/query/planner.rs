@@ -18,6 +18,7 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use uni_common::Value;
+use uni_common::core::names::{as_written, plan_as_written};
 use uni_common::core::schema::{
     AnalyzerConfig, BaseTokenizer, EdgeTypeMeta, EmbeddingConfig, FtsLanguage, FullTextIndexConfig,
     IndexDefinition, IndexStatus, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig,
@@ -3930,6 +3931,9 @@ impl QueryPlanner {
         let mut projected_aggregate_reprs: HashSet<String> = HashSet::new();
         let mut projected_simple_reprs: HashSet<String> = HashSet::new();
         let mut projected_aliases: HashSet<String> = HashSet::new();
+        // The columns by the names the caller sees, and whether the statement
+        // gave the name (an alias or a variable) or it is the expression's text.
+        let mut columns: HashMap<String, bool> = HashMap::new();
 
         for item in &return_clause.items {
             match item {
@@ -3951,6 +3955,7 @@ impl QueryPlanner {
                             group_by.push(Expr::Variable(v.name.clone()));
                         }
                         projected_aliases.insert(v.name.clone());
+                        columns.insert(as_written(&v.name).into_owned(), true);
                         projected_simple_reprs.insert(v.name.clone());
                     }
                 }
@@ -3967,6 +3972,7 @@ impl QueryPlanner {
                                 group_by.push(Expr::Variable(v.name.clone()));
                             }
                             projected_aliases.insert(v.name.clone());
+                            columns.insert(as_written(&v.name).into_owned(), true);
                             projected_simple_reprs.insert(v.name.clone());
                         }
                     } else {
@@ -4029,22 +4035,29 @@ impl QueryPlanner {
                             }
                         }
 
-                        if let Some(a) = alias {
-                            if projected_aliases.contains(a) {
-                                return Err(anyhow!(
-                                    "SyntaxError: ColumnNameConflict - Duplicate column name '{}' in RETURN",
-                                    a
-                                ));
-                            }
-                            projected_aliases.insert(a.clone());
-                        } else if let Expr::Variable(v) = expr {
-                            if projected_aliases.contains(v) {
-                                return Err(anyhow!(
-                                    "SyntaxError: ColumnNameConflict - Duplicate column name '{}' in RETURN",
-                                    v
-                                ));
-                            }
-                            projected_aliases.insert(v.clone());
+                        // Compared as the caller sees them: `a.id` and
+                        // `` `a.id` `` are one name for two columns.
+                        let given = match expr {
+                            _ if alias.is_some() => alias.as_deref(),
+                            Expr::Variable(v) => Some(v.as_str()),
+                            _ => None,
+                        };
+                        let name = match (given, source_text) {
+                            (Some(name), _) => as_written(name).into_owned(),
+                            (None, Some(text)) => text.clone(),
+                            (None, None) => expr.to_string_repr(),
+                        };
+                        if let Some(given) = given {
+                            projected_aliases.insert(given.to_owned());
+                        }
+                        // The same expression twice is the same column twice.
+                        let taken = columns
+                            .insert(name.clone(), given.is_some())
+                            .is_some_and(|before| before || given.is_some());
+                        if taken {
+                            return Err(anyhow!(
+                                "SyntaxError: ColumnNameConflict - Duplicate column name '{name}' in RETURN"
+                            ));
                         }
                     }
                 }
@@ -10905,7 +10918,7 @@ impl QueryPlanner {
                 warnings.push(text);
             }
         }
-        let plan_text = format!("{:#?}", executed);
+        let plan_text = plan_as_written(&executed);
 
         Ok(ExplainOutput {
             plan_text,

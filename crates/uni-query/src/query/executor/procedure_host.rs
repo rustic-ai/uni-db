@@ -14,10 +14,13 @@
 //! `session` / `tx` plumbing waits on the M6 ABI freeze.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use uni_common::core::names::as_written;
 
 use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
@@ -120,6 +123,21 @@ pub struct QueryProcedureHost {
     /// custom functions and planning environment instead of starting from
     /// built-in defaults.
     parent_executor: Option<Arc<crate::query::executor::Executor>>,
+}
+
+/// `row` with its columns called as in the statement.
+fn columns_as_written(
+    row: HashMap<String, uni_common::Value>,
+) -> HashMap<String, uni_common::Value> {
+    if row
+        .keys()
+        .all(|key| matches!(as_written(key), Cow::Borrowed(_)))
+    {
+        return row;
+    }
+    row.into_iter()
+        .map(|(key, value)| (as_written(&key).into_owned(), value))
+        .collect()
 }
 
 impl QueryProcedureHost {
@@ -600,7 +618,8 @@ impl QueryProcedureHost {
             Arc::new(PM::new(Arc::clone(&self.storage), schema_manager_arc, 100))
         };
 
-        executor.execute(plan, &prop_manager, params).await
+        let rows = executor.execute(plan, &prop_manager, params).await?;
+        Ok(rows.into_iter().map(columns_as_written).collect())
     }
 
     /// The policies, procedure declarations and principal the running
