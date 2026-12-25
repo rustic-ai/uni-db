@@ -156,9 +156,7 @@ async fn cut_tables_with_rows(path: &Path) -> Result<usize> {
 }
 
 fn catalog(path: &Path) -> Result<String> {
-    Ok(std::fs::read_to_string(
-        path.join("storage/catalog/schema.json"),
-    )?)
+    Ok(std::fs::read_to_string(path.join("catalog/schema.json"))?)
 }
 
 /// Child entry point of the crash tests; does nothing when run directly.
