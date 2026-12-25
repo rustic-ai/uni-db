@@ -1507,6 +1507,23 @@ impl PropertyManager {
         Ok(result)
     }
 
+    /// Batch-fetch the stored properties of `vids` from the main vertex table.
+    ///
+    /// It has every stored vertex, whatever its labels. The newest version of
+    /// each counts; a deleted or unknown one is left out. L0 is not read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the main-table scan or its `props_json` decode fails.
+    pub async fn get_batch_vertex_props_from_main_table(
+        &self,
+        vids: &[Vid],
+    ) -> Result<HashMap<Vid, Properties>> {
+        let mut out = HashMap::new();
+        self.main_table_fallback(vids, &mut out, None).await?;
+        Ok(out)
+    }
+
     /// Hydrate `missing` vids from the main (schemaless) vertex table into `out`.
     ///
     /// Batch counterpart of the single-VID `MainVertexDataset::find_props_by_vid`

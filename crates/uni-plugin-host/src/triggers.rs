@@ -1421,14 +1421,17 @@ impl PreExistingProbe {
         }
     }
 
-    /// Snapshot the (vid, label) pairs that should be probed against
-    /// L1 storage — VIDs in `tx_l0` not already marked pre-existing
-    /// by the L0 chain. Sync — must run under the `tx_l0` read lock.
-    /// Returned vector is sized by chunked-IN-list quota, ready to
+    /// Snapshot the vertices that should be probed against L1 storage, each
+    /// with its first label in the transaction — VIDs in `tx_l0` not already
+    /// marked pre-existing by the L0 chain. Sync — must run under the `tx_l0`
+    /// read lock. Returned vector is sized by chunked-IN-list quota, ready to
     /// hand to [`Self::extend_with_l1`] outside the lock.
     #[must_use]
-    pub fn pending_l1_candidates(&self, tx_l0: &L0Buffer) -> Vec<(uni_common::Vid, String)> {
-        let mut out: Vec<(uni_common::Vid, String)> = Vec::new();
+    pub fn pending_l1_candidates(
+        &self,
+        tx_l0: &L0Buffer,
+    ) -> Vec<(uni_common::Vid, Option<String>)> {
+        let mut out: Vec<(uni_common::Vid, Option<String>)> = Vec::new();
         for vid in tx_l0
             .vertex_properties
             .keys()
@@ -1442,14 +1445,11 @@ impl PreExistingProbe {
             if tx_l0.created_vertices.contains(vid) {
                 continue;
             }
-            // Without a label the vertex has no label table; the empty one
-            // sends the read to the main table.
             let label = tx_l0
                 .vertex_labels
                 .get(vid)
                 .and_then(|labels| labels.first())
-                .cloned()
-                .unwrap_or_default();
+                .cloned();
             out.push((*vid, label));
         }
         out
@@ -1465,8 +1465,14 @@ impl PreExistingProbe {
     /// scan each: bounded I/O proportional to the commit's mutation count, not
     /// the graph size. What it returns is what a read of the vertex returned
     /// before this transaction: the newest stored version, a deleted vertex
-    /// left out, each property decoded as its declared type, and a vertex whose
-    /// label is not declared read from the main table. It becomes the
+    /// left out, and each property decoded as its declared type.
+    ///
+    /// A vertex its label's table does not hold as live is read from the main
+    /// table, which has every stored vertex: it has no label, an undeclared
+    /// one, or one that this transaction gave it. In the last case the table
+    /// may even hold it as deleted, from when it lost that label before.
+    ///
+    /// The state read becomes the
     /// `old_value` of the `NODE_UPDATE` / `NODE_DELETE` rows that
     /// [`MutationEvents::from_l0_with_probe`] emits.
     ///
@@ -1481,28 +1487,43 @@ impl PreExistingProbe {
     /// still refuse the commit.
     pub async fn extend_with_l1(
         &mut self,
-        candidates: Vec<(uni_common::Vid, String)>,
+        candidates: Vec<(uni_common::Vid, Option<String>)>,
         properties: &uni_store::runtime::property_manager::PropertyManager,
     ) -> Result<(), UniError> {
         const CHUNK_SIZE: usize = 1024;
 
         let mut by_label: BTreeMap<String, Vec<uni_common::Vid>> = BTreeMap::new();
+        let mut vids = Vec::with_capacity(candidates.len());
         for (vid, label) in candidates {
-            by_label.entry(label).or_default().push(vid);
+            vids.push(vid);
+            if let Some(label) = label {
+                by_label.entry(label).or_default().push(vid);
+            }
         }
+        let mut found = Vec::new();
         for (label, vids) in by_label {
             for chunk in vids.chunks(CHUNK_SIZE) {
                 let stored = properties
                     .get_batch_vertex_props_for_label(chunk, &label, None)
                     .await
                     .map_err(UniError::Internal)?;
-                for (vid, props) in stored {
-                    // What the L0 chain holds is newer than what is stored.
-                    self.vertices
-                        .entry(vid)
-                        .or_insert_with(|| without_nulls(&props));
-                }
+                found.extend(stored);
             }
+        }
+        let labelled: HashSet<uni_common::Vid> = found.iter().map(|(vid, _)| *vid).collect();
+        vids.retain(|vid| !labelled.contains(vid));
+        for chunk in vids.chunks(CHUNK_SIZE) {
+            let stored = properties
+                .get_batch_vertex_props_from_main_table(chunk)
+                .await
+                .map_err(UniError::Internal)?;
+            found.extend(stored);
+        }
+        for (vid, props) in found {
+            // What the L0 chain holds is newer than what is stored.
+            self.vertices
+                .entry(vid)
+                .or_insert_with(|| without_nulls(&props));
         }
         Ok(())
     }

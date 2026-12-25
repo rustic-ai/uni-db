@@ -243,6 +243,83 @@ async fn cdc_runtime_delivers_mutation_rows() -> Result<()> {
     Ok(())
 }
 
+/// A stored vertex that no label's table holds is delivered as an update with
+/// its old value: it has no label, an undeclared one, or one the same
+/// transaction gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_updates_of_flushed_vertices_carry_the_old_value() -> Result<()> {
+    use arrow_array::{Array, LargeBinaryArray, UInt8Array};
+    use uni_db::Value;
+
+    const NODE_UPDATE: u8 = 2;
+    for (create, write) in [
+        ("({x: 1})", "SET n.x = 2"),
+        ("(:Free {x: 1})", "SET n.x = 2"),
+        ("({x: 1})", "SET n:Item, n.x = 2"),
+        ("(:Free {x: 1})", "REMOVE n:Free SET n:Item, n.x = 2"),
+    ] {
+        let db = Uni::in_memory().build().await?;
+        let provider = Arc::new(RecordingProvider {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+            last_lsn: Arc::new(AtomicU32::new(0)),
+            seen_from_lsn: Arc::new(Mutex::new(None)),
+        });
+        let delivered = Arc::clone(&provider.delivered);
+        register_cdc(&db, provider as Arc<dyn CdcOutputProvider>)?;
+        db.schema()
+            .label("Item")
+            .property_nullable("x", DataType::Int64)
+            .apply()
+            .await?;
+        let tx = db.session().tx().await?;
+        tx.execute(&format!("CREATE {create}")).await?;
+        tx.commit().await?;
+        db.flush().await?;
+        let tx = db.session().tx().await?;
+        tx.execute(&format!("MATCH (n {{x: 1}}) {write}")).await?;
+        tx.commit().await?;
+
+        // The kinds of the update commit's node rows, with their old values.
+        // Label changes have kinds of their own and no old value.
+        let updates = || -> Vec<Option<Value>> {
+            let mut out = Vec::new();
+            for batch in delivered.lock().iter() {
+                let column = |name: &str| batch.mutations.column_by_name(name).cloned();
+                let kinds = column("event_kind").expect("event_kind");
+                let kinds = kinds.as_any().downcast_ref::<UInt8Array>().expect("u8");
+                let olds = column("old_value").expect("old_value");
+                let olds = olds
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .expect("binary");
+                out.extend(
+                    (0..kinds.len())
+                        .filter(|i| kinds.value(*i) == NODE_UPDATE)
+                        .map(|i| {
+                            olds.is_valid(i).then(|| {
+                                uni_common::cypher_value_codec::decode(olds.value(i))
+                                    .expect("a map")
+                            })
+                        }),
+                );
+            }
+            out
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while updates().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let old = Value::Map([("x".to_owned(), Value::Int(1))].into());
+        let seen = updates();
+        assert!(!seen.is_empty(), "{create} {write}: no update delivered");
+        assert!(
+            seen.iter().all(|v| v.as_ref() == Some(&old)),
+            "{create} {write}: {seen:?}"
+        );
+    }
+    Ok(())
+}
+
 /// W2 — a default database registers no CDC output, so the CDC runtime
 /// starts no stream and no commit is retained by one. The built-in
 /// in-memory provider used to be registered by default and kept a clone

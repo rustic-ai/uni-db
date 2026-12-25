@@ -71,7 +71,9 @@ value in its own type. It is read from the newest place it lives:
   pending-flush buffers, newest first). A tombstone in a newer buffer counts
   as a delete, so stale properties in an older buffer cannot come back. Any
   vertex the transaction touched that L0 does not hold is looked up in
-  storage, in batched `_vid IN (...)` scans per label. Either way the
+  storage, in batched `_vid IN (...)` scans per label. One with no label, an
+  undeclared one, or one the same transaction gave it is looked up in the
+  table of all vertices. Either way the
   pre-image is the user property map: declared properties, `ext_id`, and
   undeclared properties. It never contains an internal `_`-prefixed column.
 - **Edges.** Every edge the transaction writes or deletes is read in one

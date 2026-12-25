@@ -538,7 +538,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - Every label of a multi-label vertex is auto-embedded, not only the first.
 - Values written outside Cypher are stored in their declared form, so their identity does not depend on the write path.
 - A flush replaces an updated vertex's inverted-index terms, and a `SET` keeps the vertex's `created_at`.
-- The pre-image a trigger or CDC output gets of a flushed vertex is its newest version. With several versions in storage it could be an older one, and an update of a flushed vertex without a declared label was reported as a create.
+- The pre-image a trigger or CDC output gets of a flushed vertex is its newest version. With several versions in storage it could be an older one, and an update of a flushed vertex without a declared label, or given one by the same transaction, was reported as a create.
 - The event rows of a commit are in a fixed order, by id within each kind.
 - One trigger whose predicate does not compile no longer keeps the other triggers from firing, for a bulk load or during recovery. `recovery_trigger_skips()` lists it.
 
