@@ -9370,6 +9370,13 @@ graph TB
 
 ## Automatic Semantic Compaction
 
+**Which row of a vertex wins.** `RowRank` (`uni_store::storage`) orders a vertex's
+rows by version, then tombstone over live row, then content UID, and the greatest
+row is kept whole: every stored row is a full row, so nothing is laid over
+anything (CRDTs excepted, which fold in version order). `compact_vertices` and the
+pass that registers content UIDs (`register_missing_uids_of`) both use it. A tie
+of versions used to be decided by the order of the rows in the table.
+
 Tier 2 compaction now runs **automatically** in the background loop. The background task polls at `check_interval`, and is also woken by the flush that brings `l1_runs` to `max_l1_runs` (`StorageManager::note_flush_generation` notifies `compaction_wake`); each check updates compaction status (L1 run count, total size, oldest age) and evaluates three trigger types in priority order. The wake exists because the write throttle waits on this pass: with only the timer, a store flushing every few milliseconds crossed `throttle.soft_limit` and `hard_limit` long before the next tick and every write stalled until it (seconds per statement, in batches).
 
 | Trigger | Condition | Priority | Description |
@@ -10890,6 +10897,17 @@ Both create and drop run as durable two-phase commits so a crash anywhere in the
 
 If step 3 fails part-way, the registry entry stays in `Pending` and a best-effort `rollback_create` runs. On next process boot, `recover_forks` (`crates/uni-store/src/fork/recovery.rs`) walks all `Pending` entries and rolls them back idempotently.
 
+**Memory follows the store.** `begin_create`, `finish_create` and
+`register_dataset_branch` change a draft of the registry, write it, and only then
+replace the cached one, so an entry whose write failed is not listed and its name
+is free. `rollback_create`, `begin_drop` and `finish_drop` keep their effect in
+memory when the write fails: they only take away, and the next open completes
+them. When `finish_create` fails, the create rolls the entry back first and
+deletes the branches only if that succeeded, since the failed write may have
+reached the store. A branch left by a failed `register_dataset_branch` is deleted
+and created again by the fork's next write to that table
+(`BranchedBackend::ensure_branch_for_new`).
+
 **Capturing the fork point.** Steps 1–2 need the parent's VID/EID allocator
 high-water marks, its MVCC version HWM, and each dataset's Lance version.
 `Writer::flush_and_capture_fork_point` takes all of them under `flush_lock`,
@@ -11665,6 +11683,8 @@ The scheduler (M11) drives durable, recurring maintenance:
 - **`Schedule`** (`crates/uni-plugin/src/traits/background.rs`): `Once(SystemTime)`, `Periodic(Duration)`, `Cron(SmolStr)`, `Manual`.
 - **`BackgroundJobProvider`**: `execute(ctx) -> Result<JobOutcome, FnError>`, where `JobOutcome ∈ { Done, DoneAndReschedule(Duration), Failed { reason, retry } }`.
 - **`SchedulerHost`** (`crates/uni-plugin-host/src/scheduler.rs`): tokio-backed, polls every `DEFAULT_TICK_INTERVAL` (100 ms), and starts one tracked task per due run whose lifecycle writes and `execute` all run on `spawn_blocking`, so shutdown waits for in-flight runs (see "Background-task rules").
+  `schedule` and `cancel` write the sidecar first and change the running set only once that succeeded (errors `0x2330`, `0x2331`).
+- **`LocyRulePersister`** (`crates/uni/src/api/locy_rule_catalog.rs`): owns `catalog/locy_rules.json`. `register`, `remove` and `clear` on the database's registry go through `transact`: the change is made on a copy, written with a compare-and-swap from the version last read or written, and only then installed. A lost swap trips the write fence; a write that failed without a verdict is remembered and adopted if it is found stored.
 - **Cypher API:** `uni.periodic.{schedule, cancel, list, submit, iterate, commit}`. **Rust API:** `Uni::periodic_schedule`, `Uni::periodic_cancel`, `Uni::periodic_list`.
 - **Built-in jobs** (`uni.system.*`): `ttl_sweep` (real — runs `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` via a host hook), `compaction` (real — `host.compact_storage()`), `statistics_refresh` (real — `host.refresh_statistics()` recounts every declared label and edge type missing from the cardinality cache).
 - **Persistence:** `SystemLabelSchedulerPersistence` dual-writes `<data_path>/_system/background_jobs.json` and `_BackgroundJob` graph nodes. At open, `Scheduler::restore_job` re-evaluates each persisted schedule from now on, except that a `Once` or `Manual` job whose run succeeded (`Idle`) stays listed and does not fire again; one that failed, or whose run a crash or a shutdown cut short, does. Scheduling a job anew resets its status.

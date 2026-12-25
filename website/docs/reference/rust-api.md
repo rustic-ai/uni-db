@@ -1781,6 +1781,8 @@ Manage pre-compiled Locy rules at database, session, or transaction scope. Rules
 
 Database-level rules are durable: their source is persisted to
 `catalog/locy_rules.json` and recompiled on open, so they survive restarts.
+A change is made only once it is stored: when the write fails, the call returns
+the error and the rules are as they were.
 Session-, transaction-, and fork-scoped rules are ephemeral. Mutating methods
 are `async` because the database-level variants persist.
 

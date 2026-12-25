@@ -355,6 +355,10 @@
   or wrote** (`catalog/latest`, schema, named snapshots, fork registry, WAL claim,
   lease). A lost swap trips the fence; a write that failed without a verdict is
   remembered and adopted if later found stored. Never add a plain `put` of one.
+- **State in memory changes after the store did.** Change a draft, write it, then
+  swap it in (`ForkRegistryHandle::publish`, `LocyRulePersister::transact`,
+  `SchemaManager::transact`, the scheduler's `schedule` / `cancel`). Mutating first
+  left a fork, a rule or a job that the failed call said was not made.
 - **Never write `catalog/wal_claim.json`, `wal_id.json` or `writer_lease.json`
   directly**: go through `wal_lineage` and `lease`.
 - **A read-only handle writes nothing**: its fence starts tripped, and fork

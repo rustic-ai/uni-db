@@ -102,6 +102,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A pattern variable already bound to something else is an error** where the type is known (`UNWIND ['x'] AS n MATCH (n)`: `VariableTypeConflict`), and one bound to `null` matches nothing. Both matched as if the variable were free.
 - **A relationship variable used twice in one `MATCH` is an error**, also when an earlier clause bound it.
 - **Column names that contain `._` are reserved**, as in ``RETURN 1 AS `n._vid` ``. Choose another name.
+- **Whitespace in the first hop of a pattern expression is accepted, as in `MATCH`.** `WHERE (a: Person)-->(b)` and `WHERE (a)-[r: T]->(b)` were syntax errors. `(a: Person)--(b)` was read as a subtraction and is now the pattern, so in `RETURN` it is refused like any other pattern expression there.
 - **A returned variable written in backticks names its column without them.** ``RETURN `my var` `` gave the column `` `my var` ``, and in a `CALL { }` the variable was not known under its name outside. Read the column as `my var`.
 - **Labels and relationship types are matched exactly**, on every route: Cypher, Locy, DDL, `COPY`, bulk loads, search and algorithm procedures, forks, promote and authorization policies. Some routes ignored case. `MERGE (:person {...})` no longer matches a `Person` vertex; it creates a `person` one. A read that names an unknown spelling of a known name gets a warning (`QueryWarning::NameInOtherCase`, Python code `name_in_other_case`), and an error about an unknown name asks "did you mean `Paper`?". See [Names that differ only in case](#names-that-differ-only-in-case).
 - **A variable may be named like a property of another one**: `` `a.id` `` beside `a`, as in ``WITH a, 5 AS `a.id` ``. Both were the column `a.id`, and one silently had the value of the other. A `RETURN` of both needs an alias: ``RETURN a.id, `a.id` `` would have two columns of one name and is refused (`ColumnNameConflict`), as is ``RETURN a.id, 5 AS `a.id` ``. In a Locy rule such a pair is refused with a `VariableTypeConflict`; choose another name there.
@@ -466,6 +467,12 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - `REMOVE` of a CRDT property removes it, as does setting it to `null`. On a vertex it did nothing, and on an edge it took effect only at a later flush. The property reads as `null`, a later write starts from empty, and no merge, replay, flush or compaction of older state brings the value back. A transaction that built a new value on the removed state fails with `SerializationConflict`.
 - A fork whose ID allocator file is lost or cannot be read no longer hands out ids it had used, which overwrote committed rows. A lost file resumes above the ids in the fork's tables and its write-ahead log, as on the primary; an unreadable one is an error.
 - `SET` of a CRDT property on a flushed edge merges with the stored state. The value set replaced it at the next flush, so a counter `{a: 10}` followed by `{b: 20}` kept only `{b: 20}`. State already replaced is not recovered; an unmerged value still in the write-ahead log is merged when it is replayed.
+- A change that could not be stored is no longer half made. When a write of the catalog failed:
+    - a fork whose creation failed was still listed, and its name stayed taken until the next open;
+    - a branch a fork could not record made the fork's next write to that table fail too;
+    - a Locy rule registered, removed or cleared on the database took effect in memory although the call returned an error, and was back or gone after a restart. Two handles of one store no longer overwrite each other's rules: the second one stops writing, as for the rest of the catalog;
+    - a job of `uni.periodic.schedule` ran although scheduling it had failed, and one whose cancellation failed no longer ran until the restart. A job now runs only once it is stored, and a cancellation that fails leaves it scheduled.
+- Compaction keeps one whole row of a vertex. Where two stored rows had the same version, the order of the rows in the table decided between them, and an undeclared property that only the older row had could come back.
 - An edge written or deleted outside a transaction is no longer lost when a flush runs at the same moment.
 - A bulk insert that fails before its rows are stored no longer holds their `UNIQUE` keys, so its retry is not refused as a duplicate.
 - A CRDT property merges whichever of a vertex's labels declares it. Only the first label was consulted, so other writes replaced the stored value. Values already overwritten are not recovered.
@@ -669,6 +676,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 ### Other fixes
 
+- A lookup on an indexed property reads only its rows while the index is being rebuilt. It read the whole label for as long as the index was `Building` or `Stale`. Indexes on `DATETIME` and other properties indexed through a derived key still wait until they are `Online`.
+- `EXPLAIN` of a very long statement stops at the timeout, and long chains of `AND`, `OR` and `+` plan faster.
 - OGM: an assignment that validation refuses no longer marks the entity as changed. An unknown field name made every later `commit()` raise.
 - OGM: `filter()`, `filter_by()`, `order_by()` and `eager_load()` after `traverse()` work on the nodes reached. A filter returned nothing or was refused.
 - A write that reads one element of a long list or map parameter per row (`UNWIND $rows AS i CREATE (:N {v: $l[i]})`, and the same in `MERGE`, `SET`, `FOREACH` and `CALL {}`) no longer copies the whole parameter for every row. Time was proportional to rows times length. `WITH $l AS l` in front no longer changes that (#370).
