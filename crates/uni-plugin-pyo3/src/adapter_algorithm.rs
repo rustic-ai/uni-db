@@ -21,8 +21,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -34,6 +33,7 @@ use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, Algorit
 use uni_plugin_builtin::algorithms::bridge::{
     AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
 };
+use uni_plugin_builtin::algorithms::graph_compute::output::{self, Returned, ReturnedField};
 use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, WorkBudget, next_session_epoch,
 };
@@ -105,9 +105,8 @@ impl AlgorithmProvider for PyAlgorithm {
 
         let out_schema: SchemaRef = Arc::new(Schema::new(self.signature.output_fields.clone()));
         let schema_for_batch = Arc::clone(&out_schema);
-        let expected_cols = uni_plugin_builtin::algorithms::graph_compute::guest_emit_columns(
-            &self.signature.output_fields,
-        );
+        let output_fields = self.signature.output_fields.clone();
+        let is_record = output::is_record(&output_fields);
 
         let stream = futures::stream::once(async move {
             let bound = await_projections(projections)
@@ -128,7 +127,7 @@ impl AlgorithmProvider for PyAlgorithm {
                     budget,
                     Arena::new(arena_bytes, DEFAULT_ARENA_MAX_HANDLES),
                 )
-                .with_expected_columns(expected_cols),
+                .with_declared_output(&output_fields),
             ));
             // The primary binds FIRST: `bind_graph` treats the first bind as the
             // primary projection, which `emit` keys its `nodeId` column to.
@@ -172,7 +171,7 @@ impl AlgorithmProvider for PyAlgorithm {
 
             // Drive the guest under the GIL. No await happens inside this block,
             // so the GIL is held only for the synchronous guest run.
-            let call_result: Result<(), DataFusionError> = Python::attach(|py| {
+            let call_result: Result<Option<Returned>, DataFusionError> = Python::attach(|py| {
                 let gc = new_session(Arc::clone(&session), g, deadline_at, scopes.clone());
                 let gc_obj = Py::new(py, gc)
                     .map_err(|e| DataFusionError::Execution(format!("GcSession: {e}")))?;
@@ -183,9 +182,16 @@ impl AlgorithmProvider for PyAlgorithm {
                 let bound = callable.bind(py);
                 let tuple = pyo3::types::PyTuple::new(py, py_args)
                     .map_err(|e| DataFusionError::Execution(format!("py tuple: {e}")))?;
-                bound.call1(tuple).map(|_| ()).map_err(|e| {
+                let value = bound.call1(tuple).map_err(|e| {
                     DataFusionError::External(Box::new(guest_failure(py, &local_name, &e)))
-                })
+                })?;
+                // Read here, where the GIL is held, and only when it is output.
+                is_record
+                    .then(|| returned(&value))
+                    .transpose()
+                    .map_err(|e| {
+                        DataFusionError::External(Box::new(guest_failure(py, &local_name, &e)))
+                    })
             });
 
             // Drop the watchdog OUTSIDE the GIL scope (else Drop::join deadlocks
@@ -199,17 +205,19 @@ impl AlgorithmProvider for PyAlgorithm {
             // boundary, so classify incompleteness from host-side state: an
             // elapsed deadline is a Timeout (the watchdog fired), a drained
             // budget is Exhausted. Other faults surface verbatim (§5.2).
-            if let Err(orig) = call_result {
-                let (spent, budget, crumbs) = {
-                    let s = session.lock();
-                    (
-                        s.work_spent_units(),
-                        s.work_budget_units(),
-                        s.trace_breadcrumbs(),
-                    )
-                };
-                let deadline_elapsed = deadline_at.is_some_and(|d| Instant::now() >= d);
-                return Err(
+            let record = match call_result {
+                Ok(record) => record,
+                Err(orig) => {
+                    let (spent, budget, crumbs) = {
+                        let s = session.lock();
+                        (
+                            s.work_spent_units(),
+                            s.work_budget_units(),
+                            s.trace_breadcrumbs(),
+                        )
+                    };
+                    let deadline_elapsed = deadline_at.is_some_and(|d| Instant::now() >= d);
+                    return Err(
                     uni_plugin_builtin::algorithms::graph_compute::error::incomplete_tag_after_guest(
                         local_name.as_str(),
                         deadline_elapsed,
@@ -220,13 +228,12 @@ impl AlgorithmProvider for PyAlgorithm {
                     )
                     .map_or(orig, DataFusionError::Execution),
                 );
-            }
-            let emitted = session
-                .lock()
-                .finish_emitted()
-                .map_err(|e| DataFusionError::Execution(format!("python algorithm emit: {e}")))?;
-            build_batch(&schema_for_batch, &graph, &emitted)
-                .map_err(|e| DataFusionError::Execution(format!("python algorithm emit: {e}")))
+                }
+            };
+            output::finish(&mut session.lock(), &schema_for_batch, &graph, || {
+                Ok(record.unwrap_or_else(|| Returned::Other("None".to_owned())))
+            })
+            .map_err(output_error)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
@@ -305,53 +312,37 @@ fn json_to_py(py: Python<'_>, v: &serde_json::Value) -> Result<Py<PyAny>, DataFu
     Ok(obj)
 }
 
-/// Assembles the output batch from emitted columns + a `nodeId` column.
-fn build_batch(
-    schema: &SchemaRef,
-    graph: &uni_algo::algo::GraphProjection,
-    emitted: &[(String, Vec<f64>)],
-) -> Result<RecordBatch, FnError> {
-    let n = graph.vertex_count();
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        if field.name() == "nodeId" {
-            #[expect(
-                clippy::cast_possible_wrap,
-                reason = "vids fit i64 in practice; Cypher integers are i64"
-            )]
-            let ids: Vec<i64> = (0..n as u32)
-                .map(|slot| graph.to_vid(slot).as_u64() as i64)
-                .collect();
-            columns.push(Arc::new(Int64Array::from(ids)));
-            continue;
-        }
-        let (_, values) = emitted
-            .iter()
-            .find(|(name, _)| name == field.name())
-            .ok_or_else(|| {
-                FnError::new(
-                    0x869,
-                    format!("guest did not emit declared column `{}`", field.name()),
-                )
-            })?;
-        match field.data_type() {
-            DataType::Float64 => columns.push(Arc::new(Float64Array::from(values.clone()))),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "int columns hold whole f64 values"
-            )]
-            DataType::Int64 => {
-                let ints: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-                columns.push(Arc::new(Int64Array::from(ints)));
-            }
-            other => {
-                return Err(FnError::new(
-                    0x862,
-                    format!("unsupported emit column type {other:?}"),
-                ));
-            }
-        }
+/// A failure to publish what the guest output, as its own [`FnError`].
+fn output_error(e: FnError) -> DataFusionError {
+    let mut err = FnError::new(e.code, format!("python algorithm emit: {}", e.message));
+    err.retryable = e.retryable;
+    DataFusionError::External(Box::new(err))
+}
+
+/// What a guest function returned, for a record algorithm.
+///
+/// # Errors
+///
+/// Returns the exception of a string that is no valid Unicode.
+fn returned(value: &Bound<'_, PyAny>) -> PyResult<Returned> {
+    use pyo3::types::{PyDict, PyString};
+    let type_name = |v: &Bound<'_, PyAny>| -> PyResult<String> {
+        Ok(v.get_type().name()?.extract::<String>()?)
+    };
+    if let Ok(text) = value.cast::<PyString>() {
+        return Ok(Returned::Text(text.extract()?));
     }
-    RecordBatch::try_new(Arc::clone(schema), columns)
-        .map_err(|e| FnError::new(0x15, format!("python algorithm batch: {e}")))
+    let Ok(dict) = value.cast::<PyDict>() else {
+        return Ok(Returned::Other(type_name(value)?));
+    };
+    let mut fields = Vec::with_capacity(dict.len());
+    for (name, value) in dict.iter() {
+        let value = if value.is_instance_of::<PyString>() {
+            ReturnedField::Text(value.extract()?)
+        } else {
+            ReturnedField::Other(type_name(&value)?)
+        };
+        fields.push((name.str()?.extract::<String>()?, value));
+    }
+    Ok(Returned::Fields(fields))
 }

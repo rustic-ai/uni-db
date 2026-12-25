@@ -649,7 +649,6 @@ fn build_algorithm_signature(
     args: &[crate::exports::WireArgType],
     yields: &[String],
 ) -> Result<uni_plugin::traits::algorithm::AlgorithmSignature, ExtismError> {
-    use arrow_schema::{DataType, Field};
     use uni_plugin::traits::procedure::NamedArgType;
     let mut named_args: Vec<NamedArgType> = args
         .iter()
@@ -667,26 +666,17 @@ fn build_algorithm_signature(
     // Accept the optional trailing projection-config object the CALL convention
     // appends after the guest args (stripped by the adapter before the guest runs).
     named_args.push(NamedArgType::projection_config());
-    let output_fields: Vec<Field> = yields
+    let yields: Vec<(String, &str)> = yields
         .iter()
         .enumerate()
-        .map(|(i, spec)| {
-            let (name, type_name) = match spec.split_once(':') {
-                Some((n, t)) => (n.trim().to_string(), t.trim()),
-                None => (format!("col{i}"), spec.as_str()),
-            };
-            let dt = match type_name.to_ascii_lowercase().as_str() {
-                "int" | "integer" | "i64" => DataType::Int64,
-                "float" | "double" | "f64" => DataType::Float64,
-                other => {
-                    return Err(ExtismError::OutputDecode(format!(
-                        "algorithm yield type `{other}` unsupported (int/float)"
-                    )));
-                }
-            };
-            Ok(Field::new(name, dt, false))
+        .map(|(i, spec)| match spec.split_once(':') {
+            Some((n, t)) => (n.trim().to_string(), t.trim()),
+            None => (format!("col{i}"), spec.as_str()),
         })
-        .collect::<Result<_, ExtismError>>()?;
+        .collect();
+    let output_fields =
+        uni_plugin_builtin::algorithms::graph_compute::output::declared_fields(&yields)
+            .map_err(|e| ExtismError::OutputDecode(format!("algorithm output: {e}")))?;
     Ok(uni_plugin::traits::algorithm::AlgorithmSignature {
         output_fields,
         args: named_args,

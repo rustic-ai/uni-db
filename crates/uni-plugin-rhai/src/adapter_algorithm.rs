@@ -24,8 +24,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -37,6 +36,7 @@ use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, Algorit
 use uni_plugin_builtin::algorithms::bridge::{
     AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
 };
+use uni_plugin_builtin::algorithms::graph_compute::output::{self, Returned, ReturnedField};
 use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, WorkBudget, next_session_epoch,
 };
@@ -118,9 +118,7 @@ impl AlgorithmProvider for RhaiAlgorithm {
         let runtime = Arc::clone(&self.runtime);
         let name = self.name.clone();
         let schema_for_batch = Arc::clone(&out_schema);
-        let expected_cols = uni_plugin_builtin::algorithms::graph_compute::guest_emit_columns(
-            &self.signature.output_fields,
-        );
+        let output_fields = self.signature.output_fields.clone();
 
         let stream = futures::stream::once(async move {
             let bound = await_projections(projections)
@@ -140,7 +138,7 @@ impl AlgorithmProvider for RhaiAlgorithm {
                     budget,
                     Arena::new(arena_bytes, DEFAULT_ARENA_MAX_HANDLES),
                 )
-                .with_expected_columns(expected_cols),
+                .with_declared_output(&output_fields),
             ));
             // The primary binds FIRST: `bind_graph` treats the first bind as the
             // primary projection, which is what `emit` keys its `nodeId` column to.
@@ -173,8 +171,8 @@ impl AlgorithmProvider for RhaiAlgorithm {
             let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 engine.call_fn::<Dynamic>(&mut scope, &ast, fn_name.as_str(), call_args)
             }));
-            match call {
-                Ok(Ok(_)) => {}
+            let value = match call {
+                Ok(Ok(value)) => value,
                 Ok(Err(e)) => {
                     // A drained native-work budget is a typed Exhausted outcome
                     // (§5.2); a Rhai guest has no host wall-clock deadline, so a
@@ -208,15 +206,13 @@ impl AlgorithmProvider for RhaiAlgorithm {
                         format!("rhai algorithm `{name}`: kernel panicked (isolated)"),
                     ))));
                 }
-            }
+            };
 
-            // Read the guest's emitted columns and assemble the output batch.
-            let emitted = session
-                .lock()
-                .finish_emitted()
-                .map_err(|e| DataFusionError::Execution(format!("rhai algorithm emit: {e}")))?;
-            build_batch(&schema_for_batch, &graph, &emitted)
-                .map_err(|e| DataFusionError::Execution(format!("rhai algorithm emit: {e}")))
+            // What the guest emitted, or the record it returned.
+            output::finish(&mut session.lock(), &schema_for_batch, &graph, || {
+                Ok(returned(value))
+            })
+            .map_err(output_error)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
@@ -285,59 +281,37 @@ fn thrown_failure(name: &str, thrown: &Dynamic) -> Option<FnError> {
     }
 }
 
-/// Assembles the declared output batch from emitted columns + a `nodeId` column.
-///
-/// The `nodeId` field (if declared) is filled from the projection's slot→Vid
-/// map; every other declared field is matched by name against an emitted column.
-fn build_batch(
-    schema: &SchemaRef,
-    graph: &uni_algo::algo::GraphProjection,
-    emitted: &[(String, Vec<f64>)],
-) -> Result<RecordBatch, FnError> {
-    let n = graph.vertex_count();
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        if field.name() == "nodeId" {
-            #[expect(
-                clippy::cast_possible_wrap,
-                reason = "vids fit i64 in practice; Cypher integers are i64"
-            )]
-            let ids: Vec<i64> = (0..n as u32)
-                .map(|slot| graph.to_vid(slot).as_u64() as i64)
-                .collect();
-            columns.push(Arc::new(Int64Array::from(ids)));
-            continue;
-        }
-        let (_, values) = emitted
-            .iter()
-            .find(|(name, _)| name == field.name())
-            .ok_or_else(|| {
-                FnError::new(
-                    0x869,
-                    format!("guest did not emit declared column `{}`", field.name()),
-                )
-            })?;
-        match field.data_type() {
-            DataType::Float64 => columns.push(Arc::new(Float64Array::from(values.clone()))),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "int columns hold whole f64 values"
-            )]
-            DataType::Int64 => {
-                let ints: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-                columns.push(Arc::new(Int64Array::from(ints)));
-            }
-            other => {
-                return Err(FnError::new(
-                    0x862,
-                    format!(
-                        "unsupported emit column type {other:?} for `{}`",
-                        field.name()
-                    ),
-                ));
-            }
-        }
+/// A failure to publish what the guest output, as its own [`FnError`].
+fn output_error(e: FnError) -> DataFusionError {
+    let mut err = FnError::new(e.code, format!("rhai algorithm emit: {}", e.message));
+    err.retryable = e.retryable;
+    DataFusionError::External(Box::new(err))
+}
+
+/// What a guest function returned, for a record algorithm.
+fn returned(value: Dynamic) -> Returned {
+    if value.is_string() {
+        return Returned::Text(value.into_string().unwrap_or_default());
     }
-    RecordBatch::try_new(Arc::clone(schema), columns)
-        .map_err(|e| FnError::new(0x15, format!("rhai algorithm batch: {e}")))
+    let type_name = value.type_name().to_owned();
+    match value.try_cast::<rhai::Map>() {
+        Some(map) => Returned::Fields(
+            map.into_iter()
+                .map(|(name, value)| {
+                    let value = match value.type_name() {
+                        "()" => ReturnedField::Other("null".to_owned()),
+                        other => {
+                            let other = other.to_owned();
+                            value
+                                .into_string()
+                                .map_or(ReturnedField::Other(other), ReturnedField::Text)
+                        }
+                    };
+                    (name.to_string(), value)
+                })
+                .collect(),
+        ),
+        None if type_name == "()" => Returned::Other("nothing".to_owned()),
+        None => Returned::Other(type_name),
+    }
 }

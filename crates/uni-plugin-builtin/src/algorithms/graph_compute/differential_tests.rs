@@ -787,7 +787,7 @@ fn emit_validates_against_declared_columns() {
     );
 
     // Repeating a column ACROSS calls -> 0x869. Accumulation makes this newly
-    // reachable, and it must not be silent: `build_batch` resolves each declared
+    // reachable, and it must not be silent: `output::vertex_batch` resolves each declared
     // field by the first matching entry, so an appended duplicate would quietly
     // discard the second value.
     let (mut s, m) = mk_session(vec!["score".to_string()]);

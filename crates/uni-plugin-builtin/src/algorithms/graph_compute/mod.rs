@@ -39,6 +39,7 @@ pub mod first_party;
 pub mod handle;
 pub mod kernel_id;
 pub mod op_parse;
+pub mod output;
 pub mod scratch;
 pub mod session;
 pub mod table;
@@ -189,19 +190,16 @@ pub fn guest_emit_columns(fields: &[arrow_schema::Field]) -> Vec<String> {
 }
 
 /// Map an algorithm `yields` type token to the Arrow [`arrow_schema::DataType`]
-/// the emit path can actually build.
+/// an algorithm can output.
 ///
 /// Deliberately narrower than the loaders' general `type_name_to_datatype`,
-/// which also serves scalar UDFs and procedures where `Utf8`/`Boolean` are
-/// perfectly buildable. The algorithm emit channel is `Vec<f64>` per column, and
-/// every `build_batch` handles exactly `Int64` and `Float64` — so a declaration
-/// of `score:string` used to register cleanly and then fail on *every* CALL with
-/// "unsupported emit column type". Rejecting at load turns a permanently broken
-/// algorithm into an immediate, legible error.
+/// which also serves scalar UDFs and procedures: a guest emits `Vec<f64>` per
+/// column (`Int64`, `Float64`) or returns strings (`Utf8`), and nothing else
+/// can be built from either. [`output::declared_fields`] checks the columns
+/// together: strings and per-vertex columns do not mix.
 ///
 /// Do not widen this to `arg_type_from_token`: that maps `value` to
-/// `CypherValue` and `list` to `Vector`, which are right for *arguments* and
-/// which `build_batch` can build even less than `Utf8`.
+/// `CypherValue` and `list` to `Vector`, which are right for *arguments* only.
 ///
 /// Returns `None` for anything unbuildable, so each loader can wrap the failure
 /// in its own error type.
@@ -209,7 +207,8 @@ pub fn guest_emit_columns(fields: &[arrow_schema::Field]) -> Vec<String> {
 pub fn algorithm_yield_datatype(token: &str) -> Option<arrow_schema::DataType> {
     match token.trim().to_ascii_lowercase().as_str() {
         "float" | "float64" | "double" | "f64" => Some(arrow_schema::DataType::Float64),
-        "int" | "int64" | "long" | "i64" => Some(arrow_schema::DataType::Int64),
+        "int" | "integer" | "int64" | "long" | "i64" => Some(arrow_schema::DataType::Int64),
+        "string" | "str" | "utf8" => Some(arrow_schema::DataType::Utf8),
         _ => None,
     }
 }

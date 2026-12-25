@@ -503,7 +503,6 @@ fn register_algorithms(
     plugin_id: &PluginId,
     entries: &[crate::manifest::PyAlgorithmEntry],
 ) -> Result<Vec<String>, PyPluginError> {
-    use arrow_schema::Field;
     use uni_plugin::adapter_common::arrow_types::arg_type_from_token;
     use uni_plugin::traits::algorithm::AlgorithmSignature;
     use uni_plugin::traits::procedure::NamedArgType;
@@ -541,32 +540,20 @@ fn register_algorithms(
         args.push(NamedArgType::projection_config());
         // Yields are declared `"name:type"` (e.g. `"score:float"`) so the
         // emitted column and the special `nodeId` column bind by name.
-        let output_fields: Vec<Field> = entry
+        let yields: Vec<(String, &str)> = entry
             .yields
             .iter()
             .enumerate()
-            .map(|(i, spec)| {
-                let (name, type_name) = match spec.split_once(':') {
-                    Some((n, t)) => (n.trim().to_string(), t.trim()),
-                    None => (format!("col{i}"), spec.as_str()),
-                };
-                // Algorithm yields are narrower than the general type map:
-                // the emit channel is `Vec<f64>` and `build_batch` can only
-                // assemble Int64/Float64, so accepting `string`/`bool` here
-                // registered an algorithm that failed on every CALL.
-                let dt = uni_plugin_builtin::algorithms::graph_compute::algorithm_yield_datatype(
-                    type_name,
-                )
-                .ok_or_else(|| {
-                    PyPluginError::ManifestInvalid(format!(
-                        "algorithm `{}` declares yield type `{type_name}`, which the emit \
-                         path cannot build; algorithm yields must be int or float",
-                        entry.name
-                    ))
-                })?;
-                Ok(Field::new(name, dt, false))
+            .map(|(i, spec)| match spec.split_once(':') {
+                Some((n, t)) => (n.trim().to_string(), t.trim()),
+                None => (format!("col{i}"), spec.as_str()),
             })
-            .collect::<Result<_, PyPluginError>>()?;
+            .collect();
+        let output_fields =
+            uni_plugin_builtin::algorithms::graph_compute::output::declared_fields(&yields)
+                .map_err(|e| {
+                    PyPluginError::ManifestInvalid(format!("algorithm `{}`: {e}", entry.name))
+                })?;
         let sig = AlgorithmSignature {
             output_fields,
             args,

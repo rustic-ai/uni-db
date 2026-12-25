@@ -1,4 +1,5 @@
 pub mod algorithm_guest_error_codes;
+pub mod algorithm_record;
 pub mod dotted_plugin_id_resolution;
 pub mod extism_graph_compute;
 pub mod m4_host_procedures_dispatch;

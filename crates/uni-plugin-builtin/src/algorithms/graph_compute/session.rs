@@ -366,6 +366,8 @@ pub struct AlgoSession {
     /// excluded). When set, `emit` requires the emitted set to match it exactly
     /// — no missing, extra, or duplicate columns — failing `0x869` otherwise.
     expected_columns: Option<Vec<String>>,
+    /// Whether the guest returns one record, so that it may not emit.
+    returns_record: bool,
     /// Keeps the epoch of `table` from other sessions while this one lives.
     lease: Option<EpochLease>,
 }
@@ -400,6 +402,7 @@ impl AlgoSession {
             emitted_pairs: Vec::new(),
             deadline: None,
             expected_columns: None,
+            returns_record: false,
             lease: None,
         }
     }
@@ -424,6 +427,44 @@ impl AlgoSession {
     pub fn with_expected_columns(mut self, columns: Vec<String>) -> Self {
         self.expected_columns = Some(columns);
         self
+    }
+
+    /// Declares the output columns of the guest, from its `output_fields`.
+    ///
+    /// The guest must emit each per-vertex column
+    /// ([`Self::with_expected_columns`]), or, when it returns a record
+    /// ([`output::is_record`](super::output::is_record)), nothing.
+    #[must_use]
+    pub fn with_declared_output(mut self, fields: &[arrow_schema::Field]) -> Self {
+        self.returns_record = super::output::is_record(fields);
+        self.with_expected_columns(super::guest_emit_columns(fields))
+    }
+
+    /// Refuses `kernel` for a guest that returns its output.
+    fn refuse_emit_in_record(&self, kernel: &str) -> Result<(), FnError> {
+        if self.returns_record {
+            return Err(error::emit_schema_mismatch(format!(
+                "`{kernel}` outputs rows, and this algorithm declares string yields: it returns \
+                 its record"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reserves `bytes` of the session's memory for a column of a returned
+    /// record.
+    ///
+    /// # Errors
+    ///
+    /// Returns `0x864` when they are more than is left, or than a string
+    /// column can hold.
+    pub(super) fn reserve_record(&mut self, bytes: usize) -> Result<(), FnError> {
+        if i32::try_from(bytes).is_err() {
+            return Err(error::arena_cap_exceeded(format!(
+                "a returned column of {bytes} bytes is longer than a string can be"
+            )));
+        }
+        self.reserve(bytes)
     }
 
     /// Binds a pre-built projection into the table, returning its graph handle.
@@ -2424,6 +2465,7 @@ impl GraphCompute for AlgoSession {
     }
 
     fn emit(&mut self, cols: &[(&str, Handle)]) -> Result<(), FnError> {
+        self.refuse_emit_in_record("emit")?;
         // Per-*call* validation only: no repeat within this call, no repeat of a
         // column an earlier call already emitted, no undeclared name. Whether
         // every declared column arrived is a property of the whole session and
@@ -2478,14 +2520,14 @@ impl GraphCompute for AlgoSession {
             captured.push((name.to_owned(), t.as_f64_vec()));
         }
         // The generic loader batch keys `nodeId` to the projected *input* graph's
-        // vertex count (adapter_algorithm::build_batch), so an emit column whose
+        // vertex count (`output::vertex_batch`), so an emit column whose
         // length differs from that count fails downstream as an opaque Arrow "all
         // columns in a record batch must have the same length". Name the mismatch
         // here, at the guest's `emit` call, instead of letting it surface far away
         // (G10). Arena/set-keyed columns that intentionally differ from the input
         // node space are exactly the case this catches — the guest must size its
         // input projection to the emitted space.
-        // Identity first: `build_batch` keys `nodeId` to the primary projection's
+        // Identity first: `vertex_batch` keys `nodeId` to the primary projection's
         // IdMap, so a column from a *different* graph of the same vertex count
         // used to pass the length check below and then be labelled with the
         // primary graph's Vids — right shape, wrong rows.
@@ -3290,6 +3332,7 @@ impl GraphCompute for AlgoSession {
     }
 
     fn emit_walks(&mut self, walks: Handle) -> Result<(), FnError> {
+        self.refuse_emit_in_record("emit_walks")?;
         // Copy the slot rows out first, releasing the `&WalkMatrix` borrow of
         // `self.table` before the `&self` slot→Vid translation below.
         let origin = self.table.get_walks(walks)?.origin();
@@ -3436,6 +3479,7 @@ impl GraphCompute for AlgoSession {
     }
 
     fn emit_pairs(&mut self, pairs: Handle) -> Result<(), FnError> {
+        self.refuse_emit_in_record("emit_pairs")?;
         // Copy the columns out before the `&self` slot→Vid translation below.
         let (src, dst, val, origin) = {
             let p = self.table.get_pairs(pairs)?;

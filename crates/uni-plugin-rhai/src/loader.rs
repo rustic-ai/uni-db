@@ -383,27 +383,18 @@ fn build_algorithm_signature(entry: &AlgorithmEntry) -> Result<AlgorithmSignatur
     // Accept the optional trailing projection-config object the CALL convention
     // appends after the guest args (the adapter strips it before the guest runs).
     args.push(NamedArgType::projection_config());
-    let output_fields: Vec<Field> = entry
+    let yields: Vec<(String, &str)> = entry
         .yields
         .iter()
         .enumerate()
         .map(|(i, y)| {
-            // See the pyo3 loader: algorithm yields are narrower than the
-            // general type map, because the emit channel is `Vec<f64>`.
-            let dt = uni_plugin_builtin::algorithms::graph_compute::algorithm_yield_datatype(
-                &y.type_name,
-            )
-            .ok_or_else(|| {
-                RhaiError::ManifestInvalid(format!(
-                    "algorithm `{}` declares yield type `{}`, which the emit path cannot \
-                     build; algorithm yields must be int or float",
-                    entry.name, y.type_name
-                ))
-            })?;
             let name = y.name.clone().unwrap_or_else(|| format!("col{i}"));
-            Ok(Field::new(name, dt, false))
+            (name, y.type_name.as_str())
         })
-        .collect::<Result<_, RhaiError>>()?;
+        .collect();
+    let output_fields =
+        uni_plugin_builtin::algorithms::graph_compute::output::declared_fields(&yields)
+            .map_err(|e| RhaiError::ManifestInvalid(format!("algorithm `{}`: {e}", entry.name)))?;
     Ok(AlgorithmSignature {
         output_fields,
         args,
