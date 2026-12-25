@@ -587,6 +587,7 @@ async fn a_map_that_spells_a_path_is_returned() -> Result<()> {
             format!("RETURN {literal} AS r"),
             format!("WITH {literal} AS x RETURN x AS r"),
             format!("UNWIND [{literal}] AS x RETURN x AS r"),
+            format!("WITH {literal} AS x RETURN collect(x)[0] AS r"),
             "RETURN $v AS r".to_owned(),
             "UNWIND $vs AS x RETURN DISTINCT x AS r ORDER BY x".to_owned(),
         ] {

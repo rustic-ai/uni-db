@@ -494,3 +494,24 @@ fn every_arrow_number_and_time_is_read_or_refused() {
         Ok(date(-1))
     );
 }
+
+/// A timestamp is stored in the unit of its column, and keeps the start of
+/// that unit, before 1970 too.
+#[test]
+fn a_timestamp_has_the_unit_of_its_column() {
+    let value = Value::Temporal(TemporalValue::LocalDateTime {
+        nanos_since_epoch: -1_500_000_001,
+    });
+    for (unit, want) in [
+        (TimeUnit::Second, -2),
+        (TimeUnit::Millisecond, -1_501),
+        (TimeUnit::Microsecond, -1_500_001),
+        (TimeUnit::Nanosecond, -1_500_000_001),
+    ] {
+        let timestamp = ArrowType::Timestamp(unit, None);
+        let field = Field::new("p", timestamp.clone(), true);
+        let column = encode_column(&[Some(&value)], &field, CrdtCodec::NONE).unwrap();
+        assert_eq!(column.data_type(), &timestamp);
+        assert_eq!(column.to_data().buffer::<i64>(0)[0], want, "{unit:?}");
+    }
+}

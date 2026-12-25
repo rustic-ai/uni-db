@@ -331,3 +331,6 @@ pub mod elements_group_by_identity;
 
 // Every entry point runs a statement the same way: snapshot, rules, limits, clock.
 pub mod one_statement_runner;
+
+// An expression means the same in every clause and over every carrier.
+pub mod one_expression_one_meaning;

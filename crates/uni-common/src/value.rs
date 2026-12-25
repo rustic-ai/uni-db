@@ -2872,6 +2872,21 @@ impl From<f32> for Value {
 #[cfg(test)]
 mod tests {
 
+    /// A JSON list of small integers is a list, not bytes or a vector.
+    #[test]
+    fn a_json_list_reads_as_a_list() {
+        use super::Value;
+        for (json, want) in [
+            ("[1,2,3]", vec![1, 2, 3]),
+            ("[]", vec![]),
+            ("[1,256]", vec![1, 256]),
+        ] {
+            let got: Value = serde_json::from_str(json).unwrap();
+            let want = Value::List(want.into_iter().map(Value::Int).collect());
+            assert_eq!(got, want, "{json}");
+        }
+    }
+
     /// An unsigned value past `i64::MAX` is the float it is, not `as i64`'s
     /// wrapped negative integer; within range it stays an integer.
     #[test]

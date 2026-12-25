@@ -373,7 +373,7 @@ mod native {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::execution::SendableRecordBatchStream;
-    use datafusion::logical_expr::ColumnarValue;
+    use datafusion::logical_expr::{ColumnarValue, Volatility};
     use datafusion::scalar::ScalarValue;
     use uni_db::{Uni, Value};
     use uni_plugin::adapter_common::batch_builder::batch_into_stream;
@@ -381,7 +381,7 @@ mod native {
         ArgNames, GraphReads, NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin,
         ProcedureSignature,
     };
-    use uni_plugin::traits::scalar::{ArgType, NullHandling};
+    use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPluginFn};
     use uni_plugin::{Capability, CapabilitySet, FnError, PluginId, PluginRegistrar, QName};
 
     use super::{assert_arity, column};
@@ -447,6 +447,58 @@ mod native {
             Arc::new(Add { signature, column }),
         )?;
         r.commit_to_registry()?;
+        Ok(())
+    }
+
+    /// A scalar of one float that answers 1.0 for every row, whatever its
+    /// argument.
+    struct One(FnSignature);
+
+    impl ScalarPluginFn for One {
+        fn signature(&self) -> &FnSignature {
+            &self.0
+        }
+
+        fn invoke(&self, _args: &[ColumnarValue], _rows: usize) -> Result<ColumnarValue, FnError> {
+            Ok(ColumnarValue::Scalar(ScalarValue::Float64(Some(1.0))))
+        }
+    }
+
+    /// `PropagateNulls` answers `NULL` for a `NULL` argument, and
+    /// `UserHandled` what the function says.
+    #[tokio::test]
+    async fn a_scalar_follows_its_null_handling() -> Result<()> {
+        let db = Uni::in_memory().build().await?;
+        for (local, null_handling) in [
+            ("propagates", NullHandling::PropagateNulls),
+            ("handles", NullHandling::UserHandled),
+        ] {
+            let signature = FnSignature {
+                args: vec![ArgType::Primitive(DataType::Float64)],
+                returns: ArgType::Primitive(DataType::Float64),
+                volatility: Volatility::Immutable,
+                null_handling,
+            };
+            let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
+            let id = PluginId::new(format!("ccs_{local}"));
+            let mut r = PluginRegistrar::new(id, &caps, db.plugin_registry());
+            r.scalar_fn(
+                QName::new(format!("ccs_{local}"), "one"),
+                signature.clone(),
+                Arc::new(One(signature)),
+            )?;
+            r.commit_to_registry()?;
+        }
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:N {k: 1, x: 1.0}), (:N {k: 2})")
+            .await?;
+        tx.commit().await?;
+        let one = Value::Float(1.0);
+        for (local, for_null) in [("propagates", Value::Null), ("handles", one.clone())] {
+            let query = format!("MATCH (n:N) RETURN ccs_{local}.one(n.x) ORDER BY n.k");
+            let got = column(&db, &query).await?;
+            assert_eq!(got, [one.clone(), for_null], "{query}");
+        }
         Ok(())
     }
 

@@ -358,6 +358,20 @@ def test_a_plugin_reads_stored_dates(declared, flushed):
     db.shutdown()
 
 
+def test_a_vectorized_function_does_not_answer_for_null():
+    """By default a null argument gives null, whatever the function returns."""
+    pa = pytest.importorskip("pyarrow")
+    db = uni_db.Uni.in_memory()
+    sess = db.session()
+    sess.scalar_fn("ones", args=["float"], returns="float", vectorized=True)(
+        lambda x: pa.array([1.0] * len(x), type=pa.float64())
+    )
+    sess.finalize_plugin("ai.example.ones", version="0.1.0")
+    rows = sess.query("UNWIND [1.0, null] AS x RETURN ones(x) AS v")
+    assert [r["v"] for r in rows] == [1.0, None]
+    db.shutdown()
+
+
 def test_a_vectorized_function_takes_no_dates():
     db = uni_db.Uni.in_memory()
     sess = db.session()
