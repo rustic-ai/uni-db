@@ -712,6 +712,14 @@ synthesizes (`_label`, `_score`, `_fwd`), Lance's row columns (`_rowid`,
 `_row_last_updated_at_version`) and the planner's property-set markers
 (`__set_struct__`, `__with_passthrough__`) — and for the
 `RESERVED_PROPERTY_PREFIXES` families `_gen_`, `__fde_` and `__alias_of__`.
+
+**A generated column is found by its expression, not by its name.** `PropertyMeta::
+generation_expression` records what a `_gen_*` column holds, and writes, forks and read-only handles
+read the name from the catalog. Only `Executor::declare_generated_columns` (`CREATE INDEX`) makes a
+name, for an expression that no column of the label holds (`Expr::is_same`); a name that is taken
+gets a number. 6.x made names from a lossy text, so its names differ from today's and two
+expressions could share one column. That column holds the first expression, and the catalog has no
+record of the second.
 Writes (`check_written_property_names`, which takes the schema: a prefixed
 name the schema declares is the engine's own generated or FDE column and is
 allowed, since the engine writes it and a SET stages it back): checked on
