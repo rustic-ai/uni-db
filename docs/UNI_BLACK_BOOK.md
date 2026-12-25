@@ -206,6 +206,14 @@ another exit decodes there. Locy programs and single expressions (`parse_express
 as written, because rules and plugins bind variables by name; for them `scope::refuse_shared_column`
 still refuses the pair.
 
+**Identity columns: `df_graph::common::owner_of_engine_column`.** A property may have a dot, and only
+its start is checked against the reserved names, so `n.a._vid` is the property `a._vid` of `n` and not
+the id of `n.a`. A name counts as an engine's column when the variable before it has no dot, or, for
+the dotted variables of Locy rules, when the column has the engine's type (`UInt64` for an id; an
+undeclared property is `LargeBinary`, and a declared one has no dot). `identified_by` and
+`is_identity_column` are the forms for `_vid` and `_eid`. A plugin catalog gives its columns any type,
+so `check_no_reserved_columns` refuses `._` there.
+
 **Columns of computed values: `Expr::column_name`.** An aggregate, a grouping key and a window
 function have a column whose name the nodes above use. The name is U+0001 `2` and `Expr::identity`
 (`uni-cypher/src/source.rs`), text that two expressions share only when they have one syntax tree:

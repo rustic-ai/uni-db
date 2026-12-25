@@ -699,7 +699,8 @@ never appear. Labels and edge types need not be declared.
 edge's endpoints are read from `_src`/`_dst` (or `src`/`dst` when the file has
 no `_src`/`_dst`; override with `src_col`/`dst_col`), so an edge file imports
 into the database whose vertices it references. An empty CSV cell is an absent
-property.
+property. A file with any other column of a reserved name (`_score`, `_uid`,
+`__key_x`) is refused before a row is written; rename or remove the column.
 
 **Transactions.** Inside a transaction (`tx.execute`, `session.run`'s
 auto-commit) `COPY FROM` writes into the transaction like any other write: the

@@ -222,6 +222,13 @@
   revisions of the database's and the session's plugin registry), a prepared Locy
   program's compiled form too.
 
+## Identity columns — invariant
+- **The end of a column's name does not make it an identity.** `n.a._vid` is the
+  property `a._vid` of `n`. Ask `df_graph::common::identified_by`,
+  `is_identity_column` or `owner_of_engine_column`, which take the field: a variable
+  without a dot, or the type the engine gives the column. Never `ends_with("._vid")`.
+  `bugs::properties_named_like_identities` runs such names over every route.
+
 ## Interned values — invariants
 - **A handle (`TAG_HANDLE`) lives inside one plan's execution and nowhere else.**
   A sub-plan is a plan of its own: `execute_subplan_planned_with` and the
