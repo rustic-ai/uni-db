@@ -609,6 +609,11 @@ RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is the duration 
 RETURN duration('P1D') * 2                        // P2D
 // date('2020-01-02') + 1 is a type error
 
+// Text is text, even if it looks like a date or a duration
+RETURN '2020-01-01' + 'P1D'    // '2020-01-01P1D'
+RETURN '10' < '9'              // true
+// 'P1D' * 2 is an error: write duration('P1D') * 2
+
 // Conditional (CASE)
 RETURN CASE
   WHEN p.citations > 1000 THEN 'High Impact'
@@ -657,6 +662,10 @@ constructors accept an instant outside that range but return it as text:
   the property as `DATETIME` later is refused while such a value is there.
 - **Compared with a datetime**, it gives `NULL`, as text compared with any other
   type does, so `WHERE` drops the row.
+
+It can still be moved by a duration, subtracted and sorted among the datetimes,
+since the text stands for one. Arithmetic on durations that leaves 64 bits, or a
+date moved past the last year there is, is an error.
 
 A `date` covers every year: `date('1600-01-01') < date('2000-01-01')` is `true`,
 and a declared `DATE` property stores it. For a time of day in those years, use

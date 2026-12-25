@@ -208,6 +208,18 @@
 - A site that must convert itself needs a line in
   `scripts/ci/value_decode_sites.txt` (rule `value-decode`) with its exact count.
 
+## Dates, times and durations — invariants
+- **Read, write and move them only with `uni_common::datetime`**: `TemporalParts`,
+  `parse_datetime_utc` and `parse_duration` read text; `plus_duration`,
+  `CypherDuration` and `add_days` / `add_months` / `add_seconds` do the arithmetic.
+  A result out of range is a `TemporalRangeError`, never wrapped, clamped or a
+  panic. `check_source_patterns.py` (rule `temporal-arith`) enforces it.
+- **Text is never taken for a date or a duration** by a comparison, an order, a key
+  or an operator, whatever it looks like. The one exception is text that carries a
+  datetime no value can hold: ask `carried_instant`.
+- **Python gets its own type only where that holds the value exactly**, and
+  `uni_db.Temporal` / `uni_db.Duration` otherwise (`bindings/uni-db/src/temporal.rs`).
+
 ## Value semantics — invariants
 - **Compare, key and order values only with `uni_common::semantics`**: `equals`
   for `=`, `equality_key` for UNIQUE and joins, `equivalence_key` for `DISTINCT`

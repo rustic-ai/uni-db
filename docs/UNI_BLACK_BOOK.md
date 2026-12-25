@@ -208,6 +208,22 @@ still refuses the pair.
 
 **Option maps: `uni_common::options::OptionMap`.** Built from a Cypher map (`from_value`, `from_map`, `from_owned`), JSON (`from_json`, `from_json_map`) or a Python dict converted to `Value`. Each `take::<T>` / `take_or` / `take_in(key, range)` / `require` / `take_enum(key, &[allowed])` / `take_map` consumes one key, converts it strictly (an integer reader refuses a float and a negative value for an unsigned type; `f64` refuses a non-finite value or an integer it cannot hold exactly; `f32` refuses a value outside its range; `take_enum` matches exactly, with no fallback) and records the key as accepted. `finish()` refuses every key not taken, naming it and listing the keys accepted on the path the parser ran; `with_other_mode_key(key, applies_to)` turns "unknown" into "applies only to …" for a key another mode reads, and `set_mode` names the mode in the list. A `null` value reads as absent; a `null` under a key nobody takes is still refused. Every refusal is an `OptionError` whose text starts with `INVALID_OPTION_TAG` (`InvalidOption: <context>: <detail>`); `From<OptionError> for UniError` gives `UniError::InvalidArgument { arg: context, message: detail }`, and `UniError::invalid_option_from_message` recovers the same variant from executor error text in `into_query_error`, `into_execution_error`, `into_stream_error` and the Locy runtime classifier, so the Python bindings raise `UniInvalidArgumentError`. The first adopter is `ExtractOptions::from_value` (`uni-query/src/nlp.rs`, shared by `uni.nlp.extract` / `uni.nlp.entities` and the Python `extract_facts` / `extract_entities`). Others: the DDL index options (`vector_ddl_options`, `scalar_index_ddl_type` in `planner.rs`), the `uni.schema.*` config maps (`parse_label_config`, `parse_index_config` in `executor/ddl_procedures.rs`), COPY's `WITH` (`CopyOptions::parse`), the Python index dict (`create_index_definition_from_config`), `uni.nlp.words` / `uni.nlp.sentences` (`AnalyzeOptions::from_value`, shared with the Python `analyze_words` / `analyze_sentences`), and `CREATE FULLTEXT INDEX`'s analyzer options (`QueryPlanner::parse_fulltext_options`: one map reads every key, `with_positions` included; gram bounds without `tokenizer: 'ngram'` and both spellings of one option, such as `analyzer` and `tokenizer`, are refused). Dense vector options have one reader for every surface, `uni_common::vector_index_opts::take_vector_index_type(opts, type_key)` (type key `type` in DDL, `algorithm` in the procedure and Python): the type is matched exactly against `VECTOR_INDEX_TYPES`, each type takes only its own numeric keys (the rest are registered with `note_other_mode_key`, so they read "applies only to"), and numbers are integers or digit strings in range; `take_vector_metric` and `take_embedding_config` (a nested map with `finish`) complete it. `OptionMap::note_other_mode_key` is the `&mut` form of `with_other_mode_key`, for a mode known only after a key is read; `remaining_keys` lists the keys of a data-keyed map (property names) so each can be taken and parsed.
 
+**Dates, times and durations.** `uni_common::datetime` holds the only parser and
+formatter of them and the only arithmetic on them. `TemporalParts::parse` reads
+a date, a time or both, each with or without a zone, and `None` stands for a
+part the text leaves out; `parse_duration` reads a duration, in exact decimals.
+`plus_duration`, `CypherDuration::{add, sub, multiply, divide, negate}`,
+`add_days`, `add_months` and `nanos_from_civil` refuse a result out of range with
+a `TemporalRangeError` (`UniError::InvalidArgument`); nothing wraps, clamps or
+panics. A datetime outside the 64-bit range is carried through a statement as the
+text of it (`carried_instant` recognises it, and only it), is ordered and moved as
+the datetime it is, and is refused by a declared property. Any other text is text:
+`'P1D' * 2` is an error and `'10' < '9'` is true. The source rule `temporal-arith`
+(`scripts/ci/check_source_patterns.py`) refuses a second parser or unchecked chrono
+arithmetic elsewhere; `uni-btic` reads interval literals of its own. In Python,
+`bindings/uni-db/src/temporal.rs` returns Python's own type where it holds the
+value exactly and `Temporal` or `Duration` otherwise.
+
 **Value maps of the Cypher constructors.** `date({..})`, `localtime`, `time`, `localdatetime`, `datetime` and `duration` take a map of components, and the `*.truncate` functions a map of components to set; `point({..})` takes coordinates. These are values, not options, so they are not `OptionMap`s, but they follow the same rule: `check_temporal_map` / `truncate_adjustment` (`uni-query-functions/src/datetime.rs`) and `check_point_keys` (`spatial.rs`) refuse a key no component reads and a component of the wrong type (an integer is required except for `duration`, which cascades fractions; `timezone` is a string). The error is an `OptionError` (context `date()` and so on), so it reaches the caller as `UniError::InvalidArgument`. The accepted keys follow the openCypher temporal proposal, whose constructor sections list the components and say nothing of other keys; `duration`'s `quarters` (three months each), listed there and never read before, is honoured. An epoch (`epochMillis`, or `epochSeconds` with `nanosecond`) is a complete instant and takes no other key. `point()` reads `{latitude, longitude}` (WGS-84) or `{x, y[, z]}` (Cartesian); `crs` / `srid` are accepted only when they name that CRS (`wgs-84`/4326, `cartesian`/7203, `cartesian-3d`/9157), and `height` (3-D WGS-84) is refused. The openCypher TCK has no scenario for a constructor map with an unknown key; `crates/uni/tests/common/accepted_inputs/temporal_point_map_keys.rs` pins it.
 
 **`exists()` is decided at parse time.** The openCypher 9 reference defines `exists(property)` (true when the property is set); the walker (`build_exists_function` in `uni-cypher/src/grammar/walker.rs`) builds it as `property IS NOT NULL`. Any other argument, the non-openCypher pattern form `exists((a)-->(b))` included, is a parse error pointing to `EXISTS { … }` and the bare pattern predicate; before, every form parsed to a call of an unregistered function and failed at run time.
@@ -12145,10 +12161,10 @@ On the literal path, `translate_binary_op` lowers `^` to `_cypher_pow` and
 `=~` to `_cypher_regex`, for every operand pair: DataFusion's `regexp_match`
 and `~` operator find a match anywhere, where Cypher's `=~` matches the whole
 string (see "`=~` is a full match" below). `coerce_binary_expr` folds arithmetic with an
-untyped NULL beside a non-numeric operand to NULL, and routes temporal
-arithmetic to the `_cypher_*` arithmetic UDFs
-(`needs_cypher_temporal_arithmetic`). Only date/local datetime ± duration and
-duration ± duration stay on Arrow kernels. `build_cypher_plus` sends
+untyped NULL beside a non-numeric operand to NULL, and routes every
+arithmetic with a temporal operand to the `_cypher_*` arithmetic UDFs
+(`needs_cypher_temporal_arithmetic`), whose range checks are those of
+`uni_common::datetime`. `build_cypher_plus` sends
 `string + float/temporal` to `_cypher_add`. `coerce_logical_operands` sends a
 CypherValue or other non-boolean operand to `_cypher_and` / `_cypher_or`.
 
