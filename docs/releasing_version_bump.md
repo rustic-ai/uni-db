@@ -48,7 +48,10 @@ to match `Cargo.toml`:
 > reappears. Do not set it by hand — doing so now breaks `release-guards`.
 
 Also bump the internal `[workspace.dependencies]` requirements in the root `Cargo.toml` (the
-`uni-* = { path = ..., version = "X.Y.Z" }` lines), which crates.io publishing resolves against.
+`uni-* = { path = ..., version = "=X.Y.Z" }` lines), which crates.io publishing resolves against.
+Keep the `=`. The crates are released together and use each other's internals; with a plain
+`"X.Y.Z"`, cargo pairs a crate of one release with a newer minor release of another, which does not
+compile. `scripts/ci/check_version_consistency.py` fails when one of them is not `"=X.Y.Z"`.
 Third-party crates that happen to sit on a nearby version are left alone.
 
 ## Bump procedure
@@ -59,6 +62,9 @@ For a release `X.Y.Z` (e.g. `2.4.1`):
    ```toml
    [workspace.package]
    version = "X.Y.Z"
+
+   [workspace.dependencies]
+   uni-common = { path = "crates/uni-common", version = "=X.Y.Z" }   # and every other uni-* path entry
    ```
 
 2. **uni-pydantic literals** — set both to the same `X.Y.Z` (do NOT touch `__init__.py`; its
