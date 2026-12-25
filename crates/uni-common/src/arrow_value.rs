@@ -927,21 +927,10 @@ pub fn encode_column(
         }
         ArrowType::FixedSizeBinary(size) => fixed_size_binary(cells, *size)?,
 
-        ArrowType::Date32 => primitives::<Date32Type>(cells, "a date", |v| match v {
-            Value::Temporal(TemporalValue::Date { days_since_epoch }) => Some(*days_since_epoch),
-            Value::Int(days) => i32::try_from(*days).ok(),
-            Value::String(text) => days_of(text),
-            _ => None,
-        })?,
+        ArrowType::Date32 => primitives::<Date32Type>(cells, "a date", date_days)?,
         ArrowType::Timestamp(unit, zone) => timestamps(cells, *unit, zone.as_ref())?,
         ArrowType::Time64(TimeUnit::Nanosecond) => {
-            primitives::<Time64NanosecondType>(cells, "a local time", |v| match v {
-                Value::Temporal(TemporalValue::LocalTime {
-                    nanos_since_midnight,
-                }) => Some(*nanos_since_midnight),
-                Value::Int(nanos) => Some(*nanos),
-                _ => None,
-            })?
+            primitives::<Time64NanosecondType>(cells, "a local time", local_time_nanos)?
         }
         ArrowType::Interval(IntervalUnit::MonthDayNano) => {
             primitives::<IntervalMonthDayNanoType>(cells, "a duration of 32-bit parts", |v| {
@@ -1065,6 +1054,27 @@ pub(crate) fn narrowed(number: f64) -> Option<f32> {
 fn as_bytes(value: &Value) -> Option<&[u8]> {
     match value {
         Value::Bytes(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// The days since the epoch of a value a date column can hold.
+fn date_days(value: &Value) -> Option<i32> {
+    match value {
+        Value::Temporal(TemporalValue::Date { days_since_epoch }) => Some(*days_since_epoch),
+        Value::Int(days) => i32::try_from(*days).ok(),
+        Value::String(text) => days_of(text),
+        _ => None,
+    }
+}
+
+/// The nanoseconds since midnight of a value a local time column can hold.
+fn local_time_nanos(value: &Value) -> Option<i64> {
+    match value {
+        Value::Temporal(TemporalValue::LocalTime {
+            nanos_since_midnight,
+        }) => Some(*nanos_since_midnight),
+        Value::Int(nanos) => Some(*nanos),
         _ => None,
     }
 }
