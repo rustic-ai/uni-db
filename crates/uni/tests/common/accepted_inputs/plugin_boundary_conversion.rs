@@ -343,6 +343,182 @@ async fn plugin_scalar_results_convert_to_the_declared_type() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Types the engine would read as something else
+// ---------------------------------------------------------------------------
+
+/// An aggregate, accumulator and window function that all give `out`.
+#[derive(Clone, Debug)]
+struct Constant {
+    agg: AggSignature,
+    window: WindowSignature,
+    out: ScalarValue,
+}
+
+impl AggregatePluginFn for Constant {
+    fn signature(&self) -> &AggSignature {
+        &self.agg
+    }
+
+    fn create_accumulator(&self) -> Box<dyn PluginAccumulator> {
+        Box::new(self.clone())
+    }
+}
+
+impl PluginAccumulator for Constant {
+    fn update_batch(&mut self, _values: &[ArrayRef]) -> Result<(), FnError> {
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<(), FnError> {
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Vec<ScalarValue>, FnError> {
+        Ok(vec![ScalarValue::Float64(None)])
+    }
+
+    fn evaluate(&self) -> Result<ScalarValue, FnError> {
+        Ok(self.out.clone())
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl WindowPluginFn for Constant {
+    fn signature(&self) -> &WindowSignature {
+        &self.window
+    }
+
+    fn evaluate(&self, _partition: &RecordBatch, frame: WindowFrame) -> Result<ArrayRef, FnError> {
+        self.out
+            .to_array_of_size(frame.end - frame.start)
+            .map_err(|e| FnError::new(0x600, e.to_string()))
+    }
+}
+
+/// A result declared `Binary` is bytes, one declared `UInt64` a number, on
+/// every surface.
+///
+/// The engine's own `Binary` columns hold CRDTs and its `UInt64` columns ids,
+/// so the bytes failed to decode and `u64::MAX` read as -1 everywhere but in
+/// a procedure's yields.
+#[tokio::test]
+async fn bytes_and_unsigned_numbers_leave_a_plugin_as_values() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let blob = vec![0xff, 0xfe, 0];
+    let cases = [
+        (
+            "blob",
+            ScalarValue::Binary(Some(blob.clone())),
+            Value::Bytes(blob),
+        ),
+        (
+            "huge",
+            ScalarValue::UInt64(Some(u64::MAX)),
+            Value::Float(u64::MAX as f64),
+        ),
+    ];
+    let caps = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::AggregateFn,
+        Capability::WindowFn,
+        Capability::Procedure,
+    ]);
+    let mut r = PluginRegistrar::new(PluginId::new("bx"), &caps, db.plugin_registry());
+    for (local, out, _) in &cases {
+        let returns = ArgType::Primitive(out.data_type());
+        let scalar = Fixed {
+            signature: FnSignature {
+                args: vec![],
+                returns: returns.clone(),
+                volatility: Volatility::Immutable,
+                null_handling: NullHandling::UserHandled,
+            },
+            out: out.clone(),
+        };
+        r.scalar_fn(
+            QName::new("bx", *local),
+            scalar.signature.clone(),
+            Arc::new(scalar),
+        )?;
+        let float = ArgType::Primitive(DataType::Float64);
+        let constant = Constant {
+            agg: AggSignature {
+                args: vec![float.clone()],
+                returns: returns.clone(),
+                state_fields: vec![Field::new("s", DataType::Float64, true)],
+                volatility: Volatility::Immutable,
+                supports_partial: true,
+            },
+            window: WindowSignature {
+                args: vec![float],
+                returns,
+                volatility: Volatility::Immutable,
+            },
+            out: out.clone(),
+        };
+        r.aggregate_fn(
+            QName::new("bx", format!("{local}_agg")),
+            constant.agg.clone(),
+            Arc::new(constant.clone()),
+        )?;
+        r.window_fn(
+            QName::new("bx", format!("{local}_win")),
+            constant.window.clone(),
+            Arc::new(constant),
+        )?;
+        let mut signature = take_signature();
+        signature.yields[2] = Field::new("out", out.data_type(), true);
+        r.procedure(
+            QName::new("bx", format!("{local}_proc")),
+            signature.clone(),
+            Arc::new(Take {
+                signature,
+                out: out.clone(),
+            }),
+        )?;
+    }
+    r.commit_to_registry()?;
+    let s = db.session();
+    let tx = s.tx().await?;
+    tx.execute("CREATE (:A {f: 1.0})").await?;
+    // Row-evaluated: a CREATE property value.
+    for (local, ..) in &cases {
+        tx.execute(&format!("CREATE (:R {{k: '{local}', v: bx.{local}()}})"))
+            .await?;
+    }
+    tx.commit().await?;
+
+    let mut failures = Vec::new();
+    for (local, _, want) in &cases {
+        for q in [
+            format!("RETURN bx.{local}() AS v"),
+            format!("MATCH (n:A) WITH bx.{local}() AS x RETURN x AS v"),
+            format!("RETURN [bx.{local}()][0] AS v"),
+            format!("MATCH (r:R {{k: '{local}'}}) RETURN r.v AS v"),
+            format!("MATCH (n:A) RETURN bx.{local}_agg(n.f) AS v"),
+            format!("MATCH (n:A) RETURN bx.{local}_win(n.f) OVER (PARTITION BY n.f) AS v"),
+            format!("CALL bx.{local}_proc(1, 1.0) YIELD out AS v"),
+            format!("MATCH (n:A) CALL bx.{local}_proc(1, n.f) YIELD out RETURN out AS v"),
+        ] {
+            match s.query(&q).await {
+                Ok(rows) => {
+                    let got: Vec<_> = rows.rows().iter().map(|r| r.value("v").cloned()).collect();
+                    if got != [Some(want.clone())] {
+                        failures.push(format!("{q}: expected {want:?}, got {got:?}"));
+                    }
+                }
+                Err(e) => failures.push(format!("{q}: {}", text(&e))),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Declared functions and aggregates
 // ---------------------------------------------------------------------------
 

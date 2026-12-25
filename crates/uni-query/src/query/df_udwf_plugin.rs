@@ -27,7 +27,7 @@ use uni_plugin::traits::window::{WindowFrame, WindowPluginFn};
 fn window_return_type(entry: &WindowEntry) -> DataType {
     use uni_plugin::traits::scalar::ArgType;
     match &entry.signature.returns {
-        ArgType::Primitive(t) => t.clone(),
+        ArgType::Primitive(t) => uni_plugin::convert::engine_type(t),
         _ => DataType::LargeBinary,
     }
 }

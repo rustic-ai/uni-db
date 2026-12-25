@@ -170,29 +170,39 @@ pub(crate) fn is_identity_field(field: &Field) -> bool {
 
 /// The planned field for a declared procedure output.
 ///
-/// A plain `UInt64` *value* yield is planned as a Cypher value
-/// (`LargeBinary`), and [`widen_unsigned_yields`] converts its column: Cypher
-/// has one, signed, integer type, so an unsigned value past `i64::MAX` is the
-/// float it is. Read with `as i64` it wrapped, and `u64::MAX` came back as
-/// `-1`. An identity field keeps `UInt64` (see [`is_identity_field`]).
+/// A yield the engine would read as something else than the procedure means
+/// ([`uni_plugin::convert::engine_type`]) is planned as a Cypher value
+/// (`LargeBinary`), and [`encode_yields`] converts its column. `Binary` is
+/// bytes, where the engine has a CRDT. An unsigned value past `i64::MAX` is
+/// the float it is, since Cypher has one, signed, integer type; read with
+/// `as i64`, `u64::MAX` came back as `-1`. An identity field keeps its type
+/// (see [`is_identity_field`]).
 fn field_from_signature(col_name: &str, sig_field: &Field) -> Field {
-    let data_type = match sig_field.data_type() {
-        DataType::UInt64 if !is_identity_field(sig_field) => DataType::LargeBinary,
-        other => other.clone(),
+    let data_type = if is_identity_field(sig_field) {
+        sig_field.data_type().clone()
+    } else {
+        uni_plugin::convert::engine_type(sig_field.data_type())
     };
     let mut new_field = Field::new(col_name, data_type, sig_field.is_nullable());
     if !sig_field.metadata().is_empty() {
-        new_field = new_field.with_metadata(sig_field.metadata().clone());
+        let mut metadata = sig_field.metadata().clone();
+        if new_field.data_type() != sig_field.data_type() {
+            // The bytes are encoded now.
+            metadata.remove("uni_raw_bytes");
+        }
+        new_field = new_field.with_metadata(metadata);
     }
     new_field
 }
 
-/// Converts each `UInt64` column the plan types as a Cypher value (a plain
-/// unsigned yield, see [`field_from_signature`]) into that Cypher value: an
-/// integer while it fits, the float it is past `i64::MAX`.
-fn widen_unsigned_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch> {
+/// Converts each column the plan types as a Cypher value, though its own type
+/// is another ([`field_from_signature`]), into those values.
+fn encode_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch> {
     let planned_as_value = |col: &ArrayRef, planned: &Field| {
-        col.data_type() == &DataType::UInt64 && planned.data_type() == &DataType::LargeBinary
+        planned.data_type() == &DataType::LargeBinary
+            && col.data_type() != &DataType::LargeBinary
+            && !uni_common::arrow_value::is_raw_bytes(planned)
+            && uni_plugin::convert::engine_type(col.data_type()) == DataType::LargeBinary
     };
     if batch.num_columns() != schema.fields().len()
         || !batch
@@ -217,19 +227,11 @@ fn widen_unsigned_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<Rec
             columns.push(Arc::clone(col));
             continue;
         }
-        let unsigned = col
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| exec_err("UInt64 column is not a UInt64Array"))?;
-        let values: arrow_array::LargeBinaryArray = unsigned
-            .iter()
-            .map(|v| v.map(|v| uni_common::cypher_value_codec::encode(&Value::from(v))))
-            .collect();
         fields.push(
             Field::new(field.name(), DataType::LargeBinary, true)
-                .with_metadata(field.metadata().clone()),
+                .with_metadata(planned.metadata().clone()),
         );
-        columns.push(Arc::new(values));
+        columns.push(uni_plugin::convert::engine_column(col)?);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_err)
 }
@@ -1032,7 +1034,7 @@ fn execute_algorithm_provider_streaming(
     let planned = schema.clone();
     let projected = raw.map(move |item| {
         item.and_then(|batch| project_procedure_batch(batch, &yield_items, &procedure_name))
-            .and_then(|batch| widen_unsigned_yields(batch, &planned))
+            .and_then(|batch| encode_yields(batch, &planned))
     });
     Ok(Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema.clone(), projected),
@@ -1282,7 +1284,7 @@ async fn finalize_procedure_stream(
     }
 
     let projected = project_procedure_batch(combined, yield_items, procedure_name)?;
-    widen_unsigned_yields(projected, schema).map(Some)
+    encode_yields(projected, schema).map(Some)
 }
 
 /// Projects one procedure-output batch onto the requested `YIELD` columns,

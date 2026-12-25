@@ -165,7 +165,7 @@ impl AggregateUDFImpl for PluginAggregateUdaf {
                 arg_types,
             )?;
         }
-        arg_type_to_arrow(&self.sig.returns).ok_or_else(|| {
+        result_type_to_arrow(&self.sig.returns).ok_or_else(|| {
             DataFusionError::Execution(format!(
                 "PluginAggregateUdaf `{}`: non-Arrow return type",
                 self.name
@@ -274,11 +274,11 @@ fn fn_err_to_df(e: uni_plugin::FnError) -> DataFusionError {
     crate::typed_error::df_error_with(format!("plugin aggregate: {e}"), e)
 }
 
-/// Map a plugin [`ArgType`] to a concrete Arrow [`DataType`]. Returns
+/// The Arrow type in which the engine carries a result declared `a`. Returns
 /// `None` for non-Arrow shapes (`Variadic`).
-fn arg_type_to_arrow(a: &ArgType) -> Option<DataType> {
+fn result_type_to_arrow(a: &ArgType) -> Option<DataType> {
     match a {
-        ArgType::Primitive(dt) => Some(dt.clone()),
+        ArgType::Primitive(dt) => Some(uni_plugin::convert::engine_type(dt)),
         // `CypherValue` plugins ride through `LargeBinary` opaquely.
         ArgType::CypherValue => Some(DataType::LargeBinary),
         ArgType::Vector { len, element } => Some(DataType::FixedSizeList(

@@ -7461,7 +7461,9 @@ impl HybridPhysicalPlanner {
             .zip(&signature.outputs)
             .map(|(output, declared)| {
                 let dt = match declared {
-                    uni_plugin::traits::scalar::ArgType::Primitive(dt) => dt.clone(),
+                    uni_plugin::traits::scalar::ArgType::Primitive(dt) => {
+                        uni_plugin::convert::engine_type(dt)
+                    }
                     uni_plugin::traits::scalar::ArgType::CypherValue => DataType::LargeBinary,
                     other => {
                         return Err(anyhow!(

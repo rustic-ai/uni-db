@@ -549,6 +549,82 @@ pub fn output_value(
     cell_to_value(array, row, CellType::plugin(field, identity))
 }
 
+/// The Arrow type of the engine's column for an output declared `declared`.
+///
+/// The declared type, unless the engine reads its cells as something a callee
+/// does not mean: to the engine a `Binary` is a CRDT and a `UInt64` an id, to
+/// a callee they are bytes and a number. An output of such a type, or of a
+/// list or struct holding one, is a column of encoded values
+/// (`LargeBinary`), which [`engine_column`] builds.
+///
+/// # Examples
+///
+/// ```
+/// use arrow_schema::DataType;
+/// use uni_plugin::convert::engine_type;
+///
+/// assert_eq!(engine_type(&DataType::Binary), DataType::LargeBinary);
+/// assert_eq!(engine_type(&DataType::Int64), DataType::Int64);
+/// ```
+#[must_use]
+pub fn engine_type(declared: &DataType) -> DataType {
+    if engine_reads_otherwise(declared) {
+        DataType::LargeBinary
+    } else {
+        declared.clone()
+    }
+}
+
+/// Whether the engine reads cells of type `t` as something else than
+/// [`output_value`] does.
+fn engine_reads_otherwise(t: &DataType) -> bool {
+    match t {
+        DataType::Binary | DataType::BinaryView | DataType::UInt64 => true,
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::Map(item, _) => engine_reads_otherwise(item.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| engine_reads_otherwise(f.data_type())),
+        DataType::Dictionary(_, values) => engine_reads_otherwise(values),
+        _ => false,
+    }
+}
+
+/// The column in which the engine carries the output column `array`, whose
+/// type is then its [`engine_type`].
+///
+/// A column of ids is not one of values and must not be passed here.
+///
+/// # Errors
+///
+/// As [`output_value`].
+pub fn engine_column(array: &ArrayRef) -> DFResult<ArrayRef> {
+    if !engine_reads_otherwise(array.data_type()) {
+        return Ok(std::sync::Arc::clone(array));
+    }
+    let field = arrow_schema::Field::new("", array.data_type().clone(), true);
+    let encoded = (0..array.len())
+        .map(|row| {
+            let value = output_value(array.as_ref(), row, &field, false)?;
+            Ok((!value.is_null()).then(|| uni_common::cypher_value_codec::encode(&value)))
+        })
+        .collect::<Result<LargeBinaryArray, uni_common::UniError>>()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(std::sync::Arc::new(encoded))
+}
+
+/// [`engine_column`] of a columnar value.
+fn engine_columnar(col: ColumnarValue) -> DFResult<ColumnarValue> {
+    match col {
+        ColumnarValue::Array(array) => Ok(ColumnarValue::Array(engine_column(&array)?)),
+        ColumnarValue::Scalar(scalar) if engine_reads_otherwise(&scalar.data_type()) => {
+            let one = engine_column(&scalar.to_array()?)?;
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&one, 0)?))
+        }
+        scalar => Ok(scalar),
+    }
+}
+
 /// Convert the scalar `natural` (a value's own Arrow type) to `target`.
 ///
 /// The form of the contract for adapters that hold one guest value at a time
@@ -673,6 +749,11 @@ fn convert_array(
     slot: Slot<'_>,
 ) -> DFResult<ArrayRef> {
     let actual = array.data_type();
+    // Under a declared `CypherValue`, bytes are a value like any other; cast,
+    // they would be read as the encoding of one.
+    if slot.is_result() && target == &DataType::LargeBinary && engine_reads_otherwise(actual) {
+        return engine_column(array);
+    }
     let conv = conversion(target, actual);
     // A column of NULLs only carries no value to convert: it is a NULL column
     // of the declared type, whatever its own type.
@@ -788,7 +869,8 @@ pub fn convert_arg_arrays(
         .collect()
 }
 
-/// Convert a callee's result to its declared result type.
+/// Convert a callee's result to its declared result type, in the engine's
+/// column for it ([`engine_type`]).
 ///
 /// # Errors
 ///
@@ -801,11 +883,17 @@ pub fn convert_result(
     rows: usize,
     callee: &Callee<'_>,
 ) -> DFResult<ColumnarValue> {
-    convert_columnar(col, Some(declared), rows, callee, Slot::Result)
+    engine_columnar(convert_columnar(
+        col,
+        Some(declared),
+        rows,
+        callee,
+        Slot::Result,
+    )?)
 }
 
 /// Convert a callee's single-value result (an aggregate's) to its declared
-/// result type.
+/// result type, as [`convert_result`] does.
 ///
 /// # Errors
 ///
@@ -815,20 +903,16 @@ pub fn convert_result_scalar(
     declared: &ArgType,
     callee: &Callee<'_>,
 ) -> DFResult<ScalarValue> {
-    match convert_columnar(
-        ColumnarValue::Scalar(value),
-        Some(declared),
-        1,
-        callee,
-        Slot::Result,
-    )? {
+    match convert_result(ColumnarValue::Scalar(value), declared, 1, callee)? {
         ColumnarValue::Scalar(s) => Ok(s),
         ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0),
     }
 }
 
 /// Convert an output column (a procedure yield, a generator output) named
-/// `name` to `target`.
+/// `name` to its declared type `target`.
+///
+/// The caller passes it on as its [`engine_column`], unless it holds ids.
 ///
 /// # Errors
 ///
@@ -1022,6 +1106,62 @@ mod tests {
                 .to_string();
             assert!(err.contains(code), "{bad:?}: {err}");
         }
+    }
+
+    /// Bytes, unsigned numbers and lists of them become encoded values; a
+    /// type both sides read alike is passed on as it is.
+    #[test]
+    fn the_engine_reads_an_output_as_the_callee_wrote_it() {
+        use arrow::array::{BinaryArray, BinaryViewArray, ListArray, UInt64Array};
+        use arrow::buffer::OffsetBuffer;
+        use arrow_schema::Field;
+
+        let bytes: &[u8] = &[0xff, 0xfe, 0];
+        let list = ListArray::new(
+            Arc::new(Field::new("item", DataType::Binary, true)),
+            OffsetBuffer::from_lengths([1, 0]),
+            Arc::new(BinaryArray::from(vec![Some(bytes)])),
+            Some(vec![true, false].into()),
+        );
+        let value = Value::Bytes(bytes.to_vec());
+        let cases: Vec<(ArrayRef, Value)> = vec![
+            (
+                Arc::new(BinaryArray::from(vec![Some(bytes), None])),
+                value.clone(),
+            ),
+            (
+                Arc::new(BinaryViewArray::from(vec![Some(bytes), None])),
+                value.clone(),
+            ),
+            (
+                Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])),
+                Value::Float(u64::MAX as f64),
+            ),
+            (Arc::new(list), Value::List(vec![value])),
+        ];
+        for (array, want) in cases {
+            let declared = array.data_type().clone();
+            let column = engine_column(&array).unwrap();
+            assert_eq!(column.data_type(), &engine_type(&declared), "{declared}");
+            let encoded = column.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+            let got = uni_common::cypher_value_codec::decode(encoded.value(0)).unwrap();
+            assert_eq!(got, want, "{declared}");
+            assert!(encoded.is_null(1), "{declared}");
+
+            // A scalar result, declared by its type and as any value.
+            let scalar = ScalarValue::try_from_array(&array, 0).unwrap();
+            for returns in [ArgType::Primitive(declared.clone()), ArgType::CypherValue] {
+                let callee = Callee::function("t.f");
+                let out = convert_result_scalar(scalar.clone(), &returns, &callee).unwrap();
+                assert_eq!(
+                    out,
+                    ScalarValue::LargeBinary(Some(encoded.value(0).to_vec())),
+                    "{declared}"
+                );
+            }
+        }
+        let ints: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![1]));
+        assert!(Arc::ptr_eq(&engine_column(&ints).unwrap(), &ints));
     }
 
     #[test]

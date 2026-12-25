@@ -34,6 +34,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::locy::LocyGenerator;
+use uni_plugin::traits::scalar::ArgType;
 
 use crate::query::df_graph::common::operator_reservation;
 
@@ -60,8 +61,10 @@ impl std::fmt::Debug for LocyGenerateExec {
 impl LocyGenerateExec {
     /// Builds the operator.
     ///
-    /// `outputs` names the bound output columns, typed as the generator's
-    /// signature declares; they are appended to the input's columns.
+    /// `outputs` names the bound output columns, typed as the engine
+    /// carries what the generator's signature declares
+    /// ([`uni_plugin::convert::engine_type`]); they are appended to the
+    /// input's columns.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         name: String,
@@ -149,10 +152,11 @@ fn generate_batch(
         .iter()
         .map(|c| arrow::compute::take(c.as_ref(), &indices, None))
         .collect::<Result<_, _>>()?;
-    for (column, field) in output
+    for ((column, field), declared) in output
         .columns
         .into_iter()
         .zip(schema.fields().iter().skip(input_columns))
+        .zip(&generator.signature().outputs)
     {
         if column.len() != indices.len() {
             return Err(DataFusionError::Execution(format!(
@@ -162,17 +166,14 @@ fn generate_batch(
                 indices.len()
             )));
         }
-        let column = if column.data_type() == field.data_type() {
-            column
-        } else {
-            uni_plugin::convert::convert_output_array(
-                &column,
-                field.data_type(),
-                field.name(),
-                &callee,
-            )?
+        // The planner refuses an output of any other declaration.
+        let declared = match declared {
+            ArgType::Primitive(declared) => declared,
+            _ => field.data_type(),
         };
-        columns.push(column);
+        let column =
+            uni_plugin::convert::convert_output_array(&column, declared, field.name(), &callee)?;
+        columns.push(uni_plugin::convert::engine_column(&column)?);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }

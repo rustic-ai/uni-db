@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{Array, ArrayRef, Int64Array};
+use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array, UInt64Array};
 use datafusion::logical_expr::{ColumnarValue, Volatility};
 use uni_db::{DataType, Uni};
 use uni_plugin::traits::locy::{GenSignature, GeneratorOutput, LocyGenerator};
@@ -71,6 +71,53 @@ impl LocyGenerator for RangeGen {
     }
 }
 
+/// `myplugin.blob(n) -> (b, u)`: for input `n`, the bytes `[0xff, n]` as an
+/// Arrow `Binary`, and `u64::MAX`.
+#[derive(Debug)]
+struct BlobGen {
+    sig: GenSignature,
+}
+
+impl BlobGen {
+    fn new() -> Self {
+        Self {
+            sig: GenSignature {
+                args: vec![ArgType::Primitive(arrow_schema::DataType::Int64)],
+                outputs: vec![
+                    ArgType::Primitive(arrow_schema::DataType::Binary),
+                    ArgType::Primitive(arrow_schema::DataType::UInt64),
+                ],
+                volatility: Volatility::Immutable,
+            },
+        }
+    }
+}
+
+impl LocyGenerator for BlobGen {
+    fn signature(&self) -> &GenSignature {
+        &self.sig
+    }
+
+    fn generate(&self, args: &[ColumnarValue], rows: usize) -> Result<GeneratorOutput, FnError> {
+        let n = args[0]
+            .clone()
+            .into_array(rows)
+            .map_err(|e| FnError::new(0, e.to_string()))?;
+        let n = n
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| FnError::new(0, "blob expects an Int64"))?;
+        let blobs: BinaryArray = n.iter().map(|n| n.map(|n| [0xff, n as u8])).collect();
+        Ok(GeneratorOutput {
+            row_map: (0..rows as u32).collect(),
+            columns: vec![
+                Arc::new(blobs),
+                Arc::new(UInt64Array::from(vec![u64::MAX; rows])),
+            ],
+        })
+    }
+}
+
 struct GeneratorPlugin {
     manifest: OnceLock<PluginManifest>,
 }
@@ -99,6 +146,11 @@ impl Plugin for GeneratorPlugin {
             QName::new("myplugin", "range"),
             RangeGen::new().sig,
             Arc::new(RangeGen::new()),
+        )?;
+        r.locy_generator(
+            QName::new("myplugin", "blob"),
+            BlobGen::new().sig,
+            Arc::new(BlobGen::new()),
         )?;
         Ok(())
     }
@@ -340,5 +392,84 @@ async fn a_generator_rule_runs_the_generate_operator() -> anyhow::Result<()> {
         "LocyGenerateExec",
     )
     .await;
+    Ok(())
+}
+
+/// A generator's `Binary` output is bytes and its `UInt64` a number, as a
+/// value, as a KEY, in a condition, through `IS` and in a FOLD.
+///
+/// The columns kept the declared Arrow types, which the engine reads as a CRDT
+/// and as an id: a rule that yielded the bytes failed to decode them, and
+/// `u64::MAX` read as -1.
+#[tokio::test]
+async fn locy_generator_bytes_and_unsigned_numbers_are_values() -> anyhow::Result<()> {
+    use uni_db::Value;
+
+    let db = Uni::in_memory().build().await?;
+    db.add_plugin(GeneratorPlugin {
+        manifest: OnceLock::new(),
+    })?;
+    let session = db.session();
+    let tx = session.tx().await?;
+    tx.execute("CREATE (:Cnt {k: 3}), (:Cnt {k: 2})").await?;
+    tx.commit().await?;
+
+    const BLOB: &str = "CREATE RULE g AS MATCH (n:Cnt) WHERE myplugin.blob(n.k) -> (b, u)";
+    let blob = |k: u8| Value::Bytes(vec![0xff, k]);
+    let max = Value::Float(u64::MAX as f64);
+    let cases = [
+        (
+            "values",
+            format!("{BLOB} YIELD KEY n.k AS k, b AS b, u AS u\nQUERY g RETURN k, b, u"),
+            vec![blob(2), blob(3)],
+        ),
+        (
+            "a KEY",
+            format!("{BLOB} YIELD KEY b AS b, u AS u, n.k AS k\nQUERY g RETURN k, b, u"),
+            vec![blob(2), blob(3)],
+        ),
+        (
+            "a condition",
+            format!("{BLOB}, b <> $two YIELD KEY n.k AS k, b AS b, u AS u\nQUERY g RETURN k, b, u"),
+            vec![blob(3)],
+        ),
+        (
+            "through IS",
+            format!(
+                "{BLOB} YIELD KEY n, b AS b, u AS u\n\
+                 CREATE RULE h AS MATCH (n:Cnt) WHERE n IS g \
+                 YIELD KEY n, n.k AS k, b AS b, u AS u\n\
+                 QUERY h RETURN k, b, u"
+            ),
+            vec![blob(2), blob(3)],
+        ),
+        (
+            "a FOLD",
+            format!(
+                "{BLOB} FOLD mb = MAX(b), mu = MAX(u) YIELD KEY n.k AS k, mb AS b, mu AS u\n\
+                 QUERY g RETURN k, b, u"
+            ),
+            vec![blob(2), blob(3)],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, program, want) in &cases {
+        let result = match session.locy_with(program).param("two", blob(2)).run().await {
+            Ok(result) => result,
+            Err(e) => {
+                failures.push(format!("{label}: failed: {e:#}"));
+                continue;
+            }
+        };
+        let mut rows = result.rows().cloned().unwrap_or_default();
+        rows.sort_by_key(|r| r.get("k").and_then(Value::as_i64));
+        let bytes: Vec<Value> = rows.iter().filter_map(|r| r.get("b").cloned()).collect();
+        if bytes != *want || rows.iter().any(|r| r.get("u") != Some(&max)) {
+            failures.push(format!(
+                "{label}: expected {want:?} and {max:?}, got {rows:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

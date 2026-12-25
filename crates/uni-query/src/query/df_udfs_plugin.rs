@@ -884,7 +884,9 @@ pub fn register_custom_functions_as_plugin_scalars(
 /// Inspects the plugin's `signature.returns` at construction time to pick
 /// the DataFusion return type:
 ///
-/// - `ArgType::Primitive(T)` → declares `T` directly to DataFusion. The
+/// - `ArgType::Primitive(T)` → declares `T` directly to DataFusion, or
+///   encoded values where the engine reads a `T` as something else
+///   ([`uni_plugin::convert::engine_type`]). The
 ///   plugin's `invoke()` returns Arrow data in `T`'s native type, no
 ///   LargeBinary round-trip. This is the ≥ 20% perf target path for
 ///   primitively-typed UDFs.
@@ -926,7 +928,7 @@ impl PluginScalarUdf {
 fn derive_return_type(entry: &uni_plugin::registry::ScalarEntry) -> DataType {
     use uni_plugin::traits::scalar::ArgType;
     match &entry.signature.returns {
-        ArgType::Primitive(t) => t.clone(),
+        ArgType::Primitive(t) => uni_plugin::convert::engine_type(t),
         // CypherValue + Vector + Variadic stay on the LargeBinary path
         // (the latter two are uncommon for return types; CypherValue is
         // explicit opt-in to the legacy transport).

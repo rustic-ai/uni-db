@@ -337,7 +337,13 @@ impl FoldExec {
             } else {
                 DataType::Float64
             };
-            let output_type = binding.aggregate.output_type_for_input(&input_type);
+            let declared = binding.aggregate.output_type_for_input(&input_type);
+            // A type the aggregate takes over from its input is the engine's.
+            let output_type = if declared == binding.aggregate.output_type() {
+                uni_plugin::convert::engine_type(&declared)
+            } else {
+                declared
+            };
             fields.push(Arc::new(Field::new(
                 &binding.output_name,
                 output_type,
@@ -603,25 +609,27 @@ fn compute_fold_aggregate(
         return Ok(arrow_array::new_empty_array(output.declared));
     }
     let array = ScalarValue::iter_to_array(scalars)?;
+    let callee = uni_plugin::convert::Callee::new(
+        uni_plugin::convert::CalleeKind::Aggregate,
+        output.aggregate,
+    );
+    let own = aggregate.output_type();
+    if own != *output.declared && uni_plugin::convert::engine_type(&own) == *output.declared {
+        let array =
+            uni_plugin::convert::convert_output_array(&array, &own, output.output, &callee)?;
+        return uni_plugin::convert::engine_column(&array);
+    }
     // The finalized values cross the plugin boundary into the column the
     // aggregate declared (`output_type_for_input`): converted exactly, or a
     // `TypeError` naming the aggregate (`uni_plugin::convert`).
     if array.data_type() == output.declared || *output.declared == DataType::LargeBinary {
         return Ok(array);
     }
-    uni_plugin::convert::convert_output_array(
-        &array,
-        output.declared,
-        output.output,
-        &uni_plugin::convert::Callee::new(
-            uni_plugin::convert::CalleeKind::Aggregate,
-            output.aggregate,
-        ),
-    )
+    uni_plugin::convert::convert_output_array(&array, output.declared, output.output, &callee)
 }
 
 /// The FOLD output a [`compute_fold_aggregate`] call fills: the aggregate's
-/// name, the output column's name and the type the aggregate declared for it.
+/// name, the output column's name and the type of that column.
 struct FoldOutput<'a> {
     aggregate: &'a str,
     output: &'a str,
@@ -2376,6 +2384,82 @@ mod tests {
                 _ => Ok(ScalarValue::Float64(None)),
             }
         }
+    }
+
+    /// Gives the bytes `[0xff, <rows of the group>]`, declared `Binary`.
+    #[derive(Debug)]
+    struct BlobAgg;
+
+    impl LocyAggregate for BlobAgg {
+        fn semilattice(&self) -> uni_plugin::traits::locy::Semilattice {
+            uni_plugin::traits::locy::Semilattice::NON_MONOTONE
+        }
+        fn output_type(&self) -> DataType {
+            DataType::Binary
+        }
+        fn create(&self) -> Box<dyn uni_plugin::traits::locy::LocyAggState> {
+            Box::new(BlobState(0))
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlobState(u8);
+
+    impl uni_plugin::traits::locy::LocyAggState for BlobState {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn ingest_indices(
+            &mut self,
+            _col: &dyn Array,
+            indices: &[usize],
+            _cx: &FoldContext,
+        ) -> Result<(), uni_plugin::FnError> {
+            self.0 += indices.len() as u8;
+            Ok(())
+        }
+        fn merge(
+            &mut self,
+            _other: &dyn uni_plugin::traits::locy::LocyAggState,
+        ) -> Result<(), uni_plugin::FnError> {
+            Ok(())
+        }
+        fn finalize(&self) -> Result<ScalarValue, uni_plugin::FnError> {
+            Ok(ScalarValue::Binary(Some(vec![0xff, self.0])))
+        }
+    }
+
+    /// The engine reads a `Binary` column as CRDTs, so an aggregate's bytes
+    /// are carried as encoded values.
+    #[tokio::test]
+    async fn bytes_of_a_user_defined_aggregate_are_values() {
+        let batch = make_test_batch(vec!["a", "a", "b"], vec![1.0, 5.0, 3.0]);
+        let binding = FoldBinding {
+            output_name: "r".into(),
+            name: SmolStr::new_static("BLOB"),
+            aggregate: Arc::new(BlobAgg),
+            input_col_index: 1,
+            input_col_name: Some("value".to_string()),
+            distinct: false,
+        };
+        let out = execute_fold(make_memory_exec(batch), vec![0], vec![binding]).await;
+        let values = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::LargeBinaryArray>()
+            .expect("encoded values");
+        let got: Vec<uni_common::Value> = values
+            .iter()
+            .map(|v| uni_common::cypher_value_codec::decode(v.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                uni_common::Value::Bytes(vec![0xff, 2]),
+                uni_common::Value::Bytes(vec![0xff, 1]),
+            ]
+        );
     }
 
     #[tokio::test]
