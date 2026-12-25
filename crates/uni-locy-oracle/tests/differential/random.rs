@@ -403,19 +403,29 @@ pub(crate) struct Case {
 /// longer produce the shape — the regression the floor exists to catch.
 const AMBIGUOUS_EVERY: u32 = 10;
 
+/// One case in this many, the second of each group, is drawn with one fact in
+/// two spellings ([`Feature::MixedNumbers`]); the others are drawn as they
+/// come. Without the quota a run of 96 could have 9, under the 10% floor.
+const MIXED_NUMBERS_EVERY: u32 = 5;
+
 /// Draws before [`draw_case`] gives up on the quota and takes the last
-/// program. At the generator's 7.5% rate the chance of 2,000 misses in a row
-/// is below 1e-60, so reaching it means the shape is gone; the floor then
-/// reports it.
+/// program. The rarest quota, ambiguity, has a 7.5% rate, at which the chance
+/// of 2,000 misses in a row is below 1e-60, so reaching it means the shape is
+/// gone; the floor then reports it.
 const QUOTA_DRAWS: usize = 2_000;
 
-/// Draws a program that has (`ambiguous`) or lacks an expected
-/// `AmbiguousRuleColumn` error, redrawing up to [`QUOTA_DRAWS`] times.
+/// Draws the program of case `index`, redrawing up to [`QUOTA_DRAWS`] times.
+///
+/// It has or lacks an expected `AmbiguousRuleColumn` error as
+/// [`AMBIGUOUS_EVERY`] says, and has mixed numbers where
+/// [`MIXED_NUMBERS_EVERY`] asks for them.
 fn draw_case(
     strategy: &impl Strategy<Value = Generated>,
     runner: &mut TestRunner,
-    ambiguous: bool,
+    index: u32,
 ) -> Generated {
+    let ambiguous = index.is_multiple_of(AMBIGUOUS_EVERY);
+    let mixed_numbers = index % MIXED_NUMBERS_EVERY == 1;
     let mut draw = || {
         strategy
             .new_tree(runner)
@@ -424,7 +434,9 @@ fn draw_case(
     };
     let mut g = draw();
     for _ in 1..QUOTA_DRAWS {
-        if g.features.contains(&Feature::AmbiguousExpected) == ambiguous {
+        if g.features.contains(&Feature::AmbiguousExpected) == ambiguous
+            && (!mixed_numbers || g.features.contains(&Feature::MixedNumbers))
+        {
             break;
         }
         g = draw();
@@ -450,7 +462,7 @@ pub(crate) fn run_cases(cases: u32, seed: u64) -> Vec<Case> {
     let strategy = random_program_strategy();
     (0..cases)
         .map(|i| {
-            let g = draw_case(&strategy, &mut runner, i % AMBIGUOUS_EVERY == 0);
+            let g = draw_case(&strategy, &mut runner, i);
             let report = rt
                 .block_on(run_case(&g, splitmix(&mut state)))
                 .unwrap_or_else(|e| panic!("infrastructure failure: {e}\n{}", g.program_text));
