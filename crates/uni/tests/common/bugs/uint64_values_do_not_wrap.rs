@@ -184,7 +184,7 @@ async fn uint64_values_do_not_wrap_an_ephemeral_id() -> Result<()> {
     let db = open().await?;
     let ids = column(
         &db,
-        "CALL uni.create.vNode(['L'], '{}') YIELD node RETURN id(node)",
+        "CALL uni.create.vNode(['L'], {}) YIELD node RETURN id(node)",
     )
     .await?;
     let [Value::Int(id)] = ids.as_slice() else {
@@ -196,9 +196,9 @@ async fn uint64_values_do_not_wrap_an_ephemeral_id() -> Result<()> {
     let result = db
         .session()
         .query(
-            "CALL uni.create.vNode(['L'], '{}') YIELD node \
+            "CALL uni.create.vNode(['L'], {}) YIELD node \
              WITH node, id(node) AS v \
-             CALL uni.create.vEdge(v, 'T', '{}', v) YIELD edge \
+             CALL uni.create.vEdge(v, 'T', {}, v) YIELD edge \
              RETURN v, edge",
         )
         .await?;
@@ -228,7 +228,7 @@ async fn uint64_values_do_not_wrap_an_ephemeral_id() -> Result<()> {
 #[tokio::test]
 async fn ephemeral_id_expressions_are_signed() -> Result<()> {
     let db = open().await?;
-    let call = "CALL uni.create.vNode(['L'], '{}') YIELD node";
+    let call = "CALL uni.create.vNode(['L'], {}) YIELD node";
     for query in [
         format!("{call} RETURN id(node) < 0"),
         format!("{call} WITH id(node) AS v RETURN v < 0"),
@@ -241,11 +241,11 @@ async fn ephemeral_id_expressions_are_signed() -> Result<()> {
         format!("{call} RETURN id(node) IN [id(node)]"),
         format!("{call} RETURN id(node) + 1 > id(node)"),
         format!(
-            "{call} WITH id(node) AS v CALL uni.create.vEdge(v, 'T', '{{}}', v) \
+            "{call} WITH id(node) AS v CALL uni.create.vEdge(v, 'T', {{}}, v) \
                  YIELD edge RETURN id(edge) < 0"
         ),
         format!(
-            "{call} WITH id(node) AS v CALL uni.create.vEdge(v, 'T', '{{}}', v) \
+            "{call} WITH id(node) AS v CALL uni.create.vEdge(v, 'T', {{}}, v) \
                  YIELD edge RETURN elementId(edge) = toString(id(edge))"
         ),
     ] {

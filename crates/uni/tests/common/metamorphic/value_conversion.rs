@@ -299,6 +299,7 @@ async fn a_mistyped_argument_is_refused() -> Result<()> {
     assert!(good.is_ok(), "{good:?}");
     for q in [
         "CALL uni.create.vNode(['L'], 1.5) YIELD node RETURN 1 AS r",
+        "CALL uni.create.vNode(['L'], '{}') YIELD node RETURN 1 AS r",
         "CALL uni.create.vNode(2.5, {}) YIELD node RETURN 1 AS r",
         "CALL uni.graph.project('g', {nodeLabels: ['P'], edgeTypes: []}, 1.5) \
          YIELD name RETURN name AS r",

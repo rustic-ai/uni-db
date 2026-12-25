@@ -328,7 +328,7 @@ async def test_async_locy_profile_iterations_carry_planning(async_chain_db):
 def test_ephemeral_id_expressions_use_signed_identity():
     db = uni_db.Uni.in_memory()
     result = db.session().query(
-        "CALL uni.create.vNode(['L'], '{}') YIELD node "
+        "CALL uni.create.vNode(['L'], {}) YIELD node "
         "RETURN id(node) AS id, id(node) < 0 AS negative, "
         "elementId(node) = toString(id(node)) AS same_string"
     )
