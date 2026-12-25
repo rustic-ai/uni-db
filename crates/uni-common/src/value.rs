@@ -3448,24 +3448,26 @@ mod tests {
             assert_eq!(entity.property_names(), Some(vec!["kept".to_string()]));
         }
 
-        /// A column the engine fills is no property, wherever the map holds it.
+        /// A column the engine fills and a null are no properties, wherever
+        /// the map holds them.
         #[test]
         fn canonicalising_drops_the_engines_columns() {
             let props = || {
                 HashMap::from([
                     ("kept".to_string(), Value::Int(1)),
+                    ("removed".to_string(), Value::Null),
                     ("_gen_LOWER_a_1".to_string(), Value::Int(2)),
                     ("__fde_i".to_string(), Value::Int(3)),
                 ])
             };
-            let id = ("_vid".to_string(), Value::Int(7));
-            let mut flat = props();
-            flat.extend([id.clone()]);
-            for map in [
-                flat,
-                HashMap::from([id.clone(), ("_all_props".to_string(), Value::Map(props()))]),
-                HashMap::from([id, ("properties".to_string(), Value::Map(props()))]),
+            for held in [
+                props(),
+                HashMap::from([("_all_props".to_string(), Value::Map(props()))]),
+                HashMap::from([("properties".to_string(), Value::Map(props()))]),
             ] {
+                let mut map = held;
+                map.insert("_vid".to_string(), Value::Int(7));
+                map.insert("_labels".to_string(), Value::List(Vec::new()));
                 let Value::Node(node) = Value::Map(map).canonical_entity() else {
                     panic!("no node");
                 };
