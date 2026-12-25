@@ -608,6 +608,54 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The indexes of these labels were looked for under a percent-encoded name,
+/// and stayed after a restore that undid them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_removes_the_indexes_of_a_label_of_any_name() -> anyhow::Result<()> {
+    let names = ["Plain", "Caf\u{e9}", "A|b", "A~b", "A%b", "A#b", "a?b"];
+    let dir = tempfile::tempdir()?;
+    // The versions of the datasets under the directories of indexes.
+    let versions = || {
+        let mut dirs: Vec<_> = uni_store::backend::table_names::INDEX_ROOTS
+            .map(|root| dir.path().join("storage").join(root))
+            .into();
+        let mut found = Vec::new();
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|suffix| suffix == "manifest") {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+        found
+    };
+    let db = Uni::open(dir.path().display().to_string()).build().await?;
+    db.session().run("CREATE (:Before)").await?;
+    db.flush().await?;
+    let snapshot = db.create_snapshot("before").await?;
+    assert_eq!(versions(), Vec::<String>::new(), "premise");
+    for round in 1..=2 {
+        for name in names {
+            db.schema().label(name).apply().await?;
+            let create = format!("CREATE (:{})", quoted(name));
+            db.session().run(create).await?;
+        }
+        db.flush().await?;
+        assert!(versions().len() >= names.len(), "premise, round {round}");
+        for name in names {
+            let nodes = format!("MATCH (n:{}) RETURN count(n) AS c", quoted(name));
+            assert_eq!(count(&db.session(), &nodes).await?, 1, "{name}, {round}");
+        }
+        db.restore_snapshot(&snapshot).await?;
+        assert_eq!(versions(), Vec::<String>::new(), "restored, round {round}");
+    }
+    db.shutdown().await?;
+    Ok(())
+}
+
 /// The property `b.c` of `a` and the property `c` of `` `a.b` `` were both the
 /// column `a.b.c`; then, having both was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

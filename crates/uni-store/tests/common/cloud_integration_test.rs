@@ -357,6 +357,30 @@ async fn test_copy_store_prefix_to_root() -> Result<()> {
     Ok(())
 }
 
+/// The name of a table's directory may hold what a path would escape.
+#[tokio::test]
+async fn copy_store_prefix_keeps_names_as_they_are() -> Result<()> {
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+
+    let src_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dst_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (from, to) in [("Caf\u{e9}", "k\u{f6}pie"), ("a|b~c", ""), ("50%25", "a#b")] {
+        let file = "vertices_Caf\u{e9}|b.lance/1.manifest";
+        let source = Path::parse(format!("{from}/{file}"))?;
+        src_store.put(&source, Bytes::from("x").into()).await?;
+        let (from, to) = (Path::parse(from)?, Path::parse(to)?);
+        assert_eq!(
+            copy_store_prefix(&src_store, &dst_store, &from, &to).await?,
+            1
+        );
+        dst_store
+            .head(&Path::parse(format!("{to}/{file}"))?)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_copy_store_prefix_large_files() -> Result<()> {
     use object_store::memory::InMemory;

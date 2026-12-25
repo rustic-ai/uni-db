@@ -187,6 +187,36 @@ pub(crate) async fn head_versions(storage: &StorageManager) -> Result<BTreeMap<S
     Ok(out)
 }
 
+/// Deletes the index dataset `key`, as [`list`] names it.
+///
+/// # Errors
+/// Its files could not be listed or deleted.
+#[cfg(feature = "lance-backend")]
+pub(crate) async fn delete(storage: &StorageManager, key: &str) -> Result<()> {
+    use anyhow::Context;
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use object_store::path::Path as ObjectStorePath;
+
+    let store = storage.store();
+    // As it is: `Path::from` percent-encodes, and finds nothing of a label
+    // `Caf\u{e9}` or `A|b`.
+    let prefix = ObjectStorePath::parse(key).with_context(|| format!("path of '{key}'"))?;
+    let paths: Vec<ObjectStorePath> = store
+        .list(Some(&prefix))
+        .map_ok(|m| m.location)
+        .try_collect()
+        .await
+        .with_context(|| format!("list index dataset {key}"))?;
+    for path in paths {
+        store
+            .delete(&path)
+            .await
+            .with_context(|| format!("delete {path}"))?;
+    }
+    Ok(())
+}
+
 /// Rolls every index dataset back to the version `target` names, and
 /// deletes those it does not name; returns what it undid.
 ///
@@ -198,9 +228,6 @@ pub(crate) async fn reconcile(
     target: &BTreeMap<String, u64>,
 ) -> Result<Vec<String>> {
     use anyhow::Context;
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-    use object_store::path::Path as ObjectStorePath;
 
     let mut undone = Vec::new();
     for key in list(storage).await? {
@@ -227,20 +254,7 @@ pub(crate) async fn reconcile(
                 // Written by a commit no manifest names: it indexes only rows
                 // the open discards, and is rebuilt from the tables on the
                 // next write.
-                let store = storage.store();
-                let prefix = ObjectStorePath::from(format!("{key}/"));
-                let paths: Vec<ObjectStorePath> = store
-                    .list(Some(&prefix))
-                    .map_ok(|m| m.location)
-                    .try_collect()
-                    .await
-                    .with_context(|| format!("list index dataset {key}"))?;
-                for path in paths {
-                    store
-                        .delete(&path)
-                        .await
-                        .with_context(|| format!("delete {path}"))?;
-                }
+                delete(storage, &key).await?;
                 undone.push(format!("{key} (named by no manifest)"));
             }
         }

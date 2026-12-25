@@ -214,11 +214,8 @@ pub async fn copy_store_prefix(
             .unwrap_or(meta.location.as_ref())
             .trim_start_matches('/');
 
-        let dst_path = if dst_prefix.as_ref().is_empty() {
-            Path::from(relative)
-        } else {
-            Path::from(format!("{}/{}", dst_prefix.as_ref(), relative))
-        };
+        // Both are paths already, which `Path::from` would percent-encode.
+        let dst_path = Path::parse(format!("{}/{relative}", dst_prefix.as_ref()))?;
 
         dst_store.put(&dst_path, bytes.into()).await?;
         copied_count += 1;

@@ -1387,7 +1387,8 @@ label declaration path — `SchemaBuilder::apply`, Cypher `CREATE LABEL`,
 `uni.schema.createLabel`, `Uni::load_schema`, and `ForkSchemaBuilder::apply` — therefore
 **backfills** the new label:
 
-1. **Marker** (primary only): `catalog/label_backfill/{hex(label)}` is written
+1. **Marker** (primary only): `catalog/label_backfill/{record_file(label)}`
+   (`table_names::record_file`; `{hex(label)}` before 7.0.0, still read) is written
    before the label enters the live catalog.
 2. **Catalog**: the label and its batch's properties and indexes are declared
    in memory. Rows are fine catalog-first because the backfill is re-runnable;

@@ -284,6 +284,27 @@ pub(crate) fn cut(name: &str, readable: &str) -> String {
     format!("h{}-{}", &hash[..CUT_HASH], &readable[..end])
 }
 
+/// The name of a file that is kept for `name` and says inside whose it is.
+///
+/// For what is no table and no index: a marker, a record. It is a [`cut`] name
+/// at any length, in letters, digits, `_` and `-` of ASCII, so every store
+/// takes it as it is, and no other name has it, in any case. It does not lead
+/// back to `name`: write `name` into the file.
+///
+/// # Examples
+///
+/// ```
+/// use uni_store::backend::table_names::record_file;
+///
+/// assert!(record_file("Paper").ends_with("-x-Paper"));
+/// assert_ne!(record_file("Paper"), record_file("paper"));
+/// assert!(record_file(&"a/b#1".repeat(1_000)).len() < 200);
+/// ```
+#[must_use]
+pub fn record_file(name: &str) -> String {
+    cut(name, &escaped(name))
+}
+
 /// Digits of the hash in a [`cut`] name.
 const CUT_HASH: usize = 32;
 

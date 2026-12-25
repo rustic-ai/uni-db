@@ -940,15 +940,26 @@ const LABEL_BACKFILL_VID_CHUNK: usize = 10_000;
 /// writes.
 const LABEL_BACKFILL_MARKER_DIR: &str = "catalog/label_backfill";
 
-/// Marker path for `label`. Hex-encoded: a schemaless label is any string, and
-/// a `/` in it would otherwise nest the path.
+/// Marker path for `label`, which the marker holds.
 fn label_backfill_marker_path(label: &str) -> object_store::path::Path {
+    let file = table_names::record_file(label);
+    object_store::path::Path::from(format!("{LABEL_BACKFILL_MARKER_DIR}/{file}"))
+}
+
+/// Where releases before 7.0.0 put the marker of `label`: under all of its
+/// bytes in hex, if a file could have that name.
+fn old_label_backfill_marker_path(label: &str) -> Option<object_store::path::Path> {
     use std::fmt::Write as _;
-    let mut name = String::with_capacity(label.len() * 2);
-    for b in label.as_bytes() {
-        let _ = write!(name, "{b:02x}");
+    const LONGEST_FILE_NAME: usize = 255;
+    if label.len() * 2 > LONGEST_FILE_NAME {
+        return None;
     }
-    object_store::path::Path::from(format!("{LABEL_BACKFILL_MARKER_DIR}/{name}"))
+    let mut file = String::with_capacity(label.len() * 2);
+    for b in label.as_bytes() {
+        let _ = write!(file, "{b:02x}");
+    }
+    let path = format!("{LABEL_BACKFILL_MARKER_DIR}/{file}");
+    Some(object_store::path::Path::from(path))
 }
 
 /// Whether storage option `key` carries a credential (an access key, secret,
@@ -2556,7 +2567,8 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Retire the marker [`Self::mark_label_backfill_pending`] wrote.
+    /// Retire the marker [`Self::mark_label_backfill_pending`] wrote, and one
+    /// that an earlier release left.
     ///
     /// # Errors
     ///
@@ -2566,10 +2578,14 @@ impl StorageManager {
         if self.fork_scope.is_some() {
             return Ok(());
         }
-        match self.store.delete(&label_backfill_marker_path(label)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+        let old = old_label_backfill_marker_path(label);
+        for path in old.into_iter().chain([label_backfill_marker_path(label)]) {
+            match self.store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
     }
 
     /// Finish every label backfill a crash interrupted (#304).
@@ -2629,7 +2645,8 @@ impl StorageManager {
                     }
                 }
             }
-            self.clear_label_backfill_marker(&label).await?;
+            // Wherever a release put it.
+            self.store.delete(&meta.location).await?;
         }
         Ok(recovered)
     }
@@ -8400,6 +8417,55 @@ mod label_backfill_tests {
             sm.recover_label_backfills().await.unwrap().is_empty(),
             "markers cleared"
         );
+    }
+
+    /// The file of a marker needs no more room for a longer label, and one that
+    /// an earlier release wrote, under the label in hex, is found and cleared.
+    #[tokio::test]
+    async fn markers_of_any_label_and_of_earlier_releases_are_found() {
+        use object_store::ObjectStoreExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (schema_manager, sm) = manager(&dir).await;
+        write_main(
+            &sm,
+            &[(Vid::new(7), labels(&["L"]), props("seven"), false, 1)],
+        )
+        .await;
+        let markers = || async {
+            let prefix = object_store::path::Path::from(LABEL_BACKFILL_MARKER_DIR);
+            let listed = sm.store.list_with_delimiter(Some(&prefix)).await.unwrap();
+            listed.objects.len()
+        };
+
+        let names = [
+            "L".repeat(126),
+            "L".repeat(5_000),
+            "\u{65e5}".repeat(90),
+            "a/b".to_owned(),
+            "a#1".to_owned(),
+            "l".to_owned(),
+            "L".to_owned(),
+            " ".to_owned(),
+            "Caf\u{e9}|".to_owned(),
+        ];
+        for name in &names {
+            sm.mark_label_backfill_pending(name).await.unwrap();
+        }
+        assert_eq!(markers().await, names.len(), "each has its own");
+        for name in &names {
+            sm.clear_label_backfill_marker(name).await.unwrap();
+        }
+        assert_eq!(markers().await, 0);
+
+        let old = old_label_backfill_marker_path("L").unwrap();
+        assert_eq!(old.as_ref(), "catalog/label_backfill/4c");
+        sm.store.put(&old, "L".into()).await.unwrap();
+        declare_l(&schema_manager);
+        assert_eq!(
+            sm.recover_label_backfills().await.unwrap(),
+            vec![("L".to_string(), 1)]
+        );
+        assert_eq!(markers().await, 0, "the old marker is cleared");
     }
 
     /// The row count a NOT NULL declaration consults includes vertices that

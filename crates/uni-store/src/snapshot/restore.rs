@@ -493,12 +493,9 @@ mod index_datasets {
     use std::collections::BTreeMap;
 
     use anyhow::{Context, Result};
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-    use object_store::path::Path as ObjectStorePath;
 
     use crate::snapshot::manager::RestorePoint;
-    use crate::storage::index_datasets::list;
+    use crate::storage::index_datasets::{delete, list};
     use crate::storage::manager::StorageManager;
 
     fn uri(storage: &StorageManager, rel: &str) -> String {
@@ -577,20 +574,7 @@ mod index_datasets {
                     // Created after the snapshot, so it indexes only rows the
                     // rewind removed. Whatever index it belongs to is rebuilt
                     // or recreated on the next write.
-                    let store = storage.store();
-                    let prefix = ObjectStorePath::from(format!("{rel}/"));
-                    let paths: Vec<ObjectStorePath> = store
-                        .list(Some(&prefix))
-                        .map_ok(|m| m.location)
-                        .try_collect()
-                        .await
-                        .with_context(|| format!("list index dataset {rel}"))?;
-                    for path in paths {
-                        store
-                            .delete(&path)
-                            .await
-                            .with_context(|| format!("delete {path}"))?;
-                    }
+                    delete(storage, &rel).await?;
                     // Gone: a dataset created under its name starts again.
                     storage.read_cut().forget(&rel);
                 }
