@@ -160,18 +160,24 @@ pub enum Capability {
     // ---- Resource quotas ----
     // Ceilings, not permissions: see `CapabilitySet::intersect`. Serialized
     // with the number as `value`: `{"kind": "memory-bytes", "value": 65536}`.
-    /// Maximum wasm linear memory per instance.
+    /// Maximum linear memory per WebAssembly instance, or size of one value of a
+    /// Rhai script; see [`crate::limits`] for which runtime enforces what.
     MemoryBytes(#[serde(with = "quota_value")] u64),
-    /// Maximum wasmtime fuel per call.
+    /// Maximum WebAssembly fuel per call, or operations per Rhai script function.
     FuelPerCall(#[serde(with = "quota_value")] u64),
     /// Maximum wall-clock milliseconds per call.
     WallClockMillisPerCall(#[serde(with = "quota_value")] u64),
-    /// Maximum concurrent instances in the wasm pool.
+    /// Maximum calls into the plugin at once, which is also the number of
+    /// WebAssembly instances kept for it.
     ConcurrentInstances(#[serde(with = "quota_value")] u32),
     /// Maximum total memory across all instances.
     TotalMemoryBytes(#[serde(with = "quota_value")] u64),
     /// Cap on rows yielded by a procedure.
     MaxResultRows(#[serde(with = "quota_value")] u64),
+    /// Maximum bytes one call returns.
+    MaxOutputBytes(#[serde(with = "quota_value")] u64),
+    /// Maximum nesting of the functions of a Rhai script.
+    MaxCallDepth(#[serde(with = "quota_value")] u32),
     /// Cap on GraphCompute native-work units per invocation (proposal §12).
     GraphComputeWork(#[serde(with = "quota_value")] u64),
     /// Cap on GraphCompute handle-arena bytes per invocation (proposal §12).
@@ -432,6 +438,8 @@ fn is_quota(c: &Capability) -> bool {
             | Capability::ConcurrentInstances(_)
             | Capability::TotalMemoryBytes(_)
             | Capability::MaxResultRows(_)
+            | Capability::MaxOutputBytes(_)
+            | Capability::MaxCallDepth(_)
             | Capability::GraphComputeWork(_)
             | Capability::GraphComputeArenaBytes(_)
     )
@@ -689,7 +697,7 @@ const GRANTABLE_NAMES: &[&str] = &[
 ];
 
 /// Names of resource-quota capabilities — grantable only with a numeric value,
-/// via the plugin manifest, never a bare grant string (bucket C).
+/// never by a bare grant string (bucket C).
 const QUOTA_NAMES: &[&str] = &[
     "BackgroundJob",
     "MemoryBytes",
@@ -698,6 +706,8 @@ const QUOTA_NAMES: &[&str] = &[
     "ConcurrentInstances",
     "TotalMemoryBytes",
     "MaxResultRows",
+    "MaxOutputBytes",
+    "MaxCallDepth",
     "GraphComputeWork",
     "GraphComputeArenaBytes",
 ];
@@ -734,8 +744,8 @@ pub enum GrantError {
     },
     /// The capability is a resource quota needing a numeric value.
     #[error(
-        "grant `{name}` is a resource quota; declare it with a value in the \
-         plugin manifest `capabilities:` list, not as a bare grant"
+        "grant `{name}` is a resource quota and needs a value: set it with the \
+         `limits` of the load, not as a bare grant"
     )]
     Quota {
         /// The canonical capability name.
@@ -808,6 +818,8 @@ impl Capability {
             Capability::ConcurrentInstances(_) => "ConcurrentInstances",
             Capability::TotalMemoryBytes(_) => "TotalMemoryBytes",
             Capability::MaxResultRows(_) => "MaxResultRows",
+            Capability::MaxOutputBytes(_) => "MaxOutputBytes",
+            Capability::MaxCallDepth(_) => "MaxCallDepth",
             Capability::GraphComputeWork(_) => "GraphComputeWork",
             Capability::GraphComputeArenaBytes(_) => "GraphComputeArenaBytes",
         }
@@ -845,7 +857,7 @@ impl Capability {
     /// # Errors
     ///
     /// Returns [`GrantError::Quota`] for a resource-quota name (bucket C, needs a
-    /// value declared in the manifest), [`GrantError::Internal`] for an
+    /// value), [`GrantError::Internal`] for an
     /// internal / first-party capability (bucket D and `PluginDeclare`), and
     /// [`GrantError::Unknown`] for an unrecognized name.
     pub fn parse_grant(s: &str) -> Result<Self, GrantError> {
@@ -1090,6 +1102,8 @@ mod tests {
             Capability::ConcurrentInstances(0),
             Capability::TotalMemoryBytes(0),
             Capability::MaxResultRows(0),
+            Capability::MaxOutputBytes(0),
+            Capability::MaxCallDepth(0),
             Capability::GraphComputeWork(0),
             Capability::GraphComputeArenaBytes(0),
         ]

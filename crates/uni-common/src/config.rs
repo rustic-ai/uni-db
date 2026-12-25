@@ -141,6 +141,99 @@ impl Default for WriteThrottleConfig {
     }
 }
 
+/// What one call into a guest plugin may use, whichever runtime runs it.
+///
+/// A guest plugin is one loaded from Rhai, WebAssembly (component or Extism)
+/// or Python source; a native Rust plugin runs unlimited. A field that is
+/// `None` leaves the runtime's own default in force, and a single load may then
+/// be given any value. A field that is set is both the default and the ceiling
+/// of every load: a load, or a plugin's manifest, may lower it and is refused
+/// when it asks for more. Zero is refused.
+///
+/// Not every runtime can enforce every limit. Loading a plugin whose runtime
+/// cannot enforce a limit that is set fails; it is never loaded without it.
+///
+/// | limit | Rhai | WebAssembly | Python |
+/// |---|---|---|---|
+/// | `call_timeout` | 30 s | 30 s | 30 s |
+/// | `fuel_per_call` | 10 000 000 operations | not metered | refused |
+/// | `max_memory_bytes` | per value: 64 MiB of text, 4 Mi array and 1 Mi map entries | 1 GiB per instance | refused |
+/// | `max_output_bytes` | 1 GiB | 1 GiB | 1 GiB |
+/// | `max_call_depth` | 64 (also the most) | refused | refused |
+/// | `max_concurrent_calls` | not limited | 16 | not limited |
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use uni_common::{PluginLimits, UniConfig};
+///
+/// let config = UniConfig {
+///     plugin_limits: PluginLimits {
+///         call_timeout: Some(Duration::from_secs(5)),
+///         ..PluginLimits::default()
+///     },
+///     ..UniConfig::default()
+/// };
+/// assert!(config.unsupported_option().is_none());
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginLimits {
+    /// Wall-clock time of one call. A call covers one batch of rows of a scalar
+    /// function or an aggregate, or one run of a procedure or an algorithm.
+    pub call_timeout: Option<Duration>,
+
+    /// Instructions of one call: Rhai operations of one script function call,
+    /// or WebAssembly fuel.
+    pub fuel_per_call: Option<u64>,
+
+    /// Memory of one plugin instance; for Rhai, of any one value.
+    pub max_memory_bytes: Option<u64>,
+
+    /// Bytes one call may return.
+    pub max_output_bytes: Option<u64>,
+
+    /// Script functions that may be active at once in one call.
+    pub max_call_depth: Option<u32>,
+
+    /// Calls of one plugin that may run at once. A call over it fails; it does
+    /// not wait, so that a plugin calling itself through a query cannot
+    /// deadlock.
+    pub max_concurrent_calls: Option<u32>,
+}
+
+impl PluginLimits {
+    /// The first limit set to zero, by field name.
+    ///
+    /// Zero would mean "never run" to one runtime and "no limit" to another,
+    /// so no one accepts it.
+    #[must_use]
+    pub fn zero_limit(&self) -> Option<&'static str> {
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = self;
+        [
+            // Milliseconds are the unit every runtime takes.
+            (
+                "call_timeout",
+                call_timeout.is_some_and(|t| t.as_millis() == 0),
+            ),
+            ("fuel_per_call", *fuel_per_call == Some(0)),
+            ("max_memory_bytes", *max_memory_bytes == Some(0)),
+            ("max_output_bytes", *max_output_bytes == Some(0)),
+            ("max_call_depth", *max_call_depth == Some(0)),
+            ("max_concurrent_calls", *max_concurrent_calls == Some(0)),
+        ]
+        .into_iter()
+        .find_map(|(name, zero)| zero.then_some(name))
+    }
+}
+
 /// Single-writer lease and lock timing.
 #[derive(Clone, Debug)]
 pub struct WriterLeaseConfig {
@@ -886,6 +979,10 @@ pub struct UniConfig {
     /// [`CrdtDecodeMode::Lenient`] quarantines it: logged, returned unchanged.
     /// Writes always reject an invalid CRDT payload regardless of this.
     pub crdt_decode_mode: CrdtDecodeMode,
+
+    /// Ceilings on one call into a guest plugin (default: none set, so each
+    /// runtime's own default applies). See [`PluginLimits`].
+    pub plugin_limits: PluginLimits,
 }
 
 impl Default for UniConfig {
@@ -973,6 +1070,7 @@ impl Default for UniConfig {
             ec_flush_interval: Duration::from_secs(1),
             ec_flush_threshold: 10_000,
             crdt_decode_mode: CrdtDecodeMode::Strict,
+            plugin_limits: PluginLimits::default(),
         }
     }
 }
@@ -988,11 +1086,20 @@ impl UniConfig {
     /// `(field, message)`; `None` when every setting can be.
     ///
     /// `Uni` build refuses the configuration with `UniError::InvalidArgument`
-    /// when this is `Some`. Today the one such setting is
-    /// `compaction.worker_threads` other than 1.
+    /// when this is `Some`: a `compaction.worker_threads` other than 1, or a
+    /// limit of `plugin_limits` set to zero.
     pub fn unsupported_option(&self) -> Option<(&'static str, String)> {
         #[expect(deprecated, reason = "reads the deprecated field only to refuse it")]
         let worker_threads = self.compaction.worker_threads;
+        if let Some(limit) = self.plugin_limits.zero_limit() {
+            return Some((
+                "plugin_limits",
+                format!(
+                    "plugin_limits.{limit} must be greater than zero; leave it unset for the \
+                     default of each plugin runtime"
+                ),
+            ));
+        }
         (worker_threads != 1).then(|| {
             (
                 "compaction.worker_threads",
@@ -1442,5 +1549,51 @@ mod cloud_config_tests {
             sas_token: None,
         };
         assert_eq!(cfg.to_url(), "az://cont");
+    }
+}
+
+#[cfg(test)]
+mod plugin_limit_tests {
+    use super::*;
+
+    #[test]
+    fn each_limit_of_zero_refuses_the_config() {
+        let zero = [
+            PluginLimits {
+                call_timeout: Some(Duration::from_micros(999)),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                fuel_per_call: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_memory_bytes: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_output_bytes: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_call_depth: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_concurrent_calls: Some(0),
+                ..PluginLimits::default()
+            },
+        ];
+        for plugin_limits in zero {
+            let limit = plugin_limits.zero_limit().expect("one limit is zero");
+            let config = UniConfig {
+                plugin_limits,
+                ..UniConfig::default()
+            };
+            let (field, message) = config.unsupported_option().expect("refused");
+            assert_eq!(field, "plugin_limits");
+            assert!(message.contains(limit), "{message}");
+        }
+        assert_eq!(PluginLimits::default().zero_limit(), None);
     }
 }

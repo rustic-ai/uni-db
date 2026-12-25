@@ -412,8 +412,13 @@ impl AlgoSession {
     /// and non-convergence `IterationLimit` (proposal §5.2).
     #[must_use]
     pub fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
-        self.deadline = deadline;
+        self.set_deadline(deadline);
         self
+    }
+
+    /// [`Self::with_deadline`] for a session already shared with its guest.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
     }
 
     /// Declares the columns the guest is required to `emit` (the host-generated

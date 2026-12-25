@@ -301,6 +301,20 @@ pub enum UniError {
         message: String,
     },
 
+    /// A call into a guest plugin went over one of its limits and was stopped.
+    ///
+    /// The limits come from `UniConfig::plugin_limits`, the load call and the
+    /// plugin's manifest, whichever is lowest; `message` gives the value in
+    /// force. The statement fails, and one that writes leaves its transaction
+    /// rollback-only. Running the same call again fails the same way, except
+    /// for [`PluginLimit::ConcurrentCalls`].
+    #[error("plugin '{plugin}' exceeded its {limit} limit: {message}")]
+    PluginLimitExceeded {
+        plugin: String,
+        limit: PluginLimit,
+        message: String,
+    },
+
     /// A synchronous trigger returned `TriggerOutcome::Reject` (or `Err`)
     /// during a `BeforeMutation` / `BeforeCommit` phase, aborting commit.
     #[error("Trigger '{trigger}' rejected commit: {reason}")]
@@ -905,6 +919,9 @@ pub enum PluginRefusal {
     /// compile (a syntax error, a reference outside the event row, a call to a
     /// function nothing registers).
     TriggerPredicate,
+    /// The plugin's manifest asks for more than the host allows of a limit
+    /// (`UniConfig::plugin_limits`, or the limits of the load).
+    LimitAboveHost,
 }
 
 impl PluginRefusal {
@@ -924,11 +941,59 @@ impl PluginRefusal {
             Self::ManifestMismatch => "manifest_mismatch",
             Self::GuestReload => "guest_reload",
             Self::TriggerPredicate => "trigger_predicate",
+            Self::LimitAboveHost => "limit_above_host",
         }
     }
 }
 
 impl std::fmt::Display for PluginRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which limit of a guest plugin a call exceeded.
+///
+/// Carried by [`UniError::PluginLimitExceeded`]. Each is set by the field of
+/// `UniConfig::plugin_limits` that [`Self::as_str`] names, except
+/// [`Self::ResultRows`], which only a `MaxResultRows` grant sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PluginLimit {
+    /// Wall-clock time of one call.
+    CallTimeout,
+    /// Script operations, or WebAssembly fuel, of one call.
+    Fuel,
+    /// Memory of one instance, or of one script value.
+    Memory,
+    /// Bytes one call returned.
+    OutputBytes,
+    /// Script functions active at once.
+    CallDepth,
+    /// Calls of the plugin running at once.
+    ConcurrentCalls,
+    /// Rows one procedure call returned.
+    ResultRows,
+}
+
+impl PluginLimit {
+    /// The option that sets the limit (`"call_timeout"`, `"fuel_per_call"`,
+    /// ...), stable for non-Rust callers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CallTimeout => "call_timeout",
+            Self::Fuel => "fuel_per_call",
+            Self::Memory => "max_memory_bytes",
+            Self::OutputBytes => "max_output_bytes",
+            Self::CallDepth => "max_call_depth",
+            Self::ConcurrentCalls => "max_concurrent_calls",
+            Self::ResultRows => "max_result_rows",
+        }
+    }
+}
+
+impl std::fmt::Display for PluginLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1461,6 +1526,15 @@ impl UniError {
             } => Self::PluginRefused {
                 plugin: plugin.clone(),
                 reason: *reason,
+                message: message.clone(),
+            },
+            Self::PluginLimitExceeded {
+                plugin,
+                limit,
+                message,
+            } => Self::PluginLimitExceeded {
+                plugin: plugin.clone(),
+                limit: *limit,
                 message: message.clone(),
             },
             Self::TriggerRejected { trigger, reason } => Self::TriggerRejected {

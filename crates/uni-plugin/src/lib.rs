@@ -69,6 +69,7 @@ pub mod hex;
 pub mod host;
 pub mod host_services;
 pub mod lifecycle;
+pub mod limits;
 pub mod manifest;
 pub mod metered;
 pub mod observability;
@@ -83,6 +84,7 @@ pub mod surfaces;
 pub mod traits;
 pub mod url_pattern;
 pub mod verify;
+pub mod watchdog;
 pub mod wire_manifest;
 
 #[doc(inline)]

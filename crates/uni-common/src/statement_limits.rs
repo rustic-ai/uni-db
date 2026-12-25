@@ -119,7 +119,15 @@ impl StatementLimits {
         self.interrupted.as_ref().and_then(|f| f())
     }
 
-    fn check(&self) -> Result<(), UniError> {
+    /// Fails if the statement must stop.
+    ///
+    /// For work that a statement started and that another thread watches;
+    /// code on the statement's own thread asks the free function [`check`].
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::Timeout`] or [`UniError::Cancelled`].
+    pub fn check(&self) -> Result<(), UniError> {
         match self.interrupted() {
             None => Ok(()),
             Some(Interrupt::Cancelled) => Err(UniError::Cancelled),
