@@ -2076,34 +2076,13 @@ impl BulkWriter {
         Err(last)
     }
 
-    /// Bring the published tables' fixed indexes and in-memory label index up
-    /// to date with the rows this load made visible.
+    /// Bring the published tables' fixed indexes up to date with the rows this
+    /// load made visible. Their labels were registered by [`show_load`].
     async fn index_published_rows(&mut self) -> Result<()> {
         let backend = self.backend.storage.head_backend();
 
         let mut labels: Vec<String> = self.written_vids.keys().cloned().collect();
         labels.sort();
-
-        // Register the labels of the rows just made visible (#269).
-        //
-        // `VidLabelsIndex` is populated at startup from the main vertex table
-        // and thereafter only by `flush_to_l1`. Bulk rows go straight to Lance
-        // and reach neither, so on the inserting handle every one of them
-        // missed the index — and `get_batch_vertex_props` answers a miss by
-        // scanning *every declared label* (#264). Correct, and a fan-out
-        // proportional to the schema. A reopen hid it, because the startup
-        // rebuild reads the table these rows are already in. Registering here
-        // is what makes the inserting handle agree with a reopened one; doing
-        // it only now, after the rows are visible, keeps an aborted load from
-        // leaving entries behind. In memory and infallible, so it comes before
-        // the index builds that can fail.
-        for (label, vids) in self.written_vids.drain() {
-            for vid in vids {
-                self.backend
-                    .storage
-                    .update_vid_labels_index(vid, vec![label.clone()]);
-            }
-        }
 
         for label in &labels {
             // Create default scalar indexes (_vid, _uid), which are critical
@@ -2850,7 +2829,12 @@ impl BulkWriter {
             .into());
         }
         let visible = hold.is_some();
-        show_load(&self.backend.storage, hold, &self.touched_edge_types);
+        show_load(
+            &self.backend.storage,
+            hold,
+            &self.touched_edge_types,
+            &mut self.written_vids,
+        );
         self.offer_held_keys();
         if let Some(entry) = self.entry.take() {
             entry.shown();
@@ -3161,11 +3145,26 @@ async fn flush_l0_if_buffered(writer: &Writer) -> Result<()> {
 /// Show a load hidden by [`BulkWriter::hide_load`], dropping -- under the
 /// gate's lock, so no reader sees the load without them dropped -- the cached
 /// adjacency CSRs of its edge types, which were built without its edges.
+///
+/// First it registers the labels of the load's vertices, `written_vids` by
+/// label, which it empties. `VidLabelsIndex` learns of vertices from
+/// `flush_to_l1`, and bulk rows go straight to storage (#269): a traversal of
+/// an undeclared type drops an end it knows no labels for, and
+/// `get_batch_vertex_props` scans every declared label for it (#264). Every
+/// table is published by now, so nothing can fail between this and the
+/// release, and an entry for a vertex that no reader sees yet changes nothing.
+/// After the release it could overwrite the labels someone gave the vertex.
 pub(crate) fn show_load(
     storage: &StorageManager,
     hold: Option<GateHold>,
     edge_types: &HashSet<String>,
+    written_vids: &mut HashMap<String, Vec<Vid>>,
 ) {
+    for (label, vids) in written_vids.iter_mut() {
+        for vid in vids.drain(..) {
+            storage.update_vid_labels_index(vid, vec![label.clone()]);
+        }
+    }
     let Some(hold) = hold else {
         return;
     };
@@ -3181,6 +3180,8 @@ pub(crate) fn show_load(
             }
         }
     });
+    // Test-only seam: the load is visible, and nothing after it has run.
+    fail::fail_point!("bulk::after-show");
 }
 
 /// The background completion of a committed load whose publish `commit` could
@@ -3188,8 +3189,8 @@ pub(crate) fn show_load(
 ///
 /// Retries [`flush_intent::publish_records`] -- the exactly-once path recovery
 /// takes at open -- with exponential backoff, keeping the load hidden until
-/// every table is published. Then it does what recovery would: shows the load,
-/// registers its vertices' labels, marks the labels' user indexes `Stale`,
+/// every table is published. Then it does what recovery would: shows the load
+/// with its vertices' labels, marks the labels' user indexes `Stale`,
 /// writes the receipt and deletes the marker. It stops when the database shuts
 /// down, leaving the load hidden and its marker for the next open.
 pub(crate) struct Redrive {
@@ -3309,7 +3310,12 @@ impl Redrive {
 
     async fn finish(mut self) {
         let visible = self.hold.is_some();
-        show_load(&self.storage, self.hold.take(), &self.edge_types);
+        show_load(
+            &self.storage,
+            self.hold.take(),
+            &self.edge_types,
+            &mut self.written_vids,
+        );
         if let Some(writer) = &self.writer {
             // A map built while the load was hidden lacks its rows.
             writer.l0_manager.key_candidates().invalidate();
@@ -3343,12 +3349,6 @@ impl Redrive {
                 })
                 .await;
             events = delivery;
-        }
-        for (label, vids) in std::mem::take(&mut self.written_vids) {
-            for vid in vids {
-                self.storage
-                    .update_vid_labels_index(vid, vec![label.clone()]);
-            }
         }
         // Every staged file is referenced by a table version now.
         self.staged_holds.clear();

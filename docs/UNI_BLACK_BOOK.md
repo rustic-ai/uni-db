@@ -2642,8 +2642,10 @@ the resulting fragments in the writer; no table version references them.
 `commit()` then *publishes* them, one Append commit per table, re-based onto the
 table's current version under the per-table write lock, in a fixed order:
 per-label vertex tables, `vertices`, `edges` (`main_edges`), then each touched
-edge type's `fwd`/`bwd` delta. Only after that are the fixed indexes built and
-the published VIDs registered in `VidLabelsIndex`. `abort()` — or dropping the
+edge type's `fwd`/`bwd` delta. Only after that are the published VIDs registered
+in `VidLabelsIndex`, then the load is shown (`show_load`), and then the fixed
+indexes are built. Registered after it was shown, the vertices were for a moment
+dropped as ends of an undeclared relationship type. `abort()` — or dropping the
 writer — discards files nobody can reach; it touches no table.
 
 The previous design appended every flush into the live tables and made `abort()`
@@ -2713,8 +2715,8 @@ Invariants:
   (committed), and the load is handed to a background re-drive (`Redrive` in
   `uni-bulk/src/bulk.rs`): it retries `publish_records` with exponential
   backoff (200 ms doubling to 30 s), keeps the load hidden behind the
-  visibility gate (below) until every table is published, then shows it,
-  registers its vertices in `VidLabelsIndex`, re-checks declared endpoints
+  visibility gate (below) until every table is published, then registers its
+  vertices in `VidLabelsIndex`, shows it, re-checks declared endpoints
   (below), marks the labels' user indexes `Stale`, flushes L0 if it holds rows
   and raises the snapshot ceiling to the load's version, writes the receipt
   and deletes the marker. It is tracked by the database's
@@ -3369,6 +3371,7 @@ VidLabelsIndex {
     label_counts: Arc<HashMap<String, usize>>,
     len: usize,
     read_at: Option<u64>, // the version of `vertices` it is exactly what holds
+    settled: Option<SettledRows>, // which rows that version has, by its manifest
 }
 ```
 
@@ -3386,16 +3389,27 @@ Rebuilt from the main vertex table on database open. Updated incrementally on wr
 
 It has to go where the rows a handle reads go, since a schemaless expansion drops a target it
 has no labels for (`GraphTraverseMainExec`), and a typed one judges a target by labels that may be
-another vertex's. So it is read again, in a pass over the table, when they move without a write of
-the handle's own:
+another vertex's. So it is read again when they move without a write of the handle's own:
 
 - a fork that is opened again (`UniInner::at_fork`). The copy of the parent's index has no vertex the
   fork flushed, and has those the parent wrote since the fork point under the same VIDs. A fork
-  created just now keeps the copy if the parent's table is still at the version it was branched at;
+  created just now keeps the copy if the parent's table is still at the version it was branched at.
+  Otherwise `follow_fork_point` reads the vertices with a row at or above the fork point's version
+  in either table, through the fork. If the two then differ in how many older rows they have (a load
+  of the parent begun before the fork point was shown after it), it reads the whole table;
 - a read-only handle that moves to a newer manifest (`StorageManager::read_at`), unless `read_at` says
-  the index is of the version the manifest names;
-- an open that undid commits on the table (`reconcile_read_cut`, `discard_unpublished_first_flush`),
-  and a restore.
+  the index is of the version the manifest names. Rows are only added to `vertices` between two
+  restores, deletions included, so it reads the vertices with a row above the last manifest's
+  ceiling or of a load that one left out (`newer_labels`). It reads the whole table after a restore
+  (`SnapshotManifest::restores` differs), if the rows do not add up, or above 100,000 new ones.
+  Finding the rows still scans the `_vid` and `_version` columns. Statements that find the handle
+  behind at the same time wait for one of them to move it;
+- an open that undid commits on the table or completed a load's (`reconcile_read_cut`,
+  `discard_unpublished_first_flush`);
+- a restore, whose labels are read before its manifest is published and swapped in with it
+  (`replace_vid_labels_at_publish`).
+
+`StorageManager::vid_labels_passes` counts the reads of the whole table.
 
 An index read again shares its unchanged shards with the one it replaces (`share_with`).
 
@@ -9183,12 +9197,13 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
    in-memory change and its widening), saves the catalog and fsyncs it.
    Property renames and drops are catalog-only, so rewinding the catalog undoes
    them against the rolled-back columns.
-5. Publish the new manifest as `latest` (fsynced) and cache it.
+5. Publish the new manifest as `latest` (fsynced) and cache it. The labels of the
+   rewound vertices replace the `VidLabelsIndex` in the same step; a stale entry
+   made a traversal's target-label check reject a relabelled vertex.
 6. Drop in-memory state: `AdjacencyManager::reset` (Main CSRs, overlay, frozen
    segments and shadow CSR -- flushed edges stay in the overlay until a
    compaction, so dropping the Main CSR alone kept serving removed edges),
-   `StorageManager::reload_vid_labels_index` (in place; a stale entry made a
-   traversal's target-label check reject a relabelled vertex), the property,
+   the property,
    backend and cardinality caches. `CommitRegistry::fence` clears the OCC log,
    advances the sequence by two and keeps one empty entry, so any transaction
    whose read sequence predates the restore fails its commit check with

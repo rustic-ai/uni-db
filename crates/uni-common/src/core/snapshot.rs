@@ -40,6 +40,12 @@ pub struct SnapshotManifest {
     /// EID counterpart of [`next_vid`](Self::next_vid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_eid: Option<u64>,
+    /// How many restores the store has been through. Only a restore takes
+    /// rows out of a published table, so between two manifests with the same
+    /// count the later one has every row of the earlier. Zero in a manifest
+    /// an older binary wrote.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restores: u64,
     /// The read cut: the Lance version of every table and index dataset
     /// that readers of this manifest read. Keys are backend table names and,
     /// for index datasets, their paths under the table root
@@ -73,6 +79,11 @@ pub type LabelSnapshot = EntitySnapshot;
 /// Snapshot counters for an edge type. Alias of [`EntitySnapshot`].
 pub type EdgeSnapshot = EntitySnapshot;
 
+/// Whether serde leaves out [`SnapshotManifest::restores`].
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
 impl SnapshotManifest {
     pub fn new(snapshot_id: String, schema_version: u32) -> Self {
         Self {
@@ -89,6 +100,7 @@ impl SnapshotManifest {
             unpublished_bulk_versions: Vec::new(),
             next_vid: None,
             next_eid: None,
+            restores: 0,
             tables: std::collections::BTreeMap::new(),
         }
     }

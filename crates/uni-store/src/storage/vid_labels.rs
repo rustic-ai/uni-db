@@ -40,6 +40,26 @@ pub struct VidLabelsIndex {
     /// The version of the main vertex table whose labels these are; `None`
     /// once a VID was changed since, or if it was never known.
     read_at: Option<u64>,
+    /// What tells the rows of a later version from those of `read_at`.
+    settled: Option<SettledRows>,
+}
+
+/// The rows of a version of the main vertex table that a manifest names.
+///
+/// Rows are only added to that table until a restore, so a later version has
+/// these and others. The others are newer than `hwm` or of a load in
+/// `unpublished`, by what a manifest says of itself. If the rest does not
+/// number `rows`, it named more than it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledRows {
+    /// How many there are.
+    pub rows: usize,
+    /// `SnapshotManifest::version_high_water_mark`.
+    pub hwm: u64,
+    /// `SnapshotManifest::unpublished_bulk_versions`.
+    pub unpublished: Vec<u64>,
+    /// `SnapshotManifest::restores`.
+    pub restores: u64,
 }
 
 impl VidLabelsIndex {
@@ -55,6 +75,7 @@ impl VidLabelsIndex {
             label_counts: Arc::new(HashMap::with_capacity(num_labels)),
             len: 0,
             read_at: None,
+            settled: None,
         }
     }
 
@@ -67,6 +88,16 @@ impl VidLabelsIndex {
     /// Says that this index is what `version` of the main vertex table holds.
     pub fn set_read_at(&mut self, version: u64) {
         self.read_at = Some(version);
+    }
+
+    /// The rows this index was read from, if a manifest told what they are.
+    pub fn settled(&self) -> Option<&SettledRows> {
+        self.settled.as_ref()
+    }
+
+    /// Says which rows [`Self::read_at`] has.
+    pub fn set_settled(&mut self, rows: SettledRows) {
+        self.settled = Some(rows);
     }
 
     /// Shares with `other` every shard in which both have the same.
@@ -94,6 +125,7 @@ impl VidLabelsIndex {
     /// The shard holding `vid`, unshared from every clone.
     fn shard_mut(&mut self, vid: Vid) -> &mut Shard {
         self.read_at = None;
+        self.settled = None;
         Arc::make_mut(self.shards.entry(Self::shard_of(vid)).or_default())
     }
 

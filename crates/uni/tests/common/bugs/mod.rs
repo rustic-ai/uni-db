@@ -323,6 +323,10 @@ pub mod equal_values_are_one;
 #[cfg(all(unix, feature = "failpoints"))]
 pub mod long_names_crash_recovery;
 
+// Vertex labels held in memory are those of the rows a handle reads.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod labels_follow_the_rows_read;
+
 // A null is one group, however it was stored or computed.
 pub mod nulls_are_one_group;
 

@@ -17,6 +17,7 @@
 # without this file is a failure. The fault model draws `ArmFailpoint` targets
 # from here, so a new failpoint enters its search space by being listed.
 backup::after-latest bare
+bulk::after-show bare
 bulk::commit::after-committed-marker bare
 bulk::commit::before-commit-point error
 bulk::commit::complete-publish error
@@ -76,6 +77,7 @@ nested_fork_before_branch bare
 nontx::after-capture bare
 nontx::edge-before-write bare
 property_manager::scan error
+restore::after-publish bare
 restore::after-table bare
 restore::table-fail error
 schema::save::before-put error

@@ -866,25 +866,6 @@ impl UniInner {
             self.storage
                 .at_fork_with_schema(scope.clone(), merged_schema.clone()),
         );
-        // The fork's view of its vertices' labels began as a copy of the
-        // parent's, which has none of the vertices the fork flushed in an
-        // earlier session, and has those the parent wrote since the fork
-        // point, under the same ids. The copy was taken above, and a flush
-        // commits before it changes the parent's, so if the parent's table is
-        // still where the fork branched off the copy is what the fork holds.
-        let as_branched = vertices_at_fork_point.is_some()
-            && self
-                .storage
-                .main_vertex_version()
-                .await
-                .map_err(UniError::Internal)?
-                == vertices_at_fork_point;
-        if !as_branched {
-            forked_storage
-                .reload_vid_labels_index()
-                .await
-                .map_err(UniError::Internal)?;
-        }
 
         // Complete a bulk load on this fork that passed its commit point but
         // whose publish was interrupted, before anything reads the fork: its
@@ -901,6 +882,27 @@ impl UniInner {
         } else {
             Default::default()
         };
+
+        // The fork's view of its vertices' labels began as a copy of the
+        // parent's, which has none of the vertices the fork flushed in an
+        // earlier session or that were recovered just now, and has those the
+        // parent wrote since the fork point, under the same ids. The copy was
+        // taken above, and a flush or a load commits before it changes the
+        // parent's, so if the parent's table is still where the fork branched
+        // off the copy is what the fork holds.
+        let as_branched = vertices_at_fork_point.is_some()
+            && self
+                .storage
+                .main_vertex_version()
+                .await
+                .map_err(UniError::Internal)?
+                == vertices_at_fork_point;
+        if !as_branched {
+            forked_storage
+                .follow_fork_point(&self.storage)
+                .await
+                .map_err(UniError::Internal)?;
+        }
 
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             forked_storage.clone(),

@@ -111,6 +111,9 @@ pub trait ForkBranching: Send + Sync + 'static {
     /// Current version of `branch` on `table`.
     async fn current_version_on_branch(&self, table: &str, branch: &str) -> Result<u64>;
 
+    /// The number of rows `branch` of `table` has, inherited ones included.
+    async fn row_count_on_branch(&self, table: &str, branch: &str) -> Result<usize>;
+
     /// Whether `table` exists in physical storage at all.
     ///
     /// Distinguishes "never written" from "written and empty", which decides

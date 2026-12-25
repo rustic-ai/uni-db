@@ -590,7 +590,14 @@ async fn the_gate_hides_the_load_only_while_it_publishes() {
         None,
         "a fork must not capture its fork point now"
     );
-    crate::bulk::show_load(fx.storage(), Some(hold), &Default::default());
+    let vid = uni_common::core::id::Vid::from(7u64);
+    let mut vids = HashMap::from([("P".to_string(), vec![vid])]);
+    assert_eq!(fx.storage().get_labels_from_index(vid), None);
+    crate::bulk::show_load(fx.storage(), Some(hold), &Default::default(), &mut vids);
+    assert_eq!(
+        fx.storage().get_labels_from_index(vid),
+        Some(vec!["P".to_string()])
+    );
     assert!(gate.hidden().is_empty());
     assert_ne!(gate.epoch(), before);
     bulk.abort().await.unwrap();

@@ -242,6 +242,8 @@ pub struct StorageManager {
     /// have aged out of L0 into Lance storage — notably on forks, whose data
     /// is flushed to Lance before branching.
     vid_labels_index: Arc<parking_lot::RwLock<crate::storage::vid_labels::VidLabelsIndex>>,
+    /// See [`Self::vid_labels_passes`]; shared with every view.
+    vid_labels_passes: Arc<std::sync::atomic::AtomicU64>,
     /// Optional plugin registry for registry-dispatched CRDT merges on the
     /// durable paths (compaction, L0 flush).
     ///
@@ -593,6 +595,20 @@ pub enum MissingTable {
     /// is the degenerate case of "no rows matched", and an unmatched tombstone
     /// is already defined as a no-op.
     SkipAsNoOp,
+}
+
+/// Gives `index` the labels of each vertex of `changed`, or takes out one that
+/// has none left.
+fn apply_labels(
+    index: &mut crate::storage::vid_labels::VidLabelsIndex,
+    changed: Vec<(Vid, Option<Vec<String>>)>,
+) {
+    for (vid, labels) in changed {
+        match labels {
+            Some(labels) => index.insert(vid, labels),
+            None => index.remove_vid(vid),
+        }
+    }
 }
 
 /// A vertex's newest row version and, unless that row is a tombstone, its
@@ -1105,6 +1121,7 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 crate::storage::vid_labels::VidLabelsIndex::new(),
             )),
+            vid_labels_passes: Arc::default(),
             plugin_registry: None,
             bulk_gate: Arc::new(crate::storage::bulk_gate::BulkVisibilityGate::new()),
             history_whole: true,
@@ -1646,7 +1663,11 @@ impl StorageManager {
             resume
         };
         let Some(manifest) = resume.filter(|m| !m.tables.is_empty()) else {
-            self.read_cut.hold(self.head_versions().await?);
+            let versions = self.head_versions().await?;
+            // A recovery may have published a load since they were read.
+            let vertices = versions.get(table_names::main_vertex_table_name());
+            self.reload_vid_labels_unless_at(vertices.copied()).await?;
+            self.read_cut.hold(versions);
             self.read_cut.start_checking();
             return Ok(Vec::new());
         };
@@ -1698,11 +1719,8 @@ impl StorageManager {
         self.read_cut.hold(self.head_versions().await?);
         self.read_cut.start_checking();
         // The labels were read when the manager was made, before the rollback.
-        let vtable = table_names::main_vertex_table_name();
-        let of_labels = self.vid_labels_index.read().read_at();
-        if of_labels.is_none() || of_labels != target.get(vtable).copied() {
-            self.reload_vid_labels_index().await?;
-        }
+        let vertices = target.get(table_names::main_vertex_table_name());
+        self.reload_vid_labels_unless_at(vertices.copied()).await?;
         Ok(affected.into_iter().collect())
     }
 
@@ -1752,14 +1770,22 @@ impl StorageManager {
             // An older binary's manifest: every table at its newest version.
             None if tables.is_empty() => Some(self.vid_labels_in(self.head.as_ref()).await?),
             None => Some(crate::storage::vid_labels::VidLabelsIndex::new()),
-            Some(&version) if self.vid_labels_index.read().read_at() == Some(version) => None,
-            Some(&version) => Some(self.vid_labels_at(version).await?),
+            Some(&version) if self.has_settled_labels_at(version) => None,
+            Some(&version) => Some(self.vid_labels_of_manifest(manifest, version).await?),
         };
-        self.read_cut.publish(&manifest.snapshot_id, tables.clone());
+        let id = &manifest.snapshot_id;
         if let Some(labels) = labels {
-            self.replace_vid_labels(labels);
+            let index = Arc::clone(&self.vid_labels_index);
+            self.read_cut
+                .at_publish(id, move || *index.write() = labels);
         }
+        self.read_cut.publish(id, tables.clone());
         Ok(())
+    }
+
+    fn has_settled_labels_at(&self, version: u64) -> bool {
+        let index = self.vid_labels_index.read();
+        index.read_at() == Some(version) && index.settled().is_some()
     }
 
     /// For a read-only handle, at most once per
@@ -1784,6 +1810,15 @@ impl StorageManager {
             return;
         }
         let refreshed = async {
+            let Some(id) = self.snapshot_manager.latest_snapshot_id().await? else {
+                return Ok(());
+            };
+            if self.read_cut.published_id().as_deref() == Some(id.as_str()) {
+                return Ok(());
+            }
+            // One statement moves the cut for all that found it behind, and
+            // never back: the pointer is read again when it is this one's turn.
+            let _one = self.read_cut.publishing().await;
             let Some(id) = self.snapshot_manager.latest_snapshot_id().await? else {
                 return Ok(());
             };
@@ -1961,6 +1996,7 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole,
@@ -2075,6 +2111,7 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole: true,
@@ -2185,6 +2222,7 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             // A fork stamps versions from its own counter, so the primary's
             // hidden versions mean nothing here, and the fork's loads must not
@@ -4425,9 +4463,6 @@ impl StorageManager {
     ///
     /// When the main vertex table cannot be read; the index is then unchanged.
     pub async fn rewind_vid_labels_index_to_pin(&self, live: &StorageManager) -> Result<()> {
-        /// Above this many changed vertices a rebuild is cheaper than the
-        /// per-vertex re-read.
-        const REREAD_LIMIT: usize = 100_000;
         let Some(hwm) = self.version_high_water_mark() else {
             return Ok(());
         };
@@ -4442,49 +4477,260 @@ impl StorageManager {
         }
         // Read from the live table: a view at a restore point reads the
         // table as it was, which has no row above the pin.
-        let changed_batches = live
-            .backend
+        let newer = FilterExpr::compare(
+            "_version",
+            crate::backend::types::CmpOp::Gt,
+            crate::backend::types::Scalar::UInt(hwm),
+        );
+        let (_, changed) = Self::vids_of_rows(live.backend.as_ref(), newer).await?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if changed.len() > Self::REREAD_LIMIT {
+            return self.reload_vid_labels_index().await;
+        }
+        let changed = Self::labels_of(backend, changed, self.row_visibility()).await?;
+        apply_labels(&mut self.vid_labels_index.write(), changed);
+        Ok(())
+    }
+
+    /// Above this many changed vertices, reading the whole index is cheaper
+    /// than reading each of them.
+    const REREAD_LIMIT: usize = 100_000;
+
+    /// How many rows of `backend`'s main vertex table pass `filter`, and the
+    /// vertices they are of.
+    async fn vids_of_rows(
+        backend: &dyn StorageBackend,
+        filter: FilterExpr,
+    ) -> Result<(usize, HashSet<Vid>)> {
+        let vtable = table_names::main_vertex_table_name();
+        let batches = backend
             .scan(
                 ScanRequest::all(vtable)
                     .with_columns(vec!["_vid".to_string()])
-                    .with_filter(FilterExpr::compare(
-                        "_version",
-                        crate::backend::types::CmpOp::Gt,
-                        crate::backend::types::Scalar::UInt(hwm),
-                    )),
+                    .with_filter(filter),
             )
             .await
             .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
-        let mut changed: HashSet<Vid> = HashSet::new();
-        for batch in &changed_batches {
+        let mut rows = 0;
+        let mut found = HashSet::new();
+        for batch in &batches {
             let vids = batch
                 .column_by_name("_vid")
                 .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
                 .ok_or_else(|| anyhow!("Missing _vid column"))?;
-            changed.extend(vids.iter().flatten().map(Vid::from));
+            rows += batch.num_rows();
+            found.extend(vids.iter().flatten().map(Vid::from));
         }
-        if changed.is_empty() {
-            return Ok(());
-        }
-        if changed.len() > REREAD_LIMIT {
-            return self.reload_vid_labels_index().await;
-        }
-        let changed: Vec<Vid> = changed.into_iter().collect();
-        let mut at_pin: HashMap<Vid, Vec<String>> = HashMap::new();
-        for chunk in changed.chunks(10_000) {
-            at_pin.extend(
-                MainVertexDataset::find_batch_labels_by_vids(backend, chunk, self.row_visibility())
-                    .await?,
+        Ok((rows, found))
+    }
+
+    /// The labels `backend` has for each of `vids`, or `None` where it has no
+    /// such vertex.
+    async fn labels_of(
+        backend: &dyn StorageBackend,
+        vids: HashSet<Vid>,
+        visibility: crate::storage::bulk_gate::RowVisibility,
+    ) -> Result<Vec<(Vid, Option<Vec<String>>)>> {
+        let vids: Vec<Vid> = vids.into_iter().collect();
+        let mut found: HashMap<Vid, Vec<String>> = HashMap::new();
+        for chunk in vids.chunks(10_000) {
+            found.extend(
+                MainVertexDataset::find_batch_labels_by_vids(backend, chunk, &visibility).await?,
             );
         }
-        let mut index = self.vid_labels_index.write();
-        for vid in changed {
-            match at_pin.remove(&vid) {
-                Some(labels) => index.insert(vid, labels),
-                None => index.remove_vid(vid),
-            }
+        Ok(vids
+            .into_iter()
+            .map(|vid| (vid, found.remove(&vid)))
+            .collect())
+    }
+
+    /// The VID-to-labels index as `manifest` names the main vertex table, at
+    /// `version`.
+    ///
+    /// Made of the current one and the rows written since, if those are all
+    /// that differ ([`SettledRows`]), and otherwise read whole.
+    ///
+    /// [`SettledRows`]: crate::storage::vid_labels::SettledRows
+    async fn vid_labels_of_manifest(
+        &self,
+        manifest: &SnapshotManifest,
+        version: u64,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        let vtable = table_names::main_vertex_table_name();
+        let versions = std::collections::BTreeMap::from([(vtable.to_string(), version)]);
+        let Some(view) = self.head.at_table_versions(&versions) else {
+            return self.vid_labels_in(self.head.as_ref()).await;
+        };
+        let current = self.vid_labels_index.read().clone();
+        let rows = view.count_rows(vtable, None).await?;
+        let mut index = if current.read_at() == Some(version) {
+            current
+        } else if let Some(newer) =
+            Self::newer_labels(&current, manifest, view.as_ref(), rows).await?
+        {
+            let mut index = current;
+            apply_labels(&mut index, newer);
+            index
+        } else {
+            let mut index = self.vid_labels_in(view.as_ref()).await?;
+            index.share_with(&current);
+            index
+        };
+        index.set_read_at(version);
+        index.set_settled(crate::storage::vid_labels::SettledRows {
+            rows,
+            hwm: manifest.version_high_water_mark,
+            unpublished: manifest.unpublished_bulk_versions.clone(),
+            restores: manifest.restores,
+        });
+        Ok(index)
+    }
+
+    /// The labels of the vertices with a row in `view`, of `rows` rows, that
+    /// `index` was not read from. `None` if a restore came in between, if the
+    /// table was not only added to, or by too many.
+    async fn newer_labels(
+        index: &crate::storage::vid_labels::VidLabelsIndex,
+        manifest: &SnapshotManifest,
+        view: &dyn StorageBackend,
+        rows: usize,
+    ) -> Result<Option<Vec<(Vid, Option<Vec<String>>)>>> {
+        use crate::backend::types::{CmpOp, Scalar};
+
+        let Some(settled) = index.settled() else {
+            return Ok(None);
+        };
+        if settled.restores != manifest.restores
+            || rows < settled.rows
+            || rows - settled.rows > Self::REREAD_LIMIT
+        {
+            return Ok(None);
+        }
+        let later = FilterExpr::compare("_version", CmpOp::Gt, Scalar::UInt(settled.hwm));
+        let filter = if settled.unpublished.is_empty() {
+            later
+        } else {
+            let of_loads = settled.unpublished.iter().map(|v| Scalar::UInt(*v));
+            FilterExpr::any_of([later, FilterExpr::one_of("_version", of_loads)])
+        };
+        let (added, vids) = Self::vids_of_rows(view, filter).await?;
+        if rows != settled.rows + added {
+            return Ok(None);
+        }
+        Self::labels_of(view, vids, Default::default())
+            .await
+            .map(Some)
+    }
+
+    /// The number of rows of the newest version of the main vertex table: of
+    /// the fork's branch on a fork, or `None` if it has not branched it.
+    async fn main_vertex_rows(&self) -> Result<Option<usize>> {
+        let vtable = table_names::main_vertex_table_name();
+        match &self.fork_scope {
+            None => self.head.count_rows(vtable, None).await.map(Some),
+            Some(scope) => match (scope.branch_for(vtable), self.head.branching()) {
+                (Some(branch), Some(branching)) => {
+                    let rows = branching.row_count_on_branch(vtable, &branch).await?;
+                    Ok(Some(rows))
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Makes the VID-to-labels index of this fork, which began as a copy of
+    /// `parent`'s, that of the fork's own branch.
+    ///
+    /// The two differ in the vertices that either wrote since the fork point,
+    /// whose rows have the version of that point or a later one, and only
+    /// those are read, through the fork. A load of the parent that was given
+    /// its version before the fork point and shown after it breaks that. It
+    /// leaves the parent with more rows before the fork point than the fork
+    /// has, and the whole index is read.
+    ///
+    /// # Errors
+    ///
+    /// When a main vertex table cannot be read; the index is then unchanged.
+    pub async fn follow_fork_point(&self, parent: &StorageManager) -> Result<()> {
+        use crate::backend::types::{CmpOp, Scalar};
+
+        let vtable = table_names::main_vertex_table_name();
+        // Zero for a fork made before it was recorded.
+        let fork_point = self
+            .fork_scope
+            .as_ref()
+            .map_or(0, |scope| scope.fork_info().fork_point_version_hwm);
+        if fork_point == 0
+            || !self.head.table_exists(vtable).await?
+            || !parent.head.table_exists(vtable).await?
+        {
+            return self.reload_vid_labels_index().await;
+        }
+        let since = || FilterExpr::compare("_version", CmpOp::GtEq, Scalar::UInt(fork_point));
+        // Not at the parent's cut: its index has a flush's vertices before the
+        // manifest of that flush. Rows are counted after they are looked up,
+        // so one that comes in between counts as one from before.
+        let (of_parent, mut changed) = Self::vids_of_rows(parent.head.as_ref(), since()).await?;
+        let parent_rows = parent.main_vertex_rows().await?;
+        let (of_fork, vids) = Self::vids_of_rows(self.head.as_ref(), since()).await?;
+        let fork_rows = self.main_vertex_rows().await?;
+        changed.extend(vids);
+        let older = |rows: Option<usize>, newer: usize| rows?.checked_sub(newer);
+        let of_both = older(parent_rows, of_parent);
+        if of_both.is_none()
+            || of_both != older(fork_rows, of_fork)
+            || changed.len() > Self::REREAD_LIMIT
+        {
+            return self.reload_vid_labels_index().await;
+        }
+        let changed = Self::labels_of(self.head.as_ref(), changed, self.row_visibility()).await?;
+        apply_labels(&mut self.vid_labels_index.write(), changed);
+        Ok(())
+    }
+
+    /// Makes the VID-to-labels index change to that of the newest version of
+    /// the main vertex table with the publish of manifest `snapshot_id`.
+    ///
+    /// For a restore, whose rewound rows would otherwise be read with the
+    /// labels of those they replace.
+    ///
+    /// # Errors
+    ///
+    /// When the main vertex table cannot be read; nothing is changed then.
+    pub(crate) async fn replace_vid_labels_at_publish(&self, snapshot_id: &str) -> Result<()> {
+        let vtable = table_names::main_vertex_table_name();
+        let mut labels = match self.head.get_table_version(vtable).await? {
+            Some(version) => self.vid_labels_at(version).await?,
+            None => crate::storage::vid_labels::VidLabelsIndex::new(),
+        };
+        labels.share_with(&self.vid_labels_index.read().clone());
+        let index = Arc::clone(&self.vid_labels_index);
+        self.read_cut
+            .at_publish(snapshot_id, move || *index.write() = labels);
+        Ok(())
+    }
+
+    /// Reads the VID-to-labels index again unless it is that of `version` of
+    /// the main vertex table, `None` for no such table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reload_vid_labels_index`].
+    async fn reload_vid_labels_unless_at(&self, version: Option<u64>) -> Result<()> {
+        let index = self.vid_labels_index.read().read_at();
+        if index.is_none() || index != version {
+            self.reload_vid_labels_index().await?;
         }
         Ok(())
+    }
+
+    /// Ends what [`Self::replace_vid_labels_at_publish`] began: reads the
+    /// index again if a load committed vertices meanwhile.
+    pub(crate) async fn settle_vid_labels(&self) -> Result<()> {
+        let newest = self.main_vertex_version().await?;
+        self.reload_vid_labels_unless_at(newest).await
     }
 
     /// The VID-to-labels index as the main vertex table holds it.
@@ -4506,6 +4752,15 @@ impl StorageManager {
         let mut index = self.vid_labels_in(view.as_ref()).await?;
         index.set_read_at(version);
         Ok(index)
+    }
+
+    /// How often this handle, its forks and its pinned views have read the
+    /// labels of all vertices, where reading those of the changed ones did not
+    /// do.
+    #[must_use]
+    pub fn vid_labels_passes(&self) -> u64 {
+        self.vid_labels_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The VID-to-labels index as the main vertex table of `backend` holds it.
@@ -4558,6 +4813,9 @@ impl StorageManager {
             .scan(request)
             .await
             .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
+
+        self.vid_labels_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let newest = newest_vertex_labels(&batches)?;
         let mut index = VidLabelsIndex::with_capacity(newest.len(), 0);

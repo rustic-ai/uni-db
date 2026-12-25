@@ -110,7 +110,13 @@ struct State {
     of_files: BTreeSet<String>,
     /// What this handle reads: `published` with the loose commits on top.
     view: Option<Published>,
+    /// What happens with the publish of a manifest; see
+    /// [`ReadCut::at_publish`].
+    at_publish: Option<(String, AtPublish)>,
 }
+
+/// See [`ReadCut::at_publish`].
+type AtPublish = Box<dyn FnOnce() + Send>;
 
 /// `top` over `base`, newer versions winning; a table in `dropped` has only
 /// `top`'s version (it was created again), or none.
@@ -425,8 +431,26 @@ impl ReadCut {
                 tables: Arc::new(tables),
             });
             state.refresh_view();
+            if state
+                .at_publish
+                .as_ref()
+                .is_some_and(|(id, _)| id == snapshot_id)
+                && let Some((_, then)) = state.at_publish.take()
+            {
+                then();
+            }
         }
         self.units_closed.notify_waiters();
+    }
+
+    /// Runs `then` with the publish of manifest `snapshot_id`: no reader asks
+    /// what to read in between.
+    ///
+    /// For what is held in memory beside the tables and must change with them.
+    /// It must not block or ask anything of this cut. Forgotten when the unit
+    /// of that id closes without the publish.
+    pub fn at_publish(&self, snapshot_id: &str, then: impl FnOnce() + Send + 'static) {
+        self.lock().at_publish = Some((snapshot_id.to_string(), Box::new(then)));
     }
 
     /// Takes `tables` as both what this handle holds and what is published.
@@ -788,6 +812,13 @@ impl Drop for UnitGuard {
             let closed = {
                 let mut state = cut.lock();
                 let visible = state.visible_units.remove(&self.id);
+                if state
+                    .at_publish
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == self.id)
+                {
+                    state.at_publish = None;
+                }
                 match state.units.remove(&self.id) {
                     Some(commits) => {
                         if self.keep && !commits.is_empty() {
@@ -1222,6 +1253,33 @@ mod tests {
         let file = StoredNames::default().table(&table);
         assert!(is_cut(&file));
         (cut, names, table, file)
+    }
+
+    #[test]
+    fn what_goes_with_a_publish_happens_with_that_one_or_not_at_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cut = recording();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let count = |ran: &Arc<AtomicUsize>| {
+            let ran = Arc::clone(ran);
+            move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let unit = cut.open_unit("s1");
+        cut.at_publish("s1", count(&ran));
+        cut.publish("s0", map(&[("t", 1)]));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "of another manifest");
+        cut.publish("s1", map(&[("t", 2)]));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        drop(unit);
+
+        let unit = cut.open_unit("s2");
+        cut.at_publish("s2", count(&ran));
+        drop(unit);
+        cut.publish("s2", map(&[("t", 3)]));
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "its unit was given up");
     }
 
     #[test]

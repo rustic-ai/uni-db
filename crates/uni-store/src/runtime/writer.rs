@@ -6349,6 +6349,7 @@ impl Writer {
             .wrapping_add(1);
         manifest.version_high_water_mark = current.version_high_water_mark;
         manifest.wal_high_water_mark = current.wal_high_water_mark;
+        manifest.restores = current.restores + 1;
         sm.save_snapshot(&manifest).await?;
         let intent = RestoreIntent {
             snapshot_id: snapshot_id.to_string(),
@@ -6375,7 +6376,13 @@ impl Writer {
                 // Saved again: the manifest names the rewound tables'
                 // versions (the read cut), known only now.
                 sm.save_snapshot(&manifest).await?;
-                sm.set_latest_snapshot(&manifest.snapshot_id).await
+                self.storage
+                    .replace_vid_labels_at_publish(&manifest.snapshot_id)
+                    .await?;
+                sm.set_latest_snapshot(&manifest.snapshot_id).await?;
+                // Test-only seam: the restored rows are read from here on.
+                fail::fail_point!("restore::after-publish");
+                Ok(())
             });
         if let Err(e) =
             crate::storage::read_cut::in_unit(manifest.snapshot_id.clone(), rewind).await
@@ -6405,7 +6412,7 @@ impl Writer {
 
         // 6.
         self.adjacency_manager.reset();
-        self.storage.reload_vid_labels_index().await?;
+        self.storage.settle_vid_labels().await?;
         if let Some(pm) = self.property_manager.as_ref() {
             pm.clear_cache().await;
         }

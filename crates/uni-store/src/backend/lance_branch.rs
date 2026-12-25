@@ -1275,6 +1275,11 @@ impl ForkBranching for LanceBranching {
         current_version_on_branch(&self.dataset_uri(table), branch).await
     }
 
+    async fn row_count_on_branch(&self, table: &str, branch: &str) -> Result<usize> {
+        let dataset = open_branch(&self.dataset_uri(table), branch).await?;
+        Ok(dataset.count_rows(None).await?)
+    }
+
     async fn table_exists(&self, table: &str) -> Result<bool> {
         // The directory lists the table's `_versions/` through its object
         // store, so the answer is right on S3, GCS and Azure too. Without

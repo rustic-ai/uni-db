@@ -341,6 +341,12 @@
 - **Move a read-only handle's cut only through `StorageManager::read_at`**: it
   takes the vertices' labels (`VidLabelsIndex`) along. With the cut alone, the
   handle dropped every target it knew no labels for.
+- **What makes rows visible makes their labels visible first or at once.** A bulk
+  load registers them in `show_load` before it releases its hold; a restore swaps
+  them in with the publish of its manifest (`ReadCut::at_publish`).
+- **Whatever takes rows out of a published table counts up
+  `SnapshotManifest::restores`** (only a restore does). A read-only handle reads
+  only the rows above the last manifest's ceiling while the count stands.
 - **A manifest names tables, never files.** A long name's file holds a part of
   it; `ReadCut` re-keys a table met under its file's name once the name is known
   and `stamp` leaves out one still unknown, and `save_snapshot` refuses the rest.
@@ -511,9 +517,10 @@ from each phase for deeper context.
   pairing only).
 - **A fork's label index is a copy of its parent's only when just created.**
   The parent's `VidLabelsIndex` lacks the vertices the fork flushed and holds
-  the parent's own under the same VIDs. `UniInner::at_fork` reads it again
-  from the fork's branch unless the parent's `vertices` is still at the
-  version the fork was branched at. Without it a reopened fork lost its
+  the parent's own under the same VIDs. `UniInner::at_fork`, once the fork's
+  recoveries are done, reads again from the fork's branch what either wrote
+  since the fork point (`StorageManager::follow_fork_point`), unless the
+  parent's `vertices` is still at the version the fork was branched at. Without it a reopened fork lost its
   relationships of undeclared types between labeled vertices.
 - **A tagged fork cannot be dropped.** Lance refuses to delete a branch
   a tag references, even forced, so `drop_fork` / `drop_fork_cascade`
