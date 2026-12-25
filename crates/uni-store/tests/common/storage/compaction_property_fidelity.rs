@@ -37,7 +37,9 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectStorePath;
 use tempfile::TempDir;
 use uni_common::Value;
+use uni_common::core::id::Vid;
 use uni_common::core::schema::{DataType, SchemaManager};
+use uni_store::backend::types::ScanRequest;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::compaction::Compactor;
@@ -495,5 +497,96 @@ async fn compaction_persists_the_declared_column_over_overflow_residue() -> Resu
         Some(&Value::String(SCHEMALESS_VALUE.to_string())),
         "the schemaless key must still survive the merge"
     );
+    Ok(())
+}
+
+/// The row that holds for a vertex does not depend on the order of the scan,
+/// not even among rows of one version.
+///
+/// No writer is known to store two rows of a vertex at one version; the test
+/// writes them to the table itself.
+#[tokio::test]
+async fn a_tie_of_versions_is_decided_by_the_rows() -> Result<()> {
+    const NEW: u64 = 1_000;
+    // Name, nickname, version, deleted; `None` for a property the row lacks.
+    type Row = (Option<&'static str>, Option<&'static str>, u64, bool);
+    let live = |name, nickname, version| -> Row { (name, nickname, version, false) };
+    let cases: [(&str, [Row; 2]); 3] = [
+        (
+            "two live rows",
+            [
+                live(Some("Bob"), None, NEW),
+                live(Some("Carol"), Some("C"), NEW),
+            ],
+        ),
+        (
+            "a live row and a tombstone",
+            [live(Some("Bob"), None, NEW), (None, None, NEW, true)],
+        ),
+        (
+            "a newer row without the properties of an older one",
+            [
+                live(Some("Bob"), Some("B"), NEW),
+                live(Some("Bob"), None, NEW + 1),
+            ],
+        ),
+    ];
+    for (case, rows) in cases {
+        let mut answers = Vec::new();
+        for reversed in [false, true] {
+            let (fx, vid) = seeded_person().await?;
+            let schema = fx.schema_manager.schema();
+            let dataset = fx.storage.vertex_dataset(LABEL)?;
+            let backend = fx.storage.head_backend();
+            let mut rows = rows;
+            if reversed {
+                rows.reverse();
+            }
+            for (name, nickname, version, deleted) in rows {
+                let props: HashMap<String, Value> = [("name", name), (SCHEMALESS_PROP, nickname)]
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k.to_string(), Value::from(v?))))
+                    .collect();
+                let vertex = (Vid::new(vid), vec![LABEL.to_string()], props);
+                let batch =
+                    dataset.build_record_batch(&[vertex], &[deleted], &[version], &schema)?;
+                dataset.write_batch(backend, batch, &schema).await?;
+            }
+            // Before the merge: the pass that registers content UIDs reads the
+            // same rows and must take the same one.
+            let index = fx.storage.uid_index(LABEL)?;
+            let before = index.registered_pairs().await?;
+            fx.storage.register_missing_uids_of(LABEL).await?;
+            let mut registered: Vec<String> = index
+                .registered_pairs()
+                .await?
+                .difference(&before)
+                .map(|(uid, _)| format!("{uid:?}"))
+                .collect();
+            registered.sort();
+
+            Compactor::new(fx.storage.clone())
+                .compact_vertices(LABEL)
+                .await?;
+            let stored = backend
+                .scan(ScanRequest::all(&dataset.table_name()))
+                .await?;
+            let mut held = Vec::new();
+            for batch in &stored {
+                for row in 0..batch.num_rows() {
+                    let names = batch.column_by_name("name").expect("declared");
+                    let names = names.as_any().downcast_ref::<StringArray>().expect("text");
+                    held.push((
+                        (!names.is_null(row)).then(|| names.value(row).to_string()),
+                        overflow_at(batch, row),
+                        uid_at(batch, row),
+                    ));
+                }
+            }
+            held.sort();
+            answers.push((registered, held));
+        }
+        assert_eq!(answers[0], answers[1], "{case}: by the order of the rows");
+    }
     Ok(())
 }

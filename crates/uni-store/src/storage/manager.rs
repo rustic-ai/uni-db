@@ -5806,7 +5806,6 @@ impl StorageManager {
     /// failed.
     #[cfg(feature = "lance-backend")]
     pub async fn register_missing_uids_of(&self, label: &str) -> Result<usize> {
-        use arrow_array::{Array, BooleanArray, FixedSizeBinaryArray, UInt64Array};
         use futures::TryStreamExt;
         let table = table_names::vertex_table_name(label);
         let backend = self.head.as_ref();
@@ -5819,60 +5818,22 @@ impl StorageManager {
             "_version".to_string(),
             "_deleted".to_string(),
         ]);
-        // Newest row per vertex: (version, uid, deleted).
-        let mut newest: HashMap<Vid, (u64, Option<UniId>, bool)> = HashMap::new();
+        let mut newest: HashMap<Vid, super::RowRank> = HashMap::new();
         let mut stream = backend.scan_stream(request).await?;
         while let Some(batch) = stream.try_next().await? {
-            let column = |name: &str| {
-                batch
-                    .column_by_name(name)
-                    .ok_or_else(|| anyhow!("{table} has no `{name}` column"))
-            };
-            let vids = column("_vid")?
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| anyhow!("{table}: `_vid` is not UInt64"))?;
-            let uids = column("_uid")?
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .ok_or_else(|| anyhow!("{table}: `_uid` is not FixedSizeBinary"))?;
-            let versions = column("_version")?
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| anyhow!("{table}: `_version` is not UInt64"))?;
-            let deleted = column("_deleted")?
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| anyhow!("{table}: `_deleted` is not Boolean"))?;
+            let rows = super::RankedRows::new(&batch).with_context(|| table.clone())?;
             for i in 0..batch.num_rows() {
-                let version = versions.value(i);
-                let uid = if uids.is_null(i) {
-                    None
-                } else {
-                    let bytes: [u8; 32] = uids
-                        .value(i)
-                        .try_into()
-                        .map_err(|_| anyhow!("{table}: `_uid` is not 32 bytes"))?;
-                    Some(UniId::from_bytes(bytes))
-                };
-                let gone = !deleted.is_null(i) && deleted.value(i);
-                let entry = newest
-                    .entry(Vid::new(vids.value(i)))
-                    .or_insert((version, uid, gone));
-                if version >= entry.0 {
-                    *entry = (version, uid, gone);
-                }
+                let rank = rows.rank(i).with_context(|| table.clone())?;
+                newest
+                    .entry(rows.vid(i))
+                    .and_modify(|best| *best = rank.max(*best))
+                    .or_insert(rank);
             }
         }
         let live: Vec<(UniId, Vid, u64)> = newest
             .into_iter()
-            .filter_map(|(vid, (version, uid, gone))| {
-                if gone {
-                    None
-                } else {
-                    uid.map(|uid| (uid, vid, version))
-                }
-            })
+            .filter(|(_, row)| !row.deleted)
+            .filter_map(|(vid, row)| Some((UniId::from_bytes(row.uid?), vid, row.version)))
             .collect();
         if live.is_empty() {
             return Ok(0);

@@ -3,6 +3,7 @@
 
 use crate::storage::delta::{ENTRY_SIZE_ESTIMATE, L1Entry, Op};
 use crate::storage::manager::StorageManager;
+use crate::storage::{RankedRows, RowRank};
 use anyhow::{Result, anyhow};
 use arrow_array::Array;
 use arrow_array::builder::{ListBuilder, UInt64Builder};
@@ -10,6 +11,7 @@ use arrow_array::{
     LargeBinaryArray, ListArray, RecordBatch, TimestampNanosecondArray, UInt64Array,
 };
 use metrics;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{error, info, instrument};
@@ -231,10 +233,12 @@ impl Compactor {
         // history, so only those with more set the merge's horizon.
         let mut merged_rows: HashMap<Vid, usize> = HashMap::new();
 
-        // Vid -> (Properties, Deleted)
-        let mut vertex_state: HashMap<Vid, (Properties, bool)> = HashMap::new();
-        let mut vertex_versions: HashMap<Vid, u64> = HashMap::new();
-        let mut vertex_labels: HashMap<Vid, Vec<String>> = HashMap::new();
+        // The greatest row of each vertex, and its properties, CRDTs excluded.
+        // Rows arrive unordered, so everything kept per vertex is a maximum, a
+        // minimum or, for CRDTs, folded in version order below.
+        let mut newest: HashMap<Vid, (RowRank, Properties)> = HashMap::new();
+        // The labels of the newest row that names any.
+        let mut vertex_labels: HashMap<Vid, (RowRank, Vec<String>)> = HashMap::new();
         let mut created_at: HashMap<Vid, i64> = HashMap::new();
         let mut updated_at: HashMap<Vid, i64> = HashMap::new();
         // A CRDT's value in each row, null where the row has none, and the
@@ -246,24 +250,7 @@ impl Compactor {
 
         for batch in batches {
             rows_processed += batch.num_rows();
-            let vid_col = batch
-                .column_by_name("_vid")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            let ver_col = batch
-                .column_by_name("_version")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            let del_col = batch
-                .column_by_name("_deleted")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<arrow_array::BooleanArray>()
-                .unwrap();
+            let ranked = RankedRows::new(&batch)?;
 
             // Read _labels column (List<Utf8>) if present
             let labels_col = batch
@@ -289,66 +276,54 @@ impl Compactor {
                 .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>());
 
             for i in 0..batch.num_rows() {
-                let vid = Vid::from(vid_col.value(i));
-                let version = ver_col.value(i);
-                let deleted = del_col.value(i);
+                let vid = ranked.vid(i);
+                let rank = ranked.rank(i)?;
                 *merged_rows.entry(vid).or_insert(0) += 1;
 
-                // Extract labels from the _labels column (keep latest version's labels)
-                if let Some(list_arr) = labels_col
-                    && version >= *vertex_versions.entry(vid).or_insert(0)
-                {
+                if let Some(list_arr) = labels_col {
                     let labels = crate::storage::arrow_convert::labels_from_list_array(list_arr, i);
                     if !labels.is_empty() {
-                        vertex_labels.insert(vid, labels);
+                        let named = (rank, labels);
+                        match vertex_labels.entry(vid) {
+                            Entry::Occupied(mut held) if named > *held.get() => {
+                                held.insert(named);
+                            }
+                            Entry::Occupied(_) => {}
+                            Entry::Vacant(slot) => {
+                                slot.insert(named);
+                            }
+                        }
                     }
                 }
 
-                let current_entry = vertex_state
-                    .entry(vid)
-                    .or_insert((Properties::new(), false));
-                let current_version = vertex_versions.entry(vid).or_insert(0);
-
-                // If this row is newer than what we've seen (or same), we apply logic.
-                // Wait, if we process unordered, we need to be careful.
-                // For CRDTs, we MERGE regardless of version (commutative).
-                // For LWW, we take MAX version.
-
-                // If it's a deletion, and it's newer, it wins.
-                if deleted {
-                    if version >= *current_version {
-                        current_entry.1 = true;
-                        current_entry.0.clear(); // Clear properties on delete
-                        *current_version = version;
+                let wins = newest.get(&vid).is_none_or(|(best, _)| rank > *best);
+                if rank.deleted {
+                    if wins {
+                        newest.insert(vid, (rank, Properties::new()));
                     }
-                    let deleted_at = tombstones.entry(vid).or_insert(version);
-                    *deleted_at = version.max(*deleted_at);
+                    let deleted_at = tombstones.entry(vid).or_insert(rank.version);
+                    *deleted_at = rank.version.max(*deleted_at);
                     continue;
                 }
 
-                // It's an update/insert
-                // Extract props and track NULLs (property removals)
+                // A null is a property the row does not have.
                 let mut row_props = Properties::new();
-                let mut null_props = Vec::new(); // Track explicitly NULL properties
                 for (name, meta) in label_props {
                     // A derived column is re-derived by the batch build below;
                     // carried here it would be hashed into the content UID.
                     if uni_common::core::schema::is_derived_property_name(name) {
                         continue;
                     }
-                    if let Some(col) = batch.column_by_name(name) {
-                        if col.is_null(i) {
-                            // Property was explicitly removed (set to NULL)
-                            null_props.push(name.clone());
-                        } else {
-                            let val = crate::storage::value_codec::decode_column_value(
-                                col.as_ref(),
-                                &meta.r#type,
-                                i,
-                                crate::storage::value_codec::CrdtDecodeMode::Strict,
-                            )?;
-                            row_props.insert(name.clone(), val);
-                        }
+                    if let Some(col) = batch.column_by_name(name)
+                        && !col.is_null(i)
+                    {
+                        let val = crate::storage::value_codec::decode_column_value(
+                            col.as_ref(),
+                            &meta.r#type,
+                            i,
+                            crate::storage::value_codec::CrdtDecodeMode::Strict,
+                        )?;
+                        row_props.insert(name.clone(), val);
                     }
                 }
 
@@ -389,15 +364,11 @@ impl Compactor {
                     crdt_rows
                         .entry((vid, name.clone()))
                         .or_default()
-                        .push((version, row_props.remove(name).unwrap_or(Value::Null)));
+                        .push((rank.version, row_props.remove(name).unwrap_or(Value::Null)));
                 }
-                Self::merge_row_into_state(
-                    row_props,
-                    null_props,
-                    version,
-                    current_entry,
-                    current_version,
-                );
+                if wins {
+                    newest.insert(vid, (rank, row_props));
+                }
             }
         }
 
@@ -409,7 +380,7 @@ impl Compactor {
             let (merged, merges) = Self::fold_crdt_rows(rows, registry)?;
             crdt_merges += merges;
             if !merged.is_null()
-                && let Some((props, _)) = vertex_state.get_mut(&vid)
+                && let Some((_, props)) = newest.get_mut(&vid)
             {
                 props.insert(name, merged);
             }
@@ -422,11 +393,18 @@ impl Compactor {
         // Or we keep tombstones if they are recent?
         // Compaction usually removes tombstones.
 
-        for (vid, (props, deleted)) in vertex_state {
-            if !deleted {
-                let labels = vertex_labels.remove(&vid).unwrap_or_default();
+        let mut merged_through = 0;
+        for (vid, (row, props)) in newest {
+            if merged_rows[&vid] > 1 {
+                merged_through = row.version.max(merged_through);
+            }
+            if !row.deleted {
+                let labels = vertex_labels
+                    .remove(&vid)
+                    .map(|(_, labels)| labels)
+                    .unwrap_or_default();
                 valid_vertices.push((vid, labels, props));
-                valid_versions.push(vertex_versions[&vid]);
+                valid_versions.push(row.version);
                 valid_deleted.push(false);
             }
         }
@@ -442,12 +420,6 @@ impl Compactor {
                 Some(&updated_at),
             )?;
             let batch = append_kept_rows(merged, &kept)?;
-            let merged_through = merged_rows
-                .iter()
-                .filter(|(_, rows)| **rows > 1)
-                .filter_map(|(vid, _)| vertex_versions.get(vid).copied())
-                .max()
-                .unwrap_or(0);
             merge
                 .record(self.storage.snapshot_manager(), merged_through)
                 .await?;
@@ -594,29 +566,6 @@ impl Compactor {
             }
         }
         Ok((merged, merges))
-    }
-
-    /// Lay a row's properties, CRDTs excluded, over the state of its vertex:
-    /// the newest version's values stay.
-    fn merge_row_into_state(
-        row_props: Properties,
-        null_props: Vec<String>,
-        version: u64,
-        current_entry: &mut (Properties, bool),
-        current_version: &mut u64,
-    ) {
-        if version < *current_version {
-            return;
-        }
-        if version > *current_version {
-            // Properties the newer version removed.
-            for name in &null_props {
-                current_entry.0.remove(name);
-            }
-        }
-        *current_version = version;
-        current_entry.1 = false;
-        current_entry.0.extend(row_props);
     }
 
     #[instrument(skip(self), fields(delta_count, duration_ms), level = "info")]
