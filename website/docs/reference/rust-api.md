@@ -548,6 +548,7 @@ tx.commit().await?;
 | `facts_applied` | `usize` | Number of changes replayed, without the unmatched ones. A `MERGE` that found what it would create counts. |
 | `facts_unmatched` | `usize` | Number of changes that did nothing, because what they match is not in the transaction's snapshot. A change that calls a procedure or subquery before it writes is never counted here. |
 | `version_gap` | `u64` | Versions committed between DERIVE and apply. 0 = fresh. |
+| `warnings` | `Vec<QueryWarning>` | Warnings of the replayed statements, each once, and one that says how many changes matched nothing. |
 
 ### Locy Evaluation (within Transaction)
 
@@ -1247,6 +1248,12 @@ pub trait SessionHook: Send + Sync {
     /// Called when a statement ends, also by failing. Panics are caught and logged.
     fn after_query(&self, ctx: &HookContext, metrics: &QueryMetrics) {}
 
+    /// The same, with how it ended: Completed, Failed or Cancelled. This is the
+    /// method that is called; the default calls `after_query`.
+    fn after_query_outcome(
+        &self, ctx: &HookContext, metrics: &QueryMetrics, outcome: StatementOutcome,
+    ) { self.after_query(ctx, metrics) }
+
     /// Called before commit. Return Err to reject.
     fn before_commit(&self, ctx: &CommitHookContext) -> Result<()> { Ok(()) }
 
@@ -1308,8 +1315,9 @@ The query hooks run once for every statement that the authorization policies
 allowed: queries, writes, cursors, EXPLAIN, PROFILE, prepared statements and
 Locy programs, in a session or a transaction. `Transaction::apply` is one
 statement with the text `<locy-apply>`. For a statement that fails or is
-cancelled, `after_query` gets its duration and no other metrics; a phased hook
-also gets the outcome.
+cancelled, the hook gets its duration and no other metrics. Implement
+`after_query_outcome` instead of `after_query` to learn how a statement ended; a
+phased hook reads `ctx.outcome`.
 
 A plugin can also implement the phased `uni_plugin::traits::hook::SessionHook`
 directly. Its `on_execute_start` runs once per statement, after parse and logical

@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use uni_common::{Result, Value};
+use uni_plugin::traits::hook::StatementOutcome;
 use uni_query::QueryMetrics;
 
 use crate::commit_result::CommitResult;
@@ -58,7 +59,7 @@ pub struct CommitHookContext {
 /// # Failure Semantics
 ///
 /// - `before_query`: Returning `Err` aborts the query with `HookRejected`.
-/// - `after_query`: Infallible — panics are caught and logged.
+/// - `after_query`, `after_query_outcome`: Infallible — panics are caught and logged.
 /// - `before_commit`: Returning `Err` aborts the commit with `HookRejected`.
 /// - `after_commit`: Infallible — panics are caught and logged.
 pub trait SessionHook: Send + Sync {
@@ -67,8 +68,26 @@ pub trait SessionHook: Send + Sync {
         Ok(())
     }
 
-    /// Called after a query completes. Panics are caught and logged.
+    /// Called when a query ends, also by failing. Panics are caught and logged.
+    ///
+    /// It does not say how the query ended: see
+    /// [`after_query_outcome`](Self::after_query_outcome).
     fn after_query(&self, _ctx: &HookContext, _metrics: &QueryMetrics) {}
+
+    /// Called when a query ends, with how it ended. Panics are caught and logged.
+    ///
+    /// The host calls this method only; the default calls
+    /// [`after_query`](Self::after_query). A hook that implements both has to
+    /// call the other itself. For a query that failed or was cancelled,
+    /// `metrics` has its duration only.
+    fn after_query_outcome(
+        &self,
+        ctx: &HookContext,
+        metrics: &QueryMetrics,
+        _outcome: StatementOutcome,
+    ) {
+        self.after_query(ctx, metrics);
+    }
 
     /// Called before a transaction is committed. Return `Err` to reject the commit.
     fn before_commit(&self, _ctx: &CommitHookContext) -> Result<()> {
@@ -93,7 +112,8 @@ pub trait SessionHook: Send + Sync {
 // Routing chosen to match the legacy semantics:
 // - legacy `before_query` → phased `on_parse` (earliest pre-execution
 //   phase that can reject).
-// - legacy `after_query`  → phased `on_execute_end`.
+// - legacy `after_query_outcome` (and through it `after_query`) → phased
+//   `on_execute_end`.
 // - legacy `before_commit`→ phased `before_commit`.
 // - legacy `after_commit` → phased `after_commit`.
 //
@@ -202,7 +222,14 @@ impl PluginSessionHook for LegacyHookAdapter {
             bytes_read: metrics.bytes_read as usize,
             ..Default::default()
         };
-        self.inner.after_query(&legacy_ctx, &legacy_metrics);
+        match ctx.outcome {
+            Some(outcome) => {
+                self.inner
+                    .after_query_outcome(&legacy_ctx, &legacy_metrics, outcome);
+            }
+            // A host that does not say how the statement ended.
+            None => self.inner.after_query(&legacy_ctx, &legacy_metrics),
+        }
     }
 
     fn before_commit(&self, ctx: &PluginCommitContext<'_>) -> HookOutcome {

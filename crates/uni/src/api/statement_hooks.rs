@@ -329,7 +329,9 @@ impl Observation {
             }
         };
         for hook in &observer.hooks {
-            contained("after_query", || hook.after_query(context, metrics));
+            contained("after_query", || {
+                hook.after_query_outcome(context, metrics, outcome);
+            });
         }
         let ended = ExecuteContext::new(&context.session_id)
             .with_statement(&context.query_text, hook_query_type(self.kind))

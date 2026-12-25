@@ -467,7 +467,7 @@ stream = session.watch_with().labels(["Person"]).build()
 | `session.list_hooks()` | List all registered hook names |
 | `session.clear_hooks()` | Remove all hooks |
 
-Hooks can implement `before_query(ctx)`, `after_query(ctx, metrics)`, `before_commit(ctx)`, and `after_commit(ctx, result)`.
+Hooks can implement `before_query(ctx)`, `after_query(ctx, metrics)`, `before_commit(ctx)`, and `after_commit(ctx, result)`. See [Session Hooks](#session-hooks).
 
 ```python
 class AuditHook:
@@ -1502,6 +1502,8 @@ class MyHook:
 
     def after_query(self, ctx, metrics):
         """Called when a statement ends, also by failing."""
+        if ctx["outcome"] == "failed":
+            print(f"Failed: {ctx['query_text']}")
         if metrics.total_time_ms > 1000:
             print(f"Slow query: {ctx['query_text']}")
 
@@ -1519,8 +1521,12 @@ session.add_hook("my_hook", MyHook())
 `before_query` and `after_query` run once for every statement of the session and
 its transactions: queries, writes, cursors, `explain`, `profile`, prepared
 statements and Locy programs. `apply` is one statement with the text
-`<locy-apply>`. For a statement that fails or is cancelled, `metrics` holds its
+`<locy-apply>`. `after_query` finds `"completed"`, `"failed"` or `"cancelled"` in
+`ctx["outcome"]`. For a statement that fails or is cancelled, `metrics` holds its
 duration only.
+
+`after_query` and `after_commit` may also take `ctx` alone. What they raise changes
+nothing any more and is passed to `sys.unraisablehook`.
 
 ---
 
@@ -1782,6 +1788,7 @@ Returned by `tx.apply()`.
 | `.facts_applied` | `int` | Changes applied, without the unmatched ones |
 | `.facts_unmatched` | `int` | Changes that did nothing, because what they match is not in the transaction's snapshot |
 | `.version_gap` | `int` | Version gap at apply time |
+| `.warnings` | `list[QueryWarning]` | Warnings of the replayed statements, and one that says how many changes matched nothing |
 
 ### Graph Element Types
 

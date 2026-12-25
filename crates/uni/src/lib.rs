@@ -87,6 +87,8 @@ pub use uni_bulk::{
 /// Credentials for [`Uni::session_with_credentials`] and the identity an
 /// authenticated [`Session`] carries ([`Session::principal`]).
 pub use uni_plugin::traits::connector::{Credentials, Principal};
+/// How a statement ended, as [`SessionHook::after_query_outcome`] is told.
+pub use uni_plugin::traits::hook::StatementOutcome;
 
 // Fork diff/promote value types, re-exported from `uni-fork`.
 pub use api::{DatabaseMetrics, RecoveryTriggerSkip, ThrottlePressure, Uni, UniBuilder};

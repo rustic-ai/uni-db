@@ -2472,6 +2472,45 @@ pub(crate) struct PySessionHook {
 unsafe impl Send for PySessionHook {}
 unsafe impl Sync for PySessionHook {}
 
+impl PySessionHook {
+    /// Calls the hook's method `name`, if it has one, once: with a context
+    /// `fill` fills in and the detail it returns, or with the context alone
+    /// when the method takes one argument.
+    ///
+    /// What the method raises cannot stop anything any more: it goes to
+    /// `sys.unraisablehook`.
+    fn call_after(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        fill: impl FnOnce(&Bound<'_, pyo3::types::PyDict>) -> PyResult<Py<PyAny>>,
+    ) {
+        let Ok(method) = self.py_obj.bind(py).getattr(name) else {
+            return;
+        };
+        let call = || -> PyResult<()> {
+            let ctx = pyo3::types::PyDict::new(py);
+            let detail = fill(&ctx)?;
+            // A callable without a signature is given both.
+            let signature = py
+                .import("inspect")?
+                .call_method1("signature", (&method,))
+                .ok();
+            let takes_both =
+                signature.is_none_or(|s| s.call_method1("bind", (&ctx, &detail)).is_ok());
+            if takes_both {
+                method.call1((ctx, detail))?;
+            } else {
+                method.call1((ctx,))?;
+            }
+            Ok(())
+        };
+        if let Err(e) = call() {
+            e.write_unraisable(py, Some(&method));
+        }
+    }
+}
+
 impl ::uni_db::SessionHook for PySessionHook {
     fn before_query(&self, ctx: &::uni_db::HookContext) -> uni_common::Result<()> {
         Python::attach(|py| {
@@ -2500,28 +2539,28 @@ impl ::uni_db::SessionHook for PySessionHook {
         })
     }
 
-    fn after_query(&self, ctx: &::uni_db::HookContext, metrics: &::uni_db::QueryMetrics) {
+    fn after_query_outcome(
+        &self,
+        ctx: &::uni_db::HookContext,
+        metrics: &::uni_db::QueryMetrics,
+        outcome: ::uni_db::StatementOutcome,
+    ) {
+        use ::uni_db::StatementOutcome;
+
+        let outcome = match outcome {
+            StatementOutcome::Completed => "completed",
+            StatementOutcome::Failed => "failed",
+            StatementOutcome::Cancelled => "cancelled",
+            _ => "unknown",
+        };
         Python::attach(|py| {
-            if let Ok(method) = self.py_obj.getattr(py, "after_query") {
-                let py_ctx = pyo3::types::PyDict::new(py);
-                py_ctx.set_item("session_id", &ctx.session_id).ok();
-                py_ctx.set_item("query_text", &ctx.query_text).ok();
-                // Enrich: pass metrics as second argument (with fallback to 1-arg)
-                if let Ok(py_metrics) = convert::query_metrics_to_py_class(py, metrics) {
-                    if method
-                        .call1(py, (py_ctx.as_any(), py_metrics.bind(py).as_any()))
-                        .is_err()
-                    {
-                        // Fallback: try 1-arg call for backward compat
-                        let py_ctx2 = pyo3::types::PyDict::new(py);
-                        py_ctx2.set_item("session_id", &ctx.session_id).ok();
-                        py_ctx2.set_item("query_text", &ctx.query_text).ok();
-                        let _ = method.call1(py, (py_ctx2,));
-                    }
-                } else {
-                    let _ = method.call1(py, (py_ctx,));
-                }
-            }
+            self.call_after(py, "after_query", |py_ctx| {
+                py_ctx.set_item("session_id", &ctx.session_id)?;
+                py_ctx.set_item("query_text", &ctx.query_text)?;
+                py_ctx.set_item("query_type", format!("{:?}", ctx.query_type))?;
+                py_ctx.set_item("outcome", outcome)?;
+                Ok(convert::query_metrics_to_py_class(py, metrics)?.into_any())
+            });
         });
     }
 
@@ -2544,13 +2583,11 @@ impl ::uni_db::SessionHook for PySessionHook {
 
     fn after_commit(&self, ctx: &::uni_db::CommitHookContext, result: &::uni_db::CommitResult) {
         Python::attach(|py| {
-            if let Ok(method) = self.py_obj.getattr(py, "after_commit") {
-                let py_ctx = pyo3::types::PyDict::new(py);
-                py_ctx.set_item("session_id", &ctx.session_id).ok();
-                py_ctx.set_item("tx_id", &ctx.tx_id).ok();
-                py_ctx.set_item("mutation_count", ctx.mutation_count).ok();
-                // Enrich: pass commit result as second argument (with fallback)
-                let py_result = crate::types::PyCommitResult {
+            self.call_after(py, "after_commit", |py_ctx| {
+                py_ctx.set_item("session_id", &ctx.session_id)?;
+                py_ctx.set_item("tx_id", &ctx.tx_id)?;
+                py_ctx.set_item("mutation_count", ctx.mutation_count)?;
+                let result = crate::types::PyCommitResult {
                     mutations_committed: result.mutations_committed,
                     rules_promoted: result.rules_promoted,
                     version: result.version,
@@ -2566,21 +2603,8 @@ impl ::uni_db::SessionHook for PySessionHook {
                         })
                         .collect(),
                 };
-                if let Ok(bound) = Py::new(py, py_result) {
-                    if method
-                        .call1(py, (py_ctx.as_any(), bound.bind(py).as_any()))
-                        .is_err()
-                    {
-                        let py_ctx2 = pyo3::types::PyDict::new(py);
-                        py_ctx2.set_item("session_id", &ctx.session_id).ok();
-                        py_ctx2.set_item("tx_id", &ctx.tx_id).ok();
-                        py_ctx2.set_item("mutation_count", ctx.mutation_count).ok();
-                        let _ = method.call1(py, (py_ctx2,));
-                    }
-                } else {
-                    let _ = method.call1(py, (py_ctx,));
-                }
-            }
+                Ok(Py::new(py, result)?.into_any())
+            });
         });
     }
 }

@@ -16,6 +16,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use uni_db::api::hooks::LegacyHookAdapter;
 use uni_db::{HookContext, QueryMetrics, Session, SessionHook, Uni, UniError};
 use uni_plugin::errors::HookOutcome;
 use uni_plugin::traits::connector::{
@@ -60,6 +61,21 @@ impl SessionHook for Added {
         log.push(format!("before {}", ctx.query_text));
         Ok(())
     }
+    fn after_query_outcome(
+        &self,
+        ctx: &HookContext,
+        _metrics: &QueryMetrics,
+        outcome: StatementOutcome,
+    ) {
+        let mut log = self.0.lock().unwrap();
+        log.push(format!("after {outcome:?} {}", ctx.query_text));
+    }
+}
+
+/// A hook written before there was an outcome.
+struct Earlier(Log);
+
+impl SessionHook for Earlier {
     fn after_query(&self, ctx: &HookContext, _metrics: &QueryMetrics) {
         let mut log = self.0.lock().unwrap();
         log.push(format!("after {}", ctx.query_text));
@@ -127,7 +143,7 @@ fn assert_once(log: &Log, route: &str, text: &str, outcome: StatementOutcome) {
         vec![
             format!("before {text}"),
             format!("parse {text}"),
-            format!("after {text}"),
+            format!("after {outcome:?} {text}"),
             format!("end {outcome:?} {text}"),
         ],
         "{route}"
@@ -271,7 +287,10 @@ async fn hooks_see_a_statement_that_is_dropped() -> Result<()> {
     drop(cursor);
     assert_eq!(
         drain(&log),
-        vec![format!("after {READ}"), format!("end Cancelled {READ}")]
+        vec![
+            format!("after Cancelled {READ}"),
+            format!("end Cancelled {READ}")
+        ]
     );
 
     // One statement larger than a poll, dropped after the first.
@@ -294,6 +313,43 @@ async fn hooks_see_a_statement_that_is_dropped() -> Result<()> {
         Err(UniError::Cancelled)
     ));
     assert_once(&log, "a token", READ, StatementOutcome::Cancelled);
+    Ok(())
+}
+
+/// A hook that implements `after_query` alone is still called, however the
+/// statement ends, added to the session or installed as a plugin.
+#[tokio::test]
+async fn a_hook_without_the_outcome_is_called() -> Result<()> {
+    let db = database().await?;
+    let log = Log::default();
+    let adapter = LegacyHookAdapter::new("earlier", Arc::new(Earlier(Arc::clone(&log))));
+    register(&db, "test-earlier-hook", |r| {
+        r.hook(Arc::new(adapter)).expect("a hook is registered");
+    })?;
+    let mut session = db.session();
+    session.add_hook("earlier", Earlier(Arc::clone(&log)));
+
+    session.query(READ).await?;
+    assert_eq!(drain(&log), vec![format!("after {READ}"); 2]);
+    assert!(session.query(FAILS).await.is_err());
+    assert_eq!(drain(&log), vec![format!("after {FAILS}"); 2]);
+    Ok(())
+}
+
+/// A hook installed as a plugin gets the outcome too.
+#[tokio::test]
+async fn an_installed_hook_gets_the_outcome() -> Result<()> {
+    let db = database().await?;
+    let log = Log::default();
+    let adapter = LegacyHookAdapter::new("added", Arc::new(Added(Arc::clone(&log))));
+    register(&db, "test-installed-hook", |r| {
+        r.hook(Arc::new(adapter)).expect("a hook is registered");
+    })?;
+    assert!(db.session().query(FAILS).await.is_err());
+    assert_eq!(
+        drain(&log),
+        vec![format!("before {FAILS}"), format!("after Failed {FAILS}")]
+    );
     Ok(())
 }
 
