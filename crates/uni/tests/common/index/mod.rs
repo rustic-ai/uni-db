@@ -7,6 +7,7 @@ pub mod commuted_comparison_pushdown;
 pub mod composite_index_flush;
 pub mod composite_index_test;
 pub mod edge_type_properties_test;
+pub mod expression_index_of_6_0_0;
 pub mod expression_index_test;
 pub mod fts_query_nesting;
 pub mod id_allocation_test;

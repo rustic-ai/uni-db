@@ -17,7 +17,7 @@ use tracing::instrument;
 use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::plan_as_written;
-use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
+use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType};
 use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
 use uni_query_functions::row_eval::{self, RowEnv};
@@ -1557,33 +1557,7 @@ impl Executor {
                         return Ok(vec![]);
                     }
 
-                    // Check for expression indexes - create generated columns
-                    let mut modified_properties = Vec::new();
-
-                    for prop in &config.properties {
-                        // Heuristic: if contains '(' and ')', it's an expression
-                        if prop.contains('(') && prop.contains(')') {
-                            let gen_col = SchemaManager::generated_column_name(prop);
-
-                            // Add generated property to schema
-                            let sm = self.storage.schema_manager_arc();
-                            if let Err(e) = sm.add_generated_property(
-                                &config.label,
-                                &gen_col,
-                                DataType::String, // Default type for expressions
-                                prop.clone(),
-                            ) {
-                                log::warn!("Failed to add generated property (might exist): {}", e);
-                            }
-
-                            modified_properties.push(gen_col);
-                        } else {
-                            // Simple property - use as-is
-                            modified_properties.push(prop.clone());
-                        }
-                    }
-
-                    config.properties = modified_properties;
+                    self.declare_generated_columns(&mut config).await?;
 
                     let idx_mgr = self.storage.index_manager();
                     idx_mgr.create_scalar_index(config).await?;

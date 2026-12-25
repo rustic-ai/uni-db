@@ -2828,7 +2828,10 @@ impl SchemaManager {
     /// Normalize function names in an expression to uppercase for case-insensitive matching.
     /// Examples: "lower(email)" -> "LOWER(email)", "trim(name)" -> "TRIM(name)"
     ///
-    /// Quoted text is kept: `'a('` and `'A('` are two strings.
+    /// Quoted text is kept: `'a('` and `'A('` are two strings. Earlier versions
+    /// changed it, so a stored column may have another name than this gives its
+    /// expression, or the name this gives another one: the catalog, not the
+    /// name, says which expression a column holds.
     fn normalize_function_names(expr: &str) -> String {
         let mut result = String::with_capacity(expr.len());
         let mut chars = expr.chars().peekable();

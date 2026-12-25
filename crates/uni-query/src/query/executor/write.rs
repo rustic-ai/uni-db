@@ -18,8 +18,8 @@ use uni_common::core::id::{Eid, Vid};
 use uni_common::core::name_claims::read_only_name;
 use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{
-    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, SchemaDraft,
-    dry_run_draft, no_widening,
+    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, ScalarIndexConfig,
+    SchemaDraft, SchemaManager, dry_run_draft, no_widening,
 };
 use uni_common::semantics::{equals, push_key};
 use uni_common::{Path, Value};
@@ -1139,6 +1139,98 @@ impl Executor {
             Some(writer) => writer.backfill_declared_label(label).await,
             None => self.storage.backfill_declared_label(label).await,
         }
+    }
+
+    /// Puts the generated column of each expression in `config` in its place.
+    ///
+    /// The catalog says which column holds an expression: the name was made
+    /// from another text by earlier versions, and two expressions could make
+    /// one. A name is therefore made only for an expression no column holds,
+    /// and never the name of another property.
+    ///
+    /// # Errors
+    ///
+    /// The index is refused, or its columns cannot be added.
+    pub(crate) async fn declare_generated_columns(
+        &self,
+        config: &mut ScalarIndexConfig,
+    ) -> Result<()> {
+        let sm = self.storage.schema_manager_arc();
+        let schema = sm.schema();
+        // Refused by the build, before it reads a column.
+        if schema.resolve_label(&config.label).is_none() {
+            return Ok(());
+        }
+        let label = config.label.clone();
+        let held = schema.properties.get(&label);
+        let mut added: Vec<(String, String)> = Vec::new();
+        for property in &mut config.properties {
+            // An expression is stored with a call or parentheses.
+            if !(property.contains('(') && property.contains(')')) {
+                continue;
+            }
+            let wanted = uni_cypher::parse_expression(property)?;
+            let holds = |expression: &str| {
+                uni_cypher::parse_expression(expression).is_ok_and(|held| held.is_same(&wanted))
+            };
+            let recorded = held
+                .into_iter()
+                .flatten()
+                .filter(|(_, meta)| meta.generation_expression.as_deref().is_some_and(holds))
+                .map(|(name, _)| name)
+                .min();
+            let new = || {
+                added
+                    .iter()
+                    .find(|(_, text)| holds(text))
+                    .map(|(name, _)| name)
+            };
+            if let Some(name) = recorded.or_else(new) {
+                *property = name.clone();
+                continue;
+            }
+            let base = SchemaManager::generated_column_name(property);
+            let mut name = base.clone();
+            let mut at = 1;
+            while held.is_some_and(|held| held.contains_key(&name))
+                || added.iter().any(|(other, _)| *other == name)
+            {
+                at += 1;
+                name = format!("{base}_{at}");
+            }
+            added.push((name.clone(), std::mem::replace(property, name)));
+        }
+        // Before a column is added for an index that is then refused.
+        if let Some(clash) = schema.scalar_index_name_clash(config) {
+            return Err(anyhow!("Cannot create index '{}': {clash}", config.name));
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let (storage, label) = (&self.storage, label.as_str());
+        sm.transact(
+            |draft| {
+                for (name, expression) in &added {
+                    // The type every expression index has.
+                    draft.add_generated_property(
+                        label,
+                        name,
+                        DataType::String,
+                        expression.clone(),
+                    )?;
+                }
+                Ok(())
+            },
+            |changes| async move {
+                let columns: Vec<(String, DataType)> = changes
+                    .added_properties
+                    .into_iter()
+                    .map(|(_, name, data_type)| (name, data_type))
+                    .collect();
+                storage.widen_for_declared_properties(label, &columns).await
+            },
+        )
+        .await
     }
 
     pub(crate) async fn enrich_properties_with_generated_columns(
