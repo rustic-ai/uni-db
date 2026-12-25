@@ -26,3 +26,37 @@ async fn a_set_on_an_ephemeral_node_is_typed() -> Result<()> {
     );
     Ok(())
 }
+
+/// Every write clause refuses an ephemeral node or edge, not only `SET n.p`.
+#[tokio::test]
+async fn every_write_to_an_ephemeral_entity_is_typed() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let node = "CALL uni.create.vNode(['Tmp'], {x: 0}) YIELD node";
+    let edge =
+        format!("{node} WITH id(node) AS v CALL uni.create.vEdge(v, 'T', {{x: 0}}, v) YIELD edge");
+    for (query, kind) in [
+        (format!("{node} SET node = {{x: 1}}"), "node"),
+        (format!("{node} SET node += {{x: 1}}"), "node"),
+        (format!("{node} SET node:Other"), "node"),
+        (format!("{node} REMOVE node.x"), "node"),
+        (format!("{node} REMOVE node:Tmp"), "node"),
+        (format!("{node} DELETE node"), "node"),
+        (format!("{node} DETACH DELETE node"), "node"),
+        (format!("{edge} SET edge.x = 1"), "edge"),
+        (format!("{edge} SET edge = {{x: 1}}"), "edge"),
+        (format!("{edge} SET edge += {{x: 1}}"), "edge"),
+        (format!("{edge} REMOVE edge.x"), "edge"),
+        (format!("{edge} DELETE edge"), "edge"),
+    ] {
+        let tx = db.session().tx().await?;
+        let got = tx.execute(&query).await;
+        assert!(
+            matches!(
+                &got,
+                Err(UniError::EphemeralWriteAttempt { kind: k, .. }) if *k == kind
+            ),
+            "{query}: {got:?}"
+        );
+    }
+    Ok(())
+}

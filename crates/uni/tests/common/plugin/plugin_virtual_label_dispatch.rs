@@ -430,12 +430,7 @@ async fn set_label_add_virtual_label_errors() -> anyhow::Result<()> {
 }
 
 /// DELETE of a matched virtual-label vertex must error. The host has
-/// no write-back path to the originating catalog. The runtime gate
-/// added in M5b.2 fires when the MATCH layer successfully hands the
-/// row + labels to `execute_delete_vertex`; on the projection paths
-/// where the MATCH layer itself fails first, an unrelated planner
-/// error is observed — both are acceptable outcomes because the
-/// catalog is never written.
+/// no write-back path to the originating catalog.
 #[tokio::test]
 async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
     let (db, catalog) = fresh_db_with_catalog().await;
@@ -447,12 +442,9 @@ async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
         .err()
         .expect("DELETE on virtual vertex must error");
     let msg = format!("{err}");
-    // Either the runtime gate fires with the virtual/read-only message,
-    // or the planner's DELETE projection path errors before reaching it.
-    // The single non-acceptable outcome is silent success.
     assert!(
-        msg.contains("virtual") || msg.contains("_vid") || msg.contains("read-only"),
-        "DELETE error must surface a virtual-label or projection failure; got: {msg}"
+        msg.contains("virtual") && msg.contains("read-only"),
+        "DELETE error must mention virtual/read-only; got: {msg}"
     );
     // The catalog table must NOT have been mutated — there's no write
     // path through `CatalogTable::scan`, so we assert no rows leaked
@@ -467,6 +459,37 @@ async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
         "catalog rowcount unchanged after failed DELETE"
     );
     let _ = catalog;
+    Ok(())
+}
+
+/// Every clause that writes to a matched catalog vertex errors, whatever it
+/// writes. Accepted, the write is kept under an id no read looks up.
+#[tokio::test]
+async fn every_write_to_a_virtual_vertex_errors() -> anyhow::Result<()> {
+    let (db, _catalog) = fresh_db_with_catalog().await;
+    for write in [
+        "DELETE n",
+        "DETACH DELETE n",
+        "SET n.foo = 'x'",
+        "SET n = {foo: 'x'}",
+        "SET n += {foo: 'x'}",
+        "SET n:Other",
+        "REMOVE n.foo",
+        "REMOVE n:External",
+        "FOREACH (i IN [1] | SET n.foo = 'x')",
+        "FOREACH (i IN [1] | DELETE n)",
+    ] {
+        let tx = db.session().tx().await?;
+        let got = tx.execute(&format!("MATCH (n:External) {write}")).await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
     Ok(())
 }
 

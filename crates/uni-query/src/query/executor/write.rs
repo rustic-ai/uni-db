@@ -348,6 +348,43 @@ impl Executor {
             .unwrap_or_default()
     }
 
+    /// Refuses a write to a node the graph does not store.
+    ///
+    /// Such a node is a row of a catalog table, or one that
+    /// `uni.create.vNode` made for the result. Both have ids of the ephemeral
+    /// range, so a write to either would be kept under an id nothing reads.
+    ///
+    /// # Errors
+    ///
+    /// Names the catalog label, else [`uni_common::UniError::EphemeralWriteAttempt`].
+    pub(crate) fn reject_unstored_node(&self, vid: Vid, labels: &[String], op: &str) -> Result<()> {
+        if !vid.is_ephemeral() {
+            return Ok(());
+        }
+        let registry = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry());
+        reject_virtual_label_write(registry.as_ref(), labels, op)?;
+        reject_if_ephemeral_vid(vid)
+    }
+
+    /// Refuses a write to an edge of a type a catalog table provides.
+    ///
+    /// The ids of such edges are not of the ephemeral range, so
+    /// [`reject_if_ephemeral_eid`] does not find them.
+    ///
+    /// # Errors
+    ///
+    /// Names the edge type.
+    fn reject_catalog_edge(&self, edge_type_id: u32, op: &str) -> Result<()> {
+        let registry = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry());
+        reject_virtual_edge_type_write(registry.as_ref(), edge_type_id, op)
+    }
+
     /// Gives every binding of `vid` in `row` the label set `labels`.
     ///
     /// openCypher binds a node by reference, so after `SET a:X` a second
@@ -494,6 +531,7 @@ impl Executor {
         match target {
             Some(Value::Node(ref node)) => {
                 let vid = node.vid;
+                self.reject_unstored_node(vid, &node.labels, "SET")?;
                 // Current labels, not the binding's: the write stores them
                 // with the row, and stale ones would restore a label an
                 // earlier write removed.
@@ -521,9 +559,11 @@ impl Executor {
             }
             Some(Value::Edge(ref edge)) => {
                 let eid = edge.eid;
+                reject_if_ephemeral_eid(eid)?;
                 let src = edge.src;
                 let dst = edge.dst;
                 let etype = self.resolve_edge_type_id(&Value::String(edge.edge_type.clone()))?;
+                self.reject_catalog_edge(etype, "SET")?;
                 let current =
                     read_edge_props_with_prefetch(eid, prefetched, prop_manager, ctx).await?;
                 let before = current.clone();
@@ -4187,7 +4227,7 @@ impl Executor {
                     {
                         if let Value::Node(node) = node_val {
                             let vid = node.vid;
-                            reject_if_ephemeral_vid(vid)?;
+                            self.reject_unstored_node(vid, &node.labels, "SET")?;
                             let labels = self.current_vertex_labels(vid, node_val, ctx);
                             let schema = self.storage.schema_manager().schema().clone();
 
@@ -4252,6 +4292,7 @@ impl Executor {
                             let edge_type_name = edge.edge_type.clone();
                             let etype =
                                 self.resolve_edge_type_id(&Value::String(edge_type_name.clone()))?;
+                            self.reject_catalog_edge(etype, "SET")?;
                             let schema = self.storage.schema_manager().schema().clone();
 
                             if !pending_e.contains_key(var_name) {
@@ -4328,7 +4369,8 @@ impl Executor {
                     if let Some(node_val) = row.get(variable)
                         && let Some(vid) = Self::bound_node(variable, node_val)?
                     {
-                        reject_if_ephemeral_vid(vid)?;
+                        let carried = node_val.entity_labels().unwrap_or_default();
+                        self.reject_unstored_node(vid, &carried, "SET")?;
                         let registry = self
                             .procedure_registry
                             .as_ref()
@@ -4602,6 +4644,7 @@ impl Executor {
 
             if let Value::Node(node) = node_val {
                 let vid = node.vid;
+                self.reject_unstored_node(vid, &node.labels, "REMOVE")?;
                 // Vertex property removal
                 let mut props =
                     read_vertex_props_with_prefetch(vid, prefetched, prop_manager, ctx).await?;
@@ -4638,9 +4681,11 @@ impl Executor {
             } else if let Value::Edge(edge) = node_val {
                 // Edge property removal (Value::Edge)
                 let eid = edge.eid;
+                reject_if_ephemeral_eid(eid)?;
                 let src = edge.src;
                 let dst = edge.dst;
                 let etype = self.resolve_edge_type_id(&Value::String(edge.edge_type.clone()))?;
+                self.reject_catalog_edge(etype, "REMOVE")?;
 
                 let mut props =
                     read_edge_props_with_prefetch(eid, prefetched, prop_manager, ctx).await?;
@@ -4699,7 +4744,8 @@ impl Executor {
         if let Some(node_val) = row.get(variable)
             && let Some(vid) = Self::bound_node(variable, node_val)?
         {
-            reject_if_ephemeral_vid(vid)?;
+            let carried = node_val.entity_labels().unwrap_or_default();
+            self.reject_unstored_node(vid, &carried, "REMOVE")?;
             let registry = self
                 .procedure_registry
                 .as_ref()
@@ -4869,7 +4915,9 @@ impl Executor {
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         for edge in &path.edges {
+            reject_if_ephemeral_eid(edge.eid)?;
             let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
+            self.reject_catalog_edge(etype, "DELETE")?;
             writer
                 .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
                 .await?;
@@ -4910,11 +4958,7 @@ impl Executor {
             Value::Edge(edge) => {
                 reject_if_ephemeral_eid(edge.eid)?;
                 let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
-                let registry = self
-                    .procedure_registry
-                    .as_ref()
-                    .and_then(|pr| pr.plugin_registry());
-                reject_virtual_edge_type_write(registry.as_ref(), etype, "DELETE")?;
+                self.reject_catalog_edge(etype, "DELETE")?;
                 writer
                     .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
                     .await?;
@@ -4933,7 +4977,7 @@ impl Executor {
         writer: &Writer,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
-        reject_if_ephemeral_vid(vid)?;
+        self.reject_unstored_node(vid, labels.as_deref().unwrap_or_default(), "DELETE")?;
         if let Some(ls) = labels.as_deref() {
             let registry = self
                 .procedure_registry

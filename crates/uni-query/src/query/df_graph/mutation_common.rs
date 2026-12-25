@@ -1260,6 +1260,13 @@ async fn apply_mutations(
                 }
             }
 
+            // Both arms below write a batch of vertices, past the check
+            // `execute_delete_vertex` makes of one.
+            for (vid, labels) in &collector.node_entries {
+                exec.reject_unstored_node(*vid, labels.as_deref().unwrap_or_default(), "DELETE")
+                    .map_err(|e| df_err("DELETE failed", e))?;
+            }
+
             // Delete edges before nodes so non-detach DELETE satisfies constraints.
             for val in &collector.edge_vals {
                 exec.execute_delete_item_locked(val, false, writer, tx_l0)
