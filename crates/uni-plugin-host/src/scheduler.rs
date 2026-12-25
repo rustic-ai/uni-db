@@ -141,51 +141,35 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         id: QName,
         schedule: uni_plugin::traits::background::Schedule,
     ) -> Result<(), uni_plugin::FnError> {
-        // Persist the schedule kind before registering so a restart can
-        // replay `Periodic` / `Cron` / `Once` jobs without downgrading them
-        // to `Manual`. #233 Tier 1: a failure here used to be logged while
-        // the caller was told the job was registered, so the job silently
-        // vanished at the next restart. Register in memory anyway — the job
-        // should still run for this process — but report the lost
-        // durability rather than swallowing it.
-        let persisted = self.persistence.record_scheduled(&id, &schedule);
-        self.scheduler.add_scheduled_job(id.clone(), schedule);
-        if let Err(e) = persisted {
-            tracing::error!(
-                qname = %id,
-                error = %e,
-                "SchedulerHost: record_scheduled failed; the job runs now but will not \
-                 survive a restart",
-            );
-            return Err(uni_plugin::FnError::new(
-                0x2330,
-                format!("job {id} registered in memory but could not be persisted: {e}"),
-            ));
-        }
+        // Persisted before it is registered, and registered only then: the
+        // job would run now and be gone after a restart, though the caller was
+        // told it failed. A job scheduled anew keeps its schedule.
+        self.persistence
+            .record_scheduled(&id, &schedule)
+            .map_err(|e| {
+                uni_plugin::FnError::new(
+                    0x2330,
+                    format!("job {id} is not scheduled: it could not be persisted: {e}"),
+                )
+            })?;
+        self.scheduler.add_scheduled_job(id, schedule);
         Ok(())
     }
 
     fn cancel(&self, id: &QName) -> Result<bool, uni_plugin::FnError> {
-        let cancelled = self.scheduler.cancel(id);
-        // Also delete the persisted sidecar row, otherwise the cancelled job
-        // resurrects on the next restart (the host replays persistence). Only
-        // attempt it when the in-memory job actually existed. #233 Tier 1: a
-        // persistence failure used to be logged while `true` was still
-        // returned, so the caller was told the job was cancelled and it came
-        // back at the next restart.
-        if cancelled && let Err(e) = self.persistence.cancel(id) {
-            tracing::error!(
-                qname = %id,
-                error = %e,
-                "SchedulerHost: persistence.cancel failed; job cancelled in memory but its \
-                 sidecar row survives and will resurrect on restart",
-            );
-            return Err(uni_plugin::FnError::new(
-                0x2331,
-                format!("job {id} cancelled in memory but its persisted row survives: {e}"),
-            ));
+        if self.scheduler.cancel_token_for(id).is_none() {
+            return Ok(false);
         }
-        Ok(cancelled)
+        // The persisted row goes first. It would bring the job back at the
+        // next restart, and if it cannot be deleted the job stays, so that the
+        // caller can cancel it again.
+        self.persistence.cancel(id).map_err(|e| {
+            uni_plugin::FnError::new(
+                0x2331,
+                format!("job {id} is not cancelled: its persisted row could not be deleted: {e}"),
+            )
+        })?;
+        Ok(self.scheduler.cancel(id))
     }
 
     fn list(&self) -> Vec<uni_plugin::scheduler::SchedulerJobRecord> {
