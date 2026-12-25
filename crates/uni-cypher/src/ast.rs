@@ -708,8 +708,8 @@ impl From<&str> for CypherLiteral {
 pub struct FreeVariables {
     /// Each name once, in reading order.
     pub names: Vec<String>,
-    /// `false` when the expression holds a subquery, a pattern comprehension or
-    /// a window, whose reads are not in `names`.
+    /// `false` when the expression holds a subquery or a pattern
+    /// comprehension, whose reads are not in `names`.
     pub complete: bool,
 }
 
@@ -1232,10 +1232,6 @@ impl Expr {
                         }
                     }
                 }
-                // Its partition and order expressions are not child expressions.
-                Expr::FunctionCall { window_spec, .. } => {
-                    out.complete &= window_spec.is_none();
-                }
                 _ => {}
             }
             expr.for_each_child_in_scope(&mut |child| walk(child, bound, out));
@@ -1658,9 +1654,19 @@ impl Expr {
                     f(expr);
                 }
             }
-            Expr::FunctionCall { args, .. } => {
+            Expr::FunctionCall {
+                args, window_spec, ..
+            } => {
                 for arg in args {
                     f(arg);
+                }
+                if let Some(window) = window_spec {
+                    for key in &window.partition_by {
+                        f(key);
+                    }
+                    for item in &window.order_by {
+                        f(&item.expr);
+                    }
                 }
             }
             Expr::BinaryOp { left, right, .. } => {
@@ -1807,7 +1813,17 @@ impl Expr {
                 name,
                 args: args.into_iter().map(&mut *f).collect(),
                 distinct,
-                window_spec,
+                window_spec: window_spec.map(|window| WindowSpec {
+                    partition_by: window.partition_by.into_iter().map(&mut *f).collect(),
+                    order_by: window
+                        .order_by
+                        .into_iter()
+                        .map(|item| SortItem {
+                            expr: f(item.expr),
+                            ascending: item.ascending,
+                        })
+                        .collect(),
+                }),
             },
             Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
                 left: Box::new(f(*left)),

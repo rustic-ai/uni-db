@@ -4625,7 +4625,7 @@ fn rewrite_locy_expr(
 /// prevent. Locy reaches all of them: `locy_yield_item` and `fold_expression`
 /// re-parse an arbitrary Cypher `expression` wholesale.
 ///
-/// Four positions are deliberately NOT rewritten:
+/// Three positions are deliberately NOT rewritten:
 ///
 /// * **Subquery bodies** (`Exists`, `CountSubquery`, `CollectSubquery`) own a
 ///   `Box<Query>`, not an `Expr`. A `Fn(&str) -> Option<Expr>` cannot express a
@@ -4640,9 +4640,6 @@ fn rewrite_locy_expr(
 ///   variable its `pattern` binds rather than a single field.
 /// * **`MapProjectionItem::Variable`** holds a `String`, not an `Expr`, so
 ///   `n{w}` cannot receive an expression-valued rewrite.
-/// * **`FunctionCall::window_spec`** (its `partition_by` / `order_by`
-///   expressions) is not visited. That is an upstream gap in
-///   `Expr::map_children` shared by every consumer, not specific to Locy.
 fn map_variables(expr: Expr, f: &dyn Fn(&str) -> Option<Expr>) -> Expr {
     match expr {
         Expr::Variable(name) => f(&name).unwrap_or(Expr::Variable(name)),

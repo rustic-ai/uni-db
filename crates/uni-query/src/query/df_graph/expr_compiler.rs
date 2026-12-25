@@ -3822,9 +3822,9 @@ impl PatternReads {
 
 /// Variables an expression reads, or `None` if that cannot be determined.
 ///
-/// `None` is not "no variables": the expression holds a subquery, a pattern
-/// comprehension or a window, whose reads [`Expr::free_variables`] does not
-/// list, and the caller must assume the worst. Over-reporting costs a per-row
+/// `None` is not "no variables": the expression holds a subquery or a pattern
+/// comprehension, whose reads [`Expr::free_variables`] does not list, and the
+/// caller must assume the worst. Over-reporting costs a per-row
 /// evaluation; under-reporting would let a correlated comprehension be answered
 /// once and broadcast, a wrong answer with no error.
 pub(crate) fn free_variables(expr: &Expr) -> Option<HashSet<String>> {
