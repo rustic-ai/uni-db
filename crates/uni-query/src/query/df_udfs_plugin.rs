@@ -577,13 +577,12 @@ pub fn invoke_plugin_scalar_row(
         .map(|v| {
             // Primitives travel natively, every other value (bytes included)
             // as the `CypherValue` transport, as on the DataFusion path.
-            let natural = match v {
-                uni_common::Value::Bytes(_) => None,
-                _ => uni_plugin::convert::natural_scalar(v),
-            };
-            ColumnarValue::Scalar(natural.unwrap_or_else(|| {
-                ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(v)))
-            }))
+            ColumnarValue::Scalar(match v {
+                uni_common::Value::Bytes(_) => {
+                    ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(v)))
+                }
+                _ => uni_plugin::convert::dynamic_scalar(v),
+            })
         })
         .collect();
     let cols = convert_args(cols, &entry.signature.args, 1, &callee)

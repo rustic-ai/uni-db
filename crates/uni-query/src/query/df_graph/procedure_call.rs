@@ -13,7 +13,6 @@
 //! RETURN n.name, label
 //! ```
 
-use arrow_array::builder::StringBuilder;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -27,6 +26,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
+use uni_common::arrow_value::{CrdtCodec, encode_column};
 use uni_cypher::ast::Expr;
 use uni_plugin::metered::OperatorMeter;
 
@@ -494,13 +494,13 @@ pub(crate) fn value_type_to_arrow(vt: &uni_algo::algo::procedures::ValueType) ->
         | ValueType::Node
         | ValueType::Relationship
         | ValueType::Path
-        | ValueType::Any => DataType::Utf8,
+        | ValueType::Any => DataType::LargeBinary,
     }
 }
 
 /// The output field for an algorithm yield named `name` of type `vt`.
 ///
-/// A list, map or path yield is a `LargeBinary` CypherValue column tagged
+/// A list, map, path or untyped yield is a `LargeBinary` CypherValue column tagged
 /// `cv_encoded`, the engine's representation of a dynamic value, so every
 /// consumer (`size()`, `UNWIND`, indexing, `IN`, comparison) sees the value
 /// itself. A node or relationship yield carries the entity's id and is an
@@ -510,7 +510,7 @@ pub(crate) fn value_type_to_arrow(vt: &uni_algo::algo::procedures::ValueType) ->
 pub(crate) fn algo_yield_field(name: &str, vt: &uni_algo::algo::procedures::ValueType) -> Field {
     use uni_algo::algo::procedures::ValueType;
     match vt {
-        ValueType::List | ValueType::Map | ValueType::Path => {
+        ValueType::List | ValueType::Map | ValueType::Path | ValueType::Any => {
             Field::new(name.to_owned(), DataType::LargeBinary, true).with_metadata(HashMap::from([
                 ("cv_encoded".to_owned(), "true".to_owned()),
             ]))
@@ -978,10 +978,13 @@ fn run_algorithm_provider_raw(
     args: &[Value],
 ) -> DFResult<SendableRecordBatchStream> {
     // Positional JSON array — the provider `config_json` contract.
-    let json_args: Vec<serde_json::Value> = args
+    let json_args = args
         .iter()
-        .map(|v| serde_json::Value::from(v.clone()))
-        .collect();
+        .map(|v| uni_plugin::convert::value_json(v.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e)
+        })?;
     let config_json = serde_json::Value::Array(json_args).to_string();
 
     // L0 snapshot for read-your-writes visibility, mirroring the
@@ -1345,7 +1348,7 @@ fn project_procedure_batch(
 /// integer, an integer past 2^53 for a float) or of a type that never converts
 /// (a string, a list) is a `TypeError` naming the procedure and the argument.
 /// An argument declared `CypherValue` (or `Vector`, or past the declared list)
-/// travels as [`value_to_columnar`] encodes it. Both the vectorized and the
+/// travels as [`dynamic_scalar`](uni_plugin::convert::dynamic_scalar) encodes it. Both the vectorized and the
 /// row engine call this, so a procedure sees the same scalars from either.
 ///
 /// # Errors
@@ -1357,7 +1360,7 @@ pub(crate) fn procedure_args_to_columnar(
     procedure_name: &str,
 ) -> DFResult<Vec<datafusion::logical_expr::ColumnarValue>> {
     use datafusion::logical_expr::ColumnarValue;
-    use uni_plugin::convert::{Callee, CalleeKind, Slot, value_to_declared};
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, dynamic_scalar, value_to_declared};
     use uni_plugin::traits::scalar::ArgType;
 
     let callee = Callee::new(CalleeKind::Procedure, procedure_name);
@@ -1380,68 +1383,29 @@ pub(crate) fn procedure_args_to_columnar(
                     value_to_declared(v, target, &callee, Slot::NamedArg(i, a.name.as_str()))
                         .map(ColumnarValue::Scalar)
                 }
-                _ => value_to_columnar(v).map_err(|e| {
-                    crate::typed_error::df_error_with(
-                        format!("Procedure '{procedure_name}': argument conversion failed: {e}"),
-                        e,
-                    )
-                }),
+                _ => Ok(ColumnarValue::Scalar(dynamic_scalar(v))),
             }
         })
         .collect()
 }
 
-/// Convert a [`uni_common::Value`] into a DataFusion
-/// [`datafusion::logical_expr::ColumnarValue`] scalar, suitable for
-/// passing to a plugin procedure's `invoke()`.
-pub(crate) fn value_to_columnar(
-    v: &Value,
-) -> Result<datafusion::logical_expr::ColumnarValue, String> {
-    use datafusion::logical_expr::ColumnarValue;
-    use datafusion::scalar::ScalarValue;
-
-    let scalar = match v {
-        Value::Null => ScalarValue::Null,
-        Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
-        Value::Int(i) => ScalarValue::Int64(Some(*i)),
-        Value::Float(f) => ScalarValue::Float64(Some(*f)),
-        Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
-        Value::Bytes(b) => ScalarValue::Binary(Some(b.clone())),
-        other => {
-            // Encode complex Cypher values (List, Map, Vector, Node,
-            // Edge, …) as LargeBinary JSON bytes so the plugin path can
-            // forward them losslessly. Plugins that need to consume
-            // these (e.g., the `uni.algo.*` adapter) deserialize back
-            // to `serde_json::Value`. Scalars take the direct path
-            // above so primitive-typed plugins stay zero-copy.
-            let json = serde_json::to_vec(other)
-                .map_err(|e| format!("plugin arg encoding failed for {other:?}: {e}"))?;
-            ScalarValue::LargeBinary(Some(json))
-        }
-    };
-    Ok(ColumnarValue::Scalar(scalar))
-}
-
 /// Build a typed Arrow column from an iterator of optional `Value`s.
 ///
-/// Dispatches on `data_type` to build the appropriate Arrow array. For types
-/// not explicitly handled (Utf8 fallback), values are stringified.
+/// A number or boolean crosses into its declared column under the
+/// plugin-boundary contract ([`uni_plugin::convert`]); every other type takes
+/// the values its column can hold ([`encode_column`]).
 ///
-/// **M5g — Node/Edge logical types.** A `Value::Node` input encodes
-/// into the planner's canonical Node-column tuple by way of the
-/// procedure-call dispatcher's `expand_node_yield_fields` (plugins
-/// drive that path directly — the dispatcher never funnels
-/// `Value::Node` through this builder). Top-level `Struct(...)` outputs
-/// (the canonical Edge struct) are emitted as `StructArray` rows by
-/// decoding `Value::Edge` against the requested field set; foreign
-/// struct shapes fall through to the Utf8 stringification.
+/// # Errors
+///
+/// A value the column cannot hold, naming the procedure and the output.
 pub(crate) fn build_typed_column<'a>(
     procedure: &str,
     output: &str,
     values: impl Iterator<Item = Option<&'a Value>>,
     num_rows: usize,
-    data_type: &DataType,
+    field: &Field,
 ) -> DFResult<ArrayRef> {
+    let data_type = field.data_type();
     match data_type {
         // A number or boolean crosses into its declared column under the
         // plugin-boundary contract (`uni_plugin::convert`): exactly, or a
@@ -1471,117 +1435,17 @@ pub(crate) fn build_typed_column<'a>(
             debug_assert_eq!(scalars.len(), num_rows);
             datafusion::scalar::ScalarValue::iter_to_array(scalars)
         }
-        DataType::Struct(fields) if is_edge_struct_shape(fields) => {
-            Ok(build_edge_struct_column(values, num_rows, fields))
-        }
-        DataType::LargeBinary => {
-            // A dynamic value: the CypherValue encoding every consumer decodes.
-            let mut builder =
-                arrow_array::builder::LargeBinaryBuilder::with_capacity(num_rows, num_rows * 16);
-            for val in values {
-                match val {
-                    Some(Value::Null) | None => builder.append_null(),
-                    Some(v) => builder.append_value(uni_common::cypher_value_codec::encode(v)),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
         _ => {
-            // Utf8 fallback: stringify values
-            let mut builder = StringBuilder::with_capacity(num_rows, num_rows * 32);
-            for val in values {
-                match val {
-                    Some(Value::String(s)) => builder.append_value(s),
-                    Some(v) => builder.append_value(format!("{v}")),
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            let cells: Vec<Option<&Value>> = values.collect();
+            debug_assert_eq!(cells.len(), num_rows);
+            encode_column(&cells, field, CrdtCodec::NONE).map_err(|e| {
+                crate::typed_error::df_error_with(
+                    format!("procedure `{procedure}`: output `{output}`: {e}"),
+                    e,
+                )
+            })
         }
     }
-}
-
-/// Returns `true` if `fields` matches the canonical edge-struct shape
-/// declared by `df_graph::common::edge_struct_fields()` — i.e. the
-/// `(_eid, _type_name, _src, _dst, properties)` tuple emitted by
-/// `uni.create.vEdge`. Recognised by field-name set so older callers
-/// that pass the fields in a different order still match.
-fn is_edge_struct_shape(fields: &arrow_schema::Fields) -> bool {
-    let names: std::collections::HashSet<&str> = fields.iter().map(|f| f.name().as_str()).collect();
-    names.contains("_eid")
-        && names.contains("_type_name")
-        && names.contains("_src")
-        && names.contains("_dst")
-        && names.contains("properties")
-}
-
-/// Build a `StructArray` column matching the canonical edge struct
-/// shape from an iterator of `Option<&Value>`. Each input `Value::Edge`
-/// supplies one row; non-Edge or null inputs become null rows in every
-/// child field.
-fn build_edge_struct_column<'a>(
-    values: impl Iterator<Item = Option<&'a Value>>,
-    _num_rows: usize,
-    fields: &arrow_schema::Fields,
-) -> ArrayRef {
-    use arrow_array::builder::{LargeBinaryBuilder, StringBuilder, UInt64Builder};
-    use uni_common::Value as V;
-
-    let mut eid_b = UInt64Builder::new();
-    let mut type_b = StringBuilder::new();
-    let mut src_b = UInt64Builder::new();
-    let mut dst_b = UInt64Builder::new();
-    let mut props_b = LargeBinaryBuilder::new();
-    let mut validity: Vec<bool> = Vec::new();
-
-    for val in values {
-        match val {
-            Some(V::Edge(e)) => {
-                eid_b.append_value(e.eid.as_u64());
-                type_b.append_value(&e.edge_type);
-                src_b.append_value(e.src.as_u64());
-                dst_b.append_value(e.dst.as_u64());
-                let props_value = V::Map(e.properties.clone());
-                let bytes = uni_common::cypher_value_codec::encode(&props_value);
-                props_b.append_value(&bytes);
-                validity.push(true);
-            }
-            _ => {
-                eid_b.append_null();
-                type_b.append_null();
-                src_b.append_null();
-                dst_b.append_null();
-                props_b.append_null();
-                validity.push(false);
-            }
-        }
-    }
-
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(eid_b.finish()),
-        Arc::new(type_b.finish()),
-        Arc::new(src_b.finish()),
-        Arc::new(dst_b.finish()),
-        Arc::new(props_b.finish()),
-    ];
-    // Reorder arrays to match the field order declared by the caller.
-    // The canonical order is (_eid, _type_name, _src, _dst, properties);
-    // any caller that declared a different field order needs the
-    // corresponding column re-aligned.
-    let canonical: [&str; 5] = ["_eid", "_type_name", "_src", "_dst", "properties"];
-    let mut ordered: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-    for f in fields.iter() {
-        let idx = canonical
-            .iter()
-            .position(|n| *n == f.name().as_str())
-            .expect("is_edge_struct_shape vetted these field names");
-        ordered.push(arrays[idx].clone());
-    }
-    let nulls = arrow::buffer::NullBuffer::from(validity);
-    Arc::new(
-        arrow_array::StructArray::try_new(fields.clone(), ordered, Some(nulls))
-            .expect("StructArray construction with vetted shape"),
-    )
 }
 
 /// Create an empty RecordBatch for the given schema.
@@ -1685,7 +1549,7 @@ async fn execute_registered_procedure(
             name,
             values,
             num_rows,
-            field.data_type(),
+            field,
         )?);
     }
 
@@ -1719,25 +1583,6 @@ fn proc_values_match(row_val: &Value, arg_val: &Value) -> bool {
         return (a - b).abs() < f64::EPSILON;
     }
     row_val == arg_val
-}
-
-/// Convert a `serde_json::Value` to a `uni_common::Value` for column building.
-pub(crate) fn json_to_value(jv: &serde_json::Value) -> Value {
-    match jv {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                Value::Float(f)
-            } else {
-                Value::Null
-            }
-        }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        other => Value::String(other.to_string()),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1814,8 +1659,14 @@ mod tests {
     #[test]
     fn built_in_output_columns_convert_or_refuse() {
         let ok = [Value::Float(3.0), Value::Null, Value::Int(4)];
-        let col =
-            build_typed_column("p", "n", ok.iter().map(Some), ok.len(), &DataType::Int64).unwrap();
+        let col = build_typed_column(
+            "p",
+            "n",
+            ok.iter().map(Some),
+            ok.len(),
+            &Field::new("n", DataType::Int64, true),
+        )
+        .unwrap();
         let col = col
             .as_any()
             .downcast_ref::<arrow_array::Int64Array>()
@@ -1831,9 +1682,15 @@ mod tests {
             ),
             (Value::Int(1), DataType::Boolean, "InvalidReturnType"),
         ] {
-            let err = build_typed_column("p", "n", std::iter::once(Some(&value)), 1, &ty)
-                .expect_err("not representable")
-                .to_string();
+            let err = build_typed_column(
+                "p",
+                "n",
+                std::iter::once(Some(&value)),
+                1,
+                &Field::new("n", ty, true),
+            )
+            .expect_err("not representable")
+            .to_string();
             assert!(
                 err.contains(code) && err.contains("output `n`"),
                 "{value:?}: {err}"

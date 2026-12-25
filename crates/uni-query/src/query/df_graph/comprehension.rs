@@ -175,10 +175,7 @@ impl PhysicalExpr for ListComprehensionExecExpr {
 
         // 2. Decode CypherValue-encoded arrays (LargeBinary → LargeList<LargeBinary>)
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };
@@ -262,10 +259,7 @@ impl PhysicalExpr for ListComprehensionExecExpr {
                     continue;
                 }
                 let outer = expr.evaluate(batch)?.into_array(num_rows)?;
-                let flat = crate::query::df_graph::common::cv_array_to_large_list(
-                    outer.as_ref(),
-                    &DataType::LargeBinary,
-                )?;
+                let flat = crate::query::df_graph::common::cv_array_to_large_list(outer.as_ref())?;
                 let flat = flat
                     .as_any()
                     .downcast_ref::<datafusion::arrow::array::LargeListArray>()

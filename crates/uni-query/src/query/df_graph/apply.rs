@@ -28,9 +28,6 @@ use crate::query::df_graph::common::{
 use crate::query::df_graph::mutation_common::WriteMark;
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
 use crate::query::planner::{LogicalPlan, UnreadColumns};
-use arrow_array::builder::{
-    BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder, UInt64Builder,
-};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -45,10 +42,12 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_common::Value;
+use uni_common::arrow_value::encode_column;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_common::cypher_value_codec::handle::HandleScope;
-use uni_common::{Edge, Node, Value};
 use uni_plugin::metered::OperatorMeter;
+use uni_store::storage::arrow_convert::CRDT;
 use uni_store::storage::manager::StorageManager;
 
 /// Apply (correlated subquery) execution plan.
@@ -329,38 +328,6 @@ fn batches_to_row_maps(batches: &[RecordBatch]) -> DFResult<Vec<HashMap<String, 
         })
         .collect::<DFResult<Vec<_>>>()
 }
-
-/// Trait to abstract over typed append for primitive Arrow builders.
-///
-/// This avoids repeating the same get-value/convert/append-or-null pattern
-/// for each numeric/boolean type in `value_to_single_row_array`.
-trait PrimitiveAppend<T> {
-    fn append_typed_value(&mut self, val: T);
-    fn append_typed_null(&mut self);
-    fn finish_to_array(self) -> ArrayRef;
-}
-
-macro_rules! impl_primitive_append {
-    ($builder:ty, $native:ty, $array:ty) => {
-        impl PrimitiveAppend<$native> for $builder {
-            fn append_typed_value(&mut self, val: $native) {
-                self.append_value(val);
-            }
-            fn append_typed_null(&mut self) {
-                self.append_null();
-            }
-            fn finish_to_array(mut self) -> ArrayRef {
-                Arc::new(self.finish()) as ArrayRef
-            }
-        }
-    };
-}
-
-impl_primitive_append!(UInt64Builder, u64, arrow_array::UInt64Array);
-impl_primitive_append!(Int64Builder, i64, arrow_array::Int64Array);
-impl_primitive_append!(Int32Builder, i32, arrow_array::Int32Array);
-impl_primitive_append!(Float64Builder, f64, arrow_array::Float64Array);
-impl_primitive_append!(BooleanBuilder, bool, arrow_array::BooleanArray);
 
 /// Slice a single row, projecting only the input columns whose name survives
 /// the Apply schema merge (i.e., not overridden by a subquery RETURN column).
@@ -752,194 +719,16 @@ async fn run_apply(
     result
 }
 
-/// Build a single-row Arrow array from a builder and optional value.
-fn single_row_array<B, T>(mut builder: B, val: Option<T>) -> ArrayRef
-where
-    B: PrimitiveAppend<T>,
-{
-    match val {
-        Some(v) => builder.append_typed_value(v),
-        None => builder.append_typed_null(),
-    }
-    builder.finish_to_array()
-}
-
-/// Build a one-row column of `data_type` holding `val`, through the scan's
-/// property-column builder.
-///
-/// Errors when the builder cannot produce exactly `data_type`: a column of
-/// another type would only fail later, at batch construction, with less
-/// context.
-fn single_row_typed_column(val: &Value, data_type: &DataType) -> DFResult<ArrayRef> {
-    const SLOT: &str = "value";
-    let vid = uni_common::core::id::Vid::new(0);
-    let props = HashMap::from([(vid, HashMap::from([(SLOT.to_string(), val.clone())]))]);
-    let column = uni_store::runtime::columnar_scan::build_property_column_static(
-        &[vid],
-        &props,
-        SLOT,
-        data_type,
-        uni_store::runtime::columnar_scan::BlobEncoding::Tagged,
-    )
-    .map_err(crate::typed_error::df_error)?;
-    if column.data_type() != data_type {
-        return Err(datafusion::error::DataFusionError::Internal(format!(
-            "value_to_single_row_array: built {:?} for declared {data_type:?}",
-            column.data_type()
-        )));
-    }
-    Ok(column)
-}
-
-/// Convert a single Value to a single-row Arrow array of `field`'s type.
+/// The one-row column of `field` that holds `val`.
 ///
 /// Takes the field, not its type alone: a declared `Bytes` column holds the
 /// bytes verbatim and only its field's marker tells it from a tagged one.
+///
+/// # Errors
+///
+/// Fails if `field` cannot hold `val`.
 pub(crate) fn value_to_single_row_array(val: &Value, field: &Field) -> DFResult<ArrayRef> {
-    use uni_store::runtime::columnar_scan::BlobEncoding;
-
-    let data_type = field.data_type();
-    Ok(match data_type {
-        DataType::UInt64 => single_row_array(
-            UInt64Builder::with_capacity(1),
-            val.as_u64().or_else(|| val.as_i64().map(|v| v as u64)),
-        ),
-        DataType::Int64 => single_row_array(Int64Builder::with_capacity(1), val.as_i64()),
-        DataType::Int32 => single_row_array(
-            Int32Builder::with_capacity(1),
-            val.as_i64().map(|v| v as i32),
-        ),
-        DataType::Float64 => single_row_array(Float64Builder::with_capacity(1), val.as_f64()),
-        DataType::Boolean => single_row_array(BooleanBuilder::with_capacity(1), val.as_bool()),
-        DataType::Null => Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
-        DataType::LargeBinary => {
-            let mut b = arrow_array::builder::LargeBinaryBuilder::with_capacity(1, 64);
-            match val {
-                Value::Null => b.append_null(),
-                Value::Bytes(raw) if BlobEncoding::of_field(field) == BlobEncoding::Raw => {
-                    b.append_value(raw);
-                }
-                other => b.append_value(uni_common::cypher_value_codec::encode(other)),
-            }
-            Arc::new(b.finish()) as ArrayRef
-        }
-        DataType::Utf8 => {
-            let mut b = StringBuilder::with_capacity(1, 64);
-            match val {
-                Value::Null => b.append_null(),
-                Value::String(s) => b.append_value(s),
-                other => b.append_value(format!("{other}")),
-            }
-            Arc::new(b.finish()) as ArrayRef
-        }
-        DataType::List(inner_field) if inner_field.data_type() == &DataType::Utf8 => {
-            let mut b = arrow_array::builder::ListBuilder::new(StringBuilder::new());
-            match val {
-                Value::List(items) => {
-                    for item in items {
-                        match item {
-                            Value::String(s) => b.values().append_value(s),
-                            Value::Null => b.values().append_null(),
-                            other => b.values().append_value(format!("{other}")),
-                        }
-                    }
-                    b.append(true);
-                }
-                Value::Null => b.append_null(),
-                other => {
-                    b.values().append_value(format!("{other}"));
-                    b.append(true);
-                }
-            }
-            Arc::new(b.finish()) as ArrayRef
-        }
-        // A list of CypherValues (`COLLECT { }`, a mixed list): each element
-        // is encoded. The typed builder below covers declared types only.
-        DataType::List(item) | DataType::LargeList(item)
-            if item.data_type() == &DataType::LargeBinary =>
-        {
-            let items = match val {
-                Value::List(items) => Some(items.as_slice()),
-                Value::Null => None,
-                other => Some(std::slice::from_ref(other)),
-            };
-            let encoded: arrow_array::LargeBinaryArray = items
-                .unwrap_or_default()
-                .iter()
-                .map(|v| (!v.is_null()).then(|| uni_common::cypher_value_codec::encode(v)))
-                .collect();
-            let len = items.map_or(0, <[Value]>::len);
-            let nulls = arrow::buffer::NullBuffer::from(vec![items.is_some()]);
-            let encoded = Arc::new(encoded) as ArrayRef;
-            let item = Arc::clone(item);
-            if matches!(data_type, DataType::LargeList(_)) {
-                let offsets = arrow::buffer::OffsetBuffer::from_lengths([len]);
-                Arc::new(arrow_array::LargeListArray::try_new(
-                    item,
-                    offsets,
-                    encoded,
-                    Some(nulls),
-                )?) as ArrayRef
-            } else {
-                let offsets = arrow::buffer::OffsetBuffer::from_lengths([len]);
-                Arc::new(arrow_array::ListArray::try_new(
-                    item,
-                    offsets,
-                    encoded,
-                    Some(nulls),
-                )?) as ArrayRef
-            }
-        }
-        // A struct that encodes a *value* -- a DateTime, a Time, a sparse
-        // vector -- is not an entity; it goes to the typed builder below.
-        DataType::Struct(fields)
-            if !uni_common::core::schema::is_datetime_struct(data_type)
-                && !uni_common::core::schema::is_time_struct(data_type)
-                && !uni_common::core::schema::is_sparse_vector_struct(data_type) =>
-        {
-            // Encode a graph entity (`Value::Map` / `Value::Node` / `Value::Edge`)
-            // into a single-row StructArray matching the declared field
-            // layout. Used by the unit-subquery refresh path so the bare
-            // entity column reflects post-SET state — `compile_property_access`
-            // (expr_compiler.rs) tries struct-field extraction before flat
-            // columns, so a stale Struct would shadow our refreshed dotted
-            // columns.
-            //
-            // A native entity answers its system fields (`_vid`, `_labels`,
-            // `_eid`, ...) through `entity_property`, and its whole property
-            // map is the `_all_props` container. Reading only its property
-            // map left `_vid` null, and a struct with a null identity reads
-            // as a null entity: after `CALL { WITH n SET ... }`,
-            // `properties(n)` and `collect(n)` returned null and `n.name`
-            // read null (the #234 asymmetry `append_cross_join_row` fixed for
-            // dotted columns).
-            let mut child_arrays: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-            for child_field in fields.iter() {
-                let name = child_field.name().as_str();
-                let child_val = match val {
-                    Value::Map(m) => m.get(name).cloned().unwrap_or(Value::Null),
-                    Value::Node(Node { properties, .. }) | Value::Edge(Edge { properties, .. })
-                        if name == "_all_props" =>
-                    {
-                        Value::Map(properties.clone())
-                    }
-                    Value::Node(_) | Value::Edge(_) => val.entity_property(name),
-                    _ => Value::Null,
-                };
-                child_arrays.push(value_to_single_row_array(&child_val, child_field)?);
-            }
-            let pairs: Vec<(Arc<arrow_schema::Field>, ArrayRef)> =
-                fields.iter().cloned().zip(child_arrays).collect();
-            Arc::new(arrow_array::StructArray::from(pairs)) as ArrayRef
-        }
-        // Every other type -- a declared property's `Map` (`List<Struct>`),
-        // typed lists, vectors, temporals, `Float32`, ... -- is built by the
-        // scan's property-column builder, which covers every type a declared
-        // property can have. Writing the value's display text into a `Utf8`
-        // column instead produced a column of the wrong type, which failed
-        // the batch ("column types must match").
-        _ => single_row_typed_column(val, data_type)?,
-    })
+    encode_column(&[Some(val)], field, CRDT).map_err(crate::typed_error::df_error)
 }
 
 /// Append one cross-joined row (input + subquery) to the per-column accumulator.

@@ -11,7 +11,7 @@ use uni_common::Value;
 use uni_common::core::schema::{CrdtType, DataType};
 use uni_crdt::{Crdt, GCounter, GSet, LWWMap, LWWRegister, ORSet, Rga, VCRegister, VectorClock};
 use uni_store::storage::arrow_convert::PropertyExtractor;
-use uni_store::storage::value_codec::{CrdtDecodeMode, value_from_column};
+use uni_store::storage::value_codec::{CrdtDecodeMode, decode_column_value};
 
 // ============================================================================
 // Encoding Tests - JSON Value to Arrow BinaryArray
@@ -423,7 +423,7 @@ mod decoding {
         let crdt = Crdt::GCounter(gc);
         let array = crdt_to_binary_array(&crdt);
 
-        let val = value_from_column(
+        let val = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GCounter),
             0,
@@ -431,7 +431,7 @@ mod decoding {
         )
         .expect("decode should succeed");
 
-        let decoded: Crdt = serde_json::from_value(val).expect("from_value should succeed");
+        let decoded: Crdt = serde_json::from_value(val.into()).expect("from_value should succeed");
         if let Crdt::GCounter(decoded_gc) = decoded {
             assert_eq!(decoded_gc.value(), 42);
         } else {
@@ -447,7 +447,7 @@ mod decoding {
         let crdt = Crdt::GSet(gs);
         let array = crdt_to_binary_array(&crdt);
 
-        let val = value_from_column(
+        let val = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GSet),
             0,
@@ -455,7 +455,7 @@ mod decoding {
         )
         .expect("decode should succeed");
 
-        let decoded: Crdt = serde_json::from_value(val).expect("from_value should succeed");
+        let decoded: Crdt = serde_json::from_value(val.into()).expect("from_value should succeed");
         if let Crdt::GSet(decoded_gs) = decoded {
             assert_eq!(decoded_gs.len(), 2);
         } else {
@@ -489,11 +489,12 @@ mod decoding {
 
         for (crdt, dt) in test_cases.into_iter().zip(data_types) {
             let array = crdt_to_binary_array(&crdt);
-            let val = value_from_column(&array, &dt, 0, CrdtDecodeMode::Strict)
+            let val = decode_column_value(&array, &dt, 0, CrdtDecodeMode::Strict)
                 .expect("decode should succeed");
 
             // Round-trip should work
-            let decoded: Crdt = serde_json::from_value(val).expect("from_value should succeed");
+            let decoded: Crdt =
+                serde_json::from_value(val.into()).expect("from_value should succeed");
             assert_eq!(crdt, decoded, "Round-trip failed for {:?}", dt);
         }
     }
@@ -505,7 +506,7 @@ mod decoding {
         builder.append_value(&invalid_bytes);
         let array = builder.finish();
 
-        let result = value_from_column(
+        let result = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GCounter),
             0,
@@ -531,7 +532,7 @@ mod decoding {
         builder.append_value(&invalid_bytes);
         let array = builder.finish();
 
-        let val = value_from_column(
+        let val = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GCounter),
             0,
@@ -541,11 +542,11 @@ mod decoding {
 
         assert_eq!(
             val,
-            serde_json::Value::Null,
+            Value::Null,
             "an undecodable CRDT must read as Null, not as a fabricated zero counter"
         );
         assert!(
-            serde_json::from_value::<Crdt>(val).is_err(),
+            serde_json::from_value::<Crdt>(val.into()).is_err(),
             "the Null must not deserialize back into some default CRDT"
         );
     }
@@ -576,12 +577,12 @@ mod roundtrip {
             .expect("build_column should succeed");
 
         // Step 3: Arrow BinaryArray to JSON value
-        let decoded_json = value_from_column(col.as_ref(), &data_type, 0, CrdtDecodeMode::Strict)
+        let decoded_json = decode_column_value(col.as_ref(), &data_type, 0, CrdtDecodeMode::Strict)
             .expect("decode should succeed");
 
         // Step 4: JSON value to CRDT
         let decoded_crdt: Crdt =
-            serde_json::from_value(decoded_json).expect("from_value should succeed");
+            serde_json::from_value(decoded_json.into()).expect("from_value should succeed");
 
         // Verify the result
         verify(&decoded_crdt);
@@ -825,30 +826,30 @@ mod multi_row {
         let array = builder.finish();
 
         // Row 0: valid
-        let val0 = value_from_column(
+        let val0 = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GCounter),
             0,
             CrdtDecodeMode::Strict,
         )
         .expect("decode row 0 should succeed");
-        let decoded0: Crdt = serde_json::from_value(val0).unwrap();
+        let decoded0: Crdt = serde_json::from_value(val0.into()).unwrap();
         assert!(matches!(decoded0, Crdt::GCounter(_)));
 
         // Row 1: null - should error in strict mode when trying to read null
-        // Actually, value_from_column doesn't check for nulls in BinaryArray
+        // Actually, decode_column_value doesn't check for nulls in BinaryArray
         // The caller should check is_null first
         assert!(array.is_null(1));
 
         // Row 2: valid
-        let val2 = value_from_column(
+        let val2 = decode_column_value(
             &array,
             &DataType::Crdt(CrdtType::GCounter),
             2,
             CrdtDecodeMode::Strict,
         )
         .expect("decode row 2 should succeed");
-        let decoded2: Crdt = serde_json::from_value(val2).unwrap();
+        let decoded2: Crdt = serde_json::from_value(val2.into()).unwrap();
         assert!(matches!(decoded2, Crdt::GCounter(_)));
     }
 }

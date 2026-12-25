@@ -19,7 +19,6 @@ use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::scalar::ScalarValue;
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
@@ -153,7 +152,7 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                     ),
                 )
             })?;
-            params.insert(name.clone(), columnar_to_value(arg)?);
+            params.insert(name.clone(), uni_plugin::convert::argument_value(arg)?);
         }
 
         let body = self.body.clone();
@@ -208,35 +207,6 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
             )
         })?;
         Ok(batch_into_stream(batch))
-    }
-}
-
-fn columnar_to_value(arg: &ColumnarValue) -> Result<uni_common::Value, FnError> {
-    match arg {
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => {
-            Ok(uni_common::Value::String(s.clone()))
-        }
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(n))) => Ok(uni_common::Value::Int(*n)),
-        ColumnarValue::Scalar(ScalarValue::Float64(Some(f))) => Ok(uni_common::Value::Float(*f)),
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => Ok(uni_common::Value::Bool(*b)),
-        ColumnarValue::Array(arr) => {
-            if let Some(s) = arr.as_any().downcast_ref::<StringArray>() {
-                if s.is_empty() || s.is_null(0) {
-                    Ok(uni_common::Value::Null)
-                } else {
-                    Ok(uni_common::Value::String(s.value(0).to_owned()))
-                }
-            } else {
-                Err(FnError::new(
-                    FnError::CODE_TYPE_COERCION,
-                    "declared procedure: unsupported array arg type",
-                ))
-            }
-        }
-        _ => Err(FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            "declared procedure: unsupported arg type",
-        )),
     }
 }
 

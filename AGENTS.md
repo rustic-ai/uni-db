@@ -166,12 +166,25 @@
   go through `uni_plugin::convert`, which materializes them; writes go through
   `Writer::put_in_declared_form`, which refuses one.
 - **An unresolved handle is an error at every decoder.** Use
-  `cypher_value_codec::decode`, or `decode_or_opaque` where an unmarked column may
-  hold raw bytes; never `decode(..).unwrap_or(Bytes / Null)`.
+  `cypher_value_codec::decode` (a column of raw bytes is marked as one, see "Values
+  and Arrow cells"); never `decode(..).unwrap_or(Bytes / Null)`.
 - **Equal values have one key, not one encoding.** Never group, deduplicate, join
   or look up by a `LargeBinary` value's bytes: use `_cypher_value_key` /
   `canonical_cypher_value_key`, or decode. A handle differs from the equal inline
   value and from the handle of an equal list, and `1` encodes unlike `1.0`.
+
+## Values and Arrow cells — invariants
+- **Convert only with `uni_common::arrow_value`**: `cell_to_value` reads a cell,
+  `encode_column` builds a column, and a plugin's side goes through
+  `uni_plugin::convert`. A value crosses a boundary as a typed column or as
+  CypherValue codec bytes, never as JSON in `LargeBinary`.
+- **The column's `CellType` or the codec's tag decides what a cell is.** Map keys
+  and text never do: a path is recognised by its exact struct layout only.
+- **What a target cannot hold is a typed error**, never null, text or a default.
+- **A null is an Arrow null**, never an encoded null cell. Stores up to 6.0.0
+  hold such cells; `columnar_scan` reads them as null.
+- A site that must convert itself needs a line in
+  `scripts/ci/value_decode_sites.txt` (rule `value-decode`) with its exact count.
 
 ## Value semantics — invariants
 - **Compare, key and order values only with `uni_common::semantics`**: `equals`

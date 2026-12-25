@@ -6921,9 +6921,12 @@ name = "uni-common"
 version = "6.0.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "fail",
  "multibase",
  "object_store 0.13.2",

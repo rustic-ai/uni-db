@@ -6,6 +6,7 @@ pub mod api {
     pub mod error;
 }
 
+pub mod arrow_value;
 pub mod config;
 pub mod confined;
 pub mod cypher_sum;

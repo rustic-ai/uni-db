@@ -25,6 +25,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use uni_algo::algo::procedures::{AlgoContext, AlgoProcedure, AlgoResultRow, ValueType};
 use uni_algo::algo::projection::{GraphProjection, ProjectionBuilder};
+use uni_common::Value;
+use uni_common::arrow_value::{CrdtCodec, encode_column};
 use uni_common::core::id::Vid;
 use uni_plugin::allow::{AllowList, ScopePattern};
 use uni_plugin::traits::algorithm::{
@@ -558,6 +560,7 @@ impl AlgorithmProvider for AlgoProviderBridge {
         )
         .with_property_manager(bridge.algo_ctx.property_manager.clone());
         let proc = Arc::clone(&self.proc);
+        let proc_name = self.proc.name().to_owned();
         let yields = self.yields.clone();
         let fields = self.signature.output_fields.clone();
         let out_schema = Arc::new(Schema::new(fields.clone()));
@@ -591,7 +594,7 @@ impl AlgorithmProvider for AlgoProviderBridge {
                     .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
                 rows.push(row);
             }
-            build_record_batch(&rows, &yields, &fields)
+            build_record_batch(&proc_name, &rows, &yields, &fields)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
@@ -603,99 +606,47 @@ fn value_type_to_arrow(vt: &ValueType) -> DataType {
         ValueType::Float => DataType::Float64,
         ValueType::String => DataType::Utf8,
         ValueType::Bool => DataType::Boolean,
-        ValueType::List | ValueType::Map | ValueType::Path => DataType::LargeBinary,
+        ValueType::List | ValueType::Map | ValueType::Path | ValueType::Any => {
+            DataType::LargeBinary
+        }
         ValueType::Node => DataType::Int64,
         ValueType::Relationship => DataType::Int64,
-        ValueType::Any => DataType::Utf8,
     }
 }
 
+/// The columns of an algorithm's rows, under the plugin-boundary contract: a
+/// value its declared yield cannot hold is an error, never a null.
 fn build_record_batch(
+    algorithm: &str,
     rows: &[AlgoResultRow],
     yields: &[(&'static str, ValueType)],
     fields: &[Field],
 ) -> Result<RecordBatch, datafusion::error::DataFusionError> {
-    use arrow_array::{BooleanArray, Float64Array, Int64Array, LargeBinaryArray, StringArray};
     let schema = Arc::new(Schema::new(fields.to_vec()));
     if rows.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-    for (idx, (_name, vt)) in yields.iter().enumerate() {
-        let col: ArrayRef = match vt {
-            ValueType::Int | ValueType::Node | ValueType::Relationship => {
-                let v: Vec<Option<i64>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values
-                            .get(idx)
-                            .and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|u| u as i64)))
-                    })
-                    .collect();
-                Arc::new(Int64Array::from(v))
-            }
-            ValueType::Float => {
-                let v: Vec<Option<f64>> = rows
-                    .iter()
-                    .map(|r| r.values.get(idx).and_then(|x| x.as_f64()))
-                    .collect();
-                Arc::new(Float64Array::from(v))
-            }
-            ValueType::Bool => {
-                let v: Vec<Option<bool>> = rows
-                    .iter()
-                    .map(|r| r.values.get(idx).and_then(|x| x.as_bool()))
-                    .collect();
-                Arc::new(BooleanArray::from(v))
-            }
-            ValueType::String | ValueType::Any => {
-                // #233 Tier 1: a JSON null used to render as the literal
-                // string "null" here, while the Int/Float/Bool arms correctly
-                // produce a NULL cell. `to_string` stays as the fallback for
-                // genuinely non-string values, which is the documented
-                // stringify behaviour for `Any`.
-                let v: Vec<Option<String>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values.get(idx).and_then(|x| {
-                            if x.is_null() {
-                                None
-                            } else {
-                                Some(
-                                    x.as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| x.to_string()),
-                                )
-                            }
-                        })
-                    })
-                    .collect();
-                Arc::new(StringArray::from(v))
-            }
-            ValueType::List | ValueType::Map | ValueType::Path => {
-                // #233 Tier 1: `unwrap_or_default()` wrote a ZERO-LENGTH blob
-                // when serialization failed (`serde_json` refuses NaN and
-                // +/-inf), so a list or map that could not be encoded decoded
-                // downstream as an empty one rather than surfacing.
-                let v: Vec<Option<Vec<u8>>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values
-                            .get(idx)
-                            .map(|x| {
-                                serde_json::to_vec(x).map_err(|e| {
-                                    datafusion::error::DataFusionError::Execution(format!(
-                                        "cannot encode a {vt:?} yield value: {e}"
-                                    ))
-                                })
-                            })
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<Option<Vec<u8>>>, _>>()?;
-                Arc::new(LargeBinaryArray::from_iter(v.iter().map(|o| o.as_deref())))
-            }
-        };
-        cols.push(col);
+    for (idx, (field, (_, kind))) in fields.iter().zip(yields).enumerate() {
+        let id = matches!(kind, ValueType::Node | ValueType::Relationship);
+        let values: Vec<Option<Value>> = rows
+            .iter()
+            .map(|row| {
+                let json = row.values.get(idx)?;
+                Some(match json.as_u64() {
+                    // An id keeps its bits: a virtual one has the highest set.
+                    Some(bits) if id => Value::from_id_bits(bits),
+                    _ => Value::from(json.clone()),
+                })
+            })
+            .collect();
+        let cells: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
+        cols.push(encode_column(&cells, field, CrdtCodec::NONE).map_err(|e| {
+            let message = format!("{algorithm}: output `{}`: {e}", field.name());
+            datafusion::error::DataFusionError::External(Box::new(
+                FnError::new(FnError::CODE_TYPE_COERCION, message).with_cause(e),
+            ))
+        })?);
     }
     RecordBatch::try_new(schema, cols)
         .map_err(|e| datafusion::error::DataFusionError::ArrowError(Box::new(e), None))

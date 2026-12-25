@@ -321,111 +321,18 @@ impl ProcedureRegistry {
     }
 }
 
-/// Convert one row of an Arrow array column into a [`uni_common::Value`].
-/// Used when draining a plugin's output `RecordBatch` back to the legacy
-/// row-shaped `Vec<HashMap<String, Value>>` the Executor returns.
+/// The value in `row_idx` of the column `field` of a plugin's output.
 ///
-/// This intentionally does **not** delegate to
-/// `uni_store::storage::arrow_convert::arrow_to_value`: that helper is
-/// driven by uni's logical `DataType` (which the plugin output schema
-/// does not carry here) and degrades to `Value::Null` with a `log::warn!`
-/// for shapes it cannot decode. The plugin-output contract instead
-/// requires a hard error on any unexpected Arrow type so the failure
-/// surfaces to the `CALL` site rather than silently producing nulls.
+/// # Errors
 ///
-/// `field` supplies the column's Arrow metadata, which is what distinguishes a
-/// `LargeBinary` carrying an encoded `CypherValue` from one carrying opaque
-/// bytes — see the `LargeBinary` arm.
+/// As [`output_value`](uni_plugin::convert::output_value).
 fn arrow_scalar_to_value(
     arr: &dyn arrow_array::Array,
     row_idx: usize,
     field: &arrow_schema::Field,
-) -> std::result::Result<Value, String> {
-    use arrow_array::cast::AsArray;
-    use arrow_schema::DataType as Dt;
-
-    if arr.is_null(row_idx) {
-        return Ok(Value::Null);
-    }
-    match arr.data_type() {
-        Dt::Boolean => Ok(Value::Bool(arr.as_boolean().value(row_idx))),
-        Dt::Int64 => Ok(Value::Int(
-            arr.as_primitive::<arrow_array::types::Int64Type>()
-                .value(row_idx),
-        )),
-        Dt::Int32 => Ok(Value::Int(
-            arr.as_primitive::<arrow_array::types::Int32Type>()
-                .value(row_idx) as i64,
-        )),
-        // A plugin's `UInt64` yield is a value: past i64::MAX the float it
-        // is, not a wrapped negative integer. An entity's id column is an
-        // identity and keeps its bits (`Value::from_id_bits`).
-        Dt::UInt64 => {
-            let v = arr
-                .as_primitive::<arrow_array::types::UInt64Type>()
-                .value(row_idx);
-            Ok(
-                if crate::query::df_graph::procedure_call::is_identity_field(field) {
-                    Value::from_id_bits(v)
-                } else {
-                    Value::from(v)
-                },
-            )
-        }
-        Dt::Float64 => Ok(Value::Float(
-            arr.as_primitive::<arrow_array::types::Float64Type>()
-                .value(row_idx),
-        )),
-        Dt::Float32 => Ok(Value::Float(
-            arr.as_primitive::<arrow_array::types::Float32Type>()
-                .value(row_idx) as f64,
-        )),
-        Dt::Utf8 => Ok(Value::String(
-            arr.as_string::<i32>().value(row_idx).to_string(),
-        )),
-        Dt::LargeUtf8 => Ok(Value::String(
-            arr.as_string::<i64>().value(row_idx).to_string(),
-        )),
-        Dt::Binary => Ok(Value::Bytes(arr.as_binary::<i32>().value(row_idx).to_vec())),
-        // `LargeBinary` is the framework's CypherValue transport:
-        // `argtype_to_arrow` collapses `ArgType::CypherValue` onto it, the
-        // plugin *input* side decodes it (`plugin_adapter.rs`), and so does the
-        // DataFusion CALL path (`read.rs`). This drain did not, so a plugin
-        // yielding a CypherValue handed the caller its wire bytes.
-        //
-        // The default is inverted relative to `read.rs`: decode unless the
-        // column is marked raw. That is deliberate — `uni_raw_bytes` is stamped
-        // only on storage/scan paths and *no* plugin loader stamps it on a yield
-        // field, so gating on the marker being present would fix nothing.
-        //
-        // Decode failure degrades to the bytes rather than erroring. An unmarked
-        // column is currently the only shape a plugin yielding opaque bytes can
-        // produce, so hard-erroring would break every such plugin at the CALL
-        // site. The residual hazard is a raw payload whose first byte happens to
-        // be a valid tag *and* whose remainder is valid msgpack: that decodes
-        // silently and wrongly, and `uni_raw_bytes` on the yield field is the
-        // escape hatch for it.
-        Dt::LargeBinary => {
-            let bytes = arr.as_binary::<i64>().value(row_idx);
-            if field
-                .metadata()
-                .get("uni_raw_bytes")
-                .is_some_and(|v| v == "true")
-            {
-                return Ok(Value::Bytes(bytes.to_vec()));
-            }
-            // Budgeted against the decode-default rule, not a violation of it:
-            // no plugin loader stamps `uni_raw_bytes` on a yield field, so an
-            // unmarked column is the only shape a plugin yielding opaque bytes
-            // can produce. Erroring here breaks every such plugin at the CALL
-            // site — see `undecodable_bytes_fall_back_instead_of_erroring`,
-            // which pins this contract.
-            uni_common::cypher_value_codec::decode_or_opaque(bytes).map_err(|e| e.to_string())
-        }
-        other => Err(format!(
-            "unsupported Arrow type in plugin procedure output: {other:?}"
-        )),
-    }
+) -> std::result::Result<Value, uni_common::UniError> {
+    let identity = crate::query::df_graph::procedure_call::is_identity_field(field);
+    uni_plugin::convert::output_value(arr, row_idx, field, identity)
 }
 
 /// Filters a full result map to only the requested yield items.
@@ -1300,7 +1207,9 @@ impl Executor {
             let v = self
                 .evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
                 .await?;
-            json_args.push(serde_json::Value::from(v));
+            json_args.push(uni_plugin::convert::value_json(v).map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Algorithm '{name}': {e}"), e)
+            })?);
         }
         let config_json = serde_json::Value::Array(json_args).to_string();
 
@@ -1592,20 +1501,23 @@ mod arrow_scalar_to_value_tests {
         );
     }
 
-    /// Bytes that are not a CypherValue fall back to `Value::Bytes`.
+    /// Bytes that are no encoded value are an error, naming no value.
     ///
-    /// No plugin loader stamps `uni_raw_bytes` on a yield field today, so an
-    /// unmarked column is the *only* shape a plugin yielding opaque bytes can
-    /// produce. Hard-erroring on decode failure would break every such plugin
-    /// at the CALL site; degrading to the bytes is the behaviour that keeps
-    /// both kinds of plugin working.
+    /// Whether they decode by chance must not decide what they are: a plugin
+    /// that yields bytes declares `Binary`, or marks the column.
     #[test]
-    fn undecodable_bytes_fall_back_instead_of_erroring() {
+    fn undecodable_bytes_are_an_error() {
         let junk = vec![0xFFu8, 0xFE, 0xFD, 0x00, 0x01];
         let arr = large_binary(&junk);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
-            .expect("a non-CypherValue payload must not fail the CALL");
-        assert_eq!(got, Value::Bytes(junk));
+        arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect_err("not an encoded value");
+        let arr: ArrayRef =
+            std::sync::Arc::new(arrow_array::BinaryArray::from(vec![Some(junk.as_slice())]));
+        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::Binary));
+        assert_eq!(
+            got.expect("a Binary column holds bytes"),
+            Value::Bytes(junk)
+        );
     }
 
     /// Non-binary columns are untouched by any of this.

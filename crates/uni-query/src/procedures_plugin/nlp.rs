@@ -359,16 +359,16 @@ fn build_batch<R>(
     let mut columns = Vec::with_capacity(yield_items.len());
     for (i, (name, _alias)) in yield_items.iter().enumerate() {
         let values: Vec<Value> = rows.iter().map(|r| value(r, name)).collect();
-        let data_type = schema
-            .fields()
-            .get(i)
-            .map_or(DataType::Utf8, |f| f.data_type().clone());
+        let field = schema.fields().get(i).map_or_else(
+            || Field::new(name, DataType::Utf8, true),
+            |f| f.as_ref().clone(),
+        );
         columns.push(build_typed_column(
             "uni.nlp",
             name,
             values.iter().map(|v| (!v.is_null()).then_some(v)),
             rows.len(),
-            &data_type,
+            &field,
         )?);
     }
     if columns.is_empty() {

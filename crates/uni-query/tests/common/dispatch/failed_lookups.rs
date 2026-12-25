@@ -240,7 +240,7 @@ fn an_undecodable_value_is_an_error_everywhere() {
         ),
         (
             "list column",
-            cv_array_to_large_list(garbage().as_ref(), &DataType::Int64).is_ok(),
+            cv_array_to_large_list(garbage().as_ref()).is_ok(),
         ),
         ("function argument", scalar_to_value(&scalar).is_ok()),
         (

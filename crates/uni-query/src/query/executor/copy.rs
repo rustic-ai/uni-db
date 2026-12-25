@@ -37,8 +37,9 @@ pub(super) use uni_common::cypher_text::quote_identifier;
 use uni_common::options::OptionMap;
 
 use anyhow::{Result, anyhow};
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Field, Schema as ArrowSchema};
+use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::{DataType, PropertyMeta, is_reserved_property_name};
 use uni_store::cloud::is_cloud_url;
@@ -796,15 +797,14 @@ impl Executor {
                     if !is_edge && is_reserved_property_name(name) {
                         continue;
                     }
-                    let hint = declared
-                        .get(name)
-                        .map(|m| &m.r#type)
-                        .or_else(|| arrow_convert::type_hint_for_field(field));
-                    let value = if column.is_null(row) {
-                        Value::Null
-                    } else {
-                        arrow_convert::arrow_to_value(column.as_ref(), row, hint)?
+                    // An undeclared column is a foreign file's: its `Binary` is
+                    // bytes, no CRDT, and its structs are no elements.
+                    let cell = match declared.get(name) {
+                        Some(meta) => CellType::declared(&meta.r#type, arrow_convert::CRDT),
+                        None => CellType::plugin(field, false),
                     };
+                    let value = cell_to_value(column.as_ref(), row, cell)
+                        .map_err(|e| anyhow::Error::new(e).context(format!("column '{name}'")))?;
                     if is_edge && *name == src_col {
                         src = Some(Vid::new(id_from_value(&value, name)?));
                     } else if is_edge && *name == dst_col {

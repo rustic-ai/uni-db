@@ -92,9 +92,6 @@ fn utc_offset_seconds(value: &Bound<'_, PyAny>) -> PyResult<i32> {
 /// A Python number as the engine's `Int` or `Float`, or `None` for an object
 /// that is not a number.
 ///
-/// Shared by the value and the JSON conversion, so a number is accepted or
-/// refused the same way as a parameter and as an option.
-///
 /// # Errors
 ///
 /// An `OverflowError` for an integer beyond 64 bits, and a `ValueError` for a
@@ -294,7 +291,15 @@ pub fn value_to_py(py: Python, value: &Value) -> PyResult<Py<PyAny>> {
                     days,
                     nanos,
                 } => {
-                    let total_days = months * 30 + days;
+                    // A `timedelta` has no months: one counts as 30 days.
+                    let total_days = months
+                        .checked_mul(30)
+                        .and_then(|month_days| month_days.checked_add(*days))
+                        .ok_or_else(|| {
+                            pyo3::exceptions::PyOverflowError::new_err(format!(
+                                "duration {tv} is outside the range of a timedelta"
+                            ))
+                        })?;
                     let total_secs = nanos / 1_000_000_000;
                     let remaining_micros = (nanos % 1_000_000_000) / 1_000;
                     let td_class = datetime_module.getattr("timedelta")?;
@@ -398,96 +403,25 @@ impl<'a, 'py> Container<'a, 'py> {
     }
 }
 
-/// Convert a Python object to a serde_json::Value.
-///
-/// # Errors
-///
-/// A `TypeError` for a type with no counterpart, and a
-/// `UniInvalidArgumentError` for one that nests deeper than a value may, or holds itself.
-pub fn py_object_to_json(py: Python, obj: &Py<PyAny>) -> PyResult<serde_json::Value> {
-    py_object_to_json_inside(py, obj, None)
-}
-
-/// [`py_object_to_json`] for an element of `outer`.
-fn py_object_to_json_inside(
-    py: Python,
-    obj: &Py<PyAny>,
-    outer: Option<&Container<'_, '_>>,
-) -> PyResult<serde_json::Value> {
-    if obj.is_none(py) {
-        return Ok(serde_json::Value::Null);
-    }
-
-    if let Ok(b) = obj.extract::<bool>(py) {
-        return Ok(serde_json::Value::Bool(b));
-    }
-    match number_from_py(obj.bind(py))? {
-        Some(Value::Int(i)) => return Ok(serde_json::json!(i)),
-        Some(Value::Float(f)) => return Ok(serde_json::json!(f)),
-        _ => {}
-    }
-    if let Ok(s) = obj.extract::<String>(py) {
-        return Ok(serde_json::Value::String(s));
-    }
-
-    let bound = obj.bind(py);
-    if let Ok(l) = bound.cast::<PyList>() {
-        let this = Container::enter(bound, outer)?;
-        let mut vec = Vec::new();
-        for item in l {
-            vec.push(py_object_to_json_inside(py, &item.into(), Some(&this))?);
-        }
-        return Ok(serde_json::Value::Array(vec));
-    }
-
-    if let Ok(d) = bound.cast::<PyDict>() {
-        let this = Container::enter(bound, outer)?;
-        let mut map = serde_json::Map::new();
-        for (k, v) in d {
-            let key = k.extract::<String>()?;
-            let val = py_object_to_json_inside(py, &v.into(), Some(&this))?;
-            map.insert(key, val);
-        }
-        return Ok(serde_json::Value::Object(map));
-    }
-
-    // Unrecognized Python types must NOT be silently coerced to JSON `null`
-    // (that would drop the caller's data without warning). Raise `TypeError`.
-    let type_name = bound.get_type().name()?;
-    Err(pyo3::exceptions::PyTypeError::new_err(format!(
-        "cannot convert Python object of type '{type_name}' to JSON"
-    )))
-}
-
-/// Convert a serde_json::Value to a Python object.
+/// Convert a serde_json::Value, a profile's serialized form, to a Python object.
 pub fn json_value_to_py(py: Python, val: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match val {
-        serde_json::Value::Null => Ok(py.None()),
-        serde_json::Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(i.into_pyobject(py).unwrap().into_any().unbind())
-            } else if let Some(f) = n.as_f64() {
-                Ok(f.into_pyobject(py).unwrap().into_any().unbind())
-            } else {
-                Ok(py.None())
-            }
-        }
-        serde_json::Value::String(s) => Ok(s.into_pyobject(py).unwrap().into_any().unbind()),
-        serde_json::Value::Array(arr) => {
+        // Not through a `Value`, whose map would lose the order of the fields.
+        serde_json::Value::Array(items) => {
             let list = PyList::empty(py);
-            for item in arr {
+            for item in items {
                 list.append(json_value_to_py(py, item)?)?;
             }
             Ok(list.into())
         }
-        serde_json::Value::Object(obj) => {
+        serde_json::Value::Object(fields) => {
             let dict = PyDict::new(py);
-            for (k, v) in obj {
-                dict.set_item(k, json_value_to_py(py, v)?)?;
+            for (key, field) in fields {
+                dict.set_item(key, json_value_to_py(py, field)?)?;
             }
             Ok(dict.into())
         }
+        scalar => value_to_py(py, &Value::from(scalar.clone())),
     }
 }
 
@@ -555,9 +489,9 @@ fn py_object_to_value_inside(
 
     if bound.is_instance(&date_class)? {
         // Convert to days since epoch using Python's own toordinal
-        let ordinal: i64 = bound.call_method0("toordinal")?.extract()?;
-        let epoch_ordinal: i64 = 719163; // date(1970,1,1).toordinal()
-        let days = (ordinal - epoch_ordinal) as i32;
+        let ordinal: i32 = bound.call_method0("toordinal")?.extract()?;
+        let epoch_ordinal: i32 = 719163; // date(1970,1,1).toordinal()
+        let days = ordinal - epoch_ordinal;
         return Ok(Value::Temporal(TemporalValue::Date {
             days_since_epoch: days,
         }));

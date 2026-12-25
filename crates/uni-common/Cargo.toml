@@ -15,8 +15,11 @@ anyhow = { workspace = true }
 multibase = "0.9"
 rustc-hash = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
+chrono-tz = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
 arrow-schema = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 object_store = { workspace = true }
 tracing = { workspace = true }
 base64 = "0.22"

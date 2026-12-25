@@ -128,10 +128,7 @@ impl PhysicalExpr for ReduceExecExpr {
         // for that (`compile_reduce`), and decoding them as any narrower type
         // would coerce them — as the accumulator's type, floats became integers.
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };

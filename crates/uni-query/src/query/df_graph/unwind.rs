@@ -30,9 +30,6 @@ use crate::query::df_graph::common::{
     CHUNK_BYTES, arrow_err, batch_bytes, compute_plan_properties, exec_err, slice_bytes,
 };
 use arrow::compute::take;
-use arrow_array::builder::{
-    BooleanBuilder, Float64Builder, Int64Builder, LargeBinaryBuilder, StringBuilder,
-};
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -47,8 +44,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
+use uni_common::arrow_value::encode_column;
 use uni_cypher::ast::{CypherLiteral, Expr};
 use uni_plugin::metered::OperatorMeter;
+use uni_store::storage::arrow_convert::{CRDT, column_value};
 
 use crate::query::planner::UnreadColumns;
 
@@ -240,15 +239,15 @@ impl GraphUnwindExec {
     ///
     /// For literal lists with homogeneous element types (ignoring nulls), returns
     /// the native type. For heterogeneous or non-inferrable expressions, falls back
-    /// to JSON-encoded Utf8.
+    /// to encoded values.
     fn infer_element_type(expr: &Expr) -> ElementTypeInfo {
-        let json_fallback = || ElementTypeInfo {
+        let encoded_fallback = || ElementTypeInfo {
             data_type: DataType::LargeBinary,
             is_cv_encoded: true,
         };
 
         let Expr::List(items) = expr else {
-            return json_fallback();
+            return encoded_fallback();
         };
 
         // Infer type from first non-null literal
@@ -262,7 +261,7 @@ impl GraphUnwindExec {
         });
 
         let Some(expected) = first_type else {
-            return json_fallback(); // All nulls or empty
+            return encoded_fallback(); // All nulls or empty
         };
 
         // Verify all remaining non-null items match the expected type
@@ -281,14 +280,14 @@ impl GraphUnwindExec {
                 is_cv_encoded: false,
             }
         } else {
-            json_fallback()
+            encoded_fallback()
         }
     }
 
     /// Build output schema by adding the unwind variable column.
     ///
     /// Uses type inference on the UNWIND expression to emit natively-typed
-    /// columns when possible. Falls back to JSON-encoded `Utf8` for
+    /// columns when possible. Falls back to encoded values for
     /// heterogeneous or non-inferrable expressions.
     fn build_schema(
         input_schema: &SchemaRef,
@@ -859,8 +858,6 @@ impl GraphUnwindStream {
             return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
         }
 
-        let num_rows = expansions.len();
-
         // Build index array for take operation
         let indices: Vec<u64> = expansions.iter().map(|(idx, _)| *idx as u64).collect();
         let indices_array = UInt64Array::from(indices);
@@ -875,87 +872,10 @@ impl GraphUnwindStream {
             columns.push(expanded);
         }
 
-        // Add the unwind variable column using the appropriate typed builder
         let unwind_field = self.schema.field(self.schema.fields().len() - 1);
-        let is_cv_encoded = unwind_field
-            .metadata()
-            .get("cv_encoded")
-            .is_some_and(|v| v == "true");
-
-        let unwind_col: ArrayRef = match (unwind_field.data_type(), is_cv_encoded) {
-            (DataType::Boolean, false) => {
-                let mut builder = BooleanBuilder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Bool(b) = value {
-                        builder.append_value(*b);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Int64, false) => {
-                let mut builder = Int64Builder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Int(i) = value {
-                        builder.append_value(*i);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Float64, false) => {
-                let mut builder = Float64Builder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Float(f) = value {
-                        builder.append_value(*f);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Utf8, false) => {
-                let mut builder = StringBuilder::new();
-                for (_, value) in expansions {
-                    if let Value::String(s) = value {
-                        builder.append_value(s);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::LargeBinary, _) => {
-                // CypherValue-encoded: preserves exact types through UNWIND
-                let mut builder = LargeBinaryBuilder::with_capacity(num_rows, num_rows * 16);
-                for (_, value) in expansions {
-                    if value.is_null() {
-                        builder.append_null();
-                    } else {
-                        let encoded = uni_common::cypher_value_codec::encode(value);
-                        builder.append_value(&encoded);
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            _ => {
-                // Fallback: JSON-encoded Utf8 (heterogeneous or non-inferrable types)
-                let mut builder = StringBuilder::new();
-                for (_, value) in expansions {
-                    if value.is_null() {
-                        builder.append_null();
-                    } else {
-                        let json_val: serde_json::Value = value.clone().into();
-                        let json_str =
-                            serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string());
-                        builder.append_value(&json_str);
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-        };
+        let values: Vec<Option<&Value>> = expansions.iter().map(|(_, value)| Some(value)).collect();
+        let unwind_col =
+            encode_column(&values, unwind_field, CRDT).map_err(crate::typed_error::df_error)?;
         columns.push(unwind_col);
 
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
@@ -1057,7 +977,7 @@ impl RecordBatchStream for GraphUnwindStream {
 ///
 /// # Errors
 ///
-/// As [`arrow_to_json_value`].
+/// As [`cell_to_value`](uni_common::arrow_value::cell_to_value).
 pub(crate) fn batch_cell_value(batch: &RecordBatch, col_idx: usize, row: usize) -> DFResult<Value> {
     field_cell_value(
         batch.schema().field(col_idx),
@@ -1067,152 +987,12 @@ pub(crate) fn batch_cell_value(batch: &RecordBatch, col_idx: usize, row: usize) 
 }
 
 /// The value at `row` of `array`, a column, list or struct child of `field`.
-fn field_cell_value(field: &Field, array: &dyn Array, row: usize) -> DFResult<Value> {
-    use uni_store::runtime::columnar_scan::BlobEncoding;
-
-    if BlobEncoding::of_field(field) == BlobEncoding::Raw {
-        return uni_store::storage::arrow_convert::arrow_to_value(
-            array,
-            row,
-            Some(&uni_common::DataType::Bytes),
-        )
-        .map_err(crate::typed_error::df_error);
-    }
-    arrow_to_json_value(array, row)
-}
-
-/// Convert an Arrow array value at a specific row to `uni_common::Value`.
-///
-/// For a column of a batch use [`batch_cell_value`], which knows raw bytes.
 ///
 /// # Errors
 ///
-/// Returns an error when the column's type has no decoder, or a typed payload
-/// (a CRDT blob, a BTIC interval) fails to decode. Answering `NULL` instead
-/// would be a wrong answer with no diagnostic: `NULL` is a legal value, so an
-/// unreadable cell became indistinguishable from an absent one, and every
-/// caller — `UNWIND`, correlated-subquery parameters, `COLLECT { }`, recursive
-/// CTEs — passed it on as data.
-pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Value> {
-    use arrow_array::{
-        BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        LargeStringArray, ListArray, StringArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array,
-    };
-
-    if array.is_null(row) {
-        return Ok(Value::Null);
-    }
-
-    let any = array.as_any();
-
-    // String types
-    if let Some(arr) = any.downcast_ref::<StringArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-    if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-    // `Utf8View`. Without this arm the fall-through below reads the column as
-    // `Value::Null` with no diagnostic -- silently, unlike `arrow_to_value`.
-    if let Some(arr) = any.downcast_ref::<arrow_array::StringViewArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-
-    // Integer types - use a macro to reduce repetition
-    macro_rules! try_int {
-        ($arr_type:ty) => {
-            if let Some(arr) = any.downcast_ref::<$arr_type>() {
-                return Ok(Value::Int(arr.value(row) as i64));
-            }
-        };
-    }
-    try_int!(Int64Array);
-    try_int!(Int32Array);
-    try_int!(Int16Array);
-    try_int!(Int8Array);
-    try_int!(UInt64Array);
-    try_int!(UInt32Array);
-    try_int!(UInt16Array);
-    try_int!(UInt8Array);
-
-    // Float types
-    if let Some(arr) = any.downcast_ref::<Float64Array>() {
-        return Ok(Value::Float(arr.value(row)));
-    }
-    if let Some(arr) = any.downcast_ref::<Float32Array>() {
-        return Ok(Value::Float(arr.value(row) as f64));
-    }
-
-    // Boolean
-    if let Some(arr) = any.downcast_ref::<BooleanArray>() {
-        return Ok(Value::Bool(arr.value(row)));
-    }
-
-    // List (recursive)
-    if let (Some(arr), DataType::List(child)) = (any.downcast_ref::<ListArray>(), array.data_type())
-    {
-        let values = arr.value(row);
-        let result = (0..values.len())
-            .map(|i| field_cell_value(child, values.as_ref(), i))
-            .collect::<DFResult<Vec<Value>>>()?;
-        return Ok(Value::List(result));
-    }
-
-    // LargeBinary (CypherValue) — decode to Value
-    if let Some(arr) = any.downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let bytes = arr.value(row);
-        if bytes.is_empty() {
-            return Ok(Value::Null);
-        }
-        if let Ok(uni_val) = uni_common::cypher_value_codec::decode(bytes) {
-            return Ok(uni_val);
-        }
-        // Fallback: try plain JSON text, which never begins with a codec tag
-        if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(bytes) {
-            return Ok(Value::from(parsed));
-        }
-        // Neither encoding: without a field marker nothing says this column
-        // holds a CypherValue rather than opaque bytes, so the payload is
-        // returned as bytes — the canonical decoder's documented contract
-        // (`arrow_to_value`) — not as `NULL`, which lost it.
-        return uni_common::cypher_value_codec::decode_or_opaque(bytes)
-            .map_err(crate::typed_error::df_error);
-    }
-
-    // Struct — convert fields to a Map so keys()/properties() UDFs work
-    // A struct that encodes a value (a DateTime, a Time, a sparse vector) is not
-    // one: read as a map, a `time(...)` crossing `CALL { }` came out as
-    // `{nanos_since_midnight, offset_seconds}`. It takes the canonical decoder.
-    if let Some(s) = any.downcast_ref::<arrow_array::StructArray>()
-        && !uni_common::core::schema::is_datetime_struct(array.data_type())
-        && !uni_common::core::schema::is_time_struct(array.data_type())
-        && !uni_common::core::schema::is_sparse_vector_struct(array.data_type())
-    {
-        let mut map = HashMap::new();
-        for (field, child) in s.fields().iter().zip(s.columns()) {
-            map.insert(
-                field.name().clone(),
-                field_cell_value(field, child.as_ref(), row)?,
-            );
-        }
-        return Ok(uni_store::storage::arrow_convert::element_of_struct(map));
-    }
-
-    // Every other type — a fixed-size list (a stored dense vector), a large
-    // list, a temporal or binary column — goes through the storage layer's
-    // canonical decoder. Answering NULL here erased a vector property handed
-    // to an `EXISTS { }` body as an outer value, so `vector_similarity(a.emb,
-    // q)` on an outer `a` was always NULL there.
-    uni_store::storage::arrow_convert::arrow_to_value(array, row, None).map_err(|e| {
-        crate::typed_error::df_error_with(
-            format!(
-                "cannot decode a {} value at row {row}: {e}",
-                array.data_type()
-            ),
-            e,
-        )
-    })
+/// As [`cell_to_value`](uni_common::arrow_value::cell_to_value).
+pub(crate) fn field_cell_value(field: &Field, array: &dyn Array, row: usize) -> DFResult<Value> {
+    column_value(array, row, field).map_err(crate::typed_error::df_error)
 }
 
 #[cfg(test)]
@@ -1221,6 +1001,15 @@ mod tests {
     use arrow_array::{LargeBinaryArray, UInt64Array};
     use uni_cypher::ast::CypherLiteral;
 
+    /// The value at `row` of a column without metadata.
+    fn plain_cell_value(array: &dyn Array, row: usize) -> DFResult<Value> {
+        field_cell_value(
+            &Field::new("v", array.data_type().clone(), true),
+            array,
+            row,
+        )
+    }
+
     #[test]
     fn test_build_schema() {
         let input_schema = Arc::new(Schema::new(vec![
@@ -1228,7 +1017,7 @@ mod tests {
             Field::new("n.name", DataType::Utf8, true),
         ]));
 
-        // Variable reference -> falls back to JSON-encoded Utf8
+        // Variable reference -> falls back to encoded values
         let expr = Expr::Variable("some_list".to_string());
         let output_schema = GraphUnwindExec::build_schema(
             &input_schema,
@@ -1578,49 +1367,45 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_to_json_value_uint64_is_coerced_to_int() {
+    fn test_field_cell_value_uint64_is_coerced_to_int() {
         let arr = UInt64Array::from(vec![Some(42u64)]);
-        let value = arrow_to_json_value(&arr, 0).unwrap();
+        let value = plain_cell_value(&arr, 0).unwrap();
         assert_eq!(value, Value::Int(42));
     }
 
     #[test]
-    fn test_arrow_to_json_value_largebinary_decodes_cypher_map() {
+    fn test_field_cell_value_largebinary_decodes_cypher_map() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::Map(HashMap::new()));
         let arr = LargeBinaryArray::from(vec![Some(encoded.as_slice())]);
-        let value = arrow_to_json_value(&arr, 0).unwrap();
+        let value = plain_cell_value(&arr, 0).unwrap();
         assert_eq!(value, Value::Map(HashMap::new()));
     }
 
     /// A column with no decoder is an error, not `NULL`: `NULL` is a legal
     /// value, so answering it made an unreadable cell look absent.
     #[test]
-    fn test_arrow_to_json_value_undecodable_type_is_an_error() {
+    fn test_field_cell_value_undecodable_type_is_an_error() {
         let arr = arrow_array::Decimal128Array::from(vec![Some(12_345_i128)])
             .with_precision_and_scale(10, 2)
             .unwrap();
-        let err = arrow_to_json_value(&arr, 0).expect_err("Decimal128 has no decoder");
+        let err = plain_cell_value(&arr, 0).expect_err("Decimal128 has no decoder");
         assert!(err.to_string().contains("Decimal128"), "{err}");
         // Nested: a struct field with no decoder fails the whole value.
         let fields = vec![Arc::new(Field::new("d", arr.data_type().clone(), true))];
         let s = arrow_array::StructArray::new(fields.into(), vec![Arc::new(arr)], None);
-        assert!(arrow_to_json_value(&s, 0).is_err());
+        assert!(plain_cell_value(&s, 0).is_err());
         // A null cell of such a column is still just null.
         let nulls = arrow_array::Decimal128Array::from(vec![None::<i128>]);
-        assert_eq!(arrow_to_json_value(&nulls, 0).unwrap(), Value::Null);
+        assert_eq!(plain_cell_value(&nulls, 0).unwrap(), Value::Null);
     }
 
-    /// Bytes that are neither a CypherValue nor JSON are returned as bytes,
-    /// the canonical decoder's contract, not dropped to `NULL`.
+    /// Bytes that are no encoded value are an error: read as `Bytes`, whether a
+    /// value was one hung on how its bytes happened to decode.
     #[test]
-    fn test_arrow_to_json_value_opaque_largebinary_is_bytes() {
-        let raw: &[u8] = &[0xC1, 0xFF, 0x00, 0x7F];
-        let arr = LargeBinaryArray::from(vec![Some(raw), Some(&[][..])]);
-        assert_eq!(
-            arrow_to_json_value(&arr, 0).unwrap(),
-            Value::Bytes(raw.to_vec())
-        );
-        assert_eq!(arrow_to_json_value(&arr, 1).unwrap(), Value::Null);
+    fn test_field_cell_value_undecodable_largebinary_is_an_error() {
+        let arr = LargeBinaryArray::from(vec![Some(&[0xC1, 0xFF, 0x00, 0x7F][..]), Some(&[][..])]);
+        assert!(plain_cell_value(&arr, 0).is_err());
+        assert_eq!(plain_cell_value(&arr, 1).unwrap(), Value::Null);
     }
 
     /// Evaluate a scalar function-call expression (e.g. `range(...)`, `size(...)`)
@@ -1797,7 +1582,7 @@ mod tests {
             for i in 0..b.num_rows() {
                 rows.push((
                     vids.value(i),
-                    arrow_to_json_value(b.column(1).as_ref(), i).unwrap(),
+                    plain_cell_value(b.column(1).as_ref(), i).unwrap(),
                 ));
             }
         }

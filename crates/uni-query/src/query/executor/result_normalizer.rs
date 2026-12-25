@@ -9,7 +9,7 @@
 //! - All paths must be Value::Path
 //! - No internal fields exposed in user-facing results
 
-use crate::types::{Edge, Node, Path, Value};
+use crate::types::{Edge, Node, Value};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use uni_common::core::id::Vid;
@@ -40,10 +40,9 @@ impl ResultNormalizer {
             }
 
             Value::Map(map) => {
-                // Check if this map represents a path, node, or edge (order matters: path first)
-                if Self::is_path_map(&map) {
-                    Self::map_to_path(map)
-                } else if Self::is_node_map(&map) {
+                // A path is a value of its own type: a user's map with the keys
+                // `nodes` and `edges` is that map.
+                if Self::is_node_map(&map) {
                     Self::map_to_node(map)
                 } else if Self::is_edge_map(&map) {
                     Self::map_to_edge(map)
@@ -109,12 +108,6 @@ impl ResultNormalizer {
         )
     }
 
-    /// Check if map represents a path (has "nodes" and "relationships" or "edges").
-    fn is_path_map(map: &HashMap<String, Value>) -> bool {
-        map.contains_key("nodes")
-            && (map.contains_key("relationships") || map.contains_key("edges"))
-    }
-
     /// Extract a u64 ID from a Value (Int or parseable String).
     ///
     /// An integer is read as id bits (`Value::as_id_bits`): an ephemeral
@@ -160,8 +153,6 @@ impl ResultNormalizer {
     /// 2. a `properties` map (a serialised entity, e.g. a path element): its
     ///    entries, the other keys being entity fields;
     /// 3. otherwise (a flattened projection): every non-reserved key.
-    ///
-    /// A `properties` key holding JSON bytes is the legacy serialised form.
     fn extract_properties_from_field_or_inline(
         map: &HashMap<String, Value>,
     ) -> HashMap<String, Value> {
@@ -185,17 +176,6 @@ impl ResultNormalizer {
             return Self::prune_null_properties(properties);
         }
 
-        if let Some(Value::Bytes(bytes)) = map.get("properties")
-            && let Ok(props) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(bytes)
-        {
-            return Self::prune_null_properties(
-                props
-                    .into_iter()
-                    .map(|(k, v)| (k, Self::json_value_to_value(v)))
-                    .collect(),
-            );
-        }
-
         Self::prune_null_properties(
             map.iter()
                 .filter(|(k, _)| Self::is_user_property(k))
@@ -208,28 +188,6 @@ impl ResultNormalizer {
     fn prune_null_properties(mut properties: HashMap<String, Value>) -> HashMap<String, Value> {
         properties.retain(|_, v| !v.is_null());
         properties
-    }
-
-    /// Convert a serde_json::Value to our Value type.
-    fn json_value_to_value(json: serde_json::Value) -> Value {
-        match json {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(b),
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .map(Value::Int)
-                .or_else(|| n.as_f64().map(Value::Float))
-                .unwrap_or_else(|| Value::String(n.to_string())),
-            serde_json::Value::String(s) => Value::String(s),
-            serde_json::Value::Array(arr) => {
-                Value::List(arr.into_iter().map(Self::json_value_to_value).collect())
-            }
-            serde_json::Value::Object(obj) => Value::Map(
-                obj.into_iter()
-                    .map(|(k, v)| (k, Self::json_value_to_value(v)))
-                    .collect(),
-            ),
-        }
     }
 
     /// Convert map to Node, extracting properties and stripping internal fields.
@@ -264,8 +222,8 @@ impl ResultNormalizer {
             Vec::new()
         };
 
-        // Try to extract properties from a dedicated "properties" field (LargeBinary/JSON)
-        // If not present or not parseable, fall back to extracting from inline fields
+        // Try to extract properties from a dedicated "properties" field.
+        // If not present, fall back to extracting from inline fields
         let properties = Self::extract_properties_from_field_or_inline(&map);
 
         Ok(Value::Node(Node {
@@ -303,8 +261,8 @@ impl ResultNormalizer {
             .map(Vid::new)
             .ok_or_else(|| anyhow!("Missing _dst in edge map"))?;
 
-        // Try to extract properties from a dedicated "properties" field (LargeBinary/JSON)
-        // If not present or not parseable, fall back to extracting from inline fields
+        // Try to extract properties from a dedicated "properties" field.
+        // If not present, fall back to extracting from inline fields
         let properties = Self::extract_properties_from_field_or_inline(&map);
 
         Ok(Value::Edge(Edge {
@@ -314,74 +272,6 @@ impl ResultNormalizer {
             dst,
             properties,
         }))
-    }
-
-    /// Convert map to Path, handling both "relationships" and "edges" keys.
-    fn map_to_path(mut map: HashMap<String, Value>) -> Result<Value> {
-        let nodes = Self::extract_path_nodes(
-            map.remove("nodes")
-                .ok_or_else(|| anyhow!("Missing nodes in path map"))?,
-        )?;
-
-        let edges = Self::extract_path_edges(
-            map.remove("relationships")
-                .or_else(|| map.remove("edges"))
-                .ok_or_else(|| anyhow!("Missing relationships/edges in path map"))?,
-        )?;
-
-        Ok(Value::Path(Path { nodes, edges }))
-    }
-
-    /// Extract a list of graph entities from a path component.
-    ///
-    /// `extract_native` pulls the entity from its native Value variant (e.g., `Value::Node`).
-    /// `convert_map` converts a Map representation to the entity type.
-    /// `type_name` is used in error messages (e.g., "node", "edge").
-    fn extract_path_elements<T>(
-        value: Value,
-        extract_native: fn(Value) -> Option<T>,
-        convert_map: fn(HashMap<String, Value>) -> Result<Value>,
-        type_name: &str,
-    ) -> Result<Vec<T>> {
-        let Value::List(items) = value else {
-            return Err(anyhow!("Path {} must be a list", type_name));
-        };
-
-        items
-            .into_iter()
-            .map(|item| match item {
-                Value::Map(m) => extract_native(convert_map(m)?)
-                    .ok_or_else(|| anyhow!("Failed to convert map to {} in path", type_name)),
-                other => extract_native(other)
-                    .ok_or_else(|| anyhow!("Invalid {} type in path list", type_name)),
-            })
-            .collect()
-    }
-
-    /// Extract nodes from a path's nodes list.
-    fn extract_path_nodes(value: Value) -> Result<Vec<Node>> {
-        Self::extract_path_elements(
-            value,
-            |v| match v {
-                Value::Node(n) => Some(n),
-                _ => None,
-            },
-            Self::map_to_node,
-            "nodes",
-        )
-    }
-
-    /// Extract edges from a path's relationships/edges list.
-    fn extract_path_edges(value: Value) -> Result<Vec<Edge>> {
-        Self::extract_path_elements(
-            value,
-            |v| match v {
-                Value::Edge(e) => Some(e),
-                _ => None,
-            },
-            Self::map_to_edge,
-            "edges",
-        )
     }
 }
 
@@ -482,6 +372,18 @@ mod tests {
                 assert_eq!(m.get("key2"), Some(&Value::Int(42)));
             }
             _ => panic!("Expected Map variant for regular map"),
+        }
+    }
+
+    #[test]
+    fn a_map_that_spells_a_path_stays_a_map() {
+        let list = |i| Value::List(vec![Value::Int(i)]);
+        for edges in ["edges", "relationships"] {
+            let map = Value::Map(HashMap::from([
+                ("nodes".to_string(), list(1)),
+                (edges.to_string(), list(2)),
+            ]));
+            assert_eq!(ResultNormalizer::normalize_value(map.clone()).unwrap(), map);
         }
     }
 

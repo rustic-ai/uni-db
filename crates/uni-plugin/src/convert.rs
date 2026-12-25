@@ -46,7 +46,9 @@ use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use uni_common::Value;
+use uni_common::arrow_value::{CellType, cell_to_value};
 
+use crate::errors::FnError;
 use crate::traits::scalar::ArgType;
 
 // Rust guideline compliant
@@ -407,6 +409,144 @@ pub fn natural_scalar(value: &Value) -> Option<ScalarValue> {
         Value::Bytes(b) => ScalarValue::Binary(Some(b.clone())),
         _ => return None,
     })
+}
+
+/// The scalar a value travels as to an argument declared `CypherValue`.
+///
+/// A primitive is its own scalar; any other value is in the encoding of
+/// [`uni_common::cypher_value_codec`], which holds every value exactly.
+/// [`argument_value`] reads it back.
+///
+/// # Examples
+///
+/// ```
+/// use datafusion::logical_expr::ColumnarValue;
+/// use uni_common::Value;
+/// use uni_plugin::convert::{argument_value, dynamic_scalar};
+///
+/// let list = Value::List(vec![Value::Float(f64::INFINITY), Value::Null]);
+/// let argument = ColumnarValue::Scalar(dynamic_scalar(&list));
+/// assert_eq!(argument_value(&argument)?, list);
+/// # Ok::<(), uni_plugin::FnError>(())
+/// ```
+#[must_use]
+pub fn dynamic_scalar(value: &Value) -> ScalarValue {
+    natural_scalar(value).unwrap_or_else(|| {
+        ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(value)))
+    })
+}
+
+/// The value a callee was passed as `argument`.
+///
+/// The inverse of [`dynamic_scalar`], and of every scalar a declared argument
+/// arrives as.
+///
+/// # Errors
+///
+/// [`FnError::CODE_TYPE_COERCION`] for bytes that do not decode, a number no
+/// value holds, and a column of several rows, which is no single value.
+pub fn argument_value(argument: &ColumnarValue) -> Result<Value, FnError> {
+    let refuse = |what: String| FnError::new(FnError::CODE_TYPE_COERCION, what);
+    let array = match argument {
+        ColumnarValue::Scalar(ScalarValue::Null) => return Ok(Value::Null),
+        ColumnarValue::Scalar(scalar) => scalar
+            .to_array()
+            .map_err(|e| refuse(format!("an argument could not be read: {e}")))?,
+        ColumnarValue::Array(array) if array.len() == 1 => std::sync::Arc::clone(array),
+        ColumnarValue::Array(array) => {
+            return Err(refuse(format!(
+                "an argument of {} rows where one value is expected",
+                array.len()
+            )));
+        }
+    };
+    array_value(&array, 0)
+}
+
+/// The value in `row` of an argument column.
+///
+/// # Errors
+///
+/// As [`argument_value`].
+pub fn array_value(array: &dyn Array, row: usize) -> Result<Value, FnError> {
+    cell_to_value(array, row, CellType::argument()).map_err(|e| {
+        let message = format!("an argument of type {}: {e}", array.data_type());
+        FnError::new(FnError::CODE_TYPE_COERCION, message).with_cause(e)
+    })
+}
+
+/// The JSON of an argument for a callee whose contract is JSON.
+///
+/// # Errors
+///
+/// As [`argument_value`], and for a NaN or an infinity anywhere in the value:
+/// JSON has neither, and the callee would read a null.
+pub fn argument_json(argument: &ColumnarValue) -> Result<serde_json::Value, FnError> {
+    value_json(argument_value(argument)?)
+}
+
+/// The JSON of `value` for a callee whose contract is JSON.
+///
+/// # Errors
+///
+/// For a NaN or an infinity anywhere in `value`, which JSON does not have.
+pub fn value_json(value: Value) -> Result<serde_json::Value, FnError> {
+    if has_no_json(&value) {
+        return Err(FnError::new(
+            FnError::CODE_TYPE_COERCION,
+            "TypeError: InvalidArgumentValue - an argument holds NaN or an infinity, which this \
+             procedure cannot take",
+        ));
+    }
+    Ok(serde_json::Value::from(value))
+}
+
+/// Whether `value` holds a number JSON cannot write.
+fn has_no_json(value: &Value) -> bool {
+    match value {
+        Value::Float(f) => !f.is_finite(),
+        Value::Vector(v) | Value::SparseVector { values: v, .. } => {
+            v.iter().any(|f| !f.is_finite())
+        }
+        Value::List(items) => items.iter().any(has_no_json),
+        Value::Map(map) => map.values().any(has_no_json),
+        Value::Node(n) => n.properties.values().any(has_no_json),
+        Value::Edge(e) => e.properties.values().any(has_no_json),
+        Value::Path(p) => {
+            let nodes = p.nodes.iter().map(|n| &n.properties);
+            let edges = p.edges.iter().map(|e| &e.properties);
+            nodes.chain(edges).any(|m| m.values().any(has_no_json))
+        }
+        _ => false,
+    }
+}
+
+/// The value in `row` of the output column `field` of a callee.
+///
+/// A `LargeBinary` output holds encoded values; one of raw bytes is declared
+/// `Binary` or marked with [`raw_bytes_field_metadata`]. An unsigned number
+/// past the range of a Cypher integer is the float it is, unless `identity`:
+/// an id keeps its bits.
+///
+/// # Errors
+///
+/// For bytes that do not decode and for a type that has no Cypher value.
+///
+/// [`raw_bytes_field_metadata`]: uni_common::core::schema::raw_bytes_field_metadata
+pub fn output_value(
+    array: &dyn Array,
+    row: usize,
+    field: &arrow_schema::Field,
+    identity: bool,
+) -> Result<Value, uni_common::UniError> {
+    if let (false, true, Some(unsigned)) = (
+        identity,
+        array.is_valid(row),
+        array.as_any().downcast_ref::<arrow::array::UInt64Array>(),
+    ) {
+        return Ok(Value::from(unsigned.value(row)));
+    }
+    cell_to_value(array, row, CellType::plugin(field, identity))
 }
 
 /// Convert the scalar `natural` (a value's own Arrow type) to `target`.

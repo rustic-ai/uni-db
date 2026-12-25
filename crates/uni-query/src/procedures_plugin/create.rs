@@ -38,21 +38,22 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use arrow_array::builder::{ListBuilder, StringBuilder, UInt64Builder};
-use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, StringArray, StructArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
-use uni_common::Properties;
+use uni_common::arrow_value::{CrdtCodec, encode_column};
 use uni_common::core::id::{Eid, Vid};
+use uni_common::{Properties, Value};
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::{arg, arg_with_default};
+use crate::procedures_plugin::host_args::{arg, arg_with_default, empty_map};
 use crate::query::df_graph::common::edge_struct_fields;
 use crate::query::df_graph::procedure_call::map_yield_to_canonical;
 use crate::query::df_graph::scan::{
@@ -72,29 +73,10 @@ fn require_host<'a>(ctx: &ProcedureContext<'a>) -> Result<&'a QueryProcedureHost
         .ok_or_else(|| FnError::new(0x701, "uni.create.*: requires QueryProcedureHost"))
 }
 
-/// Decode a positional arg as JSON (LargeBinary-encoded by the
-/// dispatcher) or string/scalar fallback. Mirrors
-/// `graph.rs::arg_to_json`.
-/// A malformed argument is an error, not a JSON `null`: running the
-/// procedure on `null` reports success for a request that was never
-/// understood (#233 class).
-fn arg_to_json(cv: &ColumnarValue) -> Result<serde_json::Value, FnError> {
-    Ok(match cv {
-        ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b)))
-        | ColumnarValue::Scalar(ScalarValue::Binary(Some(b))) => serde_json::from_slice::<
-            serde_json::Value,
-        >(b)
-        .map_err(|e| FnError::new(0x820, format!("procedure argument is not valid JSON: {e}")))?,
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s))) => {
-            serde_json::Value::String(s.clone())
-        }
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => serde_json::Value::Bool(*b),
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(i))) => {
-            serde_json::Value::Number((*i).into())
-        }
-        _ => serde_json::Value::Null,
-    })
+/// The value of positional argument `i`; NULL when it is left out.
+fn arg_value(args: &[ColumnarValue], i: usize) -> Result<Value, FnError> {
+    args.get(i)
+        .map_or(Ok(Value::Null), uni_plugin::convert::argument_value)
 }
 
 fn arg_as_i64(cv: &ColumnarValue) -> Option<i64> {
@@ -114,25 +96,40 @@ fn arg_as_string(cv: &ColumnarValue) -> Option<String> {
     }
 }
 
-fn labels_from_json(jv: &serde_json::Value) -> Vec<String> {
-    match jv {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
+/// The refusal of an argument that is not `expected`.
+fn mistyped(procedure: &str, name: &str, expected: &str, got: &Value) -> FnError {
+    let refusal = uni_common::UniError::Type {
+        expected: format!(
+            "TypeError: InvalidArgumentType - {procedure}: `{name}` must be {expected}"
+        ),
+        actual: got.type_name().to_owned(),
+    };
+    FnError::new(FnError::CODE_TYPE_COERCION, refusal.to_string()).with_cause(refusal)
+}
+
+/// The labels of a virtual node: a list of names, or one name.
+fn labels_from(value: Value) -> Result<Vec<String>, FnError> {
+    let refuse = |got: &Value| mistyped("uni.create.vNode", "labels", "a list of strings", got);
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::String(label) => Ok(vec![label]),
+        Value::List(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(label) => Ok(label),
+                other => Err(refuse(&other)),
+            })
             .collect(),
-        serde_json::Value::String(s) => vec![s.clone()],
-        _ => Vec::new(),
+        other => Err(refuse(&other)),
     }
 }
 
-/// Convert a JSON object into a `Properties` map (HashMap<String, Value>).
-fn properties_from_json(jv: &serde_json::Value) -> Properties {
-    match jv {
-        serde_json::Value::Object(obj) => obj
-            .iter()
-            .map(|(k, v)| (k.clone(), uni_common::Value::from(v.clone())))
-            .collect(),
-        _ => Properties::new(),
+/// The properties of a virtual element, as they were passed.
+fn properties_from(procedure: &str, value: Value) -> Result<Properties, FnError> {
+    match value {
+        Value::Null => Ok(Properties::new()),
+        Value::Map(properties) => Ok(properties),
+        other => Err(mistyped(procedure, "props", "a map", &other)),
     }
 }
 
@@ -167,15 +164,10 @@ impl VNodeProcedure {
                 arg_with_default(
                     "labels",
                     ArgType::CypherValue,
-                    ScalarValue::LargeBinary(Some(b"[]".to_vec())),
-                    "List of label names (JSON-encoded array).",
+                    uni_plugin::convert::dynamic_scalar(&Value::List(Vec::new())),
+                    "List of label names.",
                 ),
-                arg_with_default(
-                    "props",
-                    ArgType::CypherValue,
-                    ScalarValue::LargeBinary(Some(b"{}".to_vec())),
-                    "Property map (JSON-encoded object).",
-                ),
+                arg_with_default("props", ArgType::CypherValue, empty_map(), "Property map."),
             ],
             yields: vec![vid_node_yield_field()],
             reads: uni_plugin::traits::procedure::GraphReads::Nothing,
@@ -208,18 +200,8 @@ impl ProcedurePlugin for VNodeProcedure {
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
         let host = require_host(&ctx)?;
-        let labels_json = args
-            .first()
-            .map(arg_to_json)
-            .transpose()?
-            .unwrap_or(serde_json::Value::Null);
-        let props_json = args
-            .get(1)
-            .map(arg_to_json)
-            .transpose()?
-            .unwrap_or(serde_json::Value::Null);
-        let labels = labels_from_json(&labels_json);
-        let props = properties_from_json(&props_json);
+        let labels = labels_from(arg_value(args, 0)?)?;
+        let props = properties_from("uni.create.vNode", arg_value(args, 1)?)?;
 
         let vid = Vid::ephemeral(host.allocate_transient_id());
 
@@ -366,12 +348,7 @@ impl VEdgeProcedure {
                     ArgType::Primitive(DataType::Utf8),
                     "Edge type name.",
                 ),
-                arg_with_default(
-                    "props",
-                    ArgType::CypherValue,
-                    ScalarValue::LargeBinary(Some(b"{}".to_vec())),
-                    "Property map (JSON-encoded object).",
-                ),
+                arg_with_default("props", ArgType::CypherValue, empty_map(), "Property map."),
                 arg(
                     "dst",
                     ArgType::Primitive(DataType::Int64),
@@ -414,60 +391,29 @@ impl ProcedurePlugin for VEdgeProcedure {
             .get(1)
             .and_then(arg_as_string)
             .ok_or_else(|| FnError::new(0x824, "uni.create.vEdge: type (String) required"))?;
-        let props_json = args
-            .get(2)
-            .map(arg_to_json)
-            .transpose()?
-            .unwrap_or(serde_json::Value::Null);
         let dst = args
             .get(3)
             .and_then(arg_as_i64)
             .ok_or_else(|| FnError::new(0x824, "uni.create.vEdge: dst (Int) required"))?;
-        let props_value = uni_common::Value::Map(properties_from_json(&props_json));
-        let props_bytes = uni_common::cypher_value_codec::encode(&props_value);
+        let properties = properties_from("uni.create.vEdge", arg_value(args, 2)?)?;
 
-        let eid = Eid::ephemeral(host.allocate_transient_id());
-
-        // Build the canonical edge Struct column.
-        #[allow(clippy::cast_sign_loss)]
-        let src_u64 = src as u64;
-        #[allow(clippy::cast_sign_loss)]
-        let dst_u64 = dst as u64;
-
-        let edge_struct =
-            build_edge_struct_array(eid.as_u64(), &edge_type, src_u64, dst_u64, &props_bytes)
-                .map_err(|e| FnError::new(0x830, format!("vEdge struct build: {e}")))?;
+        #[expect(clippy::cast_sign_loss, reason = "a virtual vid has its high bit set")]
+        let endpoint = |vid: i64| Vid::from(vid as u64);
+        let edge = Value::Edge(uni_common::Edge {
+            eid: Eid::ephemeral(host.allocate_transient_id()),
+            edge_type,
+            src: endpoint(src),
+            dst: endpoint(dst),
+            properties,
+        });
+        let column = encode_column(&[Some(&edge)], &edge_yield_field(), CrdtCodec::NONE)
+            .map_err(|e| FnError::new(0x830, format!("vEdge struct build: {e}")).with_cause(e))?;
 
         let schema: SchemaRef = Arc::new(Schema::new(vec![edge_yield_field()]));
-        let cols: Vec<ArrayRef> = vec![Arc::new(edge_struct)];
-        let batch = RecordBatch::try_new(Arc::clone(&schema), cols)
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])
             .map_err(|e| FnError::new(0x830, format!("vEdge RecordBatch build: {e}")))?;
         Ok(one_batch_stream(schema, batch))
     }
-}
-
-/// Build a single-row StructArray matching `edge_struct_fields()`:
-/// `(_eid, _type_name, _src, _dst, properties)`.
-fn build_edge_struct_array(
-    eid: u64,
-    type_name: &str,
-    src: u64,
-    dst: u64,
-    props_bytes: &[u8],
-) -> Result<StructArray, arrow_schema::ArrowError> {
-    let fields = edge_struct_fields();
-
-    let eid_arr: ArrayRef = Arc::new(arrow_array::UInt64Array::from(vec![eid]));
-    let type_arr: ArrayRef = Arc::new(StringArray::from(vec![type_name.to_owned()]));
-    let src_arr: ArrayRef = Arc::new(arrow_array::UInt64Array::from(vec![src]));
-    let dst_arr: ArrayRef = Arc::new(arrow_array::UInt64Array::from(vec![dst]));
-    let props_arr: ArrayRef = Arc::new(LargeBinaryArray::from(vec![Some(props_bytes)]));
-
-    StructArray::try_new(
-        fields,
-        vec![eid_arr, type_arr, src_arr, dst_arr, props_arr],
-        None,
-    )
 }
 
 // ---------------------------------------------------------------------------

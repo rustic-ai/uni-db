@@ -595,6 +595,57 @@ pub fn crdt_declared_form(
     Ok(Value::from(serde_json::to_value(&*crdt)?))
 }
 
+/// Turns a replayed list under a property declared `Bytes` back into bytes.
+///
+/// A log written before values were logged in their own encoding holds bytes as
+/// a list of numbers. No list can be stored under such a property, so there it
+/// is one of these; anywhere else a list is a list.
+fn restore_replayed_bytes(
+    schema: &uni_common::core::schema::Schema,
+    mutations: &mut [crate::runtime::wal::Mutation],
+) {
+    use crate::runtime::wal::Mutation;
+
+    let restore = |owner: &str, properties: &mut Properties| {
+        let Some(declared) = schema.properties.get(owner) else {
+            return;
+        };
+        for (key, value) in properties {
+            if let Value::List(items) = value
+                && declared
+                    .get(key)
+                    .is_some_and(|meta| meta.r#type == uni_common::DataType::Bytes)
+                && let Some(bytes) = items
+                    .iter()
+                    .map(|v| v.as_i64().and_then(|n| u8::try_from(n).ok()))
+                    .collect()
+            {
+                *value = Value::Bytes(bytes);
+            }
+        }
+    };
+    for mutation in mutations {
+        match mutation {
+            Mutation::InsertVertex {
+                labels, properties, ..
+            } => {
+                for label in labels.iter() {
+                    restore(label, properties);
+                }
+            }
+            Mutation::InsertEdge {
+                edge_type_name: Some(name),
+                properties,
+                ..
+            } => restore(name, properties),
+            Mutation::InsertEdge { .. }
+            | Mutation::DeleteEdge { .. }
+            | Mutation::DeleteVertex { .. }
+            | Mutation::SetVertexLabels { .. } => {}
+        }
+    }
+}
+
 /// Whether the CRDT value `state` contains `part`: merging `part` into it
 /// changes nothing. A null contains only a null, and everything contains one.
 ///
@@ -1403,11 +1454,12 @@ impl Writer {
     /// A mutation cannot be applied.
     pub fn apply_replayed_mutations(
         &self,
-        mutations: Vec<crate::runtime::wal::Mutation>,
+        mut mutations: Vec<crate::runtime::wal::Mutation>,
     ) -> Result<()> {
         if mutations.is_empty() {
             return Ok(());
         }
+        restore_replayed_bytes(&self.schema_manager.schema(), &mut mutations);
         self.l0_manager
             .get_current()
             .write()
@@ -3622,7 +3674,9 @@ impl Writer {
                     {
                         other.declared_form(taken)
                     }
-                    other => crate::storage::declared_values::coerce_typed(key, other, taken)?,
+                    other => other.declared_form(crate::storage::declared_values::coerce_typed(
+                        key, other, taken,
+                    )?),
                 };
             }
         }
@@ -8279,6 +8333,48 @@ fn vertex_key_slots(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// The bytes of a log of the first format are a list of numbers: only the
+    /// declared type tells them from one.
+    #[test]
+    fn a_replayed_list_is_bytes_only_where_they_are_declared() {
+        use crate::runtime::wal::Mutation;
+        use uni_common::DataType;
+        use uni_common::core::schema::Schema;
+
+        let list = Value::List(vec![Value::Int(1), Value::Int(255)]);
+        let mut schema = Schema::default();
+        let declared = |ty: DataType| -> uni_common::core::schema::PropertyMeta {
+            serde_json::from_value(serde_json::json!({
+                "type": ty, "nullable": true, "added_in": 1, "state": "Active"
+            }))
+            .expect("a property of the catalog")
+        };
+        schema.properties.insert(
+            "L".to_owned(),
+            HashMap::from([
+                ("b".to_owned(), declared(DataType::Bytes)),
+                ("v".to_owned(), declared(DataType::CypherValue)),
+            ]),
+        );
+        let mut mutations = vec![Mutation::InsertVertex {
+            vid: Vid::new(1),
+            labels: vec!["L".to_owned()],
+            properties: ["b", "v", "undeclared"]
+                .into_iter()
+                .map(|key| (key.to_owned(), list.clone()))
+                .collect(),
+            created_at: None,
+            updated_at: None,
+        }];
+        restore_replayed_bytes(&schema, &mut mutations);
+        let Mutation::InsertVertex { properties, .. } = &mutations[0] else {
+            panic!("{:?}", mutations[0]);
+        };
+        assert_eq!(properties["b"], Value::Bytes(vec![1, 255]));
+        assert_eq!(properties["v"], list);
+        assert_eq!(properties["undeclared"], list);
+    }
 
     /// Test that commit_transaction writes mutations to WAL before merging to main L0.
     /// This verifies fix for issue #137 (transaction commit atomicity).

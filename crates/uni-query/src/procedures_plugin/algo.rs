@@ -38,7 +38,7 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -59,7 +59,7 @@ use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 use crate::procedures_plugin::host_args::naming_arg;
 use crate::query::df_graph::common::exec_err;
 use crate::query::df_graph::procedure_call::{
-    algo_yield_field, build_typed_column, json_to_value, value_type_to_arrow,
+    algo_yield_field, build_typed_column, value_type_to_arrow,
 };
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
@@ -104,32 +104,11 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                 )
             })?;
 
-        // ColumnarValue → serde_json::Value, matching the legacy
-        // `execute_algo_procedure` conversion. Scalars convert
-        // directly; complex types (List/Map/etc) are encoded as
-        // LargeBinary JSON by `procedure_call::value_to_columnar` and
-        // are deserialized here back to JSON values so algos that take
-        // `Vec<String>` (label lists, etc.) see the proper shape.
+        // The algorithms take JSON; an argument that does not decode, or that
+        // JSON cannot hold, is refused rather than passed on as a null.
         let raw_args: Vec<serde_json::Value> = args
             .iter()
-            .map(|cv| match cv {
-                ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b)))
-                | ColumnarValue::Scalar(ScalarValue::Binary(Some(b))) => {
-                    // An argument that will not decode is malformed, not null.
-                    // JSON `null` is a legal argument value, so substituting it
-                    // let the procedure run on an argument the caller never
-                    // passed (#233 class) — `graphRef` in particular would fall
-                    // through to `V2Plan::Direct` and report a signature error
-                    // naming the wrong cause.
-                    serde_json::from_slice::<serde_json::Value>(b).map_err(|e| {
-                        FnError::new(0x821, format!("procedure argument decode failed: {e}"))
-                    })
-                }
-                ColumnarValue::Scalar(s) => Ok(serde_json::Value::from(scalar_value_to_uni_value(
-                    s.clone(),
-                ))),
-                ColumnarValue::Array(_) => Ok(serde_json::Value::Null),
-            })
+            .map(uni_plugin::convert::argument_json)
             .collect::<Result<_, FnError>>()?;
 
         // M5c.5: only the V2 `(graphRef, config)` shape is accepted at
@@ -747,25 +726,6 @@ fn weight_arg_value(
     }
 }
 
-/// Convert a DataFusion `ScalarValue` into a `uni_common::Value` for the
-/// algo crate. Covers the primitives the algo CALL signatures use; falls
-/// back to `Null` for other shapes (algos don't currently take complex
-/// arg types).
-fn scalar_value_to_uni_value(sv: ScalarValue) -> Value {
-    match sv {
-        ScalarValue::Null => Value::Null,
-        ScalarValue::Boolean(Some(b)) => Value::Bool(b),
-        ScalarValue::Int64(Some(i)) => Value::Int(i),
-        ScalarValue::Int32(Some(i)) => Value::Int(i64::from(i)),
-        ScalarValue::UInt64(Some(u)) => i64::try_from(u).map(Value::Int).unwrap_or(Value::Null),
-        ScalarValue::Float64(Some(f)) => Value::Float(f),
-        ScalarValue::Float32(Some(f)) => Value::Float(f64::from(f)),
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => Value::String(s),
-        ScalarValue::Binary(Some(b)) | ScalarValue::LargeBinary(Some(b)) => Value::Bytes(b),
-        _ => Value::Null,
-    }
-}
-
 /// Project the algorithm's `AlgoResultRow`s onto the plugin's declared
 /// Arrow schema. Mirrors `procedure_call.rs::build_algo_batch` but
 /// operates on the plugin's `signature.yields` (Arrow `Field`s) directly
@@ -796,19 +756,12 @@ fn build_algo_record_batch(
                 .unwrap_or(usize::MAX)
         };
 
-        // A list, map or path yield is a `LargeBinary` CypherValue column and
-        // takes the value itself; `json_to_value` would flatten it to text.
-        let structured = matches!(field.data_type(), DataType::LargeBinary);
         let uni_values: Vec<Value> = rows
             .iter()
             .map(|row| {
-                if algo_idx == usize::MAX || algo_idx >= row.values.len() {
-                    Value::Null
-                } else if structured {
-                    Value::from(row.values[algo_idx].clone())
-                } else {
-                    json_to_value(&row.values[algo_idx])
-                }
+                row.values
+                    .get(algo_idx)
+                    .map_or(Value::Null, |v| Value::from(v.clone()))
             })
             .collect();
 
@@ -818,7 +771,7 @@ fn build_algo_record_batch(
             field.name(),
             values_iter,
             num_rows,
-            field.data_type(),
+            field,
         )?);
     }
 

@@ -63,6 +63,15 @@ allowlist entry carrying its reason. The rules:
                       few means the line is out of date. About thirty copies
                       gave different answers for 1 and 1.0, for one instant in
                       two zones, and for lists that hold null.
+  value-decode        a value is turned into an Arrow cell and back only in
+                      crates/uni-common/src/arrow_value.rs. In other non-test
+                      code, a `Value` made of an array's `.value(..)`, a
+                      function named like such a conversion, or JSON bytes
+                      appended to a column needs a line in
+                      scripts/ci/value_decode_sites.txt with its exact count.
+                      About twenty copies read a date as a map, a number they
+                      did not know as null and a list of small integers as
+                      bytes.
   metered-operator    every `impl ExecutionPlan for T` in non-test code has a
                       `fn metrics(` inside its impl block, and its file
                       builds an `OperatorMeter::new(` (the shared
@@ -615,7 +624,9 @@ VALUE_KEY_SITES = Path("scripts/ci/value_key_sites.txt")
 VALUE_KEY_OWNERS = {"B2", "B3", "B4b", "stays"}
 
 
-def read_value_key_sites(path: Path) -> tuple[dict[tuple[str, str], int], list[str]]:
+def read_value_sites(
+    path: Path, rule: str = "value-key", owners: set[str] = VALUE_KEY_OWNERS
+) -> tuple[dict[tuple[str, str], int], list[str]]:
     """((file, spelling) -> count, malformed lines) of the listing."""
     sites: dict[tuple[str, str], int] = {}
     problems = []
@@ -627,12 +638,12 @@ def read_value_key_sites(path: Path) -> tuple[dict[tuple[str, str], int], list[s
         if (
             len(fields) != 5
             or not fields[2].isdigit()
-            or fields[3] not in VALUE_KEY_OWNERS
+            or fields[3] not in owners
             or not fields[4]
             or (fields[0], fields[1]) in sites
         ):
             problems.append(
-                f"value-key: line {n} of the listing is not a new "
+                f"{rule}: line {n} of the listing is not a new "
                 "`file | spelling | count | owner | reason`"
             )
             continue
@@ -641,34 +652,82 @@ def read_value_key_sites(path: Path) -> tuple[dict[tuple[str, str], int], list[s
 
 
 def check_value_keys(root: Path, listing: Path) -> list[str]:
+    return check_value_sites(
+        root,
+        read_value_sites(listing),
+        "value-key",
+        VALUE_KEY,
+        VALUE_KEY_FILE,
+        VALUE_KEY_ROOTS,
+        "compares or keys values",
+    )
+
+
+# The cell of an array made a `Value`, a function named like a conversion
+# between the two, or JSON appended to a column of bytes.
+VALUE_DECODE = re.compile(
+    r"(\bValue::(?:Int|Float|String|Bool|Bytes)(?=\s*\([^;{}]{0,80}?\.value\s*\()"
+    r"|\bfn\s+\w*(?:(?:arrow|scalar|array|cell|columnar|column)\w*_to_(?:json|values?)"
+    r"|(?:json|values?)_to_(?:arrow|\w*scalar|\w*array|\w*column|large_binary)"
+    r"|cv_array_to_|\w*_to_cv_array)\w*(?=\s*[<(])"
+    r"|\b(?:append_value|LargeBinaryArray::from)(?=\s*\([^;{}]{0,80}?serde_json::to_(?:vec|string)))"
+)
+VALUE_DECODE_FILE = "crates/uni-common/src/arrow_value.rs"
+VALUE_DECODE_ROOTS = ("crates/", "bindings/uni-db/src/")
+VALUE_DECODE_SITES = Path("scripts/ci/value_decode_sites.txt")
+VALUE_DECODE_OWNERS = {"B3", "stays"}
+
+
+def check_value_decode(root: Path, listing: Path) -> list[str]:
+    return check_value_sites(
+        root,
+        read_value_sites(listing, "value-decode", VALUE_DECODE_OWNERS),
+        "value-decode",
+        VALUE_DECODE,
+        VALUE_DECODE_FILE,
+        VALUE_DECODE_ROOTS,
+        "converts between values and Arrow",
+    )
+
+
+def check_value_sites(
+    root: Path,
+    listed: tuple[dict[tuple[str, str], int], list[str]],
+    rule: str,
+    pattern: re.Pattern[str],
+    home: str,
+    roots: tuple[str, ...],
+    does: str,
+) -> list[str]:
+    """Every match of `pattern` outside `home` is listed with its exact count."""
     counts: dict[tuple[str, str], list[int]] = {}
     for path in source_files(root):
         rel = path.relative_to(root).as_posix()
-        if not rel.startswith(VALUE_KEY_ROOTS) or rel == VALUE_KEY_FILE:
+        if not rel.startswith(roots) or rel == home:
             continue
         # A file of unit tests is test code as a `mod tests` block is.
         if path.name == "tests.rs":
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        for name, line in production_matches(text, VALUE_KEY):
+        for name, line in production_matches(text, pattern):
             counts.setdefault((rel, " ".join(name.split())), []).append(line)
-    sites, problems = read_value_key_sites(listing)
+    sites, problems = listed
     for (rel, name), lines in sorted(counts.items()):
         allowed = sites.get((rel, name), 0)
         where = ", ".join(f"{rel}:{n}" for n in lines)
         if len(lines) > allowed:
             problems.append(
-                f"value-key: `{name}` at {where} compares or keys values outside "
-                f"{VALUE_KEY_FILE} ({allowed} listed)"
+                f"{rule}: `{name}` at {where} {does} outside "
+                f"{home} ({allowed} listed)"
             )
         elif len(lines) < allowed:
             problems.append(
-                f"value-key: `{name}` appears {len(lines)} times in {rel}, and {allowed} "
+                f"{rule}: `{name}` appears {len(lines)} times in {rel}, and {allowed} "
                 "are listed: lower the count"
             )
     for rel, name in sorted(sites.keys() - counts.keys()):
         problems.append(
-            f"value-key: `{name}` is no longer in {rel}: remove its line from the listing"
+            f"{rule}: `{name}` is no longer in {rel}: remove its line from the listing"
         )
     return problems
 
@@ -1614,14 +1673,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         2,
         "`None` means unknown, and every caller treats it as stale",
     ),
-    ("crates/uni-store/src/storage/arrow_convert.rs", "build_date32_column"): (
-        1,
-        "text that is no date has no value of the column's type",
-    ),
-    ("crates/uni-store/src/storage/arrow_convert.rs", "crdt_value_to_msgpack"): (
-        2,
-        "text that is not JSON, from a buffer older than write validation; logged",
-    ),
     ("crates/uni-store/src/storage/bulk_gate.rs", "wait_open"): (
         1,
         "`None` answers that the gate stayed closed for the whole bound",
@@ -1699,10 +1750,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         2,
         "`None` makes the caller return the per-task resolver's error",
     ),
-    ("crates/uni-query/src/query/df_graph/unwind.rs", "arrow_to_json_value"): (
-        1,
-        "not a CypherValue: tried as JSON, then returned as the bytes it is",
-    ),
     ("crates/uni-query-functions/src/df_expr.rs", "is_decodable_cypher_value"): (
         1,
         "the question is whether it decodes",
@@ -1743,10 +1790,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-plugin-host/src/triggers.rs", "dispatch_after"): (
         1,
         "the commit is durable; the trigger that missed it is logged",
-    ),
-    ("crates/uni-plugin-host/src/triggers.rs", "serialize_properties"): (
-        1,
-        "`None` means no pre-image is available; logged",
     ),
     ("crates/uni-plugin-host/src/triggers.rs", "load_from_sidecar"): (
         1,
@@ -1913,12 +1956,14 @@ def main() -> int:
     parser.add_argument("--exhaustive", type=Path, default=None)
     parser.add_argument("--consumed", type=Path, default=None)
     parser.add_argument("--value-keys", type=Path, default=None)
+    parser.add_argument("--value-decode", type=Path, default=None)
     args = parser.parse_args()
     root = args.root.resolve()
     registry = args.registry or (root / REGISTRY)
     exhaustive = args.exhaustive or (ROOT / EXHAUSTIVE)
     consumed = args.consumed or (ROOT / CONSUMED)
     value_keys = args.value_keys or (ROOT / VALUE_KEY_SITES)
+    value_decode = args.value_decode or (ROOT / VALUE_DECODE_SITES)
     failpoint_problems = check_failpoint_registry(root, registry)
     construction_problems = check_fresh_construction(root)
     exhaustive_problems = check_exhaustive_match(root, exhaustive)
@@ -1931,6 +1976,7 @@ def main() -> int:
     name_lookup_problems = check_name_lookups(root)
     constraint_problems = check_constraint_keys(root)
     value_key_problems = check_value_keys(root, value_keys)
+    value_decode_problems = check_value_decode(root, value_decode)
     binding_lock_problems = check_binding_locks(root)
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
@@ -1952,6 +1998,7 @@ def main() -> int:
         + name_lookup_problems
         + constraint_problems
         + value_key_problems
+        + value_decode_problems
         + binding_lock_problems
         + cancel_lock_problems
         + notify_problems
@@ -2030,6 +2077,13 @@ def main() -> int:
                 "site that decides no equality of values goes in scripts/ci/value_key_sites.txt "
                 "as `stays` with its reason, and a removed copy leaves the list"
             )
+        if value_decode_problems:
+            print(
+                "\nfix: read a cell with `uni_common::arrow_value::cell_to_value` and write a "
+                "column with `encode_column` (a plugin's through `uni_plugin::convert`); a site "
+                "that must build a value itself goes in scripts/ci/value_decode_sites.txt with "
+                "its reason, and a removed copy leaves the list"
+            )
         if consumed_problems:
             print(
                 "\nfix: read option maps through `uni_common::options::OptionMap` and end with "
@@ -2086,7 +2140,9 @@ def main() -> int:
         f"CRDTs decoded only in uni_crdt::decode; "
         f"constraint keys built only in runtime/constraints.rs; "
         f"values compared and keyed only in uni_common::semantics "
-        f"({len(read_value_key_sites(value_keys)[0])} listed sites); "
+        f"({len(read_value_sites(value_keys)[0])} listed sites); "
+        f"values and Arrow cells converted only in {VALUE_DECODE_FILE} "
+        f"({len(read_value_sites(value_decode, 'value-decode', VALUE_DECODE_OWNERS)[0])} listed); "
         f"plugin task-locals only through PluginContext "
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"statement threads only through StatementScope ({len(THREAD_ALLOWLIST)} allowlisted); "

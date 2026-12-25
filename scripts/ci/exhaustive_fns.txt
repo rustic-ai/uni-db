@@ -21,3 +21,5 @@ bindings/uni-db/src/exceptions.rs uni_error_to_pyerr -- maps every UniError vari
 crates/uni-query/src/authz.rs command_verbs -- the authorization verbs of every schema or administrative command
 crates/uni-query/src/authz.rs visit_clause -- the authorization verbs and operations of every clause
 crates/uni-query/src/authz.rs visit_schema_command -- names the label or edge type every command touches, for label-keyed policies
+crates/uni-common/src/arrow_value.rs cell_to_value -- reads every Arrow type or refuses it; an unlisted type would come out as a null or a text
+crates/uni-common/src/arrow_value.rs encode_column -- writes every Arrow type or refuses it; an unlisted type would lose the value

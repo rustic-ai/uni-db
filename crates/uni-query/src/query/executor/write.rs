@@ -4034,7 +4034,7 @@ impl Executor {
                     return Err(e.for_property(prop_name, dt).into());
                 }
                 if matches!(coerced, Value::Temporal(_)) && dt.accepts(&coerced) {
-                    return Ok(coerced);
+                    return Ok(dt.declared_form(coerced));
                 }
             }
         }

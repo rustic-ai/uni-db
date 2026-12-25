@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
+use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
@@ -1009,11 +1010,7 @@ impl Executor {
 
     /// Converts DataFusion RecordBatches to row-based HashMap format.
     ///
-    /// A field's marker or struct layout selects the decoding
-    /// ([`arrow_convert::field_type_hint`]); a decoded string is returned as it
-    /// is, never parsed again.
-    ///
-    /// Also normalizes path structures to user-facing format (converts _vid to _id).
+    /// A decoded string is returned as it is, never parsed again.
     pub(crate) fn record_batches_to_rows(
         &self,
         batches: Vec<RecordBatch>,
@@ -1033,22 +1030,22 @@ impl Executor {
         for batch in batches {
             let num_rows = batch.num_rows();
             let schema = batch.schema();
+            let columns: Vec<_> = schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(field, column)| {
+                    let cell = CellType::engine(field, arrow_convert::CRDT);
+                    (field.name(), column.as_ref(), cell)
+                })
+                .collect();
 
             for row_idx in 0..num_rows {
-                let mut row = HashMap::new();
+                let mut row = HashMap::with_capacity(columns.len());
 
-                for (col_idx, field) in schema.fields().iter().enumerate() {
-                    let column = batch.column(col_idx);
-                    let mut value = arrow_convert::arrow_to_value(
-                        column.as_ref(),
-                        row_idx,
-                        arrow_convert::field_type_hint(field),
-                    )?;
-
-                    // Normalize path structures to user-facing format
-                    value = Self::normalize_path_if_needed(value);
-
-                    row.insert(field.name().clone(), value);
+                for (name, column, cell) in &columns {
+                    let value = cell_to_value(*column, row_idx, *cell)?;
+                    row.insert((*name).clone(), value);
                 }
 
                 // The projection step emits helper columns like "n._vid"
@@ -1095,114 +1092,6 @@ impl Executor {
         }
 
         Ok(rows)
-    }
-
-    /// Normalize a value if it's a path structure, converting internal format to user-facing format.
-    ///
-    /// This only normalizes path structures (objects with "nodes" and "relationships" arrays).
-    /// Other values are returned unchanged to avoid interfering with query execution.
-    fn normalize_path_if_needed(value: Value) -> Value {
-        match value {
-            Value::Map(map)
-                if map.contains_key("nodes")
-                    && (map.contains_key("relationships") || map.contains_key("edges")) =>
-            {
-                Self::normalize_path_map(map)
-            }
-            other => other,
-        }
-    }
-
-    /// Normalize a path map object.
-    fn normalize_path_map(mut map: HashMap<String, Value>) -> Value {
-        // Normalize nodes array
-        if let Some(Value::List(nodes)) = map.remove("nodes") {
-            let normalized_nodes: Vec<Value> = nodes
-                .into_iter()
-                .map(|n| {
-                    if let Value::Map(node_map) = n {
-                        Self::normalize_path_node_map(node_map)
-                    } else {
-                        n
-                    }
-                })
-                .collect();
-            map.insert("nodes".to_string(), Value::List(normalized_nodes));
-        }
-
-        // Normalize relationships array (may be called "relationships" or "edges")
-        let rels_key = if map.contains_key("relationships") {
-            "relationships"
-        } else {
-            "edges"
-        };
-        if let Some(Value::List(rels)) = map.remove(rels_key) {
-            let normalized_rels: Vec<Value> = rels
-                .into_iter()
-                .map(|r| {
-                    if let Value::Map(rel_map) = r {
-                        Self::normalize_path_edge_map(rel_map)
-                    } else {
-                        r
-                    }
-                })
-                .collect();
-            map.insert("relationships".to_string(), Value::List(normalized_rels));
-        }
-
-        Value::Map(map)
-    }
-
-    /// Convert a Value to its string representation for path normalization.
-    fn value_to_id_string(val: Value) -> String {
-        match val {
-            Value::Int(n) => n.to_string(),
-            Value::Float(n) => n.to_string(),
-            Value::String(s) => s,
-            other => other.to_string(),
-        }
-    }
-
-    /// Move a map entry from `src_key` to `dst_key`, converting the value to a string.
-    /// When `src_key == dst_key`, this simply stringifies the value in place.
-    fn stringify_map_field(map: &mut HashMap<String, Value>, src_key: &str, dst_key: &str) {
-        if let Some(val) = map.remove(src_key) {
-            map.insert(
-                dst_key.to_string(),
-                Value::String(Self::value_to_id_string(val)),
-            );
-        }
-    }
-
-    /// Ensure the "properties" field is a non-null map.
-    fn ensure_properties_map(map: &mut HashMap<String, Value>) {
-        match map.get("properties") {
-            Some(props) if !props.is_null() => {}
-            _ => {
-                map.insert("properties".to_string(), Value::Map(HashMap::new()));
-            }
-        }
-    }
-
-    /// Normalize a node within a path to user-facing format.
-    fn normalize_path_node_map(mut map: HashMap<String, Value>) -> Value {
-        Self::stringify_map_field(&mut map, "_vid", "_id");
-        Self::ensure_properties_map(&mut map);
-        Value::Map(map)
-    }
-
-    /// Normalize an edge within a path to user-facing format.
-    fn normalize_path_edge_map(mut map: HashMap<String, Value>) -> Value {
-        Self::stringify_map_field(&mut map, "_eid", "_id");
-        Self::stringify_map_field(&mut map, "_src", "_src");
-        Self::stringify_map_field(&mut map, "_dst", "_dst");
-
-        if let Some(type_name) = map.remove("_type_name") {
-            map.insert("_type".to_string(), type_name);
-        }
-
-        Self::ensure_properties_map(&mut map);
-        Value::Map(map)
     }
 
     #[instrument(

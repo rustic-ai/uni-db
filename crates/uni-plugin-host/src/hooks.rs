@@ -163,11 +163,19 @@ impl PluginSessionHook for LegacyHookAdapter {
         // phase. v1.1 fields on `ParseContext` (query_type, params) now
         // flow through; hosts that leave them at default still see the
         // pre-v1.1 behavior (Cypher / empty params).
+        let params = match params_to_legacy(ctx.params) {
+            Ok(params) => params,
+            Err(e) => {
+                return HookOutcome::Reject {
+                    reason: format!("hook `{}`: {e}", self.name),
+                };
+            }
+        };
         let legacy_ctx = HookContext {
             session_id: ctx.session_id.to_owned(),
             query_text: ctx.source.to_owned(),
             query_type: plugin_query_type_to_legacy(ctx.query_type),
-            params: params_to_legacy(ctx.params),
+            params,
         };
         match self.inner.before_query(&legacy_ctx) {
             Ok(()) => HookOutcome::Continue,
@@ -254,18 +262,22 @@ fn plugin_query_type_to_legacy(t: PluginQueryType) -> QueryType {
     }
 }
 
-/// Best-effort conversion from the Arrow-shaped phased
-/// `&[(SmolStr, ScalarValue)]` params slice to the legacy
-/// `HashMap<String, Value>` shape. Primitive types (bool, int, float,
-/// string, bytes) map directly; everything else (lists, structs, …)
-/// is surfaced as [`Value::Null`] with a tracing warning so the legacy
-/// hook still sees the key.
+/// The parameters of a query as the legacy hook takes them.
+///
+/// # Errors
+///
+/// A parameter that has no value: the hook decides on what it is shown, so it
+/// is not shown a null in its place.
 fn params_to_legacy<S: AsRef<str>>(
     params: &[(S, ScalarValue)],
-) -> HashMap<String, uni_common::Value> {
+) -> std::result::Result<HashMap<String, uni_common::Value>, uni_plugin::FnError> {
     params
         .iter()
-        .map(|(k, v)| (k.as_ref().to_owned(), scalar_to_value(v)))
+        .map(|(k, v)| {
+            let argument = datafusion::logical_expr::ColumnarValue::Scalar(v.clone());
+            let value = uni_plugin::convert::argument_value(&argument)?;
+            Ok((k.as_ref().to_owned(), value))
+        })
         .collect()
 }
 
@@ -339,55 +351,5 @@ impl Plugin for BuiltinHookPlugin {
     fn register(&self, r: &mut PluginRegistrar<'_>) -> std::result::Result<(), PluginError> {
         r.hook(Arc::clone(&self.adapter) as Arc<dyn PluginSessionHook>)?;
         Ok(())
-    }
-}
-
-fn scalar_to_value(v: &ScalarValue) -> uni_common::Value {
-    use uni_common::Value;
-    match v {
-        ScalarValue::Null => Value::Null,
-        ScalarValue::Boolean(Some(b)) => Value::Bool(*b),
-        ScalarValue::Int8(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int16(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int32(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int64(Some(i)) => Value::Int(*i),
-        ScalarValue::UInt8(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt16(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt32(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt64(Some(i)) => {
-            // #233 Tier 1: this saturated to `i64::MAX`, handing the legacy
-            // hook a plausible-looking number that is not the parameter the
-            // caller passed. This module already surfaces every other
-            // unrepresentable value as `Null` with a warning (see the
-            // `params_to_legacy` doc), so follow that convention instead of
-            // fabricating a value.
-            i64::try_from(*i).map_or_else(
-                |_| {
-                    tracing::warn!(
-                        value = *i,
-                        "UInt64 parameter exceeds i64::MAX; surfacing as Null to the legacy hook \
-                         rather than saturating",
-                    );
-                    Value::Null
-                },
-                Value::Int,
-            )
-        }
-        ScalarValue::Float32(Some(f)) => Value::Float(f64::from(*f)),
-        ScalarValue::Float64(Some(f)) => Value::Float(*f),
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Value::String(s.clone()),
-        ScalarValue::Binary(Some(b))
-        | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b)) => Value::Bytes(b.clone()),
-        other => {
-            tracing::warn!(
-                "LegacyHookAdapter::params_to_legacy: unsupported ScalarValue \
-                 variant {other:?}; surfacing as Value::Null. Hooks needing \
-                 typed access should register against the phased trait."
-            );
-            Value::Null
-        }
     }
 }

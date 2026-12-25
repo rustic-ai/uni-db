@@ -4,13 +4,14 @@
 
 //! M5f acceptance — host-side dispatch of `TriggerPlugin`s.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use smol_str::SmolStr;
-use uni_db::{DataType, Uni, UniError};
+use uni_db::{DataType, Uni, UniError, Value};
 use uni_plugin::traits::trigger::{
     FireMode, MutationBatch, TriggerContext, TriggerEventMask, TriggerOutcome, TriggerPhase,
     TriggerPlugin, TriggerSubscription,
@@ -667,11 +668,9 @@ async fn update_emits_node_update_and_populates_old_value_before_commit() -> Res
     let old_bytes = old
         .as_ref()
         .expect("BeforeCommit dispatch with a non-empty L0 probe must populate old_value bytes");
-    let parsed: serde_json::Value =
-        serde_json::from_slice(old_bytes).expect("old_value is JSON-serialized Properties");
-    assert!(
-        parsed.is_object(),
-        "old_value should deserialize into a properties map"
+    assert_eq!(
+        uni_common::cypher_value_codec::decode(old_bytes).expect("old_value is an encoded map"),
+        Value::Map(HashMap::from([("x".to_owned(), Value::Int(1))])),
     );
     Ok(())
 }
@@ -721,25 +720,20 @@ async fn update_to_flushed_vertex_emits_node_update() -> Result<()> {
     );
     // M5f.2 acceptance — every UPDATE row must carry a populated
     // `old_value` (the L1 probe now fetches the full property image,
-    // not just the vid). The serialized JSON must round-trip back to
+    // not just the vid). The encoded map must decode to
     // a map containing the pre-tx `x: 1` value (the value before the
     // SET that set `x = 99`).
     for (_, old) in g.iter() {
         let bytes = old
             .as_ref()
             .expect("post-flush UPDATE must populate old_value via L1 pre-image probe");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(bytes).expect("old_value should be JSON-serialized Properties");
-        let obj = parsed
-            .as_object()
-            .expect("old_value should decode to a map");
-        let x = obj
-            .get("x")
-            .expect("pre-image must include the `x` property");
+        let parsed = uni_common::cypher_value_codec::decode(bytes)
+            .expect("old_value should be an encoded map");
+        let x = parsed.entity_property("x");
         // The pre-image must reflect the tx-1 value (1), not the
         // tx-2 mutation (99).
         assert!(
-            x.as_i64() == Some(1) || x.as_str() == Some("1"),
+            x == Value::Int(1),
             "pre-image x should be 1 (pre-tx value), got {x:?}"
         );
     }
@@ -780,7 +774,7 @@ async fn update_pre_image_matches_between_l0_and_flushed_vertex() -> Result<()> 
         let g = records.lock().expect("records mutex");
         assert_eq!(g.len(), 1, "one NODE_UPDATE expected, got {}", g.len());
         let bytes = g[0].1.as_ref().expect("an UPDATE carries a pre-image");
-        Ok(serde_json::from_slice(bytes)?)
+        Ok(uni_common::cypher_value_codec::decode(bytes)?.into())
     }
 
     let unflushed = pre_image(false).await?;

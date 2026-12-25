@@ -32,6 +32,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Rewrite plugin grants and manifests.** `Network` and `Filesystem` patterns have a new, stricter syntax, an empty list no longer means everything, and quotas the host grants bind every plugin; see [Plugins](#plugins).
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
 - **Case matters in labels and relationship types.** `MATCH (n:paper)` no longer finds `Paper` vertices. Look for names that differ only in case, in your queries and in your stores. See [Names that differ only in case](#names-that-differ-only-in-case).
+- **Decode a trigger's `old_value` with the CypherValue codec.** It was JSON. See [Plugins](#plugins).
 - **Counts over `JSON` and undeclared properties can drop.** A null counted as a value once it was flushed, in every release up to 6.0.0. See [Values and types](#values-and-types).
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
 - **A transaction is held to every statement in it.** A prepared statement, Locy program or write cursor that fails after writing, or is dropped part way, makes the transaction rollback-only, and one run after the transaction ended is an error. Code that ignored such a failure and committed now gets `UniError::TransactionRollbackOnly`. The same holds for a bulk load whose insert failed part way (`UniError::BulkLoadFailed`).
@@ -252,6 +253,11 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`on_execute_start` and `on_abort` hooks run**; they were never called. A hook that rejects now stops the statement with `UniError::HookRejected`.
 - **Values must fit the declared type exactly**, for arguments and results of every plugin and user function, and for every loader. `2.5` for an integer is a `TypeError`; a type that never converts is refused at planning where it is known. Values used to be truncated, rounded, stringified or nulled. Convert explicitly, or declare `CypherValue`.
 - **Functions and aggregates declared from Cypher return their declared type exactly.** An `int` function whose body yields `2.5` fails. Use `toInteger(...)`, `round(...)` or `toString(...)` in the body.
+- **A trigger's `old_value` is a map in the CypherValue codec**; it was JSON, which turned dates into text and lost bytes, vectors and NaN. Read it with `uni_common::cypher_value_codec::decode`.
+- **A procedure receives an argument of type `CypherValue` in the codec**, as functions do; it was JSON text in the same column type. Read it with `uni_common::cypher_value_codec::decode`.
+- **A plugin that returns raw bytes declares `Binary`** or marks the field `uni_raw_bytes = true`. An unmarked `LargeBinary` cell is a CypherValue, and one that does not decode is an error; it became bytes or null.
+- **An algorithm's output of type `Any` is the value**, not its JSON text. NaN and the infinities are refused as algorithm arguments; they became `null`.
+- **`uni.create.vNode`, `vEdge` and `uni.graph.project` refuse arguments of the wrong type.** A label, a property map or a projection that was none was read as empty.
 - **Custom functions receive values, not text**, for `Int32`, `Float32`, date and timestamp columns.
 - **A Rhai aggregate that returns `"map"`, `"object"` or `"any"` returns that value**: a map, a list or a string. It returned a map or list as JSON text. Its declared type is `CypherValue`, not `LargeUtf8`.
 - **Session plugins shadow instance plugins** of the same name on every surface; aggregates, window functions and generators resolved the other way. Rename one if you relied on that.
@@ -281,6 +287,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 ### Rust API
 
+- **`Value` has one JSON form.** `serde_json::to_value(&value)`, `serde_json::Value::from(value)` and `Row::to_json` write dates, times and durations as ISO text and bytes as base64. Reading JSON gives a list of small integers as a list; it was `Value::Bytes`.
+- **`TryFrom<&Value> for Path` takes `Value::Path` only**, not a map with `nodes` and `relationships`.
 - **Capability lists are `AllowList`, not `Vec<SmolStr>`.** Build them with `AllowList::only([..])?`, `AllowList::everything()` or `AllowList::nothing()`. `HostQuery { scopes: Vec::new() }` becomes `everything()`, and an empty `allow` becomes `nothing()`.
 - **`LocyPlanBuilder::with_plugin_registry` is removed.** The builder uses the registry of the planner it is given.
 - **`StorageBackend::delete_rows` refuses a filter that matches every row**, as the fork path does. Use `replace_table_atomic` with no batches to clear a table.
@@ -504,6 +512,10 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - `x % -1` is 0 for the smallest integer; it failed with an overflow.
 - In a Locy rule, `abs()` of an integer is an integer, and `reverse()` of a list a list.
 - **A null stays null once it is flushed.** In a `JSON` (`CypherValue`) column, and for an undeclared property set to `null`, `n.v IS NULL` became false and `count(n.v)` counted the row after a flush, on nodes and in every release up to 6.0.0. A property that a row never had was affected too in a declared column. Existing stores read correctly without a rewrite.
+- A map with the keys `nodes` and `relationships` is a map. It was read as a path in ordering, in results and from storage.
+- A number, date or point that a target cannot hold is an error on every route: an integer beyond `INT32`, a date beyond the 32-bit day range, a number beyond `FLOAT32`, a point without a coordinate. Some routes stored `null`, a wrapped number or `0.0`.
+- A value reads the same before and after a flush. An unflushed one was read as it was written, a flushed one in the declared type.
+- A list of small integers in a log written by an older release is replayed as a list, not as bytes.
 - `DISTINCT`, grouping, `UNION` and `count(DISTINCT x)` treat two equal lists of 1 KB or more from `collect()` as one value. Each was a value of its own.
 - `DISTINCT` and grouping treat equal maps as one value when a number is an integer in one and a float in the other (`{a: 1}` and `{a: 1.0}`), as they do for lists. `PARTITION BY` does so for numbers, lists and maps; it made a partition of each.
 - A list from `COLLECT { }` can be imported into a `CALL { }`. It failed with "value_to_single_row_array: built Utf8".

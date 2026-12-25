@@ -117,6 +117,13 @@ async fn collect_one(
     first
 }
 
+/// `json` as the argument a `CALL` passes for it.
+fn encoded(json: serde_json::Value) -> ScalarValue {
+    ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(
+        &uni_common::Value::from(json),
+    )))
+}
+
 #[tokio::test]
 async fn host_allocate_transient_id_monotonic_within_63_bits() {
     let host = fresh_host().await;
@@ -142,12 +149,8 @@ async fn vnode_emits_single_typed_node_column() {
     let host = fresh_host().await;
     let ctx = ProcedureContext::new().with_host(&host);
 
-    let labels_arg = ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(
-        br#"["Tag","Inner"]"#.to_vec(),
-    )));
-    let props_arg = ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(
-        br#"{"x":1,"y":"hi"}"#.to_vec(),
-    )));
+    let labels_arg = ColumnarValue::Scalar(encoded(serde_json::json!(["Tag", "Inner"])));
+    let props_arg = ColumnarValue::Scalar(encoded(serde_json::json!({"x": 1, "y": "hi"})));
 
     let proc = VNodeProcedure;
     let stream = proc.invoke(ctx, &[labels_arg, props_arg]).expect("invoke");
@@ -208,9 +211,7 @@ async fn vedge_emits_single_typed_edge_struct() {
 
     let src_arg = ColumnarValue::Scalar(ScalarValue::Int64(Some(11)));
     let type_arg = ColumnarValue::Scalar(ScalarValue::Utf8(Some("KNOWS".to_owned())));
-    let props_arg = ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(
-        br#"{"weight":0.75}"#.to_vec(),
-    )));
+    let props_arg = ColumnarValue::Scalar(encoded(serde_json::json!({"weight": 0.75})));
     let dst_arg = ColumnarValue::Scalar(ScalarValue::Int64(Some(22)));
 
     let proc = VEdgeProcedure;
@@ -297,7 +298,7 @@ async fn vedge_requires_host() {
     let ctx = ProcedureContext::new();
     let src_arg = ColumnarValue::Scalar(ScalarValue::Int64(Some(1)));
     let type_arg = ColumnarValue::Scalar(ScalarValue::Utf8(Some("R".to_owned())));
-    let props_arg = ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b"{}".to_vec())));
+    let props_arg = ColumnarValue::Scalar(encoded(serde_json::json!({})));
     let dst_arg = ColumnarValue::Scalar(ScalarValue::Int64(Some(2)));
     let res = proc.invoke(ctx, &[src_arg, type_arg, props_arg, dst_arg]);
     let err = match res {

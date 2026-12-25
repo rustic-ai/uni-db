@@ -14,9 +14,9 @@
 //! (`ArgType::Primitive`), this row-per-call adapter remains as the slow
 //! path for legacy registrations declaring `ArgType::CypherValue`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, LargeBinaryArray, StringArray};
+use arrow_array::Array;
 use arrow_schema::DataType;
 use datafusion::logical_expr::{ColumnarValue, Volatility};
 use uni_common::Value;
@@ -24,6 +24,7 @@ use uni_plugin::FnError;
 use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPluginFn};
 
 use uni_query_functions::custom_functions::CustomScalarFn;
+use uni_store::storage::arrow_convert;
 
 /// `ScalarPluginFn` impl that wraps a legacy `Fn(&[Value]) -> Result<Value>`
 /// closure.
@@ -105,175 +106,45 @@ impl ScalarPluginFn for ValueRowFn {
 }
 
 /// Convert a [`ColumnarValue`] to a `Vec<Value>` of length `rows`.
+///
+/// A cell that does not decode is an error: read as null it told the function
+/// that a value it could not be given was absent.
 fn columnar_to_values(c: &ColumnarValue, rows: usize) -> Result<Vec<Value>, FnError> {
+    let value = |array: &dyn Array, row: usize| {
+        arrow_convert::arrow_to_value(array, row, None).map_err(|e| {
+            FnError::new(
+                FnError::CODE_TYPE_COERCION,
+                format!(
+                    "custom function argument of type {}: {e}",
+                    array.data_type()
+                ),
+            )
+        })
+    };
     match c {
         ColumnarValue::Scalar(s) => {
-            let v = scalar_to_value(s)?;
-            Ok(vec![v; rows])
-        }
-        ColumnarValue::Array(arr) => array_to_values(arr.as_ref()),
-    }
-}
-
-fn scalar_to_value(s: &datafusion::scalar::ScalarValue) -> Result<Value, FnError> {
-    use datafusion::scalar::ScalarValue;
-    Ok(match s {
-        ScalarValue::Null => Value::Null,
-        ScalarValue::Boolean(Some(b)) => Value::Bool(*b),
-        ScalarValue::Boolean(None) => Value::Null,
-        ScalarValue::Int64(Some(i)) => Value::Int(*i),
-        ScalarValue::Int64(None) => Value::Null,
-        ScalarValue::Float64(Some(f)) => Value::Float(*f),
-        ScalarValue::Float64(None) => Value::Null,
-        ScalarValue::Utf8(Some(s)) => Value::String(s.clone()),
-        ScalarValue::Utf8(None) => Value::Null,
-        ScalarValue::LargeBinary(Some(bytes)) => return decode_cypher_value(bytes),
-        ScalarValue::LargeBinary(None) => Value::Null,
-        // Every other type (another integer or float width, a date, a
-        // timestamp, a list) is read as the Cypher value it holds: rendering
-        // it as text handed a custom function the string "7" for an `Int32`
-        // property and so changed the value crossing into it.
-        _ => {
-            let arr = s
+            let one = s
                 .to_array()
                 .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()))?;
-            return array_to_values(arr.as_ref()).map(|mut v| v.pop().unwrap_or(Value::Null));
+            Ok(vec![value(one.as_ref(), 0)?; rows])
         }
-    })
-}
-
-fn array_to_values(arr: &dyn Array) -> Result<Vec<Value>, FnError> {
-    let n = arr.len();
-    let mut out = Vec::with_capacity(n);
-
-    match arr.data_type() {
-        DataType::Boolean => {
-            let a = arr.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
-                FnError::new(FnError::CODE_TYPE_COERCION, "expected BooleanArray")
-            })?;
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    Value::Null
-                } else {
-                    Value::Bool(a.value(i))
-                });
-            }
-        }
-        DataType::Int64 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "expected Int64Array"))?;
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    Value::Null
-                } else {
-                    Value::Int(a.value(i))
-                });
-            }
-        }
-        DataType::Float64 => {
-            let a = arr.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
-                FnError::new(FnError::CODE_TYPE_COERCION, "expected Float64Array")
-            })?;
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    Value::Null
-                } else {
-                    Value::Float(a.value(i))
-                });
-            }
-        }
-        DataType::Utf8 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "expected StringArray"))?;
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    Value::Null
-                } else {
-                    Value::String(a.value(i).to_owned())
-                });
-            }
-        }
-        DataType::LargeBinary => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| {
-                    FnError::new(FnError::CODE_TYPE_COERCION, "expected LargeBinaryArray")
-                })?;
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    Value::Null
-                } else {
-                    decode_cypher_value(a.value(i))?
-                });
-            }
-        }
-        // Every other type is read as the Cypher value it holds, as a stored
-        // column of that type reads.
-        other => {
-            for i in 0..n {
-                out.push(
-                    uni_store::storage::arrow_convert::arrow_to_value(arr, i, None).map_err(
-                        |e| {
-                            FnError::new(
-                                FnError::CODE_TYPE_COERCION,
-                                format!("custom function argument of type {other}: {e}"),
-                            )
-                        },
-                    )?,
-                );
-            }
-        }
+        ColumnarValue::Array(arr) => (0..arr.len()).map(|i| value(arr.as_ref(), i)).collect(),
     }
-
-    Ok(out)
 }
 
+/// The results as encoded values, which is what the function's signature says.
 fn values_to_large_binary(values: &[Value]) -> Result<ColumnarValue, FnError> {
-    let mut builder = arrow_array::builder::LargeBinaryBuilder::with_capacity(values.len(), 0);
-    for v in values {
-        match v {
-            Value::Null => builder.append_null(),
-            _ => {
-                let bytes = encode_cypher_value(v)?;
-                builder.append_value(&bytes);
-            }
-        }
-    }
-    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-}
-
-fn encode_cypher_value(v: &Value) -> Result<Vec<u8>, FnError> {
-    // Use the canonical tagged codec — the same encoding every other
-    // consumer in `uni-query` reads via `cypher_value_codec::decode`
-    // (`scan.rs`, `apply.rs`, `df_expr.rs`, `similar_to_expr.rs`).
-    // Previously this was `serde_json::to_vec(v)` which produced raw
-    // textual bytes that downstream readers misinterpreted as tag
-    // bytes (e.g. for `Value::Int(42)` the first byte was ASCII '4' =
-    // 0x34 = 52, surfacing as "unknown CypherValue tag: 52").
-    Ok(uni_common::cypher_value_codec::encode(v))
-}
-
-/// Decode a CypherValue blob, reporting a corrupt payload rather than hiding it.
-///
-/// This returned `Option` and both callers turned `None` into `Value::Null` —
-/// which is a legal value, so a plugin received "absent" for a payload that
-/// could not be read (#233 class).
-fn decode_cypher_value(bytes: &[u8]) -> Result<Value, FnError> {
-    uni_common::cypher_value_codec::decode(bytes).map_err(|e| {
-        FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            format!("CypherValue decode failed: {e}"),
-        )
-    })
+    let column = arrow_convert::values_to_array(values, &DataType::LargeBinary)
+        .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()))?;
+    Ok(ColumnarValue::Array(column))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, LargeBinaryArray};
+
     use super::*;
     use uni_common::Value;
 
@@ -300,7 +171,7 @@ mod tests {
             .downcast_ref::<LargeBinaryArray>()
             .expect("LargeBinaryArray");
         let vs: Vec<Value> = (0..lb.len())
-            .map(|i| decode_cypher_value(lb.value(i)).unwrap())
+            .map(|i| arrow_convert::arrow_to_value(lb, i, None).unwrap())
             .collect();
         assert_eq!(vs, vec![Value::Int(2), Value::Int(4), Value::Int(6)]);
     }

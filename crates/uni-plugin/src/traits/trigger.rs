@@ -304,6 +304,8 @@ impl<'a> TriggerContext<'a> {
 ///
 /// The batch's `RecordBatch` schema is host-defined and stable:
 /// `event_kind | vid_or_eid | label | property | old_value | new_value | …`.
+/// `old_value` holds the entity's committed properties as a map in the
+/// CypherValue codec (`uni_common::cypher_value_codec::decode`).
 #[derive(Clone, Debug)]
 pub struct MutationBatch {
     /// The events as a typed columnar batch.

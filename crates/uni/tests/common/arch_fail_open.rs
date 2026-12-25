@@ -96,13 +96,9 @@ fn budget(rule: &str) -> Vec<(&'static str, usize)> {
         // `store_utils` IS the typed classifier, and `resilient_store` documents
         // in a comment why the string form was wrong. Both are tests//docs of
         // the rule rather than violations of it.
-        // None. An unmarked `LargeBinary` column carries either a CypherValue
-        // or a plugin's raw bytes, and reading it goes through
-        // `cypher_value_codec::decode_or_opaque`, which hands back undecodable
-        // bytes as `Value::Bytes` (pinned by
-        // `undecodable_bytes_fall_back_instead_of_erroring`) but refuses a
-        // reference to an interned value. The two sites that swallowed the
-        // decode error themselves stored such references as bytes (#372).
+        // None. A cell is read by `uni_common::arrow_value`: its field says
+        // whether it holds a CypherValue or raw bytes, and bytes that are not
+        // what the field says are an error.
         "a stored-blob decode" => Vec::new(),
         "contains(\"not found\")" => vec![
             ("crates/uni-store/src/store_utils.rs", 1),

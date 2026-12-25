@@ -17,15 +17,17 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::arrow_value::encode_column;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr};
+use uni_store::storage::arrow_convert::CRDT;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
 
 use super::GraphExecutionContext;
 use super::procedure_call::map_yield_to_canonical;
-use super::unwind::{arrow_to_json_value, batch_cell_value};
+use super::unwind::{batch_cell_value, field_cell_value};
 use crate::query::df_graph::MutationContext;
 use crate::query::executor::procedure::ProcedureRegistry;
 
@@ -366,7 +368,7 @@ pub fn labels_data_type() -> DataType {
 /// Extract a `UInt64Array` of vertex/edge IDs from an Arrow column.
 ///
 /// Accepts both `UInt64` (native VID type) and `Int64` (from parameter
-/// injection where `arrow_to_json_value` round-trips through `Value::Int`).
+/// injection where `field_cell_value` round-trips through `Value::Int`).
 /// For `Int64` columns the values are cast to `UInt64`.
 ///
 /// # Errors
@@ -1475,121 +1477,37 @@ pub fn append_node_to_struct_optional_with_labels(
     }
 }
 
-/// Re-encode a `LargeListArray` of CypherValue elements into a `LargeBinaryArray` of CypherValue arrays.
-///
-/// Each row in the input `LargeListArray` contains zero or more `LargeBinary`
-/// elements that are individually CypherValue-encoded values. This function decodes
-/// each element, wraps them into a `serde_json::Value::Array`, and re-encodes
-/// the whole array as a single CypherValue blob in the output `LargeBinaryArray`.
-///
-/// Null rows in the input produce null entries in the output.
+/// The lists of `list` as a CypherValue column. A null list is a null cell.
 ///
 /// # Errors
 ///
-/// Returns a `DataFusionError::Execution` if the input is not a
-/// `LargeListArray` or if CypherValue decoding fails.
-pub fn large_list_of_cv_to_cv_array(
-    list: &datafusion::arrow::array::LargeListArray,
-) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::{LargeBinaryArray, LargeBinaryBuilder};
-
-    let values = list.values();
-    let binary_values = values
-        .as_any()
-        .downcast_ref::<LargeBinaryArray>()
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(
-                "large_list_of_cv_to_cv_array: inner values must be LargeBinaryArray".to_string(),
-            )
-        })?;
-
-    let mut builder = LargeBinaryBuilder::new();
-
-    for row_idx in 0..list.len() {
-        if list.is_null(row_idx) {
-            builder.append_null();
-            continue;
-        }
-
-        let start = list.offsets()[row_idx] as usize;
-        let end = list.offsets()[row_idx + 1] as usize;
-
-        // Stay in Value-space when rebuilding the CypherValue list. The
-        // `Value -> serde_json::Value` bridge base64-stringifies `Value::Bytes`,
-        // silently corrupting raw-`Bytes` list elements; the codec round-trips
-        // `Bytes` and CV-encoded values identically, so this detour is lossless.
-        let mut items = Vec::with_capacity(end - start);
-        for elem_idx in start..end {
-            if binary_values.is_null(elem_idx) {
-                items.push(uni_common::Value::Null);
-            } else {
-                let blob = binary_values.value(elem_idx);
-                // A corrupt element is not a null element: pushing Null here
-                // made a list silently shorter in content than it looks (#233).
-                items.push(uni_common::cypher_value_codec::decode(blob).map_err(|e| {
-                    crate::typed_error::df_error_with(
-                        format!("list element {elem_idx} failed to decode: {e}"),
-                        e,
-                    )
-                })?);
-            }
-        }
-
-        let bytes = uni_common::cypher_value_codec::encode(&uni_common::Value::List(items));
-        builder.append_value(&bytes);
-    }
-
-    Ok(Arc::new(builder.finish()))
-}
-
-/// Convert a typed `LargeListArray` to a `LargeBinaryArray` of CypherValue arrays.
-///
-/// Each row in the input `LargeListArray` contains zero or more elements of a
-/// specific type. This function converts each row into a list value and encodes
-/// it as a CypherValue blob.
-///
-/// If the inner type is already `LargeBinary` (CypherValue), delegates to
-/// `large_list_of_cv_to_cv_array()`.
-///
-/// Null rows in the input produce null entries in the output.
-///
-/// # Errors
-///
-/// Returns an error if an element cannot be decoded.
+/// An element that cannot be decoded.
 pub fn typed_large_list_to_cv_array(
     list: &datafusion::arrow::array::LargeListArray,
 ) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::LargeBinaryBuilder;
-
     let values = list.values();
-
-    // If inner type is LargeBinary, delegate to existing function
-    if values.data_type() == &DataType::LargeBinary {
-        return large_list_of_cv_to_cv_array(list);
-    }
-
-    let mut builder = LargeBinaryBuilder::new();
-
-    for row_idx in 0..list.len() {
-        if list.is_null(row_idx) {
-            builder.append_null();
-            continue;
-        }
-
-        let start = list.offsets()[row_idx] as usize;
-        let end = list.offsets()[row_idx + 1] as usize;
-        // Through the canonical decoder, not JSON, which has no NaN and no
-        // infinity: `[y IN $xs | y]` turned both into null.
-        let elements = (start..end)
-            .map(|idx| arrow_to_json_value(values.as_ref(), idx))
-            .collect::<datafusion::error::Result<Vec<_>>>()?;
-
-        let uni_val = uni_common::Value::List(elements);
-        let bytes = uni_common::cypher_value_codec::encode(&uni_val);
-        builder.append_value(&bytes);
-    }
-
-    Ok(Arc::new(builder.finish()))
+    let item = match list.data_type() {
+        DataType::LargeList(item) => Arc::clone(item),
+        _ => unreachable!("a LargeListArray has a LargeList type"),
+    };
+    let lists = (0..list.len())
+        .map(|row| {
+            if list.is_null(row) {
+                return Ok(Value::Null);
+            }
+            let (start, end) = (
+                list.offsets()[row] as usize,
+                list.offsets()[row + 1] as usize,
+            );
+            (start..end)
+                .map(|element| field_cell_value(&item, values.as_ref(), element))
+                .collect::<datafusion::error::Result<Vec<_>>>()
+                .map(Value::List)
+        })
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    let cells: Vec<Option<&Value>> = lists.iter().map(Some).collect();
+    let field = Field::new("list", DataType::LargeBinary, true);
+    encode_column(&cells, &field, CRDT).map_err(crate::typed_error::df_error)
 }
 
 /// `list` with its values trimmed to the rows it covers and offsets from 0.
@@ -1623,21 +1541,20 @@ pub fn compact_large_list(
     LargeListArray::new(field, rebased, values, list.nulls().cloned())
 }
 
-/// Convert a `LargeBinaryArray` of CypherValue-encoded arrays into a `LargeListArray`.
+/// The lists of a CypherValue column, each element a CypherValue cell.
 ///
-/// Each element in the input array is a CypherValue blob encoding a JSON array (e.g. `[1,2,3]`).
-/// Elements are converted to the specified `element_type`. For example, if `element_type`
-/// is `Int64`, CypherValue numbers are parsed as i64 values.
+/// A null list is a null cell. A value that is no list is an empty one.
 ///
-/// Non-array CypherValue values and nulls produce empty lists.
+/// # Errors
+///
+/// A column that is no `LargeBinary`, or a list that does not decode.
 pub fn cv_array_to_large_list(
     array: &dyn datafusion::arrow::array::Array,
-    element_type: &DataType,
 ) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::LargeBinaryArray;
-    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::array::{LargeBinaryArray, LargeListArray};
+    use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 
-    let binary_arr = array
+    let blobs = array
         .as_any()
         .downcast_ref::<LargeBinaryArray>()
         .ok_or_else(|| {
@@ -1645,141 +1562,29 @@ pub fn cv_array_to_large_list(
                 "cv_array_to_large_list: expected LargeBinaryArray".to_string(),
             )
         })?;
-
-    // Collect all elements across all rows in Value-space (not serde_json).
-    // The `Value -> serde_json::Value` bridge base64-stringifies `Value::Bytes`,
-    // which corrupts raw-`Bytes` list elements (e.g. `[x IN collect(b.data) | x]`).
-    // The codec round-trips `Bytes` and CV-encoded values identically, so staying
-    // in Value-space is lossless for every element kind.
-    let num_rows = binary_arr.len();
-    let mut all_elements: Vec<Vec<uni_common::Value>> = Vec::with_capacity(num_rows);
-    let mut nulls = Vec::with_capacity(num_rows);
-
-    for i in 0..num_rows {
-        if binary_arr.is_null(i) {
-            all_elements.push(Vec::new());
-            nulls.push(false);
-            continue;
-        }
-
-        let blob = binary_arr.value(i);
-        match uni_common::cypher_value_codec::decode(blob) {
-            Ok(uni_common::Value::List(elements)) => {
-                all_elements.push(elements);
-                nulls.push(true);
-            }
-            Ok(_) => {
-                all_elements.push(Vec::new());
-                nulls.push(true);
-            }
-            Err(e) => {
-                return Err(crate::typed_error::df_error_with(
+    let lists = blobs
+        .iter()
+        .map(
+            |blob| match blob.map(uni_common::cypher_value_codec::decode) {
+                Some(Ok(uni_common::Value::List(elements))) => Ok(elements),
+                Some(Ok(_)) | None => Ok(Vec::new()),
+                Some(Err(e)) => Err(crate::typed_error::df_error_with(
                     format!("a list value failed to decode: {e}"),
                     e,
-                ));
-            }
-        }
-    }
+                )),
+            },
+        )
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
 
-    // Build typed values array and offsets
-    let mut offsets: Vec<i64> = Vec::with_capacity(num_rows + 1);
-    offsets.push(0);
-
-    let values_array: Arc<dyn datafusion::arrow::array::Array> = match element_type {
-        DataType::Int64 => {
-            let mut builder = datafusion::arrow::array::builder::Int64Builder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Int(i) => builder.append_value(*i),
-                        uni_common::Value::Float(f) => builder.append_value(*f as i64),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Float64 => {
-            let mut builder = datafusion::arrow::array::builder::Float64Builder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Float(f) => builder.append_value(*f),
-                        uni_common::Value::Int(i) => builder.append_value(*i as f64),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Utf8 | DataType::LargeUtf8 => {
-            let mut builder = datafusion::arrow::array::builder::StringBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::String(s) => builder.append_value(s),
-                        uni_common::Value::Null => builder.append_null(),
-                        // Non-string element in a Utf8-typed list: preserve the
-                        // prior rendering (never reached for raw `Bytes` lists).
-                        other => {
-                            let json: serde_json::Value = other.clone().into();
-                            builder.append_value(json.to_string());
-                        }
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Boolean => {
-            let mut builder = datafusion::arrow::array::builder::BooleanBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Bool(b) => builder.append_value(*b),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        // Fallback: keep as CypherValue LargeBinary blobs. Encoding straight from
-        // the decoded `Value` preserves raw `Bytes` (and CV-encoded values).
-        _ => {
-            let mut builder = datafusion::arrow::array::builder::LargeBinaryBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    if elem.is_null() {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(uni_common::cypher_value_codec::encode(elem));
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-    };
-
-    // The item type is the one the values were built as, not the one asked
-    // for: an element type with no arm here (`Null`, say, for a `reduce` whose
-    // accumulator starts as `null`) is built as encoded blobs by the fallback,
-    // and declaring it as asked made `LargeListArray::new` panic.
-    let field = Arc::new(Field::new("item", values_array.data_type().clone(), true));
-    let offset_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets));
-    let null_buffer = datafusion::arrow::buffer::NullBuffer::from(nulls);
-
-    let large_list = datafusion::arrow::array::LargeListArray::new(
+    let elements: Vec<Option<&uni_common::Value>> = lists.iter().flatten().map(Some).collect();
+    let field = Arc::new(Field::new("item", DataType::LargeBinary, true));
+    let values = encode_column(&elements, &field, CRDT).map_err(crate::typed_error::df_error)?;
+    Ok(Arc::new(LargeListArray::new(
         field,
-        offset_buffer,
-        values_array,
-        Some(null_buffer),
-    );
-
-    Ok(Arc::new(large_list))
+        OffsetBuffer::from_lengths(lists.iter().map(Vec::len)),
+        values,
+        Some(NullBuffer::from_iter(blobs.iter().map(|b| b.is_some()))),
+    )))
 }
 
 /// Collect all record batches from all partitions of an execution plan.
@@ -2225,7 +2030,7 @@ pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool 
 ///
 /// # Errors
 ///
-/// Fails when a column cannot be decoded (see `arrow_to_json_value`); a
+/// Fails when a column cannot be decoded (see `field_cell_value`); a
 /// subquery must not run against a parameter silently replaced by `NULL`.
 pub fn extract_row_params(batch: &RecordBatch, row_idx: usize) -> DFResult<HashMap<String, Value>> {
     let schema = batch.schema();

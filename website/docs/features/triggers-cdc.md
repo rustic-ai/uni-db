@@ -35,7 +35,7 @@ one fixed schema:
 | `vid_or_eid` | `Int64` | Vertex id for node events, edge id for edge events |
 | `label` | `Utf8` | The label for node events, the edge type for edge events |
 | `property` | `Utf8` | Always the empty string |
-| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, serialized as JSON. Null for a create |
+| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, as a CypherValue-encoded map. Null for a create |
 | `new_value` | `LargeBinary`, nullable | Always null |
 | `properties_new` | `LargeBinary`, nullable | Post-mutation values of the properties that some trigger predicate references (`n.x`), as a CypherValue-encoded map. Otherwise null |
 | `properties_old` | `LargeBinary`, nullable | Pre-image values of the properties that some trigger predicate references (`old.x`). Otherwise null |
@@ -59,8 +59,9 @@ already been flushed to storage (L1). See [Pre-images](#pre-images).
 
 ### Pre-images
 
-`old_value` is the entity's committed state before the transaction, read
-from the newest place it lives:
+`old_value` is the entity's committed state before the transaction. Decode it
+with `uni_common::cypher_value_codec::decode`, which returns a map with every
+value in its own type. It is read from the newest place it lives:
 
 - **Vertices.** The engine first checks the in-memory L0 chain (current and
   pending-flush buffers, newest first). A tombstone in a newer buffer counts

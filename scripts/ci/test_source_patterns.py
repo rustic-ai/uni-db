@@ -67,6 +67,12 @@ MUST_REPORT = [
     "`DemoConfig.revived` is listed as dead (line 21) but is read at crates/demo/src/consumed.rs:",
     "dead entry `DemoConfig.unowned` (line 23) must name the issue",
     "dead entry `DemoConfig.dead_no_owner` names no field of a `live` struct",
+    # value-decode.
+    "value-decode: `Value::Int` at crates/demo/src/cells.rs:5",
+    "value-decode: `fn arrow_cell_to_json` at crates/demo/src/cells.rs:8",
+    "value-decode: `append_value` at crates/demo/src/cells.rs:11",
+    "value-decode: `Value::Float` appears 1 times in crates/demo/src/cells.rs, and 2 are listed",
+    "value-decode: `fn gone_to_value` is no longer in crates/demo/src/cells.rs",
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
@@ -172,6 +178,10 @@ MUST_NOT_REPORT = [
     "DemoConfig.retired",
     "DemoConfig.owned_dead",
     "`DemoConfig.revived` (crates/demo/src/consumed.rs) is never read",
+    # value-decode: a listed copy, a value made of no cell, prose and a test.
+    "value-decode: `fn value_to_array`",
+    "value-decode: `Value::String`",
+    "value-decode: `Value::Bool`",
     # plugin-scope in prose and in a unit-test module is exempt.
     "crates/demo/src/scope.rs:11",
     "crates/demo/src/scope.rs:16",
@@ -231,7 +241,8 @@ def main() -> int:
          "--registry", str(FIXTURE / "failpoints.txt"),
          "--exhaustive", str(FIXTURE / "exhaustive_fns.txt"),
          "--consumed", str(FIXTURE / "consumed_inputs.txt"),
-         "--value-keys", str(FIXTURE / "value_key_sites.txt")],
+         "--value-keys", str(FIXTURE / "value_key_sites.txt"),
+         "--value-decode", str(FIXTURE / "value_decode_sites.txt")],
         capture_output=True,
         text=True,
     )

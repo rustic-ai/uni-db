@@ -173,10 +173,7 @@ impl PhysicalExpr for QuantifierExecExpr {
         // Keep elements as CypherValue (LargeBinary) to match the compile-time schema.
         // The compiled predicate handles LargeBinary via CypherValue comparison/arithmetic UDFs.
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };

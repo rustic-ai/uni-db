@@ -435,21 +435,20 @@ impl DataType {
         )
     }
 
-    /// Returns `true` if `value` is directly storable in this column type without loss.
+    /// Whether a column of this type holds `value`, itself or in the form
+    /// [`Self::declared_form`] gives it.
     ///
-    /// This is the schema-level type guard used by the write path. `Value::Null` is
-    /// always accepted — column nullability is enforced separately by the `nullable`
-    /// flag, not here. `CypherValue`, `Crdt`, and `Point` columns accept any value.
-    /// For every other declared type, only the `Value` variants that the storage layer
-    /// persists *without silently nulling* are accepted (see the per-type converters in
-    /// `uni-store`'s `arrow_convert`), plus the intentional lossless widenings
-    /// `Int`→`Float`, `Int`→`Int32`, and `Temporal`→`Timestamp`.
+    /// Exact but for vector dimensions, which [`Self::check_vector_dims`]
+    /// checks: what this admits [`encode_column`] stores, and what it refuses
+    /// would be lost there. `Value::Null` is always accepted, since whether a
+    /// column admits nulls is a separate question; so is every value of a
+    /// `CypherValue` or `Crdt` column, of which the latter has its own check.
     ///
-    /// A `Value::String` destined for a `Date`/`Time`/`DateTime`/`Duration` column is
-    /// intentionally *not* accepted here: the write path first coerces such strings into
-    /// the proper `Temporal` value (matching the Cypher temporal constructors), then the
-    /// coerced value passes this check. This keeps `accepts` a pure, allocation-free
-    /// predicate.
+    /// The widenings are an `Int` into a float, a number of days into a
+    /// `Date` and one of nanoseconds into a `Timestamp`, text into a
+    /// `Timestamp` or `Btic`, and a list of numbers into a vector. A number
+    /// outside the range of the type is refused. So is text for the other
+    /// temporal types: the write path parses it first.
     ///
     /// # Examples
     /// ```
@@ -458,8 +457,11 @@ impl DataType {
     ///
     /// assert!(DataType::Float64.accepts(&Value::Int(3))); // Int widens to Float
     /// assert!(DataType::Bool.accepts(&Value::Null)); // Null always accepted
+    /// assert!(!DataType::Int32.accepts(&Value::Int(3_000_000_000))); // out of range
     /// assert!(!DataType::DateTime.accepts(&Value::String("2026-01-01T00:00:00Z".into())));
     /// ```
+    ///
+    /// [`encode_column`]: crate::arrow_value::encode_column
     pub fn accepts(&self, value: &crate::value::Value) -> bool {
         use crate::value::{TemporalValue, Value};
 
@@ -470,26 +472,23 @@ impl DataType {
 
         match self {
             // Opaque / dynamically-typed columns accept any value.
-            DataType::CypherValue | DataType::Crdt(_) | DataType::Point(_) => true,
+            DataType::CypherValue | DataType::Crdt(_) => true,
+            DataType::Point(kind) => crate::arrow_value::point_parts(value, *kind).is_some(),
 
             DataType::String => matches!(value, Value::String(_)),
-            DataType::Int32 | DataType::Int64 => matches!(value, Value::Int(_)),
+            DataType::Int32 => matches!(value, Value::Int(i) if i32::try_from(*i).is_ok()),
+            DataType::Int64 => matches!(value, Value::Int(_)),
             // Int widens to Float losslessly for the ranges we care about.
-            DataType::Float32 | DataType::Float64 => {
-                matches!(value, Value::Int(_) | Value::Float(_))
-            }
+            DataType::Float32 => value
+                .as_f64()
+                .and_then(crate::arrow_value::narrowed)
+                .is_some(),
+            DataType::Float64 => matches!(value, Value::Int(_) | Value::Float(_)),
             DataType::Bool => matches!(value, Value::Bool(_)),
 
             // Non-struct timestamp column: storage parses strings and accepts ints,
             // so both are lossless here (unlike the DateTime struct column below).
-            DataType::Timestamp => matches!(
-                value,
-                Value::String(_)
-                    | Value::Int(_)
-                    | Value::Temporal(
-                        TemporalValue::DateTime { .. } | TemporalValue::LocalDateTime { .. }
-                    )
-            ),
+            DataType::Timestamp => crate::arrow_value::instant_nanos(value).is_some(),
             DataType::DateTime => matches!(
                 value,
                 Value::Temporal(
@@ -497,25 +496,22 @@ impl DataType {
                 )
             ),
             DataType::Date => {
-                matches!(
-                    value,
-                    Value::Int(_) | Value::Temporal(TemporalValue::Date { .. })
-                )
+                matches!(value, Value::Temporal(TemporalValue::Date { .. }))
+                    || matches!(value, Value::Int(days) if i32::try_from(*days).is_ok())
             }
             DataType::Time => matches!(
                 value,
-                Value::Int(_)
-                    | Value::Temporal(TemporalValue::Time { .. } | TemporalValue::LocalTime { .. })
+                Value::Temporal(TemporalValue::Time { .. } | TemporalValue::LocalTime { .. })
             ),
             DataType::Duration => {
                 matches!(value, Value::Temporal(TemporalValue::Duration { .. }))
             }
             DataType::Bytes => matches!(value, Value::Bytes(_)),
-            // FixedSizeBinary(24) converter accepts the Btic temporal, raw strings, and lists.
-            DataType::Btic => matches!(
-                value,
-                Value::String(_) | Value::List(_) | Value::Temporal(TemporalValue::Btic { .. })
-            ),
+            DataType::Btic => match value {
+                Value::Temporal(TemporalValue::Btic { .. }) => true,
+                Value::String(text) => uni_btic::parse::parse_btic_literal(text).is_ok(),
+                _ => false,
+            },
             // Shape-only: declared dimensions are enforced by `check_vector_dims`,
             // which the write paths call alongside this predicate (issue #137).
             DataType::Vector { .. } => matches!(value, Value::Vector(_) | Value::List(_)),
@@ -523,9 +519,7 @@ impl DataType {
             // when round-tripped through `#[serde(untagged)]` persistence (e.g.
             // the WAL's serde_json mutation log); accept it like `Vector` accepts
             // `List`. The column builder re-extracts `{indices, values}`.
-            DataType::SparseVector { .. } => {
-                matches!(value, Value::SparseVector { .. } | Value::Map(_))
-            }
+            DataType::SparseVector { .. } => value.sparse_parts().is_some(),
             // Shape-only: the declared lane count is enforced by
             // `check_vector_dims`. A `Value::List` of byte-valued integers is the
             // literal input form, coerced to `BinaryVector` by the write path.
@@ -534,8 +528,18 @@ impl DataType {
             }
             // Shape-only: for `List(Vector)` multi-vector columns, per-token
             // dimensions are enforced by `check_vector_dims` (issue #137).
-            DataType::List(_) => matches!(value, Value::List(_)),
-            DataType::Map(_, _) => matches!(value, Value::Map(_)),
+            DataType::List(inner) => {
+                matches!(value, Value::List(items) if items.iter().all(|v| inner.accepts(v)))
+            }
+            // Values of the other types are stored encoded, as any value.
+            DataType::Map(key, inner) => {
+                matches!(**key, DataType::String)
+                    && matches!(
+                        value,
+                        Value::Map(entries)
+                            if !inner.map_value_is_typed() || entries.values().all(|v| inner.accepts(v))
+                    )
+            }
         }
     }
 
@@ -568,7 +572,12 @@ impl DataType {
             DataType::BinaryVector { dimensions } => check_binary_vector_value(value, *dimensions),
             DataType::List(inner) => {
                 let DataType::Vector { dimensions } = inner.as_ref() else {
-                    return Ok(());
+                    return match value {
+                        Value::List(items) => {
+                            items.iter().try_for_each(|v| inner.check_vector_dims(v))
+                        }
+                        _ => Ok(()),
+                    };
                 };
                 let Value::List(tokens) = value else {
                     return Err(VectorDimError::NotATokenList {
@@ -631,46 +640,76 @@ impl DataType {
     /// Rewrites `value` into the form a flushed row of a column of this type
     /// reads back as.
     ///
-    /// [`DataType::accepts`] admits lossless widenings: an `Int` into a float
-    /// column, a numeric `List` into a `VECTOR` (or a list of them into a
-    /// multi-vector column). Every write path stores the widened form, so the
-    /// content UID (which hashes a `Vector` and a `List` differently) and the
-    /// value type of a row do not depend on the path that wrote it or on
-    /// whether it has been flushed. Every other value is returned unchanged,
-    /// including one this type does not accept: refusing it is the caller's
-    /// type check.
+    /// [`DataType::accepts`] admits more spellings of a value than a column
+    /// has: an `Int` into a float column or as the days of a `Date`, a number
+    /// a `Float32` rounds, a list of numbers as a vector, a date and time
+    /// whose offset a `Timestamp` has no place for, a point with a null `z`.
+    /// Every write path stores the one form, so the content UID, which hashes
+    /// a `Vector` and a `List` differently, and what a row reads as do not
+    /// depend on the path that wrote it or on whether it has been flushed.
+    ///
+    /// Every other value is returned unchanged, including one this type does
+    /// not accept: refusing it is the caller's type check.
     #[must_use]
     pub fn declared_form(&self, value: crate::value::Value) -> crate::value::Value {
-        use crate::value::Value;
-        fn as_vector(items: &[Value]) -> Option<Vec<f32>> {
-            items
-                .iter()
-                .map(|v| match v {
-                    Value::Int(i) => Some(*i as f32),
-                    Value::Float(f) => Some(*f as f32),
-                    _ => None,
+        use crate::arrow_value::{instant_nanos, narrowed, point_keys, point_map, point_parts};
+        use crate::value::{TemporalValue, Value};
+
+        let form = match (self, &value) {
+            (_, Value::Null) => None,
+            (DataType::Float64, Value::Int(_)) => value.as_f64().map(Value::Float),
+            (DataType::Float32, _) => value
+                .as_f64()
+                .and_then(narrowed)
+                .map(|f| Value::Float(f.into())),
+            (DataType::Date, Value::Int(days)) => i32::try_from(*days)
+                .ok()
+                .map(|days_since_epoch| Value::Temporal(TemporalValue::Date { days_since_epoch })),
+            (DataType::Timestamp, _) => instant_nanos(&value).map(|nanos_since_epoch| {
+                Value::Temporal(TemporalValue::DateTime {
+                    nanos_since_epoch,
+                    offset_seconds: 0,
+                    timezone_name: None,
                 })
-                .collect()
+            }),
+            (DataType::Btic, Value::String(text)) => {
+                uni_btic::parse::parse_btic_literal(text).ok().map(|b| {
+                    Value::Temporal(TemporalValue::Btic {
+                        lo: b.lo(),
+                        hi: b.hi(),
+                        meta: b.meta(),
+                    })
+                })
+            }
+            (DataType::Point(kind), Value::Map(_)) => point_parts(&value, *kind)
+                .map(|(coordinates, crs)| point_map(point_keys(*kind).0, &coordinates, crs)),
+            (DataType::SparseVector { .. }, Value::Map(_)) => value
+                .sparse_parts()
+                .map(|(indices, values)| Value::SparseVector { indices, values }),
+            (DataType::Vector { .. }, Value::List(items)) => items
+                .iter()
+                .map(|v| v.as_f64().and_then(narrowed))
+                .collect::<Option<_>>()
+                .map(Value::Vector),
+            (DataType::BinaryVector { .. }, Value::List(items)) => items
+                .iter()
+                .map(|v| v.as_i64().and_then(|lane| u8::try_from(lane).ok()))
+                .collect::<Option<_>>()
+                .map(Value::BinaryVector),
+            _ => None,
+        };
+        if let Some(form) = form {
+            return form;
         }
         match (self, value) {
-            (DataType::Float32 | DataType::Float64, Value::Int(i)) => Value::Float(i as f64),
-            (DataType::Vector { .. }, Value::List(items)) => match as_vector(&items) {
-                Some(v) => Value::Vector(v),
-                None => Value::List(items),
-            },
-            (DataType::List(inner), Value::List(tokens))
-                if matches!(inner.as_ref(), DataType::Vector { .. }) =>
-            {
-                Value::List(
-                    tokens
+            (DataType::List(inner), Value::List(items)) => {
+                Value::List(items.into_iter().map(|v| inner.declared_form(v)).collect())
+            }
+            (DataType::Map(_, inner), Value::Map(entries)) if inner.map_value_is_typed() => {
+                Value::Map(
+                    entries
                         .into_iter()
-                        .map(|t| match t {
-                            Value::List(items) => match as_vector(&items) {
-                                Some(v) => Value::Vector(v),
-                                None => Value::List(items),
-                            },
-                            other => other,
-                        })
+                        .map(|(k, v)| (k, inner.declared_form(v)))
                         .collect(),
                 )
             }

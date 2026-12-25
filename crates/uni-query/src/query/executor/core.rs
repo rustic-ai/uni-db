@@ -1119,10 +1119,6 @@ impl Executor {
     fn map_order_rank(map: &HashMap<String, Value>) -> u8 {
         if Self::map_as_temporal(map).is_some() {
             7
-        } else if map.contains_key("nodes")
-            && (map.contains_key("relationships") || map.contains_key("edges"))
-        {
-            4
         } else if map.contains_key("_eid")
             || map.contains_key("_src")
             || map.contains_key("_dst")

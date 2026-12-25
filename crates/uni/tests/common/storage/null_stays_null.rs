@@ -362,11 +362,15 @@ async fn a_nested_null_is_null() -> Result<()> {
         .label("N")
         .property_nullable("any", DataType::CypherValue)
         .property_nullable("list", DataType::List(Box::new(DataType::CypherValue)))
+        .property_nullable(
+            "map",
+            DataType::Map(Box::new(DataType::String), Box::new(DataType::CypherValue)),
+        )
         .apply()
         .await?;
     run(
         &db,
-        "CREATE (:N {any: {a: null, l: [null, 1]}, list: [null, 1]})",
+        "CREATE (:N {any: {a: null, l: [null, 1]}, list: [null, 1], map: {a: null, b: 1}})",
     )
     .await?;
     for flushed in [false, true] {
@@ -379,6 +383,8 @@ async fn a_nested_null_is_null() -> Result<()> {
             ("n.any.l[1] IS NULL", false),
             ("n.list[0] IS NULL", true),
             ("n.list[1] IS NULL", false),
+            ("n.map.a IS NULL", true),
+            ("n.map.b IS NULL", false),
             ("size([x IN n.list WHERE x IS NULL]) = 1", true),
             ("size([x IN n.any.l WHERE x IS NOT NULL]) = 1", true),
         ] {

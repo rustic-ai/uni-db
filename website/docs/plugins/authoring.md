@@ -169,7 +169,11 @@ from Cypher) and for every loader (Rust, WASM, Extism, Python, Rhai):
   value arrives otherwise.
 
 Declare `CypherValue` for an argument that takes any value as it arrives, or
-a result whose type varies.
+a result whose type varies. A native plugin receives and returns such a value
+as a `LargeBinary` cell in the CypherValue codec: read it with
+`uni_common::cypher_value_codec::decode` and write it with `encode`. A cell that
+does not decode is an error. A column of raw bytes is `Binary`, or a
+`LargeBinary` field with the metadata `uni_raw_bytes = true`.
 
 ### Declared vs granted: effective capabilities
 

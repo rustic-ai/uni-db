@@ -7,7 +7,7 @@
 //! making them callable from both `block_on()` (sync) and
 //! `future_into_py()` (async) contexts.
 
-use ::uni_db::{Uni, Value, Vid};
+use ::uni_db::{Uni, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 use uni_common::UniError;
@@ -281,44 +281,6 @@ pub(crate) async fn apply_schema_core(
 // ============================================================================
 // Index Core
 // ============================================================================
-
-// ============================================================================
-// Bulk Loading Core
-// ============================================================================
-
-/// Bulk insert vertices.
-pub async fn bulk_insert_vertices_core(
-    db: &Uni,
-    label: &str,
-    rust_props: Vec<HashMap<String, serde_json::Value>>,
-) -> Result<Vec<Vid>, UniError> {
-    let uni_props: Vec<uni_common::Properties> = rust_props
-        .into_iter()
-        .map(|m| m.into_iter().map(|(k, v)| (k, v.into())).collect())
-        .collect();
-    let session = db.session();
-    let tx = session.tx().await?;
-    let vids = tx.bulk_insert_vertices(label, uni_props).await?;
-    tx.commit().await?;
-    Ok(vids)
-}
-
-/// Bulk insert edges.
-pub async fn bulk_insert_edges_core(
-    db: &Uni,
-    edge_type: &str,
-    edges: Vec<(Vid, Vid, HashMap<String, serde_json::Value>)>,
-) -> Result<(), UniError> {
-    let uni_edges: Vec<(Vid, Vid, uni_common::Properties)> = edges
-        .into_iter()
-        .map(|(s, d, m)| (s, d, m.into_iter().map(|(k, v)| (k, v.into())).collect()))
-        .collect();
-    let session = db.session();
-    let tx = session.tx().await?;
-    tx.bulk_insert_edges(edge_type, uni_edges).await?;
-    tx.commit().await?;
-    Ok(())
-}
 
 // ============================================================================
 // Xervo Core
@@ -1063,11 +1025,10 @@ fn parse_embedding_config(value: &serde_json::Value) -> Result<EmbeddingConfig, 
 pub fn create_index_definition_from_config(
     label: &str,
     property: &str,
-    config: &HashMap<String, serde_json::Value>,
+    config: &HashMap<String, Value>,
 ) -> Result<IndexDefinition, String> {
     let config = normalize_index_config_aliases(config)?;
-    let mut opts = uni_common::options::OptionMap::from_json_map("index config", config.iter())
-        .map_err(|e| e.to_string())?;
+    let mut opts = uni_common::options::OptionMap::from_map("index config", &config);
     let def =
         index_definition_from_options(label, property, &mut opts).map_err(|e| e.to_string())?;
     opts.finish().map_err(|e| e.to_string())?;
@@ -1077,8 +1038,8 @@ pub fn create_index_definition_from_config(
 /// `config` with the Python-only spelling `bits_per_subvector` renamed to
 /// `num_bits`, the name the shared vector parser reads.
 fn normalize_index_config_aliases(
-    config: &HashMap<String, serde_json::Value>,
-) -> Result<std::borrow::Cow<'_, HashMap<String, serde_json::Value>>, String> {
+    config: &HashMap<String, Value>,
+) -> Result<std::borrow::Cow<'_, HashMap<String, Value>>, String> {
     let Some(bits) = config.get("bits_per_subvector") else {
         return Ok(std::borrow::Cow::Borrowed(config));
     };

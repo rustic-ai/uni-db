@@ -32,7 +32,7 @@ use uni_plugin::traits::procedure::{
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::{arg, arg_with_default, naming_arg};
+use crate::procedures_plugin::host_args::{arg, arg_with_default, empty_map, naming_arg};
 use crate::projection_store::{ProjectionEntry, ProjectionSourceKind, estimate_bytes, for_storage};
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
@@ -74,31 +74,6 @@ fn require_host<'a>(ctx: &ProcedureContext<'a>) -> Result<&'a QueryProcedureHost
     ctx.host
         .and_then(|h| h.as_any().downcast_ref::<QueryProcedureHost>())
         .ok_or_else(|| FnError::new(0x701, "uni.graph.*: requires QueryProcedureHost"))
-}
-
-/// Decode a positional arg into a `serde_json::Value`. Mirrors the
-/// algo adapter's decoder (LargeBinary → JSON for Map / List; scalars
-/// pass through).
-/// A malformed argument is an error, not a JSON `null`: running the
-/// procedure on `null` reports success for a request that was never
-/// understood (#233 class).
-fn arg_to_json(cv: &ColumnarValue) -> Result<serde_json::Value, FnError> {
-    Ok(match cv {
-        ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b)))
-        | ColumnarValue::Scalar(ScalarValue::Binary(Some(b))) => serde_json::from_slice::<
-            serde_json::Value,
-        >(b)
-        .map_err(|e| FnError::new(0x820, format!("procedure argument is not valid JSON: {e}")))?,
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s))) => {
-            serde_json::Value::String(s.clone())
-        }
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => serde_json::Value::Bool(*b),
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(i))) => {
-            serde_json::Value::Number((*i).into())
-        }
-        _ => serde_json::Value::Null,
-    })
 }
 
 fn arg_as_string(cv: &ColumnarValue) -> Option<String> {
@@ -151,7 +126,7 @@ impl ProjectProcedure {
                 arg_with_default(
                     "config",
                     ArgType::CypherValue,
-                    ScalarValue::LargeBinary(Some(b"{}".to_vec())),
+                    empty_map(),
                     "Materialisation options; none are defined yet, so the map must be empty.",
                 ),
             ],
@@ -184,28 +159,14 @@ impl ProjectProcedure {
 /// An [`OptionError`] for a config that is not a map, or for any key.
 fn project_options(config: Option<&ColumnarValue>) -> Result<(), OptionError> {
     const CONTEXT: &str = "uni.graph.project";
-    let json = match config {
-        None | Some(ColumnarValue::Scalar(ScalarValue::Null)) => serde_json::Value::Null,
-        Some(
-            ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b)))
-            | ColumnarValue::Scalar(ScalarValue::Binary(Some(b))),
-        ) => serde_json::from_slice(b).map_err(|e| {
-            OptionError::new(
-                CONTEXT,
-                None,
-                OptionErrorKind::NotAMap,
-                format!("config is not a valid map: {e}"),
-            )
-        })?,
-        Some(other) => {
-            return Err(OptionError::new(
-                CONTEXT,
-                None,
-                OptionErrorKind::NotAMap,
-                format!("config must be a map, got {other:?}"),
-            ));
-        }
-    };
+    let json = config
+        .map(uni_plugin::convert::argument_json)
+        .transpose()
+        .map_err(|e| {
+            let detail = format!("config is not a valid map: {e}");
+            OptionError::new(CONTEXT, None, OptionErrorKind::NotAMap, detail)
+        })?
+        .unwrap_or(serde_json::Value::Null);
     OptionMap::from_json(CONTEXT, &json)?.finish()
 }
 
@@ -272,7 +233,7 @@ impl ProcedurePlugin for ProjectProcedure {
             .ok_or_else(|| FnError::new(0x824, "uni.graph.project: name (String) required"))?;
         let graph_ref = args
             .get(1)
-            .map(arg_to_json)
+            .map(uni_plugin::convert::argument_json)
             .transpose()?
             .ok_or_else(|| FnError::new(0x824, "uni.graph.project: graphRef (Map) required"))?;
         let projection_input = parse_graph_ref_in("uni.graph.project graphRef", &graph_ref)

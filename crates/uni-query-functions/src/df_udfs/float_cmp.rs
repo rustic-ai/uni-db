@@ -563,9 +563,8 @@ pub fn nested_value_needs_key(t: &DataType) -> bool {
         DataType::List(f) | DataType::LargeList(f) => varies(f.data_type()),
         DataType::Struct(fields) => {
             let has = |name| fields.find(name).is_some();
-            let entity = has("_vid")
-                || has("_eid")
-                || (has("nodes") && (has("relationships") || has("edges")));
+            let entity =
+                has("_vid") || has("_eid") || uni_common::arrow_value::is_path_layout(fields);
             !(entity || is_datetime_struct(t) || is_time_struct(t) || is_sparse_vector_struct(t))
                 && fields.iter().any(|f| varies(f.data_type()))
         }

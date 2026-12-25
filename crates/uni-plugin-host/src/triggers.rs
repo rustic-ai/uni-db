@@ -1690,11 +1690,11 @@ impl PreExistingProbe {
     }
 
     fn edge_old_bytes(&self, eid: uni_common::Eid) -> Option<Vec<u8>> {
-        self.edges.get(&eid).and_then(serialize_properties)
+        self.edges.get(&eid).map(serialize_properties)
     }
 
     fn vertex_old_bytes(&self, vid: uni_common::Vid) -> Option<Vec<u8>> {
-        self.vertices.get(&vid).and_then(serialize_properties)
+        self.vertices.get(&vid).map(serialize_properties)
     }
 
     /// Borrow the captured pre-image properties for `vid`, when the
@@ -1715,24 +1715,12 @@ impl PreExistingProbe {
     }
 }
 
-/// Serialize a `Properties` map into a stable byte representation for
-/// the trigger event row's `old_value` column. Uses JSON for now —
-/// matches the codec other plugin surfaces use for `CypherValue`
-/// payloads and keeps the bytes inspectable in trigger plugins
-/// without pulling a bespoke decoder.
-fn serialize_properties(props: &Properties) -> Option<Vec<u8>> {
-    // #233 Tier 1: `unwrap_or_default()` produced EMPTY bytes on a
-    // serialization failure. `old_value` is an `Option<Vec<u8>>` whose `None`
-    // means "no pre-image"; empty bytes instead mean "the pre-image was an
-    // empty property map", so a trigger comparing old against new saw a
-    // spurious change. `None` is the honest answer for "could not serialize".
-    match serde_json::to_vec(props) {
-        Ok(bytes) => Some(bytes),
-        Err(e) => {
-            warn!(error = %e, "trigger pre-image serialization failed; emitting no old_value");
-            None
-        }
-    }
+/// The pre-image of an element, as the trigger event's `old_value` holds it.
+///
+/// A map in the encoding of [`uni_common::cypher_value_codec`], which holds
+/// every property exactly.
+fn serialize_properties(props: &Properties) -> Vec<u8> {
+    uni_common::cypher_value_codec::encode(&uni_common::Value::Map(props.clone()))
 }
 
 impl MutationEvents {

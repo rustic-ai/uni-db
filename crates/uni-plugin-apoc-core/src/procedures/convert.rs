@@ -41,42 +41,6 @@ use super::support::{
     nullable_string_result,
 };
 
-/// Decode the `LargeBinary` envelope a non-primitive Cypher value arrives in.
-///
-/// Two encoders reach a plugin today and both are live:
-///
-/// * the procedure CALL path (`uni-query`'s `procedure_call::value_to_columnar`)
-///   emits `serde_json` bytes, and
-/// * the scalar-function adapter (`executor::plugin_adapter`) emits the tagged
-///   `cypher_value_codec` encoding.
-///
-/// The two are unambiguous at the first byte — every codec tag is < 22, while
-/// every byte JSON can start a document with is >= `b'"'` (34) — so trying the
-/// codec first and falling back to JSON cannot mis-route a payload.
-fn decode_cypher_envelope(bytes: &[u8]) -> Result<Value, FnError> {
-    match uni_common::cypher_value_codec::decode(bytes) {
-        Ok(v) => return Ok(v),
-        Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
-            return Err(FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()).with_cause(e));
-        }
-        Err(_) => {}
-    }
-    // The codec probe failing is routing, not an error — that is the whole
-    // point of the two-encoder sniff above. Both failing is different: the
-    // envelope came from one of our own encoders, so an undecodable one is
-    // internal corruption. Returning `None` here rendered it as NULL, which is
-    // exactly what a genuine NULL renders as, leaving the caller unable to tell
-    // an unreadable value from an absent one (#233 class).
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .map(Value::from)
-        .map_err(|e| {
-            FnError::new(
-                FnError::CODE_TYPE_COERCION,
-                format!("convert: argument envelope decodes as neither CypherValue nor JSON: {e}"),
-            )
-        })
-}
-
 /// Render a decoded Cypher value the way APOC's `apoc.convert.toString` does.
 ///
 /// [`Value`]'s `Display` is already Cypher-shaped — a list renders as
@@ -229,7 +193,9 @@ impl ProcedurePlugin for ConvertProc {
                     // opaque `LargeBinary` envelope. Decode and render rather
                     // than falling through to NULL.
                     ScalarValue::LargeBinary(Some(bytes)) => {
-                        render_cypher_value(&decode_cypher_envelope(&bytes)?)
+                        render_cypher_value(&uni_plugin::convert::argument_value(
+                            &ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(bytes))),
+                        )?)
                     }
                     _ => None,
                 };

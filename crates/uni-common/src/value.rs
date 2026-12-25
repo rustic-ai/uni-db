@@ -14,7 +14,7 @@
 use crate::api::error::UniError;
 use crate::core::id::{Eid, Vid};
 use crate::core::schema::is_reserved_property_name;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -467,8 +467,7 @@ impl EdgeTypeRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Value {
     /// JSON/Cypher null.
@@ -803,7 +802,7 @@ impl Value {
     /// error.
     ///
     /// The map form appears with either key, since the two round-trips spell it
-    /// differently: `_vid` from a path/struct column via `arrow_to_json_value`,
+    /// differently: `_vid` from a path/struct column via `field_cell_value`,
     /// `_id` from a `Value::Node` through serde, which renders the id as the
     /// string `"Vid(7)"`.
     ///
@@ -2529,25 +2528,6 @@ impl TryFrom<&Value> for Path {
     fn try_from(value: &Value) -> std::result::Result<Self, Self::Error> {
         match value {
             Value::Path(p) => Ok(p.clone()),
-            Value::Map(m) => {
-                let (Some(Value::List(nodes_list)), Some(Value::List(rels_list))) =
-                    (m.get("nodes"), m.get("relationships"))
-                else {
-                    return Err(type_error("Path (Map with nodes/relationships)", value));
-                };
-
-                let nodes = nodes_list
-                    .iter()
-                    .map(Node::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-
-                let edges = rels_list
-                    .iter()
-                    .map(Edge::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-
-                Ok(Path { nodes, edges })
-            }
             _ => Err(type_error("Path", value)),
         }
     }
@@ -2628,121 +2608,143 @@ impl From<serde_json::Value> for Value {
     }
 }
 
+/// The JSON of a value, as its `Serialize` writes it.
 impl From<Value> for serde_json::Value {
     fn from(v: Value) -> Self {
-        match v {
-            Value::Null => serde_json::Value::Null,
-            Value::Bool(b) => serde_json::Value::Bool(b),
-            Value::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
-            Value::Float(f) => serde_json::Number::from_f64(f)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null), // NaN/Inf → null
-            Value::String(s) => serde_json::Value::String(s),
+        // Only a map whose keys are no text fails to become JSON.
+        serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// The form a value is shown in, as JSON or another format of serde.
+///
+/// Bytes are base64 text, a time is ISO 8601 text, a vector is a list, and an
+/// element is a map of its `_id`, its labels or type, and its `properties`.
+/// JSON writes a NaN or an infinity as null. This is for showing a value, not
+/// for keeping one: [`cypher_value_codec`](crate::cypher_value_codec) encodes
+/// every value so that it reads back equal.
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        match self {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => serializer.serialize_i64(*i),
+            Value::Float(f) => serializer.serialize_f64(*f),
+            Value::String(s) => serializer.serialize_str(s),
             Value::Bytes(b) => {
                 use base64::Engine;
-                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(b))
+                serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b))
             }
-            Value::List(l) => {
-                serde_json::Value::Array(l.into_iter().map(serde_json::Value::from).collect())
+            Value::List(items) => serializer.collect_seq(items),
+            Value::Map(map) => serializer.collect_map(map),
+            Value::Node(node) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("_id", &node.vid.to_string())?;
+                map.serialize_entry("_labels", &node.labels)?;
+                map.serialize_entry("properties", &node.properties)?;
+                map.end()
             }
-            Value::Map(m) => {
-                let mut map = serde_json::Map::new();
-                for (k, v) in m {
-                    map.insert(k, v.into());
-                }
-                serde_json::Value::Object(map)
+            Value::Edge(edge) => {
+                let mut map = serializer.serialize_map(Some(5))?;
+                map.serialize_entry("_id", &edge.eid.to_string())?;
+                map.serialize_entry("_type", &edge.edge_type)?;
+                map.serialize_entry("_src", &edge.src.to_string())?;
+                map.serialize_entry("_dst", &edge.dst.to_string())?;
+                map.serialize_entry("properties", &edge.properties)?;
+                map.end()
             }
-            Value::Node(n) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "_id".to_string(),
-                    serde_json::Value::String(n.vid.to_string()),
-                );
-                map.insert(
-                    "_labels".to_string(),
-                    serde_json::Value::Array(
-                        n.labels
-                            .into_iter()
-                            .map(serde_json::Value::String)
-                            .collect(),
-                    ),
-                );
-                let props: serde_json::Value = Value::Map(n.properties).into();
-                map.insert("properties".to_string(), props);
-                serde_json::Value::Object(map)
+            Value::Path(path) => {
+                let nodes: Vec<Value> = path.nodes.iter().cloned().map(Value::Node).collect();
+                let edges: Vec<Value> = path.edges.iter().cloned().map(Value::Edge).collect();
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("nodes", &nodes)?;
+                map.serialize_entry("relationships", &edges)?;
+                map.end()
             }
-            Value::Edge(e) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "_id".to_string(),
-                    serde_json::Value::String(e.eid.to_string()),
-                );
-                map.insert("_type".to_string(), serde_json::Value::String(e.edge_type));
-                map.insert(
-                    "_src".to_string(),
-                    serde_json::Value::String(e.src.to_string()),
-                );
-                map.insert(
-                    "_dst".to_string(),
-                    serde_json::Value::String(e.dst.to_string()),
-                );
-                let props: serde_json::Value = Value::Map(e.properties).into();
-                map.insert("properties".to_string(), props);
-                serde_json::Value::Object(map)
-            }
-            Value::Path(p) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "nodes".to_string(),
-                    Value::List(p.nodes.into_iter().map(Value::Node).collect()).into(),
-                );
-                map.insert(
-                    "relationships".to_string(),
-                    Value::List(p.edges.into_iter().map(Value::Edge).collect()).into(),
-                );
-                serde_json::Value::Object(map)
-            }
-            Value::Vector(v) => serde_json::Value::Array(
-                v.into_iter()
-                    .map(|f| {
-                        serde_json::Number::from_f64(f as f64)
-                            .map(serde_json::Value::Number)
-                            .unwrap_or(serde_json::Value::Null)
-                    })
-                    .collect(),
-            ),
+            Value::Vector(numbers) => serializer.collect_seq(numbers.iter().map(|f| f64::from(*f))),
             Value::SparseVector { indices, values } => {
-                let idx = serde_json::Value::Array(
-                    indices
-                        .into_iter()
-                        .map(|i| serde_json::Value::Number(serde_json::Number::from(i)))
-                        .collect(),
-                );
-                let vals = serde_json::Value::Array(
-                    values
-                        .into_iter()
-                        .map(|f| {
-                            serde_json::Number::from_f64(f as f64)
-                                .map(serde_json::Value::Number)
-                                .unwrap_or(serde_json::Value::Null)
-                        })
-                        .collect(),
-                );
-                let mut map = serde_json::Map::new();
-                map.insert("indices".to_string(), idx);
-                map.insert("values".to_string(), vals);
-                serde_json::Value::Object(map)
+                let values: Vec<f64> = values.iter().map(|f| f64::from(*f)).collect();
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("indices", indices)?;
+                map.serialize_entry("values", &values)?;
+                map.end()
             }
-            // Byte lanes as a JSON array of `0..=255` integers (parallel to the
-            // dense `Vector` arm).
-            Value::BinaryVector(bytes) => serde_json::Value::Array(
-                bytes
-                    .into_iter()
-                    .map(|b| serde_json::Value::Number(serde_json::Number::from(b)))
-                    .collect(),
-            ),
-            Value::Temporal(t) => serde_json::Value::String(t.to_string()),
+            Value::BinaryVector(lanes) => serializer.collect_seq(lanes),
+            Value::Temporal(t) => serializer.collect_str(t),
         }
+    }
+}
+
+/// Reads what the input's own types say, and nothing more: a list is a list,
+/// whatever it holds, and a map a map, whatever its keys.
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a null, boolean, number, string, list or map")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Value, D::Error> {
+                Value::deserialize(deserializer)
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(Value::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(Value::from(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+                Ok(Value::Float(v))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+                Ok(Value::String(v))
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> std::result::Result<Value, E> {
+                Ok(Value::Bytes(v.to_vec()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::List(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut map = HashMap::new();
+                while let Some((key, value)) = entries.next_entry()? {
+                    map.insert(key, value);
+                }
+                Ok(Value::Map(map))
+            }
+        }
+
+        deserializer.deserialize_any(Read)
     }
 }
 

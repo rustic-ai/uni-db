@@ -14,6 +14,8 @@ so a regression surfaces as a failing assert instead of a quietly missing field.
 
 import datetime
 
+import pytest
+
 import uni_db
 
 
@@ -74,3 +76,83 @@ def test_bytes_variant_does_not_become_none():
     got = result[0]["raw"]
     assert got is not None, "Bytes became None at the Python boundary"
     assert bytes(got) == b"\x00\x01\xff", f"Bytes became {got!r}"
+
+
+EVERY_VALUE = [
+    None,
+    True,
+    0,
+    -(2**63),
+    2**63 - 1,
+    -0.0,
+    1.0,
+    float("inf"),
+    "123",
+    "[1]",
+    "2024-01-01",
+    b"\x02\x05",
+    [2, 5],
+    [1, None, "a"],
+    datetime.date(1969, 12, 31),
+    datetime.time(12, 30, 0, 1),
+    datetime.datetime(2024, 1, 1, 12, 0, 0, 1),
+    datetime.datetime(
+        2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=1))
+    ),
+    datetime.timedelta(days=1, seconds=2, microseconds=3),
+]
+
+
+def _same(a, b):
+    """Equal, of one type, and with one sign of zero."""
+    return type(a) is type(b) and a == b and repr(a) == repr(b)
+
+
+@pytest.mark.parametrize("flushed", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+def test_every_value_comes_back_from_storage(declared, flushed):
+    db = uni_db.UniBuilder.temporary().build()
+    if declared:
+        db.schema().label("P").property_nullable(
+            "p", uni_db.DataType.JSON()
+        ).apply()
+    session = db.session()
+    tx = session.tx()
+    for i, value in enumerate(EVERY_VALUE):
+        tx.execute_with("CREATE (:P {i: $i, p: $v})").param("i", i).param(
+            "v", value
+        ).run()
+    tx.commit()
+    if flushed:
+        db.flush()
+    rows = session.query("MATCH (n:P) RETURN n.p AS p ORDER BY n.i")
+    changed = [
+        (want, row["p"])
+        for want, row in zip(EVERY_VALUE, rows, strict=True)
+        if not _same(want, row["p"])
+    ]
+    assert not changed
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_every_value_comes_back_from_a_statement(nested):
+    session = uni_db.UniBuilder.temporary().build().session()
+    changed = []
+    for value in EVERY_VALUE:
+        value = {"a": [value]} if nested else value
+        got = session.query("UNWIND [$v] AS x RETURN x", {"v": value})[0]["x"]
+        if not _same(value, got):
+            changed.append((value, got))
+    assert not changed
+
+
+def test_a_map_with_the_keys_of_a_path_is_a_dict():
+    session = uni_db.UniBuilder.temporary().build().session()
+    value = {"nodes": [1], "relationships": [2]}
+    assert session.query("RETURN $v AS v", {"v": value})[0]["v"] == value
+
+
+def test_a_duration_beyond_a_timedelta_is_refused():
+    session = uni_db.UniBuilder.temporary().build().session()
+    with pytest.raises(OverflowError):
+        session.query("RETURN duration({months: 2147483647}) AS d")[0]["d"]

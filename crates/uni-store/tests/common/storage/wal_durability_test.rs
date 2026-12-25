@@ -16,6 +16,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::HashMap;
 use std::sync::Arc;
+use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
 use uni_store::runtime::wal::{Mutation, WriteAheadLog};
 
@@ -1077,6 +1078,42 @@ async fn test_wal_legacy_raw_json_segment_replays() {
         Mutation::InsertVertex { vid, .. } => assert_eq!(u64::from(*vid), 42),
         other => panic!("expected InsertVertex, got {other:?}"),
     }
+}
+
+/// A list in a segment of the first format is a list, whatever it holds: a
+/// list of small numbers used to be read as bytes.
+#[tokio::test]
+async fn test_wal_legacy_list_stays_a_list() {
+    let store = create_memory_store();
+    let wal = WriteAheadLog::new(store.clone(), Path::from("wal"));
+    wal.initialize().await.unwrap();
+    let legacy = serde_json::json!({
+        "lsn": 5,
+        "mutations": [{ "InsertVertex": {
+            "vid": 42,
+            "properties": { "l": [1, 2, 3], "m": { "x": [0] }, "f": [1, 2.5], "n": null }
+        } }]
+    });
+    store
+        .put(
+            &Path::from("wal/00000000000000000005_legacy.wal"),
+            bytes::Bytes::from(serde_json::to_vec(&legacy).unwrap()).into(),
+        )
+        .await
+        .unwrap();
+
+    let mutations = wal.replay_since(0).await.unwrap();
+    let Mutation::InsertVertex { properties, .. } = &mutations[0] else {
+        panic!("expected InsertVertex, got {:?}", mutations[0]);
+    };
+    let ints = |xs: &[i64]| Value::List(xs.iter().copied().map(Value::Int).collect());
+    assert_eq!(properties["l"], ints(&[1, 2, 3]));
+    assert_eq!(properties["m"].as_object().unwrap()["x"], ints(&[0]));
+    assert_eq!(
+        properties["f"],
+        Value::List(vec![Value::Int(1), Value::Float(2.5)])
+    );
+    assert!(properties["n"].is_null());
 }
 
 // ============================================================================

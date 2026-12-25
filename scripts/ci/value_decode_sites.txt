@@ -1,0 +1,37 @@
+# Places outside crates/uni-common/src/arrow_value.rs that make a `Value` of an
+# Arrow cell, or a cell of a `Value` (check_source_patterns.py, rule
+# value-decode):
+#
+#   file | spelling | count | owner | reason
+#
+# The owner is the package that removes the site, or `stays` for one that calls
+# the shared conversion or knows the type of its one column. The count is
+# exact, in both directions.
+
+crates/uni-fork/src/diff.rs | Value::String | 1 | stays | matches a row's value; no Arrow cell
+crates/uni-plugin-builtin/src/crdts.rs | fn values_to_scalar | 4 | stays | the text form of a CRDT, whose state is JSON
+crates/uni-plugin-custom/src/aggregate.rs | fn value_to_scalar | 1 | stays | calls `uni_plugin::convert::value_to_declared`
+crates/uni-plugin-host/src/synthetic_trigger.rs | Value::Int | 2 | stays | the id and kind columns of the event batch
+crates/uni-plugin-host/src/synthetic_trigger.rs | Value::String | 1 | stays | the label column of the event batch
+crates/uni-query-functions/src/df_expr.rs | fn value_to_scalar | 1 | stays | builds the native constant the planner folds with
+crates/uni-query-functions/src/df_udfs.rs | fn scalar_binary_to_value | 1 | stays | calls the codec
+crates/uni-query-functions/src/df_udfs.rs | fn scalar_to_value | 1 | stays | a constant's variants, then `cell_to_value`
+crates/uni-query-functions/src/pushdown.rs | fn value_to_scalar | 1 | stays | a literal of the syntax tree as a filter's
+crates/uni-query/src/procedures_plugin/algo.rs | fn serde_json_to_scalar | 1 | stays | the default of an algorithm's argument
+crates/uni-query/src/procedures_plugin/host_args.rs | fn columnar_args_to_values | 1 | stays | calls `uni_plugin::convert::argument_value`
+crates/uni-query/src/query/df_graph/apply.rs | fn value_to_single_row_array | 1 | stays | calls `encode_column`
+crates/uni-query/src/query/df_graph/common.rs | fn cv_array_to_large_list | 1 | stays | splits encoded lists, then calls `encode_column`
+crates/uni-query/src/query/df_graph/common.rs | fn typed_large_list_to_cv_array | 1 | stays | calls `cell_to_value` and `encode_column`
+crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Bool | 1 | B3 | the result of a Locy predicate
+crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Float | 1 | B3 | the result of a Locy predicate
+crates/uni-query/src/query/df_graph/locy_eval.rs | fn value_to_single_row_columnar | 1 | B3 | the arguments of a Locy predicate
+crates/uni-query/src/query/df_graph/similar_to_expr.rs | fn arrow_to_value_at | 1 | stays | calls `cell_to_value`
+crates/uni-query/src/query/df_graph/similar_to_expr.rs | fn columnar_value_to_value | 1 | stays | calls `cell_to_value`
+crates/uni-query/src/query/executor/plugin_adapter.rs | fn columnar_to_values | 1 | stays | calls `cell_to_value`
+crates/uni-query/src/query/executor/plugin_adapter.rs | fn values_to_large_binary | 1 | stays | calls `encode_column`
+crates/uni-query/src/query/executor/procedure.rs | fn arrow_scalar_to_value | 1 | stays | calls `uni_plugin::convert::output_value`
+crates/uni-store/src/runtime/columnar_scan.rs | Value::String | 1 | stays | the `ext_id` column, which is text
+crates/uni-store/src/storage/arrow_convert.rs | fn arrow_to_value | 1 | stays | calls `cell_to_value` with the store's CRDT codec
+crates/uni-store/src/storage/arrow_convert.rs | fn values_to_array | 1 | stays | calls `encode_column` with the store's CRDT codec
+crates/uni-store/src/storage/arrow_convert.rs | fn values_to_column | 1 | stays | calls `encode_column` with the store's CRDT codec
+crates/uni-store/src/storage/property_builder.rs | Value::String | 1 | stays | the `ext_id` column, which is text

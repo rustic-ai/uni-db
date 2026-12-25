@@ -141,122 +141,13 @@ fn columnar_value_to_value(
     }
 }
 
-/// Extract a `Value` from an Arrow array at the given row index.
-///
-/// Handles the main types we expect from similar_to arguments:
-/// LargeBinary (CypherValue), Float64, Utf8, UInt64, Int64, and lists.
+/// The value of an argument at the given row.
 ///
 /// # Errors
 ///
 /// A value that does not decode: read as NULL it scored as "no value".
 fn arrow_to_value_at(col: &dyn Array, row: usize) -> DFResult<Value> {
-    use arrow_array::*;
-
-    if col.is_null(row) {
-        return Ok(Value::Null);
-    }
-
-    Ok(match col.data_type() {
-        DataType::LargeBinary => {
-            let bytes = col
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .unwrap()
-                .value(row);
-            if bytes.is_empty() {
-                Value::Null
-            } else {
-                uni_common::cypher_value_codec::decode(bytes).map_err(|e| undecodable(&e))?
-            }
-        }
-        DataType::Float64 => Value::Float(
-            col.as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .value(row),
-        ),
-        DataType::Float32 => Value::Float(
-            col.as_any()
-                .downcast_ref::<Float32Array>()
-                .unwrap()
-                .value(row) as f64,
-        ),
-        DataType::Utf8 => Value::String(
-            col.as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(row)
-                .to_string(),
-        ),
-        DataType::LargeUtf8 => Value::String(
-            col.as_any()
-                .downcast_ref::<LargeStringArray>()
-                .unwrap()
-                .value(row)
-                .to_string(),
-        ),
-        // `Utf8View`: a distinct Arrow type DataFusion 54 returns from more and
-        // more string functions. Unmatched, it lands on the `Value::Null` arm.
-        DataType::Utf8View => Value::String(
-            col.as_any()
-                .downcast_ref::<arrow_array::StringViewArray>()
-                .unwrap()
-                .value(row)
-                .to_string(),
-        ),
-        DataType::Int64 => Value::Int(
-            col.as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(row),
-        ),
-        // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
-        DataType::UInt64 => Value::from_id_bits(
-            col.as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap()
-                .value(row),
-        ),
-        DataType::FixedSizeList(_, _) => {
-            let fsl = col.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
-            let values = fsl.value(row);
-            if let Some(f32_arr) = values.as_any().downcast_ref::<Float32Array>() {
-                Value::Vector((0..f32_arr.len()).map(|i| f32_arr.value(i)).collect())
-            } else if let Some(f64_arr) = values.as_any().downcast_ref::<Float64Array>() {
-                Value::Vector(
-                    (0..f64_arr.len())
-                        .map(|i| f64_arr.value(i) as f32)
-                        .collect(),
-                )
-            } else {
-                Value::Null
-            }
-        }
-        DataType::LargeList(_) => {
-            let values = col
-                .as_any()
-                .downcast_ref::<LargeListArray>()
-                .unwrap()
-                .value(row);
-            Value::List(
-                (0..values.len())
-                    .map(|i| arrow_to_value_at(values.as_ref(), i))
-                    .collect::<DFResult<_>>()?,
-            )
-        }
-        DataType::List(_) => {
-            let values = col.as_any().downcast_ref::<ListArray>().unwrap().value(row);
-            Value::List(
-                (0..values.len())
-                    .map(|i| arrow_to_value_at(values.as_ref(), i))
-                    .collect::<DFResult<_>>()?,
-            )
-        }
-        // Same boundary as the other query-side decoders: an entity struct
-        // decodes to its native form rather than a second encoding of it.
-        _ => uni_store::storage::arrow_convert::arrow_to_value(col, row, None)
-            .map_err(|e| undecodable(&e))?,
-    })
+    uni_store::storage::arrow_convert::arrow_to_value(col, row, None).map_err(|e| undecodable(&e))
 }
 
 /// One source's score for one row, before fusion.

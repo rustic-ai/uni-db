@@ -165,7 +165,9 @@ impl AlgorithmSignature {
                     out.push(value);
                 }
                 None => match &arg.default {
-                    Some(default) => out.push(scalar_default_to_json(default)),
+                    Some(default) => out.push(crate::convert::argument_json(
+                        &datafusion::logical_expr::ColumnarValue::Scalar(default.clone()),
+                    )?),
                     None => {
                         return Err(FnError::new(
                             0x86E,
@@ -197,32 +199,6 @@ fn json_matches_argtype(value: &serde_json::Value, ty: &crate::traits::scalar::A
             // Unknown/opaque primitive: don't reject, defer to the provider.
             _ => true,
         },
-    }
-}
-
-/// Renders a declared [`ScalarValue`](datafusion::scalar::ScalarValue) default as
-/// JSON to append for an omitted trailing argument.
-fn scalar_default_to_json(default: &datafusion::scalar::ScalarValue) -> serde_json::Value {
-    use datafusion::scalar::ScalarValue;
-
-    match default {
-        ScalarValue::Null => serde_json::Value::Null,
-        ScalarValue::Boolean(Some(b)) => serde_json::Value::Bool(*b),
-        ScalarValue::Float32(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Float64(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Int8(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Int16(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Int32(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Int64(Some(x)) => serde_json::json!(*x),
-        ScalarValue::UInt8(Some(x)) => serde_json::json!(*x),
-        ScalarValue::UInt16(Some(x)) => serde_json::json!(*x),
-        ScalarValue::UInt32(Some(x)) => serde_json::json!(*x),
-        ScalarValue::UInt64(Some(x)) => serde_json::json!(*x),
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            serde_json::Value::String(s.clone())
-        }
-        // Any other/None scalar defaults to JSON null.
-        _ => serde_json::Value::Null,
     }
 }
 

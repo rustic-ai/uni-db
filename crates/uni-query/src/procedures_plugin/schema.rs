@@ -74,7 +74,7 @@ fn rows_to_batch(
         let name = field.name();
         let values_iter = rows.iter().map(|row| row.get(name));
         columns.push(
-            build_typed_column("uni.schema", name, values_iter, num_rows, field.data_type())
+            build_typed_column("uni.schema", name, values_iter, num_rows, field)
                 .map_err(|e| FnError::new(0x600, e.to_string()))?,
         );
     }

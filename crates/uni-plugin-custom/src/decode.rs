@@ -9,9 +9,7 @@
 //! stringifier, type-name parser, qname splitters, and error mappers.
 //! They live here so there is a single source of truth.
 
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeBinaryArray, StringArray,
-};
+use arrow_array::ArrayRef;
 use arrow_schema::DataType;
 use uni_common::Value;
 use uni_plugin::{FnError, PluginError};
@@ -95,133 +93,11 @@ pub(crate) fn stringify(v: &Value) -> String {
     }
 }
 
-/// Decode a single Arrow row into a [`uni_common::Value`].
-///
-/// Out-of-range rows and null slots decode to [`Value::Null`]. The
-/// `LargeBinary` arm decodes uni-db's CypherValue-encoded property
-/// blobs into the rich `Value` model (harmless for the scalar path,
-/// which never sees `LargeBinary` columns).
+/// The value in `row` of an argument column.
 ///
 /// # Errors
 ///
-/// Returns [`FnError`] on downcast failure, blob-decode failure, or an
-/// unsupported input column type.
+/// As [`uni_plugin::convert::array_value`].
 pub(crate) fn array_value_at(arr: &ArrayRef, row: usize) -> Result<Value, FnError> {
-    if row >= arr.len() || arr.is_null(row) {
-        return Ok(Value::Null);
-    }
-    match arr.data_type() {
-        DataType::Utf8 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Utf8 downcast"))?;
-            Ok(Value::String(a.value(row).to_owned()))
-        }
-        DataType::Int64 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Int64 downcast"))?;
-            Ok(Value::Int(a.value(row)))
-        }
-        DataType::Int32 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow_array::Int32Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Int32 downcast"))?;
-            Ok(Value::Int(i64::from(a.value(row))))
-        }
-        DataType::Float64 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Float64 downcast"))?;
-            Ok(Value::Float(a.value(row)))
-        }
-        DataType::Float32 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow_array::Float32Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Float32 downcast"))?;
-            Ok(Value::Float(f64::from(a.value(row))))
-        }
-        DataType::Null => Ok(Value::Null),
-        // Every other integer and float width converts to the `Value` it
-        // holds exactly (a `UInt64` past `i64::MAX` is refused).
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => {
-            let widened = arrow::compute::cast_with_options(
-                &arr.slice(row, 1),
-                &DataType::Int64,
-                &arrow::compute::CastOptions {
-                    safe: false,
-                    ..arrow::compute::CastOptions::default()
-                },
-            )
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_TYPE_COERCION,
-                    format!("{} value does not fit Int64: {e}", arr.data_type()),
-                )
-            })?;
-            let a = widened
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Int64 downcast"))?;
-            Ok(Value::Int(a.value(0)))
-        }
-        DataType::Float16 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow_array::Float16Array>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Float16 downcast"))?;
-            Ok(Value::Float(f64::from(a.value(row))))
-        }
-        DataType::LargeUtf8 => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow_array::LargeStringArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "LargeUtf8 downcast"))?;
-            Ok(Value::String(a.value(row).to_owned()))
-        }
-        DataType::Utf8View => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow_array::StringViewArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Utf8View downcast"))?;
-            Ok(Value::String(a.value(row).to_owned()))
-        }
-        DataType::Boolean => {
-            let a = arr
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "Bool downcast"))?;
-            Ok(Value::Bool(a.value(row)))
-        }
-        DataType::LargeBinary => {
-            // uni-db stores node/edge properties as CypherValue-encoded
-            // LargeBinary blobs. Decode into the rich `Value` model so
-            // the interpreter can operate on Int/Float/String/etc.
-            let a = arr
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| FnError::new(FnError::CODE_TYPE_COERCION, "LargeBinary downcast"))?;
-            let bytes = a.value(row);
-            uni_common::cypher_value_codec::decode(bytes).map_err(|e| {
-                FnError::new(
-                    FnError::CODE_TYPE_COERCION,
-                    format!("LargeBinary decode: {e}"),
-                )
-            })
-        }
-        other => Err(FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            format!("declared fn input type {other:?} not supported"),
-        )),
-    }
+    uni_plugin::convert::array_value(arr, row)
 }

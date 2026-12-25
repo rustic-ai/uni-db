@@ -38,7 +38,6 @@ fn encode_sort_key_to_buf(value: &Value, buf: &mut Vec<u8>) {
             match rank {
                 0x01 => encode_map_as_node_payload(map, buf),
                 0x02 => encode_map_as_edge_payload(map, buf),
-                0x04 => encode_map_as_path_payload(map, buf),
                 _ => {} // shouldn't happen
             }
             return;
@@ -148,10 +147,6 @@ fn sort_key_type_rank(v: &Value) -> u8 {
 fn sort_key_map_rank(map: &std::collections::HashMap<String, Value>) -> u8 {
     if sort_key_map_as_temporal(map).is_some() {
         0x07
-    } else if map.contains_key("nodes")
-        && (map.contains_key("relationships") || map.contains_key("edges"))
-    {
-        0x04 // Path
     } else if map.contains_key("_eid")
         || map.contains_key("_src")
         || map.contains_key("_dst")
@@ -335,23 +330,6 @@ fn encode_map_as_edge_payload(map: &std::collections::HashMap<String, Value>, bu
         }
     }
     encode_map_payload(&props, buf);
-}
-
-/// Encode a map that looks like a path into the path sort key payload.
-fn encode_map_as_path_payload(map: &std::collections::HashMap<String, Value>, buf: &mut Vec<u8>) {
-    // Nodes
-    if let Some(Value::List(nodes)) = map.get("nodes") {
-        encode_list_payload(nodes, buf);
-    } else {
-        buf.push(0x00); // empty list terminator
-    }
-    // Edges/relationships
-    let edges = map.get("relationships").or_else(|| map.get("edges"));
-    if let Some(Value::List(edges)) = edges {
-        encode_list_payload(edges, buf);
-    } else {
-        buf.push(0x00); // empty list terminator
-    }
 }
 
 // ─── Encoding helpers ───────────────────────────────────────────────────

@@ -48,6 +48,7 @@ pub mod seed;
 pub mod sparse;
 pub mod structural;
 pub mod tlp;
+pub mod value_conversion;
 pub mod value_transport;
 pub mod value_transport_boundaries;
 

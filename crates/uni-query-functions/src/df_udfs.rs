@@ -26,10 +26,9 @@
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use arrow_array::{
-    Array, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    Array, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array,
     LargeBinaryArray, LargeStringArray, StringArray, UInt64Array,
 };
-use chrono::Offset;
 use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
@@ -40,11 +39,12 @@ use datafusion::scalar::ScalarValue;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::arrow_value::{CellType, cell_to_value, is_raw_bytes};
 use uni_common::cypher_value_codec::handle::HandleScope;
 use uni_common::statement_limits::OutputSize;
 use uni_common::value::EntityRef;
 use uni_cypher::ast::BinaryOp;
-use uni_store::storage::arrow_convert::values_to_array;
+use uni_store::storage::arrow_convert::{CRDT, values_to_array};
 
 use super::expr_eval::{
     cypher_eq, cypher_type_name, eval_substring, eval_toboolean, eval_tointeger, eval_tostring,
@@ -2302,106 +2302,31 @@ impl ScalarUDFImpl for TemporalPropertyUdf {
     }
 }
 
-/// Downcast an `ArrayRef` to a concrete Arrow array type, returning a
-/// `DataFusionError::Execution` on failure.
-macro_rules! downcast_arr {
-    ($arr:expr, $array_type:ty) => {
-        $arr.as_any().downcast_ref::<$array_type>().ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to downcast to {}",
-                stringify!($array_type)
-            ))
-        })?
-    };
-}
-
-/// Extract a `uni_common::Value` directly from an Arrow array at a given row.
+/// The value of a function's argument `arr` in `row`, of the argument's `field`.
 ///
-/// This bypasses the `ScalarValue` intermediate allocation for common types,
-/// significantly reducing overhead in UDF execution. Falls back to the
-/// `ScalarValue::try_from_array` -> `scalar_to_value` path for complex types.
-///
-/// Text is text, whatever it looks like: a string that reads as JSON used to
-/// be parsed here, so `reverse('[1,2]')` returned the list `[2, 1]`.
+/// Without the field a `LargeBinary` holds encoded values, never raw bytes.
 pub(crate) fn get_value_from_array(
     arr: &ArrayRef,
     row: usize,
     field: Option<&arrow::datatypes::Field>,
 ) -> DFResult<Value> {
-    if arr.is_null(row) {
-        return Ok(Value::Null);
-    }
+    let cell = field.map_or_else(
+        || CellType::tagged(CRDT),
+        |field| CellType::engine(field, CRDT),
+    );
+    cell_to_value(arr.as_ref(), row, cell).map_err(to_datafusion_err)
+}
 
-    match arr.data_type() {
-        DataType::LargeBinary => {
-            let typed = downcast_arr!(arr, LargeBinaryArray);
-            let bytes = typed.value(row);
-            // A raw `DataType::Bytes` argument column carries the `uni_raw_bytes`
-            // marker; read it verbatim instead of mis-decoding via the tagged
-            // codec (which reads byte[0] as a type tag). (#93/#100 family)
-            if field.is_some_and(|f| {
-                f.metadata()
-                    .get("uni_raw_bytes")
-                    .is_some_and(|v| v == "true")
-            }) {
-                return Ok(Value::Bytes(bytes.to_vec()));
-            }
-            match uni_common::cypher_value_codec::decode(bytes) {
-                Ok(val) => return Ok(val),
-                Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
-                    return Err(to_datafusion_err(e));
-                }
-                Err(_) => {}
-            }
-            // UNWIND may produce JSON-encoded binary; try plain JSON decode.
-            // A blob that is neither codec-tagged nor JSON used to become
-            // `Value::Null`, so an undecodable row read as a legitimately
-            // absent one. This fn returns `DFResult`; say so.
-            serde_json::from_slice::<serde_json::Value>(bytes)
-                .map(Value::from)
-                .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "LargeBinary value decodes as neither a CypherValue nor JSON: {e}"
-                    ))
-                })
-        }
-        DataType::Int64 => Ok(Value::Int(downcast_arr!(arr, Int64Array).value(row))),
-        DataType::Float64 => Ok(Value::Float(downcast_arr!(arr, Float64Array).value(row))),
-        DataType::Utf8 => Ok(Value::String(
-            downcast_arr!(arr, StringArray).value(row).to_owned(),
-        )),
-        DataType::LargeUtf8 => Ok(Value::String(
-            downcast_arr!(arr, LargeStringArray).value(row).to_owned(),
-        )),
-        DataType::Boolean => Ok(Value::Bool(downcast_arr!(arr, BooleanArray).value(row))),
-        // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
-        DataType::UInt64 => Ok(Value::from_id_bits(
-            downcast_arr!(arr, UInt64Array).value(row),
-        )),
-        DataType::Int32 => Ok(Value::Int(downcast_arr!(arr, Int32Array).value(row) as i64)),
-        DataType::Float32 => Ok(Value::Float(
-            downcast_arr!(arr, Float32Array).value(row) as f64
-        )),
-        // Lists: decode via `arrow_to_value` directly so a `uni_raw_bytes`-marked child
-        // (e.g. a raw-`Bytes` list literal) is honored from the array's own type. The
-        // `ScalarValue::try_from_array` fallback strips child-field metadata, which
-        // would mis-decode raw-`Bytes` elements through the tagged codec.
-        DataType::List(_) | DataType::LargeList(_) => {
-            uni_store::storage::arrow_convert::arrow_to_value(arr.as_ref(), row, None)
-                .map_err(to_datafusion_err)
-        }
-        // Fallback: use existing ScalarValue path for Struct, FixedSizeList,
-        // Timestamp, Date32, and other complex types
-        _ => {
-            let scalar = ScalarValue::try_from_array(arr, row).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Cannot extract scalar from array at row {}: {}",
-                    row, e
-                ))
-            })?;
-            scalar_to_value(&scalar)
-        }
-    }
+/// The value of an aggregate's input `arr` in `row`.
+///
+/// `raw_bytes` says that a `LargeBinary` input holds bytes, not encoded values.
+fn aggregated_value(arr: &ArrayRef, row: usize, raw_bytes: bool) -> DFResult<Value> {
+    let cell = if raw_bytes {
+        CellType::declared(&uni_common::DataType::Bytes, CRDT)
+    } else {
+        CellType::tagged(CRDT)
+    };
+    cell_to_value(arr.as_ref(), row, cell).map_err(to_datafusion_err)
 }
 
 /// The raw bytes of `arr` at `row`, if it is a non-null `LargeBinary` value.
@@ -2430,10 +2355,11 @@ fn get_value_args_for_row(
 ) -> DFResult<Vec<Value>> {
     args.iter()
         .enumerate()
-        .map(|(idx, arg)| match arg {
-            ColumnarValue::Scalar(scalar) => scalar_to_value(scalar),
-            ColumnarValue::Array(arr) => {
-                get_value_from_array(arr, row, arg_fields.get(idx).map(|f| f.as_ref()))
+        .map(|(idx, arg)| {
+            let field = arg_fields.get(idx).map(|f| f.as_ref());
+            match arg {
+                ColumnarValue::Scalar(scalar) => scalar_argument(scalar, field),
+                ColumnarValue::Array(arr) => get_value_from_array(arr, row, field),
             }
         })
         .collect()
@@ -2465,17 +2391,8 @@ where
     {
         let row_args = get_value_args_for_row(&args.args, &args.arg_fields, 0)?;
         let res = f(&row_args)?;
-        if matches!(output_type, DataType::LargeBinary | DataType::List(_)) {
-            // Encode through array path to match UDF's declared LargeBinary return type
-            let arr = values_to_array(&[res], output_type).map_err(to_datafusion_err)?;
-            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?));
-        }
-        // For null results, return a typed null matching the UDF's declared return type
-        if res.is_null() {
-            let typed_null = ScalarValue::try_from(output_type).unwrap_or(ScalarValue::Utf8(None));
-            return Ok(ColumnarValue::Scalar(typed_null));
-        }
-        return value_to_columnar(&res);
+        let arr = values_to_array(&[res], output_type).map_err(to_datafusion_err)?;
+        return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?));
     }
 
     // An argument that does not vary across the batch is decoded once. A tagged
@@ -2547,291 +2464,39 @@ where
     Ok(ColumnarValue::Array(arr))
 }
 
-/// Convert a scalar Arrow array (from Struct/List/LargeList/FixedSizeList) to `Value`.
-/// Returns `Null` if the array is empty or the first element is null.
-fn scalar_arr_to_value(arr: &dyn arrow::array::Array) -> DFResult<Value> {
-    if arr.is_empty() || arr.is_null(0) {
-        Ok(Value::Null)
-    } else {
-        // UDF outputs are CypherValue-encoded, no schema context needed
-        uni_store::storage::arrow_convert::arrow_to_value(arr, 0, None).map_err(to_datafusion_err)
-    }
-}
-
-/// Resolve timezone offset from a timezone name at a given UTC nanosecond instant.
-fn resolve_timezone_offset(tz_name: &str, nanos_utc: i64) -> i32 {
-    if tz_name == "UTC" || tz_name == "Z" {
-        return 0;
-    }
-    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-        let dt = chrono::DateTime::from_timestamp_nanos(nanos_utc).with_timezone(&tz);
-        dt.offset().fix().local_minus_utc()
-    } else {
-        0
-    }
-}
-
-/// Convert a duration in microseconds to a Value::Temporal(Duration).
-fn duration_micros_to_value(micros: i64) -> Value {
-    let dur = crate::datetime::CypherDuration::from_micros(micros);
-    Value::Temporal(uni_common::TemporalValue::Duration {
-        months: dur.months,
-        days: dur.days,
-        nanos: dur.nanos,
-    })
-}
-
-/// Convert a timestamp (as nanoseconds since epoch) with optional timezone to Value.
-fn timestamp_nanos_to_value(nanos: i64, tz: Option<&Arc<str>>) -> DFResult<Value> {
-    if let Some(tz_str) = tz {
-        let offset = resolve_timezone_offset(tz_str.as_ref(), nanos);
-        let tz_name = if tz_str.as_ref() == "UTC" {
-            None
-        } else {
-            Some(tz_str.to_string())
-        };
-        Ok(Value::Temporal(uni_common::TemporalValue::DateTime {
-            nanos_since_epoch: nanos,
-            offset_seconds: offset,
-            timezone_name: tz_name,
-        }))
-    } else {
-        Ok(Value::Temporal(uni_common::TemporalValue::LocalDateTime {
-            nanos_since_epoch: nanos,
-        }))
-    }
-}
-
-/// Convert a single `ScalarValue` to `uni_common::Value`.
-pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
+/// The value of a function's constant argument, of the argument's `field`.
+fn scalar_argument(
+    scalar: &ScalarValue,
+    field: Option<&arrow::datatypes::Field>,
+) -> DFResult<Value> {
     match scalar {
-        // Never parsed: text that looks like JSON is still text.
+        ScalarValue::LargeBinary(Some(bytes)) if field.is_some_and(is_raw_bytes) => {
+            Ok(Value::Bytes(bytes.clone()))
+        }
+        scalar => scalar_to_value(scalar),
+    }
+}
+
+/// The value of a scalar the engine made.
+///
+/// A `LargeBinary` one holds an encoded value: raw bytes are told by a field,
+/// which a scalar has not.
+///
+/// # Errors
+///
+/// As [`cell_to_value`].
+pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
+    // The common constants, without an array of one cell for each.
+    match scalar {
+        ScalarValue::Null => Ok(Value::Null),
+        ScalarValue::Boolean(Some(b)) => Ok(Value::Bool(*b)),
+        ScalarValue::Int64(Some(i)) => Ok(Value::Int(*i)),
+        ScalarValue::Float64(Some(f)) => Ok(Value::Float(*f)),
         ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
             Ok(Value::String(s.clone()))
         }
-        ScalarValue::Binary(Some(b)) => {
-            // A `Binary` value is a CRDT column cell (MessagePack), the same
-            // reading `arrow_convert::arrow_to_value` gives it. Decoded through
-            // the one validating decoder; a failure is an error, not `NULL`,
-            // unless the query's `crdt_decode_mode` (`uni_crdt::read_mode`)
-            // quarantines it, as `arrow_to_value` does.
-            let decoded = uni_crdt::decode_stored(b.as_slice()).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "CRDT MessagePack decode failed: {e}"
-                ))
-            })?;
-            match decoded {
-                uni_crdt::Decoded::Valid(crdt) => {
-                    let json = serde_json::to_value(&*crdt).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?;
-                    Ok(Value::from(json))
-                }
-                uni_crdt::Decoded::Quarantined { raw, .. } => {
-                    Ok(raw.map_or(Value::Null, Value::from))
-                }
-            }
-        }
-        ScalarValue::LargeBinary(Some(b)) => {
-            // LargeBinary contains CypherValue (MessagePack-tagged) binary encoding.
-            // Try CypherValue decode first; UNWIND may produce JSON-encoded binary.
-            match uni_common::cypher_value_codec::decode(b) {
-                Ok(val) => return Ok(val),
-                Err(e) if uni_common::cypher_value_codec::is_too_deep(&e) => {
-                    return Err(to_datafusion_err(e));
-                }
-                Err(_) => {}
-            }
-            // Neither is an error, as for an array of them (`get_value_from_array`).
-            serde_json::from_slice::<serde_json::Value>(b)
-                .map(Value::from)
-                .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "LargeBinary value decodes as neither a CypherValue nor JSON: {e}"
-                    ))
-                })
-        }
-        ScalarValue::Int64(Some(i)) => Ok(Value::Int(*i)),
-        ScalarValue::Int32(Some(i)) => Ok(Value::Int(*i as i64)),
-        ScalarValue::Float64(Some(f)) => {
-            // NaN and Infinity are natively supported by uni_common::Value::Float
-            Ok(Value::Float(*f))
-        }
-        ScalarValue::Boolean(Some(b)) => Ok(Value::Bool(*b)),
-        ScalarValue::Struct(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::List(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::LargeList(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::FixedSizeList(arr) => scalar_arr_to_value(arr.as_ref()),
-        // Unsigned and smaller integer types
-        // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
-        ScalarValue::UInt64(Some(u)) => Ok(Value::from_id_bits(*u)),
-        ScalarValue::UInt32(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::UInt16(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::UInt8(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::Int16(Some(i)) => Ok(Value::Int(*i as i64)),
-        ScalarValue::Int8(Some(i)) => Ok(Value::Int(*i as i64)),
-
-        // Temporal types — convert to Value::Temporal
-        ScalarValue::Date32(Some(days)) => Ok(Value::Temporal(uni_common::TemporalValue::Date {
-            days_since_epoch: *days,
-        })),
-        ScalarValue::Date64(Some(millis)) => {
-            let days = (*millis / 86_400_000) as i32;
-            Ok(Value::Temporal(uni_common::TemporalValue::Date {
-                days_since_epoch: days,
-            }))
-        }
-        ScalarValue::TimestampNanosecond(Some(nanos), tz) => {
-            timestamp_nanos_to_value(*nanos, tz.as_ref())
-        }
-        ScalarValue::TimestampMicrosecond(Some(micros), tz) => {
-            timestamp_nanos_to_value(*micros * 1_000, tz.as_ref())
-        }
-        ScalarValue::TimestampMillisecond(Some(millis), tz) => {
-            timestamp_nanos_to_value(*millis * 1_000_000, tz.as_ref())
-        }
-        ScalarValue::TimestampSecond(Some(secs), tz) => {
-            timestamp_nanos_to_value(*secs * 1_000_000_000, tz.as_ref())
-        }
-        ScalarValue::Time64Nanosecond(Some(nanos)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight: *nanos,
-            }))
-        }
-        ScalarValue::Time64Microsecond(Some(micros)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight: *micros * 1_000,
-            }))
-        }
-        ScalarValue::IntervalMonthDayNano(Some(v)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::Duration {
-                months: v.months as i64,
-                days: v.days as i64,
-                nanos: v.nanoseconds,
-            }))
-        }
-        ScalarValue::DurationMicrosecond(Some(micros)) => Ok(duration_micros_to_value(*micros)),
-        ScalarValue::DurationMillisecond(Some(millis)) => {
-            Ok(duration_micros_to_value(*millis * 1_000))
-        }
-        ScalarValue::DurationSecond(Some(secs)) => Ok(duration_micros_to_value(*secs * 1_000_000)),
-        ScalarValue::DurationNanosecond(Some(nanos)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::Duration {
-                months: 0,
-                days: 0,
-                nanos: *nanos,
-            }))
-        }
-        ScalarValue::Float32(Some(f)) => Ok(Value::Float(*f as f64)),
-
-        // FixedSizeBinary(24) — BTIC temporal interval
-        ScalarValue::FixedSizeBinary(24, Some(bytes)) => {
-            match uni_btic::encode::decode_slice(bytes) {
-                Ok(btic) => Ok(Value::Temporal(uni_common::TemporalValue::Btic {
-                    lo: btic.lo(),
-                    hi: btic.hi(),
-                    meta: btic.meta(),
-                })),
-                Err(e) => Err(datafusion::error::DataFusionError::Execution(format!(
-                    "BTIC decode error: {e}"
-                ))),
-            }
-        }
-
-        // All None variants for the above types
-        ScalarValue::Null
-        | ScalarValue::Utf8(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::LargeBinary(None)
-        | ScalarValue::Binary(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int8(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::Float64(None)
-        | ScalarValue::Float32(None)
-        | ScalarValue::Boolean(None)
-        | ScalarValue::Date32(None)
-        | ScalarValue::Date64(None)
-        | ScalarValue::TimestampMicrosecond(None, _)
-        | ScalarValue::TimestampMillisecond(None, _)
-        | ScalarValue::TimestampSecond(None, _)
-        | ScalarValue::TimestampNanosecond(None, _)
-        | ScalarValue::Time64Microsecond(None)
-        | ScalarValue::Time64Nanosecond(None)
-        | ScalarValue::DurationMicrosecond(None)
-        | ScalarValue::DurationMillisecond(None)
-        | ScalarValue::DurationSecond(None)
-        | ScalarValue::DurationNanosecond(None)
-        | ScalarValue::IntervalMonthDayNano(None)
-        | ScalarValue::FixedSizeBinary(_, None) => Ok(Value::Null),
-        other => Err(datafusion::error::DataFusionError::Execution(format!(
-            "scalar_to_value(): unsupported scalar type {other:?}"
-        ))),
+        scalar => get_value_from_array(&scalar.to_array()?, 0, None),
     }
-}
-
-/// Convert a `uni_common::Value` result back to `ColumnarValue`.
-fn value_to_columnar(val: &Value) -> DFResult<ColumnarValue> {
-    let scalar = match val {
-        Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
-        Value::Int(i) => ScalarValue::Int64(Some(*i)),
-        Value::Float(f) => ScalarValue::Float64(Some(*f)),
-        Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
-        Value::Null => ScalarValue::Utf8(None),
-        Value::Temporal(tv) => {
-            use uni_common::TemporalValue;
-            match tv {
-                TemporalValue::Date { days_since_epoch } => {
-                    ScalarValue::Date32(Some(*days_since_epoch))
-                }
-                TemporalValue::LocalTime {
-                    nanos_since_midnight,
-                } => ScalarValue::Time64Nanosecond(Some(*nanos_since_midnight)),
-                TemporalValue::Time {
-                    nanos_since_midnight,
-                    ..
-                } => ScalarValue::Time64Nanosecond(Some(*nanos_since_midnight)),
-                TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                    ScalarValue::TimestampNanosecond(Some(*nanos_since_epoch), None)
-                }
-                TemporalValue::DateTime {
-                    nanos_since_epoch,
-                    timezone_name,
-                    ..
-                } => {
-                    let tz = timezone_name.as_deref().unwrap_or("UTC");
-                    ScalarValue::TimestampNanosecond(Some(*nanos_since_epoch), Some(tz.into()))
-                }
-                TemporalValue::Duration {
-                    months,
-                    days,
-                    nanos,
-                } => ScalarValue::IntervalMonthDayNano(Some(
-                    crate::datetime::to_interval(*months, *days, *nanos).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?,
-                )),
-                TemporalValue::Btic { lo, hi, meta } => {
-                    let btic = uni_btic::Btic::new(*lo, *hi, *meta).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!("invalid BTIC: {e}"))
-                    })?;
-                    let packed = uni_btic::encode::encode(&btic);
-                    ScalarValue::FixedSizeBinary(24, Some(packed.to_vec()))
-                }
-            }
-        }
-        other => {
-            return Err(datafusion::error::DataFusionError::Execution(format!(
-                "value_to_columnar(): unsupported type {other:?}"
-            )));
-        }
-    };
-    Ok(ColumnarValue::Scalar(scalar))
 }
 
 // ============================================================================
@@ -6360,34 +6025,10 @@ impl CypherMinMaxAccumulator {
 impl DfAccumulator for CypherMinMaxAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
         let arr = &values[0];
-        match arr.data_type() {
-            DataType::LargeBinary => {
-                let lb = arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-                for i in 0..lb.len() {
-                    if lb.is_null(i) {
-                        continue;
-                    }
-                    // Raw `Bytes` columns bypass the tagged codec; all other
-                    // `LargeBinary` inputs are CypherValue-encoded.
-                    let val = if self.raw_bytes {
-                        Value::Bytes(lb.value(i).to_vec())
-                    } else {
-                        scalar_binary_to_value(lb.value(i))?
-                    };
-                    self.accumulate(val);
-                }
-            }
-            _ => {
-                // For non-LargeBinary inputs, decode via ScalarValue
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        continue;
-                    }
-                    let sv = ScalarValue::try_from_array(arr, i).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?;
-                    self.accumulate(scalar_to_value(&sv)?);
-                }
+        for i in 0..arr.len() {
+            let value = aggregated_value(arr, i, self.raw_bytes)?;
+            if !value.is_null() {
+                self.accumulate(value);
             }
         }
         Ok(())
@@ -6643,7 +6284,7 @@ fn add_sum_cell(
         // Any other type through its Cypher value: a narrower number or an
         // interval is added, a string or a boolean is an error.
         _ => {
-            let value = scalar_to_value(&ScalarValue::try_from_array(arr, i)?)?;
+            let value = get_value_from_array(arr, i, None)?;
             let present = !value.is_null();
             total.add(&value).map(|()| present)
         }
@@ -7334,19 +6975,6 @@ impl CypherCollectAccumulator {
 impl DfAccumulator for CypherCollectAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
         let arr = &values[0];
-        // Raw-`Bytes` columns must bypass the tagged CypherValue codec: read each
-        // non-null `LargeBinary` element directly as `Value::Bytes` (#100).
-        if self.raw_bytes
-            && let Some(lb) = arr.as_any().downcast_ref::<LargeBinaryArray>()
-        {
-            for i in 0..lb.len() {
-                if lb.is_null(i) {
-                    continue;
-                }
-                self.push_value(Value::Bytes(lb.value(i).to_vec()));
-            }
-            return Ok(());
-        }
         for i in 0..arr.len() {
             if arr.is_null(i) {
                 continue;
@@ -7360,8 +6988,7 @@ impl DfAccumulator for CypherCollectAccumulator {
             {
                 continue;
             }
-            let sv = ScalarValue::try_from_array(arr, i).map_err(to_datafusion_err)?;
-            let val = scalar_to_value(&sv)?;
+            let val = aggregated_value(arr, i, self.raw_bytes)?;
             if val.is_null() {
                 continue;
             }
@@ -7584,32 +7211,6 @@ struct CypherPercentileAccumulator {
     raw_bytes: bool,
 }
 
-/// One cell of an aggregate argument as a Cypher value.
-fn percentile_cell(arr: &ArrayRef, i: usize, raw_bytes: bool) -> DFResult<Value> {
-    if arr.is_null(i) {
-        return Ok(Value::Null);
-    }
-    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-        return Ok(Value::Int(a.value(i)));
-    }
-    if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
-        return Ok(Value::Float(a.value(i)));
-    }
-    if let Some(lb) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-        return if raw_bytes {
-            Ok(Value::Bytes(lb.value(i).to_vec()))
-        } else {
-            scalar_binary_to_value(lb.value(i))
-        };
-    }
-    match ScalarValue::try_from_array(arr, i)? {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Ok(Value::String(s)),
-        scalar => scalar_to_value(&scalar),
-    }
-}
-
 impl CypherPercentileAccumulator {
     fn push(&mut self, v: &Value) -> DFResult<()> {
         let read = crate::percentile::read_input(v, self.function)
@@ -7636,9 +7237,9 @@ impl DfAccumulator for CypherPercentileAccumulator {
         for i in 0..expr_arr.len() {
             // The percentile is read from the first row that has one.
             if self.percentile.is_none() {
-                self.set_percentile(&percentile_cell(pct_arr, i, false)?)?;
+                self.set_percentile(&aggregated_value(pct_arr, i, false)?)?;
             }
-            self.push(&percentile_cell(expr_arr, i, self.raw_bytes)?)?;
+            self.push(&aggregated_value(expr_arr, i, self.raw_bytes)?)?;
         }
         Ok(())
     }
@@ -7706,7 +7307,7 @@ impl DfAccumulator for CypherPercentileAccumulator {
             let inner = list_array.value(i);
             for j in 0..inner.len() {
                 // Partial states are Cypher values, whatever the input was.
-                let v = percentile_cell(&inner, j, false)?;
+                let v = aggregated_value(&inner, j, false)?;
                 self.push(&v)?;
             }
         }
@@ -8064,10 +7665,8 @@ mod tests {
         assert!(array(&[Value::Bool(true), Value::Int(0)]).is_err());
     }
 
-    /// `get_value_from_array`'s third decode fallback ended in
-    /// `.unwrap_or(Value::Null)`, so a LargeBinary blob that is neither
-    /// codec-tagged nor JSON became a NULL indistinguishable from a genuinely
-    /// absent value. The enclosing fn returns `DFResult`.
+    /// A blob that does not decode became a NULL indistinguishable from a
+    /// genuinely absent value, and one that spells JSON the value it spells.
     #[test]
     fn an_undecodable_blob_is_an_error_not_a_null() {
         // 0xFF is not a codec tag and not valid JSON.
@@ -8079,7 +7678,7 @@ mod tests {
             "an undecodable LargeBinary blob must error, not read as NULL"
         );
 
-        // Controls: a codec-encoded value, a JSON blob, and a genuine SQL null
+        // Controls: an encoded value and a genuine null
         // all still behave — so the assertion above is not passing because the
         // function now rejects everything.
         let good: ArrayRef = Arc::new(LargeBinaryArray::from(vec![Some(
@@ -8089,8 +7688,8 @@ mod tests {
 
         let json: ArrayRef = Arc::new(LargeBinaryArray::from(vec![Some(b"[1,2]".as_ref())]));
         assert!(
-            get_value_from_array(&json, 0, None).is_ok(),
-            "a JSON-encoded blob must still decode"
+            get_value_from_array(&json, 0, None).is_err(),
+            "JSON is no encoding of a value"
         );
 
         let null: ArrayRef = Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>]));

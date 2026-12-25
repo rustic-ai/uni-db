@@ -602,11 +602,7 @@ pub(crate) fn parse_index_config(
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
     } else if bound.is_instance_of::<pyo3::types::PyDict>() {
         let dict: HashMap<String, Py<PyAny>> = bound.extract()?;
-        let mut config = std::collections::HashMap::new();
-        for (k, v) in &dict {
-            let val = crate::convert::py_object_to_json(py, v)?;
-            config.insert(k.clone(), val);
-        }
+        let config = crate::convert::convert_params_ref(py, &dict)?;
         core::create_index_definition_from_config(label, property, &config)
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
     } else {

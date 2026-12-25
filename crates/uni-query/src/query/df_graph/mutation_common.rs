@@ -26,12 +26,12 @@ use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use uni_common::arrow_value::encode_column;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::{Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
 use uni_plugin::metered::OperatorMeter;
 use uni_store::QueryContext;
-use uni_store::runtime::columnar_scan::BlobEncoding;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::arrow_convert;
@@ -310,9 +310,7 @@ fn edge_eid_and_type(val: &Value) -> Option<(Eid, String)> {
 
 /// Convert RecordBatches to row-based HashMaps for mutation processing.
 ///
-/// A field's marker or struct layout selects the decoding
-/// ([`arrow_convert::field_type_hint`]). A decoded string is that string: a
-/// second pass that parsed it as JSON made `UNWIND ['123'] AS c CREATE (:A
+/// A decoded string is that string: a second pass that parsed it as JSON made `UNWIND ['123'] AS c CREATE (:A
 /// {code: c})` store the integer 123.
 ///
 /// The raw column names (like `n._vid`) are preserved so that
@@ -329,11 +327,7 @@ pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Va
 
             for (col_idx, field) in schema.fields().iter().enumerate() {
                 let column = batch.column(col_idx);
-                let value = arrow_convert::arrow_to_value(
-                    column.as_ref(),
-                    row_idx,
-                    arrow_convert::field_type_hint(field),
-                )?;
+                let value = arrow_convert::column_value(column.as_ref(), row_idx, field)?;
 
                 row.insert(field.name().clone(), value);
             }
@@ -493,9 +487,9 @@ pub(crate) fn flattened_value(row: &HashMap<String, Value>, var: &str) -> Value 
 /// This is the inverse of `batches_to_rows`. Schema-driven: iterates over the
 /// output schema fields and extracts named values from each row HashMap.
 ///
-/// - Entity columns (LargeBinary with `cv_encoded=true`): serialize Map/Node/Edge values
-///   to CypherValue binary encoding.
-/// - Scalar columns: use `arrow_convert::values_to_array()` for type-appropriate conversion.
+/// # Errors
+///
+/// Fails, naming the column, if its field cannot hold a row's value.
 pub fn rows_to_batches(
     rows: &[HashMap<String, Value>],
     schema: &SchemaRef,
@@ -525,106 +519,14 @@ pub fn rows_to_batches(
 
     for field in schema.fields() {
         let name = field.name();
-        let values: Vec<Value> = rows
-            .iter()
-            .map(|row| row.get(name).cloned().unwrap_or(Value::Null))
-            .collect();
-
-        let array = value_column_to_arrow(&values, field.data_type(), field)?;
+        let cells: Vec<Option<&Value>> = rows.iter().map(|row| row.get(name)).collect();
+        let array = encode_column(&cells, field, arrow_convert::CRDT)
+            .map_err(|e| anyhow::Error::new(e).context(format!("column '{name}'")))?;
         columns.push(array);
     }
 
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     Ok(vec![batch])
-}
-
-/// Convert a column of Values to an Arrow array, handling entity-encoded columns.
-fn value_column_to_arrow(
-    values: &[Value],
-    arrow_type: &DataType,
-    field: &arrow_schema::Field,
-) -> Result<arrow_array::ArrayRef> {
-    let is_cv_encoded = field
-        .metadata()
-        .get("cv_encoded")
-        .is_some_and(|v| v == "true");
-
-    if *arrow_type == DataType::Null && values.iter().all(Value::is_null) {
-        // `WITH null AS n SET n.t = 1`, which changes nothing.
-        Ok(arrow_array::new_null_array(arrow_type, values.len()))
-    } else if BlobEncoding::of_field(field) == BlobEncoding::Raw {
-        // A declared `Bytes` column, whose readers take the cells verbatim.
-        Ok(encode_as_raw_binary(values))
-    } else if *arrow_type == DataType::LargeBinary || is_cv_encoded {
-        Ok(encode_as_large_binary(values))
-    } else if *arrow_type == DataType::Binary {
-        // A `Binary` column is a CRDT column (the only declared type stored as
-        // `Binary`), which every reader decodes as CRDT MessagePack. Encoded
-        // with the CypherValue codec instead, a mutation that returned a node
-        // with a CRDT property failed: "CRDT MessagePack decode failed".
-        Ok(encode_as_crdt_binary(values))
-    } else {
-        // Use arrow_convert for scalar types, falling back to CypherValue encoding
-        arrow_convert::values_to_array(values, arrow_type)
-            .or_else(|_| Ok(encode_as_large_binary(values)))
-    }
-}
-
-/// Encode values as CypherValue blobs using the given builder type.
-macro_rules! encode_as_cv {
-    ($builder_ty:ty, $values:expr) => {{
-        let values = $values;
-        let mut builder = <$builder_ty>::with_capacity(values.len(), values.len() * 64);
-        for v in values {
-            if v.is_null() {
-                builder.append_null();
-            } else {
-                let bytes = uni_common::cypher_value_codec::encode(v);
-                builder.append_value(&bytes);
-            }
-        }
-        Arc::new(builder.finish()) as arrow_array::ArrayRef
-    }};
-}
-
-/// Encode CRDT values as the MessagePack a CRDT column stores.
-///
-/// Shares the flush's encoder, so a value that fails validation is
-/// quarantined the same way and a read reports it under the configured
-/// decode mode.
-fn encode_as_crdt_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    let mut builder =
-        arrow_array::builder::BinaryBuilder::with_capacity(values.len(), values.len() * 64);
-    for v in values {
-        match uni_store::storage::arrow_convert::crdt_value_to_msgpack(v) {
-            Some(bytes) => builder.append_value(&bytes),
-            None => builder.append_null(),
-        }
-    }
-    Arc::new(builder.finish())
-}
-
-/// Encode the values of a raw-bytes column.
-///
-/// Such a column is declared `Bytes`, and a write to it accepts nothing but
-/// bytes and null; anything else falls back to the tagged encoding, which a
-/// raw reader returns as bytes rather than losing.
-fn encode_as_raw_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    let mut builder =
-        arrow_array::builder::LargeBinaryBuilder::with_capacity(values.len(), values.len() * 64);
-    for v in values {
-        match v {
-            Value::Null => builder.append_null(),
-            Value::Bytes(b) => builder.append_value(b),
-            other => builder.append_value(uni_common::cypher_value_codec::encode(other)),
-        }
-    }
-    Arc::new(builder.finish())
-}
-
-/// Encode values as CypherValue LargeBinary blobs.
-fn encode_as_large_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    encode_as_cv!(arrow_array::builder::LargeBinaryBuilder, values)
 }
 
 /// Execute a mutation stream: collect all input batches, apply mutations, yield output.
