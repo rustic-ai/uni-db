@@ -459,7 +459,7 @@ Dict-like: `row["col"]`, `row[0]`, `"col" in row`, `row.to_dict()`, `row.get("co
 
 ### ApplyResult
 
-`facts_applied: int`, `version_gap: int`.
+`facts_applied: int`, `facts_unmatched: int` (changes that matched nothing in the snapshot), `version_gap: int`, `warnings: list[QueryWarning]`.
 
 ### BulkStats
 

@@ -576,7 +576,12 @@ pub struct CommitResult {
 }
 impl CommitResult { pub fn version_gap(&self) -> u64; }
 
-pub struct ApplyResult { pub facts_applied: usize, pub version_gap: u64 }
+pub struct ApplyResult {
+    pub facts_applied: usize,
+    pub facts_unmatched: usize, // changes that matched nothing in the snapshot
+    pub version_gap: u64,
+    pub warnings: Vec<QueryWarning>,
+}
 ```
 
 ### QueryMetrics / QueryCursor

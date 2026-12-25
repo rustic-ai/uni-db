@@ -1833,10 +1833,7 @@ impl AsyncTransaction {
                 builder.run().await
             }
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            Ok(crate::types::PyApplyResult {
-                facts_applied: result.facts_applied,
-                version_gap: result.version_gap,
-            })
+            Ok(crate::convert::apply_result_to_py(result))
         })
     }
 
@@ -4911,10 +4908,7 @@ impl AsyncApplyBuilder {
                 .run()
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            Ok(crate::types::PyApplyResult {
-                facts_applied: result.facts_applied,
-                version_gap: result.version_gap,
-            })
+            Ok(crate::convert::apply_result_to_py(result))
         })
     }
 }

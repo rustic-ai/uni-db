@@ -260,10 +260,7 @@ impl Transaction {
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.apply(dfs)))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(PyApplyResult {
-            facts_applied: result.facts_applied,
-            version_gap: result.version_gap,
-        })
+        Ok(convert::apply_result_to_py(result))
     }
 
     /// Access the transaction-scoped rule registry.

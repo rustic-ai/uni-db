@@ -230,6 +230,42 @@ def test_session_derive_apply_then_query_sees_edges(graph_db):
     assert check[0]["cnt"] == 1, "applied DERIVE edges should be visible"
 
 
+def test_apply_reports_changes_that_match_nothing(graph_db):
+    """A change whose node is gone is counted and warned of, not applied."""
+    session = graph_db.session()
+    derived = session.locy(DERIVE_ONLY).derived_fact_set
+    with session.tx() as tx:
+        tx.execute("MATCH (n:X) DETACH DELETE n")
+        tx.commit()
+
+    tx = session.tx()
+    applied = tx.apply_with(derived).allow_stale().run()
+    assert applied.facts_applied == 0
+    assert applied.facts_unmatched > 0
+    [warning] = applied.warnings
+    assert warning.code == "other"
+    assert "matched nothing" in warning.message
+    tx.rollback()
+
+
+async def test_async_apply_reports_changes_that_match_nothing():
+    db = await uni_db.AsyncUni.temporary()
+    session = db.session()
+    tx = await session.tx()
+    await tx.execute("CREATE (:X {name: 'A'})-[:R]->(:X {name: 'B'})")
+    await tx.commit()
+    derived = (await session.locy(DERIVE_ONLY)).derived_fact_set
+    tx = await session.tx()
+    await tx.execute("MATCH (n:X) DETACH DELETE n")
+    await tx.commit()
+
+    tx = await session.tx()
+    applied = await tx.apply(derived, require_fresh=False)
+    assert (applied.facts_applied, applied.facts_unmatched) == (0, 1)
+    assert len(applied.warnings) == 1
+    await tx.rollback()
+
+
 def test_session_derive_without_apply_does_not_persist(graph_db):
     """Session DERIVE without tx.apply() should not persist edges."""
     session = graph_db.session()

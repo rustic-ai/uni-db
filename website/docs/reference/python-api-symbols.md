@@ -120,7 +120,9 @@ Result of applying a DerivedFactSet to a transaction.
 | Name | Type |
 |---|---|
 | `facts_applied` | `int` |
+| `facts_unmatched` | `int` |
 | `version_gap` | `int` |
+| `warnings` | `list[QueryWarning]` |
 
 ---
 

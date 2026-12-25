@@ -1625,7 +1625,12 @@ class ApplyResult:
     """Result of applying a DerivedFactSet to a transaction."""
 
     facts_applied: int
+    """Changes applied, without ``facts_unmatched``."""
+    facts_unmatched: int
+    """Changes that did nothing: what they match is not in the transaction's
+    snapshot. ``warnings`` then says so."""
     version_gap: int
+    warnings: list[QueryWarning]
 
 # =============================================================================
 # Data Classes — Xervo (ML Runtime)

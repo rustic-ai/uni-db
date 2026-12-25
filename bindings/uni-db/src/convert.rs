@@ -1469,6 +1469,16 @@ pub fn query_warning_to_py(w: &::uni_db::QueryWarning) -> crate::types::PyQueryW
     }
 }
 
+/// Convert the result of applying derived facts.
+pub fn apply_result_to_py(result: ::uni_db::ApplyResult) -> crate::types::PyApplyResult {
+    crate::types::PyApplyResult {
+        facts_applied: result.facts_applied,
+        facts_unmatched: result.facts_unmatched,
+        version_gap: result.version_gap,
+        warnings: result.warnings.iter().map(query_warning_to_py).collect(),
+    }
+}
+
 /// Convert a full QueryResult to a typed PyQueryResult.
 pub fn query_result_to_py_class(
     py: Python,

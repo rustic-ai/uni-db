@@ -200,3 +200,79 @@ async fn a_session_program_shows_and_explains() -> Result<()> {
     }
     Ok(())
 }
+
+const LINK: &str = "CREATE RULE link AS MATCH (a:A)-[:R]->(b:B) DERIVE (a)-[:L]->(b)\nDERIVE link";
+
+/// `apply` counts the changes whose nodes the transaction does not see, and
+/// says so.
+#[tokio::test]
+async fn apply_reports_changes_that_match_nothing() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    write(
+        &db,
+        "CREATE (:A {k: 1})-[:R]->(:B {k: 1}), (:A {k: 2})-[:R]->(:B {k: 2})",
+    )
+    .await?;
+    let derive = || async {
+        let result = db.session().locy(LINK).await?.into_inner();
+        result
+            .derived_fact_set
+            .ok_or_else(|| anyhow!("the program derived nothing to apply"))
+    };
+
+    // Nothing changed since: every change finds its nodes.
+    let derived = derive().await?;
+    let tx = db.session().tx().await?;
+    let applied = tx.apply(derived).await?;
+    assert_eq!((applied.facts_applied, applied.facts_unmatched), (2, 0));
+    assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+    tx.rollback();
+
+    // One node was deleted since.
+    let derived = derive().await?;
+    write(&db, "MATCH (b:B {k: 2}) DETACH DELETE b").await?;
+    let tx = db.session().tx().await?;
+    let applied = tx.apply_with(derived).allow_stale().run().await?;
+    assert_eq!((applied.facts_applied, applied.facts_unmatched), (1, 1));
+    let said: Vec<String> = applied.warnings.iter().map(ToString::to_string).collect();
+    assert!(
+        matches!(&said[..], [one] if one.starts_with("1 of 2 derived changes matched nothing")),
+        "{said:?}"
+    );
+    assert_eq!(
+        scalar(&tx, "MATCH ()-[l:L]->() RETURN count(l)").await?,
+        Value::Int(1)
+    );
+    tx.rollback();
+
+    // Derived from a node committed after the transaction began.
+    let tx = db.session().tx().await?;
+    write(&db, "CREATE (:A {k: 3})-[:R]->(:B {k: 3})").await?;
+    let applied = tx.apply_with(derive().await?).allow_stale().run().await?;
+    assert_eq!((applied.facts_applied, applied.facts_unmatched), (1, 1));
+    Ok(())
+}
+
+/// A change that found everything in place already did match.
+#[tokio::test]
+async fn apply_counts_a_merge_that_found_its_match() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    write(&db, "CREATE (:A {k: 1})").await?;
+    let merge = "MATCH (a:A) MERGE (:Copy {k: a.k})";
+    let result = db.session().locy(merge).await?.into_inner();
+    let derived = result
+        .derived_fact_set
+        .ok_or_else(|| anyhow!("the program writes"))?;
+    write(&db, merge).await?;
+    let tx = db.session().tx().await?;
+    let applied = tx.apply_with(derived.clone()).allow_stale().run().await?;
+    assert_eq!((applied.facts_applied, applied.facts_unmatched), (1, 0));
+    assert_eq!(scalar(&tx, COPIES).await?, Value::Int(1));
+    tx.rollback();
+
+    write(&db, "MATCH (a:A) DELETE a").await?;
+    let tx = db.session().tx().await?;
+    let applied = tx.apply_with(derived).allow_stale().run().await?;
+    assert_eq!((applied.facts_applied, applied.facts_unmatched), (0, 1));
+    Ok(())
+}

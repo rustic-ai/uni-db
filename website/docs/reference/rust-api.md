@@ -545,7 +545,8 @@ tx.commit().await?;
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `facts_applied` | `usize` | Number of mutation queries replayed. |
+| `facts_applied` | `usize` | Number of changes replayed, without the unmatched ones. A `MERGE` that found what it would create counts. |
+| `facts_unmatched` | `usize` | Number of changes that did nothing, because what they match is not in the transaction's snapshot. A change that calls a procedure or subquery before it writes is never counted here. |
 | `version_gap` | `u64` | Versions committed between DERIVE and apply. 0 = fresh. |
 
 ### Locy Evaluation (within Transaction)

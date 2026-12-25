@@ -218,7 +218,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A statement dropped after it began to write makes its transaction rollback-only.** Wrapping `tx.execute` in a caller's own timeout and then committing could commit part of the statement. Use the statement's `.timeout(..)`, or retry the transaction.
 - **`commit()` waits for prepared statements still running on other tasks**, up to `commit_timeout`, then fails with `CommitTimeout` and commits nothing.
 - **A prepared `FOR UPDATE` takes its row locks**; it took none.
-- **`apply` and the Cypher commands of a Locy program read the transaction's snapshot.** They also saw what others had committed since. Changes that match only newer rows now do nothing: apply them in a new transaction.
+- **`apply` and the Cypher commands of a Locy program read the transaction's snapshot.** They also saw what others had committed since. Changes that match only newer rows now do nothing: apply them in a new transaction. `ApplyResult` reports changes that matched nothing, for this or any other reason, in the new `facts_unmatched` and `warnings`; `facts_applied` no longer counts them.
 - **`tx.locy` and `tx.locy_with` use the rules of the session and the transaction**, as `tx.prepare_locy` does. They used the database's, so a rule registered on the database after the session was opened is no longer found. Open a new session, or register the rule on the transaction.
 - **A statement's timeout covers its planning on every route**, and a Cypher command of a Locy program is held to the program's remaining time and its `max_memory`.
 - **`session.cancel()` cancels the session's prepared Locy programs**, as it does prepared queries.

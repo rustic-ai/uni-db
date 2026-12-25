@@ -1147,6 +1147,8 @@ result = session.locy(program)
 with session.tx() as tx:
     apply_result = tx.apply(result.derived_fact_set)
     print(f"Applied {apply_result.facts_applied} facts")
+    for warning in apply_result.warnings:  # e.g. changes that matched nothing
+        print(warning.message)
     tx.commit()
 ```
 
@@ -1777,7 +1779,8 @@ Returned by `tx.apply()`.
 
 | Attribute | Type | Description |
 |-----------|------|-------------|
-| `.facts_applied` | `int` | Number of facts materialized |
+| `.facts_applied` | `int` | Changes applied, without the unmatched ones |
+| `.facts_unmatched` | `int` | Changes that did nothing, because what they match is not in the transaction's snapshot |
 | `.version_gap` | `int` | Version gap at apply time |
 
 ### Graph Element Types

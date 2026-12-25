@@ -8630,6 +8630,13 @@ commit landed between DERIVE evaluation and apply, it returns
 bound the gap with `.max_version_gap(n)`. DERIVE inside `tx.locy()` does
 not need this check — its reads are in the transaction's read-set.
 
+`ApplyResult::facts_unmatched` counts the changes that did nothing because their
+`MATCH` found no row in the transaction's snapshot, and `warnings` says so. Only a
+statement that left the buffer's `mutation_count` as it was is asked
+(`match_counts` in `transaction.rs`: its clauses before the first write, with
+`RETURN count(*)`), so an ordinary replay runs no extra query, and a `MERGE` that
+found its match counts as applied.
+
 ## Session API
 
 Sessions are the primary read scope. Create via `db.session()` (sync, infallible).

@@ -29,11 +29,12 @@ use crate::shutdown::ShutdownHandle;
 use uni_common::core::name_claims::FreeNames;
 use uni_common::core::names::{self, NameKind};
 use uni_common::{Result, UniError};
+use uni_cypher::ast::{Clause, Expr, Query, ReturnClause, ReturnItem, Statement};
 use uni_locy::DerivedFactSet;
 use uni_plugin::traits::trigger::TriggerContext;
 
 use crate::api::locy_result::LocyResult;
-use uni_query::{ExecuteResult, ProfileOutput, QueryCursor, QueryResult, Row, Value};
+use uni_query::{ExecuteResult, ProfileOutput, QueryCursor, QueryResult, QueryWarning, Row, Value};
 
 /// Snapshot of L0 mutation state, used for before/after comparison in execute operations.
 struct L0Snapshot {
@@ -840,29 +841,62 @@ impl Transaction {
     /// while the pre-flight staleness guard remains a clean (non-poisoning)
     /// early return.
     async fn replay_facts(&self, derived: DerivedFactSet, version_gap: u64) -> Result<ApplyResult> {
-        let mut facts_applied = 0;
+        let mut applied = ApplyResult {
+            facts_applied: 0,
+            facts_unmatched: 0,
+            version_gap,
+            warnings: Vec::new(),
+        };
         let cancel = self.cancel_scope(None, QueryType::Locy);
         // Each statement runs with the parameters the program was evaluated
         // with: a Cypher write command reading `$param` stored NULL when
         // replayed without them.
         let params = uni_common::Params::from(derived.mutation_params);
         let free_names = FreeNames::default();
+        let run = || StatementRun {
+            overrides: self.statement_overrides(None, None),
+            cancel: cancel.clone(),
+            tx: Some(self.view()),
+            free_names: free_names.clone(),
+            ..StatementRun::new(APPLY, params.clone())
+        };
         for query in derived.mutation_queries {
-            let run = StatementRun {
-                overrides: self.statement_overrides(None, None),
-                cancel: cancel.clone(),
-                tx: Some(self.view()),
-                free_names: free_names.clone(),
-                ..StatementRun::new(APPLY, params.clone())
-            };
-            self.db.run_ast(query, run).await?;
-            facts_applied += 1;
+            let counts = match_counts(&query);
+            let before = self.tx_l0.read().mutation_count;
+            let result = self.db.run_ast(query, run()).await?;
+            for warning in result.warnings() {
+                if !applied.warnings.contains(warning) {
+                    applied.warnings.push(warning.clone());
+                }
+            }
+            // Asked only of a statement that changed nothing, so of the state
+            // it ran on: a `MERGE` that found its edge did match.
+            let unchanged = self.tx_l0.read().mutation_count == before;
+            let mut unmatched = unchanged && counts.is_some();
+            for count in counts.into_iter().flatten().take_while(|_| unchanged) {
+                let counted = self.db.run_ast(count, run()).await?;
+                let rows = counted.rows().first().and_then(|row| row.values().first());
+                unmatched &= rows == Some(&Value::Int(0));
+            }
+            if unmatched {
+                applied.facts_unmatched += 1;
+            } else {
+                applied.facts_applied += 1;
+            }
         }
 
-        Ok(ApplyResult {
-            facts_applied,
-            version_gap,
-        })
+        if applied.facts_unmatched > 0 {
+            let total = applied.facts_applied + applied.facts_unmatched;
+            let message = format!(
+                "{} of {total} derived changes matched nothing in the transaction's snapshot and \
+                 were not applied: what they match was changed or deleted after they were \
+                 derived, or was committed after the transaction began",
+                applied.facts_unmatched
+            );
+            warn!(transaction_id = %self.id, version_gap, "{message}");
+            applied.warnings.push(QueryWarning::Other(message));
+        }
+        Ok(applied)
     }
 
     // ── Bulk Insert (admin convenience) ─────────────────────────────
@@ -2383,14 +2417,67 @@ impl<'a> TxQueryBuilder<'a> {
     }
 }
 
+/// The queries that count the rows `query` writes for: one for each branch of
+/// a `UNION`, made of the clauses before the first write.
+///
+/// `None` for a statement that writes without reading first, or whose rows
+/// cannot be counted without running a procedure or subquery again.
+fn match_counts(query: &Query) -> Option<Vec<Query>> {
+    match query {
+        Query::Single(statement) => {
+            let clauses = &statement.clauses;
+            let first_write = clauses.iter().position(Clause::is_write)?;
+            let reads = &clauses[..first_write];
+            if reads.is_empty() || reads.iter().any(|c| matches!(c, Clause::Call(_))) {
+                return None;
+            }
+            let mut clauses = reads.to_vec();
+            clauses.push(Clause::Return(ReturnClause {
+                distinct: false,
+                items: vec![ReturnItem::Expr {
+                    expr: Expr::FunctionCall {
+                        name: "count".to_owned(),
+                        args: vec![Expr::Wildcard],
+                        distinct: false,
+                        window_spec: None,
+                    },
+                    alias: Some("matched".to_owned()),
+                    source_text: None,
+                }],
+                order_by: None,
+                skip: None,
+                limit: None,
+            }));
+            Some(vec![Query::Single(Statement { clauses })])
+        }
+        Query::Union { left, right, .. } => {
+            let mut counts = match_counts(left)?;
+            counts.extend(match_counts(right)?);
+            Some(counts)
+        }
+        Query::Schema(_) | Query::Explain(_) | Query::TimeTravel { .. } => None,
+    }
+}
+
 /// Result of applying a `DerivedFactSet` to a transaction.
 #[derive(Debug)]
 pub struct ApplyResult {
-    /// Number of mutation queries replayed.
+    /// Number of derived changes replayed, without [`Self::facts_unmatched`].
+    ///
+    /// A `MERGE` that found what it would have created counts.
     pub facts_applied: usize,
+    /// Number of derived changes that did nothing, because what they match is
+    /// not in the transaction's snapshot; [`Self::warnings`] then says so.
+    ///
+    /// A change that calls a procedure or a subquery before it writes is
+    /// always counted as applied.
+    pub facts_unmatched: usize,
     /// Number of versions that committed between DERIVE evaluation and apply.
     /// 0 means the data was fresh.
     pub version_gap: u64,
+    /// What the replayed statements warned of, each once, and that some of them
+    /// matched nothing.
+    pub warnings: Vec<QueryWarning>,
 }
 
 /// Builder for applying a `DerivedFactSet` with staleness controls.

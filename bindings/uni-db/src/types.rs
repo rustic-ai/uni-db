@@ -2122,16 +2122,20 @@ impl PyExecuteResult {
 #[pyclass(get_all, name = "ApplyResult", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyApplyResult {
+    /// Changes applied, without `facts_unmatched`.
     pub facts_applied: usize,
+    /// Changes that did nothing: what they match is not in the snapshot.
+    pub facts_unmatched: usize,
     pub version_gap: u64,
+    pub warnings: Vec<PyQueryWarning>,
 }
 
 #[pymethods]
 impl PyApplyResult {
     fn __repr__(&self) -> String {
         format!(
-            "ApplyResult(facts={}, version_gap={})",
-            self.facts_applied, self.version_gap
+            "ApplyResult(facts={}, unmatched={}, version_gap={})",
+            self.facts_applied, self.facts_unmatched, self.version_gap
         )
     }
 }
