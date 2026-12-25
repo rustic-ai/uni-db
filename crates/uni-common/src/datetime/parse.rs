@@ -862,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "thousands of texts: too many for Miri")]
     fn the_plain_forms_read_as_every_form_does() {
         let dates = [
             "2020-01-01",

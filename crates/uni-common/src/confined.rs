@@ -201,6 +201,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no O_PATH, O_DIRECTORY or O_NOFOLLOW")]
     fn writes_replaces_and_reads_a_file() {
         let (_dir, root) = root();
         let file = resolve(&root.join("f")).unwrap();
@@ -223,6 +224,7 @@ mod tests {
 
     /// What stands at a checked path may have changed since.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no O_PATH, O_DIRECTORY or O_NOFOLLOW")]
     fn a_link_that_appears_after_the_check_is_refused() {
         let (_dir, root) = root();
         std::fs::create_dir(root.join("out")).unwrap();
@@ -237,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no O_PATH, O_DIRECTORY or O_NOFOLLOW")]
     fn only_regular_files_are_opened() {
         let (_dir, root) = root();
         assert!(read(&root).is_err());

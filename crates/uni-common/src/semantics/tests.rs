@@ -360,7 +360,8 @@ fn spec_equals(a: &Value, b: &Value) -> Option<bool> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(20_000))]
+    // Miri interprets every case: thousands of them take hours there.
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 20_000 }))]
 
     #[test]
     fn equality_is_the_reference_and_the_keys((a, b) in pair()) {
@@ -438,6 +439,7 @@ const F: Option<bool> = Some(false);
 
 /// Every pair of [`atoms`], which the generator meets only by chance.
 #[test]
+#[cfg_attr(miri, ignore = "every pair of values: too many for Miri")]
 fn atoms_agree_pairwise() {
     for a in atoms() {
         for b in atoms() {

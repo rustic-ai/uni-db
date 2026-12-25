@@ -521,7 +521,7 @@ mod tests {
         // largest divisor instead would silently build a 1-byte-per-vector index
         // with dismal recall, which is the failure mode this whole change exists
         // to remove. Note this is unchanged from the previous fixed default.
-        for dim in 128usize..4096 {
+        for dim in 128usize..if cfg!(miri) { 512 } else { 4096 } {
             let sub = default_sub_vectors(Some(dim)) as usize;
             assert!(
                 dim.is_multiple_of(sub) || sub == 16,

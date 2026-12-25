@@ -253,7 +253,8 @@ fn value_for(declared: &DataType) -> BoxedStrategy<Value> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4096))]
+    // Miri interprets every case: thousands of them take hours there.
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 4096 }))]
 
     /// A declared column keeps what its type admits and refuses the rest.
     #[test]

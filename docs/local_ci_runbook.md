@@ -293,7 +293,7 @@ MIRIFLAGS="-Zmiri-disable-isolation" \
   cargo +nightly-2026-07-11 miri test -p uni-common --lib --tests \
   -- --test-threads=1 --skip 'muvera::'
 ```
-Budget ~4 min warm for all three; `uni-sparse-vector`'s proptest target alone was
+Budget ~10 min warm for all three (2026-12-25: `uni-common` 6 min); `uni-sparse-vector`'s proptest target alone was
 3 min 17 s on a 22-core box on 2026-09-05 (single sample, so treat it as an order
 of magnitude, not a threshold). Two older numbers are still quoted elsewhere and
 both understate it: `pr.yml`'s 1 min 41 s predates the sparse proptests actually

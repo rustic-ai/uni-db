@@ -1249,7 +1249,11 @@ mod tests {
         vec![
             Value::List(vec![]),
             Value::Map(HashMap::new()),
-            Value::List((0..300).map(Value::Int).collect()),
+            Value::List(
+                (0..if cfg!(miri) { 20 } else { 300 })
+                    .map(Value::Int)
+                    .collect(),
+            ),
             Value::Vector(vec![1.0, -2.5]),
             Value::Node(node(1)),
             Value::Edge(edge.clone()),
@@ -1265,7 +1269,7 @@ mod tests {
     #[test]
     fn a_value_of_three_levels_is_encoded_as_before_7() {
         for sample in samples() {
-            for depth in 0..3 {
+            for depth in 0..if cfg!(miri) { 2 } else { 3 } {
                 let v = wrap(sample.clone(), depth);
                 if nests_past(&v, ARRAY_CHILD_LEVELS + 1) {
                     continue;
@@ -1278,8 +1282,10 @@ mod tests {
 
     #[test]
     fn an_older_encoding_decodes_and_recanonicalizes() {
+        // The older form doubles with each level; Miri interprets every byte.
+        let levels = if cfg!(miri) { 2 } else { 8 };
         for sample in samples() {
-            for depth in 0..8 {
+            for depth in 0..levels {
                 let v = wrap(sample.clone(), depth);
                 let (old, new) = (encode_before_7(&v), encode(&v));
                 assert_eq!(decode(&old).unwrap(), v);
@@ -1796,13 +1802,14 @@ mod handle_tests {
     /// however large the value is, so replicating it costs nothing.
     #[test]
     fn a_handle_blob_does_not_grow_with_the_value() {
+        let len = if cfg!(miri) { 500 } else { 10_000 };
         let scope = HandleScope::new();
         let small = scope.register(Arc::new(list_of(1)));
-        let large = scope.register(Arc::new(list_of(10_000)));
+        let large = scope.register(Arc::new(list_of(len)));
         assert_eq!(encode_handle(small).len(), HANDLE_LEN);
         assert_eq!(encode_handle(large).len(), HANDLE_LEN);
         assert!(
-            encode(&list_of(10_000)).len() > 10_000,
+            encode(&list_of(len)).len() > len,
             "the inline encoding is what we are avoiding"
         );
     }
