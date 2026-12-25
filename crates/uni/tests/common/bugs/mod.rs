@@ -322,3 +322,6 @@ pub mod equal_values_are_one;
 // A crash between a flush's tables and its manifest, for names no file name holds.
 #[cfg(all(unix, feature = "failpoints"))]
 pub mod long_names_crash_recovery;
+
+// A null is one group, however it was stored or computed.
+pub mod nulls_are_one_group;

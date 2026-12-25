@@ -6636,18 +6636,22 @@ impl DistinctAccumulator {
     /// membership only: the tuple kept is the first one seen, as
     /// `RETURN DISTINCT` keeps it.
     fn key_of(&self, tuple: &[ScalarValue]) -> DFResult<Vec<u8>> {
+        /// Null, encoded or a null cell: a length no key has.
+        const NULL_KEY: [u8; 8] = u64::MAX.to_le_bytes();
         let mut key = Vec::with_capacity(16 * tuple.len());
         for (value, &cypher_value) in tuple.iter().zip(&self.cypher_values) {
             match value {
                 // A long value is a reference, whose key is kept beside it.
                 ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
-                    let own = canonical_cypher_value_key(bytes)?;
-                    let own = own.as_deref().unwrap_or(bytes);
-                    key.extend_from_slice(&(own.len() as u64).to_le_bytes());
-                    key.extend_from_slice(own);
+                    match canonical_cypher_value_key(bytes)? {
+                        Some(own) => {
+                            key.extend_from_slice(&(own.len() as u64).to_le_bytes());
+                            key.extend_from_slice(&own);
+                        }
+                        None => key.extend_from_slice(&NULL_KEY),
+                    }
                 }
-                // An encoded null has a key; this is another null.
-                null if null.is_null() => key.extend_from_slice(&u64::MAX.to_le_bytes()),
+                null if null.is_null() => key.extend_from_slice(&NULL_KEY),
                 ScalarValue::LargeBinary(Some(bytes)) => {
                     uni_common::semantics::push_key(&Value::Bytes(bytes.clone()), &mut key);
                 }

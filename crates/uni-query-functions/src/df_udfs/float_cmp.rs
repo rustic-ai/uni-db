@@ -27,6 +27,7 @@
 
 use super::*;
 use arrow::compute::kernels::cast::cast;
+use std::borrow::Cow;
 use uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
 use uni_common::cypher_value_codec::is_handle;
 
@@ -401,14 +402,18 @@ impl ScalarUDFImpl for CypherFloatKeyUdf {
 const BUILT_KEY: u8 = 0xFE;
 const DIGEST_KEY: u8 = 0xFF;
 
-/// The grouping key of an encoded value, or `None` when `bytes` is its own.
+/// The grouping key of an encoded value, or `None` for null.
 ///
 /// Two values have one key exactly when they are equivalent
 /// ([`uni_common::semantics::equivalence_key`]). Text, booleans, bytes,
 /// integers and temporal values without a zone have one encoding each, so
-/// theirs is the key and nothing is decoded; a float an integer equals is keyed as the integer. Any other value
-/// is keyed by the semantics module, and so is a long text. Bytes that do not
-/// decode are their own key.
+/// theirs is the key, borrowed, and nothing is decoded; a float an integer
+/// equals is keyed as the integer. Any other value is keyed by the semantics
+/// module, and so is a long text. Bytes that do not decode are their own key.
+///
+/// A null has no key however it is written: as the codec's null, or as the
+/// empty cell of a deleted row. It is then one group with a null cell, and
+/// `count(DISTINCT x)` passes it over.
 ///
 /// A key of [`INTERN_MIN_BYTES`] or more is replaced by its digest, whether the
 /// value came inline or as a handle. The key of a handle is computed once and
@@ -418,7 +423,7 @@ const DIGEST_KEY: u8 = 0xFF;
 /// # Errors
 ///
 /// For a handle that does not resolve.
-pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Vec<u8>>> {
+pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Cow<'_, [u8]>>> {
     use uni_common::cypher_value_codec::{decode, resolve_handle};
 
     let external =
@@ -428,30 +433,44 @@ pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Vec<u8>>> {
     if is_handle(bytes)
         && let Some(entry) = resolve_handle(bytes).map_err(external)?
     {
+        // No key is empty, so an empty one says that the value is null.
         let key = entry
-            .group_key(|value| built_key(&value))
+            .group_key(|value| built_key(&value).unwrap_or_default())
             .map_err(external)?;
-        return Ok(Some(key.to_vec()));
+        return Ok((!key.is_empty()).then(|| Cow::Owned(key.to_vec())));
     }
-    if !may_need_key(bytes) {
+    if holds_null(bytes) {
         return Ok(None);
     }
-    Ok(decode(bytes).ok().map(|value| built_key(&value)))
+    if !may_need_key(bytes) {
+        return Ok(Some(Cow::Borrowed(bytes)));
+    }
+    Ok(match decode(bytes) {
+        Ok(value) => built_key(&value).map(Cow::Owned),
+        Err(_) => Some(Cow::Borrowed(bytes)),
+    })
 }
 
-/// The grouping key of `value`, the same however the value was carried.
-fn built_key(value: &Value) -> Vec<u8> {
+/// Whether a cell that is not null holds a null all the same: the codec's, or
+/// nothing at all, which fills a deleted row.
+fn holds_null(bytes: &[u8]) -> bool {
+    bytes.is_empty() || uni_common::cypher_value_codec::is_null(bytes)
+}
+
+/// The grouping key of `value`, the same however the value was carried; `None`
+/// for null.
+fn built_key(value: &Value) -> Option<Vec<u8>> {
     use uni_common::TemporalValue as T;
     use uni_common::cypher_value_codec::encode;
 
     let integer = match value {
+        Value::Null => return None,
         Value::Float(f) => uni_common::f64_to_exact_i64(*f),
         _ => None,
     };
     let own = match value {
         // These kinds are the ones `may_need_key` answers `false` for.
-        Value::Null
-        | Value::Bool(_)
+        Value::Bool(_)
         | Value::Int(_)
         | Value::String(_)
         | Value::Bytes(_)
@@ -468,26 +487,26 @@ fn built_key(value: &Value) -> Vec<u8> {
         },
     };
     if own.len() < INTERN_MIN_BYTES {
-        return own;
+        return Some(own);
     }
     let mut key = Vec::with_capacity(1 + blake3::OUT_LEN);
     key.push(DIGEST_KEY);
     key.extend_from_slice(blake3::hash(&own).as_bytes());
-    key
+    Some(key)
 }
 
-/// Whether [`canonical_cypher_value_key`] may differ from `bytes` themselves.
+/// Whether the key of the value in `bytes` may differ from `bytes`, or be
+/// missing because the value is null.
 fn may_need_key(bytes: &[u8]) -> bool {
     use uni_common::cypher_value_codec::{
         TAG_BOOL, TAG_BYTES, TAG_DATE, TAG_DURATION, TAG_INT, TAG_LOCALDATETIME, TAG_LOCALTIME,
-        TAG_NULL, TAG_STRING,
+        TAG_STRING,
     };
     bytes.len() >= INTERN_MIN_BYTES
         || !matches!(
             bytes.first(),
-            None | Some(
-                &(TAG_NULL
-                    | TAG_BOOL
+            Some(
+                &(TAG_BOOL
                     | TAG_INT
                     | TAG_STRING
                     | TAG_BYTES
@@ -508,7 +527,8 @@ pub const CYPHER_VALUE_KEY_UDF: &str = "_cypher_value_key";
 ///
 /// An encoded value goes through [`canonical_cypher_value_key`]. A native list,
 /// vector, map or zoned datetime ([`nested_value_needs_key`]) is keyed as the
-/// value it holds, whose native form differs between equivalent values.
+/// value it holds, whose native form differs between equivalent values. A null
+/// has a null key.
 pub fn create_cypher_value_key_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherValueKeyUdf {
         signature: Signature::any(1, Volatility::Immutable),
@@ -556,7 +576,7 @@ fn typed_cell_key(array: &ArrayRef, row: usize) -> DFResult<Option<Vec<u8>>> {
     if array.is_null(row) {
         return Ok(None);
     }
-    Ok(Some(built_key(&get_value_from_array(array, row, None)?)))
+    Ok(built_key(&get_value_from_array(array, row, None)?))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -586,7 +606,7 @@ impl ScalarUDFImpl for CypherValueKeyUdf {
         match arg {
             ColumnarValue::Scalar(ScalarValue::LargeBinary(v)) => {
                 let key = match v {
-                    Some(b) => Some(canonical_cypher_value_key(b)?.unwrap_or_else(|| b.clone())),
+                    Some(b) => canonical_cypher_value_key(b)?.map(Cow::into_owned),
                     None => None,
                 };
                 Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(key)))
@@ -603,10 +623,7 @@ impl ScalarUDFImpl for CypherValueKeyUdf {
                 }
                 let out: LargeBinaryArray = a
                     .iter()
-                    .map(|v| {
-                        v.map(|b| Ok(canonical_cypher_value_key(b)?.unwrap_or_else(|| b.to_vec())))
-                            .transpose()
-                    })
+                    .map(|v| v.map_or(Ok(None), canonical_cypher_value_key))
                     .collect::<DFResult<_>>()?;
                 Ok(ColumnarValue::Array(Arc::new(out)))
             }
@@ -623,11 +640,12 @@ pub const CYPHER_FIRST_SEEN_UDAF: &str = "_cypher_first_seen";
 /// Build the `_cypher_first_seen` aggregate: the first value its group saw.
 ///
 /// Grouping on [`canonical_cypher_value_key`] makes `1` and `1.0` one group,
-/// but the key itself is not a value the query produced. openCypher keeps one of the equal values; uni keeps the first
-/// one seen, so `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is `1.0`. A
-/// `CypherValue` group key is grouped on its canonical key and emitted through
-/// this aggregate over the original column. The output field is the input
-/// field, metadata included.
+/// but the key itself is not a value the query produced. openCypher keeps one
+/// of the equal values; uni keeps the first one seen, so
+/// `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is `1.0`. A `CypherValue` group key
+/// is grouped on its canonical key and emitted through this aggregate over the
+/// original column. The output field is the input field, metadata included. A
+/// null comes out as a null cell, however it was encoded.
 pub fn create_cypher_first_seen_udaf() -> datafusion::logical_expr::AggregateUDF {
     datafusion::logical_expr::AggregateUDF::from(CypherFirstSeenUdaf {
         signature: Signature::any(1, Volatility::Immutable),
@@ -670,6 +688,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
         Ok(Box::new(FirstSeenAccumulator {
             first: None,
             absent: ScalarValue::try_from(acc_args.return_field.data_type())?,
+            encoded: !is_raw_bytes(&acc_args.return_field),
         }))
     }
 
@@ -699,6 +718,23 @@ struct FirstSeenAccumulator {
     first: Option<ScalarValue>,
     /// The null of the column's type, for a group no row reached.
     absent: ScalarValue,
+    /// Whether a `LargeBinary` cell is an encoded value rather than raw bytes.
+    encoded: bool,
+}
+
+impl FirstSeenAccumulator {
+    /// Row `row` of `array`, holding none of the batch it came from.
+    fn owned(&self, array: &ArrayRef, row: usize) -> DFResult<ScalarValue> {
+        let mut value = ScalarValue::try_from_array(array, row)?;
+        if self.encoded
+            && let ScalarValue::LargeBinary(Some(bytes)) = &value
+            && holds_null(bytes)
+        {
+            return Ok(self.absent.clone());
+        }
+        value.compact();
+        Ok(value)
+    }
 }
 
 impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
@@ -707,7 +743,7 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
             && let Some(arr) = values.first()
             && !arr.is_empty()
         {
-            self.first = Some(owned_scalar(arr, 0)?);
+            self.first = Some(self.owned(arr, 0)?);
         }
         Ok(())
     }
@@ -730,7 +766,7 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
                 ))
             })?;
         if let Some(i) = (0..seen.len()).find(|&i| seen.is_valid(i) && seen.value(i)) {
-            self.first = Some(owned_scalar(values, i)?);
+            self.first = Some(self.owned(values, i)?);
         }
         Ok(())
     }
@@ -747,13 +783,6 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
     fn size(&self) -> usize {
         std::mem::size_of_val(self) + self.first.as_ref().map_or(0, ScalarValue::size)
     }
-}
-
-/// Row `row` of `array`, holding none of the batch it came from.
-fn owned_scalar(array: &ArrayRef, row: usize) -> DFResult<ScalarValue> {
-    let mut value = ScalarValue::try_from_array(array, row)?;
-    value.compact();
-    Ok(value)
 }
 
 #[cfg(test)]
@@ -866,6 +895,27 @@ mod tests {
         }
     }
 
+    /// A null has no key, whether it is a null cell, the codec's null or the
+    /// empty cell of a deleted row; a list holding one has.
+    #[test]
+    fn a_null_has_no_key_however_encoded() {
+        use uni_common::cypher_value_codec::encode;
+        let null = encode(&Value::Null);
+        let list = encode(&Value::List(vec![Value::Null]));
+        let cells: [Option<&[u8]>; 4] = [None, Some(&null), Some(&[]), Some(&list)];
+        let blobs: ArrayRef = Arc::new(LargeBinaryArray::from_iter(cells));
+        let keys = key_of(blobs);
+        assert_eq!(keys[..3], [None, None, None]);
+        assert!(keys[3].is_some());
+        // No other cell of this column needs a key.
+        let plain: ArrayRef = Arc::new(LargeBinaryArray::from_iter([
+            Some(encode(&Value::Int(1))),
+            Some(null),
+        ]));
+        let keys = key_of(plain);
+        assert_eq!(keys, [Some(encode(&Value::Int(1))), None]);
+    }
+
     const SAMPLES: [f64; 8] = [
         -0.0,
         0.0,
@@ -925,7 +975,7 @@ mod tests {
         use uni_common::cypher_value_codec::encode;
         let key = |v: &Value| {
             let b = encode(v);
-            canonical_cypher_value_key(&b).unwrap().unwrap_or(b)
+            canonical_cypher_value_key(&b).unwrap().map(Cow::into_owned)
         };
         assert_eq!(key(&Value::Float(-0.0)), key(&Value::Float(0.0)));
         assert_eq!(key(&Value::Float(-f64::NAN)), key(&Value::Float(f64::NAN)));
@@ -940,11 +990,10 @@ mod tests {
             ]))
         );
         assert_ne!(key(&Value::Float(1.0)), key(&Value::Float(-1.0)));
-        assert!(
-            canonical_cypher_value_key(&encode(&Value::Int(3)))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            canonical_cypher_value_key(&encode(&Value::Int(3))).unwrap(),
+            Some(Cow::Borrowed(_))
+        ));
         assert_eq!(key(&Value::Float(3.0)), key(&Value::Int(3)));
         assert_ne!(key(&Value::Float(2.5)), key(&Value::Float(3.5)));
     }
@@ -1016,7 +1065,9 @@ mod tests {
         values.extend(nested);
         let key = |v: &Value| {
             let bytes = encode(v);
-            canonical_cypher_value_key(&bytes).unwrap().unwrap_or(bytes)
+            canonical_cypher_value_key(&bytes)
+                .unwrap()
+                .map(Cow::into_owned)
         };
         for a in &values {
             for b in &values {
