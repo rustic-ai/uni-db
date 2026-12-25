@@ -1483,7 +1483,8 @@ impl Executor {
             transaction: self.transaction_l0_override.as_ref(),
             view: self.read_snapshot.as_ref(),
         };
-        writer.change_property(&change, &running).await
+        // Boxed: it holds the state of a flush and of the storage step.
+        Box::pin(writer.change_property(&change, &running)).await
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush

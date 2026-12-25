@@ -6639,18 +6639,7 @@ impl Writer {
     /// began in is gone. The property is not declared, or cannot have the new
     /// name. Refused on a fork. Otherwise any failing step; from the intent on
     /// this handle serves nothing any more, and reopening settles the change.
-    pub fn change_property<'a>(
-        &'a self,
-        change: &'a PropertyChange,
-        running: &'a RunningStatement<'a>,
-    ) -> futures::future::BoxFuture<'a, Result<()>> {
-        // Boxed here, where the lifetimes are known: the compiler can't show
-        // that the bare future is `Send` inside the executor's own.
-        Box::pin(self.change_property_in_turn(change, running))
-    }
-
-    /// The steps of [`Self::change_property`].
-    async fn change_property_in_turn(
+    pub async fn change_property(
         &self,
         change: &PropertyChange,
         running: &RunningStatement<'_>,
@@ -6869,11 +6858,15 @@ impl Writer {
         change: &PropertyChange,
         running: &RunningStatement<'_>,
     ) -> Result<()> {
-        let read = running
+        // Collected: the lazy iterator, held across an await, is not `Send` for
+        // every lifetime.
+        let buffers: Vec<&Arc<RwLock<L0Buffer>>> = running
             .view
             .into_iter()
-            .flat_map(|view| std::iter::once(&view.main).chain(view.extra.oldest_first()));
-        for buffer in read.chain(running.transaction) {
+            .flat_map(|view| std::iter::once(&view.main).chain(view.extra.oldest_first()))
+            .chain(running.transaction)
+            .collect();
+        for buffer in buffers {
             let labels = self.labels_for(buffer).await?;
             let schema = self.storage.schema_manager().schema();
             buffer.write().change_property(&schema, change, &labels);
