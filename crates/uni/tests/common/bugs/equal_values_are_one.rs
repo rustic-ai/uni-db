@@ -48,29 +48,28 @@ async fn merge_finds_a_point_and_an_instant() -> Result<()> {
         .apply()
         .await?;
     let point = "point({x: 1.0, y: 2.0})";
-    for label in ["Declared", "Loose"] {
-        for (key, stored, sought) in [("at", point, point), ("t", UTC, OFFSET)] {
-            let merge = format!("UNWIND range(1, 3) AS i MERGE (n:{label} {{{key}: {sought}}})");
-            let count = format!("MATCH (n:{label}) WHERE n.{key} IS NOT NULL RETURN count(*)");
-            run(&db, &format!("CREATE (:{label} {{{key}: {stored}}})")).await?;
-            run(&db, &merge).await?;
-            assert_eq!(column(&db, &count).await?, [Value::Int(1)], "{merge}");
-            db.flush().await?;
-            run(&db, &merge).await?;
-            assert_eq!(
-                column(&db, &count).await?,
-                [Value::Int(1)],
-                "{merge}, flushed"
-            );
-        }
-        run(
-            &db,
-            &format!("MERGE (:{label} {{at: point({{x: 2.0, y: 1.0}})}})"),
-        )
-        .await?;
-        let points = format!("MATCH (n:{label}) WHERE n.at IS NOT NULL RETURN count(*)");
-        assert_eq!(column(&db, &points).await?, [Value::Int(2)], "{label}");
+    // A point has no undeclared form.
+    for (label, key, stored, sought) in [
+        ("Declared", "at", point, point),
+        ("Declared", "t", UTC, OFFSET),
+        ("Loose", "t", UTC, OFFSET),
+    ] {
+        let merge = format!("UNWIND range(1, 3) AS i MERGE (n:{label} {{{key}: {sought}}})");
+        let count = format!("MATCH (n:{label}) WHERE n.{key} IS NOT NULL RETURN count(*)");
+        run(&db, &format!("CREATE (:{label} {{{key}: {stored}}})")).await?;
+        run(&db, &merge).await?;
+        assert_eq!(column(&db, &count).await?, [Value::Int(1)], "{merge}");
+        db.flush().await?;
+        run(&db, &merge).await?;
+        assert_eq!(
+            column(&db, &count).await?,
+            [Value::Int(1)],
+            "{merge}, flushed"
+        );
     }
+    run(&db, "MERGE (:Declared {at: point({x: 2.0, y: 1.0})})").await?;
+    let points = "MATCH (n:Declared) WHERE n.at IS NOT NULL RETURN count(*)";
+    assert_eq!(column(&db, points).await?, [Value::Int(2)]);
     Ok(())
 }
 
@@ -179,11 +178,11 @@ async fn windows_order_values_of_any_type() -> Result<()> {
 #[tokio::test]
 async fn simple_case_compares_values() -> Result<()> {
     let db = Uni::in_memory().build().await?;
-    run(&db, "CREATE (:C {l: [1, 2], m: {a: 1}, n: 1})").await?;
+    run(&db, "CREATE (:C {l: [1, 2], n: 1})").await?;
     for (subject, when, same) in [
         ("c.l", "[1.0, 2]", true),
         ("c.l", "[1, 3]", false),
-        ("c.m", "{a: 1.0}", true),
+        ("{a: c.n}", "{a: 1.0}", true),
         ("c.n", "1.0", true),
         ("c.n", "'1'", false),
         ("[null]", "[null]", false),
