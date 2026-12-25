@@ -139,7 +139,11 @@ A refused install, removal or reload raises `UniPluginError` (a subclass of
 refusal tag, e.g. `"already_installed"`, `"in_use"`). Subclasses narrow it:
 `UniPluginInitError` (init failed), `UniPluginInUseError` (another plugin
 depends on it), `UniPluginDependencyError` (a dependency is missing) and
-`UniPluginAbiError` (ABI range unsupported).
+`UniPluginAbiError` (ABI range unsupported). A plugin that asks for more than its
+limits has the reason `"limit_above_host"`.
+
+A call that goes over a limit raises `UniPluginLimitError` (also a `UniError`) with
+`.plugin` and `.limit`, the `plugin_limits` key that sets it.
 
 ```python
 from uni_db import UniPluginError
@@ -372,36 +376,28 @@ the Python plugin loaders, the decorator surface, and the CLI, which warns).
 
 ### Resource quotas
 
-Quota variants carry a numeric bound.
+Quotas carry a number, so `Capability::parse_grant` rejects a bare quota name. In
+Python the number goes into the `limits` of the load. In a manifest's
+`capabilities:` list it is `value`: `{"kind": "memory-bytes", "value": 1048576}`.
 
-Quotas carry a value and cannot be requested as a bare grant string;
-`Capability::parse_grant` rejects a quota name. In a manifest's `capabilities:`
-list the number is `value`: `{"kind": "memory-bytes", "value": 1048576}`.
+A quota is a ceiling. The host's holds for a plugin that does not mention it, a
+plugin may ask for less, and one that asks for more than the host allows is refused
+(`limit_above_host`). [Quotas](trust-and-capabilities.md#quotas) has the defaults
+and what each runtime can enforce.
 
-A quota is a ceiling. The lower of the plugin's and the host's value holds, and
-the host's holds for a plugin that does not mention it. A quota only the plugin
-names is dropped; the host's default applies.
-
-| Name | Bound | Limits |
-| --- | --- | --- |
-| `MemoryBytes` | `u64` | Max wasm linear memory per instance. |
-| `FuelPerCall` | `u64` | Max wasmtime fuel per call. |
-| `WallClockMillisPerCall` | `u64` | Max wall-clock milliseconds per call. |
-| `ConcurrentInstances` | `u32` | Max concurrent instances in the wasm pool. |
-| `TotalMemoryBytes` | `u64` | Max total memory across all instances. |
-| `MaxResultRows` | `u64` | Cap on rows yielded by a procedure. |
-| `GraphComputeWork` | `u64` | Max GraphCompute work budget (kernel operations) per algorithm call. |
-| `GraphComputeArenaBytes` | `u64` | Max GraphCompute handle-arena bytes per algorithm call. |
-| `BackgroundJob` | `max_concurrent: u32` | Background / scheduled jobs; a registration gate that carries a concurrency quota. |
-
-Enforced today: `FuelPerCall` and `MemoryBytes` (Rhai from the granted
-capability; the WASM Component Model and Extism loaders from their manifest
-fields and defaults, lowered to a granted quota); `GraphComputeWork` and `GraphComputeArenaBytes` (the GraphCompute
-bridge reads them for every guest algorithm call); and `WallClockMillisPerCall`
-(the GraphCompute deadline, the ceiling on host HTTP request timeouts, and on
-the per-call timeout of WASM Component Model and Extism plugins).
-`ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are recognized but
-not yet enforced.
+| Name | Bound | Limits | Key in `limits` |
+| --- | --- | --- | --- |
+| `WallClockMillisPerCall` | `u64` | Wall-clock milliseconds of one call. Also the GraphCompute deadline and the ceiling on host HTTP timeouts. | `call_timeout` (seconds) |
+| `FuelPerCall` | `u64` | Rhai operations of one script function call, or WebAssembly fuel of one call. | `fuel_per_call` |
+| `MemoryBytes` | `u64` | Memory of one WebAssembly instance, or of one Rhai value. | `max_memory_bytes` |
+| `MaxOutputBytes` | `u64` | Bytes one call may return. | `max_output_bytes` |
+| `MaxCallDepth` | `u32` | Rhai script functions active at once, at most 64. | `max_call_depth` |
+| `ConcurrentInstances` | `u32` | Calls of the plugin at once. | `max_concurrent_calls` |
+| `TotalMemoryBytes` | `u64` | Memory of all WebAssembly instances of the plugin together. | |
+| `MaxResultRows` | `u64` | Rows one procedure call may return. | |
+| `GraphComputeWork` | `u64` | GraphCompute work budget (kernel operations) per algorithm call. | |
+| `GraphComputeArenaBytes` | `u64` | GraphCompute handle-arena bytes per algorithm call. | |
+| `BackgroundJob` | `max_concurrent: u32` | Background / scheduled jobs; a registration gate that carries a concurrency quota. | |
 
 > **Contract for adding a capability.** `Capability::grant_name` is an exhaustive
 > match with no wildcard arm, and the `every_variant_classified_exactly_once`

@@ -10773,10 +10773,10 @@ A hybrid store has one host, and commits not yet flushed live only in its local 
 Plugins are **not** configured through `UniConfig` — there is no `PluginConfig` struct. A plugin's privileges and resource envelope are set per load through its **capability grant set** and **manifest verification**:
 
 - **Host grants.** Each `load_*` call (and `uni plugin install --grants …`, and Python `grants=…`) supplies the capabilities the host is willing to grant. The plugin's *effective* set is `declared ∩ granted`; anything denied is reported back (sandboxed loaders expose `denied_capabilities`) and the corresponding host functions are not linked. Grant the minimum — `[ScalarFn]` is enough for a pure-compute fn.
-- **Resource quotas** ride on the same capability mechanism: `FuelPerCall(n)`, `WallClockMillisPerCall(n)`, `MemoryBytes(n)`, `ConcurrentInstances(n)`, `MaxResultRows(n)`.
+- **Resource quotas** ride on the same capability mechanism: `FuelPerCall(n)`, `WallClockMillisPerCall(n)`, `MemoryBytes(n)`, `MaxOutputBytes(n)`, `MaxCallDepth(n)`, `ConcurrentInstances(n)`, `MaxResultRows(n)`.
 - **Trust.** `verify_hash_pin` checks a Blake3 `hash` in the manifest; `verify_signed_manifest` performs Ed25519 verification against a `TrustRoot` (Ed25519 verification is **always compiled in** — a non-optional dependency, no feature flag). The host policy — `SignaturePolicy ∈ { Disabled, WarnIfUnsigned, RequireSigned }` plus the trust root of allowed keys — is configured via `Uni::open(...).plugin_trust(PluginTrustConfig { signature_policy, trust_root })`, a builder-level runtime object (`TrustRoot` is neither `Clone` nor `Serialize`, so it can't live in `UniConfig`). The default is `Disabled` + empty root — accept everything, as before. It is **enforced today on the compile-time `add_plugin` path**: under `RequireSigned`, an unsigned manifest or an untrusted key is rejected. Trust is the first install check; the ABI, scope, duplicate-id, dependency, manifest-consistency and `init()` steps follow (see [Plugin Lifecycle & Teardown](#plugin-lifecycle--teardown)). The sandboxed/scripted loader manifest formats (`ComponentManifest`, `ExtismPluginManifest`, …) do **not yet carry signature fields**, so enforcing the policy on WASM/Extism/Rhai/Python *loads* is the remaining plugin-signing work (tracked follow-up — the deferred Phase-D signing subsystem); for those, hash-pinning recorded at install is the durable control.
 
-There is intentionally **no global `PluginConfig` for grants or resource limits** — those are per-plugin capabilities resolved at load time (least privilege), not instance-wide defaults. The one instance-wide knob is the host **trust** policy (`plugin_trust`, above). See [Part XVII: Plugin Framework](#part-xvii-plugin-framework) for the capability model and manifest shape.
+Grants are per-plugin capabilities resolved at load time (least privilege), not instance-wide defaults. Two knobs are instance-wide: the host **trust** policy (`plugin_trust`, above) and `UniConfig::plugin_limits`, the default and the ceiling of the limits of every guest load. See [Part XVII: Plugin Framework](#part-xvii-plugin-framework) for the capability model and manifest shape.
 
 ---
 
@@ -11267,7 +11267,15 @@ The foundation crate is `uni-plugin` (traits, manifest, capability, registry, re
 **Call-time capabilities of algorithms.** `PluginRegistrar::limit_call_capabilities` narrows what `algorithm()` stores in `AlgorithmEntry` to the loader's `declared ∩ host_grants`; every loader calls it before registering entries.
 
 **Resource quotas:**
-`MemoryBytes(u64)`, `TotalMemoryBytes(u64)`, `FuelPerCall(u64)`, `WallClockMillisPerCall(u64)`, `ConcurrentInstances(u32)`, `MaxResultRows(u64)`, and the GraphCompute-specific `GraphComputeWork(u64)` (native-work budget) and `GraphComputeArenaBytes(u64)` (per-session handle-memory arena) — both fail-closed.
+`MemoryBytes(u64)`, `TotalMemoryBytes(u64)`, `FuelPerCall(u64)`, `WallClockMillisPerCall(u64)`, `MaxOutputBytes(u64)`, `MaxCallDepth(u32)`, `ConcurrentInstances(u32)`, `MaxResultRows(u64)`, and the GraphCompute-specific `GraphComputeWork(u64)` (native-work budget) and `GraphComputeArenaBytes(u64)` (per-session handle-memory arena) — both fail-closed.
+
+**Guest limits** (`uni_plugin::limits`): one policy for every loader.
+
+- `GuestLimits::resolve(runtime, plugin, grants, declared, declared_caps)` turns the host's quotas and the manifest's numbers into the limits in force. The host's quota replaces the runtime's default (`GuestRuntime::defaults`); the manifest may lower it and is refused above it (`PluginRefusal::LimitAboveHost`). A limit the runtime cannot enforce (`GuestRuntime::enforces`) or a zero fails the load. `within_policy` first holds the grants to `UniConfig::plugin_limits`.
+- `GuestLimits::begin` opens a `GuestCall` around each piece of guest code, `uni_manifest()` and a Python module body included. It counts the call against `max_concurrent_calls` and captures the deadline and the statement's `StatementLimits`. `StopCheck::must_stop` answers for both.
+- Who asks: the Rhai progress callback every 64 operations; the wasmtime epoch callback; for Extism and Python, which offer no callback, the `uni_plugin::watchdog::Watchdog` thread, which cancels the Extism call or injects `KeyboardInterrupt`. One thread per runtime, started by the first call and asleep while no call is watched.
+- After the guest returns, `GuestCall::check` gives the statement's own `Timeout` or `Cancelled` first, then `PluginLimitExceeded`. The error travels as the cause of an `FnError`, so `UniError::recover` finds it. Keep the cause when mapping an `FnError`.
+- A new loader must open a `GuestCall` for everything it runs, and a new limit must be added to `PluginLimits`, `grant_limits`, `Quotas` and `enforces`; the first two are destructured, so they fail to compile until it is.
 
 The **effective** capability set is `declared ∩ granted`, computed by `CapabilitySet::intersect` (`capability.rs`): every declared capability whose *variant* matches a granted one is retained (`contains_variant`); where the same variant carries different attenuations on each side, both are kept and the runtime enforces each. Denial is not silent — a registrar call that needs a capability absent from the effective set fails with `PluginError::CapabilityRequired`, and the sandboxed loaders surface a `denied_capabilities` list in their load outcome.
 
@@ -11381,6 +11389,7 @@ db.plugins()                    # [(plugin_id, generation, state)], state lowerc
 db.remove_plugin("ai.example.geo")
 # Refusals raise UniPluginError(UniError) with .plugin and .reason (snake_case tag);
 # subclasses: UniPluginInitError, UniPluginInUseError, UniPluginDependencyError, UniPluginAbiError.
+# A call over a limit raises UniPluginLimitError (a UniError) with .plugin and .limit.
 ```
 
 ### CLI
@@ -11496,7 +11505,7 @@ The read-only **`GraphView`** (topology accessors `vertex_count` / `edge_count` 
 - **Leased epochs** — the 16-bit epoch in a handle is an `EpochLease` owned by the session and returned when it ends. Leases go round, so an epoch is reused only after all others; `next_session_epoch` fails closed (0x86B) only with 65,535 sessions open at once.
 - **Fail-closed budgets** — a native-work budget (`Capability::GraphComputeWork`, tracked by `AlgoSession::work_spent_units` / `work_budget_units`, and readable by a guest through the zero-charge `work_budget` / `work_spent` / `work_remaining` kernels) and a per-session handle-memory budget (`Capability::GraphComputeArenaBytes`, `bytes_live` / `live_handles` — note this is the *value-arena byte cap*, distinct from the `HandleKind::Arena` graph arena, which is charged against it) are enforced and fail-closed. The work budget resolves through one helper, `WorkBudget::resolve`: an explicit `GraphComputeWork` grant is **authoritative and replaces** the size-derived default `min(10_000·(|V|+|E|+1), 1e9)` (which applies only when ungranted) — in either direction. A grant that authorizes more native work is a real authorization to review — not a clamp that can only lower the default.
 - **Non-convergence is a hard error** — `GraphComputeIncomplete` with distinct Exhausted / IterationLimit / Timeout reasons (never a silent partial).
-- **Bounded guest loops** — Rhai `catch_unwind`, a Python `KeyboardInterrupt` watchdog, and WASM/Extism epoch interruption stop a runaway guest.
+- **Bounded guest loops** — every loader runs its guest under `uni_plugin::limits`: the Rhai progress callback, the wasmtime epoch, and a watchdog for Extism and Python stop a runaway guest, at its own time limit and with its statement. `catch_unwind` isolates a panicking kernel.
 
 ### Capability gating
 
@@ -11546,7 +11555,7 @@ The WASM Component Model adds an **`algorithm-plugin`** WIT world importing **tw
 8. `Plugin::init(&PluginInitContext)` — the context carries `effective_caps`, `plugin_id` and `host_abi_major`, and no database handle; nothing of the plugin is visible yet. A failing `init` (`InitFailed`) commits nothing.
 9. Atomic commit. If the commit fails after a successful `init`, the plugin's `shutdown()` runs.
 
-Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }`, reasons `AlreadyInstalled`, `NotInstalled`, `AbiUnsupported`, `ScopeUnsupported`, `DependencyMissing`, `InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch`, `GuestReload`; `PluginRefusal::as_str()` gives the snake_case tag the Python `UniPluginError.reason` carries.
+Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }`, reasons `AlreadyInstalled`, `NotInstalled`, `AbiUnsupported`, `ScopeUnsupported`, `DependencyMissing`, `InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch`, `GuestReload`, `TriggerPredicate`, `LimitAboveHost`; `PluginRefusal::as_str()` gives the snake_case tag the Python `UniPluginError.reason` carries.
 
 **Remove** (`Uni::remove_plugin`): `NotInstalled` for an unknown id; `InUse` while another installed plugin lists it as a non-optional dependency. Otherwise the footprint is evicted, in-flight references drain, and `shutdown()` runs.
 
@@ -11651,7 +11660,7 @@ Probe ids are stability-tested (`conformance_probes_have_stable_ids`, in `crates
 | **Use CM/Extism for untrusted/polyglot code** | Capability-gated sandboxing; byte-identical parity with the Rust reference. |
 | **Declare minimum capabilities** | `[ScalarFn]` is enough for a pure-compute fn — fewer caps, smaller attack surface. |
 | **Mark determinism** | `determinism: Pure` lets the planner memoize. |
-| **Bound runaway scripts** | `FuelPerCall(N)` / `WallClockMillisPerCall(N)` for Rhai/WASM. |
+| **Bound runaway scripts** | `UniConfig::plugin_limits` for the database, `limits=` (Python) or quota capabilities (Rust) per load. |
 | **Batch in PyO3** | `@db.scalar_fn(vectorized=True)` crosses the GIL once per `RecordBatch`, not per row. |
 | **Sign & pin in production** | Ship a `hash` (Blake3) and an Ed25519 `signature`, and enable verification: the default `SignaturePolicy` is `Disabled` (`PluginTrustConfig`, set with `UniBuilder::plugin_trust`). |
 

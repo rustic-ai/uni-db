@@ -146,8 +146,12 @@ pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
 A failing call reaches the caller as an `FnError` whose `code` is the guest's
 return code when it is a plugin code (`0x100` and above) and whose message is
 the guest's error text. Codes `0..=0xFF` are reserved for the framework: a guest
-that returns one, traps, or runs out of fuel or time is reported with
-`FnError::CODE_GUEST_FAILED` (`0x06`) and the guest's message.
+that returns one, or traps, is reported with `FnError::CODE_GUEST_FAILED` (`0x06`)
+and the guest's message. A call stopped by a limit is reported with
+`FnError::CODE_RESOURCE_LIMIT` (`0x04`) and `UniError::PluginLimitExceeded` as its
+cause. The manifest may lower the limits with `fuel_per_call`, `timeout_ms` and
+`memory_max_pages`; one that asks for more than the host allows is refused. See
+[Quotas](../trust-and-capabilities.md#quotas).
 
 `decode_input` reads the four `Float64` input columns with an
 `arrow::ipc::reader::StreamReader`; `encode_output` writes the single

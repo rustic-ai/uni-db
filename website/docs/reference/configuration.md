@@ -179,6 +179,10 @@ pub struct UniConfig {
     /// logged and returned unchanged. Writes always reject an invalid CRDT.
     pub crdt_decode_mode: CrdtDecodeMode,
 
+    /// Ceilings on one call into a guest plugin (default: none set, so each
+    /// runtime's own default applies). See "Plugin limits".
+    pub plugin_limits: PluginLimits,
+
     /// Maximum time `drop_fork` waits for the fork's live sessions to be
     /// released, failing with `ForkInUse`, and for its pending async flushes
     /// to drain, failing with `PendingFlushTimeout` (default: 10s).
@@ -757,6 +761,21 @@ Managed identity, workload identity and client-secret credentials are configured
 | `clock_skew` | 5 s | Allowance added before a takeover, and subtracted from a holder's own deadline. |
 
 `renew_interval` must be below `ttl` for every store, and `clock_skew + renew_interval` below `ttl` for an object store's lease (the open fails otherwise). Local stores use an OS lock, so of the timings only `acquire_grace` affects them. In Python these are `config({"writer_lease": {"acquire_grace": 0.5, ...}})`, in seconds.
+
+### Plugin limits (`UniConfig::plugin_limits`)
+
+What one call into a plugin loaded from Rhai, WebAssembly, Extism or Python may use. Every field is optional and unset by default, which leaves the default of the runtime in force. A field that is set is the default and the ceiling of every load.
+
+| Field | Default by runtime |
+|---|---|
+| `call_timeout` | 30 s |
+| `fuel_per_call` | Rhai 10,000,000 operations; WebAssembly not metered; Python cannot enforce it |
+| `max_memory_bytes` | WebAssembly 1 GiB per instance; Rhai bounds each value; Python cannot enforce it |
+| `max_output_bytes` | 1 GiB |
+| `max_call_depth` | Rhai 64, also the most; no other runtime can enforce it |
+| `max_concurrent_calls` | WebAssembly 16; others not limited |
+
+A load fails when it asks for more, or when its runtime cannot enforce a limit that is set, so `max_call_depth` here refuses every WebAssembly and Python plugin. Zero is refused at build. In Python this is `config({"plugin_limits": {"call_timeout": 5.0}})`, with the time in seconds. See [Quotas](../plugins/trust-and-capabilities.md#quotas).
 
 ### Read cut (`UniConfig::read_cut_refresh`)
 

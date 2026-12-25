@@ -250,6 +250,14 @@ cargo run --release
       instance via `Uni::load_python_plugin`.
     - **Plugin kinds:** scalar, aggregate, procedure, and graph algorithm
       (`@db.algorithm(...)`; see [Graph Algorithms](../graph-algorithms.md)).
+    - **Limits.** A call, or the module body, that runs longer than 30 seconds
+      is interrupted with `KeyboardInterrupt` and fails its statement with
+      `UniPluginLimitError`; cancelling the statement interrupts it too. Set
+      another time with `limits={"call_timeout": 5.0}` on the load, and the bytes
+      a call may return with `max_output_bytes`. Fuel, memory and call depth
+      cannot be enforced for Python, so setting one fails the load. Code inside a
+      C function stops only when it returns. See
+      [Quotas](../trust-and-capabilities.md#quotas).
     - **GIL serialization.** Both vectorized and row-by-row modes hold the GIL
       across a batch, so concurrent partitions running a PyO3 UDF do not scale
       across cores. Sub-interpreter / free-threaded parallelism is deferred.

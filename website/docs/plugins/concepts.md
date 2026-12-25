@@ -125,7 +125,7 @@ How that absence takes effect differs by loader:
 
 Either way, a registrar call that needs a capability outside the effective set fails the whole `register()` — partial registration is never observable, and the load outcome surfaces a `denied_capabilities` list.
 
-**Per-call resource limits.** `FuelPerCall` and `MemoryBytes` cap per-call fuel/operations and linear memory. The Rhai engine enforces them from the granted quota capabilities; the WASM Component Model and Extism loaders take the equivalent limits from their manifest fields, lowered to a granted quota. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call, and `WallClockMillisPerCall` sets the GraphCompute deadline and the ceiling on host HTTP timeouts. The other quota variants are recognized but not enforced.
+**Per-call resource limits.** The host limits the time, fuel, memory, output, call depth and concurrency of each call of a guest plugin, for the whole database (`plugin_limits`) and per load (`limits`); each runtime has defaults, 30 seconds per call among them. A manifest may lower a limit and is refused when it asks for more, and a load that sets a limit its runtime cannot enforce is refused. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call. See [Quotas](trust-and-capabilities.md#quotas).
 
 See [Trust & Capabilities](trust-and-capabilities.md) for the full capability taxonomy, signing, and trust policy.
 

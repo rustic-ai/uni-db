@@ -209,8 +209,9 @@ Error codes `0..=0xFF` are reserved for the framework; plugin codes start at
 `0x100`. A returned `fn-error` with a plugin code reaches the caller as an
 `FnError` with that `code`, the guest's `message` and its `retryable` hint. A
 guest that returns a reserved code, or traps, is reported with
-`FnError::CODE_GUEST_FAILED` (`0x06`); a call stopped by its fuel or wall-clock
-budget with `FnError::CODE_RESOURCE_LIMIT` (`0x04`).
+`FnError::CODE_GUEST_FAILED` (`0x06`); a call stopped by a limit with
+`FnError::CODE_RESOURCE_LIMIT` (`0x04`) and `UniError::PluginLimitExceeded` as its
+cause.
 
 The `manifest` declares no capabilities (`"capabilities": []`) because
 haversine is pure compute. The `register` payload's signature shape
@@ -342,7 +343,8 @@ to project the graph).
 Internally the loader does a two-pass negotiation: it instantiates once
 to read the `manifest` export, intersects the declared capabilities with
 the host grants, rebuilds the engine with the effective capability set (and
-any per-call fuel / memory / timeout limits from the manifest, lowered to the granted quotas), then reads
+the [limits](../trust-and-capabilities.md#quotas) of the load; a manifest may lower them with
+`fuel_per_call`, `timeout_ms` and `memory_max_pages`, and is refused when it asks for more), then reads
 the `register` export and installs an adapter for each qname.
 
 A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /

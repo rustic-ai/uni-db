@@ -39,7 +39,7 @@ untrusted-script counterpart to the trusted, in-process [PyO3 loader](pyo3.md).
 This contrasts with [WASM components](wasm-components.md): Rhai trades the strong
 process/memory isolation of WASM for zero build friction and a smaller surface,
 relying on the language's lack of ambient I/O plus first-class engine resource
-limits (max operations, call depth, string/array/map sizes).
+limits (time, operations, call depth, string/array/map sizes).
 
 ## Authoring
 
@@ -191,6 +191,56 @@ everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id 
 installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
 plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
 native object; remove it and load the new artifact.
+
+## Operation budget and other limits
+
+A script function may use 10,000,000 operations per call and a call may take 30
+seconds. A function that goes over fails its statement with
+`UniError::PluginLimitExceeded` (`UniPluginLimitError` in Python). The host raises
+or lowers the budget of one plugin on its load:
+
+=== "Python"
+
+    ```python
+    outcome = db.load_rhai_plugin(
+        script,
+        grants=["Algorithm", "GraphCompute", "HostQuery"],
+        limits={"fuel_per_call": 200_000_000, "call_timeout": 60.0},
+    )
+    assert outcome["limits"]["fuel_per_call"] == 200_000_000
+    ```
+
+=== "Rust"
+
+    ```rust
+    let caps = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::FuelPerCall(200_000_000),
+        Capability::WallClockMillisPerCall(60_000),
+    ]);
+    db.load_rhai_plugin(&loader, script, &caps)?;
+    ```
+
+`AsyncUni.load_rhai_plugin` takes the same arguments. The grant `"FuelPerCall"`
+without a number stands for the default budget. `plugin_limits` in the database
+config is the ceiling of every load.
+
+A script may lower its own limits, never raise them:
+
+```rhai
+fn uni_manifest() {
+    #{
+        id: "ai.example.ledger",
+        version: "0.1.0",
+        scalar_fns: [#{ name: "total", args: ["int"], returns: "int" }],
+        limits: #{ call_timeout_ms: 500, fuel_per_call: 100000 },
+    }
+}
+```
+
+The keys are `call_timeout_ms`, `fuel_per_call`, `max_memory_bytes`,
+`max_output_bytes`, `max_call_depth` and `max_concurrent_calls`. See
+[Quotas](../trust-and-capabilities.md#quotas) for what each bounds.
 
 ## Scope & limitations
 

@@ -28,6 +28,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
 - **Pass ids, not node objects.** A statement that took a node, or a map with `_vid`, as a parameter and wrote to it is refused. See [Cypher](#cypher).
 - **Review your `AuthzPolicy`.** Schema statements other than plain index, label and constraint ones, `BACKUP`, `COPY` and `VACUUM` used to be authorized as `write`. They now need `schema` or `dbms`, so a principal that only has `write` is refused. Grant the verb to principals that need it. See [Security](#security).
+- **Give long-running plugins more time.** A call into a Python, Rhai, WASM or Extism plugin is stopped after 30 seconds unless the load sets another limit. See [Plugins](#plugins).
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
 - **Rewrite plugin grants and manifests.** `Network` and `Filesystem` patterns have a new, stricter syntax, an empty list no longer means everything, and quotas the host grants bind every plugin; see [Plugins](#plugins).
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
@@ -315,7 +316,15 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
     - A pattern without a path is `/` only. `https://api.example.com*` is refused; write `https://api.example.com/**`.
 - **`Filesystem` patterns match by segment.** `/data/*` no longer covers `/data/a/b`; write `/data/**`. Relative patterns and `**` before the end are refused.
 - **Unknown fields in a capability are refused**, such as `scope` for `scopes`; they were dropped, and the restriction with them.
-- **Host quotas bind every plugin.** The lower of the plugin's and the host's value holds, also for a plugin that does not mention the quota. WASM and Extism plugins now obey a granted `WallClockMillisPerCall`, `MemoryBytes` and `FuelPerCall`; only their manifests counted.
+- **Every guest plugin runs under limits the host sets.** One policy holds for Rhai, WASM, Extism and Python; [Quotas](https://rustic-ai.github.io/uni-db/plugins/trust-and-capabilities/#quotas) has the defaults and what each runtime can enforce.
+    - A Python plugin call, or a module body, has 30 seconds. It had no limit. Set `limits={"call_timeout": ...}` on the load for longer work.
+    - A manifest that asks for more than the host allows is refused (`limit_above_host`). WASM and Extism manifests above 30 seconds or 1 GiB used to be honored without a grant; grant `WallClockMillisPerCall` or `MemoryBytes`, or pass `limits`.
+    - A quota the host grants also binds a plugin that does not mention it. Only the manifests of WASM and Extism plugins counted.
+    - A `FuelPerCall` grant below 10,000,000 now lowers the budget of a Rhai script. It was raised to that number.
+    - A `MemoryBytes` grant bounds a Rhai string to that many bytes, and arrays and maps to about as many. It was a quarter of the number for each, whatever an entry takes.
+    - At most 16 calls of one WASM or Extism plugin run at once and one more fails; set `max_concurrent_calls` for more. A call returns at most 1 GiB.
+    - `ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are enforced; they were accepted and ignored. A quota of zero, or one the runtime cannot enforce, fails the load.
+    - A limit reached is `UniError::PluginLimitExceeded`, in Python `UniPluginLimitError`, with the plugin and the limit. It was a query error with only a message.
 - **Under restricted `HostQuery` scopes a projection must name both `nodeLabels` and `edgeTypes`.** An omitted one read every label or type.
 - **An unknown procedure `mode` is refused** by the Rhai and Python loaders and `declareProcedure`; it was taken for `read`. A stored declaration that has one is listed inactive; drop and re-declare it.
 - **Some signed manifests must be signed again**: those with a list that holds `*` or `**` next to other patterns or a lone `*`, or with a `HostQuery` that omits `read_only`. Their signed form changed.
@@ -361,6 +370,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`SimilarToOptions::k` is removed** and `fts_k` is `Option<f32>`. `build_vector_index_type` returns a `Result`. `LoadOutcome::pool` in `uni-plugin-wasm` is an `Option`.
 - **Algorithm results.** `Algorithm::Result` is a `Result` for the algorithms that can refuse a weight, `DijkstraResult::distances` holds only the target when one is given, and `next_session_epoch` returns an `EpochLease`. `CypherDuration::{negate, to_micros}` and `add_months_to_date` return a `Result`.
 - **`EpochFencedReload::wait_for_drain` and `DrainError::Timeout` are removed.** The wait never waited for anything.
+- **Guest limits moved to `uni_plugin::limits`.** In `uni-plugin-wasm`, `EffectiveLimits`, `DEFAULT_TIMEOUT_MS` and `DEFAULT_MEMORY_MAX_PAGES` are gone, and the adapters' constructors take an `Arc<GuestLimits>` second. In `uni-plugin-extism`, `adapter_common::acquire` is gone, and `call_export` and the manifest and register readers take a `GuestCall`. `uni-plugin-pyo3`'s `watchdog` module is private.
+- **`UniError::PluginLimitExceeded`, `PluginRefusal::LimitAboveHost`, `Capability::MaxOutputBytes`, `Capability::MaxCallDepth` and `UniConfig::plugin_limits` are new.** A `UniConfig` literal without `..UniConfig::default()` needs the field.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
 - **`StorageBackend` requires the methods a wrapper must not forget**: `check_write_fence`, `attach_read_cut`, `lock_table_for_write`, `notify_table_created`, `stages_invisibly`, `discard_staged`, `hold_staged_files`, `delete_table_tag`, `at_table_versions`, `list_indexes`, `invalidate_cache` and `clear_cache`. So do `ForkBranching::discard_on_branch`, `DerivedFactSource`'s entity lookups, and `LocyExecutionContext`'s `is_cut_short`, `check_interrupt` and `base_state_token`. Forward each to the wrapped value, or state that there is nothing to do.
 - **`record_batches_to_locy_rows` returns a `Result`**, as do `PreExistingProbe::extend_with_l1`, which takes a `PropertyManager` instead of a `StorageManager`, and `extend_edges_with_committed_state`. `MutationEvents::from_l0_with_probe` also takes the router to build rows for (`None` for every row), `PreExistingProbe::pending_l1_candidates` gives an `Option` for the label, `CreatedVertex::properties` and `CreatedEdge::properties` are no longer optional, and `LoadEventReader::next_chunk` takes the router too. `uni_fork::diff::run_promote` takes the fork's name first, and `UidIndex::resolve_all_vids` returns `None` when the label has no index.
@@ -623,6 +634,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - `CALIBRATE` and `VALIDATE` leave out rows whose `TARGET` is null. They counted as negative examples, which skewed the fitted calibrator and the metrics. The new result field `n_unlabelled` says how many were left out.
 - `CALIBRATE ... METHOD conformal` reports quantiles above 0.5 in `confidence_band_quantile`; it reported 0.5.
 - `EXPLAIN RULE` reports a failed entity lookup instead of explaining without the entities, and no longer attributes a fact to a clause whose yielded value it could not compute when another clause's value matches.
+- Cancelling a statement or its timeout stops the Rhai, WASM, Extism or Python code it runs. The guest used to go on to its own limit, and a Python function that never returned held the query and the interpreter for good.
 - A monotone aggregate that a plugin registers works in a recursive rule. The program compiled and then failed with "non-monotonic aggregate" while it was planned.
 
 ### Other fixes
@@ -682,6 +694,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - **An algorithm can return one row of text.** A plugin algorithm whose yields are all `string` returns them as its result, a string or a map, instead of a value per vertex, from every loader. See the [guide](https://rustic-ai.github.io/uni-db/plugins/graph-algorithms/#returning-one-row-of-text) (#376).
 - **`null_handling`** can be declared by Rhai and Python plugins, in `scalar_fn`, `aggregate_fn` and `procedure` of the sync and async API.
 - **Plugin management**: `Uni::plugins()` and `Uni::remove_plugin` cover plugins from every loader and are available in Python.
+- **Limits for guest plugins**: `UniConfig::plugin_limits` for the database, `limits=` on every Python load method, and options of `uni plugin install`. A host can raise the operation budget of a Rhai script (#377).
 - **`Session::cancel_handle()`** cancels a session's queries from code that has no access to the session.
 - **`UniBuilder::function(name, f)`** registers a custom function before the open, so trigger predicates can call it during recovery. `recovery_trigger_skips()` lists triggers that missed recovered commits.
 - **Triggers can call plugin scalar functions and custom functions** in their predicates.

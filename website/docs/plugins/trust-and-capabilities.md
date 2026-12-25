@@ -246,8 +246,10 @@ by the parser the HTTP client uses, and each part is matched on its own.
 Two classes of capability are deliberately unreachable through the `grants` list:
 
 - **Resource quotas** (`MemoryBytes`, `FuelPerCall`, `GraphComputeWork`, …) carry
-  a numeric value, never a bare grant string. A quota the host grants holds for the
-  plugin whether or not its manifest names it; the lower value wins.
+  a numeric value: set it with the `limits` of the load (see [Quotas](#quotas)), not
+  as a grant string. A bare name such as `"FuelPerCall"` is accepted only where the
+  runtime has a default for it, and stands for that default. A quota the host sets
+  holds for the plugin whether or not its manifest names it.
 - **Internal / first-party** capabilities (`Auth`, `Authz`, `Cdc`, `Catalog`,
   `PluginDeclare`) are never granted to a guest; only host code constructs them.
 
@@ -460,25 +462,136 @@ write. Have shared procedures declared by one administrative principal.
 
 ## Quotas
 
-Per-call resource limits enforced today:
+Every call into a plugin loaded from Rhai, WebAssembly, Extism or Python runs
+under limits the host sets. Native Rust plugins are part of the process and are
+not limited.
 
-| Limit | Bounds |
+| Limit | Quota capability | Rhai | WASM, Extism | Python |
+| --- | --- | --- | --- | --- |
+| `call_timeout` | `WallClockMillisPerCall` | 30 s | 30 s | 30 s |
+| `fuel_per_call` | `FuelPerCall` | 10,000,000 operations | not metered | refused |
+| `max_memory_bytes` | `MemoryBytes` | per value: 64 MiB of text, 4,194,304 array entries, 1,048,576 map entries | 1 GiB per instance | refused |
+| `max_output_bytes` | `MaxOutputBytes` | 1 GiB | 1 GiB | 1 GiB |
+| `max_call_depth` | `MaxCallDepth` | 64, which is also the most | refused | refused |
+| `max_concurrent_calls` | `ConcurrentInstances` | not limited | 16 | not limited |
+
+The table shows what holds when nothing is set. "Refused" means that the runtime
+cannot enforce the limit: a load that sets it fails, so a limit is never accepted
+and then ignored. Zero is refused too.
+
+A call is one batch of rows of a scalar function or an aggregate, or one run of a
+procedure or algorithm. The operations of a Rhai script count per script function
+call, so per row for a scalar function that is not vectorized.
+
+### Setting limits
+
+=== "Python"
+
+    ```python
+    db = (
+        uni_db.UniBuilder.open("./graph")
+        # The default and the ceiling of every plugin load.
+        .config({"plugin_limits": {"call_timeout": 10.0}})
+        .build()
+    )
+    outcome = db.load_rhai_plugin(
+        script,
+        grants=["Algorithm", "GraphCompute", "HostQuery"],
+        # For this plugin.
+        limits={"fuel_per_call": 200_000_000, "call_timeout": 5.0},
+    )
+    print(outcome["limits"])  # what is in force
+    ```
+
+    Every `load_*` method and `finalize_plugin` takes `limits`, on the sync and
+    the async classes. `call_timeout` is in seconds or a `timedelta`.
+
+=== "Rust"
+
+    ```rust
+    let db = Uni::open("./graph")
+        .config(UniConfig {
+            plugin_limits: PluginLimits {
+                call_timeout: Some(Duration::from_secs(10)),
+                ..PluginLimits::default()
+            },
+            ..UniConfig::default()
+        })
+        .build()
+        .await?;
+    let grants = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::FuelPerCall(200_000_000),
+        Capability::WallClockMillisPerCall(5_000),
+    ]);
+    db.load_rhai_plugin(&RhaiLoader::new(), script, &grants)?;
+    ```
+
+=== "CLI"
+
+    ```bash
+    uni plugin --path ./graph install ./ledger.rhai --fuel-per-call 200000000 --call-timeout-ms 5000
+    ```
+
+Three places set a limit, and the lowest holds:
+
+1. `UniConfig::plugin_limits` is the default and the ceiling of the database. A
+   load that asks for more fails with `UniError::InvalidArgument`. Unset, a load
+   may choose any value.
+2. The limits of the load replace the runtime's default, upward or downward.
+3. The plugin's manifest may ask for less. A manifest that asks for more than
+   the host allows is refused: `UniError::PluginRefused` with the reason
+   `limit_above_host`, in Python `UniPluginError`.
+
+A plugin states its limits in a `limits` map (Rhai), in `fuel_per_call`,
+`timeout_ms` and `memory_max_pages` (WASM, Extism), or as quota entries of its
+`capabilities`. A Python module has no such place.
+
+`plugin_limits` applies to every runtime. Setting `fuel_per_call` there makes every
+Python load fail; set it on the loads of the other runtimes instead.
+
+### What happens at a limit
+
+The statement fails with `UniError::PluginLimitExceeded { plugin, limit, message }`,
+in Python `UniPluginLimitError` with `.plugin` and `.limit`, the name in the first
+column. If it wrote, its transaction is rollback-only. The database and the plugin
+stay usable. An algorithm that runs out of time fails with
+`UniError::GraphComputeIncomplete` and the reason `timeout`, as it does when its
+kernels use up the time.
+
+Cancelling a statement, or its timeout, also stops the guest code it is running,
+with `UniError::Cancelled` or `UniError::Timeout`.
+
+A call over `max_concurrent_calls` fails at once and does not wait, so a plugin
+that calls itself through a query cannot deadlock. A query calls a function from
+one thread per partition: raise the limit on a machine with many cores.
+
+### What cannot be stopped
+
+- **Python** is interrupted with `KeyboardInterrupt` between two bytecodes. A call
+  inside a C function, such as one long `time.sleep` or an extension that keeps the
+  interpreter lock, ends only when that function returns. A guest that catches
+  `BaseException` in a loop is not stopped. Run code you do not trust in WebAssembly.
+- **Host functions** that block, such as an HTTP request, end by their own timeout,
+  which a `call_timeout` you set also bounds. The guest is stopped when they return.
+- **Rhai memory** is bounded per value, not in total: a script may hold several
+  values of the largest size. With `max_memory_bytes = n` a string holds `n` bytes,
+  an array about `n / 16` entries and a map `n / 64`. The script's manifest is held
+  to it too.
+- **Extism start code** runs before the timed call and cannot be interrupted. It is
+  bounded by a fixed amount of fuel, or by `fuel_per_call` when set.
+
+### Other quotas
+
+| Quota | Bounds |
 | --- | --- |
-| `FuelPerCall` | Maximum fuel / operations consumed per call |
-| `MemoryBytes` | Maximum linear memory per instance |
 | `GraphComputeWork` | Maximum GraphCompute kernel work per algorithm call |
 | `GraphComputeArenaBytes` | Maximum GraphCompute handle-arena bytes per algorithm call |
-| `WallClockMillisPerCall` | GraphCompute deadline per call, the ceiling on host HTTP request timeouts, and on each call of a WASM or Extism plugin |
+| `MaxResultRows` | Rows one procedure call may return |
+| `TotalMemoryBytes` | Memory of all instances of a WASM or Extism plugin together: it lowers `max_memory_bytes` and `max_concurrent_calls`. Refused for Rhai and Python |
 
-The Rhai engine enforces `FuelPerCall` / `MemoryBytes` from the granted quota
-capabilities; the WASM Component Model and Extism loaders take fuel, memory and
-timeout from their manifest fields and defaults, lowered to the granted
-`FuelPerCall`, `MemoryBytes` and `WallClockMillisPerCall`. Without a
-`MemoryBytes` grant a Rhai string holds at most 64 MiB, an array 4,194,304
-entries and a map 1,048,576. The GraphCompute and wall-clock
-limits are read from the plugin's effective capabilities. `ConcurrentInstances`,
-`TotalMemoryBytes` and `MaxResultRows` are recognized but not yet enforced. There is intentionally **no global `PluginConfig`**
-struct — per-load grants and limits are the only knobs.
+`WallClockMillisPerCall` is also the GraphCompute deadline of an algorithm and the
+ceiling on the timeouts of host HTTP requests.
 
 ## Scope note
 

@@ -185,6 +185,12 @@ uni plugin --path ./storage install <SOURCE> [--grants <NAMES>]
 |-------------------|-------------|---------|
 | `<SOURCE>` | Local path to install from. Dispatched by extension: `*.rhai` is loaded today. `*.wasm`, `http://`, `https://`, `oci://…` and `extism://…` sources are refused as not yet supported. | — |
 | `--grants <NAMES>` | Comma-separated capability grant names (e.g. `ScalarFn,Filesystem,Network`). | `ScalarFn,AggregateFn,Procedure` |
+| `--call-timeout-ms <MS>` | Longest a call of the plugin may run. | `30000` |
+| `--fuel-per-call <N>` | Operations one script function call may use. | `10000000` |
+| `--max-memory-bytes <N>` | Bytes one value of a script may grow to. | 64 MiB of text |
+| `--max-output-bytes <N>` | Bytes a call may return. | `1073741824` |
+| `--max-call-depth <N>` | Script functions active at once, at most 64. | `64` |
+| `--max-concurrent-calls <N>` | Calls of the plugin at once. | not limited |
 
 Available grant names include `ScalarFn`, `AggregateFn`, `Procedure`, `Filesystem`, `Network`, `HostQuery`, `Kms`, and `Secret`.
 
@@ -194,6 +200,9 @@ uni plugin --path ./storage install ./my_plugin.rhai
 
 # Grant filesystem and network access as well
 uni plugin --path ./storage install ./my_plugin.rhai --grants "ScalarFn,Filesystem,Network"
+
+# Allow more work per call
+uni plugin --path ./storage install ./my_plugin.rhai --fuel-per-call 50000000
 ```
 
 ---

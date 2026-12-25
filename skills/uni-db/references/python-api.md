@@ -113,6 +113,13 @@ read decodes a CRDT value already in storage that fails validation: strict
 raises a typed error, lenient logs a warning and returns the stored value
 unchanged. Writes always reject an invalid CRDT payload.
 
+`plugin_limits` is a dict of `call_timeout` (seconds), `fuel_per_call`,
+`max_memory_bytes`, `max_output_bytes`, `max_call_depth` and
+`max_concurrent_calls`: the default and the ceiling of every guest plugin load.
+Every plugin load method takes `limits=` with the same keys for one plugin, e.g.
+`db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000})`. A call over
+a limit raises `UniPluginLimitError` (`.plugin`, `.limit`).
+
 Locy `.with_config(...)` accepts a `LocyConfig` or dictionary. Dictionary
 `timeout` uses seconds/timedelta; the object constructor uses `timeout_secs`.
 `semiring` accepts `"add_mult_prob"`, `"max_min_prob"`, `"bdd_exact"`, or
@@ -717,6 +724,7 @@ UniError (base)
   +-- UniForkWritesNotYetSupportedError
   +-- UniPluginError                      (plugin refused; .plugin, .reason = snake_case tag)
         +-- UniPluginInitError / UniPluginInUseError / UniPluginDependencyError / UniPluginAbiError
+  +-- UniPluginLimitError                 (a guest call stopped at a limit; .plugin, .limit)
 ```
 
 An error raised behind a boundary raises the class of the error itself, not

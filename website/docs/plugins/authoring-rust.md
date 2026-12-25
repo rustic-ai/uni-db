@@ -90,7 +90,8 @@ and installs nothing:
 
 Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }`. The reasons are
 `AlreadyInstalled`, `NotInstalled`, `AbiUnsupported`, `ScopeUnsupported`, `DependencyMissing`,
-`InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch` and `GuestReload`;
+`InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch`, `GuestReload`,
+`TriggerPredicate` and `LimitAboveHost` (guest plugins only);
 `PluginRefusal::as_str()` gives the snake_case tag (`already_installed`, …).
 
 **Shutdown.** `Plugin::shutdown()` is called exactly once per successful `init()`:

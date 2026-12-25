@@ -281,6 +281,7 @@ Nested dictionaries accept only the following fields, merging fields individuall
 | `object_store` | `connect_timeout`, `read_timeout`, `write_timeout`, `max_retries`, `retry_backoff_base`, `retry_backoff_max` |
 | `index_rebuild` | `max_retries`, `retry_delay`, `worker_check_interval`, `growth_trigger_ratio`, `max_index_age`, `auto_rebuild_enabled` |
 | `writer_lease` | `ttl`, `renew_interval`, `acquire_grace`, `clock_skew` (seconds; `renew_interval` must be below `ttl`, and for an object store `clock_skew + renew_interval` too) |
+| `plugin_limits` | `call_timeout`, `fuel_per_call`, `max_memory_bytes`, `max_output_bytes`, `max_call_depth`, `max_concurrent_calls`: the default and the ceiling of every guest plugin load; `None` leaves the runtime's default ([Quotas](../plugins/trust-and-capabilities.md#quotas)) |
 
 Disabling `ssi_enabled` is suitable only for single-writer workloads or callers
 that coordinate concurrent read-modify-write operations themselves, matching the
@@ -326,6 +327,12 @@ session-local scope. Async database and session methods are awaitable.
 default `ScalarFn`, `AggregateFn`, `Procedure`). Every loader (Python, WASM,
 Extism, Rhai, `finalize_plugin`) raises `ValueError` naming a grant that is not
 a grantable capability; such a name used to be dropped.
+
+`limits` is a dict of the `plugin_limits` keys, for this plugin only:
+`db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000, "call_timeout": 60.0})`.
+Every loader takes it, sync and async, and returns the limits in force under
+`"limits"`. A value above `plugin_limits`, zero, or a limit the runtime cannot
+enforce raises `UniInvalidArgumentError`.
 
 `db.plugins()` returns `[(plugin_id, generation, state)]` for every plugin loaded
 on the database (state lowercase, e.g. `"active"`), and
@@ -2081,6 +2088,7 @@ with no more specific class.
 | `UniPluginInUseError` | Subclass of `UniPluginError`: another installed plugin depends on it |
 | `UniPluginDependencyError` | Subclass of `UniPluginError`: a required dependency is not installed |
 | `UniPluginAbiError` | Subclass of `UniPluginError`: the plugin's ABI range is not supported |
+| `UniPluginLimitError` | A call into a guest plugin went over a limit and was stopped; `plugin`, `limit` (the `plugin_limits` key) |
 
 ---
 
