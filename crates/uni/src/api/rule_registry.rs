@@ -7,7 +7,7 @@ use std::sync::Arc;
 use uni_common::{Result, UniError};
 
 use super::impl_locy::LocyRuleRegistry;
-use super::locy_rule_catalog::LocyRulePersister;
+use super::locy_rule_catalog::{LocyRulePersister, RegisteredSource};
 
 /// Metadata about a registered Locy rule.
 #[derive(Debug, Clone)]
@@ -117,32 +117,49 @@ impl<'a> RuleRegistry<'a> {
             })
     }
 
+    /// Makes a change, stored first if this handle carries a persister.
+    async fn change<R>(
+        &self,
+        change: impl FnOnce(&LocyRuleRegistry) -> Result<(R, Option<LocyRuleRegistry>)>,
+    ) -> Result<R> {
+        if let Some(persister) = self.persister {
+            return persister.transact(self.registry, change).await;
+        }
+        // Held from the read to the assignment, so concurrent changes cannot
+        // lose one another.
+        let mut registry = self.registry.write().unwrap();
+        let (answer, next) = change(&registry)?;
+        if let Some(next) = next {
+            *registry = next;
+        }
+        Ok(answer)
+    }
+
     /// Registers Locy rules from a program string.
     ///
     /// The program may contain multiple rule definitions; they are compiled
     /// and merged into the registry. Registering an exact-duplicate program is
     /// a no-op. When this handle carries a persister, a change is written to
-    /// `catalog/locy_rules.json` before returning.
+    /// `catalog/locy_rules.json` before it takes effect.
     ///
     /// # Errors
     ///
-    /// Returns a parse or compile error for an invalid program, or an
-    /// I/O error if persistence fails.
+    /// Returns a parse or compile error for an invalid program, or an I/O
+    /// error if persistence fails. The rules are not registered then.
     pub async fn register(&self, program: &str) -> Result<()> {
         let plugins = self.effective_plugins();
-        let changed =
-            super::impl_locy::register_rules_on_registry(self.registry, program, &plugins)?;
-        if changed && let Some(persister) = self.persister {
-            persister.save(self.registry).await?;
-        }
-        Ok(())
+        self.change(|registry| {
+            super::impl_locy::with_registered_program(registry, program, &plugins)
+                .map(|next| ((), next))
+        })
+        .await
     }
 
     /// Removes a rule by name.
     ///
     /// Returns `true` if the rule was found and removed, `false` if it did not
     /// exist. The registry is rebuilt from the remaining sources, and a
-    /// persister, if attached, writes the new state.
+    /// persister, if attached, writes the new state first.
     ///
     /// Because registry state is a pure function of registered sources,
     /// removing a rule drops its entire source program. If that program also
@@ -153,65 +170,15 @@ impl<'a> RuleRegistry<'a> {
     /// # Errors
     ///
     /// Returns [`UniError::Query`] if `name` shares its source program with
-    /// other rules or another registered rule depends on it (the registry is
-    /// then left unchanged), or an I/O error if persistence fails.
+    /// other rules or another registered rule depends on it, or an I/O error
+    /// if persistence fails. The registry is left unchanged in each case.
     pub async fn remove(&self, name: &str) -> Result<bool> {
-        // Hold the WRITE lock across snapshot → rebuild → assign so a concurrent
-        // `register` cannot slip a rule in between the read and the write and be
-        // clobbered by `*registry = rebuilt` (the registry is a pure function of
-        // its sources; the whole read-modify-write must be atomic). The guard is
-        // dropped before the async persister save below.
-        {
-            let mut registry = self.registry.write().unwrap();
-            let Some(owning) = registry
-                .sources
-                .iter()
-                .find(|s| s.rule_names.iter().any(|r| r == name))
-            else {
-                return Ok(false);
-            };
-            if owning.rule_names.len() > 1 {
-                let siblings: Vec<&str> = owning
-                    .rule_names
-                    .iter()
-                    .filter(|r| r.as_str() != name)
-                    .map(String::as_str)
-                    .collect();
-                return Err(UniError::Query {
-                    message: format!(
-                        "cannot remove rule '{name}': it shares its source program with \
-                         {siblings:?}. Clear the registry and re-register single-rule programs \
-                         to remove one of them."
-                    ),
-                    query: None,
-                });
-            }
-            let new_sources = registry
-                .sources
-                .iter()
-                .filter(|s| !s.rule_names.iter().any(|r| r == name))
-                .cloned()
-                .collect::<Vec<_>>();
-            let plugins = self.effective_plugins();
-            // Every remaining source compiled before, so one that no longer
-            // does needed the removed rule. Refused, leaving the registry as
-            // it was.
-            let rebuilt =
-                super::impl_locy::rebuild_registry_reporting_source(&new_sources, &plugins)
-                    .map_err(|failed| UniError::Query {
-                        message: format!(
-                            "cannot remove rule '{name}': rule(s) {:?} depend on it. Remove \
-                             them first. ({})",
-                            failed.rule_names, failed.error
-                        ),
-                        query: None,
-                    })?;
-            *registry = rebuilt;
-        }
-        if let Some(persister) = self.persister {
-            persister.save(self.registry).await?;
-        }
-        Ok(true)
+        let plugins = self.effective_plugins();
+        self.change(|registry| {
+            let next = without_rule(registry, name, &plugins)?;
+            Ok((next.is_some(), next))
+        })
+        .await
     }
 
     /// Lists names of all registered rules, sorted.
@@ -246,16 +213,10 @@ impl<'a> RuleRegistry<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if persistence fails.
+    /// Returns an I/O error if persistence fails; the rules stay then.
     pub async fn clear(&self) -> Result<()> {
-        {
-            let mut registry = self.registry.write().unwrap();
-            *registry = LocyRuleRegistry::default();
-        }
-        if let Some(persister) = self.persister {
-            persister.save(self.registry).await?;
-        }
-        Ok(())
+        self.change(|_| Ok(((), Some(LocyRuleRegistry::default()))))
+            .await
     }
 
     /// Gets the number of registered rules.
@@ -278,4 +239,56 @@ impl<'a> RuleRegistry<'a> {
     pub fn clone_persister_arc(&self) -> Option<Arc<LocyRulePersister>> {
         self.persister.cloned()
     }
+}
+
+/// The registry that `registry` becomes without the rule `name`; `None` if it
+/// has no such rule.
+///
+/// # Errors
+///
+/// Returns [`UniError::Query`] if the source of `name` defines other rules, or
+/// another rule depends on it.
+fn without_rule(
+    registry: &LocyRuleRegistry,
+    name: &str,
+    plugins: &uni_query::PluginContext,
+) -> Result<Option<LocyRuleRegistry>> {
+    let defines = |s: &RegisteredSource| s.rule_names.iter().any(|r| r == name);
+    let Some(owning) = registry.sources.iter().find(|s| defines(s)) else {
+        return Ok(None);
+    };
+    if owning.rule_names.len() > 1 {
+        let siblings: Vec<&str> = owning
+            .rule_names
+            .iter()
+            .filter(|r| r.as_str() != name)
+            .map(String::as_str)
+            .collect();
+        return Err(UniError::Query {
+            message: format!(
+                "cannot remove rule '{name}': it shares its source program with \
+                 {siblings:?}. Clear the registry and re-register single-rule programs \
+                 to remove one of them."
+            ),
+            query: None,
+        });
+    }
+    let remaining: Vec<RegisteredSource> = registry
+        .sources
+        .iter()
+        .filter(|s| !defines(s))
+        .cloned()
+        .collect();
+    // Every remaining source compiled before, so one that no longer does
+    // needed the removed rule.
+    super::impl_locy::rebuild_registry_reporting_source(&remaining, plugins)
+        .map(Some)
+        .map_err(|failed| UniError::Query {
+            message: format!(
+                "cannot remove rule '{name}': rule(s) {:?} depend on it. Remove \
+                 them first. ({})",
+                failed.rule_names, failed.error
+            ),
+            query: None,
+        })
 }

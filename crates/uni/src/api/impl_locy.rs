@@ -335,15 +335,10 @@ pub(crate) fn build_locy_registry_from_persisted(
     rebuild_registry_from_sources(&good, plugins)
 }
 
-/// Registers a Locy program into a registry, rebuilding from sources.
+/// Registers a Locy program into a registry in memory.
 ///
-/// Registration is idempotent: an exact-duplicate source text is a no-op and
-/// returns `Ok(false)`. Otherwise the program is appended and the whole
-/// registry is rebuilt and swapped atomically, returning `Ok(true)`. The
-/// boolean lets callers persist only when state actually changed.
-///
-/// Shared logic used by the [`RuleRegistry`](crate::RuleRegistry) facade and
-/// [`SessionTemplate`](crate::SessionTemplate). Performs no I/O.
+/// For the registries nothing persists; see [`with_registered_program`] for
+/// the rest.
 ///
 /// # Errors
 ///
@@ -352,16 +347,35 @@ pub(crate) fn register_rules_on_registry(
     registry_lock: &std::sync::RwLock<LocyRuleRegistry>,
     program: &str,
     plugins: &uni_query::PluginContext,
-) -> Result<bool> {
-    // Hold the WRITE lock across the whole read → compile → rebuild → assign so
-    // concurrent register/remove calls serialize and cannot clobber each other's
-    // update. Previously the read lock was released before `*write() = rebuilt`,
-    // so two concurrent registrations both rebuilt from the same snapshot and the
-    // second overwrite silently dropped the first's rule (lost update).
+) -> Result<()> {
+    // Held from the read to the assignment, so concurrent changes cannot lose
+    // one another.
     let mut registry = registry_lock.write().unwrap();
-    // Idempotent: exact-duplicate registration changes nothing.
+    if let Some(next) = with_registered_program(&registry, program, plugins)? {
+        *registry = next;
+    }
+    Ok(())
+}
+
+/// The registry that `registry` becomes with `program` registered.
+///
+/// `None` if it has exactly that source already. Otherwise the program is
+/// appended and everything is rebuilt from the sources, so a caller can store
+/// the result before it becomes the registry.
+///
+/// Shared logic used by the [`RuleRegistry`](crate::RuleRegistry) facade and
+/// [`SessionTemplate`](crate::SessionTemplate). Performs no I/O.
+///
+/// # Errors
+///
+/// Returns a parse or compile error if `program` is invalid.
+pub(crate) fn with_registered_program(
+    registry: &LocyRuleRegistry,
+    program: &str,
+    plugins: &uni_query::PluginContext,
+) -> Result<Option<LocyRuleRegistry>> {
     if registry.sources.iter().any(|s| s.source == program) {
-        return Ok(false);
+        return Ok(None);
     }
     let existing = registry.sources.clone();
 
@@ -404,9 +418,7 @@ pub(crate) fn register_rules_on_registry(
         rule_names: new_names,
     });
 
-    let rebuilt = rebuild_registry_from_sources(&kept, plugins)?;
-    *registry = rebuilt;
-    Ok(true)
+    rebuild_registry_from_sources(&kept, plugins).map(Some)
 }
 
 /// Compiles `program` only to discover the rule names it defines.

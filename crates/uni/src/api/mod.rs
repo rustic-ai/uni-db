@@ -1280,8 +1280,8 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// Returns an error if the registration could not be made durable, in
-    /// which case the job runs now but will not survive a restart.
+    /// Returns an error if the schedule could not be made durable. The job is
+    /// not scheduled then; one that already was keeps its schedule.
     pub fn periodic_schedule(
         &self,
         id: uni_plugin::QName,
@@ -1304,9 +1304,8 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// Returns an error if the cancellation could not be made durable, in
-    /// which case the job is cancelled in memory but its persisted row
-    /// survives and it resurrects on the next restart.
+    /// Returns an error if the cancellation could not be made durable. The job
+    /// is still scheduled then, and can be cancelled again.
     pub fn periodic_cancel(&self, id: &uni_plugin::QName) -> Result<bool> {
         // #233 Tier 1: this called the bare `Scheduler`, bypassing the
         // `SchedulerControl` impl that deletes the persisted row — so a
@@ -2917,9 +2916,13 @@ impl UniBuilder {
         // A missing file yields an empty registry; a rule that no longer
         // compiles fails the open unless `skip_invalid_locy_rules` is set.
         let locy_rules_obj_path = object_store::path::Path::from("catalog/locy_rules.json");
-        let persisted_locy_sources =
-            locy_rule_catalog::LocyRulePersister::load(data_store.clone(), &locy_rules_obj_path)
-                .await?;
+        let (locy_rule_persister, persisted_locy_sources) =
+            locy_rule_catalog::LocyRulePersister::load(
+                data_store.clone(),
+                locy_rules_obj_path,
+                Arc::clone(&catalog_gate),
+            )
+            .await?;
         let loaded_locy_registry = impl_locy::build_locy_registry_from_persisted(
             &persisted_locy_sources,
             skip_invalid_locy_rules,
@@ -2928,10 +2931,7 @@ impl UniBuilder {
                 ..Default::default()
             },
         )?;
-        let locy_rule_persister = Arc::new(
-            locy_rule_catalog::LocyRulePersister::new(data_store.clone(), locy_rules_obj_path)
-                .with_fence(Arc::clone(&catalog_gate)),
-        );
+        let locy_rule_persister = Arc::new(locy_rule_persister);
 
         // Declarations (and the restore and recovery paths that redo their
         // storage half on open) judge the values a property already holds by
