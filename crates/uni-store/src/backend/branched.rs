@@ -150,9 +150,31 @@ impl BranchedBackend {
             // private empty tip before publishing the mapping, even if main
             // has acquired rows since the fork point.
             let parent_v = branching.current_version(table_name).await?;
-            branching
+            if let Err(first) = branching
                 .create_branch(table_name, &branch_name, parent_v)
-                .await?;
+                .await
+            {
+                // An earlier attempt may have cut the branch and failed to
+                // register it. Creating a branch is not repeatable, so clear
+                // the way; one the registry records is never cleared.
+                let info = self
+                    .scope
+                    .registry()
+                    .get_by_id(self.scope.fork_id())
+                    .await?;
+                if info.datasets.contains_key(table_name) {
+                    return Err(first);
+                }
+                tracing::warn!(
+                    table = table_name,
+                    branch = %branch_name,
+                    "creating a fork's branch failed; clearing it and trying again: {first:#}"
+                );
+                branching.delete_branch(table_name, &branch_name).await?;
+                branching
+                    .create_branch(table_name, &branch_name, parent_v)
+                    .await?;
+            }
             branching
                 .replace_branch_tip(table_name, &branch_name, Vec::new(), schema.clone())
                 .await?;

@@ -412,6 +412,24 @@ impl ForkRegistryHandle {
         ))
     }
 
+    /// Stores `draft`, and only then makes it the registry of this handle.
+    ///
+    /// A write that failed leaves `cache` as it was, so the change can be
+    /// retried and no later write stores it. If the failed write did reach the
+    /// store, the next one replaces it (see `unconfirmed`), and an open rolls
+    /// back the Pending entry it may hold.
+    async fn publish(
+        &self,
+        cache: &mut ForkRegistryFile,
+        draft: ForkRegistryFile,
+        name: &str,
+        stage: &'static str,
+    ) -> Result<(), UniError> {
+        self.put_registry(&draft, name, stage).await?;
+        *cache = draft;
+        Ok(())
+    }
+
     fn check_fence(&self) -> Result<(), UniError> {
         if let Some(fence) = self.inner.fence.read().clone() {
             fence.check().map_err(|e| match e.downcast::<UniError>() {
@@ -589,8 +607,11 @@ impl ForkRegistryHandle {
         branch: &str,
     ) -> Result<(), UniError> {
         let mut cache = self.inner.cache.lock().await;
+        // On a draft: a mapping the store did not take must not be answered
+        // "already registered" by the retry.
+        let mut draft = cache.clone();
         // Find by id (BTreeMap is keyed by name, so iterate).
-        let entry = cache
+        let entry = draft
             .forks
             .values_mut()
             .find(|f| f.id == fork_id)
@@ -614,9 +635,8 @@ impl ForkRegistryHandle {
             .datasets
             .insert(dataset.to_string(), branch.to_string());
         let name = entry.name.clone();
-        self.put_registry(&cache, &name, "registry_dynamic_branch")
-            .await?;
-        Ok(())
+        self.publish(&mut cache, draft, &name, "registry_dynamic_branch")
+            .await
     }
 
     /// Replace the persisted schema overlay for `id` with `delta`.
@@ -680,8 +700,14 @@ impl ForkRegistryHandle {
 
     /// Insert a `Pending` registry entry (create 2PC step 2).
     ///
-    /// Returns `Err(ForkAlreadyExists)` if `name` is already registered.
     /// Caller must hold the per-name lock from [`Self::name_lock`].
+    ///
+    /// # Errors
+    ///
+    /// - [`UniError::ForkAlreadyExists`] if `name` is already registered.
+    /// - [`UniError::ForkBudgetExceeded`] if there are as many forks as allowed.
+    /// - [`UniError::ForkLifecycle`] if the registry could not be written; no
+    ///   fork is registered then.
     pub async fn begin_create(&self, info: ForkInfo) -> Result<(), UniError> {
         debug_assert_eq!(info.status, ForkStatus::Pending);
         let mut cache = self.inner.cache.lock().await;
@@ -700,13 +726,20 @@ impl ForkRegistryHandle {
             }
         }
         let name = info.name.clone();
-        cache.forks.insert(name.clone(), info);
-        self.put_registry(&cache, &name, "registry_pending").await?;
-        Ok(())
+        let mut draft = cache.clone();
+        draft.forks.insert(name.clone(), info);
+        self.publish(&mut cache, draft, &name, "registry_pending")
+            .await
     }
 
     /// Promote `Pending` → `Active` with the resolved `datasets` map and
     /// write the empty schema overlay (create 2PC step 4).
+    ///
+    /// # Errors
+    ///
+    /// - [`UniError::ForkNotFound`] if `name` is unknown.
+    /// - [`UniError::ForkLifecycle`] if a write failed. The fork is still
+    ///   Pending if it was the registry's; the caller rolls it back.
     pub async fn finish_create(
         &self,
         name: &str,
@@ -714,7 +747,8 @@ impl ForkRegistryHandle {
     ) -> Result<ForkInfo, UniError> {
         let id = {
             let mut cache = self.inner.cache.lock().await;
-            let entry = cache
+            let mut draft = cache.clone();
+            let entry = draft
                 .forks
                 .get_mut(name)
                 .ok_or_else(|| UniError::ForkNotFound {
@@ -723,7 +757,8 @@ impl ForkRegistryHandle {
             entry.datasets = datasets;
             entry.status = ForkStatus::Active;
             let id = entry.id;
-            self.put_registry(&cache, name, "registry_active").await?;
+            self.publish(&mut cache, draft, name, "registry_active")
+                .await?;
             id
         };
 
@@ -753,6 +788,13 @@ impl ForkRegistryHandle {
     /// creation earlier, and recovery from a partial finish_create
     /// can leave overlay+pending registry on disk together. Capturing
     /// the id *before* removal keeps the cleanup correct under both.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::ForkLifecycle`] if the registry could not be written. The
+    /// entry is gone from this handle all the same, unlike after a failed
+    /// [`Self::begin_create`]: the next write stores its removal, and if there
+    /// is none, the next open rolls the stored entry back.
     pub async fn rollback_create(&self, name: &str) -> Result<(), UniError> {
         let removed_id = {
             let mut cache = self.inner.cache.lock().await;
@@ -773,6 +815,10 @@ impl ForkRegistryHandle {
     }
 
     /// Drop 2PC step 1+2: write tombstone, flip registry to `Tombstoned`.
+    ///
+    /// From the tombstone on, the next open completes the drop. So the fork is
+    /// `Tombstoned` on this handle even if the second write fails: nobody may
+    /// write to it any more, and the drop can be retried.
     ///
     /// # Errors
     ///
@@ -815,6 +861,12 @@ impl ForkRegistryHandle {
     /// schema overlay files. Caller must have completed
     /// `lance_branch::delete_branch` for every entry in `info.datasets`
     /// before calling this.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::ForkLifecycle`] if the registry could not be written. The
+    /// tombstone stays, so the next open removes the entry; this handle has
+    /// removed it already, since its branches are gone.
     pub async fn finish_drop(&self, info: &ForkInfo) -> Result<(), UniError> {
         {
             let mut cache = self.inner.cache.lock().await;

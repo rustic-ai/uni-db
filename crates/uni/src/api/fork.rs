@@ -567,8 +567,19 @@ async fn create_fork_2pc(
     };
 
     // Step 4: promote to Active with the full datasets map.
-    let active = registry.finish_create(&name, datasets).await?;
-    Ok(active)
+    match registry.finish_create(&name, datasets.clone()).await {
+        Ok(active) => Ok(active),
+        Err(e) => {
+            // The entry goes first. The write that failed may have landed, so
+            // until it is known to be gone the stored fork may be Active, and
+            // must keep its branches.
+            match registry.rollback_create(&name).await {
+                Ok(()) => delete_branches(parent, &datasets).await,
+                Err(rb) => tracing::warn!("rollback after a failed registration failed: {rb}"),
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Record every schemaless edge type `schema` has interned in the fork's
@@ -641,6 +652,24 @@ pub(crate) fn fork_candidate_dataset_names(
     }
 
     names
+}
+
+/// Deletes the branches of a fork that was not created.
+///
+/// One that cannot be deleted is left behind and logged: no fork names it.
+async fn delete_branches(parent: &Session, datasets: &BTreeMap<String, String>) {
+    let Some(branching) = parent.db.storage.backend().branching() else {
+        return;
+    };
+    for (dataset, branch) in datasets {
+        if let Err(e) = branching.delete_branch(dataset, branch).await {
+            tracing::warn!(
+                %dataset,
+                %branch,
+                "deleting a branch after a failed fork creation failed: {e}"
+            );
+        }
+    }
 }
 
 /// Walk the schema's labels and edge types, calling
