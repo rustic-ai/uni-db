@@ -453,6 +453,10 @@ pub struct RandomShape {
     pub binding: BindingShape,
     /// The recursion families to add.
     pub recursion: RecursionShape,
+    /// Which numbers the graph spells as floats: bit `i` for the weight of
+    /// edge `i`, bit `63 - k` for a node's `k`. `Some` also adds the rules of
+    /// [`mixed_numbers`]; `None` spells every number as an integer.
+    pub floats: Option<u64>,
 }
 
 /// The reader of family 1 (`o IS seed, (o, e, x) IS wt`): issue #300's P1.
@@ -511,6 +515,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                     proptest::option::of(any::<bool>()),
                     any::<u64>(),
                 ),
+                proptest::option::of(any::<u64>()),
             )
         })
         .prop_map(
@@ -536,6 +541,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                     nonlinear_best,
                     rec_entropy,
                 ),
+                floats,
             )| {
                 build_random_program(&RandomShape {
                     nodes,
@@ -559,6 +565,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                         negation: rec_negation,
                         entropy: rec_entropy,
                     },
+                    floats,
                 })
             },
         )
@@ -1260,22 +1267,30 @@ pub fn build_random_program(shape: &RandomShape) -> Generated {
     }
 
     recursion_families(shape, &first, &mut stmts, &mut strata);
+    if shape.floats.is_some() {
+        mixed_numbers(shape, &first, &second, &mut stmts, &mut strata);
+    }
     let mut families = Families::new(shape, first, second);
     families.build(&mut stmts, &mut strata);
 
     // The graph: nodes with their properties, then each edge with its weight.
     let n = shape.nodes as i64;
+    let spell = |value: i64, bit: usize| match shape.floats {
+        Some(floats) if floats >> (bit % 64) & 1 == 1 => format!("{value}.0"),
+        _ => value.to_string(),
+    };
     let mut parts: Vec<String> = (0..n)
         .map(|id| {
             format!(
                 "(n{id}:Node {{id: {id}, k: {}, name: '{}'}})",
-                (id + 1) % n,
+                spell((id + 1) % n, 63 - id as usize),
                 node_name(id)
             )
         })
         .collect();
-    for (src, dst, w, second) in &shape.edges {
+    for (i, (src, dst, w, second)) in shape.edges.iter().enumerate() {
         let ty = if *second { "EDGE2" } else { "EDGE" };
+        let w = spell(*w, i);
         parts.push(format!("(n{src})-[:{ty} {{w: {w}}}]->(n{dst})"));
     }
     let strings = (0..n).map(|id| (node_name(id), id)).collect();
@@ -1287,6 +1302,168 @@ pub fn build_random_program(shape: &RandomShape) -> Generated {
         strings,
         &families.family,
     )
+    .with_floats(shape)
+}
+
+impl Generated {
+    /// Marks a program over a graph that spells some integers as floats: every
+    /// number column but a count may then answer with either.
+    fn with_floats(mut self, shape: &RandomShape) -> Self {
+        let Some(floats) = shape.floats else {
+            return self;
+        };
+        for rule in self.oracle_rules.strata.iter().flatten() {
+            let counts = rule.fold.iter().flat_map(|fold| {
+                fold.aggs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| matches!(a.agg, Agg::Count | Agg::CountStar))
+                    .map(|(i, _)| fold.key_count + i)
+            });
+            let counts: BTreeSet<usize> = counts.collect();
+            let kinds = self.col_kinds.get_mut(&rule.name).expect("a kind per rule");
+            for (i, kind) in kinds.iter_mut().enumerate() {
+                if *kind == WireKind::Int && !counts.contains(&i) {
+                    *kind = WireKind::IntegralFloat;
+                }
+            }
+        }
+        // Two edges out of one node with one weight in two spellings: `mxw`
+        // derives one fact twice, spelled differently.
+        let mut spellings: HashMap<(i64, i64), BTreeSet<u64>> = HashMap::new();
+        for (i, (src, _, w, second)) in shape.edges.iter().enumerate() {
+            if !second {
+                spellings
+                    .entry((*src, *w))
+                    .or_default()
+                    .insert(floats >> (i % 64) & 1);
+            }
+        }
+        if spellings.values().any(|s| s.len() == 2) {
+            self.features.insert(Feature::MixedNumbers);
+        }
+        self
+    }
+}
+
+/// Rules whose KEYs are the edge weights, some integers and some floats.
+///
+/// `1` and `1.0` are one fact, one KEY, one FOLD group and one value to join
+/// or negate on, so the oracle, which knows integers only, is right whatever
+/// the spelling:
+///
+/// * `mxw(n, w)`: the weights of the first type's edges out of `n`;
+/// * `mxb(n, w)`: the same of the second type;
+/// * `mxc(w, c)`: `COUNT(*)` of the first type's edges per weight;
+/// * `mxj(n, w)`: `n IS mxw TO w, n IS mxb TO w`, a join on the weight;
+/// * `mxn(n, w)`: `n IS mxw TO w, n IS NOT mxb TO w`;
+/// * `mxr(n, w)`: `mxw` carried backwards along the first type's edges, a
+///   recursion whose facts must stop at one per weight.
+fn mixed_numbers(
+    shape: &RandomShape,
+    first: &[Tuple],
+    second: &[Tuple],
+    stmts: &mut Vec<SurfaceStmt>,
+    strata: &mut Vec<Vec<OracleRule>>,
+) {
+    let cols = [("n", ColKind::Node), ("w", ColKind::Int)];
+    let weight = item(true, "{e}.w", "w");
+    let row = || vec!["n".to_string(), "w".to_string()];
+    let edges = |base: &[Tuple]| OracleClause {
+        base: base.to_vec(),
+        var_cols: var_cols(&[("n", 0), ("w", 3)]),
+        var_kinds: var_kinds(&[("n", ColKind::Node), ("w", ColKind::Int)]),
+        yield_vars: row(),
+        ..OracleClause::default()
+    };
+    let mut base = Vec::new();
+    for (name, ty, rows) in [("mxw", "EDGE", first), ("mxb", "EDGE2", second)] {
+        stmts.push(clause(
+            name,
+            &format!("({{n}}:Node)-[{{e}}:{ty}]->({{m}}:Node)"),
+            Vec::new(),
+            "",
+            vec![key_var("n"), weight.clone()],
+        ));
+        base.push(plain_rule(name, &cols, 2, vec![edges(rows)]));
+    }
+    stmts.push(clause(
+        "mxc",
+        "({n}:Node)-[{e}:EDGE]->({m}:Node)",
+        Vec::new(),
+        "FOLD {mxc:c} = COUNT(*)",
+        vec![weight.clone(), own_col("mxc", "c")],
+    ));
+    base.push(OracleRule {
+        fold: Some(OracleFold {
+            key_count: 1,
+            aggs: vec![FoldAgg {
+                agg: Agg::CountStar,
+                input: None,
+            }],
+        }),
+        ..plain_rule(
+            "mxc",
+            &[("w", ColKind::Int), ("c", ColKind::Int)],
+            1,
+            vec![OracleClause {
+                yield_vars: vec!["w".to_string()],
+                ..edges(first)
+            }],
+        )
+    });
+    // The recursion.
+    for conjuncts in [Vec::new(), vec![is_ref(&["m"], "mxr", Some("w"))]] {
+        let key = if conjuncts.is_empty() {
+            weight.clone()
+        } else {
+            key_var("w")
+        };
+        stmts.push(clause(
+            "mxr",
+            "({n}:Node)-[{e}:EDGE]->({m}:Node)",
+            conjuncts,
+            "",
+            vec![key_var("n"), key],
+        ));
+    }
+    let step = OracleClause {
+        base: first.to_vec(),
+        var_cols: var_cols(&[("n", 0), ("m", 1)]),
+        var_kinds: var_kinds(&[("n", ColKind::Node), ("m", ColKind::Node)]),
+        pos_refs: vec![isref("mxr", &["m"], Some("w"))],
+        yield_vars: row(),
+        ..OracleClause::default()
+    };
+    base.push(plain_rule("mxr", &cols, 2, vec![edges(first), step]));
+    strata.push(base);
+
+    let mut readers = Vec::new();
+    for (name, negated) in [("mxj", false), ("mxn", true)] {
+        let second_ref = if negated {
+            is_not_ref(&["n"], "mxb", Some("w"), false)
+        } else {
+            is_ref(&["n"], "mxb", Some("w"))
+        };
+        stmts.push(clause(
+            name,
+            "({n}:Node)",
+            vec![is_ref(&["n"], "mxw", Some("w")), second_ref],
+            "",
+            vec![key_var("n"), key_var("w")],
+        ));
+        let mut c = node_clause("n", 0..shape.nodes as i64);
+        c.pos_refs = vec![isref("mxw", &["n"], Some("w"))];
+        let other = isref("mxb", &["n"], Some("w"));
+        if negated {
+            c.neg_refs = vec![other];
+        } else {
+            c.pos_refs.push(other);
+        }
+        c.yield_vars = row();
+        readers.push(plain_rule(name, &cols, 2, vec![c]));
+    }
+    strata.push(readers);
 }
 
 // ---------------------------------------------------------------------------
@@ -3271,6 +3448,7 @@ mod tests {
                     prob,
                     binding: BindingShape::none(),
                     recursion: RecursionShape::none(),
+                    floats: None,
                 },
             )
     }
@@ -3445,6 +3623,7 @@ mod tests {
                     entropy,
                 },
                 recursion: RecursionShape::none(),
+                floats: None,
             };
             let g = build_random_program(&shape);
             match check_program(&g.oracle_rules) {

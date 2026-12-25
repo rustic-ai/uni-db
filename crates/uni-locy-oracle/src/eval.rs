@@ -1046,6 +1046,7 @@ mod tests {
             prob: false,
             binding: crate::generator::BindingShape::none(),
             recursion: crate::generator::RecursionShape::none(),
+            floats: None,
         };
         configure(&mut shape);
         evaluate_bags(&crate::generator::build_random_program(&shape).oracle_rules)

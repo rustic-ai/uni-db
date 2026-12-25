@@ -573,6 +573,13 @@ fn floor_failures(cases: &[Case]) -> Vec<String> {
             "only {judged} of {collided} collision renames reached a judged relation (floor 90%)"
         ));
     }
+    // Two spellings of one fact, which a graph of integers never derives.
+    at_least(
+        "MixedNumbers",
+        count(&|c| c.g.features.contains(&Feature::MixedNumbers)),
+        10,
+        &mut failures,
+    );
     // A comparison over empty relations proves nothing.
     for rel in [
         "link", "reach", "un", "deg", "span", "flow", "cost", "tot", "roll", "opt", "pr", "nor",
@@ -606,6 +613,13 @@ fn floor_failures(cases: &[Case]) -> Vec<String> {
         "mfb",
         "mpa",
         "mpb",
+        // Facts keyed by integers and floats.
+        "mxw",
+        "mxb",
+        "mxc",
+        "mxj",
+        "mxn",
+        "mxr",
     ] {
         at_least(
             &format!("relation {rel} non-empty"),
@@ -761,8 +775,10 @@ async fn seeded_ids_equal_vids() -> Result<()> {
         let mut vids = BTreeSet::new();
         let mut ks = Vec::new();
         for row in result.rows() {
-            let (Some(Value::Int(id)), Some(Value::Int(vid)), Some(Value::Int(k))) =
-                (row.value("id"), row.value("vid"), row.value("k"))
+            // `k` may be spelled as a float.
+            let k = row.value("k").and_then(Value::as_f64).map(|k| k as i64);
+            let (Some(Value::Int(id)), Some(Value::Int(vid)), Some(k)) =
+                (row.value("id"), row.value("vid"), k)
             else {
                 anyhow::bail!("unexpected row {:?}", row.value("id"));
             };
@@ -772,7 +788,7 @@ async fn seeded_ids_equal_vids() -> Result<()> {
                 g.base_graph_cypher
             );
             vids.insert(*vid);
-            ks.push((*vid, *k));
+            ks.push((*vid, k));
         }
         for (vid, k) in ks {
             anyhow::ensure!(
