@@ -832,7 +832,6 @@ fn build_pool(
     let calls = prepared.limits.in_force().max_concurrent_calls;
     let config = crate::pool::PoolConfig {
         max_instances: calls.map_or(usize::MAX, |n| n as usize),
-        ..crate::pool::PoolConfig::default()
     };
     let pool = crate::pool::ExtismInstancePool::new(config, factory)?;
     Ok(std::sync::Arc::new(pool))

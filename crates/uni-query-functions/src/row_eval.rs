@@ -814,7 +814,7 @@ mod tests {
             Err(missing_parameter(name))
         }
         fn column(&self, variable: &str, property: &str) -> Result<Option<Cow<'_, Value>>> {
-            Ok((variable == "x" && property == "own").then(|| Cow::Owned(Value::Int(9))))
+            Ok((variable == "x" && property == "own").then_some(Cow::Owned(Value::Int(9))))
         }
     }
 

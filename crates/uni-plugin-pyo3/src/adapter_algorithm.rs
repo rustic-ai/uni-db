@@ -315,9 +315,8 @@ fn output_error(mut e: FnError) -> DataFusionError {
 /// Returns the exception of a string that is no valid Unicode.
 fn returned(value: &Bound<'_, PyAny>) -> PyResult<Returned> {
     use pyo3::types::{PyDict, PyString};
-    let type_name = |v: &Bound<'_, PyAny>| -> PyResult<String> {
-        Ok(v.get_type().name()?.extract::<String>()?)
-    };
+    let type_name =
+        |v: &Bound<'_, PyAny>| -> PyResult<String> { v.get_type().name()?.extract::<String>() };
     if let Ok(text) = value.cast::<PyString>() {
         return Ok(Returned::Text(text.extract()?));
     }

@@ -1054,7 +1054,6 @@ fn pool_config(limits: &GuestLimits) -> crate::pool::PoolConfig {
     let calls = limits.in_force().max_concurrent_calls;
     crate::pool::PoolConfig {
         max_instances: calls.map_or(usize::MAX, |n| n as usize),
-        ..crate::pool::PoolConfig::default()
     }
 }
 

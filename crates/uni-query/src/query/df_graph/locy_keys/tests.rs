@@ -132,7 +132,9 @@ fn a_fact_keeps_the_spelling_of_its_first_round() {
 #[test]
 fn only_a_fixpoint_rounds() {
     let near = batch(vec![floats(&[1e-13, 2e-13, 0.1 + 0.2, 0.3])]);
-    let count = |mut facts: SeenFacts| values(&facts.admit(&[near.clone()]).expect("admit")).len();
+    let count = |mut facts: SeenFacts| {
+        values(&facts.admit(std::slice::from_ref(&near)).expect("admit")).len()
+    };
     assert_eq!(count(SeenFacts::exact()), 4);
     assert_eq!(count(SeenFacts::settled()), 2);
     // Inside a value too.
