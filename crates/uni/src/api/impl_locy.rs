@@ -1219,15 +1219,18 @@ impl<'a> LocyEngine<'a> {
         // Lineage is analysed for a probabilistic fold, but under default
         // inference the analysis can change or report nothing unless some
         // fact can share a proof, which the plan shows: such a program runs
-        // without a tracker, as a program with no fold does.
+        // without a tracker, as a program with no fold does. Exact and top-k
+        // inference correct the facts of a rule without a fold too, so there
+        // any PROB column needs its lineage.
         let records_annotations = compiled.reads_derivations() || config.top_k_proofs > 0;
-        let mut needs_tracker = compiled.needs_provenance_tracker();
-        let mut logical = build_plan(needs_tracker)?;
         let default_inference = !config.exact_probability
             && matches!(
                 semiring_kind,
                 uni_locy::SemiringKind::AddMultProb | uni_locy::SemiringKind::MaxMinProb
             );
+        let mut needs_tracker = compiled.needs_provenance_tracker()
+            || (!default_inference && compiled.derives_probabilities());
+        let mut logical = build_plan(needs_tracker)?;
         if needs_tracker
             && !records_annotations
             && default_inference
@@ -2358,7 +2361,7 @@ struct NativeExecutionAdapter<'a> {
     sequenced_approximate: std::sync::Mutex<Option<HashMap<String, Vec<String>>>>,
     /// Warnings raised while deriving the facts again after a write.
     sequenced_warnings: std::sync::Mutex<Vec<RuntimeWarning>>,
-    /// Whether the program records provenance (see
+    /// Whether the program's own run recorded provenance (see
     /// [`CompiledProgram::needs_provenance_tracker`]): every re-evaluation
     /// then records it too, a hypothetical one included, since exact
     /// probabilities and EXPLAIN both depend on it, and reuses no stratum.

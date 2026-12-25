@@ -112,3 +112,21 @@ fn a_body_probabilistic_fold_needs_a_provenance_tracker() {
     ));
     assert!(compiled.needs_provenance_tracker());
 }
+
+/// Exact inference corrects the facts of a PROB rule without a fold, in an
+/// ASSUME body too, though default inference needs no tracker for one.
+#[test]
+fn a_prob_rule_without_a_fold_derives_probabilities() {
+    let plain = compile_src(&format!("{RULE} QUERY reachable RETURN a"));
+    assert!(!plain.derives_probabilities());
+    const RISK: &str = "CREATE RULE risk AS MATCH (a:Node)-[e:EDGE]->(b:Node) \
+        YIELD KEY b, e.p AS p PROB ";
+    let top = compile_src(&format!("{RISK} QUERY risk RETURN p"));
+    assert!(top.derives_probabilities());
+    assert!(!top.needs_provenance_tracker());
+    let body = compile_src(&format!(
+        "{RULE} ASSUME {{ CREATE (:Node {{name: 'X'}}) }} THEN {{ \
+           {RISK} QUERY risk RETURN p }}"
+    ));
+    assert!(body.derives_probabilities());
+}

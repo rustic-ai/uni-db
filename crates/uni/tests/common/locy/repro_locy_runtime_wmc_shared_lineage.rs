@@ -170,9 +170,10 @@ async fn wmc_shared_lineage_exact_path_with_renamed_fold_output() -> Result<()> 
 /// are both in its formula.
 ///
 /// `0.1 * (0.2 * 0.3)` and `0.3 * (0.2 * 0.1)` are 6.0e-3 and the next float.
-/// The recursion merges the two rows of `reach(s, t)` into one fact, but exact
-/// inference compared the floats exactly, found no fact for the other row and
-/// answered with the probability of one path.
+/// The recursion merges the two rows of `reach(s, t)` into one fact, whose
+/// probability was that of one path: a program without a fold recorded no
+/// lineage, and the lineage compared the floats exactly, so it found no fact
+/// for the other row. Exact and top-k inference both count the two paths.
 #[tokio::test]
 async fn a_path_merged_by_rounding_counts_in_the_exact_probability() -> Result<()> {
     assert_ne!(0.1 * (0.2 * 0.3), 0.3 * (0.2 * 0.1));
@@ -193,27 +194,36 @@ async fn a_path_merged_by_rounding_counts_in_the_exact_probability() -> Result<(
          MATCH (a:N)-[e:E]->(m:N) WHERE m IS reach TO b \
          YIELD KEY a, KEY b, e.p AS p PROB \n\
          QUERY reach RETURN a.name AS src, b.name AS dst, p AS prob";
-    let result = db
-        .session()
-        .locy_with(program)
-        .with_config(exact_config())
-        .run()
-        .await?;
+    let top_k = LocyConfig {
+        semiring: uni_locy::SemiringKind::TopKProofs { k: 2 },
+        ..Default::default()
+    };
+    for (mode, config) in [("exact", exact_config()), ("top-k", top_k)] {
+        let result = db
+            .session()
+            .locy_with(program)
+            .with_config(config)
+            .run()
+            .await?;
 
-    let of_st: Vec<f64> = result
-        .rows()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            r.get("src").and_then(Value::as_str) == Some("s")
-                && r.get("dst").and_then(Value::as_str) == Some("t")
-        })
-        .filter_map(|r| r.get("prob").and_then(Value::as_f64))
-        .collect();
-    let path: f64 = 0.1 * 0.2 * 0.3;
-    let want = 1.0 - (1.0 - path).powi(2);
-    assert_eq!(of_st.len(), 1, "one fact: {of_st:?}");
-    assert!((of_st[0] - want).abs() < 1e-9, "want {want}: {of_st:?}");
+        let of_st: Vec<f64> = result
+            .rows()
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.get("src").and_then(Value::as_str) == Some("s")
+                    && r.get("dst").and_then(Value::as_str) == Some("t")
+            })
+            .filter_map(|r| r.get("prob").and_then(Value::as_f64))
+            .collect();
+        let path: f64 = 0.1 * 0.2 * 0.3;
+        let want = 1.0 - (1.0 - path).powi(2);
+        assert_eq!(of_st.len(), 1, "{mode}: one fact: {of_st:?}");
+        assert!(
+            (of_st[0] - want).abs() < 1e-9,
+            "{mode}: want {want}: {of_st:?}"
+        );
+    }
     Ok(())
 }
 

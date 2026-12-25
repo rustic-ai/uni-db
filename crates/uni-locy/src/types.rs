@@ -28,7 +28,8 @@ impl CompiledProgram {
     /// with `MNOR` or `MPROD` (shared-proof detection and exact inference
     /// for probabilistic folds), anywhere: at the top level or in an
     /// `ASSUME` body, its own rules and commands included, at any depth.
-    /// The runtime attaches a tracker exactly when this holds, to the
+    /// The runtime attaches a tracker when this holds, and under exact or
+    /// top-k inference also when [`Self::derives_probabilities`] does, to the
     /// program's own run and to every re-evaluation of it (after a write, in
     /// a hypothetical state), unless the planned program shows it has nothing
     /// to record (no `EXPLAIN RULE`, no fact that can share a proof, default
@@ -53,6 +54,29 @@ impl CompiledProgram {
             })
         });
         has_prob_fold || commands_need_provenance_tracker(&self.commands)
+    }
+
+    /// Whether a rule of this program has a PROB column, folded or not.
+    ///
+    /// The rules of `ASSUME` bodies count, at any depth. Exact and top-k
+    /// inference need the lineage of every such rule: a fact of a rule
+    /// without a fold can have several derivations, or read one piece of
+    /// evidence twice, as a folded one can.
+    #[must_use]
+    pub fn derives_probabilities(&self) -> bool {
+        fn any_body(commands: &[CompiledCommand]) -> bool {
+            commands.iter().any(|c| match c {
+                CompiledCommand::Assume(ca) => {
+                    ca.body_program.derives_probabilities() || any_body(&ca.body_commands)
+                }
+                _ => false,
+            })
+        }
+        self.strata
+            .iter()
+            .flat_map(|s| &s.rules)
+            .any(|r| r.yield_schema.iter().any(|c| c.is_prob))
+            || any_body(&self.commands)
     }
 
     /// Whether something in this program reads recorded derivations: an

@@ -216,6 +216,8 @@ MNOR and MPROD assume independent derivations. When two proofs of one fact rest 
 
 Set `exact_probability = true` in `LocyConfig` to compute those facts exactly, under possible-worlds semantics: each fact is the OR (MNOR) or AND (MPROD) of its rows, each row is its own event AND every fact it references AND NOT every fact its `IS NOT` matched, and the formula is evaluated with a BDD. On `A -0.5-> B -0.4-> C -0.6-> D` plus `A -0.3-> C`, both proofs of `reach(A, D)` need `C -> D`; exact mode gives `0.6 × (1 - 0.7 × 0.8) = 0.264` where independence gives 0.2784. When no fact is shared, the two modes agree.
 
+A rule with a `PROB` column and no fold is computed exactly too: its fact is the OR of its derivations, whether or not the program has an `MNOR` or `MPROD` fold elsewhere.
+
 Exact mode reports a shared dependency it resolved as the informational status
 `SharedDependencyResolved` (`inference_mode: exact`, `resolution: completed`) instead of the
 `SharedProbabilisticDependency` warning, whose "may overestimate" premise no longer holds. The
