@@ -636,8 +636,10 @@ fail after `call_timeout`.
   values of the largest size. With `max_memory_bytes = n` a string holds `n` bytes,
   an array about `n / 16` entries and a map `n / 64`. The script's manifest is held
   to it too.
-- **Extism start code** runs before the timed call and cannot be interrupted. It is
-  bounded by a fixed amount of fuel, or by `fuel_per_call` when set.
+- **The Haskell runtime of an Extism plugin** (`hs_init`) starts before the timed
+  call. Such a plugin counts fuel even when `fuel_per_call` is not set, and its start
+  is stopped by a fixed amount of it. The start code of every other Extism plugin is
+  part of the call and of its time.
 
 ### Other quotas
 

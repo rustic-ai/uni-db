@@ -48,24 +48,26 @@ static WATCHDOG: Watchdog = Watchdog::new("uni-extism-watchdog");
 /// Opens a call under `limits` with a fresh instance from `pool`.
 ///
 /// The clock of the call starts once the instance is built: compiling the
-/// module is the host's work.
+/// module is the host's work. The start code of the guest runs here, as part of
+/// the call.
 ///
 /// # Errors
 ///
-/// Returns [`FnError`] when the plugin has as many calls running as it may, or
-/// the instance cannot be built.
+/// Returns [`FnError`] when the plugin has no place for another call, when the
+/// instance cannot be built, and when its start code fails.
 pub fn lease(
     pool: &Arc<ExtismInstancePool<extism::Plugin>>,
     limits: &Arc<GuestLimits>,
 ) -> Result<(GuestCall, PooledInstance<extism::Plugin>), FnError> {
     let mut guest = limits.begin()?;
-    let leased = PooledInstance::acquire(Arc::clone(pool)).map_err(|e| {
+    let mut leased = PooledInstance::acquire(Arc::clone(pool)).map_err(|e| {
         FnError::new(
             FnError::CODE_RESOURCE_LIMIT,
             format!("acquire plugin instance: {e}"),
         )
     })?;
     guest.restart_clock();
+    crate::start::run(leased.get_mut(), &guest)?;
     Ok((guest, leased))
 }
 

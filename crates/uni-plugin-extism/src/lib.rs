@@ -90,6 +90,8 @@ pub mod host_svc;
 #[cfg(feature = "extism-runtime")]
 pub mod loader;
 #[cfg(feature = "extism-runtime")]
+mod start;
+#[cfg(feature = "extism-runtime")]
 pub mod wire_translate;
 
 #[doc(inline)]

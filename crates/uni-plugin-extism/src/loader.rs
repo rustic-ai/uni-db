@@ -16,16 +16,16 @@ use uni_plugin::limits::{GuestCall, GuestLimits, GuestRuntime};
 
 use crate::error::ExtismError;
 use crate::host_fns::HostFnRegistry;
+use crate::start::{self, Module};
 
 /// Size of a linear-memory page, the unit of `memory_max_pages`.
 const PAGE_BYTES: u64 = 65_536;
 
-/// Fuel for starting an instance of a plugin whose calls are not metered.
+/// Fuel for starting an instance whose start code cannot be timed
+/// ([`Module::timed`]) when the plugin has no fuel limit.
 ///
-/// The runtime times and can interrupt only the call itself, not the start
-/// functions that run before it, so fuel is what ends a loop there. One unit is
-/// about one instruction: this is some ten seconds of work, where a language
-/// runtime needs milliseconds to start.
+/// One unit is about one instruction: this is some ten seconds of work, where
+/// a language runtime needs milliseconds to start.
 const START_FUEL: u64 = 20_000_000_000;
 
 /// Extism host-fn surface majors this host implements.
@@ -428,7 +428,9 @@ impl ExtismLoader {
     /// `network_allows`) is the defense-in-depth half.
     ///
     /// `prepared.limits` are applied to the instance: its linear memory, the
-    /// time of a call and the fuel.
+    /// time of a call and the fuel. Without a fuel limit, calls count fuel all
+    /// the same, since nothing else ends a start function that never returns;
+    /// the instances [`Self::load`] builds do without.
     ///
     /// # Errors
     ///
@@ -443,7 +445,10 @@ impl ExtismLoader {
         bytes: &[u8],
         prepared: &PreparedExtismPlugin,
     ) -> Result<extism::Plugin, ExtismError> {
-        build_plugin_from_parts(bytes, prepared, &self.runtime_fns_for_load(prepared))
+        // The caller calls the instance itself, so its start code stays where
+        // the runtime runs it.
+        let module = Module::unchanged(bytes);
+        build_plugin_from_parts(&module, prepared, &self.runtime_fns_for_load(prepared))
     }
 
     /// End-to-end load: read manifest, intersect with host grants,
@@ -524,8 +529,14 @@ impl ExtismLoader {
                 &nothing,
             )?,
         };
-        let mut bootstrap_plugin = self.build_plugin(bytes, &bootstrap_prepared)?;
+        let module = Module::new(bytes);
+        let mut bootstrap_plugin = build_plugin_from_parts(
+            &module,
+            &bootstrap_prepared,
+            &self.runtime_fns_for_load(&bootstrap_prepared),
+        )?;
         let guest = begin(&bootstrap_prepared.limits)?;
+        start::run(&mut bootstrap_plugin, &guest).map_err(start_error)?;
         let parsed_manifest = crate::exports::read_manifest_export(&mut bootstrap_plugin, &guest)?;
         drop((bootstrap_plugin, guest));
 
@@ -548,7 +559,7 @@ impl ExtismLoader {
         // / `uni_http_*` service fns built with this load's effective grant
         // set). Pre-warm count is from `PoolConfig::default` (proposal §5.3.1 —
         // `min_warm = 1`); future commits surface this through the manifest.
-        let pool = build_pool(bytes, &prepared, &self.runtime_fns_for_load(&prepared))?;
+        let pool = build_pool(module, &prepared, &self.runtime_fns_for_load(&prepared))?;
 
         // Lease one warm instance, read the register export once, and
         // drop the lease. A previous two-pass shape re-read the same
@@ -557,6 +568,7 @@ impl ExtismLoader {
         // signal.
         let mut leased = crate::pool::PooledInstance::acquire(std::sync::Arc::clone(&pool))?;
         let guest = begin(&prepared.limits)?;
+        start::run(leased.get_mut(), &guest).map_err(start_error)?;
         let registration = crate::exports::read_register_export(leased.get_mut(), &guest)?;
         drop((leased, guest));
 
@@ -688,6 +700,14 @@ fn begin(limits: &std::sync::Arc<GuestLimits>) -> Result<GuestCall, ExtismError>
     })
 }
 
+/// The error of a load whose instance did not start.
+fn start_error(e: uni_plugin::errors::FnError) -> ExtismError {
+    match UniError::recover(&e) {
+        Some(limit) => ExtismError::Limits(limit),
+        None => ExtismError::Instantiate(e.to_string()),
+    }
+}
+
 /// Parse a registration entry's qname, mapping a parse failure to
 /// [`ExtismError::OutputDecode`].
 ///
@@ -750,14 +770,16 @@ fn build_algorithm_signature(
 /// `Arc`-owned bytes / prepared / runtime_fns and re-invokes this each
 /// time the pool needs to cold-construct a new instance.
 fn build_plugin_from_parts(
-    bytes: &[u8],
+    module: &Module<'_>,
     prepared: &PreparedExtismPlugin,
     runtime_fns: &BTreeMap<String, extism::Function>,
 ) -> Result<extism::Plugin, ExtismError> {
-    let manifest = build_extism_manifest(bytes, prepared);
+    let manifest = build_extism_manifest(&module.bytes, prepared);
     let mut builder = extism::PluginBuilder::new(manifest).with_wasi(true);
     builder = match prepared.limits.fuel_per_call() {
         Some(fuel) => builder.with_fuel_limit(fuel),
+        // Metering slows every call, so it is off where time limits all of it.
+        None if module.timed => builder,
         // The start of an instance can only be limited along with its calls.
         None => builder
             .with_fuel_limit(u64::MAX)
@@ -788,21 +810,21 @@ fn build_extism_manifest(bytes: &[u8], prepared: &PreparedExtismPlugin) -> extis
 }
 
 fn build_pool(
-    bytes: &[u8],
+    module: Module<'_>,
     prepared: &PreparedExtismPlugin,
     runtime_fns: &BTreeMap<String, extism::Function>,
 ) -> Result<std::sync::Arc<crate::pool::ExtismInstancePool<extism::Plugin>>, ExtismError> {
-    let bytes_owned: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(bytes.to_vec());
+    let module_owned: std::sync::Arc<Module<'static>> = std::sync::Arc::new(module.into_owned());
     let prepared_owned: std::sync::Arc<PreparedExtismPlugin> =
         std::sync::Arc::new(prepared.clone());
     let runtime_fns_owned: std::sync::Arc<BTreeMap<String, extism::Function>> =
         std::sync::Arc::new(runtime_fns.clone());
 
     let factory = {
-        let bytes = std::sync::Arc::clone(&bytes_owned);
+        let module = std::sync::Arc::clone(&module_owned);
         let prepared = std::sync::Arc::clone(&prepared_owned);
         let runtime_fns = std::sync::Arc::clone(&runtime_fns_owned);
-        move || build_plugin_from_parts(&bytes, &prepared, &runtime_fns)
+        move || build_plugin_from_parts(&module, &prepared, &runtime_fns)
     };
 
     // As large as the plugin's concurrent calls, which are counted before an

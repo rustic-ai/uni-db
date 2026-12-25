@@ -42,16 +42,26 @@ futures = { workspace = true }
 # which carries RUSTSEC-2026-0633..0643 and 0646..0648 with no 49.x backport
 # (see deny.toml).
 extism = { version = "1.42", optional = true }
+# Move a guest's start code into the timed part of a call (`src/start.rs`). The
+# versions wasmtime 50 uses, so that they add no crate to the build.
+wasm-encoder = { version = "0.261", optional = true }
+wasmparser = { version = "0.261", optional = true }
 
 [features]
 default = ["extism-runtime"]
-extism-runtime = ["dep:extism"]
+extism-runtime = ["dep:extism", "dep:wasm-encoder", "dep:wasmparser"]
 # Turns on real OTel trace-context extraction in `uni-plugin` so the host-fn
 # dispatch injects a live W3C `traceparent`; gates the positive injection test
 # (`host_svc::net::tests::dispatch_injects_active_traceparent`). Default-off.
 otel = ["uni-plugin/otel"]
 
+[[bench]]
+name = "call_metering"
+harness = false
+required-features = ["extism-runtime"]
+
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true }
 # `wat` assembles minimal valid WASM from text for instantiation tests
 # without committing binary fixtures.

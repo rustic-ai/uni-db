@@ -658,27 +658,60 @@ mod extism {
         Ok(())
     }
 
-    /// The runtime runs a module's start function before the timed call.
+    /// The runtime itself runs start code before it starts the clock.
     #[tokio::test]
-    async fn a_start_function_that_never_ends_fails_the_load() -> anyhow::Result<()> {
+    async fn start_code_that_never_ends_fails_the_load() -> anyhow::Result<()> {
         let db = Uni::in_memory().build().await?;
-        let bytes = guest(
-            "t.xstart",
-            "",
-            "(func $start (loop $again (br $again))) (start $start)",
-        );
-        let err = load(&db, &bytes, &[Capability::FuelPerCall(1_000_000)])
-            .expect_err("the start function never ends");
-        assert!(
-            matches!(
-                err,
-                UniError::PluginLimitExceeded {
-                    limit: PluginLimit::Fuel,
-                    ..
-                }
+        let start = "(func $start (loop $again (br $again))) (start $start)";
+        let initialize = r#"(func (export "_initialize") (loop $again (br $again)))"#;
+        let cases = [
+            (Capability::FuelPerCall(1_000_000), PluginLimit::Fuel),
+            (
+                Capability::WallClockMillisPerCall(300),
+                PluginLimit::CallTimeout,
             ),
-            "{err:?}"
+        ];
+        for code in [start, initialize] {
+            for (quota, limit) in cases.clone() {
+                let started = Instant::now();
+                let err = load(&db, &guest("t.xstart", "", code), &[quota])
+                    .expect_err("the start code never ends");
+                match err {
+                    UniError::PluginLimitExceeded { limit: got, .. } => assert_eq!(got, limit),
+                    other => panic!("expected {limit}, got {other:?}"),
+                }
+                assert!(started.elapsed() < PROMPT);
+            }
+        }
+        Ok(())
+    }
+
+    /// Each instance runs its start function and then its initializer, once.
+    #[tokio::test]
+    async fn start_code_runs_before_the_first_export() -> anyhow::Result<()> {
+        // Each writes one digit of the version in the manifest, which is at
+        // 256; the second derives its own from the first.
+        let digit = 256 + r#"{"id":"t.xinit","version":""#.len();
+        let last = digit + "0.1.".len();
+        let code = format!(
+            r#"
+  (func $start (i32.store8 (i32.const {digit})
+    (i32.add (i32.load8_u (i32.const {digit})) (i32.const 2))))
+  (func (export "_initialize") (i32.store8 (i32.const {last})
+    (i32.add (i32.load8_u (i32.const {digit})) (i32.const 1))))
+  (start $start)"#
         );
+        for quotas in [&[][..], &[Capability::FuelPerCall(100_000_000)]] {
+            let db = Uni::in_memory().build().await?;
+            let caps = caps(quotas.iter().cloned());
+            let outcome = db.load_wasm_extism(
+                &uni_plugin_extism::ExtismLoader::new(),
+                &guest("t.xinit", "", &code),
+                &caps,
+                &caps,
+            )?;
+            assert_eq!(outcome.version, "2.1.3");
+        }
         Ok(())
     }
 }

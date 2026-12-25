@@ -10877,6 +10877,7 @@ dependencies = [
  "arrow",
  "arrow-array",
  "arrow-schema",
+ "criterion",
  "datafusion",
  "extism",
  "futures",
@@ -10895,6 +10896,8 @@ dependencies = [
  "uni-plugin",
  "uni-plugin-builtin",
  "uni-plugin-wasm-rt",
+ "wasm-encoder 0.261.0",
+ "wasmparser 0.261.0",
  "wat",
 ]
 
