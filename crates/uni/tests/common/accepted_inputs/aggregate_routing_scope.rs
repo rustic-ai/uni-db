@@ -246,6 +246,30 @@ async fn sessions_of_one_database_classify_a_name_independently() -> Result<()> 
     Ok(())
 }
 
+/// The transactions of all sessions share one plan cache, and a plan has the
+/// name classified in it.
+#[tokio::test]
+async fn transactions_of_two_sessions_share_no_plan_of_a_name() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let with_aggregate = db.session();
+    let with_scalar = db.session();
+    register_session_aggregate(&with_aggregate, "two", "f")?;
+    register_session_scalar(&with_scalar, "two", "f")?;
+    let query = "UNWIND [1, 2, 3] AS x RETURN two.f(x) AS v";
+    for (session, rows, value) in [(&with_aggregate, 1, 3), (&with_scalar, 3, 7)] {
+        let tx = session.tx().await?;
+        let got = tx.query(query).await?;
+        tx.rollback();
+        assert_eq!(got.len(), rows, "expected {rows} rows of {value}");
+        assert!(
+            got.rows()
+                .iter()
+                .all(|r| r.value("v") == Some(&Value::Int(value)))
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_aggregate_installed_in_one_database_does_not_route_in_another() -> Result<()> {
     let first = Uni::in_memory().build().await?;

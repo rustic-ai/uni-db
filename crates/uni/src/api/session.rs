@@ -1926,7 +1926,7 @@ pub(crate) struct PlanCacheEntry {
     /// Every procedure the query calls, whose declared modes are checked
     /// again on a hit of a cache that serves only reads.
     pub(crate) procedures: std::sync::Arc<[String]>,
-    pub(crate) schema_version: u32,
+    pub(crate) version: crate::api::PlanVersion,
     pub(crate) hit_count: u64,
 }
 
@@ -2015,7 +2015,7 @@ impl PlanCache {
         &mut self,
         key: u64,
         query: &str,
-        current_schema_version: u32,
+        current: crate::api::PlanVersion,
     ) -> Option<&PlanCacheEntry> {
         if let Some(entry) = self.entries.get_mut(&key) {
             // Key collision: a different query text hashed to the same key.
@@ -2023,11 +2023,11 @@ impl PlanCache {
             if entry.query != query {
                 return None;
             }
-            if entry.schema_version == current_schema_version {
+            if entry.version == current {
                 entry.hit_count += 1;
                 return self.entries.get(&key);
             }
-            // Schema changed — evict stale entry
+            // The schema or a plugin changed: evict the stale entry.
             self.entries.remove(&key);
         }
         None
@@ -2163,7 +2163,11 @@ mod plan_cache_tests {
     /// looking up the first query's key with the second query's text.
     #[test]
     fn colliding_keys_with_different_query_text_miss() {
-        let schema_version = 7;
+        let version = crate::api::PlanVersion {
+            schema: 7,
+            plugins: 0,
+            session_plugins: 0,
+        };
         let query_a = "MATCH (n:Person) RETURN n";
         let query_b = "CREATE (n:Hacker)";
 
@@ -2177,7 +2181,7 @@ mod plan_cache_tests {
                 query: query_a.to_string(),
                 parameters: std::sync::Arc::from(Vec::new()),
                 procedures: std::sync::Arc::from(Vec::new()),
-                schema_version,
+                version,
                 hit_count: 0,
             },
         );
@@ -2186,13 +2190,13 @@ mod plan_cache_tests {
         // different text. The text comparison must turn this into a miss.
         let colliding_key = key_a; // == plan_cache_key(query_b) under collision
         assert!(
-            cache.get(colliding_key, query_b, schema_version).is_none(),
+            cache.get(colliding_key, query_b, version).is_none(),
             "a colliding key with different query text must miss"
         );
 
         // The resident entry survives the collision and still hits.
         let entry = cache
-            .get(key_a, query_a, schema_version)
+            .get(key_a, query_a, version)
             .expect("original query must still hit after a collision lookup");
         match entry.plan.as_ref() {
             uni_query::LogicalPlan::Scan { variable, .. } => assert_eq!(
@@ -2201,6 +2205,13 @@ mod plan_cache_tests {
             ),
             _ => panic!("expected the Scan plan inserted for query A"),
         }
+
+        // Another session's registry: a function may aggregate there.
+        let elsewhere = crate::api::PlanVersion {
+            session_plugins: 1,
+            ..version
+        };
+        assert!(cache.get(key_a, query_a, elsewhere).is_none());
     }
 
     /// `plan_cache_key` is built on `DefaultHasher::new()` (fixed SipHash

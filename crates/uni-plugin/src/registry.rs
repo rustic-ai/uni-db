@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -559,6 +560,8 @@ pub struct PluginRegistry {
     /// VIRTUAL_EDGE_TYPE_ID_SENTINEL`. Same first-observation semantics.
     virtual_edge_types: Mutex<VirtualIdSpace<u32>>,
     per_plugin: RwLock<dashmap::DashMap<PluginId, PluginRecord>>,
+    /// Identifies what is registered; see [`Self::revision`].
+    revision: AtomicU64,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -647,6 +650,26 @@ impl PluginRegistry {
             .iter()
             .map(|kv| Arc::clone(kv.value()))
             .collect()
+    }
+
+    /// Identifies what is registered: changes with every registration and
+    /// every removal, and is never the same for two registries that hold
+    /// anything. An empty one that never held a thing answers 0.
+    ///
+    /// A plan holds what the registry answered when it was made: whether a
+    /// label is a catalog's, whether a function aggregates. Read this before
+    /// planning, and reuse the plan only while it is the same.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Notes a change of what is registered, after it was made.
+    fn changed(&self) {
+        /// The last revision given to any registry of the process.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let next = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.revision.store(next, Ordering::Release);
     }
 
     /// Look up a registered aggregate by qname.
@@ -986,6 +1009,7 @@ impl PluginRegistry {
             .entry(plugin_id.clone())
             .or_default()
             .merge(record);
+        self.changed();
 
         Ok(())
     }
@@ -1056,6 +1080,9 @@ impl PluginRegistry {
                 removed = true;
             }
         }
+        if removed {
+            self.changed();
+        }
         removed
     }
 
@@ -1076,6 +1103,9 @@ impl PluginRegistry {
         }
         for arity in &arities {
             <ProcedureSurface as VersionedOps>::remove(self, qname, Discriminator::Arity(*arity));
+        }
+        if !arities.is_empty() {
+            self.changed();
         }
         !arities.is_empty()
     }
@@ -1176,12 +1206,14 @@ impl PluginRegistry {
         <TriggerSurface as AppendOps>::remove_plugin(self, plugin);
         <ReplacementScanSurface as AppendOps>::remove_plugin(self, plugin);
         <BackgroundJobSurface as AppendOps>::remove_plugin(self, plugin);
+        self.changed();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn registry_default_is_empty() {
@@ -1189,6 +1221,23 @@ mod tests {
         assert!(r.scalar_fn(&QName::builtin("anything")).is_none());
         assert!(r.procedure(&QName::builtin("anything")).is_none());
         assert_eq!(r.hooks().len(), 0);
+    }
+
+    #[test]
+    fn a_revision_is_of_one_registry_in_one_state() {
+        let (a, b) = (PluginRegistry::new(), PluginRegistry::new());
+        assert_eq!(a.revision(), b.revision(), "both hold nothing");
+        let caps = CapabilitySet::default();
+        let commit = |r: &PluginRegistry| {
+            crate::PluginRegistrar::new(PluginId::new("p"), &caps, r)
+                .commit_to_registry()
+                .expect("nothing clashes");
+            r.revision()
+        };
+        let (first, other, second) = (commit(&a), commit(&b), commit(&a));
+        a.remove_plugin(&PluginId::new("p"));
+        let seen = BTreeSet::from([0, first, other, second, a.revision()]);
+        assert_eq!(seen.len(), 5, "{seen:?}");
     }
 
     #[test]

@@ -289,8 +289,8 @@ pub struct UniInner {
     pub(crate) _temp_dir: Option<Arc<ScratchDir>>,
     /// Transparent plan cache for the transaction write path.
     ///
-    /// Caches the pre-rewrite logical plan keyed by query-text hash + schema
-    /// version, so repeated `Transaction::execute` of the same statement shape
+    /// Caches the pre-rewrite logical plan keyed by query-text hash +
+    /// [`PlanVersion`], so repeated `Transaction::execute` of the same statement shape
     /// (e.g. ingest `UNWIND … CREATE`) skips parse and planning. Shared db-wide
     /// via `Arc`. Forks/snapshots get a fresh empty cache in `derived_clone`
     /// because their storage layout (and thus the fork-fusion rewrite) differs.
@@ -308,6 +308,21 @@ pub struct UniInner {
     /// `index_rebuild_state.json` from its own task map, so two of them
     /// overwrite each other's tasks.
     pub(crate) index_rebuild: tokio::sync::OnceCell<Arc<uni_store::storage::IndexRebuildManager>>,
+}
+
+/// What a cached or prepared plan was made against.
+///
+/// A plan is reused only while this is unchanged. The catalog is not all of it:
+/// a label may since have become a plugin's, which a plan made before would
+/// still write to, and read from the graph. A function may aggregate in one
+/// session only, and sessions share the plan cache of their transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanVersion {
+    schema: u32,
+    /// The revision of the database's plugin registry.
+    plugins: u64,
+    /// The revision of the session's own; 0 without one.
+    session_plugins: u64,
 }
 
 /// Capacity of the transaction-write-path plan cache (entries).

@@ -40,7 +40,6 @@ use uni_query::{
 use uni_store::runtime::l0::{L0Buffer, StatementScope};
 use uni_store::runtime::{SnapshotView, TxIdReservoir};
 
-use crate::api::UniInner;
 use crate::api::impl_query::{
     CancelScope, QueryOverrides, check_parameters, columns_for_results, enforce_memory_limit,
     extract_projection_order, into_execution_error, into_parse_error, into_query_error,
@@ -48,6 +47,7 @@ use crate::api::impl_query::{
 };
 use crate::api::session::{PlanCache, PlanCacheEntry, PlanCacheMetrics, plan_cache_key};
 use crate::api::statement_stack::{run_statement, stack_for};
+use crate::api::{PlanVersion, UniInner};
 
 /// What a statement of a transaction reads and writes through.
 #[derive(Clone)]
@@ -323,18 +323,17 @@ impl UniInner {
         let Some(CacheUse { plans, metrics }) = run.plans else {
             return Ok(None);
         };
+        let version = self.plan_version(&uni_query::PluginContext::current());
         // A brief lock; the plan is copied after its release.
         let hit = plans.lock().ok().and_then(|mut plans| {
             let key = plans.effective_key(plan_cache_key(run.cypher), &run.params);
-            plans
-                .get(key, run.cypher, self.schema.schema().schema_version)
-                .map(|entry| {
-                    (
-                        Arc::clone(&entry.plan),
-                        Arc::clone(&entry.parameters),
-                        Arc::clone(&entry.procedures),
-                    )
-                })
+            plans.get(key, run.cypher, version).map(|entry| {
+                (
+                    Arc::clone(&entry.plan),
+                    Arc::clone(&entry.parameters),
+                    Arc::clone(&entry.procedures),
+                )
+            })
         });
         if let Some(metrics) = metrics {
             let counter = if hit.is_some() {
@@ -436,8 +435,12 @@ impl UniInner {
         cache: CacheUse<'_>,
         names: Vec<String>,
     ) -> Result<LogicalPlan> {
-        // Read before planning: a schema changed since misses the entry.
-        let schema_version = env.schema.schema_version;
+        // Read before planning: a schema or a plugin changed since misses the
+        // entry. The schema is the one `env` plans over.
+        let version = PlanVersion {
+            schema: env.schema.schema_version,
+            ..self.plan_version(&uni_query::PluginContext::current())
+        };
         let procedures = uni_query::called_procedures(&ast).into();
         let planner = env.planner();
         let plan = Arc::new(
@@ -458,7 +461,7 @@ impl UniInner {
                     query: run.cypher.to_string(),
                     parameters: names.into(),
                     procedures,
-                    schema_version,
+                    version,
                     hit_count: 0,
                 },
             );

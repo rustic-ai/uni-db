@@ -39,7 +39,7 @@ struct PreparedQueryInner {
     /// Each execution binds its parameters into a copy of it, so the
     /// executor, PROFILE and every subquery plan under the same settings.
     env: uni_query::PlannerEnv,
-    schema_version: u32,
+    version: crate::api::PlanVersion,
 }
 
 /// A prepared Cypher query with a cached logical plan.
@@ -153,7 +153,7 @@ impl PreparedQuery {
         (cancel, query_timeout): (CancelScope, Option<std::time::Duration>),
         replacement_scans: bool,
     ) -> Result<Self> {
-        let schema_version = db.schema.schema().schema_version;
+        let version = db.plan_version(&plugins);
         // Planned before the parameters exist: `LIMIT $k` stays a parameter
         // until execution instead of failing as "not a constant integer".
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
@@ -180,7 +180,7 @@ impl PreparedQuery {
                     ast,
                     plan,
                     env,
-                    schema_version,
+                    version,
                 },
                 stack,
             )),
@@ -189,7 +189,7 @@ impl PreparedQuery {
 
     /// Execute the prepared query with the given parameters.
     ///
-    /// If the schema has changed since preparation, the query is
+    /// If the schema or a plugin has changed since preparation, the query is
     /// transparently re-planned before execution.
     pub async fn execute(&self, params: &[(&str, Value)]) -> Result<QueryResult> {
         let param_map: HashMap<String, Value> = params
@@ -284,7 +284,7 @@ impl PreparedQuery {
         self.db.run_plan(plan, env, run).await
     }
 
-    /// The plan, made again if the schema changed, with `run`'s parameters
+    /// The plan, made again if the schema or a plugin changed, with `run`'s parameters
     /// bound to its environment.
     fn fresh_plan(
         &self,
@@ -315,21 +315,21 @@ impl PreparedQuery {
         &self.query_text
     }
 
-    /// Re-plan the query if the schema has changed.
+    /// Re-plan the query if the schema or a plugin has changed.
     fn ensure_plan_fresh(&self) -> Result<()> {
-        let current_version = self.db.schema.schema().schema_version;
+        let current = self.db.plan_version(&self.plugins);
 
         // Fast path: read lock only
         {
             let inner = self.inner.read().unwrap();
-            if inner.schema_version == current_version {
+            if inner.version == current {
                 return Ok(());
             }
         }
 
         // Slow path: write lock with double-check
         let mut inner = self.inner.write().unwrap();
-        if inner.schema_version == current_version {
+        if inner.version == current {
             return Ok(());
         }
 
@@ -344,7 +344,7 @@ impl PreparedQuery {
             .plan(inner.ast.clone())
             .map_err(|e| crate::api::impl_query::into_query_error(e, &self.query_text))?;
         inner.env = env;
-        inner.schema_version = current_version;
+        inner.version = current;
         Ok(())
     }
 }

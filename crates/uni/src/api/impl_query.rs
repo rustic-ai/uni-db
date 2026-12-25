@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::api::PlanVersion;
 use crate::api::hooks::QueryType;
 use crate::api::statement::{StatementRun, TxView};
 use crate::api::statement_hooks::hook_query_type;
@@ -700,6 +701,17 @@ impl crate::api::UniInner {
         match self.writer.as_ref() {
             Some(writer) => writer.l0_manager.get_current().read().mutation_count,
             None => 0,
+        }
+    }
+
+    /// What a plan made from now on under `plugins` is made against.
+    ///
+    /// Read it before planning: a change made meanwhile then misses the plan.
+    pub(crate) fn plan_version(&self, plugins: &uni_query::PluginContext) -> PlanVersion {
+        PlanVersion {
+            schema: self.schema.schema().schema_version,
+            plugins: self.plugin_registry.revision(),
+            session_plugins: plugins.session.as_ref().map_or(0, |r| r.revision()),
         }
     }
 
