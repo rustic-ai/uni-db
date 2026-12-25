@@ -182,7 +182,11 @@ pub fn eval_datetime_function(name: &str, args: &[Value]) -> Result<Value> {
     if let Some((function, clock)) = clock_of(name) {
         return match (function, args) {
             (_, []) => {
-                let now = if clock == "REALTIME" { Utc::now() } else { now() };
+                let now = if clock == "REALTIME" {
+                    Utc::now()
+                } else {
+                    now()
+                };
                 now_value(function, now)
             }
             ("DATE", _) => eval_date(args),
