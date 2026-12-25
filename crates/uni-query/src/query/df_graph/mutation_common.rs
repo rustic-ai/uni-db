@@ -1396,6 +1396,83 @@ fn normalize_mutation_schema(schema: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+/// Whether `kind` can change the labels of a matched node.
+fn relabels(kind: &MutationKind) -> bool {
+    let sets = |items: &[SetItem]| items.iter().any(|i| matches!(i, SetItem::Labels { .. }));
+    let clause_sets = |c: &Option<SetClause>| c.as_ref().is_some_and(|c| sets(&c.items));
+    match kind {
+        MutationKind::Set { items } => sets(items),
+        MutationKind::Remove { items } => {
+            items.iter().any(|i| matches!(i, RemoveItem::Labels { .. }))
+        }
+        MutationKind::Merge {
+            on_match,
+            on_create,
+            ..
+        } => clause_sets(on_match) || clause_sets(on_create),
+        MutationKind::Create { .. }
+        | MutationKind::CreateBatch { .. }
+        | MutationKind::Delete { .. } => false,
+    }
+}
+
+/// Whether an operator of `plan` can have changed the labels of a node.
+///
+/// The body of a `FOREACH` or a `CALL` that writes counts as one that does.
+fn relabeled_by(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<MutationExec>()
+        .is_some_and(|m| relabels(&m.kind))
+        || plan
+            .downcast_ref::<super::mutation_foreach::ForeachExec>()
+            .is_some()
+        || plan
+            .downcast_ref::<super::apply::GraphApplyExec>()
+            .is_some_and(super::apply::GraphApplyExec::subquery_writes)
+        || plan.children().into_iter().any(relabeled_by)
+}
+
+/// The columns of `schema` in types that hold what `kind` may write.
+///
+/// A property column has the type the labels of the `MATCH` declare. Once the
+/// statement has changed the labels, a property can be of any type, so its
+/// column becomes one of encoded values.
+fn schema_for_writes(
+    schema: SchemaRef,
+    input: &Arc<dyn ExecutionPlan>,
+    kind: &MutationKind,
+) -> SchemaRef {
+    use arrow_schema::{Field, Schema};
+
+    if !matches!(kind, MutationKind::Set { .. } | MutationKind::Merge { .. })
+        || !(relabels(kind) || relabeled_by(input))
+    {
+        return schema;
+    }
+    let is_typed_property = |field: &Field| {
+        field
+            .name()
+            .rsplit_once('.')
+            .is_some_and(|(_, property)| !property.starts_with('_'))
+            && (field.data_type() != &DataType::LargeBinary
+                || uni_common::arrow_value::is_raw_bytes(field))
+    };
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if is_typed_property(field) {
+                let metadata = HashMap::from([("cv_encoded".to_string(), "true".to_string())]);
+                Arc::new(
+                    Field::new(field.name(), DataType::LargeBinary, true).with_metadata(metadata),
+                )
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
 /// Compute an extended output schema that includes columns for newly created variables.
 ///
 /// Extracts variables from CREATE/MERGE patterns and adds:
@@ -1565,7 +1642,8 @@ impl MutationExec {
     /// Create a new `MutationExec` with the given kind.
     ///
     /// The output schema is derived from the input schema with Struct entity
-    /// columns normalized to cv_encoded LargeBinary. For mutations that
+    /// columns normalized to cv_encoded LargeBinary, and typed property
+    /// columns too once labels have changed. For mutations that
     /// introduce new variables (CREATE, MERGE), use [`Self::new_with_schema`] instead.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
@@ -1573,7 +1651,7 @@ impl MutationExec {
         display_name: &'static str,
         mutation_ctx: Arc<MutationContext>,
     ) -> Self {
-        let schema = normalize_mutation_schema(&input.schema());
+        let schema = schema_for_writes(normalize_mutation_schema(&input.schema()), &input, &kind);
         let properties = compute_plan_properties(schema.clone());
         Self {
             input,
@@ -1711,15 +1789,16 @@ pub fn new_merge_exec(
     on_create: Option<SetClause>,
     mutation_ctx: Arc<MutationContext>,
 ) -> MutationExec {
-    let output_schema =
-        extended_schema_for_new_vars(&input.schema(), std::slice::from_ref(&pattern));
+    let extended = extended_schema_for_new_vars(&input.schema(), std::slice::from_ref(&pattern));
+    let kind = MutationKind::Merge {
+        pattern,
+        on_match,
+        on_create,
+    };
+    let output_schema = schema_for_writes(extended, &input, &kind);
     MutationExec::new_with_schema(
         input,
-        MutationKind::Merge {
-            pattern,
-            on_match,
-            on_create,
-        },
+        kind,
         "MutationMergeExec",
         mutation_ctx,
         output_schema,

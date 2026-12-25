@@ -156,6 +156,11 @@ impl GraphApplyExec {
         }
     }
 
+    /// Whether the sub-plan writes to the graph.
+    pub(crate) fn subquery_writes(&self) -> bool {
+        self.subquery_plan.contains_writes()
+    }
+
     /// This operator without the input columns `unread` covers in its output.
     ///
     /// The sub-plan still sees them: they leave after it has run. `None` when

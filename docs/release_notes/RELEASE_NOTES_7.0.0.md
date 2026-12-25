@@ -513,6 +513,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - A batch insert compares its keys with rows of its own label only, and by value. An unflushed `:Company {email: 'x'}` refused a `:Person {email: 'x'}`, and two different vectors of one length were duplicates.
 - A key that `SET` or `REMOVE` took from an edge is free at once. The edge kept it until the next flush.
 - `REMOVE` of a property a `CHECK` names is accepted, as leaving it out is.
+- A property written after the statement changed the labels of its node can have any type in the clauses after it. `MATCH (n:A) REMOVE n:A SET n.v = 'five' RETURN n.v` could return `null` where `A` declares `v` an integer.
 - With two flushes pending, a relabeled vertex is seen with its new labels by endpoint checks, deletes and bulk loads.
 - Edges of a flush that failed or was cancelled (a statement timeout, a dropped future) stay readable. Later flushes hid them until the database was reopened.
 - `SET n:Label` is refused when the label declares a property with a type that cannot hold the vertex's value. It was accepted, and the next flush failed for every write in it.

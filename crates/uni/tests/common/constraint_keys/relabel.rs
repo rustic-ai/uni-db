@@ -159,3 +159,48 @@ async fn a_label_that_cannot_store_a_value_is_refused() -> Result<()> {
     }
     Ok(())
 }
+
+/// A property written once its node has other labels is any value, whatever
+/// the label of the `MATCH` declared, for the clauses after the write too.
+#[tokio::test]
+async fn a_property_written_after_a_relabel_is_returned() -> Result<()> {
+    for flushed in [false, true] {
+        for query in [
+            "MATCH (n:A) REMOVE n:A SET n.v = 'five' RETURN n.v",
+            "MATCH (n:A) REMOVE n:A SET n = {v: 'five'} RETURN n.v",
+            "MATCH (n:A) REMOVE n:A SET n += {v: 'five'} RETURN n.v",
+            "MATCH (n:A) REMOVE n:A SET n:B, n.v = 'five' RETURN n.v",
+            "MATCH (n:A), (m:A) REMOVE n:A SET n.v = 'five' RETURN m.v",
+            "MATCH (n:A) REMOVE n:A SET n.v = 'five' WITH n WHERE n.v = 'five' RETURN n.v",
+            "MATCH (n:A) REMOVE n:A MERGE (m:M {k: 1}) ON CREATE SET n.v = 'five' RETURN n.v",
+        ] {
+            let db = Uni::in_memory().build().await?;
+            write(
+                &db,
+                &[
+                    "CREATE LABEL A (v INT)",
+                    "CREATE LABEL B (v STRING)",
+                    "CREATE (:A {v: 5})",
+                ],
+            )
+            .await?;
+            if flushed {
+                db.flush().await?;
+            }
+            let tx = db.session().tx().await?;
+            let got = tx
+                .query(query)
+                .await
+                .map_err(|e| anyhow::anyhow!("{query}, flushed {flushed}: {e}"))?;
+            tx.commit().await?;
+            let got: Vec<_> = got.rows().iter().map(|r| r.values().to_vec()).collect();
+            assert_eq!(got, [[Value::from("five")]], "{query}, flushed {flushed}");
+            assert_eq!(
+                rows(&db, "MATCH (n) WHERE n.v IS NOT NULL RETURN n.v").await?,
+                [[Value::from("five")]],
+                "{query}, flushed {flushed}"
+            );
+        }
+    }
+    Ok(())
+}
