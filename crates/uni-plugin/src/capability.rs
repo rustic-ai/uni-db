@@ -307,7 +307,7 @@ impl CapabilitySet {
         let mut out = Self::from_iter_of(
             self.set
                 .iter()
-                .filter(|c| !is_quota(c) && host.contains_variant(c))
+                .filter(|c| !c.is_quota() && host.contains_variant(c))
                 .flat_map(|c| attenuate_to_host(c, host)),
         );
         out.set.extend(
@@ -425,33 +425,17 @@ fn variant_matches(a: &Capability, b: &Capability) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-/// Whether `c` is a ceiling rather than a permission.
-///
-/// [`Capability::BackgroundJob`] is not: it permits registering jobs and
-/// carries its ceiling along.
-fn is_quota(c: &Capability) -> bool {
-    matches!(
-        c,
-        Capability::MemoryBytes(_)
-            | Capability::FuelPerCall(_)
-            | Capability::WallClockMillisPerCall(_)
-            | Capability::ConcurrentInstances(_)
-            | Capability::TotalMemoryBytes(_)
-            | Capability::MaxResultRows(_)
-            | Capability::MaxOutputBytes(_)
-            | Capability::MaxCallDepth(_)
-            | Capability::GraphComputeWork(_)
-            | Capability::GraphComputeArenaBytes(_)
-    )
-}
-
 /// The lowest value of each quota named in `a` or `b`.
 fn lowest_quotas<'a>(
     a: &'a CapabilitySet,
     b: &'a CapabilitySet,
 ) -> impl Iterator<Item = &'a Capability> {
-    let quotas: BTreeSet<&Capability> =
-        a.set.iter().chain(&b.set).filter(|c| is_quota(c)).collect();
+    let quotas: BTreeSet<&Capability> = a
+        .set
+        .iter()
+        .chain(&b.set)
+        .filter(|c| c.is_quota())
+        .collect();
     let mut last: Option<&Capability> = None;
     // Ordered by variant, then by value: the first of each variant is lowest.
     quotas.into_iter().filter(move |quota| {
@@ -760,6 +744,35 @@ pub enum GrantError {
 }
 
 impl Capability {
+    /// Whether this is a ceiling rather than a permission.
+    ///
+    /// [`Capability::BackgroundJob`] is not: it permits registering jobs and
+    /// carries its ceiling along.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::Capability;
+    /// assert!(Capability::FuelPerCall(1).is_quota());
+    /// assert!(!Capability::GraphCompute.is_quota());
+    /// ```
+    #[must_use]
+    pub fn is_quota(&self) -> bool {
+        matches!(
+            self,
+            Self::MemoryBytes(_)
+                | Self::FuelPerCall(_)
+                | Self::WallClockMillisPerCall(_)
+                | Self::ConcurrentInstances(_)
+                | Self::TotalMemoryBytes(_)
+                | Self::MaxResultRows(_)
+                | Self::MaxOutputBytes(_)
+                | Self::MaxCallDepth(_)
+                | Self::GraphComputeWork(_)
+                | Self::GraphComputeArenaBytes(_)
+        )
+    }
+
     /// The canonical PascalCase grant name for this capability variant.
     ///
     /// Exhaustive by construction: adding a `Capability` variant fails to compile
