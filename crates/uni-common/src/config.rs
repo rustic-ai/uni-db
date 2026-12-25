@@ -152,6 +152,8 @@ impl Default for WriteThrottleConfig {
 ///
 /// Not every runtime can enforce every limit. Loading a plugin whose runtime
 /// cannot enforce a limit that is set fails; it is never loaded without it.
+/// [`UniConfig::plugin_runtime_limits`] gives one runtime another limit, or
+/// lifts it there.
 ///
 /// | limit | Rhai | WebAssembly | Python |
 /// |---|---|---|---|
@@ -232,6 +234,144 @@ impl PluginLimits {
         ]
         .into_iter()
         .find_map(|(name, zero)| zero.then_some(name))
+    }
+}
+
+/// What one runtime does with one limit of [`PluginLimits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LimitOverride<T> {
+    /// The database-wide limit holds.
+    #[default]
+    Inherit,
+    /// The database-wide limit does not hold; the runtime's own default does,
+    /// and a load may be given any value.
+    Lift,
+    /// This limit holds instead of the database-wide one, as the default and
+    /// the ceiling of the runtime's loads. It may be higher.
+    Set(T),
+}
+
+impl<T: Copy> LimitOverride<T> {
+    /// A limit that is set, or lifted by `None`.
+    #[must_use]
+    pub fn set_or_lift(limit: Option<T>) -> Self {
+        limit.map_or(Self::Lift, Self::Set)
+    }
+
+    fn over(self, database: Option<T>) -> Option<T> {
+        match self {
+            Self::Inherit => database,
+            Self::Lift => None,
+            Self::Set(limit) => Some(limit),
+        }
+    }
+}
+
+/// How the plugins of one runtime differ from [`UniConfig::plugin_limits`].
+///
+/// The fields are those of [`PluginLimits`].
+///
+/// # Examples
+///
+/// Every plugin has a budget, except those of Python, which cannot count one:
+///
+/// ```
+/// use uni_common::{
+///     LimitOverride, PluginLimits, PluginRuntimeLimits, RuntimeLimits, UniConfig,
+/// };
+///
+/// let config = UniConfig {
+///     plugin_limits: PluginLimits {
+///         fuel_per_call: Some(50_000_000),
+///         ..PluginLimits::default()
+///     },
+///     plugin_runtime_limits: PluginRuntimeLimits {
+///         python: RuntimeLimits {
+///             fuel_per_call: LimitOverride::Lift,
+///             ..RuntimeLimits::default()
+///         },
+///         ..PluginRuntimeLimits::default()
+///     },
+///     ..UniConfig::default()
+/// };
+/// let python = config.plugin_runtime_limits.python.over(&config.plugin_limits);
+/// assert_eq!(python.fuel_per_call, None);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeLimits {
+    /// See [`PluginLimits::call_timeout`].
+    pub call_timeout: LimitOverride<Duration>,
+    /// See [`PluginLimits::fuel_per_call`].
+    pub fuel_per_call: LimitOverride<u64>,
+    /// See [`PluginLimits::max_memory_bytes`].
+    pub max_memory_bytes: LimitOverride<u64>,
+    /// See [`PluginLimits::max_output_bytes`].
+    pub max_output_bytes: LimitOverride<u64>,
+    /// See [`PluginLimits::max_call_depth`].
+    pub max_call_depth: LimitOverride<u32>,
+    /// See [`PluginLimits::max_concurrent_calls`].
+    pub max_concurrent_calls: LimitOverride<u32>,
+}
+
+impl RuntimeLimits {
+    /// The limits the runtime's plugins are held to in a database that limits
+    /// every plugin to `database`.
+    #[must_use]
+    pub fn over(&self, database: &PluginLimits) -> PluginLimits {
+        // Every field of both, so that a new limit cannot be left out.
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = *self;
+        PluginLimits {
+            call_timeout: call_timeout.over(database.call_timeout),
+            fuel_per_call: fuel_per_call.over(database.fuel_per_call),
+            max_memory_bytes: max_memory_bytes.over(database.max_memory_bytes),
+            max_output_bytes: max_output_bytes.over(database.max_output_bytes),
+            max_call_depth: max_call_depth.over(database.max_call_depth),
+            max_concurrent_calls: max_concurrent_calls.over(database.max_concurrent_calls),
+        }
+    }
+}
+
+/// Exceptions to [`UniConfig::plugin_limits`], by plugin runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginRuntimeLimits {
+    /// Rhai scripts.
+    pub rhai: RuntimeLimits,
+    /// WebAssembly components.
+    pub wasm: RuntimeLimits,
+    /// Extism modules.
+    pub extism: RuntimeLimits,
+    /// Python plugins.
+    pub python: RuntimeLimits,
+}
+
+impl PluginRuntimeLimits {
+    /// The first limit set to zero, as `runtime.limit`.
+    #[must_use]
+    pub fn zero_limit(&self) -> Option<String> {
+        let Self {
+            rhai,
+            wasm,
+            extism,
+            python,
+        } = self;
+        [
+            ("rhai", rhai),
+            ("wasm", wasm),
+            ("extism", extism),
+            ("python", python),
+        ]
+        .into_iter()
+        .find_map(|(runtime, limits)| {
+            let limit = limits.over(&PluginLimits::default()).zero_limit()?;
+            Some(format!("{runtime}.{limit}"))
+        })
     }
 }
 
@@ -984,6 +1124,11 @@ pub struct UniConfig {
     /// Ceilings on one call into a guest plugin (default: none set, so each
     /// runtime's own default applies). See [`PluginLimits`].
     pub plugin_limits: PluginLimits,
+
+    /// Exceptions to `plugin_limits` for the plugins of one runtime (default:
+    /// none). A database-wide limit that a runtime cannot enforce refuses its
+    /// plugins until it is lifted here. See [`PluginRuntimeLimits`].
+    pub plugin_runtime_limits: PluginRuntimeLimits,
 }
 
 impl Default for UniConfig {
@@ -1072,6 +1217,7 @@ impl Default for UniConfig {
             ec_flush_threshold: 10_000,
             crdt_decode_mode: CrdtDecodeMode::Strict,
             plugin_limits: PluginLimits::default(),
+            plugin_runtime_limits: PluginRuntimeLimits::default(),
         }
     }
 }
@@ -1088,7 +1234,7 @@ impl UniConfig {
     ///
     /// `Uni` build refuses the configuration with `UniError::InvalidArgument`
     /// when this is `Some`: a `compaction.worker_threads` other than 1, or a
-    /// limit of `plugin_limits` set to zero.
+    /// limit of `plugin_limits` or `plugin_runtime_limits` set to zero.
     pub fn unsupported_option(&self) -> Option<(&'static str, String)> {
         #[expect(deprecated, reason = "reads the deprecated field only to refuse it")]
         let worker_threads = self.compaction.worker_threads;
@@ -1098,6 +1244,15 @@ impl UniConfig {
                 format!(
                     "plugin_limits.{limit} must be greater than zero; leave it unset for the \
                      default of each plugin runtime"
+                ),
+            ));
+        }
+        if let Some(limit) = self.plugin_runtime_limits.zero_limit() {
+            return Some((
+                "plugin_runtime_limits",
+                format!(
+                    "plugin_runtime_limits.{limit} must be greater than zero; lift the limit to \
+                     leave the runtime its default"
                 ),
             ));
         }
@@ -1596,5 +1751,51 @@ mod plugin_limit_tests {
             assert!(message.contains(limit), "{message}");
         }
         assert_eq!(PluginLimits::default().zero_limit(), None);
+
+        let config = UniConfig {
+            plugin_runtime_limits: PluginRuntimeLimits {
+                extism: RuntimeLimits {
+                    max_output_bytes: LimitOverride::Set(0),
+                    ..RuntimeLimits::default()
+                },
+                ..PluginRuntimeLimits::default()
+            },
+            ..UniConfig::default()
+        };
+        let (field, message) = config.unsupported_option().expect("refused");
+        assert_eq!(field, "plugin_runtime_limits");
+        assert!(message.contains("extism.max_output_bytes"), "{message}");
+    }
+
+    #[test]
+    fn a_runtime_inherits_lifts_or_replaces_each_limit() {
+        let database = PluginLimits {
+            call_timeout: Some(Duration::from_secs(5)),
+            fuel_per_call: Some(10),
+            max_memory_bytes: Some(20),
+            max_output_bytes: Some(30),
+            max_call_depth: Some(40),
+            max_concurrent_calls: None,
+        };
+        assert_eq!(RuntimeLimits::default().over(&database), database);
+        let runtime = RuntimeLimits {
+            call_timeout: LimitOverride::Set(Duration::from_secs(60)),
+            fuel_per_call: LimitOverride::Lift,
+            max_memory_bytes: LimitOverride::set_or_lift(None),
+            max_output_bytes: LimitOverride::set_or_lift(Some(31)),
+            max_call_depth: LimitOverride::Inherit,
+            max_concurrent_calls: LimitOverride::Set(2),
+        };
+        assert_eq!(
+            runtime.over(&database),
+            PluginLimits {
+                call_timeout: Some(Duration::from_secs(60)),
+                fuel_per_call: None,
+                max_memory_bytes: None,
+                max_output_bytes: Some(31),
+                max_call_depth: Some(40),
+                max_concurrent_calls: Some(2),
+            }
+        );
     }
 }

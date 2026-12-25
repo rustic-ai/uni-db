@@ -51,6 +51,12 @@ def config_values(tmp_path):
             "max_call_depth": 48,
             "max_concurrent_calls": 6,
         },
+        "plugin_runtime_limits": {
+            "rhai": {},
+            "wasm": {"call_timeout": 2.5, "max_call_depth": None},
+            "extism": {"max_output_bytes": 2**20, "max_concurrent_calls": 3},
+            "python": {"fuel_per_call": None, "max_memory_bytes": None},
+        },
         "strict_schema": False,
         "defer_embeddings": True,
         "fork_fragment_warn_threshold": 8,

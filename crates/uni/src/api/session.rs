@@ -609,8 +609,11 @@ impl Session {
             .plugin_trust
             .enforce_artifact_pin(module_src.as_bytes())
             .map_err(crate::api::plugins::plugin_err_to_uni)?;
-        let grants =
-            uni_plugin::limits::within_policy(registrar_caps, &self.db.config.plugin_limits)?;
+        let grants = uni_plugin::limits::within_policy(
+            uni_plugin::limits::GuestRuntime::Python,
+            registrar_caps,
+            &self.db.config,
+        )?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             &self.db.custom_functions,
@@ -653,8 +656,11 @@ impl Session {
             "<load-plugin>",
             &Default::default(),
         )?;
-        let grants =
-            uni_plugin::limits::within_policy(registrar_caps, &self.db.config.plugin_limits)?;
+        let grants = uni_plugin::limits::within_policy(
+            uni_plugin::limits::GuestRuntime::Python,
+            registrar_caps,
+            &self.db.config,
+        )?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             &self.db.custom_functions,

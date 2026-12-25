@@ -1808,6 +1808,7 @@ pub const UNI_CONFIG_KEYS: &[&str] = &[
     "ec_flush_threshold",
     "crdt_decode_mode",
     "plugin_limits",
+    "plugin_runtime_limits",
 ];
 
 pub const COMPACTION_CONFIG_KEYS: &[&str] = &[
@@ -1846,6 +1847,10 @@ pub const PLUGIN_LIMITS_CONFIG_KEYS: &[&str] = &[
     "max_call_depth",
     "max_concurrent_calls",
 ];
+
+/// The plugin runtimes the `plugin_runtime_limits` config takes, each with a
+/// dict of [`PLUGIN_LIMITS_CONFIG_KEYS`].
+pub const PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS: &[&str] = &["rhai", "wasm", "extism", "python"];
 
 pub const INDEX_REBUILD_CONFIG_KEYS: &[&str] = &[
     "max_retries",
@@ -1971,6 +1976,80 @@ pub(crate) fn apply_plugin_limits(
         }
     }
     Ok(())
+}
+
+/// Sets the exceptions of one runtime that the dict `value`, given as `name`,
+/// holds. A key left out inherits the database-wide limit, and `None` lifts it.
+///
+/// # Errors
+///
+/// As [`apply_plugin_limits`].
+fn apply_runtime_limits(
+    py: Python<'_>,
+    name: &str,
+    value: &Py<PyAny>,
+    limits: &mut uni_common::RuntimeLimits,
+) -> PyResult<()> {
+    use uni_common::LimitOverride;
+    for (key, v) in nested_config(py, name, value, PLUGIN_LIMITS_CONFIG_KEYS)? {
+        let count =
+            |v: &Bound<'_, PyAny>| py_optional_count(&key, v).map(LimitOverride::set_or_lift);
+        let small =
+            |v: &Bound<'_, PyAny>| py_optional_small_count(&key, v).map(LimitOverride::set_or_lift);
+        match key.as_str() {
+            "call_timeout" => {
+                limits.call_timeout = LimitOverride::set_or_lift(py_optional_duration(&v)?)
+            }
+            "fuel_per_call" => limits.fuel_per_call = count(&v)?,
+            "max_memory_bytes" => limits.max_memory_bytes = count(&v)?,
+            "max_output_bytes" => limits.max_output_bytes = count(&v)?,
+            "max_call_depth" => limits.max_call_depth = small(&v)?,
+            "max_concurrent_calls" => limits.max_concurrent_calls = small(&v)?,
+            _ => unreachable!("nested_config admits only PLUGIN_LIMITS_CONFIG_KEYS"),
+        }
+    }
+    Ok(())
+}
+
+/// The dict form of `limits`, as [`apply_runtime_limits`] reads it.
+fn runtime_limits_to_py<'py>(
+    py: Python<'py>,
+    limits: &uni_common::RuntimeLimits,
+) -> PyResult<Bound<'py, PyDict>> {
+    use uni_common::LimitOverride;
+
+    fn put<'py, T>(dict: &Bound<'py, PyDict>, key: &str, limit: LimitOverride<T>) -> PyResult<()>
+    where
+        T: IntoPyObject<'py>,
+    {
+        match limit {
+            LimitOverride::Inherit => Ok(()),
+            LimitOverride::Lift => dict.set_item(key, dict.py().None()),
+            LimitOverride::Set(limit) => dict.set_item(key, limit),
+        }
+    }
+
+    let uni_common::RuntimeLimits {
+        call_timeout,
+        fuel_per_call,
+        max_memory_bytes,
+        max_output_bytes,
+        max_call_depth,
+        max_concurrent_calls,
+    } = *limits;
+    let seconds = match call_timeout {
+        LimitOverride::Inherit => LimitOverride::Inherit,
+        LimitOverride::Lift => LimitOverride::Lift,
+        LimitOverride::Set(time) => LimitOverride::Set(time.as_secs_f64()),
+    };
+    let dict = PyDict::new(py);
+    put(&dict, "call_timeout", seconds)?;
+    put(&dict, "fuel_per_call", fuel_per_call)?;
+    put(&dict, "max_memory_bytes", max_memory_bytes)?;
+    put(&dict, "max_output_bytes", max_output_bytes)?;
+    put(&dict, "max_call_depth", max_call_depth)?;
+    put(&dict, "max_concurrent_calls", max_concurrent_calls)?;
+    Ok(dict)
 }
 
 /// The dict form of `limits`, as [`apply_plugin_limits`] reads it.
@@ -2178,6 +2257,20 @@ pub fn apply_uni_config(
     }
     if let Some(v) = config.get("plugin_limits") {
         apply_plugin_limits(py, "plugin_limits", v, &mut uni_config.plugin_limits)?;
+    }
+    if let Some(v) = config.get("plugin_runtime_limits") {
+        const NAME: &str = "plugin_runtime_limits";
+        let runtimes = &mut uni_config.plugin_runtime_limits;
+        for (key, v) in nested_config(py, NAME, v, PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS)? {
+            let limits = match key.as_str() {
+                "rhai" => &mut runtimes.rhai,
+                "wasm" => &mut runtimes.wasm,
+                "extism" => &mut runtimes.extism,
+                "python" => &mut runtimes.python,
+                _ => unreachable!("nested_config admits only PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS"),
+            };
+            apply_runtime_limits(py, &format!("{NAME}.{key}"), &v.unbind(), limits)?;
+        }
     }
     if let Some(v) = config.get("index_rebuild") {
         for (key, v) in nested_config(py, "index_rebuild", v, INDEX_REBUILD_CONFIG_KEYS)? {
@@ -2684,6 +2777,18 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
         "plugin_limits",
         plugin_limits_to_py(py, &config.plugin_limits)?,
     )?;
+    let uni_common::PluginRuntimeLimits {
+        rhai,
+        wasm,
+        extism,
+        python,
+    } = &config.plugin_runtime_limits;
+    let runtimes = PyDict::new(py);
+    runtimes.set_item("rhai", runtime_limits_to_py(py, rhai)?)?;
+    runtimes.set_item("wasm", runtime_limits_to_py(py, wasm)?)?;
+    runtimes.set_item("extism", runtime_limits_to_py(py, extism)?)?;
+    runtimes.set_item("python", runtime_limits_to_py(py, python)?)?;
+    dict.set_item("plugin_runtime_limits", runtimes)?;
     Ok(dict.into())
 }
 

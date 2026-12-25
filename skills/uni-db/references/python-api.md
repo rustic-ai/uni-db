@@ -116,6 +116,9 @@ unchanged. Writes always reject an invalid CRDT payload.
 `plugin_limits` is a dict of `call_timeout` (seconds), `fuel_per_call`,
 `max_memory_bytes`, `max_output_bytes`, `max_call_depth` and
 `max_concurrent_calls`: the default and the ceiling of every guest plugin load.
+`plugin_runtime_limits` makes exceptions for `rhai`, `wasm`, `extism` or `python`:
+`{"python": {"fuel_per_call": None}}` lifts a limit Python cannot enforce, which
+otherwise refuses every Python plugin.
 Every plugin load method takes `limits=` with the same keys for one plugin, e.g.
 `db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000})`. A call over
 a limit raises `UniPluginLimitError` (`.plugin`, `.limit`). A call over

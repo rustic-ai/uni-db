@@ -108,6 +108,7 @@ async fn db_with(plugin_limits: PluginLimits) -> anyhow::Result<Uni> {
 mod rhai {
     use super::*;
     use uni_common::PluginRefusal;
+    use uni_db::{LimitOverride, PluginRuntimeLimits, RuntimeLimits};
 
     /// `work(n)` takes about six operations for each step up to `n`.
     fn script(id: &str, extra: &str) -> String {
@@ -461,6 +462,35 @@ mod rhai {
         );
         let err = load(&db, "t.more", "", &[Capability::FuelPerCall(50_001)])
             .expect_err("above the database's ceiling");
+        assert!(matches!(err, UniError::InvalidArgument { .. }), "{err:?}");
+        Ok(())
+    }
+
+    /// The rule of the database, but for one runtime.
+    #[tokio::test]
+    async fn a_runtime_may_have_a_ceiling_of_its_own() -> anyhow::Result<()> {
+        let db = Uni::in_memory()
+            .config(UniConfig {
+                plugin_limits: PluginLimits {
+                    fuel_per_call: Some(1_000),
+                    ..PluginLimits::default()
+                },
+                plugin_runtime_limits: PluginRuntimeLimits {
+                    rhai: RuntimeLimits {
+                        fuel_per_call: LimitOverride::Set(1_000_000),
+                        ..RuntimeLimits::default()
+                    },
+                    ..PluginRuntimeLimits::default()
+                },
+                ..UniConfig::default()
+            })
+            .build()
+            .await?;
+        load(&db, "t.own", "", &[])?;
+        let rows = db.session().query("RETURN t.own.work(10000) AS n").await?;
+        assert_eq!(rows.rows()[0].get::<i64>("n")?, 10_000);
+        let err = load(&db, "t.above", "", &[Capability::FuelPerCall(1_000_001)])
+            .expect_err("above the ceiling of the runtime");
         assert!(matches!(err, UniError::InvalidArgument { .. }), "{err:?}");
         Ok(())
     }

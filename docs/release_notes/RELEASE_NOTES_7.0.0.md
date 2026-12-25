@@ -325,6 +325,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
     - As many calls of one WASM or Extism plugin run at once as the machine has cores, and at least 16; set `max_concurrent_calls` for another number. A call over it waits, for at most `call_timeout`. A call made inside another call of the same plugin fails at once instead when no place is free.
     - A call returns at most 1 GiB.
     - `ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are enforced; they were accepted and ignored. A quota of zero, or one the runtime cannot enforce, fails the load.
+    - A limit in `plugin_limits` that a runtime cannot enforce refuses the plugins of that runtime. `plugin_runtime_limits` lifts it for one runtime, or sets another ceiling there.
     - A limit reached is `UniError::PluginLimitExceeded`, in Python `UniPluginLimitError`, with the plugin and the limit. It was a query error with only a message.
 - **Under restricted `HostQuery` scopes a projection must name both `nodeLabels` and `edgeTypes`.** An omitted one read every label or type.
 - **An unknown procedure `mode` is refused** by the Rhai and Python loaders and `declareProcedure`; it was taken for `read`. A stored declaration that has one is listed inactive; drop and re-declare it.

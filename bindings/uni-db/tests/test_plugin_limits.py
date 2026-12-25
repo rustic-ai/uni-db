@@ -120,6 +120,43 @@ def test_the_config_is_the_default_and_the_ceiling():
         db.shutdown()
 
 
+def test_a_limit_can_be_lifted_for_one_runtime():
+    limits = {"plugin_limits": {"fuel_per_call": 100_000}}
+    strict = uni_db.UniBuilder.in_memory().config(limits).build()
+    lifted = {"plugin_runtime_limits": {"python": {"fuel_per_call": None}}}
+    try:
+        with pytest.raises(uni_db.UniInvalidArgumentError) as refused:
+            strict.load_python_plugin(PYTHON, "t.py")
+        # The message is the config to use.
+        assert '{"plugin_runtime_limits": {"python": {"fuel_per_call": None}}}' in str(
+            refused.value
+        )
+    finally:
+        strict.shutdown()
+    db = uni_db.UniBuilder.in_memory().config({**limits, **lifted}).build()
+    try:
+        db.load_python_plugin(PYTHON, "t.py")
+        assert scalar(db.session(), "RETURN t.py.same(3) AS n") == 3
+        outcome = db.load_rhai_plugin(RHAI)
+        assert outcome["limits"]["fuel_per_call"] == 100_000
+    finally:
+        db.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("limits", "error"),
+    [
+        ({"lua": {}}, ValueError),
+        ({"python": {"fuel": 1}}, ValueError),
+        ({"rhai": {"fuel_per_call": True}}, TypeError),
+        ({"rhai": 5}, TypeError),
+    ],
+)
+def test_a_runtime_limit_that_means_nothing_is_refused(limits, error):
+    with pytest.raises(error):
+        uni_db.UniBuilder.in_memory().config({"plugin_runtime_limits": limits})
+
+
 def test_a_config_without_room_for_a_call_is_refused():
     with pytest.raises((ValueError, uni_db.UniError)):
         uni_db.UniBuilder.in_memory().config(

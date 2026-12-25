@@ -126,9 +126,9 @@ pub use uni_xervo::runtime::ModelRuntime;
 
 // Re-exports from internal crates
 pub use uni_common::{
-    CloudStorageConfig, CrdtType, DataType, DeclaredTypeConflict, Eid, LocyIncomplete,
-    LocyIncompleteReason, PluginLimit, PluginLimits, PluginRefusal, Result, Schema, UniConfig,
-    UniError, UniId, Vid, unival,
+    CloudStorageConfig, CrdtType, DataType, DeclaredTypeConflict, Eid, LimitOverride,
+    LocyIncomplete, LocyIncompleteReason, PluginLimit, PluginLimits, PluginRefusal,
+    PluginRuntimeLimits, Result, RuntimeLimits, Schema, UniConfig, UniError, UniId, Vid, unival,
 };
 pub use uni_query::{
     Edge, ExecuteResult, ExplainOutput, FromValue, Node, Path, ProfileOutput, QueryMetrics,

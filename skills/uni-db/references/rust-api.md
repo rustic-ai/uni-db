@@ -749,6 +749,7 @@ pub struct UniConfig {
     pub ec_flush_threshold: usize,
     pub crdt_decode_mode: CrdtDecodeMode, // Strict (default): invalid stored CRDT errors; Lenient: logged, returned unchanged
     pub plugin_limits: PluginLimits, // default and ceiling of each guest plugin call (time, fuel, memory, output, depth, concurrency); unset: runtime defaults
+    pub plugin_runtime_limits: PluginRuntimeLimits, // per runtime (rhai, wasm, extism, python): inherit, lift or replace each limit of plugin_limits
 }
 ```
 

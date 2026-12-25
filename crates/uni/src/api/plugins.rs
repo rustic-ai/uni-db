@@ -1119,6 +1119,7 @@ impl Uni {
     /// that none is accepted and then not enforced.
     fn guest_grants(
         &self,
+        runtime: uni_plugin::limits::GuestRuntime,
         host_grants: &uni_plugin::CapabilitySet,
         registrar_caps: &uni_plugin::CapabilitySet,
     ) -> Result<uni_plugin::CapabilitySet> {
@@ -1126,7 +1127,7 @@ impl Uni {
         for quota in registrar_caps.iter().filter(|c| c.is_quota()) {
             grants.insert(quota.clone());
         }
-        uni_plugin::limits::within_policy(&grants, &self.inner.config.plugin_limits)
+        uni_plugin::limits::within_policy(runtime, &grants, &self.inner.config)
     }
 
     /// Run a guest loader and track what it loaded like an installed plugin.
@@ -1227,7 +1228,11 @@ impl Uni {
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
 
-        let host_grants = self.guest_grants(host_grants, registrar_caps)?;
+        let host_grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Extism,
+            host_grants,
+            registrar_caps,
+        )?;
 
         // The placeholder plugin id is rewritten by the loader with the
         // real id from the manifest into the returned LoadOutcome. We
@@ -1308,7 +1313,11 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
-        let host_grants = self.guest_grants(host_grants, registrar_caps)?;
+        let host_grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Wasm,
+            host_grants,
+            registrar_caps,
+        )?;
         self.load_guest(
             "wasm.loading",
             registrar_caps,
@@ -1387,7 +1396,11 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(script.as_bytes())
             .map_err(plugin_err_to_uni)?;
-        let grants = self.guest_grants(registrar_caps, registrar_caps)?;
+        let grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Rhai,
+            registrar_caps,
+            registrar_caps,
+        )?;
         self.load_guest(
             "rhai.loading",
             &grants,
@@ -1462,7 +1475,11 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(module_src.as_bytes())
             .map_err(plugin_err_to_uni)?;
-        let grants = self.guest_grants(registrar_caps, registrar_caps)?;
+        let grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Python,
+            registrar_caps,
+            registrar_caps,
+        )?;
         self.load_guest(
             "pyo3.loading",
             &grants,

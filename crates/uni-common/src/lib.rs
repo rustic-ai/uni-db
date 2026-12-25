@@ -49,7 +49,10 @@ pub use api::error::{
     RESERVED_PROPERTY_TAG, Result, UNCOMMITTED_WRITES_TAG, UniError,
     model_calibration_not_registered_message,
 };
-pub use config::{CloudStorageConfig, CrdtDecodeMode, PluginLimits, UniConfig};
+pub use config::{
+    CloudStorageConfig, CrdtDecodeMode, LimitOverride, PluginLimits, PluginRuntimeLimits,
+    RuntimeLimits, UniConfig,
+};
 pub use core::edge_type::EdgeTypeId;
 pub use core::fork::{ForkId, ForkInfo, ForkRegistryFile, ForkStatus, SchemaDelta};
 pub use core::id::{Eid, UniId, Vid};

@@ -36,7 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use uni_common::statement_limits::{self, StatementLimits};
-use uni_common::{PluginLimit, PluginLimits, PluginRefusal, UniError};
+use uni_common::{
+    PluginLimit, PluginLimits, PluginRefusal, PluginRuntimeLimits, RuntimeLimits, UniConfig,
+    UniError,
+};
 
 use crate::capability::{Capability, CapabilitySet};
 use crate::errors::FnError;
@@ -140,6 +143,26 @@ impl GuestRuntime {
         }
     }
 
+    /// The runtime's part of `limits`.
+    fn overrides(self, limits: &PluginRuntimeLimits) -> &RuntimeLimits {
+        match self {
+            Self::Rhai => &limits.rhai,
+            Self::Wasm => &limits.wasm,
+            Self::Extism => &limits.extism,
+            Self::Python => &limits.python,
+        }
+    }
+
+    /// The name of the runtime in `UniConfig::plugin_runtime_limits`.
+    fn config_key(self) -> &'static str {
+        match self {
+            Self::Rhai => "rhai",
+            Self::Wasm => "wasm",
+            Self::Extism => "extism",
+            Self::Python => "python",
+        }
+    }
+
     /// The limits in force when nothing sets them; `None` where the runtime
     /// has no single number for one.
     #[must_use]
@@ -220,35 +243,50 @@ pub fn grant_limits(grants: &mut CapabilitySet, limits: &PluginLimits) {
     }
 }
 
-/// Holds the grants of one load to the ceilings of the database.
+/// Holds the grants of one load by `runtime` to the ceilings of the database.
 ///
-/// Returns `grants` with every limit of `policy` that the load does not lower.
+/// The ceilings are `config.plugin_limits`, except for what
+/// `config.plugin_runtime_limits` says of `runtime`. Returns `grants` with every
+/// one of them that the load does not lower.
 ///
 /// # Errors
 ///
-/// [`UniError::InvalidArgument`] when the load asks for more than `policy`
-/// allows.
+/// [`UniError::InvalidArgument`] when the load asks for more than a ceiling
+/// allows, or when `runtime` cannot enforce one: the message says how to lift it
+/// for the runtime.
 pub fn within_policy(
+    runtime: GuestRuntime,
     grants: &CapabilitySet,
-    policy: &PluginLimits,
+    config: &UniConfig,
 ) -> Result<CapabilitySet, UniError> {
+    let policy = runtime
+        .overrides(&config.plugin_runtime_limits)
+        .over(&config.plugin_limits);
     let asked = Quotas::of(grants);
-    let mut ceilings = CapabilitySet::new();
-    grant_limits(&mut ceilings, policy);
-    let ceiling = Quotas::of(&ceilings);
+    let ceiling = Quotas::of_limits(&policy);
     for ((limit, asked), (_, ceiling)) in asked.each().into_iter().zip(ceiling.each()) {
-        if let (Some(asked), Some(ceiling)) = (asked, ceiling)
+        let Some(ceiling) = ceiling else { continue };
+        runtime.enforces(limit).map_err(|why| {
+            let key = runtime.config_key();
+            invalid(format!(
+                "the database limits {limit}, and a {runtime} plugin cannot be held to it: {why}. \
+                 To load {runtime} plugins without this limit, lift it for them: \
+                 plugin_runtime_limits.{key}.{limit} = LimitOverride::Lift, in Python \
+                 {{\"plugin_runtime_limits\": {{\"{key}\": {{\"{limit}\": None}}}}}}"
+            ))
+        })?;
+        if let Some(asked) = asked
             && asked > ceiling
         {
             return Err(invalid(format!(
-                "the load asks for {limit} = {}, and the database's plugin_limits allow at most {}",
+                "the load asks for {limit} = {}, and the database's plugin limits allow at most {}",
                 shown(limit, asked),
                 shown(limit, ceiling)
             )));
         }
     }
     let mut out = grants.clone();
-    grant_limits(&mut out, policy);
+    grant_limits(&mut out, &policy);
     Ok(out)
 }
 
@@ -840,6 +878,7 @@ impl GuestCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uni_common::LimitOverride;
     use uni_common::statement_limits::Interrupt;
 
     fn grants(caps: impl IntoIterator<Item = Capability>) -> CapabilitySet {
@@ -1007,17 +1046,74 @@ mod tests {
 
     #[test]
     fn a_load_may_lower_the_policy_and_not_raise_it() {
-        let policy = PluginLimits {
-            fuel_per_call: Some(1_000),
-            ..PluginLimits::default()
-        };
-        let lowered = within_policy(&grants([Capability::FuelPerCall(10)]), &policy).unwrap();
+        let config = fuel_for_all(1_000, PluginRuntimeLimits::default());
+        let within = |caps: Capability| within_policy(GuestRuntime::Rhai, &grants([caps]), &config);
+        let lowered = within(Capability::FuelPerCall(10)).unwrap();
         assert_eq!(Quotas::of(&lowered).fuel, Some(10));
-        let filled = within_policy(&grants([Capability::ScalarFn]), &policy).unwrap();
+        let filled = within(Capability::ScalarFn).unwrap();
         assert!(filled.contains(&Capability::FuelPerCall(1_000)));
         assert!(filled.contains(&Capability::ScalarFn));
-        let raised = within_policy(&grants([Capability::FuelPerCall(1_001)]), &policy);
+        let raised = within(Capability::FuelPerCall(1_001));
         assert!(matches!(raised, Err(UniError::InvalidArgument { .. })));
+    }
+
+    fn fuel_for_all(fuel: u64, plugin_runtime_limits: PluginRuntimeLimits) -> UniConfig {
+        UniConfig {
+            plugin_limits: PluginLimits {
+                fuel_per_call: Some(fuel),
+                ..PluginLimits::default()
+            },
+            plugin_runtime_limits,
+            ..UniConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_database_limit_a_runtime_cannot_enforce_is_refused_until_lifted() {
+        let none = grants([Capability::ScalarFn]);
+        let strict = fuel_for_all(1_000, PluginRuntimeLimits::default());
+        let Err(UniError::InvalidArgument { arg, message }) =
+            within_policy(GuestRuntime::Python, &none, &strict)
+        else {
+            panic!("a Python plugin loads without the limit the database sets");
+        };
+        assert_eq!(arg, "plugin_limits");
+        assert!(message.contains("plugin_runtime_limits.python.fuel_per_call"));
+        assert!(message.contains(r#"{"python": {"fuel_per_call": None}}"#));
+
+        let lifted = fuel_for_all(
+            1_000,
+            PluginRuntimeLimits {
+                python: RuntimeLimits {
+                    fuel_per_call: LimitOverride::Lift,
+                    ..RuntimeLimits::default()
+                },
+                ..PluginRuntimeLimits::default()
+            },
+        );
+        let python = within_policy(GuestRuntime::Python, &none, &lifted).unwrap();
+        assert_eq!(python, none);
+        let rhai = within_policy(GuestRuntime::Rhai, &none, &lifted).unwrap();
+        assert!(rhai.contains(&Capability::FuelPerCall(1_000)));
+    }
+
+    #[test]
+    fn a_limit_of_one_runtime_replaces_the_one_of_the_database() {
+        let for_wasm = |fuel_per_call| PluginRuntimeLimits {
+            wasm: RuntimeLimits {
+                fuel_per_call,
+                ..RuntimeLimits::default()
+            },
+            ..PluginRuntimeLimits::default()
+        };
+        let higher = fuel_for_all(1_000, for_wasm(LimitOverride::Set(5_000)));
+        let asked = grants([Capability::FuelPerCall(5_000)]);
+        assert!(within_policy(GuestRuntime::Wasm, &asked, &higher).is_ok());
+        assert!(within_policy(GuestRuntime::Extism, &asked, &higher).is_err());
+        let above = grants([Capability::FuelPerCall(5_001)]);
+        assert!(within_policy(GuestRuntime::Wasm, &above, &higher).is_err());
+        let lifted = fuel_for_all(1_000, for_wasm(LimitOverride::Lift));
+        assert!(within_policy(GuestRuntime::Wasm, &above, &lifted).is_ok());
     }
 
     /// Limits of a plugin that may have `calls` running and wait `ms` for one.

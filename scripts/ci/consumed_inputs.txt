@@ -67,6 +67,8 @@ live crates/uni-common/src/config.rs WriterLeaseConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs ObjectStoreConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs FileSandboxConfig -- nested in UniConfig
 live crates/uni-common/src/config.rs PluginLimits -- nested in UniConfig
+live crates/uni-common/src/config.rs PluginRuntimeLimits -- nested in UniConfig
+live crates/uni-common/src/config.rs RuntimeLimits -- one runtime of PluginRuntimeLimits
 live crates/uni-common/src/config.rs ServerConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
 live crates/uni-locy/src/config.rs LocyConfig -- Locy evaluation configuration, Rust and Python
 live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature and pinning policy

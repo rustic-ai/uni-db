@@ -183,6 +183,10 @@ pub struct UniConfig {
     /// runtime's own default applies). See "Plugin limits".
     pub plugin_limits: PluginLimits,
 
+    /// Exceptions to `plugin_limits` for the plugins of one runtime
+    /// (default: none).
+    pub plugin_runtime_limits: PluginRuntimeLimits,
+
     /// Maximum time `drop_fork` waits for the fork's live sessions to be
     /// released, failing with `ForkInUse`, and for its pending async flushes
     /// to drain, failing with `PendingFlushTimeout` (default: 10s).
@@ -775,7 +779,7 @@ What one call into a plugin loaded from Rhai, WebAssembly, Extism or Python may 
 | `max_call_depth` | Rhai 64, also the most; no other runtime can enforce it |
 | `max_concurrent_calls` | WebAssembly the number of cores, at least 16; others not limited. A call over it [waits](../plugins/trust-and-capabilities.md#waiting-for-a-place) |
 
-A load fails when it asks for more, or when its runtime cannot enforce a limit that is set, so `max_call_depth` here refuses every WebAssembly and Python plugin. Zero is refused at build. In Python this is `config({"plugin_limits": {"call_timeout": 5.0}})`, with the time in seconds. See [Quotas](../plugins/trust-and-capabilities.md#quotas).
+A load fails when it asks for more, or when its runtime cannot enforce a limit that is set, so `max_call_depth` here refuses every WebAssembly and Python plugin unless `UniConfig::plugin_runtime_limits` lifts it for them. That field has one entry for each runtime (`rhai`, `wasm`, `extism`, `python`), with the same limits: each is inherited, lifted (`LimitOverride::Lift`, in Python `None`) or set to another ceiling ([One runtime apart](../plugins/trust-and-capabilities.md#one-runtime-apart)). Zero is refused at build. In Python this is `config({"plugin_limits": {"call_timeout": 5.0}})`, with the time in seconds. See [Quotas](../plugins/trust-and-capabilities.md#quotas).
 
 ### Read cut (`UniConfig::read_cut_refresh`)
 

@@ -547,8 +547,50 @@ A plugin states its limits in a `limits` map (Rhai), in `fuel_per_call`,
 `timeout_ms` and `memory_max_pages` (WASM, Extism), or as quota entries of its
 `capabilities`. A Python module has no such place.
 
-`plugin_limits` applies to every runtime. Setting `fuel_per_call` there makes every
-Python load fail; set it on the loads of the other runtimes instead.
+### One runtime apart
+
+`plugin_limits` applies to every runtime. A limit there that a runtime cannot
+enforce, such as `fuel_per_call` for Python, refuses every plugin of that runtime,
+and the error says how to go on. `plugin_runtime_limits` makes the exception:
+
+=== "Python"
+
+    ```python
+    config = {
+        "plugin_limits": {"fuel_per_call": 50_000_000},
+        "plugin_runtime_limits": {
+            "python": {"fuel_per_call": None},          # lifted
+            "wasm": {"fuel_per_call": 5_000_000_000},   # another ceiling
+        },
+    }
+    ```
+
+=== "Rust"
+
+    ```rust
+    let config = UniConfig {
+        plugin_limits: PluginLimits {
+            fuel_per_call: Some(50_000_000),
+            ..PluginLimits::default()
+        },
+        plugin_runtime_limits: PluginRuntimeLimits {
+            python: RuntimeLimits {
+                fuel_per_call: LimitOverride::Lift,
+                ..RuntimeLimits::default()
+            },
+            wasm: RuntimeLimits {
+                fuel_per_call: LimitOverride::Set(5_000_000_000),
+                ..RuntimeLimits::default()
+            },
+            ..PluginRuntimeLimits::default()
+        },
+        ..UniConfig::default()
+    };
+    ```
+
+The runtimes are `rhai`, `wasm`, `extism` and `python`. A limit that is not named
+is the one of `plugin_limits`. A lifted one is the runtime's own default, which for
+Python fuel is none, and a load may then choose any value the runtime can enforce.
 
 ### What happens at a limit
 

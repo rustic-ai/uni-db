@@ -282,6 +282,7 @@ Nested dictionaries accept only the following fields, merging fields individuall
 | `index_rebuild` | `max_retries`, `retry_delay`, `worker_check_interval`, `growth_trigger_ratio`, `max_index_age`, `auto_rebuild_enabled` |
 | `writer_lease` | `ttl`, `renew_interval`, `acquire_grace`, `clock_skew` (seconds; `renew_interval` must be below `ttl`, and for an object store `clock_skew + renew_interval` too) |
 | `plugin_limits` | `call_timeout`, `fuel_per_call`, `max_memory_bytes`, `max_output_bytes`, `max_call_depth`, `max_concurrent_calls`: the default and the ceiling of every guest plugin load; `None` leaves the runtime's default ([Quotas](../plugins/trust-and-capabilities.md#quotas)) |
+| `plugin_runtime_limits` | `rhai`, `wasm`, `extism`, `python`, each a dict of the `plugin_limits` keys: the exceptions of one runtime. A key left out inherits, `None` lifts the limit for that runtime ([One runtime apart](../plugins/trust-and-capabilities.md#one-runtime-apart)) |
 
 Disabling `ssi_enabled` is suitable only for single-writer workloads or callers
 that coordinate concurrent read-modify-write operations themselves, matching the

@@ -266,6 +266,8 @@ NESTED_CONFIG = {
     "ObjectStoreConfig": "OBJECT_STORE_CONFIG_KEYS",
     "IndexRebuildConfig": "INDEX_REBUILD_CONFIG_KEYS",
     "PluginLimits": "PLUGIN_LIMITS_CONFIG_KEYS",
+    "PluginRuntimeLimits": "PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS",
+    "RuntimeLimits": "PLUGIN_LIMITS_CONFIG_KEYS",
 }
 
 
