@@ -514,10 +514,10 @@ mod plugin_limit_tests {
     fn install(flags: &[&str]) -> Result<uni_db::PluginLimits, clap::Error> {
         let args = ["uni", "plugin", "install", "p.rhai"].iter().chain(flags);
         match Cli::try_parse_from(args)?.command {
-            Commands::Plugin {
+            Some(Commands::Plugin {
                 command: PluginCmd::Install { limits, .. },
                 ..
-            } => Ok(limits.into()),
+            }) => Ok(limits.into()),
             _ => panic!("the arguments name `plugin install`"),
         }
     }
